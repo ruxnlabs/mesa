@@ -78,6 +78,11 @@ enum air_sysval {
    AIR_SYSVAL_THREADGROUP_POSITION_IN_GRID,
    AIR_SYSVAL_THREADGROUPS_PER_GRID,
    AIR_SYSVAL_THREAD_INDEX_IN_THREADGROUP,
+   /* Subgroups are Metal's SIMD-groups. */
+   AIR_SYSVAL_THREAD_INDEX_IN_SIMDGROUP,
+   AIR_SYSVAL_THREADS_PER_SIMDGROUP,
+   AIR_SYSVAL_SIMDGROUP_INDEX_IN_THREADGROUP,
+   AIR_SYSVAL_SIMDGROUPS_PER_THREADGROUP,
    /* A fragment's barycentric coordinates: at the centre, the centroid and
     * the sample, each with and without perspective, in that order. */
    AIR_SYSVAL_BARYCENTRIC,
@@ -122,6 +127,14 @@ static const struct {
    [AIR_SYSVAL_THREAD_INDEX_IN_THREADGROUP] =
       {"air.thread_index_in_threadgroup", "uint", "gl_LocalInvocationIndex",
        1},
+   [AIR_SYSVAL_THREAD_INDEX_IN_SIMDGROUP] =
+      {"air.thread_index_in_simdgroup", "uint", "gl_SubgroupInvocationID", 1},
+   [AIR_SYSVAL_THREADS_PER_SIMDGROUP] = {"air.threads_per_simdgroup", "uint",
+                                         "gl_SubgroupSize", 1},
+   [AIR_SYSVAL_SIMDGROUP_INDEX_IN_THREADGROUP] =
+      {"air.simdgroup_index_in_threadgroup", "uint", "gl_SubgroupID", 1},
+   [AIR_SYSVAL_SIMDGROUPS_PER_THREADGROUP] =
+      {"air.simdgroups_per_threadgroup", "uint", "gl_NumSubgroups", 1},
    [AIR_SYSVAL_BARYCENTRIC + 0] = {"air.barycentric_coord", "float3",
                                    "gl_BaryCoord", 3},
    [AIR_SYSVAL_BARYCENTRIC + 1] = {"air.barycentric_coord", "float3",
@@ -958,6 +971,13 @@ static const struct {
    {nir_op_umin, "min", 'u'},      {nir_op_umax, "max", 'u'},
    {nir_op_iabs, "abs", 's'},      {nir_op_bit_count, "popcount", 0},
    {nir_op_bitfield_reverse, "reverse_bits", 0},
+   {nir_op_imul_high, "mul_hi", 's'}, {nir_op_umul_high, "mul_hi", 'u'},
+   {nir_op_iadd_sat, "add_sat", 's'}, {nir_op_uadd_sat, "add_sat", 'u'},
+   {nir_op_isub_sat, "sub_sat", 's'}, {nir_op_usub_sat, "sub_sat", 'u'},
+   {nir_op_ihadd, "hadd", 's'},       {nir_op_uhadd, "hadd", 'u'},
+   {nir_op_irhadd, "rhadd", 's'},     {nir_op_urhadd, "rhadd", 'u'},
+   /* isign: clamp(x, -1, 1), as Metal has no sign() for an integer. */
+   {nir_op_isign, "clamp", 's'},
 };
 
 static struct air_value *
@@ -1116,8 +1136,17 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
       char suffix[16], name[64];
       if (int_functions[i].op != alu->op)
          continue;
+      unsigned count = num_inputs;
       for (unsigned j = 0; j < num_inputs; j++)
          src[j] = to_int(ctx, src[j]);
+      if (alu->op == nir_op_isign) {
+         struct air_type *type = src[0]->type;
+         src[1] = splat(ctx, air_const_int(air_type_scalar(type), -1),
+                        components_of(src[0]));
+         src[2] = splat(ctx, air_const_int(air_type_scalar(type), 1),
+                        components_of(src[0]));
+         count = 3;
+      }
       type_suffix(suffix, sizeof(suffix), src[0]->type);
       if (int_functions[i].sign)
          snprintf(name, sizeof(name), "air.%s.%c.%s", int_functions[i].name,
@@ -1125,7 +1154,7 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
       else
          snprintf(name, sizeof(name), "air.%s.%s", int_functions[i].name,
                   suffix);
-      result = air_call(ctx, name, src[0]->type, src, num_inputs);
+      result = air_call(ctx, name, src[0]->type, src, count);
       /* NIR counts bits into 32 bits whatever it counts in. */
       if (alu->op == nir_op_bit_count)
          result = resize_int(ctx, result, bit_size, false);
@@ -1662,6 +1691,188 @@ shared_pointer(struct air_ctx *ctx, nir_src offset, unsigned base)
    return gep_bytes(ctx, &ctx->shared->value, at);
 }
 
+/*
+ * Subgroups, as Apple's public compiler writes Metal's SIMD-group functions
+ * (tools/pvg-shader/probes/a3.metal):
+ *
+ *   air.simd_shuffle.T(value, i16 lane)        read_invocation, shuffle
+ *   air.simd_broadcast_first.T(value)          read_first_invocation
+ *   i64 air.simd_ballot.i64(i1)                ballot, of which NIR wants
+ *                                              the low 32 bits
+ *   i1 air.simd_any(i1), air.simd_all(i1)      vote_any, vote_all
+ *   i1 air.simd_is_first()                     elect
+ *   air.simd_OP.T(value)                       reduce: sum, product, min,
+ *                                              max, and, or, xor
+ *   air.simd_prefix_inclusive_OP.T(value)      inclusive_scan: sum, product
+ *   air.simd_prefix_exclusive_OP.T(value)      exclusive_scan
+ *
+ * T is u.i32 or s.i32 for an integer, f32 for a float. The public compiler
+ * declares them convergent, nounwind and willreturn, and so does this.
+ */
+static struct air_value *
+simd_call(struct air_ctx *ctx, const char *name, struct air_type *returns,
+          struct air_value **args, unsigned count)
+{
+   bool known = air_get_function(ctx->m, name) != NULL;
+   struct air_value *call = air_call(ctx, name, returns, args, count);
+   if (!known) {
+      struct air_function *function = air_get_function(ctx->m, name);
+      static const enum air_attr_kind kinds[] = {
+         AIR_ATTR_CONVERGENT, AIR_ATTR_NOUNWIND, AIR_ATTR_WILLRETURN};
+      for (unsigned i = 0; i < ARRAY_SIZE(kinds); i++)
+         air_function_add_attr(function,
+                               &(struct air_attr){.at = AIR_ATTR_AT_FUNCTION,
+                                                  .kind = kinds[i]});
+   }
+   return call;
+}
+
+static void
+emit_subgroup(struct air_ctx *ctx, nir_intrinsic_instr *intr)
+{
+   struct air_value **def = &ctx->defs[intr->def.index];
+   char name[96], suffix[16];
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ballot: {
+      struct air_value *condition = get_src(ctx, intr->src[0]);
+      struct air_value *bits =
+         simd_call(ctx, "air.simd_ballot.i64", ctx->i64, &condition, 1);
+      *def = resize_int(ctx, bits, 32, false);
+      return;
+   }
+   case nir_intrinsic_vote_any:
+   case nir_intrinsic_vote_all: {
+      struct air_value *condition = get_src(ctx, intr->src[0]);
+      *def = simd_call(ctx,
+                       intr->intrinsic == nir_intrinsic_vote_any
+                          ? "air.simd_any"
+                          : "air.simd_all",
+                       ctx->i1, &condition, 1);
+      return;
+   }
+   case nir_intrinsic_elect:
+      *def = simd_call(ctx, "air.simd_is_first", ctx->i1, NULL, 0);
+      return;
+   default:
+      break;
+   }
+
+   /* A read of another thread's 64 bits, as KosmicKrisp's kernels make for
+    * an address: two reads of 32. */
+   if (intr->def.num_components == 1 && intr->def.bit_size == 64 &&
+       (intr->intrinsic == nir_intrinsic_read_invocation ||
+        intr->intrinsic == nir_intrinsic_shuffle ||
+        intr->intrinsic == nir_intrinsic_read_first_invocation)) {
+      struct air_value *whole = to_int(ctx, get_src(ctx, intr->src[0]));
+      struct air_value *halves[2] = {
+         resize_int(ctx, whole, 32, false),
+         resize_int(ctx,
+                    build_binop(ctx, AIR_OP_LSHR, whole,
+                                air_const_int(ctx->i64, 32)),
+                    32, false),
+      };
+      bool first = intr->intrinsic == nir_intrinsic_read_first_invocation;
+      struct air_value *lane =
+         first ? NULL
+               : resize_int(ctx, to_int(ctx, get_src(ctx, intr->src[1])), 16,
+                            false);
+      for (unsigned i = 0; i < 2; i++) {
+         struct air_value *args[2] = {halves[i], lane};
+         halves[i] = resize_int(
+            ctx,
+            simd_call(ctx,
+                      first ? "air.simd_broadcast_first.u.i32"
+                            : "air.simd_shuffle.u.i32",
+                      ctx->i32, args, first ? 1 : 2),
+            64, false);
+      }
+      *def = build_binop(ctx, AIR_OP_OR, halves[0],
+                         build_binop(ctx, AIR_OP_SHL, halves[1],
+                                     air_const_int(ctx->i64, 32)));
+      return;
+   }
+
+   if (intr->def.num_components != 1 ||
+       (intr->def.bit_size != 32 && intr->def.bit_size != 16)) {
+      fail(ctx, "a subgroup operation on %u x %u bits",
+           intr->def.num_components, intr->def.bit_size);
+      return;
+   }
+
+   /* What the operation is, and whether it wants floats and which sign. */
+   const char *op = NULL;
+   char sign = 'u';
+   bool real = false;
+   if (intr->intrinsic == nir_intrinsic_reduce ||
+       intr->intrinsic == nir_intrinsic_inclusive_scan ||
+       intr->intrinsic == nir_intrinsic_exclusive_scan) {
+      switch (nir_intrinsic_reduction_op(intr)) {
+      case nir_op_iadd: op = "sum"; break;
+      case nir_op_fadd: op = "sum"; real = true; break;
+      case nir_op_imul: op = "product"; break;
+      case nir_op_fmul: op = "product"; real = true; break;
+      case nir_op_imin: op = "min"; sign = 's'; break;
+      case nir_op_umin: op = "min"; break;
+      case nir_op_fmin: op = "min"; real = true; break;
+      case nir_op_imax: op = "max"; sign = 's'; break;
+      case nir_op_umax: op = "max"; break;
+      case nir_op_fmax: op = "max"; real = true; break;
+      case nir_op_iand: op = "and"; break;
+      case nir_op_ior: op = "or"; break;
+      case nir_op_ixor: op = "xor"; break;
+      default: break;
+      }
+      if (!op) {
+         fail(ctx, "the subgroup reduction %s",
+              nir_op_infos[nir_intrinsic_reduction_op(intr)].name);
+         return;
+      }
+   }
+
+   struct air_value *value = get_src(ctx, intr->src[0]);
+   if (op)
+      value = real ? to_float(ctx, value) : to_int(ctx, value);
+   type_suffix(suffix, sizeof(suffix), value->type);
+   char kind[24];
+   if (is_float(value))
+      snprintf(kind, sizeof(kind), "%s", suffix);
+   else
+      snprintf(kind, sizeof(kind), "%c.%s", sign, suffix);
+
+   struct air_value *args[2] = {value, NULL};
+   unsigned count = 1;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_shuffle:
+      snprintf(name, sizeof(name), "air.simd_shuffle.%s", kind);
+      args[1] = resize_int(ctx, to_int(ctx, get_src(ctx, intr->src[1])), 16,
+                           false);
+      count = 2;
+      break;
+   case nir_intrinsic_read_first_invocation:
+      snprintf(name, sizeof(name), "air.simd_broadcast_first.%s", kind);
+      break;
+   case nir_intrinsic_reduce:
+      snprintf(name, sizeof(name), "air.simd_%s.%s", op, kind);
+      break;
+   case nir_intrinsic_inclusive_scan:
+   case nir_intrinsic_exclusive_scan:
+      if (strcmp(op, "sum") && strcmp(op, "product")) {
+         fail(ctx, "a subgroup scan of %s", op);
+         return;
+      }
+      snprintf(name, sizeof(name), "air.simd_prefix_%s_%s.%s",
+               intr->intrinsic == nir_intrinsic_inclusive_scan ? "inclusive"
+                                                               : "exclusive",
+               op, kind);
+      break;
+   default:
+      UNREACHABLE("not a subgroup operation");
+   }
+   *def = simd_call(ctx, name, value->type, args, count);
+}
+
 /* An alloca at the start of the entry block, where LLVM wants it, made from
  * wherever the translation is. */
 static struct air_value *
@@ -2076,6 +2287,30 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_barycentric_coord_centroid:
    case nir_intrinsic_load_barycentric_coord_sample:
       *def = sysval(ctx, barycentric_sysval(intr));
+      break;
+   case nir_intrinsic_load_subgroup_invocation:
+      *def = sysval(ctx, AIR_SYSVAL_THREAD_INDEX_IN_SIMDGROUP);
+      break;
+   case nir_intrinsic_load_subgroup_size:
+      *def = sysval(ctx, AIR_SYSVAL_THREADS_PER_SIMDGROUP);
+      break;
+   case nir_intrinsic_load_subgroup_id:
+      *def = sysval(ctx, AIR_SYSVAL_SIMDGROUP_INDEX_IN_THREADGROUP);
+      break;
+   case nir_intrinsic_load_num_subgroups:
+      *def = sysval(ctx, AIR_SYSVAL_SIMDGROUPS_PER_THREADGROUP);
+      break;
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_ballot:
+   case nir_intrinsic_vote_any:
+   case nir_intrinsic_vote_all:
+   case nir_intrinsic_elect:
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+   case nir_intrinsic_exclusive_scan:
+      emit_subgroup(ctx, intr);
       break;
 
    case nir_intrinsic_demote:
@@ -2894,6 +3129,18 @@ sysvals_of(const nir_intrinsic_instr *intr, bool need[AIR_NUM_SYSVALS])
    case nir_intrinsic_load_barycentric_coord_centroid:
    case nir_intrinsic_load_barycentric_coord_sample:
       need[barycentric_sysval(intr)] = true;
+      break;
+   case nir_intrinsic_load_subgroup_invocation:
+      need[AIR_SYSVAL_THREAD_INDEX_IN_SIMDGROUP] = true;
+      break;
+   case nir_intrinsic_load_subgroup_size:
+      need[AIR_SYSVAL_THREADS_PER_SIMDGROUP] = true;
+      break;
+   case nir_intrinsic_load_subgroup_id:
+      need[AIR_SYSVAL_SIMDGROUP_INDEX_IN_THREADGROUP] = true;
+      break;
+   case nir_intrinsic_load_num_subgroups:
+      need[AIR_SYSVAL_SIMDGROUPS_PER_THREADGROUP] = true;
       break;
    default:
       break;

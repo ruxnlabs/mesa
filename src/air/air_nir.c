@@ -673,6 +673,68 @@ gather_interface(nir_shader *nir, struct air_shader_info *info)
    }
 }
 
+/* Which subgroup operations Metal has as one call of its own: a reduction or
+ * a scan of 32 bits over the whole SIMD-group, of the operations below.
+ * The rest NIR lowers to shuffles. */
+static bool
+lower_subgroups_filter(const nir_intrinsic_instr *intr, const void *data)
+{
+   bool scan = intr->intrinsic == nir_intrinsic_inclusive_scan ||
+               intr->intrinsic == nir_intrinsic_exclusive_scan;
+   if (intr->intrinsic != nir_intrinsic_reduce && !scan)
+      return true;
+   if (intr->def.bit_size != 32)
+      return true;
+   if (intr->intrinsic == nir_intrinsic_reduce &&
+       nir_intrinsic_cluster_size(intr) != 0 &&
+       nir_intrinsic_cluster_size(intr) < 32)
+      return true;
+
+   switch (nir_intrinsic_reduction_op(intr)) {
+   case nir_op_iadd:
+   case nir_op_fadd:
+   case nir_op_imul:
+   case nir_op_fmul:
+      return false;
+   case nir_op_imin:
+   case nir_op_umin:
+   case nir_op_fmin:
+   case nir_op_imax:
+   case nir_op_umax:
+   case nir_op_fmax:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+      return scan;
+   default:
+      return true;
+   }
+}
+
+/* Subgroups are Metal's SIMD-groups, 32 threads on Apple's GPUs, as
+ * KosmicKrisp's msl_nir_lower_subgroups has them: a ballot is the 32 bits
+ * of one word, and what Metal has no call for is made of shuffles. */
+static const nir_lower_subgroups_options subgroups_options = {
+   .filter = lower_subgroups_filter,
+   .subgroup_size = 32,
+   .ballot_bit_size = 32,
+   .ballot_components = 1,
+   .lower_to_scalar = true,
+   .lower_vote_ieq = true,
+   .lower_vote_feq = true,
+   .lower_vote_bool_eq = true,
+   .lower_subgroup_masks = true,
+   .lower_relative_shuffle = true,
+   .lower_shuffle_to_32bit = true,
+   .lower_quad = true,
+   .lower_rotate_to_shuffle = true,
+   .lower_rotate_clustered_to_shuffle = true,
+   .lower_inverse_ballot = true,
+   .lower_reduce = true,
+   .lower_boolean_reduce = true,
+   .lower_boolean_shuffle = true,
+};
+
 static bool
 has_function_temp_vars(nir_shader *nir)
 {
@@ -755,6 +817,7 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
       const nir_lower_compute_system_values_options options = {0};
       NIR_PASS(_, nir, nir_lower_compute_system_values, &options);
    }
+   NIR_PASS(_, nir, nir_lower_subgroups, &subgroups_options);
 
    /* A variable that is still in memory is an array indexed by something
     * that is not a constant. Those of more bytes than the caller says go to
