@@ -54,6 +54,9 @@ enum air_type_kind {
    AIR_TYPE_ARRAY,
    /* A literal struct, which has no name. */
    AIR_TYPE_STRUCT,
+   /* A struct with a name and no body, as the public compiler's
+    * %struct._texture_2d_t. */
+   AIR_TYPE_OPAQUE_STRUCT,
    AIR_TYPE_FUNCTION,
    /* Of a basic block and of metadata: the writer's, never a value's. */
    AIR_TYPE_LABEL,
@@ -66,8 +69,11 @@ struct air_type {
     * the number of elements. STRUCT and FUNCTION: the number of members or
     * of parameters. */
    uint32_t n;
-   /* VECTOR and ARRAY: the element. FUNCTION: what it returns. */
+   /* VECTOR and ARRAY: the element. FUNCTION: what it returns. POINTER: what
+    * it points at, NULL for an opaque pointer. */
    struct air_type *element;
+   /* OPAQUE_STRUCT: its name. */
+   const char *name;
    /* STRUCT: the members. FUNCTION: the parameters. */
    struct air_type **members;
    /* STRUCT: packed. FUNCTION: takes more arguments than it names. */
@@ -87,6 +93,13 @@ struct air_type *air_type_float(struct air_module *m);
 struct air_type *air_type_double(struct air_module *m);
 struct air_type *air_type_int(struct air_module *m, unsigned bits);
 struct air_type *air_type_pointer(struct air_module *m, unsigned address_space);
+/* A pointer with the type it points at, as LLVM had them before opaque
+ * pointers. Metal's compiler finds a texture or a sampler that is read
+ * from memory only through such a pointer to its named struct. */
+struct air_type *air_type_typed_pointer(struct air_module *m,
+                                        struct air_type *pointee,
+                                        unsigned address_space);
+struct air_type *air_type_opaque_struct(struct air_module *m, const char *name);
 struct air_type *air_type_vector(struct air_module *m, struct air_type *element,
                                  unsigned count);
 struct air_type *air_type_array(struct air_module *m, struct air_type *element,

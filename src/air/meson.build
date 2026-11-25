@@ -30,6 +30,15 @@ air_ir_test = executable(
 )
 test('air_ir', air_ir_test, suite : ['air'])
 
+# A texture read by its handle in memory, written in four ways, for
+# tools/pvg-shader/texhandle.m.
+executable(
+  'air_handle_test',
+  files('air_handle_test.c'),
+  include_directories : [inc_include, inc_src],
+  dependencies : [idep_air_ir],
+)
+
 air_files = files(
   'air_metallib.c',
   'air_nir.c',

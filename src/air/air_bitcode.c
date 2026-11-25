@@ -68,12 +68,15 @@ enum {
    TYPE_FLOAT = 3,
    TYPE_DOUBLE = 4,
    TYPE_LABEL = 5,
+   TYPE_OPAQUE = 6,
    TYPE_INTEGER = 7,
+   TYPE_POINTER = 8,
    TYPE_HALF = 10,
    TYPE_ARRAY = 11,
    TYPE_VECTOR = 12,
    TYPE_METADATA = 16,
    TYPE_STRUCT_ANON = 18,
+   TYPE_STRUCT_NAME = 19,
    TYPE_FUNCTION = 21,
    TYPE_OPAQUE_POINTER = 25,
 
@@ -840,8 +843,21 @@ write_types(struct ctx *c)
          push(&c->r, type->n);
          break;
       case AIR_TYPE_POINTER:
-         code = TYPE_OPAQUE_POINTER;
+         if (type->element) {
+            code = TYPE_POINTER;
+            push(&c->r, type_id(type->element));
+         } else {
+            code = TYPE_OPAQUE_POINTER;
+         }
          push(&c->r, type->n);
+         break;
+      case AIR_TYPE_OPAQUE_STRUCT:
+         /* Its name in a record of its own first, then the type. */
+         for (const char *ch = type->name; *ch; ch++)
+            push(&c->r, (uint8_t)*ch);
+         emit_record(&c->w, TYPE_STRUCT_NAME, &c->r);
+         code = TYPE_OPAQUE;
+         push(&c->r, 0);
          break;
       case AIR_TYPE_VECTOR:
       case AIR_TYPE_ARRAY:
