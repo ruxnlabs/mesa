@@ -99,6 +99,21 @@ mtl_new_library_with_data(mtl_compiler *compiler, const void *data,
       return NULL;
    }
    memcpy(library->heap->cpu, data, size);
+
+   /* KK_PVG_DUMP=FOLDER keeps each library as FOLDER/library-N.metallib,
+    * for holding it against Metal on the Mac. */
+   const char *dump = getenv("KK_PVG_DUMP");
+   if (dump) {
+      static unsigned count;
+      char path[512];
+      snprintf(path, sizeof(path), "%s/library-%u.metallib", dump, count++);
+      FILE *file = fopen(path, "wb");
+      if (file) {
+         fwrite(data, 1, size, file);
+         fclose(file);
+      }
+      pvg_log("library %s: %zu bytes\n", path, size);
+   }
    return library;
 }
 
