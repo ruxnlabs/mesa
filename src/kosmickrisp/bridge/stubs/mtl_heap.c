@@ -14,11 +14,24 @@ mtl_new_heap(mtl_device *device, uint64_t size,
    return NULL;
 }
 
+mtl_heap *
+mtl_new_heap_surface(mtl_device *device, uint32_t width, uint32_t height,
+                     uint32_t *pitch_B)
+{
+   return NULL;
+}
+
 /* Utils */
 uint64_t
 mtl_heap_get_size(mtl_heap *heap)
 {
    return 0u;
+}
+
+int
+mtl_heap_export_dma_buf(mtl_heap *heap)
+{
+   return -1;
 }
 
 /* Allocation from heap */

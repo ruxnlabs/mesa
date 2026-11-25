@@ -125,7 +125,7 @@ sync_table(struct pvg_encoder *encoder, struct pvg_render_encoder *render)
 }
 
 /* useResource for what a shader reaches by number: every heap and every
- * texture of the device. */
+ * texture of the device, but a surface's. */
 static void
 use_everything(struct pvg_command_buffer *cmd)
 {
@@ -138,7 +138,8 @@ use_everything(struct pvg_command_buffer *cmd)
          ids[count++] = (*heap)->id;
    }
    util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
-      if (count < ARRAY_SIZE(ids))
+      /* A surface's texture is an attachment and no shader's. */
+      if (count < ARRAY_SIZE(ids) && !(*texture)->surface)
          ids[count++] = (*texture)->id;
    }
    simple_mtx_unlock(&dev->lock);
@@ -162,7 +163,8 @@ use_everything_compute(struct pvg_command_buffer *cmd)
          ids[count++] = (*heap)->id;
    }
    util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
-      if (count < ARRAY_SIZE(ids))
+      /* A surface's texture is an attachment and no shader's. */
+      if (count < ARRAY_SIZE(ids) && !(*texture)->surface)
          ids[count++] = (*texture)->id;
    }
    simple_mtx_unlock(&dev->lock);

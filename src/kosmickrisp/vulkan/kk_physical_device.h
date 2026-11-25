@@ -65,6 +65,9 @@ struct kk_physical_device {
    struct kk_env_settings settings;
 
    struct wsi_device wsi_device;
+   /* The card node of the device the display is on, for VK_KHR_display, or
+    * -1. Only the bridge for the Linux guest opens one. */
+   int master_fd;
 
    uint8_t device_uuid[VK_UUID_SIZE];
 

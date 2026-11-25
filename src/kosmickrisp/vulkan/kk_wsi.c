@@ -123,9 +123,9 @@ kk_init_wsi(struct kk_physical_device *pdev)
 #if DETECT_OS_APPLE
                       0u,   // Not relevant for metal wsi
 #else
-                      /* No display yet: 0 would be read as a DRM file and
-                       * VK_KHR_display's calls fail on it. */
-                      -1,
+                      /* The card node, or -1: 0 would be read as a DRM file
+                       * and VK_KHR_display's calls fail on it. */
+                      pdev->master_fd,
 #endif
                       NULL, // Not relevant for metal
                       &wsi_options);
