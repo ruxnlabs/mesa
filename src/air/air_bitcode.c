@@ -1475,6 +1475,13 @@ air_write_bitcode(const struct air_module *m, void **data, size_t *size,
       ralloc_free(c.mem);
       return false;
    }
+   /* A module of typed pointers is written only whole: Metal's reader takes
+    * one with an opaque pointer anywhere as a module of opaque pointers, and
+    * one whose pointers are not consistent it may not take at all. */
+   if (air_module_has_typed_pointers(m) && !air_module_check_typed(m, error)) {
+      ralloc_free(c.mem);
+      return false;
+   }
 
    util_dynarray_init(&c.w.bytes, NULL);
    util_dynarray_init(&c.module_constants, c.mem);

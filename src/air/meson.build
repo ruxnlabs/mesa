@@ -9,7 +9,7 @@
 # Neither needs LLVM.
 libair_ir = static_library(
   'air_ir',
-  files('air_ir.c', 'air_bitcode.c'),
+  files('air_ir.c', 'air_bitcode.c', 'air_typed.c'),
   include_directories : [inc_include, inc_src],
   dependencies : [idep_mesautil],
   gnu_symbol_visibility : 'hidden',

@@ -100,6 +100,19 @@ struct air_type *air_type_typed_pointer(struct air_module *m,
                                         struct air_type *pointee,
                                         unsigned address_space);
 struct air_type *air_type_opaque_struct(struct air_module *m, const char *name);
+
+/* Makes a module of opaque pointers one of typed pointers: each opaque
+ * pointer a pointer to i8, with a bitcast wherever a use wants another
+ * pointee (air_typed.c). Textures and samplers the caller types itself. A
+ * function of the dialect that is declared with an opaque pointer is
+ * refused: the dialect's functions want their own types. Ends with
+ * air_module_check_typed. */
+bool air_module_type_pointers(struct air_module *m, char **error);
+/* Whether a module of typed pointers is whole: no opaque pointer anywhere,
+ * and every load, store, GEP, alloca, call, select and phi of the types its
+ * pointers point at. */
+bool air_module_check_typed(const struct air_module *m, char **error);
+bool air_module_has_typed_pointers(const struct air_module *m);
 struct air_type *air_type_vector(struct air_module *m, struct air_type *element,
                                  unsigned count);
 struct air_type *air_type_array(struct air_module *m, struct air_type *element,
