@@ -120,7 +120,13 @@ kk_init_wsi(struct kk_physical_device *pdev)
    VkResult result =
       wsi_device_init(wsi, kk_physical_device_to_handle(pdev), kk_wsi_proc_addr,
                       &pdev->vk.instance->alloc,
+#if DETECT_OS_APPLE
                       0u,   // Not relevant for metal wsi
+#else
+                      /* No display yet: 0 would be read as a DRM file and
+                       * VK_KHR_display's calls fail on it. */
+                      -1,
+#endif
                       NULL, // Not relevant for metal
                       &wsi_options);
    if (result != VK_SUCCESS)
