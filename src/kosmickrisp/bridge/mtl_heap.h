@@ -18,8 +18,19 @@ struct kk_image_layout;
 mtl_heap *mtl_new_heap(mtl_device *device, uint64_t size,
                        enum mtl_resource_options resource_options);
 
+/* A heap that is a picture the display can show: width by height pixels of
+ * four bytes, blue, green, red and alpha. pitch_B gets the bytes from one row
+ * to the next. A texture made in it is that picture. Only the bridge of the
+ * Linux guest has one; elsewhere NULL. */
+mtl_heap *mtl_new_heap_surface(mtl_device *device, uint32_t width,
+                               uint32_t height, uint32_t *pitch_B);
+
 /* Utils */
 uint64_t mtl_heap_get_size(mtl_heap *heap);
+
+/* A dma-buf of the heap's memory, as a file descriptor the caller owns, or -1
+ * where there is none. */
+int mtl_heap_export_dma_buf(mtl_heap *heap);
 
 /* Allocation from heap */
 mtl_buffer *mtl_new_buffer_with_length(mtl_heap *heap, uint64_t size_B,

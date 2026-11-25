@@ -29,6 +29,12 @@
 #include "vk_drm_syncobj.h"
 #include "vk_shader_module.h"
 
+#if KK_PVG && defined(VK_USE_PLATFORM_DISPLAY_KHR)
+#include <fcntl.h>
+#include <unistd.h>
+#include <xf86drm.h>
+#endif
+
 static uint32_t
 kk_get_vk_version()
 {
@@ -54,6 +60,11 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .KHR_device_group = true,
       .KHR_external_fence = true,
       .KHR_external_memory = true,
+#if KK_PVG
+      /* Swapchain images go to the display as dma-bufs. */
+      .KHR_external_memory_fd = true,
+      .EXT_external_memory_dma_buf = true,
+#endif
       .KHR_external_semaphore = true,
       .KHR_get_memory_requirements2 = true,
       .KHR_maintenance1 = true,
@@ -651,7 +662,13 @@ kk_get_device_properties(
       .sampledImageStencilSampleCounts = sample_counts,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxSampleMaskWords = 1,
+#if KK_PVG
+      /* No command of the wire writes a timestamp, so the pvg bridge makes
+       * no timestamp pool. */
+      .timestampComputeAndGraphics = false,
+#else
       .timestampComputeAndGraphics = true,
+#endif
       .timestampPeriod = timestamp_period,
       .maxClipDistances = 8,
       .maxCullDistances = 8,
@@ -1160,6 +1177,33 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
    }
 }
 
+#if KK_PVG && defined(VK_USE_PLATFORM_DISPLAY_KHR)
+/* The card node whose driver is pvg: the display's file. The bridge draws
+ * through the render node; the window system shows through this one. */
+static int
+kk_open_pvg_card(void)
+{
+   const char *path = getenv("KK_PVG_CARD");
+   if (path)
+      return open(path, O_RDWR | O_CLOEXEC);
+
+   for (int minor = 0; minor < 16; minor++) {
+      char name[64];
+      snprintf(name, sizeof(name), "/dev/dri/card%d", minor);
+      int fd = open(name, O_RDWR | O_CLOEXEC);
+      if (fd < 0)
+         continue;
+      drmVersionPtr version = drmGetVersion(fd);
+      bool pvg = version && version->name && strcmp(version->name, "pvg") == 0;
+      drmFreeVersion(version);
+      if (pvg)
+         return fd;
+      close(fd);
+   }
+   return -1;
+}
+#endif
+
 VkResult
 kk_enumerate_physical_devices(struct vk_instance *_instance)
 {
@@ -1174,6 +1218,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
       return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   pdev->master_fd = -1;
    pdev->mtl_dev_handle = mtl_device_create();
    if (!pdev->mtl_dev_handle) {
       result = VK_SUCCESS;
@@ -1249,6 +1294,11 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    assert(st_idx <= ARRAY_SIZE(pdev->sync_types));
    pdev->vk.supported_sync_types = pdev->sync_types;
 
+#if KK_PVG && defined(VK_USE_PLATFORM_DISPLAY_KHR)
+   if (instance->vk.enabled_extensions.KHR_display)
+      pdev->master_fd = kk_open_pvg_card();
+#endif
+
    result = kk_init_wsi(pdev);
    if (result != VK_SUCCESS)
       goto fail_disk_cache;
@@ -1258,6 +1308,8 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    return VK_SUCCESS;
 
 fail_disk_cache:
+   if (pdev->master_fd >= 0)
+      close(pdev->master_fd);
    vk_physical_device_finish(&pdev->vk);
 fail_mtl_dev:
    mtl_release(pdev->mtl_dev_handle);
@@ -1273,6 +1325,8 @@ kk_physical_device_destroy(struct vk_physical_device *vk_pdev)
       container_of(vk_pdev, struct kk_physical_device, vk);
 
    kk_finish_wsi(pdev);
+   if (pdev->master_fd >= 0)
+      close(pdev->master_fd);
    kk_physical_device_free_disk_cache(pdev);
    vk_physical_device_finish(&pdev->vk);
    mtl_release(pdev->mtl_dev_handle);
@@ -1373,7 +1427,8 @@ kk_GetPhysicalDeviceQueueFamilyProperties2(
       {
          p->queueFamilyProperties.queueFlags = queue_family->queue_flags;
          p->queueFamilyProperties.queueCount = queue_family->queue_count;
-         p->queueFamilyProperties.timestampValidBits = 64;
+         /* None on the pvg bridge: see timestampComputeAndGraphics. */
+         p->queueFamilyProperties.timestampValidBits = KK_PVG ? 0 : 64;
          p->queueFamilyProperties.minImageTransferGranularity =
             (VkExtent3D){1, 1, 1};
 

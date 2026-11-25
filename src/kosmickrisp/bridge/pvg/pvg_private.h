@@ -132,8 +132,13 @@ struct pvg_heap {
    uint32_t handle; /* the kernel driver's buffer object */
    uint64_t size;
    void *cpu;
-   uint32_t id; /* the object of kind 1 over all of it */
+   uint32_t id; /* the object of kind 1 over all of it; 0 for a surface */
    uint64_t gpu; /* 0 until a submit named it */
+   /* A surface of the kernel driver, a picture the display can show: it
+    * does not lie in the task, so it has no object of kind 1 and no GPU
+    * address. A texture over it is an object of kind 11. */
+   bool surface;
+   uint32_t width, height, pitch;
 };
 
 struct pvg_buffer {
@@ -154,6 +159,9 @@ struct pvg_texture {
    uint32_t render_id;
    uint64_t resource_id;
    struct pvg_wire_texture desc;
+   /* An object of kind 11 over a surface: listed in each submit, but kept
+    * out of useResource, and sampled by no shader. */
+   bool surface;
 };
 
 struct pvg_sampler {

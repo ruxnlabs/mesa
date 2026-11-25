@@ -28,6 +28,14 @@ mtl_new_heap(mtl_device *device, uint64_t size,
    }
 }
 
+mtl_heap *
+mtl_new_heap_surface(mtl_device *device, uint32_t width, uint32_t height,
+                     uint32_t *pitch_B)
+{
+   /* For the Linux guest's bridge. Metal's window system uses drawables. */
+   return NULL;
+}
+
 /* Utils */
 uint64_t
 mtl_heap_get_size(mtl_heap *heap)
@@ -36,6 +44,12 @@ mtl_heap_get_size(mtl_heap *heap)
       id<MTLHeap> hp = (id<MTLHeap>)heap;
       return hp.size;
    }
+}
+
+int
+mtl_heap_export_dma_buf(mtl_heap *heap)
+{
+   return -1;
 }
 
 static MTLTextureDescriptor *

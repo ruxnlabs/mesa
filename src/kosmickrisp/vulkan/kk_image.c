@@ -65,6 +65,13 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
 {
    VkFormatFeatureFlags2 features = 0;
 
+#if KK_PVG
+   /* A linear texture is a texture over a buffer, which the guest's bridge
+    * does not make yet. Programs then take the staging path. */
+   if (tiling == VK_IMAGE_TILING_LINEAR)
+      return 0;
+#endif
+
    if (!pdev->info.supports_bc_texture_compression &&
        vk_format_is_bc(vk_format))
       return 0;
@@ -449,6 +456,12 @@ kk_GetPhysicalDeviceImageFormatProperties2(
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT:
          ext_mem_props = &kk_mtlheap_mem_props;
          break;
+#if KK_PVG
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+         ext_mem_props = &kk_dma_buf_mem_props;
+         break;
+#endif
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT: {
          if (pImageFormatInfo->tiling != VK_IMAGE_TILING_LINEAR) {
@@ -577,6 +590,10 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
               const VkImageCreateInfo *pCreateInfo)
 {
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+
+   const struct wsi_image_create_info *wsi_info =
+      vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+   image->scanout = wsi_info && wsi_info->scanout;
 
    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
@@ -843,6 +860,10 @@ kk_get_image_subresource_layout(struct kk_device *dev, struct kk_image *image,
       .arrayPitch = plane->layout.layer_stride_B,
       .depthPitch = 1u,
    };
+
+   /* The window system hands the display this pitch with the memory. */
+   if (image->scanout && image->scanout_pitch_B)
+      pLayout->subresourceLayout.rowPitch = image->scanout_pitch_B;
 
    VkSubresourceHostMemcpySize *memcpy_size =
       vk_find_struct(pLayout, SUBRESOURCE_HOST_MEMCPY_SIZE_EXT);

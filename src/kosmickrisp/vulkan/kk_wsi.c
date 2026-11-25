@@ -123,14 +123,28 @@ kk_init_wsi(struct kk_physical_device *pdev)
 #if DETECT_OS_APPLE
                       0u,   // Not relevant for metal wsi
 #else
-                      /* No display yet: 0 would be read as a DRM file and
-                       * VK_KHR_display's calls fail on it. */
-                      -1,
+                      /* The card node, or -1: 0 would be read as a DRM file
+                       * and VK_KHR_display's calls fail on it. */
+                      pdev->master_fd,
 #endif
                       NULL, // Not relevant for metal
                       &wsi_options);
    if (result != VK_SUCCESS)
       return result;
+
+#if KK_PVG
+   /* The emulated binary semaphores say they export a sync file, but they
+    * wait on the CPU and hand out -1, and take in none. Mesa's window system
+    * would then move fences through the dma-buf, and fail to take the one
+    * it exports from it at acquire. Without the bit it asks the driver for
+    * implicit sync on the memory, which the kernel driver does: a queued
+    * submit that writes the surface puts its fence there, and the flip waits
+    * for it. */
+   wsi->semaphore_export_handle_types &=
+      ~VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+   wsi->timeline_semaphore_export_handle_types &=
+      ~VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+#endif
 
    wsi->metal.bind_drawable_to_vkimage = kk_bind_drawable_to_vkimage;
    wsi->metal.encode_drawable_present = kk_encode_drawable_present;
