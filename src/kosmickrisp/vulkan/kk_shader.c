@@ -600,8 +600,7 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
                             (pdev->info.gpu_apple_family == 7 ||
                              pdev->info.gpu_apple_family == 8) &&
                             state->ms && state->ms->rasterization_samples > 1;
-      /* src/air has no barycentric coordinates yet, which the pass reads. */
-      if (!ms_bug_present && !KK_AIR)
+      if (!ms_bug_present)
          NIR_PASS(_, nir, msl_disable_triangle_merge);
    }
 

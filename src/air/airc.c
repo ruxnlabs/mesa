@@ -26,6 +26,9 @@
  *   --flip-y           a vertex function writes its position with y turned
  *                      over, from Vulkan's clip space to Metal's
  *   --nir              print the NIR that is translated, to stderr
+ *   --triangle-merge   a fragment function: KosmicKrisp's pass that keeps
+ *                      Metal from merging triangles, run on the lowered NIR
+ *                      as the driver runs it, for a test of the pass
  */
 
 #include <stdio.h>
@@ -34,6 +37,7 @@
 
 #include "air_spirv.h"
 #include "nir_to_air.h"
+#include "nir_to_msl.h"
 
 static int
 write_file(const char *path, const void *data, size_t size)
@@ -84,7 +88,7 @@ main(int argc, char **argv)
    struct air_options options = {0};
    struct air_slot slots[AIR_MAX_BINDINGS];
    struct air_shader_info wrapped = {0};
-   bool print_nir = false;
+   bool print_nir = false, triangle_merge = false;
 
    options.slots = slots;
    for (int i = 1; i < argc; i++) {
@@ -124,6 +128,8 @@ main(int argc, char **argv)
          slot->set = atoi(argv[++i]);
          slot->binding = atoi(argv[++i]);
          slot->slot = atoi(argv[++i]);
+      } else if (!strcmp(a, "--triangle-merge")) {
+         triangle_merge = true;
       } else if (!strcmp(a, "--flip-y")) {
          options.flip_y = true;
       } else if (!strcmp(a, "--nir")) {
@@ -192,6 +198,8 @@ main(int argc, char **argv)
    int status = 0;
 
    bool ok = air_lower_nir(nir, &options, &info, &error);
+   if (ok && triangle_merge && nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, msl_disable_triangle_merge);
    if (print_nir)
       nir_print_shader(nir, stderr);
    if (ok)
