@@ -9,7 +9,7 @@
 # Neither needs LLVM.
 libair_ir = static_library(
   'air_ir',
-  files('air_ir.c'),
+  files('air_ir.c', 'air_bitcode.c'),
   include_directories : [inc_include, inc_src],
   dependencies : [idep_mesautil],
   gnu_symbol_visibility : 'hidden',
@@ -21,8 +21,17 @@ idep_air_ir = declare_dependency(
   dependencies : [idep_mesautil],
 )
 
-# Who writes the bitcode: our own writer, or LLVM through air_llvm.c, so
-# that the two can be held against each other.
+# A module with every part of the form, checked and written.
+air_ir_test = executable(
+  'air_ir_test',
+  files('air_ir_test.c'),
+  include_directories : [inc_include, inc_src],
+  dependencies : [idep_air_ir],
+)
+test('air_ir', air_ir_test, suite : ['air'])
+
+# Who writes the bitcode: our own writer (in libair_ir), or LLVM through
+# air_llvm.c, so that the two can be held against each other.
 air_writer = get_option('air-writer')
 air_files = files(
   'air_metallib.c',
@@ -37,8 +46,6 @@ if air_writer == 'llvm'
   endif
   air_files += files('air_llvm.c')
   air_deps += dep_llvm
-else
-  air_files += files('air_bitcode.c')
 endif
 
 libair = static_library(
@@ -97,5 +104,17 @@ if host_machine.system() == 'darwin'
     c_args : [no_override_init_args],
     dependencies : [idep_nir, idep_vtn, idep_mesautil],
     gnu_symbol_visibility : 'hidden',
+  )
+endif
+
+# The writer of bitcode held against LLVM's, for development on a Mac: the
+# module LLVM's path builds, made again in our form and written by ours. The
+# only one of the writer's files that links LLVM.
+if host_machine.system() == 'darwin' and dep_llvm.found()
+  executable(
+    'air_from_llvm',
+    files('air_from_llvm.c'),
+    include_directories : [inc_include, inc_src],
+    dependencies : [idep_air, idep_air_ir, dep_llvm],
   )
 endif
