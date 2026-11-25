@@ -16,6 +16,8 @@ The translator builds the module in a small form of our own, `air_ir.h`, and `ai
 
 The writer writes every vector of floats element by element, as older LLVMs did, which Metal reads right. A current LLVM writes a vector of equal floats in a newer form that Metal reads as another value without a word. Until 2026-11-25 a build option, `-Dair-writer=llvm`, had LLVM write the same module, to hold the two writers against each other; for every shader of the set they gave the same text. It is in git's history.
 
+**Typed pointers.** The module is written with typed pointers, as LLVM had them before opaque pointers and as Apple's public compiler writes them: `air_typed.c` makes the translator's module of opaque pointers one of typed pointers before it is written, each pointer to i8 unless it is a texture or a sampler, with a bitcast wherever a use wants another pointee. Textures are pointers to named structs, `%struct._texture_2d_t addrspace(1)*` and their kin, samplers `%struct._sampler_t addrspace(2)*`. Metal's compiler takes a module with any opaque pointer type as one of opaque pointers, and in that it does not find a texture or a sampler read from memory, as a Vulkan driver's are by handle: it reads zeros, without a word. The writer refuses a module of typed pointers that still has an opaque one or whose pointers do not agree.
+
 The form's builder folds nothing. The translator folds constants where LLVM's builder did and it is plain: casts that keep the bits, a vector's elements, integer arithmetic. What else LLVM would have folded stays an instruction with constant operands, which Metal's compiler folds on the host.
 
 NIR folds constants with the C compiler's arithmetic, and a C compiler that fuses a multiplication and an addition gives other bits in a few places (clang does by default, GCC building Mesa as ISO C does not). For a guest's libraries to be byte for byte those of a Mac's build, both are built with `CFLAGS=-ffp-contract=off`.
@@ -44,10 +46,12 @@ The position is written as the shader computes it. Vulkan's clip space has y dow
 | `nir_to_air.c` | the translator, from NIR to the form |
 | `air_ir.h`, `air_ir.c` | the form of a module, and its builder and check |
 | `air_bitcode.c` | the writer of bitcode |
+| `air_typed.c` | the module made one of typed pointers, and its check |
 | `air_metallib.c` | the library file, and a SHA-256 |
 | `airc.c` | the command line |
 | `air_oracle.c` | for development on a Mac: Metal source for a SPIR-V shader through KosmicKrisp's `nir_to_msl`, to hold Apple's compiler's output for it against ours |
 | `air_ir_test.c` | the writer's test: a module with every part of the form |
+| `air_handle_test.c` | a kernel that reads a texture by its handle in memory, opaque and typed, for `texhandle.m` |
 
 ## What is there
 

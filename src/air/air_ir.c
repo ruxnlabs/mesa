@@ -144,6 +144,28 @@ air_type_array(struct air_module *m, struct air_type *element, unsigned count)
 }
 
 struct air_type *
+air_type_typed_pointer(struct air_module *m, struct air_type *pointee,
+                       unsigned address_space)
+{
+   return find_type(m, AIR_TYPE_POINTER, address_space, pointee, NULL, false,
+                    false);
+}
+
+struct air_type *
+air_type_opaque_struct(struct air_module *m, const char *name)
+{
+   list_for_each_entry(struct air_type, type, &m->types, link) {
+      if (type->kind == AIR_TYPE_OPAQUE_STRUCT && !strcmp(type->name, name))
+         return type;
+   }
+   struct air_type *type = rzalloc(m, struct air_type);
+   type->kind = AIR_TYPE_OPAQUE_STRUCT;
+   type->name = ralloc_strdup(m, name);
+   list_addtail(&type->link, &m->types);
+   return type;
+}
+
+struct air_type *
 air_type_struct(struct air_module *m, struct air_type *const *members,
                 unsigned count, bool packed)
 {

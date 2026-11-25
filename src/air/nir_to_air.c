@@ -354,6 +354,37 @@ pointer_type(struct air_ctx *ctx, unsigned address_space)
    return air_type_pointer(ctx->m, address_space);
 }
 
+/* A texture's or a sampler's pointer, as the public compiler types it: to
+ * a named struct of its kind, %struct._texture_2d_t addrspace(1)* and
+ * %struct._sampler_t addrspace(2)*. The name comes from Metal's: texture2d
+ * gives _texture_2d_t, depthcube_array _depth_cube_array_t. Metal's
+ * compiler finds a texture or a sampler read from memory only so typed. */
+static struct air_type *
+object_type(struct air_ctx *ctx, const char *metal_name)
+{
+   char base[48], name[64];
+   size_t length = strcspn(metal_name, "<");
+   snprintf(base, sizeof(base), "%.*s", (int)MIN2(length, sizeof(base) - 1),
+            metal_name);
+   if (!strncmp(base, "sampler", 7))
+      return air_type_typed_pointer(
+         ctx->m, air_type_opaque_struct(ctx->m, "struct._sampler_t"),
+         AIR_AS_CONSTANT);
+   const char *prefix = !strncmp(base, "depth", 5) ? "depth" : "texture";
+   const char *rest = base + strlen(prefix);
+   if (*rest == '_')
+      rest++;
+   snprintf(name, sizeof(name), "struct._%s_%s_t", prefix, rest);
+   return air_type_typed_pointer(ctx->m, air_type_opaque_struct(ctx->m, name),
+                                 AIR_AS_DEVICE);
+}
+
+static struct air_type *
+sampler_type(struct air_ctx *ctx)
+{
+   return object_type(ctx, "sampler");
+}
+
 static struct air_type *
 type_for(struct air_ctx *ctx, nir_alu_type base_type, unsigned bit_size,
          unsigned components)
@@ -2012,6 +2043,10 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       data = 1;
       break;
    }
+   /* As the public compiler types them: pointers to the i32. */
+   pointer = air_build_cast(
+      &ctx->b, AIR_OP_BITCAST, pointer,
+      air_type_typed_pointer(ctx->m, ctx->i32, pointer->type->n));
    char name[64];
    snprintf(name, sizeof(name), "air.atomic.%s.%s.i32",
             local ? "local" : "global", op_name);
@@ -2020,10 +2055,13 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       nir_src desired = intr->src[data + 1];
       if (!ctx->expected)
          ctx->expected = entry_alloca(ctx, ctx->i32, 4);
-      air_build_store(&ctx->b, to_int(ctx, get_src(ctx, intr->src[data])), ctx->expected,
-                      4);
+      struct air_value *expected = air_build_cast(
+         &ctx->b, AIR_OP_BITCAST, ctx->expected,
+         air_type_typed_pointer(ctx->m, ctx->i32, 0));
+      air_build_store(&ctx->b, to_int(ctx, get_src(ctx, intr->src[data])),
+                      expected, 4);
       struct air_value *args[] = {
-         pointer,           ctx->expected,      to_int(ctx, get_src(ctx, desired)),
+         pointer,           expected,           to_int(ctx, get_src(ctx, desired)),
          const_i32(ctx, 0), const_i32(ctx, 0),  const_i32(ctx, local ? 1 : 2),
          const_i32(ctx, 0), const_bool(ctx, false),
       };
@@ -2144,12 +2182,30 @@ buffer_address(struct air_ctx *ctx, unsigned slot)
 }
 
 /* load_texture_handle_kk and load_depth_texture_kk: the texture whose
- * handle lies at an address, *(constant texture2d<...> *)address. */
+ * handle lies at an address, *(constant texture2d<...> *)address, which
+ * the public compiler writes as a load of the 64-bit handle and an
+ * inttoptr of it to the texture's typed pointer. */
 static struct air_value *
-texture_from_memory(struct air_ctx *ctx, nir_src address)
+texture_from_memory(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 {
-   return air_build_load(&ctx->b, pointer_type(ctx, AIR_AS_DEVICE),
-                         address_pointer(ctx, address, true), 8);
+   static const char *const dims[] = {
+      [GLSL_SAMPLER_DIM_1D] = "1d",     [GLSL_SAMPLER_DIM_2D] = "2d",
+      [GLSL_SAMPLER_DIM_3D] = "3d",     [GLSL_SAMPLER_DIM_CUBE] = "cube",
+      [GLSL_SAMPLER_DIM_MS] = "2d_ms",  [GLSL_SAMPLER_DIM_BUF] = "buffer",
+      [GLSL_SAMPLER_DIM_RECT] = "2d",   [GLSL_SAMPLER_DIM_EXTERNAL] = "2d",
+      [GLSL_SAMPLER_DIM_SUBPASS] = "2d", [GLSL_SAMPLER_DIM_SUBPASS_MS] = "2d_ms",
+   };
+   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   char name[48];
+   snprintf(name, sizeof(name), "%s%s%s",
+            intr->intrinsic == nir_intrinsic_load_depth_texture_kk ? "depth"
+                                                                   : "texture",
+            dim < ARRAY_SIZE(dims) && dims[dim] ? dims[dim] : "2d",
+            nir_intrinsic_image_array(intr) ? "_array" : "");
+   struct air_value *handle = air_build_load(
+      &ctx->b, ctx->i64, address_pointer(ctx, intr->src[0], true), 8);
+   return air_build_cast(&ctx->b, AIR_OP_INTTOPTR, handle,
+                         object_type(ctx, name));
 }
 
 /* load_sampler_handle_kk: element `index` of the sampler table, the buffer
@@ -2160,7 +2216,7 @@ sampler_from_table(struct air_ctx *ctx, nir_src index)
    int entry = buffer_at_slot(ctx, 1);
    if (entry < 0) {
       fail(ctx, "a sampler with no sampler table bound");
-      return air_const_undef(pointer_type(ctx, AIR_AS_CONSTANT));
+      return air_const_undef(sampler_type(ctx));
    }
    struct air_value *element = to_int(ctx, get_src(ctx, index));
    if (bit_size_of(element) != 64)
@@ -2169,8 +2225,7 @@ sampler_from_table(struct air_ctx *ctx, nir_src index)
       build_binop(ctx, AIR_OP_MUL, element, air_const_int(ctx->i64, 8));
    struct air_value *place =
       gep_bytes(ctx, arg(ctx, ctx->binding_arg[entry]), offset);
-   return air_build_load(&ctx->b, pointer_type(ctx, AIR_AS_CONSTANT), place,
-                         8);
+   return air_build_load(&ctx->b, sampler_type(ctx), place, 8);
 }
 
 static void emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr);
@@ -2221,7 +2276,7 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       break;
    case nir_intrinsic_load_texture_handle_kk:
    case nir_intrinsic_load_depth_texture_kk:
-      *def = texture_from_memory(ctx, intr->src[0]);
+      *def = texture_from_memory(ctx, intr);
       break;
    case nir_intrinsic_load_sampler_handle_kk:
       *def = sampler_from_table(ctx, intr->src[0]);
@@ -2468,8 +2523,8 @@ tex_object(struct air_ctx *ctx, unsigned entry, struct air_value *element)
    if (binding->count == 1)
       return argument;
 
-   struct air_type *pointer = pointer_type(
-      ctx, binding->kind == AIR_BINDING_TEXTURE ? AIR_AS_DEVICE : AIR_AS_CONSTANT);
+   struct air_type *pointer = object_type(
+      ctx, binding->kind == AIR_BINDING_TEXTURE ? binding->type_name : "sampler");
    struct air_value *indices[] = {
       const_i32(ctx, 0),
       element ? to_int(ctx, element) : const_i32(ctx, 0),
@@ -2495,8 +2550,7 @@ push(struct call_args *args, struct air_value *value)
 static struct air_value *
 read_sampler(struct air_ctx *ctx)
 {
-   return air_call(ctx, "air.get_read_sampler",
-                   pointer_type(ctx, AIR_AS_CONSTANT), NULL, 0);
+   return air_call(ctx, "air.get_read_sampler", sampler_type(ctx), NULL, 0);
 }
 
 /* A vector of numbers of 32 bits, put together from calls; components that
@@ -3253,8 +3307,8 @@ block_type(nir_shader *nir, const struct air_binding *binding)
 static struct air_type *
 binding_array_type(struct air_ctx *ctx, const struct air_binding *binding)
 {
-   struct air_type *pointer = pointer_type(
-      ctx, binding->kind == AIR_BINDING_TEXTURE ? AIR_AS_DEVICE : AIR_AS_CONSTANT);
+   struct air_type *pointer = object_type(
+      ctx, binding->kind == AIR_BINDING_TEXTURE ? binding->type_name : "sampler");
    return air_type_array(ctx->m, pointer, binding->count);
 }
 
@@ -3318,7 +3372,7 @@ add_bindings(struct air_ctx *ctx)
                           ? "air.read_write"
                           : "air.sample");
          md_add_type_and_name(ctx, &md, type_name, binding->name);
-         type = pointer_type(ctx, AIR_AS_DEVICE);
+         type = object_type(ctx, binding->type_name);
          break;
       default:
          md_add_string(ctx, &md, "air.sampler");
@@ -3326,13 +3380,15 @@ add_bindings(struct air_ctx *ctx)
          md_add_i32(ctx, &md, binding->slot);
          md_add_i32(ctx, &md, binding->count);
          md_add_type_and_name(ctx, &md, type_name, binding->name);
-         type = pointer_type(ctx, AIR_AS_CONSTANT);
+         type = sampler_type(ctx);
          break;
       }
       /* An array is a pointer, in no address space of the dialect's, to
-       * the array of the textures' or samplers' pointers. */
+       * the array of the textures' or samplers' pointers, the type its
+       * byval attribute names. */
       if (binding->count > 1)
-         type = pointer_type(ctx, 0);
+         type = air_type_typed_pointer(ctx->m, binding_array_type(ctx, binding),
+                                       0);
       ctx->binding_arg[i] = add_arg(ctx, type, &md);
    }
 }
@@ -3665,6 +3721,12 @@ static bool
 write_module(struct air_module *m, void **bitcode, size_t *size, char **error)
 {
    char *complaint = NULL;
+   if (!air_module_type_pointers(m, &complaint)) {
+      if (asprintf(error, "the pointers are not typed: %s", complaint) < 0)
+         *error = NULL;
+      free(complaint);
+      return false;
+   }
    if (!air_module_check(m, &complaint)) {
       if (asprintf(error, "the module is not whole: %s", complaint) < 0)
          *error = NULL;

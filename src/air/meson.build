@@ -9,7 +9,7 @@
 # Neither needs LLVM.
 libair_ir = static_library(
   'air_ir',
-  files('air_ir.c', 'air_bitcode.c'),
+  files('air_ir.c', 'air_bitcode.c', 'air_typed.c'),
   include_directories : [inc_include, inc_src],
   dependencies : [idep_mesautil],
   gnu_symbol_visibility : 'hidden',
@@ -29,6 +29,15 @@ air_ir_test = executable(
   dependencies : [idep_air_ir],
 )
 test('air_ir', air_ir_test, suite : ['air'])
+
+# A texture read by its handle in memory, written in four ways, for
+# tools/pvg-shader/texhandle.m.
+executable(
+  'air_handle_test',
+  files('air_handle_test.c'),
+  include_directories : [inc_include, inc_src],
+  dependencies : [idep_air_ir],
+)
 
 air_files = files(
   'air_metallib.c',
