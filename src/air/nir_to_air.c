@@ -1433,6 +1433,14 @@ emit_store_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    unsigned mask = nir_intrinsic_write_mask(intr);
    struct air_value *value = get_src(ctx, intr->src[0]);
 
+   /* The clip distances are one array, four to a slot. */
+   if (ctx->nir->info.stage == MESA_SHADER_VERTEX &&
+       (location == VARYING_SLOT_CLIP_DIST0 ||
+        location == VARYING_SLOT_CLIP_DIST1)) {
+      first += 4 * (location - VARYING_SLOT_CLIP_DIST0);
+      location = VARYING_SLOT_CLIP_DIST0;
+   }
+
    struct air_result *result = NULL;
    for (unsigned i = 0; i < ctx->num_results; i++) {
       if (ctx->results[i].location == location)
@@ -1440,6 +1448,19 @@ emit_store_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    }
    if (!result) {
       fail(ctx, "output %u, which no variable declares", location);
+      return;
+   }
+
+   if (result->type->kind == AIR_TYPE_ARRAY) {
+      value = to_float(ctx, value);
+      for (unsigned i = 0; i < intr->src[0].ssa->num_components; i++) {
+         if (!(mask & BITFIELD_BIT(i)) || first + i >= result->type->n)
+            continue;
+         uint8_t component = i;
+         struct air_value *part = swizzle(ctx, value, &component, 1);
+         result->value =
+            air_build_insert_value(&ctx->b, result->value, part, first + i);
+      }
       return;
    }
 
@@ -2901,6 +2922,26 @@ add_results(struct air_ctx *ctx)
          } else if (location == VARYING_SLOT_VIEWPORT) {
             slot->base_type = nir_type_uint;
             md_add_string(ctx, &md, "air.viewport_array_index");
+         } else if (location == VARYING_SLOT_CLIP_DIST0) {
+            /* One result, an array of floats, as the public compiler
+             * writes [[clip_distance]] (tools/pvg-shader/probes/t4.metal). */
+            unsigned count = ctx->nir->info.clip_distance_array_size;
+            if (ctx->nir->info.cull_distance_array_size) {
+               fail(ctx, "cull distances");
+               continue;
+            }
+            md_add_string(ctx, &md, "air.clip_distance");
+            md_add_string(ctx, &md, "air.clip_distance_array_size");
+            md_add_i32(ctx, &md, count);
+            slot->components = 1;
+            add_result(ctx, location, &md, NULL);
+            struct air_result *clip = &ctx->results[ctx->num_results - 1];
+            clip->type = air_type_array(ctx->m, ctx->f32, count);
+            clip->value = air_const_null(clip->type);
+            continue;
+         } else if (location == VARYING_SLOT_CLIP_DIST1) {
+            /* The rest of the clip distances' array. */
+            continue;
          } else if (location >= VARYING_SLOT_VAR0) {
             snprintf(user, sizeof(user), "user(locn%u)",
                      location - VARYING_SLOT_VAR0);
