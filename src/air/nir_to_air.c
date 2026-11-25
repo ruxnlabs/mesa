@@ -77,6 +77,10 @@ enum air_sysval {
    AIR_SYSVAL_THREADGROUP_POSITION_IN_GRID,
    AIR_SYSVAL_THREADGROUPS_PER_GRID,
    AIR_SYSVAL_THREAD_INDEX_IN_THREADGROUP,
+   /* A fragment's barycentric coordinates: at the centre, the centroid and
+    * the sample, each with and without perspective, in that order. */
+   AIR_SYSVAL_BARYCENTRIC,
+   AIR_SYSVAL_BARYCENTRIC_LAST = AIR_SYSVAL_BARYCENTRIC + 5,
    AIR_NUM_SYSVALS,
 };
 
@@ -117,7 +121,47 @@ static const struct {
    [AIR_SYSVAL_THREAD_INDEX_IN_THREADGROUP] =
       {"air.thread_index_in_threadgroup", "uint", "gl_LocalInvocationIndex",
        1},
+   [AIR_SYSVAL_BARYCENTRIC + 0] = {"air.barycentric_coord", "float3",
+                                   "gl_BaryCoord", 3},
+   [AIR_SYSVAL_BARYCENTRIC + 1] = {"air.barycentric_coord", "float3",
+                                   "gl_BaryCoordNoPersp", 3},
+   [AIR_SYSVAL_BARYCENTRIC + 2] = {"air.barycentric_coord", "float3",
+                                   "gl_BaryCoordCentroid", 3},
+   [AIR_SYSVAL_BARYCENTRIC + 3] = {"air.barycentric_coord", "float3",
+                                   "gl_BaryCoordNoPerspCentroid", 3},
+   [AIR_SYSVAL_BARYCENTRIC + 4] = {"air.barycentric_coord", "float3",
+                                   "gl_BaryCoordSample", 3},
+   [AIR_SYSVAL_BARYCENTRIC + 5] = {"air.barycentric_coord", "float3",
+                                   "gl_BaryCoordNoPerspSample", 3},
 };
+
+/* Which of the six barycentric arguments an intrinsic reads, or -1 for one
+ * Metal has no argument for: at a sample by its number, at an offset.
+ * Apple's compiler writes [[barycentric_coord]] as an argument of three
+ * floats with "air.barycentric_coord", then "air.center", "air.centroid" or
+ * "air.sample", then "air.perspective" or "air.no_perspective". */
+static int
+barycentric_sysval(const nir_intrinsic_instr *intr)
+{
+   unsigned where;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_barycentric_coord_pixel:
+      where = 0;
+      break;
+   case nir_intrinsic_load_barycentric_coord_centroid:
+      where = 1;
+      break;
+   case nir_intrinsic_load_barycentric_coord_sample:
+      where = 2;
+      break;
+   default:
+      return -1;
+   }
+   bool linear =
+      nir_intrinsic_interp_mode(intr) == INTERP_MODE_NOPERSPECTIVE;
+   return AIR_SYSVAL_BARYCENTRIC + where * 2 + linear;
+}
 
 struct air_result {
    /* VARYING_SLOT_* or FRAG_RESULT_*. */
@@ -1959,6 +2003,11 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_local_invocation_index:
       *def = sysval(ctx, AIR_SYSVAL_THREAD_INDEX_IN_THREADGROUP);
       break;
+   case nir_intrinsic_load_barycentric_coord_pixel:
+   case nir_intrinsic_load_barycentric_coord_centroid:
+   case nir_intrinsic_load_barycentric_coord_sample:
+      *def = sysval(ctx, barycentric_sysval(intr));
+      break;
 
    case nir_intrinsic_demote:
    case nir_intrinsic_terminate:
@@ -2710,9 +2759,9 @@ add_stage_inputs(struct air_ctx *ctx)
 
 /* Which of the function's extra arguments an intrinsic reads. */
 static void
-sysvals_of(nir_intrinsic_op op, bool need[AIR_NUM_SYSVALS])
+sysvals_of(const nir_intrinsic_instr *intr, bool need[AIR_NUM_SYSVALS])
 {
-   switch (op) {
+   switch (intr->intrinsic) {
    case nir_intrinsic_load_vertex_id:
       need[AIR_SYSVAL_VERTEX_ID] = true;
       break;
@@ -2767,6 +2816,11 @@ sysvals_of(nir_intrinsic_op op, bool need[AIR_NUM_SYSVALS])
    case nir_intrinsic_load_local_invocation_index:
       need[AIR_SYSVAL_THREAD_INDEX_IN_THREADGROUP] = true;
       break;
+   case nir_intrinsic_load_barycentric_coord_pixel:
+   case nir_intrinsic_load_barycentric_coord_centroid:
+   case nir_intrinsic_load_barycentric_coord_sample:
+      need[barycentric_sysval(intr)] = true;
+      break;
    default:
       break;
    }
@@ -2780,7 +2834,7 @@ add_system_values(struct air_ctx *ctx)
    nir_foreach_block(block, nir_shader_get_entrypoint(ctx->nir)) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_intrinsic)
-            sysvals_of(nir_instr_as_intrinsic(instr)->intrinsic, need);
+            sysvals_of(nir_instr_as_intrinsic(instr), need);
       }
    }
 
@@ -2796,6 +2850,15 @@ add_system_values(struct air_ctx *ctx)
          md_add_string(ctx, &md, "air.center");
          md_add_string(ctx, &md, "air.no_perspective");
          type = air_type_vector(ctx->m, ctx->f32, 4);
+      } else if (i >= AIR_SYSVAL_BARYCENTRIC &&
+                 i <= AIR_SYSVAL_BARYCENTRIC_LAST) {
+         static const char *const where[] = {"air.center", "air.centroid",
+                                             "air.sample"};
+         unsigned n = i - AIR_SYSVAL_BARYCENTRIC;
+         md_add_string(ctx, &md, where[n / 2]);
+         md_add_string(ctx, &md,
+                       n % 2 ? "air.no_perspective" : "air.perspective");
+         type = air_type_vector(ctx->m, ctx->f32, 3);
       } else if (i == AIR_SYSVAL_POINT_COORD) {
          type = air_type_vector(ctx->m, ctx->f32, 2);
       } else if (i == AIR_SYSVAL_FRONT_FACING) {

@@ -8,6 +8,8 @@ Built with `-Dtools=air`. `airc` is the command line:
 
 `llvm-dis` of `OUT.bc` prints the module as text, on a machine that has LLVM.
 
+`--triangle-merge` runs KosmicKrisp's `msl_disable_triangle_merge` on a fragment shader's lowered NIR, as the driver does for one that takes derivatives; `air_oracle --triangle-merge` runs it on the oracle's side. The two are for a test of the pass, `tools/pvg-shader/test-edge.sh` in the project that holds this compiler.
+
 ## Who writes the bitcode
 
 The translator builds the module in a small form of our own, `air_ir.h`, and `air_bitcode.c` writes that as LLVM's bitstream. No LLVM is linked, and `meson setup` wants none.
@@ -49,6 +51,6 @@ The position is written as the shader computes it. Vulkan's clip space has y dow
 
 ## What is there
 
-Vertex, fragment and compute functions. Branches and loops, integers and floats of 16 and 32 bits, the texture functions of every dimension with levels, offsets, gradients, comparisons and gathers, arrays of textures and samplers, storage images, constant and storage buffers, push constants, memory reached by a 64-bit address, discard, derivatives, the vertex's, instance's and thread's numbers, several colour outputs and the second source of a blend, clip distances, memory a thread group shares with its barriers, and atomics of 32 bits on storage buffers, on that memory and on plain 2D storage images.
+Vertex, fragment and compute functions. Branches and loops, integers and floats of 16 and 32 bits, the texture functions of every dimension with levels, offsets, gradients, comparisons and gathers, arrays of textures and samplers, storage images, constant and storage buffers, push constants, memory reached by a 64-bit address, discard, derivatives, a fragment's barycentric coordinates at the centre, the centroid or the sample, with or without perspective, the vertex's, instance's and thread's numbers, several colour outputs and the second source of a blend, clip distances, memory a thread group shares with its barriers, and atomics of 32 bits on storage buffers, on that memory and on plain 2D storage images.
 
-Not there: arrays of buffers, arrays of textures with no length, a storage buffer's length, a comparing exchange (it takes memory of the function's own, which the form has not), cull distances, input attachments, multiview, sample shading by `interpolateAt`, tessellation and geometry stages.
+Not there: arrays of buffers, arrays of textures with no length, a storage buffer's length, a comparing exchange (it takes memory of the function's own, which the form has not), cull distances, input attachments, multiview, sample shading by `interpolateAt` and barycentric coordinates at a sample by its number or at an offset, which Metal has no argument for, tessellation and geometry stages.

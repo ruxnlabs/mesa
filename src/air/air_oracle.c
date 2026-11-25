@@ -16,7 +16,10 @@
  * given in the order the shader names them. That is enough for the Metal
  * compiler to take the source. Nothing can run with it.
  *
- * Usage: air_oracle [--stage vert|frag|comp] [--entry NAME] [--nir] FILE.spv
+ * Usage: air_oracle [--stage vert|frag|comp] [--entry NAME] [--nir]
+ *                   [--triangle-merge] FILE.spv
+ * --triangle-merge runs the driver's msl_disable_triangle_merge on a
+ * fragment shader, where kk_shader.c runs it.
  */
 
 #include <errno.h>
@@ -242,7 +245,7 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
 
 /* kosmicomp's passes, with the driver's that the Metal source needs. */
 static void
-optimize(nir_shader *nir)
+optimize(nir_shader *nir, bool triangle_merge)
 {
    struct descriptors descriptors = {0};
 
@@ -299,6 +302,8 @@ optimize(nir_shader *nir)
       NIR_PASS(_, nir, msl_nir_vs_io_types);
    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       NIR_PASS(_, nir, msl_nir_fs_io_types);
+      if (triangle_merge)
+         NIR_PASS(_, nir, msl_disable_triangle_merge);
    }
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
@@ -311,11 +316,13 @@ int
 main(int argc, char **argv)
 {
    const char *file = NULL, *entry = "main", *stage_name = NULL;
-   bool print_nir = false;
+   bool print_nir = false, triangle_merge = false;
 
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--nir"))
          print_nir = true;
+      else if (!strcmp(argv[i], "--triangle-merge"))
+         triangle_merge = true;
       else if (!strcmp(argv[i], "--stage") && i + 1 < argc)
          stage_name = argv[++i];
       else if (!strcmp(argv[i], "--entry") && i + 1 < argc)
@@ -359,7 +366,7 @@ main(int argc, char **argv)
     * itself reads counts as a system value. */
    nir_shader_gather_info(shader, nir_shader_get_entrypoint(shader));
 
-   optimize(shader);
+   optimize(shader, triangle_merge);
    if (print_nir)
       nir_print_shader(shader, stderr);
 
