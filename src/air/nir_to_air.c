@@ -36,6 +36,7 @@
 
 #include "util/half_float.h"
 #include "util/ralloc.h"
+#include "util/u_math.h"
 #include "util/u_string.h"
 
 /* The data layout the public compiler writes for every module. */
@@ -48,6 +49,7 @@
 /* Address spaces of the dialect's pointers. */
 #define AIR_AS_DEVICE   1 /* textures, and buffers a shader may write */
 #define AIR_AS_CONSTANT 2 /* samplers and constant buffers */
+#define AIR_AS_THREADGROUP 3 /* memory a thread group shares */
 
 /* What the public compiler's module flags say a function may have. */
 #define AIR_MAX_BUFFERS            31
@@ -163,6 +165,9 @@ struct air_ctx {
       struct air_value *value;
    } *phis;
    unsigned num_phis;
+
+   /* Memory a thread group shares: one array of bytes, or NULL. */
+   struct air_global *shared;
 
    struct air_io_slot outputs[AIR_IO_SLOTS];
    struct air_result results[MAX_RESULTS];
@@ -1574,6 +1579,123 @@ address_pointer(struct air_ctx *ctx, nir_src address, bool constant)
    return air_build_cast(&ctx->b, AIR_OP_INTTOPTR, number, type);
 }
 
+/* A place in the memory a thread group shares: a byte offset and a base. */
+static struct air_value *
+shared_pointer(struct air_ctx *ctx, nir_src offset, unsigned base)
+{
+   if (!ctx->shared) {
+      fail(ctx, "memory a thread group shares, of no size");
+      return air_const_undef(pointer_type(ctx, AIR_AS_THREADGROUP));
+   }
+   struct air_value *at = to_int(ctx, get_src(ctx, offset));
+   if (base)
+      at = build_binop(ctx, AIR_OP_ADD, at, const_i32(ctx, base));
+   return gep_bytes(ctx, &ctx->shared->value, at);
+}
+
+/*
+ * Barriers and atomics, as the public compiler writes them for Metal's
+ * threadgroup_barrier and atomic_*_explicit with memory_order_relaxed
+ * (tools/pvg-shader/probes/t4.metal and SPIRV-Cross's source for the
+ * set's compute shaders):
+ *
+ *   air.wg.barrier(flags, 5, 1)       flags: 1 device, 2 threadgroup,
+ *   air.atomic.fence(flags, 5, 1)     4 texture, or'ed
+ *   air.atomic.global.OP.T(pointer, value, 0, 2, 0, false)
+ *   air.atomic.local.OP.T(pointer, value, 0, 1, 0, false)
+ *
+ * with OP add.u, min.s, max.u, and.u, xchg and so on, and T i32. A
+ * comparing exchange takes the expected value through a pointer to memory
+ * of the function's own, which the form has not.
+ */
+
+static void
+emit_barrier(struct air_ctx *ctx, nir_intrinsic_instr *intr)
+{
+   nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+   unsigned flags = 0;
+   if (modes & (nir_var_mem_ssbo | nir_var_mem_global))
+      flags |= 1;
+   if (modes & nir_var_mem_shared)
+      flags |= 2;
+   if (modes & nir_var_image)
+      flags |= 4;
+   if (nir_intrinsic_memory_scope(intr) == SCOPE_NONE)
+      flags = 0;
+
+   const char *name;
+   if (nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP)
+      name = "air.wg.barrier";
+   else if (flags)
+      name = "air.atomic.fence";
+   else
+      return;
+   struct air_value *args[] = {const_i32(ctx, flags), const_i32(ctx, 5),
+                               const_i32(ctx, 1)};
+   air_call(ctx, name, air_type_void(ctx->m), args, 3);
+}
+
+static void
+emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
+{
+   static const struct {
+      nir_atomic_op op;
+      const char *name;
+   } ops[] = {
+      {nir_atomic_op_iadd, "add.u"}, {nir_atomic_op_imin, "min.s"},
+      {nir_atomic_op_umin, "min.u"}, {nir_atomic_op_imax, "max.s"},
+      {nir_atomic_op_umax, "max.u"}, {nir_atomic_op_iand, "and.u"},
+      {nir_atomic_op_ior, "or.u"},   {nir_atomic_op_ixor, "xor.u"},
+      {nir_atomic_op_xchg, "xchg"},
+   };
+   nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   const char *op_name = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(ops); i++) {
+      if (ops[i].op == op)
+         op_name = ops[i].name;
+   }
+   if (!op_name) {
+      fail(ctx, "the atomic operation %u", op);
+      return;
+   }
+   if (intr->def.bit_size != 32 || intr->def.num_components != 1) {
+      fail(ctx, "an atomic operation on %u bits", intr->def.bit_size);
+      return;
+   }
+
+   struct air_value *pointer;
+   nir_src data;
+   bool local = false;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ssbo_atomic:
+      if (!nir_src_is_const(intr->src[0])) {
+         fail(ctx, "a buffer chosen by a variable");
+         return;
+      }
+      pointer = buffer_pointer(ctx, nir_src_as_uint(intr->src[0]),
+                               get_src(ctx, intr->src[1]));
+      data = intr->src[2];
+      break;
+   case nir_intrinsic_shared_atomic:
+      pointer = shared_pointer(ctx, intr->src[0], nir_intrinsic_base(intr));
+      data = intr->src[1];
+      local = true;
+      break;
+   default:
+      pointer = address_pointer(ctx, intr->src[0], false);
+      data = intr->src[1];
+      break;
+   }
+   char name[64];
+   snprintf(name, sizeof(name), "air.atomic.%s.%s.i32",
+            local ? "local" : "global", op_name);
+   struct air_value *args[] = {
+      pointer,           to_int(ctx, get_src(ctx, data)), const_i32(ctx, 0),
+      const_i32(ctx, local ? 1 : 2), const_i32(ctx, 0),  const_bool(ctx, false),
+   };
+   ctx->defs[intr->def.index] = air_call(ctx, name, ctx->i32, args, 6);
+}
+
 static void
 emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 {
@@ -1581,6 +1703,8 @@ emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 
    if (intr->intrinsic == nir_intrinsic_store_global) {
       pointer = address_pointer(ctx, intr->src[1], false);
+   } else if (intr->intrinsic == nir_intrinsic_store_shared) {
+      pointer = shared_pointer(ctx, intr->src[1], nir_intrinsic_base(intr));
    } else {
       if (!nir_src_is_const(intr->src[1])) {
          fail(ctx, "a buffer chosen by a variable");
@@ -1678,6 +1802,7 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_image_load:
    case nir_intrinsic_image_store:
    case nir_intrinsic_image_size:
+   case nir_intrinsic_image_atomic:
       emit_image(ctx, intr);
       break;
 
@@ -1756,6 +1881,30 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_ddy_coarse:
    case nir_intrinsic_ddy_fine:
       emit_derivative(ctx, intr, "dfdy");
+      break;
+
+   case nir_intrinsic_load_shared:
+      *def = load_value(ctx, &intr->def,
+                        shared_pointer(ctx, intr->src[0],
+                                       nir_intrinsic_base(intr)),
+                        nir_intrinsic_align(intr));
+      break;
+   case nir_intrinsic_store_shared:
+      emit_store_ssbo(ctx, intr);
+      break;
+   case nir_intrinsic_barrier:
+      emit_barrier(ctx, intr);
+      break;
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_global_atomic:
+      emit_atomic(ctx, intr);
+      break;
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_shared_atomic_swap:
+   case nir_intrinsic_global_atomic_swap:
+      fail(ctx, "a comparing exchange, which takes memory of the function's "
+                "own that the form has not");
       break;
 
    default:
@@ -2173,8 +2322,59 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
  *   air.write_texture_DIM.T(texture, where, [face], [layer], value, level,
  *                           access)
  *
- * with access 1 for a texture that is read, 2 written, 3 both.
+ * with access 1 for a texture that is read, 2 written, 3 both. And for a
+ * plain 2D texture (tools/pvg-shader/probes/t4.metal):
+ *
+ *   air.atomic_fetch_OP_explicit_texture_2d.T(texture, where, <2 x i32> 0,
+ *                                             value, 0, access)
+ *   air.atomic_exchange_explicit_texture_2d.T(the same)
+ *
+ * with OP add, min, max, and, or, xor, the value in every component of a
+ * vector of four, and the old value in the first component of what it
+ * returns. What the zeroes after the place say is not known; they are
+ * written as the public compiler writes them.
  */
+
+static void
+emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
+                  struct air_value *texture, struct air_value *access,
+                  const char *dim, bool is_signed)
+{
+   static const struct {
+      nir_atomic_op op;
+      const char *name;
+   } ops[] = {
+      {nir_atomic_op_iadd, "fetch_add"}, {nir_atomic_op_imin, "fetch_min"},
+      {nir_atomic_op_umin, "fetch_min"}, {nir_atomic_op_imax, "fetch_max"},
+      {nir_atomic_op_umax, "fetch_max"}, {nir_atomic_op_iand, "fetch_and"},
+      {nir_atomic_op_ior, "fetch_or"},   {nir_atomic_op_ixor, "fetch_xor"},
+      {nir_atomic_op_xchg, "exchange"},
+   };
+   const char *op_name = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(ops); i++) {
+      if (ops[i].op == nir_intrinsic_atomic_op(intr))
+         op_name = ops[i].name;
+   }
+   if (!op_name || strcmp(dim, "2d") || intr->def.bit_size != 32) {
+      fail(ctx, "an atomic operation %u on a storage image of kind %s",
+           nir_intrinsic_atomic_op(intr), dim);
+      return;
+   }
+   static const uint8_t first[] = {0, 1};
+   struct air_value *coord = to_int(ctx, get_src(ctx, intr->src[1]));
+   struct air_value *where = swizzle(ctx, coord, first, 2);
+   struct air_value *value = splat(ctx, to_int(ctx, get_src(ctx, intr->src[3])), 4);
+   struct air_value *args[] = {
+      texture, where, air_const_null(where->type), value, const_i32(ctx, 0),
+      access,
+   };
+   char name[96];
+   snprintf(name, sizeof(name), "air.atomic_%s_explicit_texture_%s.%c.v4i32",
+            op_name, dim, is_signed ? 's' : 'u');
+   struct air_value *old = air_call(
+      ctx, name, air_type_vector(ctx->m, ctx->i32, 4), args, ARRAY_SIZE(args));
+   ctx->defs[intr->def.index] = build_extract_element(ctx, old, 0);
+}
 
 static void
 emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
@@ -2222,6 +2422,12 @@ emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    static const uint8_t first[] = {0, 1, 2, 3};
    struct call_args args = {0};
    char name[96];
+
+   if (intr->intrinsic == nir_intrinsic_image_atomic) {
+      emit_image_atomic(ctx, intr, texture, access, dim,
+                        strstr(binding->type_name, "<int") != NULL);
+      return;
+   }
 
    if (intr->intrinsic == nir_intrinsic_image_size) {
       static const char *sizes[] = {"width", "height", "depth"};
@@ -3021,6 +3227,18 @@ nir_to_air(nir_shader *nir, const struct air_options *options,
    struct air_type *type =
       air_type_function(ctx.m, returns, ctx.arg_types, ctx.num_args, false);
    ctx.fn = air_add_function(ctx.m, info->function, type);
+   if (nir->info.shared_size) {
+      /* As the public compiler has a threadgroup array: internal, of no
+       * value at the start, in the threadgroup's address space. */
+      ctx.shared = air_add_global(
+         ctx.m, "air_threadgroup_memory",
+         air_type_array(ctx.m, ctx.i8, align(nir->info.shared_size, 16)),
+         AIR_AS_THREADGROUP);
+      ctx.shared->initializer = air_const_undef(ctx.shared->value_type);
+      ctx.shared->linkage = AIR_LINKAGE_INTERNAL;
+      ctx.shared->unnamed_addr = true;
+      ctx.shared->align = 16;
+   }
    for (unsigned i = 0; i < info->num_bindings; i++) {
       if (info->bindings[i].count > 1) {
          struct air_attr byval = {
