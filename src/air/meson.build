@@ -21,6 +21,15 @@ idep_air_ir = declare_dependency(
   dependencies : [idep_mesautil],
 )
 
+# A module with every part of the form, checked and written.
+air_ir_test = executable(
+  'air_ir_test',
+  files('air_ir_test.c'),
+  include_directories : [inc_include, inc_src],
+  dependencies : [idep_air_ir],
+)
+test('air_ir', air_ir_test, suite : ['air'])
+
 if not dep_llvm.found()
   error('The tool air needs LLVM: -Dllvm=enabled')
 endif
