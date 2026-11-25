@@ -1,0 +1,158 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef NIR_TO_AIR_H
+#define NIR_TO_AIR_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "nir.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * NIR to "AIR": the LLVM bitcode a Metal library holds for one function.
+ *
+ * A shader's resources are plain arguments of the function, each with a slot
+ * of its kind: buffer N is what setVertexBuffer:offset:atIndex: N or its
+ * fragment or compute twin binds, texture N and sampler N likewise. Nothing
+ * here asks Metal for reflection: what the caller has to bind, and where, is
+ * in struct air_shader_info.
+ */
+
+#define AIR_MAX_BINDINGS 96
+#define AIR_MAX_IO       32
+
+enum air_binding_kind {
+   AIR_BINDING_BUFFER,
+   AIR_BINDING_TEXTURE,
+   AIR_BINDING_SAMPLER,
+};
+
+/* One argument of the function that the caller binds. A combined image and
+ * sampler of Vulkan's gives two: a texture and a sampler with the same set
+ * and binding. */
+struct air_binding {
+   enum air_binding_kind kind;
+   /* Vulkan's names for it. */
+   uint32_t set;
+   uint32_t binding;
+   /* Metal's index among its kind, for this stage. */
+   uint32_t slot;
+   /* A buffer: how many bytes the shader may read, and whether it writes. */
+   uint32_t size;
+   bool written;
+   /* A texture: its type as Metal's source would name it. */
+   char type_name[48];
+   char name[48];
+};
+
+/* A vertex input or a fragment output. */
+struct air_io {
+   /* Vulkan's location. */
+   uint32_t location;
+   /* A vertex input: the attribute's index in Metal's vertex descriptor.
+    * A fragment output: the colour attachment's index. */
+   uint32_t index;
+   uint8_t components;
+   /* nir_type_float, nir_type_int or nir_type_uint. */
+   nir_alu_type base_type;
+   /* The type as Metal's public MTLDataType numbers it: 3 to 6 for float to
+    * float4, 29 to 32 for int, 33 to 36 for uint. */
+   uint8_t data_type;
+   /* A vertex input that the function declares and does not read. */
+   bool unused;
+   char name[48];
+};
+
+struct air_shader_info {
+   mesa_shader_stage stage;
+   char function[64];
+
+   struct air_binding bindings[AIR_MAX_BINDINGS];
+   unsigned num_bindings;
+
+   /* Vertex: the attributes the function reads. */
+   struct air_io inputs[AIR_MAX_IO];
+   unsigned num_inputs;
+
+   /* Fragment: the colour attachments the function writes. */
+   struct air_io outputs[AIR_MAX_IO];
+   unsigned num_outputs;
+
+   bool writes_depth;
+   bool writes_point_size;
+   bool uses_discard;
+
+   /* Compute: threads in a group. */
+   uint32_t local_size[3];
+};
+
+struct air_slot {
+   enum air_binding_kind kind;
+   uint32_t set;
+   uint32_t binding;
+   uint32_t slot;
+};
+
+struct air_options {
+   /* The function's name in the library. "main0" if NULL. */
+   const char *function;
+
+   /* The dialect's version and the Metal language's, as the public compiler
+    * writes them for the system the library is meant for. Zeroes mean 2.9
+    * and 4.1 for macOS 27.2, the only ones seen so far. */
+   uint8_t air_version[2];
+   uint8_t language_version[2];
+   uint8_t os_version[2];
+
+   /* Where each binding goes. One that is not listed gets the lowest free
+    * slot of its kind, in the order of set and binding. */
+   const struct air_slot *slots;
+   unsigned num_slots;
+
+   /* The first buffer slot given out to an unlisted buffer. A vertex
+    * function shares its buffer slots with the vertex buffers. */
+   uint32_t first_buffer_slot;
+};
+
+/* The NIR options the back end wants spirv_to_nir and the passes to see. */
+extern const nir_shader_compiler_options air_nir_options;
+
+/* Address formats for spirv_to_nir's options. */
+#define AIR_UBO_ADDR_FORMAT  nir_address_format_32bit_index_offset
+#define AIR_SSBO_ADDR_FORMAT nir_address_format_32bit_index_offset
+
+/* Lowers a shader as air_spirv_to_nir leaves it to what nir_to_air takes,
+ * and fills in what the caller has to know. Returns false, with a line in
+ * *error that the caller frees, where the shader uses what is not there yet. */
+bool air_lower_nir(nir_shader *nir, const struct air_options *options,
+                   struct air_shader_info *info, char **error);
+
+/* Translates. On success *bitcode is malloc'ed bitcode of *size bytes. If
+ * text is not NULL, *text gets the module as LLVM text, malloc'ed, also when
+ * the translation fails halfway. */
+bool nir_to_air(nir_shader *nir, const struct air_options *options,
+                const struct air_shader_info *info, void **bitcode,
+                size_t *size, char **text, char **error);
+
+/* A Metal library file with this one function in it. Returns malloc'ed
+ * bytes. */
+void *air_metallib(const struct air_options *options,
+                   const struct air_shader_info *info, const void *bitcode,
+                   size_t bitcode_size, size_t *size);
+
+/* Says what the caller has to bind, as JSON. Returns a malloc'ed string. */
+char *air_shader_info_json(const struct air_shader_info *info);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
