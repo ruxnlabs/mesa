@@ -50,7 +50,6 @@ const nir_shader_compiler_options air_nir_options = {
    .lower_fisnormal = true,
    .lower_bitfield_insert = true,
    .lower_bitfield_extract = true,
-   .lower_bitfield_reverse = true,
    .lower_uadd_sat = true,
    .lower_usub_sat = true,
    .lower_iadd_sat = true,
@@ -184,6 +183,7 @@ add_binding(struct lower_state *state, enum air_binding_kind kind,
    b->kind = kind;
    b->set = set;
    b->binding = binding;
+   b->count = 1;
    return b;
 }
 
@@ -198,9 +198,57 @@ find_block(nir_shader *nir, unsigned set, unsigned binding)
    return NULL;
 }
 
+/* Lists a block's members, structs and arrays of structs taken apart. */
+static void
+add_members(struct air_binding *binding, const struct glsl_type *type,
+            unsigned offset)
+{
+   if (binding->num_members == AIR_MAX_MEMBERS)
+      return;
+
+   if (glsl_type_is_struct_or_ifc(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); i++) {
+         int at = glsl_get_struct_field_offset(type, i);
+         if (at >= 0)
+            add_members(binding, glsl_get_struct_field(type, i), offset + at);
+      }
+      return;
+   }
+
+   const struct glsl_type *element = glsl_without_array(type);
+   if (glsl_type_is_array(type) &&
+       (glsl_type_is_struct_or_ifc(element) ||
+        glsl_type_is_array(glsl_get_array_element(type)))) {
+      unsigned stride = glsl_get_explicit_stride(type);
+      unsigned count = glsl_get_length(type);
+      for (unsigned i = 0; i < MIN2(MAX2(count, 1), 4); i++)
+         add_members(binding, glsl_get_array_element(type),
+                     offset + i * stride);
+      return;
+   }
+   if (!glsl_type_is_vector_or_scalar(element) && !glsl_type_is_matrix(element))
+      return;
+
+   struct air_member *member = &binding->members[binding->num_members++];
+   member->offset = offset;
+   member->base_type = base_type_of(element);
+   member->bit_size = glsl_get_bit_size(element);
+   member->columns = glsl_get_matrix_columns(element);
+   member->rows = glsl_get_vector_elements(element);
+   member->matrix_stride =
+      glsl_type_is_matrix(element) ? glsl_get_explicit_stride(element) : 0;
+   if (glsl_type_is_matrix(element) && !member->matrix_stride)
+      member->matrix_stride = member->rows == 3 ? 16 : 4 * member->rows;
+   if (glsl_type_is_array(type)) {
+      /* An array with no length is as long as the buffer bound. */
+      member->count = MAX2(glsl_get_length(type), 1);
+      member->stride = glsl_get_explicit_stride(type);
+   }
+}
+
 static void
 texture_type_name(char *out, size_t size, const struct glsl_type *type,
-                  bool shadow)
+                  bool shadow, const char *access)
 {
    const char *dim;
    bool array = glsl_sampler_type_is_array(type);
@@ -240,16 +288,30 @@ texture_type_name(char *out, size_t size, const struct glsl_type *type,
    }
 
    snprintf(out, size, "%s%s<%s, %s>", shadow ? "depth" : "texture", dim,
-            result, multisample ? "read" : "sample");
+            result, access ? access : multisample ? "read" : "sample");
 }
 
-/* The variable behind a deref of a texture or a sampler. */
+/* The variable behind a deref of a texture or a sampler: the variable
+ * itself, or one element of an array of them. */
 static nir_variable *
-tex_variable(struct lower_state *state, nir_def *def)
+tex_variable(struct lower_state *state, nir_def *def, nir_src **index)
 {
    nir_deref_instr *deref = nir_def_as_deref(def);
+   if (index)
+      *index = NULL;
+   if (deref->deref_type == nir_deref_type_array) {
+      nir_deref_instr *parent = nir_deref_instr_parent(deref);
+      if (parent->deref_type == nir_deref_type_var &&
+          glsl_type_is_array(parent->var->type) &&
+          !glsl_type_is_array(glsl_get_array_element(parent->var->type)) &&
+          glsl_get_length(parent->var->type) > 0) {
+         if (index)
+            *index = &deref->arr.index;
+         return parent->var;
+      }
+   }
    if (deref->deref_type != nir_deref_type_var) {
-      fail(state, "an array of textures or samplers");
+      fail(state, "an array of textures or samplers that is not a plain one");
       return NULL;
    }
    return deref->var;
@@ -263,7 +325,8 @@ gather_tex(nir_builder *b, nir_tex_instr *tex, void *data)
    int sampler = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
 
    if (texture >= 0) {
-      nir_variable *var = tex_variable(state, tex->src[texture].src.ssa);
+      nir_variable *var =
+         tex_variable(state, tex->src[texture].src.ssa, NULL);
       if (!var)
          return false;
       struct air_binding *binding =
@@ -272,17 +335,27 @@ gather_tex(nir_builder *b, nir_tex_instr *tex, void *data)
       if (!binding)
          return false;
       const struct glsl_type *type = glsl_without_array(var->type);
+      if (glsl_type_is_array(var->type))
+         binding->count = glsl_get_length(var->type);
+      if (tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS ||
+          tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
+         fail(state, "an input attachment");
+      if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+         fail(state, "a texel buffer");
       /* A texture read with a comparison is a depth texture in Metal, for
        * every read of it. */
-      bool shadow = tex->is_shadow || glsl_sampler_type_is_shadow(type) ||
+      bool shadow = tex->is_shadow ||
+                    (glsl_type_is_sampler(type) &&
+                     glsl_sampler_type_is_shadow(type)) ||
                     !strncmp(binding->type_name, "depth", 5);
       texture_type_name(binding->type_name, sizeof(binding->type_name), type,
-                        shadow);
+                        shadow, NULL);
       snprintf(binding->name, sizeof(binding->name), "%s",
                var->name ? var->name : "texture");
    }
    if (sampler >= 0) {
-      nir_variable *var = tex_variable(state, tex->src[sampler].src.ssa);
+      nir_variable *var =
+         tex_variable(state, tex->src[sampler].src.ssa, NULL);
       if (!var)
          return false;
       struct air_binding *binding =
@@ -290,6 +363,8 @@ gather_tex(nir_builder *b, nir_tex_instr *tex, void *data)
                      var->data.binding);
       if (!binding)
          return false;
+      if (glsl_type_is_array(var->type))
+         binding->count = glsl_get_length(var->type);
       snprintf(binding->type_name, sizeof(binding->type_name), "sampler");
       /* SPIRV-Cross's name for the sampler half of a combined one. */
       snprintf(binding->name, sizeof(binding->name), "%sSmplr",
@@ -317,12 +392,12 @@ gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          return false;
       entry->written =
          nir_intrinsic_desc_type(intr) == nir_descriptor_type_storage_buffer;
-      if (entry->written)
-         fail(state, "a storage buffer");
       nir_variable *var = find_block(b->shader, set, binding);
       if (var) {
          const struct glsl_type *type = glsl_without_array(var->type);
          entry->size = glsl_get_explicit_size(type, false);
+         if (!entry->num_members)
+            add_members(entry, type, 0);
          snprintf(entry->type_name, sizeof(entry->type_name), "%s",
                   glsl_get_type_name(type));
          snprintf(entry->name, sizeof(entry->name), "%s",
@@ -335,14 +410,38 @@ gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_store:
-   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_size: {
+      /* A storage image is a texture that is read or written in place,
+       * with no sampler. */
+      nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      if (deref->deref_type != nir_deref_type_var) {
+         fail(state, "an array of storage images");
+         return false;
+      }
+      nir_variable *var = deref->var;
+      struct air_binding *entry =
+         add_binding(state, AIR_BINDING_TEXTURE, var->data.descriptor_set,
+                     var->data.binding);
+      if (!entry)
+         return false;
+      const char *access = var->data.access & ACCESS_NON_WRITEABLE
+                              ? "read"
+                              : var->data.access & ACCESS_NON_READABLE
+                                   ? "write"
+                                   : "read_write";
+      texture_type_name(entry->type_name, sizeof(entry->type_name), var->type,
+                        false, access);
+      snprintf(entry->name, sizeof(entry->name), "%s",
+               var->name ? var->name : "image");
+      return false;
+   }
    case nir_intrinsic_image_deref_samples:
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
-      fail(state, "a storage image");
+      fail(state, "an atomic operation on a storage image");
       return false;
-   case nir_intrinsic_load_push_constant:
-      fail(state, "push constants");
+   case nir_intrinsic_get_ssbo_size:
+      fail(state, "a storage buffer whose length is asked for");
       return false;
    default:
       return false;
@@ -355,6 +454,8 @@ compare_bindings(const void *a, const void *b)
    const struct air_binding *x = a, *y = b;
    if (x->kind != y->kind)
       return (int)x->kind - (int)y->kind;
+   if (x->push_constants != y->push_constants)
+      return x->push_constants ? 1 : -1;
    if (x->set != y->set)
       return x->set < y->set ? -1 : 1;
    if (x->binding != y->binding)
@@ -378,9 +479,11 @@ assign_slots(struct lower_state *state, const struct air_options *options)
       for (unsigned j = 0; j < options->num_slots; j++) {
          const struct air_slot *s = &options->slots[j];
          if (s->kind == b->kind && s->set == b->set &&
-             s->binding == b->binding && s->slot < 128) {
+             s->binding == b->binding && !b->push_constants &&
+             s->slot + b->count <= 128) {
             b->slot = s->slot;
-            taken[b->kind][s->slot / 64] |= BITFIELD64_BIT(s->slot % 64);
+            for (unsigned k = s->slot; k < s->slot + b->count; k++)
+               taken[b->kind][k / 64] |= BITFIELD64_BIT(k % 64);
          }
       }
    }
@@ -394,15 +497,20 @@ assign_slots(struct lower_state *state, const struct air_options *options)
                                                         : 16;
       unsigned slot =
          b->kind == AIR_BINDING_BUFFER ? options->first_buffer_slot : 0;
-      while (slot < limit &&
-             (taken[b->kind][slot / 64] & BITFIELD64_BIT(slot % 64)))
-         slot++;
-      if (slot >= limit) {
+      for (; slot + b->count <= limit; slot++) {
+         bool is_free = true;
+         for (unsigned k = slot; k < slot + b->count; k++)
+            is_free &= !(taken[b->kind][k / 64] & BITFIELD64_BIT(k % 64));
+         if (is_free)
+            break;
+      }
+      if (slot + b->count > limit) {
          fail(state, "more bindings of a kind than Metal has slots");
          return;
       }
       b->slot = slot;
-      taken[b->kind][slot / 64] |= BITFIELD64_BIT(slot % 64);
+      for (unsigned k = slot; k < slot + b->count; k++)
+         taken[b->kind][k / 64] |= BITFIELD64_BIT(k % 64);
    }
 }
 
@@ -410,28 +518,56 @@ static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex, void *data)
 {
    struct lower_state *state = data;
-   nir_def *texture = nir_steal_tex_src(tex, nir_tex_src_texture_deref);
-   nir_def *sampler = nir_steal_tex_src(tex, nir_tex_src_sampler_deref);
+   int texture = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   int sampler = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   nir_src *index;
 
-   if (texture) {
-      nir_variable *var = nir_def_as_deref(texture)->var;
+   b->cursor = nir_before_instr(&tex->instr);
+
+   /* An element of an array stays behind as texture_offset or
+    * sampler_offset: which of the binding's slots is meant. */
+   if (texture >= 0) {
+      nir_variable *var =
+         tex_variable(state, tex->src[texture].src.ssa, &index);
+      nir_def *element = index ? index->ssa : NULL;
       tex->texture_index =
          find_binding(state->info, AIR_BINDING_TEXTURE,
                       var->data.descriptor_set, var->data.binding);
+      nir_tex_instr_remove_src(tex, texture);
+      if (element)
+         nir_tex_instr_add_src(tex, nir_tex_src_texture_offset, element);
    }
-   if (sampler) {
-      nir_variable *var = nir_def_as_deref(sampler)->var;
+   sampler = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (sampler >= 0) {
+      nir_variable *var =
+         tex_variable(state, tex->src[sampler].src.ssa, &index);
+      nir_def *element = index ? index->ssa : NULL;
       tex->sampler_index =
          find_binding(state->info, AIR_BINDING_SAMPLER,
                       var->data.descriptor_set, var->data.binding);
+      nir_tex_instr_remove_src(tex, sampler);
+      if (element)
+         nir_tex_instr_add_src(tex, nir_tex_src_sampler_offset, element);
    }
-   return texture || sampler;
+   return texture >= 0 || sampler >= 0;
 }
 
 static bool
 lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct lower_state *state = data;
+
+   if (intr->intrinsic == nir_intrinsic_image_deref_load ||
+       intr->intrinsic == nir_intrinsic_image_deref_store ||
+       intr->intrinsic == nir_intrinsic_image_deref_size) {
+      nir_variable *var = nir_src_as_deref(intr->src[0])->var;
+      int entry = find_binding(state->info, AIR_BINDING_TEXTURE,
+                               var->data.descriptor_set, var->data.binding);
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_rewrite_image_intrinsic(intr, nir_imm_int(b, entry),
+                                  nir_image_intrinsic_type_default);
+      return true;
+   }
 
    if (intr->intrinsic != nir_intrinsic_load_vulkan_descriptor)
       return false;
@@ -473,6 +609,9 @@ optimize(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_constant_folding);
       NIR_PASS(progress, nir, nir_opt_algebraic);
       NIR_PASS(progress, nir, nir_opt_undef);
+      NIR_PASS(progress, nir, nir_opt_if, 0);
+      NIR_PASS(progress, nir, nir_opt_loop);
+      NIR_PASS(progress, nir, nir_lower_pack);
    } while (progress);
 }
 
@@ -535,8 +674,13 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    *error = NULL;
 
    if (nir->info.stage != MESA_SHADER_VERTEX &&
-       nir->info.stage != MESA_SHADER_FRAGMENT) {
-      *error = strdup("a stage that is neither vertex nor fragment");
+       nir->info.stage != MESA_SHADER_FRAGMENT &&
+       nir->info.stage != MESA_SHADER_COMPUTE) {
+      *error = strdup("a stage that is not vertex, fragment or compute");
+      return false;
+   }
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared) {
+      *error = strdup("memory that a thread group shares");
       return false;
    }
 
@@ -544,9 +688,25 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
             nir_shader_get_entrypoint(nir), nir_var_shader_out);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_split_var_copies);
+   NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
+   NIR_PASS(_, nir, nir_split_array_vars, nir_var_function_temp);
    NIR_PASS(_, nir, nir_lower_var_copies);
+   NIR_PASS(_, nir, nir_lower_continue_constructs);
+   NIR_PASS(_, nir, nir_lower_frexp);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_lower_system_values);
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
+
+   /* A variable that is still in memory is an array indexed by something
+    * that is not a constant. Each such read and write becomes a choice
+    * among the elements, and then it is a value like the rest. */
+   NIR_PASS(_, nir, nir_split_array_vars,
+            nir_var_function_temp | nir_var_shader_in | nir_var_shader_out);
+   NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+            nir_var_function_temp | nir_var_shader_in | nir_var_shader_out,
+            UINT32_MAX);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
    const nir_lower_tex_options tex_options = {
       .lower_txp = ~0,
@@ -558,7 +718,7 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
 
    NIR_PASS(_, nir, nir_remove_dead_variables,
             nir_var_shader_in | nir_var_shader_out | nir_var_system_value |
-               nir_var_function_temp,
+               nir_var_function_temp | nir_var_mem_push_const,
             NULL);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    gather_interface(nir, info);
@@ -567,6 +727,19 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
     * where the instructions name a descriptor. */
    nir_shader_tex_pass(nir, gather_tex, nir_metadata_all, &state);
    nir_shader_intrinsics_pass(nir, gather_intrinsic, nir_metadata_all, &state);
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_push_const) {
+      struct air_binding *entry =
+         add_binding(&state, AIR_BINDING_BUFFER, UINT32_MAX, UINT32_MAX);
+      if (!entry)
+         break;
+      entry->push_constants = true;
+      entry->size = glsl_get_explicit_size(var->type, false);
+      add_members(entry, var->type, 0);
+      snprintf(entry->type_name, sizeof(entry->type_name), "%s",
+               glsl_get_type_name(var->type));
+      snprintf(entry->name, sizeof(entry->name), "%s",
+               var->name ? var->name : "push_constants");
+   }
    if (!state.error)
       assign_slots(&state, options);
    if (state.error) {
@@ -580,6 +753,8 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
             nir_address_format_32bit_index_offset);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
+            nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             type_size_vec4, (nir_lower_io_options)0);
 
@@ -617,14 +792,33 @@ air_shader_info_json(const struct air_shader_info *info)
    fprintf(f, " \"bindings\": [");
    for (unsigned i = 0; i < info->num_bindings; i++) {
       const struct air_binding *b = &info->bindings[i];
-      fprintf(f,
-              "%s\n  {\"kind\": \"%s\", \"set\": %u, \"binding\": %u, "
-              "\"slot\": %u, \"name\": \"%s\", \"type\": \"%s\"",
-              i ? "," : "", kinds[b->kind], b->set, b->binding, b->slot,
+      fprintf(f, "%s\n  {\"kind\": \"%s\", ", i ? "," : "", kinds[b->kind]);
+      if (!b->push_constants)
+         fprintf(f, "\"set\": %u, \"binding\": %u, ", b->set, b->binding);
+      fprintf(f, "\"slot\": %u, \"name\": \"%s\", \"type\": \"%s\"", b->slot,
               b->name, b->type_name);
-      if (b->kind == AIR_BINDING_BUFFER)
-         fprintf(f, ", \"size\": %u, \"written\": %s", b->size,
-                 b->written ? "true" : "false");
+      if (b->count != 1)
+         fprintf(f, ", \"count\": %u", b->count);
+      if (b->kind == AIR_BINDING_BUFFER) {
+         fprintf(f, ", \"size\": %u, \"written\": %s%s", b->size,
+                 b->written ? "true" : "false",
+                 b->push_constants ? ", \"push_constants\": true" : "");
+         fprintf(f, ",\n   \"members\": [");
+         for (unsigned m = 0; m < b->num_members; m++) {
+            const struct air_member *member = &b->members[m];
+            fprintf(f,
+                    "%s{\"offset\": %u, \"type\": \"%s\", \"bits\": %u, "
+                    "\"columns\": %u, \"rows\": %u, \"matrix_stride\": %u, "
+                    "\"count\": %u, \"stride\": %u}",
+                    m ? ",\n    " : "", member->offset,
+                    member->base_type == nir_type_bool
+                       ? "bool"
+                       : base_type_name(member->base_type),
+                    member->bit_size, member->columns, member->rows,
+                    member->matrix_stride, member->count, member->stride);
+         }
+         fprintf(f, "]");
+      }
       fprintf(f, "}");
    }
    fprintf(f, "%s],\n", info->num_bindings ? "\n " : "");

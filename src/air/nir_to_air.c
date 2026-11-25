@@ -25,6 +25,8 @@
 #include <llvm-c/BitWriter.h>
 #include <llvm-c/Core.h>
 
+#include <math.h>
+
 #include "util/u_string.h"
 
 /* The data layout the public compiler writes for every module. */
@@ -44,8 +46,69 @@
 #define AIR_MAX_READ_WRITE_TEXTURES 8
 #define AIR_MAX_SAMPLERS           16
 
-#define MAX_ARGS    (AIR_IO_SLOTS + AIR_MAX_BINDINGS + 16)
+#define MAX_ARGS    (AIR_IO_SLOTS + AIR_MAX_BINDINGS + 32)
 #define MAX_RESULTS 48
+
+/* What a function is told beside its inputs, each an argument with a word
+ * of its own in the metadata. */
+enum air_sysval {
+   AIR_SYSVAL_VERTEX_ID,
+   AIR_SYSVAL_INSTANCE_ID,
+   AIR_SYSVAL_BASE_VERTEX,
+   AIR_SYSVAL_BASE_INSTANCE,
+   AIR_SYSVAL_POSITION,
+   AIR_SYSVAL_FRONT_FACING,
+   AIR_SYSVAL_POINT_COORD,
+   AIR_SYSVAL_SAMPLE_ID,
+   AIR_SYSVAL_SAMPLE_MASK_IN,
+   AIR_SYSVAL_PRIMITIVE_ID,
+   AIR_SYSVAL_LAYER,
+   AIR_SYSVAL_THREAD_POSITION_IN_GRID,
+   AIR_SYSVAL_THREAD_POSITION_IN_THREADGROUP,
+   AIR_SYSVAL_THREADGROUP_POSITION_IN_GRID,
+   AIR_SYSVAL_THREADGROUPS_PER_GRID,
+   AIR_SYSVAL_THREAD_INDEX_IN_THREADGROUP,
+   AIR_NUM_SYSVALS,
+};
+
+static const struct {
+   const char *word;
+   const char *type_name;
+   const char *name;
+   uint8_t components;
+} air_sysvals[AIR_NUM_SYSVALS] = {
+   [AIR_SYSVAL_VERTEX_ID] = {"air.vertex_id", "uint", "gl_VertexIndex", 1},
+   [AIR_SYSVAL_INSTANCE_ID] = {"air.instance_id", "uint", "gl_InstanceIndex",
+                               1},
+   [AIR_SYSVAL_BASE_VERTEX] = {"air.base_vertex", "uint", "gl_BaseVertex", 1},
+   [AIR_SYSVAL_BASE_INSTANCE] = {"air.base_instance", "uint",
+                                 "gl_BaseInstance", 1},
+   [AIR_SYSVAL_POSITION] = {"air.position", "float4", "gl_FragCoord", 4},
+   [AIR_SYSVAL_FRONT_FACING] = {"air.front_facing", "bool", "gl_FrontFacing",
+                                1},
+   [AIR_SYSVAL_POINT_COORD] = {"air.point_coord", "float2", "gl_PointCoord",
+                               2},
+   [AIR_SYSVAL_SAMPLE_ID] = {"air.sample_id", "uint", "gl_SampleID", 1},
+   [AIR_SYSVAL_SAMPLE_MASK_IN] = {"air.sample_mask_in", "uint",
+                                  "gl_SampleMaskIn", 1},
+   [AIR_SYSVAL_PRIMITIVE_ID] = {"air.primitive_id", "uint", "gl_PrimitiveID",
+                                1},
+   [AIR_SYSVAL_LAYER] = {"air.render_target_array_index", "uint", "gl_Layer",
+                         1},
+   [AIR_SYSVAL_THREAD_POSITION_IN_GRID] = {"air.thread_position_in_grid",
+                                           "uint3", "gl_GlobalInvocationID",
+                                           3},
+   [AIR_SYSVAL_THREAD_POSITION_IN_THREADGROUP] =
+      {"air.thread_position_in_threadgroup", "uint3", "gl_LocalInvocationID",
+       3},
+   [AIR_SYSVAL_THREADGROUP_POSITION_IN_GRID] =
+      {"air.threadgroup_position_in_grid", "uint3", "gl_WorkGroupID", 3},
+   [AIR_SYSVAL_THREADGROUPS_PER_GRID] = {"air.threadgroups_per_grid", "uint3",
+                                         "gl_NumWorkGroups", 3},
+   [AIR_SYSVAL_THREAD_INDEX_IN_THREADGROUP] =
+      {"air.thread_index_in_threadgroup", "uint", "gl_LocalInvocationIndex",
+       1},
+};
 
 struct air_result {
    /* VARYING_SLOT_* or FRAG_RESULT_*. */
@@ -77,8 +140,21 @@ struct air_ctx {
    /* Which argument a stage input, a system value or a binding is. */
    int input_arg[AIR_IO_SLOTS];
    struct air_io_slot inputs[AIR_IO_SLOTS];
-   int sysval_arg[SYSTEM_VALUE_MAX];
+   int sysval_arg[AIR_NUM_SYSVALS];
    int binding_arg[AIR_MAX_BINDINGS];
+
+   /* A basic block for each of NIR's, by its index: where it starts and,
+    * as an instruction may split it, where it ends. */
+   LLVMBasicBlockRef *block_start;
+   LLVMBasicBlockRef *block_end;
+   nir_block *return_block;
+
+   /* The phis, whose sources are filled in when every block is written. */
+   struct {
+      nir_phi_instr *phi;
+      LLVMValueRef value;
+   } *phis;
+   unsigned num_phis;
 
    struct air_io_slot outputs[AIR_IO_SLOTS];
    struct air_result results[MAX_RESULTS];
@@ -450,17 +526,21 @@ alu_src(struct air_ctx *ctx, nir_alu_instr *alu, unsigned index)
 }
 
 /* Whether something reads a value as a float: what decides the type a load
- * is made with, so that fewer casts are written. */
+ * or a phi is made with, so that fewer casts are written. */
 static bool
-def_is_float(nir_def *def)
+def_is_float_depth(nir_def *def, unsigned depth)
 {
+   if (depth > 4)
+      return false;
+
    nir_foreach_use(use, def) {
       nir_instr *instr = nir_src_use_instr(use);
       switch (instr->type) {
       case nir_instr_type_alu: {
          nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if (alu->op == nir_op_mov || nir_op_is_vec(alu->op)) {
-            if (def_is_float(&alu->def))
+         if (alu->op == nir_op_mov || nir_op_is_vec(alu->op) ||
+             alu->op == nir_op_bcsel) {
+            if (def_is_float_depth(&alu->def, depth + 1))
                return true;
             break;
          }
@@ -472,6 +552,10 @@ def_is_float(nir_def *def)
          }
          break;
       }
+      case nir_instr_type_phi:
+         if (def_is_float_depth(&nir_instr_as_phi(instr)->def, depth + 1))
+            return true;
+         break;
       case nir_instr_type_tex:
          return true;
       case nir_instr_type_intrinsic: {
@@ -487,6 +571,12 @@ def_is_float(nir_def *def)
       }
    }
    return false;
+}
+
+static bool
+def_is_float(nir_def *def)
+{
+   return def_is_float_depth(def, 0);
 }
 
 /*
@@ -509,6 +599,8 @@ set_fast(nir_alu_instr *alu, LLVMValueRef value)
       LLVMSetFastMathFlags(value, LLVMFastMathAll);
 }
 
+/* Float functions whose name ends in the type of their operands, which is
+ * also what they return. */
 static const struct {
    nir_op op;
    const char *name;
@@ -531,54 +623,120 @@ static const struct {
    {nir_op_fsat, "saturate", true},
    {nir_op_fmin, "fmin", true},
    {nir_op_fmax, "fmax", true},
+   {nir_op_frem, "fmod", true},
    {nir_op_fsign, "sign", false},
    {nir_op_flrp, "mix", false},
    {nir_op_ffma, "fma", false},
 };
 
-static LLVMValueRef
-emit_compare(struct air_ctx *ctx, nir_alu_instr *alu, LLVMValueRef *src)
-{
-   switch (alu->op) {
-   case nir_op_flt:
-      return LLVMBuildFCmp(ctx->b, LLVMRealOLT, to_float(ctx, src[0]),
-                           to_float(ctx, src[1]), "");
-   case nir_op_fge:
-      return LLVMBuildFCmp(ctx->b, LLVMRealOGE, to_float(ctx, src[0]),
-                           to_float(ctx, src[1]), "");
-   case nir_op_feq:
-      return LLVMBuildFCmp(ctx->b, LLVMRealOEQ, to_float(ctx, src[0]),
-                           to_float(ctx, src[1]), "");
-   case nir_op_fneu:
-      return LLVMBuildFCmp(ctx->b, LLVMRealUNE, to_float(ctx, src[0]),
-                           to_float(ctx, src[1]), "");
-   default:
-      break;
-   }
+/* Integer functions: air.NAME.s.TYPE and air.NAME.u.TYPE, or with no sign
+ * where sign is 0. */
+static const struct {
+   nir_op op;
+   const char *name;
+   char sign;
+} int_functions[] = {
+   {nir_op_imin, "min", 's'},      {nir_op_imax, "max", 's'},
+   {nir_op_umin, "min", 'u'},      {nir_op_umax, "max", 'u'},
+   {nir_op_iabs, "abs", 's'},      {nir_op_bit_count, "popcount", 0},
+   {nir_op_bitfield_reverse, "reverse_bits", 0},
+};
 
-   LLVMIntPredicate predicate;
-   switch (alu->op) {
+static LLVMValueRef
+emit_compare(struct air_ctx *ctx, nir_op op, LLVMValueRef a, LLVMValueRef b)
+{
+   LLVMRealPredicate real = 0;
+   LLVMIntPredicate integer = 0;
+
+   switch (op) {
+   case nir_op_flt:
+      real = LLVMRealOLT;
+      break;
+   case nir_op_fge:
+      real = LLVMRealOGE;
+      break;
+   case nir_op_feq:
+      real = LLVMRealOEQ;
+      break;
+   case nir_op_fneu:
+      real = LLVMRealUNE;
+      break;
    case nir_op_ilt:
-      predicate = LLVMIntSLT;
+      integer = LLVMIntSLT;
       break;
    case nir_op_ige:
-      predicate = LLVMIntSGE;
+      integer = LLVMIntSGE;
       break;
    case nir_op_ult:
-      predicate = LLVMIntULT;
+      integer = LLVMIntULT;
       break;
    case nir_op_uge:
-      predicate = LLVMIntUGE;
+      integer = LLVMIntUGE;
       break;
    case nir_op_ieq:
-      predicate = LLVMIntEQ;
+      integer = LLVMIntEQ;
       break;
    default:
-      predicate = LLVMIntNE;
+      integer = LLVMIntNE;
       break;
    }
-   return LLVMBuildICmp(ctx->b, predicate, to_int(ctx, src[0]),
-                        to_int(ctx, src[1]), "");
+   if (real)
+      return LLVMBuildFCmp(ctx->b, real, to_float(ctx, a), to_float(ctx, b),
+                           "");
+   return LLVMBuildICmp(ctx->b, integer, to_int(ctx, a), to_int(ctx, b), "");
+}
+
+/* An integer of another width. */
+static LLVMValueRef
+resize_int(struct air_ctx *ctx, LLVMValueRef value, unsigned bit_size,
+           bool is_signed)
+{
+   value = to_int(ctx, value);
+   unsigned have = bit_size_of(value);
+   LLVMTypeRef type = vec_type(int_type(ctx, bit_size), components_of(value));
+
+   if (have == bit_size)
+      return value;
+   if (have > bit_size)
+      return LLVMBuildTrunc(ctx->b, value, type, "");
+   return is_signed ? LLVMBuildSExt(ctx->b, value, type, "")
+                    : LLVMBuildZExt(ctx->b, value, type, "");
+}
+
+/* A shift: NIR counts with 32 bits whatever is shifted and takes the count
+ * modulo the width, and so does Metal's source. */
+static LLVMValueRef
+emit_shift(struct air_ctx *ctx, nir_op op, LLVMValueRef value,
+           LLVMValueRef count)
+{
+   value = to_int(ctx, value);
+   unsigned bit_size = bit_size_of(value);
+   count = resize_int(ctx, count, bit_size, false);
+   LLVMValueRef mask =
+      splat(ctx, LLVMConstInt(int_type(ctx, bit_size), bit_size - 1, false),
+            components_of(value));
+   count = LLVMBuildAnd(ctx->b, count, mask, "");
+
+   switch (op) {
+   case nir_op_ishl:
+      return LLVMBuildShl(ctx->b, value, count, "");
+   case nir_op_ishr:
+      return LLVMBuildAShr(ctx->b, value, count, "");
+   default:
+      return LLVMBuildLShr(ctx->b, value, count, "");
+   }
+}
+
+/* any() or all() of a vector of bools. */
+static LLVMValueRef
+reduce_bools(struct air_ctx *ctx, LLVMValueRef bools, bool all)
+{
+   char suffix[16], name[32];
+   if (components_of(bools) == 1)
+      return bools;
+   type_suffix(suffix, sizeof(suffix), LLVMTypeOf(bools));
+   snprintf(name, sizeof(name), "air.%s.%s", all ? "all" : "any", suffix);
+   return air_call(ctx, name, ctx->i1, &bools, 1);
 }
 
 static void
@@ -602,6 +760,27 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
       ctx->defs[alu->def.index] =
          air_math(ctx, math_functions[i].name, math_functions[i].has_fast,
                   is_exact(alu), src, num_inputs);
+      return;
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(int_functions); i++) {
+      char suffix[16], name[64];
+      if (int_functions[i].op != alu->op)
+         continue;
+      for (unsigned j = 0; j < num_inputs; j++)
+         src[j] = to_int(ctx, src[j]);
+      type_suffix(suffix, sizeof(suffix), LLVMTypeOf(src[0]));
+      if (int_functions[i].sign)
+         snprintf(name, sizeof(name), "air.%s.%c.%s", int_functions[i].name,
+                  int_functions[i].sign, suffix);
+      else
+         snprintf(name, sizeof(name), "air.%s.%s", int_functions[i].name,
+                  suffix);
+      result = air_call(ctx, name, LLVMTypeOf(src[0]), src, num_inputs);
+      /* NIR counts bits into 32 bits whatever it counts in. */
+      if (alu->op == nir_op_bit_count)
+         result = resize_int(ctx, result, bit_size, false);
+      ctx->defs[alu->def.index] = result;
       return;
    }
 
@@ -668,6 +847,19 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
       break;
    }
 
+   case nir_op_fisfinite: {
+      /* Neither a NaN nor an infinity: its size is ordered and not equal
+       * to infinity. */
+      LLVMValueRef size = air_math(ctx, "fabs", false, true,
+                                   (LLVMValueRef[]){to_float(ctx, src[0])}, 1);
+      result = LLVMBuildFCmp(
+         ctx->b, LLVMRealONE, size,
+         splat(ctx, LLVMConstReal(element_type_of(size), INFINITY),
+               components_of(size)),
+         "");
+      break;
+   }
+
    case nir_op_ineg:
       result = LLVMBuildNeg(ctx->b, to_int(ctx, src[0]), "");
       break;
@@ -686,6 +878,36 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
       result = LLVMBuildMul(ctx->b, to_int(ctx, src[0]), to_int(ctx, src[1]),
                             "");
       break;
+   case nir_op_idiv:
+      result = LLVMBuildSDiv(ctx->b, to_int(ctx, src[0]), to_int(ctx, src[1]),
+                             "");
+      break;
+   case nir_op_udiv:
+      result = LLVMBuildUDiv(ctx->b, to_int(ctx, src[0]), to_int(ctx, src[1]),
+                             "");
+      break;
+   case nir_op_irem:
+      result = LLVMBuildSRem(ctx->b, to_int(ctx, src[0]), to_int(ctx, src[1]),
+                             "");
+      break;
+   case nir_op_umod:
+      result = LLVMBuildURem(ctx->b, to_int(ctx, src[0]), to_int(ctx, src[1]),
+                             "");
+      break;
+   case nir_op_imod: {
+      /* The remainder with the divisor's sign: the plain remainder, and
+       * the divisor added where the two signs differ and it is not 0. */
+      LLVMValueRef a = to_int(ctx, src[0]), b = to_int(ctx, src[1]);
+      LLVMValueRef zero = LLVMConstNull(LLVMTypeOf(a));
+      LLVMValueRef rem = LLVMBuildSRem(ctx->b, a, b, "");
+      LLVMValueRef differ = LLVMBuildICmp(
+         ctx->b, LLVMIntSLT, LLVMBuildXor(ctx->b, rem, b, ""), zero, "");
+      LLVMValueRef not_zero = LLVMBuildICmp(ctx->b, LLVMIntNE, rem, zero, "");
+      result = LLVMBuildSelect(ctx->b,
+                               LLVMBuildAnd(ctx->b, differ, not_zero, ""),
+                               LLVMBuildAdd(ctx->b, rem, b, ""), rem, "");
+      break;
+   }
    case nir_op_iand:
       result = LLVMBuildAnd(ctx->b, to_int(ctx, src[0]), to_int(ctx, src[1]),
                             "");
@@ -698,6 +920,20 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
       result = LLVMBuildXor(ctx->b, to_int(ctx, src[0]), to_int(ctx, src[1]),
                             "");
       break;
+   case nir_op_ishl:
+   case nir_op_ishr:
+   case nir_op_ushr:
+      result = emit_shift(ctx, alu->op, src[0], src[1]);
+      break;
+   case nir_op_uclz: {
+      /* The count of leading zeroes, and whether 0 is undefined. */
+      char suffix[16], name[32];
+      LLVMValueRef args[] = {to_int(ctx, src[0]), const_bool(ctx, false)};
+      type_suffix(suffix, sizeof(suffix), LLVMTypeOf(args[0]));
+      snprintf(name, sizeof(name), "air.clz.%s", suffix);
+      result = air_call(ctx, name, LLVMTypeOf(args[0]), args, 2);
+      break;
+   }
 
    case nir_op_flt:
    case nir_op_fge:
@@ -709,7 +945,32 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
    case nir_op_uge:
    case nir_op_ieq:
    case nir_op_ine:
-      result = emit_compare(ctx, alu, src);
+      result = emit_compare(ctx, alu->op, src[0], src[1]);
+      break;
+
+   case nir_op_ball_fequal2:
+   case nir_op_ball_fequal3:
+   case nir_op_ball_fequal4:
+      result = reduce_bools(
+         ctx, emit_compare(ctx, nir_op_feq, src[0], src[1]), true);
+      break;
+   case nir_op_ball_iequal2:
+   case nir_op_ball_iequal3:
+   case nir_op_ball_iequal4:
+      result = reduce_bools(
+         ctx, emit_compare(ctx, nir_op_ieq, src[0], src[1]), true);
+      break;
+   case nir_op_bany_fnequal2:
+   case nir_op_bany_fnequal3:
+   case nir_op_bany_fnequal4:
+      result = reduce_bools(
+         ctx, emit_compare(ctx, nir_op_fneu, src[0], src[1]), false);
+      break;
+   case nir_op_bany_inequal2:
+   case nir_op_bany_inequal3:
+   case nir_op_bany_inequal4:
+      result = reduce_bools(
+         ctx, emit_compare(ctx, nir_op_ine, src[0], src[1]), false);
       break;
 
    case nir_op_bcsel:
@@ -728,22 +989,56 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
    case nir_op_b2i8:
    case nir_op_b2i16:
    case nir_op_b2i32:
+   case nir_op_b2i64:
       result = LLVMBuildZExt(ctx->b, src[0],
                              vec_type(int_type(ctx, bit_size), components),
                              "");
       break;
 
+   case nir_op_f2i8:
+   case nir_op_f2i16:
    case nir_op_f2i32:
-      result = air_convert(ctx, to_float(ctx, src[0]), 'f', 's', ctx->i32);
+   case nir_op_f2i64:
+      result = air_convert(ctx, to_float(ctx, src[0]), 'f', 's',
+                           int_type(ctx, bit_size));
       break;
+   case nir_op_f2u8:
+   case nir_op_f2u16:
    case nir_op_f2u32:
-      result = air_convert(ctx, to_float(ctx, src[0]), 'f', 'u', ctx->i32);
+   case nir_op_f2u64:
+      result = air_convert(ctx, to_float(ctx, src[0]), 'f', 'u',
+                           int_type(ctx, bit_size));
       break;
+   case nir_op_i2f16:
    case nir_op_i2f32:
-      result = air_convert(ctx, to_int(ctx, src[0]), 's', 'f', ctx->f32);
+      result = air_convert(ctx, to_int(ctx, src[0]), 's', 'f',
+                           float_type(ctx, bit_size));
       break;
+   case nir_op_u2f16:
    case nir_op_u2f32:
-      result = air_convert(ctx, to_int(ctx, src[0]), 'u', 'f', ctx->f32);
+      result = air_convert(ctx, to_int(ctx, src[0]), 'u', 'f',
+                           float_type(ctx, bit_size));
+      break;
+   case nir_op_f2f16:
+   case nir_op_f2f16_rtne:
+   case nir_op_f2f32:
+      src[0] = to_float(ctx, src[0]);
+      result = bit_size_of(src[0]) == bit_size
+                  ? src[0]
+                  : air_convert(ctx, src[0], 'f', 'f',
+                                float_type(ctx, bit_size));
+      break;
+   case nir_op_i2i8:
+   case nir_op_i2i16:
+   case nir_op_i2i32:
+   case nir_op_i2i64:
+      result = resize_int(ctx, src[0], bit_size, true);
+      break;
+   case nir_op_u2u8:
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+   case nir_op_u2u64:
+      result = resize_int(ctx, src[0], bit_size, false);
       break;
 
    default:
@@ -782,8 +1077,17 @@ emit_load_const(struct air_ctx *ctx, nir_load_const_instr *load)
 static LLVMValueRef
 arg(struct air_ctx *ctx, int index)
 {
-   assert(index >= 0);
+   if (index < 0) {
+      fail(ctx, "an argument that was not declared");
+      return LLVMGetUndef(ctx->i32);
+   }
    return LLVMGetParam(ctx->fn, index);
+}
+
+static LLVMValueRef
+sysval(struct air_ctx *ctx, enum air_sysval value)
+{
+   return arg(ctx, ctx->sysval_arg[value]);
 }
 
 static void
@@ -816,6 +1120,13 @@ emit_store_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       fail(ctx, "an output indexed by a variable");
       return;
    }
+   /* The outputs are kept as values and returned at the end, so a store
+    * has to be where the function ends. nir_lower_io_vars_to_temporaries
+    * sees to that. */
+   if (intr->instr.block != ctx->return_block) {
+      fail(ctx, "an output stored inside control flow");
+      return;
+   }
    unsigned location =
       nir_intrinsic_io_semantics(intr).location + nir_src_as_uint(intr->src[1]);
    unsigned first = nir_intrinsic_component(intr);
@@ -832,10 +1143,11 @@ emit_store_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       return;
    }
 
-   bool wants_float =
-      LLVMGetTypeKind(LLVMGetTypeKind(result->type) == LLVMVectorTypeKind
-                         ? LLVMGetElementType(result->type)
-                         : result->type) == LLVMFloatTypeKind;
+   LLVMTypeRef element = LLVMGetTypeKind(result->type) == LLVMVectorTypeKind
+                            ? LLVMGetElementType(result->type)
+                            : result->type;
+   bool wants_float = LLVMGetTypeKind(element) == LLVMFloatTypeKind ||
+                      LLVMGetTypeKind(element) == LLVMHalfTypeKind;
    value = wants_float ? to_float(ctx, value) : to_int(ctx, value);
 
    unsigned have = LLVMGetTypeKind(result->type) == LLVMVectorTypeKind
@@ -861,55 +1173,179 @@ emit_store_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    }
 }
 
-static void
-emit_load_ubo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
+/* A place in a buffer: the argument of a binding's entry and a byte offset. */
+static LLVMValueRef
+buffer_pointer(struct air_ctx *ctx, unsigned entry, LLVMValueRef offset)
 {
-   if (!nir_src_is_const(intr->src[0])) {
-      fail(ctx, "a buffer chosen by a variable");
-      return;
-   }
-   unsigned entry = nir_src_as_uint(intr->src[0]);
-   assert(entry < ctx->info->num_bindings);
+   offset = to_int(ctx, offset);
+   return LLVMBuildGEP2(ctx->b, ctx->i8, arg(ctx, ctx->binding_arg[entry]),
+                        &offset, 1, "");
+}
 
-   LLVMValueRef offset = to_int(ctx, get_src(ctx, intr->src[1]));
-   LLVMValueRef pointer = LLVMBuildGEP2(
-      ctx->b, ctx->i8, arg(ctx, ctx->binding_arg[entry]), &offset, 1, "");
+static LLVMValueRef
+pointer_at(struct air_ctx *ctx, LLVMValueRef pointer, unsigned bytes)
+{
+   LLVMValueRef at = const_i32(ctx, bytes);
+   return bytes ? LLVMBuildGEP2(ctx->b, ctx->i8, pointer, &at, 1, "")
+                : pointer;
+}
 
-   unsigned bit_size = intr->def.bit_size;
-   LLVMTypeRef element = def_is_float(&intr->def) && bit_size != 1
+/* Reads a value of NIR's from memory. Three components are read one by
+ * one: a vector of three is as long as one of four in this data layout, and
+ * the fourth may lie behind the buffer's end. A bool in memory is 32 bits. */
+static LLVMValueRef
+load_value(struct air_ctx *ctx, nir_def *def, LLVMValueRef pointer,
+           unsigned align)
+{
+   unsigned bit_size = def->bit_size == 1 ? 32 : def->bit_size;
+   unsigned bytes = bit_size / 8;
+   LLVMTypeRef element = def_is_float(def) && (bit_size == 32 || bit_size == 16)
                             ? float_type(ctx, bit_size)
                             : int_type(ctx, bit_size);
    LLVMValueRef value;
-   if (intr->def.num_components == 3) {
-      /* Three components are read one by one: a vector of three is as long
-       * as one of four in this data layout, and the fourth may lie behind
-       * the buffer's end. */
-      LLVMValueRef parts[3];
-      for (unsigned i = 0; i < 3; i++) {
-         LLVMValueRef at = const_i32(ctx, i * bit_size / 8);
-         LLVMValueRef part =
-            LLVMBuildGEP2(ctx->b, ctx->i8, pointer, &at, 1, "");
-         parts[i] = LLVMBuildLoad2(ctx->b, element, part, "");
-         LLVMSetAlignment(parts[i], bit_size / 8);
-      }
+
+   align = MIN2(align ? align : bytes, bytes);
+   if (def->num_components == 3) {
       value = LLVMGetPoison(LLVMVectorType(element, 3));
-      for (unsigned i = 0; i < 3; i++)
-         value = LLVMBuildInsertElement(ctx->b, value, parts[i],
+      for (unsigned i = 0; i < 3; i++) {
+         LLVMValueRef part = LLVMBuildLoad2(
+            ctx->b, element, pointer_at(ctx, pointer, i * bytes), "");
+         LLVMSetAlignment(part, align);
+         value = LLVMBuildInsertElement(ctx->b, value, part,
                                         const_i32(ctx, i), "");
+      }
    } else {
-      value = LLVMBuildLoad2(
-         ctx->b, vec_type(element, intr->def.num_components), pointer, "");
+      value = LLVMBuildLoad2(ctx->b, vec_type(element, def->num_components),
+                             pointer, "");
       /* What the offset is known to be a multiple of, and no more than a
        * component's size: a block's members lie as its layout says and not
        * as LLVM's vectors would like. */
-      LLVMSetAlignment(value, MIN2(nir_intrinsic_align(intr), bit_size / 8));
+      LLVMSetAlignment(value, align);
    }
-   ctx->defs[intr->def.index] = value;
+   if (def->bit_size == 1)
+      value = LLVMBuildICmp(ctx->b, LLVMIntNE, value,
+                            LLVMConstNull(LLVMTypeOf(value)), "");
+   return value;
 }
+
+static int
+push_constants_entry(struct air_ctx *ctx)
+{
+   for (unsigned i = 0; i < ctx->info->num_bindings; i++) {
+      if (ctx->info->bindings[i].push_constants)
+         return i;
+   }
+   return -1;
+}
+
+static void
+emit_load_buffer(struct air_ctx *ctx, nir_intrinsic_instr *intr)
+{
+   LLVMValueRef offset;
+   int entry;
+
+   if (intr->intrinsic == nir_intrinsic_load_push_constant) {
+      entry = push_constants_entry(ctx);
+      offset = LLVMBuildAdd(ctx->b, to_int(ctx, get_src(ctx, intr->src[0])),
+                            const_i32(ctx, nir_intrinsic_base(intr)), "");
+   } else {
+      if (!nir_src_is_const(intr->src[0])) {
+         fail(ctx, "a buffer chosen by a variable");
+         return;
+      }
+      entry = nir_src_as_uint(intr->src[0]);
+      offset = get_src(ctx, intr->src[1]);
+   }
+   if (entry < 0 || entry >= (int)ctx->info->num_bindings) {
+      fail(ctx, "a buffer that is no binding");
+      return;
+   }
+   ctx->defs[intr->def.index] =
+      load_value(ctx, &intr->def, buffer_pointer(ctx, entry, offset),
+                 nir_intrinsic_align(intr));
+}
+
+static void
+emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
+{
+   if (!nir_src_is_const(intr->src[1])) {
+      fail(ctx, "a buffer chosen by a variable");
+      return;
+   }
+   unsigned entry = nir_src_as_uint(intr->src[1]);
+   LLVMValueRef pointer =
+      buffer_pointer(ctx, entry, get_src(ctx, intr->src[2]));
+   LLVMValueRef value = get_src(ctx, intr->src[0]);
+   unsigned components = intr->src[0].ssa->num_components;
+   unsigned mask = nir_intrinsic_write_mask(intr);
+   unsigned bit_size = intr->src[0].ssa->bit_size;
+
+   if (bit_size == 1) {
+      value = LLVMBuildZExt(ctx->b, value, vec_type(ctx->i32, components), "");
+      bit_size = 32;
+   }
+   unsigned bytes = bit_size / 8;
+   unsigned align = MIN2(nir_intrinsic_align(intr), bytes);
+
+   if (mask == BITFIELD_MASK(components) && components != 3) {
+      LLVMSetAlignment(LLVMBuildStore(ctx->b, value, pointer), align);
+      return;
+   }
+   for (unsigned i = 0; i < components; i++) {
+      if (!(mask & BITFIELD_BIT(i)))
+         continue;
+      uint8_t component = i;
+      LLVMValueRef store =
+         LLVMBuildStore(ctx->b, swizzle(ctx, value, &component, 1),
+                        pointer_at(ctx, pointer, i * bytes));
+      LLVMSetAlignment(store, align);
+   }
+}
+
+/* A call that makes no value, in a block of its own that is entered where
+ * the condition holds. What follows goes on in a new block. */
+static void
+emit_discard(struct air_ctx *ctx, LLVMValueRef condition)
+{
+   LLVMTypeRef type =
+      LLVMFunctionType(LLVMVoidTypeInContext(ctx->lc), NULL, 0, false);
+   LLVMValueRef function =
+      LLVMGetNamedFunction(ctx->mod, "air.discard_fragment");
+   if (!function)
+      function = LLVMAddFunction(ctx->mod, "air.discard_fragment", type);
+
+   if (!condition) {
+      LLVMBuildCall2(ctx->b, type, function, NULL, 0, "");
+      return;
+   }
+   LLVMBasicBlockRef then =
+      LLVMAppendBasicBlockInContext(ctx->lc, ctx->fn, "");
+   LLVMBasicBlockRef after =
+      LLVMAppendBasicBlockInContext(ctx->lc, ctx->fn, "");
+   LLVMBuildCondBr(ctx->b, condition, then, after);
+   LLVMPositionBuilderAtEnd(ctx->b, then);
+   LLVMBuildCall2(ctx->b, type, function, NULL, 0, "");
+   LLVMBuildBr(ctx->b, after);
+   LLVMPositionBuilderAtEnd(ctx->b, after);
+}
+
+static void
+emit_derivative(struct air_ctx *ctx, nir_intrinsic_instr *intr,
+                const char *name)
+{
+   LLVMValueRef value = to_float(ctx, get_src(ctx, intr->src[0]));
+   ctx->defs[intr->def.index] = air_math(ctx, name, false, true, &value, 1);
+}
+
+static void emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr);
 
 static void
 emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 {
+   LLVMValueRef *def =
+      nir_intrinsic_infos[intr->intrinsic].has_dest ? &ctx->defs[intr->def.index]
+                                                    : NULL;
+
    switch (intr->intrinsic) {
    case nir_intrinsic_load_input:
       emit_load_input(ctx, intr);
@@ -918,20 +1354,96 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       emit_store_output(ctx, intr);
       break;
    case nir_intrinsic_load_ubo:
-      emit_load_ubo(ctx, intr);
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_push_constant:
+      emit_load_buffer(ctx, intr);
       break;
+   case nir_intrinsic_store_ssbo:
+      emit_store_ssbo(ctx, intr);
+      break;
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_size:
+      emit_image(ctx, intr);
+      break;
+
    case nir_intrinsic_load_vertex_id:
-      ctx->defs[intr->def.index] =
-         arg(ctx, ctx->sysval_arg[SYSTEM_VALUE_VERTEX_ID]);
+      *def = sysval(ctx, AIR_SYSVAL_VERTEX_ID);
+      break;
+   case nir_intrinsic_load_first_vertex:
+   case nir_intrinsic_load_base_vertex:
+      *def = sysval(ctx, AIR_SYSVAL_BASE_VERTEX);
+      break;
+   case nir_intrinsic_load_vertex_id_zero_base:
+      *def = LLVMBuildSub(ctx->b, sysval(ctx, AIR_SYSVAL_VERTEX_ID),
+                          sysval(ctx, AIR_SYSVAL_BASE_VERTEX), "");
+      break;
+   case nir_intrinsic_load_instance_id:
+      /* Metal's number has the base instance in it, as Vulkan's
+       * gl_InstanceIndex has. NIR's is without. */
+      *def = LLVMBuildSub(ctx->b, sysval(ctx, AIR_SYSVAL_INSTANCE_ID),
+                          sysval(ctx, AIR_SYSVAL_BASE_INSTANCE), "");
+      break;
+   case nir_intrinsic_load_base_instance:
+      *def = sysval(ctx, AIR_SYSVAL_BASE_INSTANCE);
       break;
    case nir_intrinsic_load_frag_coord:
-      ctx->defs[intr->def.index] =
-         arg(ctx, ctx->sysval_arg[SYSTEM_VALUE_FRAG_COORD]);
+      *def = sysval(ctx, AIR_SYSVAL_POSITION);
       break;
    case nir_intrinsic_load_front_face:
-      ctx->defs[intr->def.index] =
-         arg(ctx, ctx->sysval_arg[SYSTEM_VALUE_FRONT_FACE]);
+      *def = sysval(ctx, AIR_SYSVAL_FRONT_FACING);
       break;
+   case nir_intrinsic_load_point_coord:
+      *def = sysval(ctx, AIR_SYSVAL_POINT_COORD);
+      break;
+   case nir_intrinsic_load_sample_id:
+      *def = sysval(ctx, AIR_SYSVAL_SAMPLE_ID);
+      break;
+   case nir_intrinsic_load_sample_mask_in:
+      *def = sysval(ctx, AIR_SYSVAL_SAMPLE_MASK_IN);
+      break;
+   case nir_intrinsic_load_primitive_id:
+      *def = sysval(ctx, AIR_SYSVAL_PRIMITIVE_ID);
+      break;
+   case nir_intrinsic_load_layer_id:
+      *def = sysval(ctx, AIR_SYSVAL_LAYER);
+      break;
+   case nir_intrinsic_load_global_invocation_id:
+      *def = sysval(ctx, AIR_SYSVAL_THREAD_POSITION_IN_GRID);
+      break;
+   case nir_intrinsic_load_local_invocation_id:
+      *def = sysval(ctx, AIR_SYSVAL_THREAD_POSITION_IN_THREADGROUP);
+      break;
+   case nir_intrinsic_load_workgroup_id:
+      *def = sysval(ctx, AIR_SYSVAL_THREADGROUP_POSITION_IN_GRID);
+      break;
+   case nir_intrinsic_load_num_workgroups:
+      *def = sysval(ctx, AIR_SYSVAL_THREADGROUPS_PER_GRID);
+      break;
+   case nir_intrinsic_load_local_invocation_index:
+      *def = sysval(ctx, AIR_SYSVAL_THREAD_INDEX_IN_THREADGROUP);
+      break;
+
+   case nir_intrinsic_demote:
+   case nir_intrinsic_terminate:
+      emit_discard(ctx, NULL);
+      break;
+   case nir_intrinsic_demote_if:
+   case nir_intrinsic_terminate_if:
+      emit_discard(ctx, get_src(ctx, intr->src[0]));
+      break;
+
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddx_fine:
+      emit_derivative(ctx, intr, "dfdx");
+      break;
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddy_coarse:
+   case nir_intrinsic_ddy_fine:
+      emit_derivative(ctx, intr, "dfdy");
+      break;
+
    default:
       fail(ctx, "the intrinsic %s", nir_intrinsic_infos[intr->intrinsic].name);
       break;
@@ -940,24 +1452,163 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 
 /*
  * Textures.
+ *
+ * The functions' names and what they take were read off the public
+ * compiler's output for every kind of texture and every way of reading one
+ * (tools/pvg-shader/probes/tex.metal in the project this was written in):
+ *
+ *   air.sample_texture_DIM.T(texture, sampler, where, [layer],
+ *                            [true, offset], level given, level or bias,
+ *                            least level, access)
+ *   air.sample_texture_DIM_grad.T(texture, sampler, where, [layer], ddx,
+ *                                 ddy, least level, [true, offset], access)
+ *   air.read_texture_DIM.T(texture, air.get_read_sampler(), where,
+ *                          [face], [layer], [offset], level or sample,
+ *                          access)
+ *   air.gather_texture_DIM.T(texture, sampler, where, [layer],
+ *                            [true, offset], component, access)
+ *   air.get_width_texture_DIM(texture, [level])  and its kin
+ *
+ * A cube has no offset. A depth texture's functions say depth for texture,
+ * take a 1 before the place, return one float, and compare where the name
+ * says so, with the value to compare against behind the place and the
+ * layer. T is v4f32, s.v4i32 or u.v4i32. Access is 0 for a texture that is
+ * sampled and 1 for one that is only read, which a multisampled one is.
  */
+
+struct tex_kind {
+   /* "2d", "cube_array" and so on. */
+   const char *dim;
+   /* How many components say where, without the layer. */
+   unsigned coords;
+   bool array;
+   bool cube;
+   bool multisample;
+   bool depth;
+};
+
+static bool
+get_tex_kind(struct air_ctx *ctx, nir_tex_instr *tex, struct tex_kind *kind)
+{
+   const struct air_binding *binding = &ctx->info->bindings[tex->texture_index];
+
+   memset(kind, 0, sizeof(*kind));
+   kind->array = tex->is_array;
+   kind->depth = !strncmp(binding->type_name, "depth", 5) ||
+                 strstr(binding->type_name, "<depth") != NULL;
+   switch (tex->sampler_dim) {
+   case GLSL_SAMPLER_DIM_1D:
+      kind->dim = kind->array ? "1d_array" : "1d";
+      kind->coords = 1;
+      break;
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_RECT:
+   case GLSL_SAMPLER_DIM_EXTERNAL:
+      kind->dim = kind->array ? "2d_array" : "2d";
+      kind->coords = 2;
+      break;
+   case GLSL_SAMPLER_DIM_3D:
+      kind->dim = "3d";
+      kind->coords = 3;
+      break;
+   case GLSL_SAMPLER_DIM_CUBE:
+      kind->dim = kind->array ? "cube_array" : "cube";
+      kind->coords = 3;
+      kind->cube = true;
+      break;
+   case GLSL_SAMPLER_DIM_MS:
+      kind->dim = kind->array ? "2d_ms_array" : "2d_ms";
+      kind->coords = 2;
+      kind->multisample = true;
+      break;
+   default:
+      fail(ctx, "a texture of dimension %u", tex->sampler_dim);
+      return false;
+   }
+   return true;
+}
+
+/* The texture or the sampler itself: the argument, or for an array of them
+ * the element that the instruction names. */
+static LLVMValueRef
+tex_object(struct air_ctx *ctx, unsigned entry, LLVMValueRef element)
+{
+   const struct air_binding *binding = &ctx->info->bindings[entry];
+   LLVMValueRef argument = arg(ctx, ctx->binding_arg[entry]);
+
+   if (binding->count == 1)
+      return argument;
+
+   LLVMTypeRef pointer = LLVMPointerTypeInContext(
+      ctx->lc,
+      binding->kind == AIR_BINDING_TEXTURE ? AIR_AS_DEVICE : AIR_AS_CONSTANT);
+   LLVMValueRef indices[] = {
+      const_i32(ctx, 0),
+      element ? to_int(ctx, element) : const_i32(ctx, 0),
+   };
+   LLVMValueRef place =
+      LLVMBuildGEP2(ctx->b, LLVMArrayType2(pointer, binding->count), argument,
+                    indices, 2, "");
+   LLVMValueRef object = LLVMBuildLoad2(ctx->b, pointer, place, "");
+   LLVMSetAlignment(object, 8);
+   return object;
+}
+
+struct call_args {
+   LLVMValueRef values[16];
+   unsigned count;
+};
+
+static void
+push(struct call_args *args, LLVMValueRef value)
+{
+   assert(args->count < ARRAY_SIZE(args->values));
+   args->values[args->count++] = value;
+}
 
 static void
 emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
 {
-   LLVMValueRef coord = NULL, bias = NULL, lod = NULL;
+   LLVMValueRef coord = NULL, bias = NULL, lod = NULL, comparator = NULL;
+   LLVMValueRef offset = NULL, ddx = NULL, ddy = NULL, sample = NULL;
+   LLVMValueRef min_lod = NULL, texture_element = NULL, sampler_element = NULL;
+   struct tex_kind kind;
 
    for (unsigned i = 0; i < tex->num_srcs; i++) {
       LLVMValueRef value = get_src(ctx, tex->src[i].src);
       switch (tex->src[i].src_type) {
       case nir_tex_src_coord:
-         coord = to_float(ctx, value);
+         coord = value;
          break;
       case nir_tex_src_bias:
          bias = to_float(ctx, value);
          break;
       case nir_tex_src_lod:
-         lod = to_float(ctx, value);
+         lod = value;
+         break;
+      case nir_tex_src_comparator:
+         comparator = to_float(ctx, value);
+         break;
+      case nir_tex_src_offset:
+         offset = to_int(ctx, value);
+         break;
+      case nir_tex_src_ddx:
+         ddx = to_float(ctx, value);
+         break;
+      case nir_tex_src_ddy:
+         ddy = to_float(ctx, value);
+         break;
+      case nir_tex_src_ms_index:
+         sample = to_int(ctx, value);
+         break;
+      case nir_tex_src_min_lod:
+         min_lod = to_float(ctx, value);
+         break;
+      case nir_tex_src_texture_offset:
+         texture_element = value;
+         break;
+      case nir_tex_src_sampler_offset:
+         sampler_element = value;
          break;
       default:
          fail(ctx, "a texture read with a source of kind %u",
@@ -965,51 +1616,374 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
          return;
       }
    }
+   if (!get_tex_kind(ctx, tex, &kind))
+      return;
 
-   bool sampled = tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
-                  tex->op == nir_texop_txl;
-   if (!sampled || tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
-       tex->is_shadow ||
-       nir_alu_type_get_base_type(tex->dest_type) != nir_type_float ||
-       tex->def.bit_size != 32) {
-      fail(ctx, "a texture read that is not a plain 2D sample");
+   LLVMValueRef texture =
+      tex_object(ctx, tex->texture_index, texture_element);
+   const char *prefix = kind.depth ? "depth" : "texture";
+   nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
+   const char *returns_name = kind.depth               ? "f32"
+                              : base == nir_type_int   ? "s.v4i32"
+                              : base == nir_type_uint  ? "u.v4i32"
+                                                       : "v4f32";
+   LLVMTypeRef returns_value =
+      kind.depth
+         ? ctx->f32
+         : LLVMVectorType(base == nir_type_float ? ctx->f32 : ctx->i32, 4);
+   LLVMValueRef access = const_i32(ctx, kind.multisample ? 1 : 0);
+   LLVMValueRef no_offset =
+      kind.coords == 1 ? const_i32(ctx, 0)
+                       : LLVMConstNull(LLVMVectorType(ctx->i32, kind.coords));
+   static const uint8_t first[] = {0, 1, 2, 3};
+   struct call_args args = {0};
+   char name[96];
+
+   /* How large, how many levels, how many samples: numbers of 32 bits. */
+   if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
+       tex->op == nir_texop_texture_samples) {
+      static const char *sizes[] = {"width", "height", "depth"};
+      LLVMValueRef parts[4];
+      unsigned count = 0;
+      LLVMValueRef level = lod ? to_int(ctx, lod) : const_i32(ctx, 0);
+
+      if (tex->op == nir_texop_txs) {
+         unsigned dims = kind.cube ? 2 : kind.coords;
+         for (unsigned i = 0; i < dims; i++) {
+            LLVMValueRef with_level[] = {texture, level};
+            snprintf(name, sizeof(name), "air.get_%s_%s_%s", sizes[i], prefix,
+                     kind.dim);
+            parts[count++] = air_call(ctx, name, ctx->i32, with_level,
+                                      kind.multisample ? 1 : 2);
+         }
+         if (kind.array) {
+            snprintf(name, sizeof(name), "air.get_array_size_%s_%s", prefix,
+                     kind.dim);
+            parts[count++] = air_call(ctx, name, ctx->i32, &texture, 1);
+         }
+      } else {
+         snprintf(name, sizeof(name), "air.get_num_%s_%s_%s",
+                  tex->op == nir_texop_query_levels ? "mip_levels" : "samples",
+                  prefix, kind.dim);
+         parts[count++] = air_call(ctx, name, ctx->i32, &texture, 1);
+      }
+      LLVMValueRef value = parts[0];
+      if (tex->def.num_components > 1) {
+         value = LLVMGetPoison(LLVMVectorType(ctx->i32, tex->def.num_components));
+         for (unsigned i = 0; i < tex->def.num_components; i++)
+            value = LLVMBuildInsertElement(
+               ctx->b, value, i < count ? parts[i] : const_i32(ctx, 1),
+               const_i32(ctx, i), "");
+      }
+      ctx->defs[tex->def.index] = value;
       return;
    }
+
    if (!coord) {
       fail(ctx, "a texture read with no coordinate");
       return;
    }
 
-   /* air.sample_texture_2d.v4f32: the texture, the sampler, where, a flag
-    * that was true wherever an offset can be given, the offset, whether a
-    * level is given, then the level if one is given and the bias if not,
-    * the least level allowed, and the texture's access, 0 for one that is
-    * sampled. Read off the public compiler's output for sample() with
-    * nothing, with bias() and with level(). */
-   LLVMTypeRef i32x2 = LLVMVectorType(ctx->i32, 2);
-   LLVMValueRef args[] = {
-      arg(ctx, ctx->binding_arg[tex->texture_index]),
-      arg(ctx, ctx->binding_arg[tex->sampler_index]),
-      coord,
-      const_bool(ctx, true),
-      LLVMConstNull(i32x2),
-      const_bool(ctx, lod != NULL),
-      lod ? lod : bias ? bias : const_f32(ctx, 0.0),
-      const_f32(ctx, 0.0),
-      const_i32(ctx, 0),
-   };
-   LLVMTypeRef f32x4 = LLVMVectorType(ctx->f32, 4);
-   LLVMTypeRef members[] = {f32x4, ctx->i8};
-   LLVMTypeRef returns = LLVMStructTypeInContext(ctx->lc, members, 2, false);
-   LLVMValueRef call = air_call(ctx, "air.sample_texture_2d.v4f32", returns,
-                                args, ARRAY_SIZE(args));
-   LLVMValueRef value = LLVMBuildExtractValue(ctx->b, call, 0, "");
+   bool fetch = tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms;
+   LLVMValueRef where, layer = NULL;
+   if (fetch) {
+      coord = to_int(ctx, coord);
+      where = swizzle(ctx, coord, first, kind.cube ? 2 : kind.coords);
+      if (kind.array) {
+         uint8_t last = tex->coord_components - 1;
+         layer = swizzle(ctx, coord, &last, 1);
+      }
+   } else {
+      coord = to_float(ctx, coord);
+      where = swizzle(ctx, coord, first, kind.coords);
+      if (kind.array) {
+         /* The layer is the nearest whole number. */
+         uint8_t last = tex->coord_components - 1;
+         LLVMValueRef rounded = air_math(
+            ctx, "rint", true, false,
+            (LLVMValueRef[]){swizzle(ctx, coord, &last, 1)}, 1);
+         layer = air_convert(ctx, rounded, 'f', 'u', ctx->i32);
+      }
+   }
 
-   if (tex->def.num_components < 4) {
-      uint8_t first[] = {0, 1, 2, 3};
+   LLVMValueRef sampler = NULL;
+   if (fetch) {
+      LLVMTypeRef pointer = LLVMPointerTypeInContext(ctx->lc, AIR_AS_CONSTANT);
+      sampler = air_call(ctx, "air.get_read_sampler", pointer, NULL, 0);
+   } else {
+      sampler = tex_object(ctx, tex->sampler_index, sampler_element);
+   }
+
+   push(&args, texture);
+   push(&args, sampler);
+   if (kind.depth)
+      push(&args, const_i32(ctx, 1));
+   push(&args, where);
+
+   LLVMTypeRef result_members[] = {returns_value, ctx->i8};
+   bool returns_struct = true;
+
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_txd: {
+      bool grad = tex->op == nir_texop_txd;
+      if (layer)
+         push(&args, layer);
+      if (comparator)
+         push(&args, comparator);
+      if (grad) {
+         push(&args, ddx);
+         push(&args, ddy);
+         push(&args, min_lod ? min_lod : const_f32(ctx, 0.0));
+      }
+      if (!kind.cube) {
+         push(&args, const_bool(ctx, true));
+         push(&args, offset ? offset : no_offset);
+      }
+      if (!grad) {
+         push(&args, const_bool(ctx, lod != NULL));
+         push(&args, lod    ? to_float(ctx, lod)
+                     : bias ? bias
+                            : const_f32(ctx, 0.0));
+         push(&args, min_lod ? min_lod : const_f32(ctx, 0.0));
+      }
+      push(&args, access);
+      snprintf(name, sizeof(name), "air.sample_%s%s_%s%s.%s",
+               comparator ? "compare_" : "", prefix, kind.dim,
+               grad ? "_grad" : "", returns_name);
+      break;
+   }
+   case nir_texop_txf:
+   case nir_texop_txf_ms:
+      if (kind.cube) {
+         /* A cube is read by a place on a face. */
+         uint8_t face = 2;
+         push(&args, swizzle(ctx, coord, &face, 1));
+      }
+      if (layer)
+         push(&args, layer);
+      if (!kind.cube && !kind.multisample && kind.coords > 1)
+         push(&args, offset ? offset : no_offset);
+      push(&args, kind.multisample
+                     ? (sample ? sample : const_i32(ctx, 0))
+                     : (lod ? to_int(ctx, lod) : const_i32(ctx, 0)));
+      push(&args, access);
+      snprintf(name, sizeof(name), "air.read_%s_%s.%s", prefix, kind.dim,
+               returns_name);
+      break;
+   case nir_texop_tg4:
+      if (layer)
+         push(&args, layer);
+      if (comparator)
+         push(&args, comparator);
+      if (!kind.cube) {
+         push(&args, const_bool(ctx, true));
+         push(&args, offset ? offset : no_offset);
+      }
+      /* Which component is gathered; a depth texture has one. */
+      if (!kind.depth)
+         push(&args, const_i32(ctx, tex->component));
+      push(&args, access);
+      result_members[0] = LLVMVectorType(
+         base == nir_type_float || kind.depth ? ctx->f32 : ctx->i32, 4);
+      snprintf(name, sizeof(name), "air.gather_%s%s_%s.%s",
+               comparator ? "compare_" : "", prefix, kind.dim,
+               kind.depth && !comparator ? "v4f32" : returns_name);
+      break;
+   case nir_texop_lod: {
+      /* The level that would be read, and the level before it is held to
+       * the texture's levels. */
+      LLVMValueRef both[2];
+      push(&args, access);
+      for (unsigned i = 0; i < 2; i++) {
+         snprintf(name, sizeof(name), "air.calculate_%s_lod_%s_%s",
+                  i ? "unclamped" : "clamped", prefix, kind.dim);
+         both[i] = air_call(ctx, name, ctx->f32, args.values, args.count);
+      }
+      LLVMValueRef value = LLVMGetPoison(LLVMVectorType(ctx->f32, 2));
+      for (unsigned i = 0; i < 2; i++)
+         value = LLVMBuildInsertElement(ctx->b, value, both[i],
+                                        const_i32(ctx, i), "");
+      ctx->defs[tex->def.index] = value;
+      return;
+   }
+   default:
+      fail(ctx, "the texture operation %u", tex->op);
+      return;
+   }
+
+   LLVMTypeRef returns =
+      LLVMStructTypeInContext(ctx->lc, result_members, 2, false);
+   LLVMValueRef call =
+      air_call(ctx, name, returns, args.values, args.count);
+   LLVMValueRef value =
+      returns_struct ? LLVMBuildExtractValue(ctx->b, call, 0, "") : call;
+
+   unsigned have = components_of(value);
+   if (have == 1 && tex->def.num_components > 1) {
+      /* A depth texture read as a colour: the depth, then 0, 0 and 1. */
+      LLVMValueRef wide = LLVMConstVector(
+         (LLVMValueRef[]){const_f32(ctx, 0.0), const_f32(ctx, 0.0),
+                          const_f32(ctx, 0.0), const_f32(ctx, 1.0)},
+         4);
+      wide = LLVMBuildInsertElement(ctx->b, wide, value, const_i32(ctx, 0), "");
+      value = swizzle(ctx, wide, first, tex->def.num_components);
+   } else if (tex->def.num_components < have) {
       value = swizzle(ctx, value, first, tex->def.num_components);
    }
    ctx->defs[tex->def.index] = value;
+}
+
+/*
+ * Storage images: textures read and written in place.
+ *
+ *   air.read_texture_DIM.T(texture, air.get_read_sampler(), where, [face],
+ *                          [layer], [offset], level, access)
+ *   air.write_texture_DIM.T(texture, where, [face], [layer], value, level,
+ *                           access)
+ *
+ * with access 1 for a texture that is read, 2 written, 3 both.
+ */
+
+static void
+emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
+{
+   if (!nir_src_is_const(intr->src[0])) {
+      fail(ctx, "a storage image chosen by a variable");
+      return;
+   }
+   unsigned entry = nir_src_as_uint(intr->src[0]);
+   const struct air_binding *binding = &ctx->info->bindings[entry];
+   LLVMValueRef texture = arg(ctx, ctx->binding_arg[entry]);
+   bool array = nir_intrinsic_image_array(intr);
+   bool cube = false;
+   unsigned coords;
+   const char *dim;
+
+   switch (nir_intrinsic_image_dim(intr)) {
+   case GLSL_SAMPLER_DIM_1D:
+      dim = array ? "1d_array" : "1d";
+      coords = 1;
+      break;
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_RECT:
+      dim = array ? "2d_array" : "2d";
+      coords = 2;
+      break;
+   case GLSL_SAMPLER_DIM_3D:
+      dim = "3d";
+      coords = 3;
+      break;
+   case GLSL_SAMPLER_DIM_CUBE:
+      dim = array ? "cube_array" : "cube";
+      coords = 2;
+      cube = true;
+      break;
+   default:
+      fail(ctx, "a storage image of dimension %u",
+           nir_intrinsic_image_dim(intr));
+      return;
+   }
+   LLVMValueRef access = const_i32(
+      ctx, strstr(binding->type_name, ", read>")    ? 1
+           : strstr(binding->type_name, ", write>") ? 2
+                                                    : 3);
+   static const uint8_t first[] = {0, 1, 2, 3};
+   struct call_args args = {0};
+   char name[96];
+
+   if (intr->intrinsic == nir_intrinsic_image_size) {
+      static const char *sizes[] = {"width", "height", "depth"};
+      LLVMValueRef parts[4];
+      unsigned count = 0;
+      LLVMValueRef with_level[] = {texture,
+                                   to_int(ctx, get_src(ctx, intr->src[1]))};
+      for (unsigned i = 0; i < coords; i++) {
+         snprintf(name, sizeof(name), "air.get_%s_texture_%s", sizes[i], dim);
+         parts[count++] = air_call(ctx, name, ctx->i32, with_level, 2);
+      }
+      if (array) {
+         snprintf(name, sizeof(name), "air.get_array_size_texture_%s", dim);
+         parts[count++] = air_call(ctx, name, ctx->i32, &texture, 1);
+      }
+      LLVMValueRef value = parts[0];
+      if (intr->def.num_components > 1) {
+         value =
+            LLVMGetPoison(LLVMVectorType(ctx->i32, intr->def.num_components));
+         for (unsigned i = 0; i < intr->def.num_components; i++)
+            value = LLVMBuildInsertElement(
+               ctx->b, value, i < count ? parts[i] : const_i32(ctx, 1),
+               const_i32(ctx, i), "");
+      }
+      ctx->defs[intr->def.index] = value;
+      return;
+   }
+
+   LLVMValueRef coord = to_int(ctx, get_src(ctx, intr->src[1]));
+   bool store = intr->intrinsic == nir_intrinsic_image_store;
+   nir_alu_type base = nir_alu_type_get_base_type(
+      store ? nir_intrinsic_src_type(intr) : nir_intrinsic_dest_type(intr));
+   const char *returns_name = base == nir_type_int    ? "s.v4i32"
+                              : base == nir_type_uint ? "u.v4i32"
+                                                      : "v4f32";
+   LLVMTypeRef value_type =
+      LLVMVectorType(base == nir_type_float ? ctx->f32 : ctx->i32, 4);
+
+   push(&args, texture);
+   if (!store) {
+      LLVMTypeRef pointer = LLVMPointerTypeInContext(ctx->lc, AIR_AS_CONSTANT);
+      push(&args, air_call(ctx, "air.get_read_sampler", pointer, NULL, 0));
+   }
+   push(&args, swizzle(ctx, coord, first, coords));
+   if (cube) {
+      /* NIR's third coordinate is the face, or six times the layer and
+       * the face. */
+      uint8_t third = 2;
+      LLVMValueRef face = swizzle(ctx, coord, &third, 1);
+      if (array) {
+         push(&args, LLVMBuildURem(ctx->b, face, const_i32(ctx, 6), ""));
+         push(&args, LLVMBuildUDiv(ctx->b, face, const_i32(ctx, 6), ""));
+      } else {
+         push(&args, face);
+      }
+   } else if (array) {
+      uint8_t last = coords;
+      push(&args, swizzle(ctx, coord, &last, 1));
+   }
+
+   if (store) {
+      LLVMValueRef value = get_src(ctx, intr->src[3]);
+      value = base == nir_type_float ? to_float(ctx, value)
+                                     : to_int(ctx, value);
+      if (components_of(value) != 4) {
+         fail(ctx, "a storage image written with fewer than four components");
+         return;
+      }
+      push(&args, value);
+      push(&args, to_int(ctx, get_src(ctx, intr->src[4])));
+      push(&args, access);
+      snprintf(name, sizeof(name), "air.write_texture_%s.%s", dim,
+               returns_name);
+      air_call(ctx, name, LLVMVoidTypeInContext(ctx->lc), args.values,
+               args.count);
+      return;
+   }
+
+   if (!cube && coords > 1)
+      push(&args, LLVMConstNull(LLVMVectorType(ctx->i32, coords)));
+   push(&args, to_int(ctx, get_src(ctx, intr->src[3])));
+   push(&args, access);
+   snprintf(name, sizeof(name), "air.read_texture_%s.%s", dim, returns_name);
+   LLVMTypeRef members[] = {value_type, ctx->i8};
+   LLVMValueRef call =
+      air_call(ctx, name, LLVMStructTypeInContext(ctx->lc, members, 2, false),
+               args.values, args.count);
+   LLVMValueRef value = LLVMBuildExtractValue(ctx->b, call, 0, "");
+   if (intr->def.num_components < 4)
+      value = swizzle(ctx, value, first, intr->def.num_components);
+   ctx->defs[intr->def.index] = value;
 }
 
 /*
@@ -1033,13 +2007,17 @@ add_stage_inputs(struct air_ctx *ctx)
 {
    bool fragment = ctx->nir->info.stage == MESA_SHADER_FRAGMENT;
 
+   for (unsigned location = 0; location < AIR_IO_SLOTS; location++)
+      ctx->input_arg[location] = -1;
+   if (ctx->nir->info.stage == MESA_SHADER_COMPUTE)
+      return;
+
    air_gather_io(ctx->nir, nir_var_shader_in, ctx->inputs);
    for (unsigned location = 0; location < AIR_IO_SLOTS; location++) {
       const struct air_io_slot *slot = &ctx->inputs[location];
       struct md_list md = {.count = 1};
       char type_name[16], user[32];
 
-      ctx->input_arg[location] = -1;
       if (!slot->used)
          continue;
       air_type_name(type_name, sizeof(type_name), slot->base_type,
@@ -1054,9 +2032,15 @@ add_stage_inputs(struct air_ctx *ctx)
          md_add_string(ctx, &md, "air.location_index");
          md_add_i32(ctx, &md, location - VERT_ATTRIB_GENERIC0);
          md_add_i32(ctx, &md, 1);
+      } else if (location == VARYING_SLOT_PRIMITIVE_ID) {
+         md_add_string(ctx, &md, "air.primitive_id");
+      } else if (location == VARYING_SLOT_LAYER) {
+         md_add_string(ctx, &md, "air.render_target_array_index");
       } else {
          if (location < VARYING_SLOT_VAR0) {
-            fail(ctx, "fragment input %u", location);
+            fail(ctx, "the fragment input %s",
+                 gl_varying_slot_name_for_stage(location,
+                                                MESA_SHADER_FRAGMENT));
             continue;
          }
          /* The name ties a fragment input to the vertex output of the
@@ -1087,49 +2071,104 @@ add_stage_inputs(struct air_ctx *ctx)
    }
 }
 
+/* Which of the function's extra arguments an intrinsic reads. */
+static void
+sysvals_of(nir_intrinsic_op op, bool need[AIR_NUM_SYSVALS])
+{
+   switch (op) {
+   case nir_intrinsic_load_vertex_id:
+      need[AIR_SYSVAL_VERTEX_ID] = true;
+      break;
+   case nir_intrinsic_load_vertex_id_zero_base:
+      need[AIR_SYSVAL_VERTEX_ID] = true;
+      need[AIR_SYSVAL_BASE_VERTEX] = true;
+      break;
+   case nir_intrinsic_load_first_vertex:
+   case nir_intrinsic_load_base_vertex:
+      need[AIR_SYSVAL_BASE_VERTEX] = true;
+      break;
+   case nir_intrinsic_load_instance_id:
+      need[AIR_SYSVAL_INSTANCE_ID] = true;
+      need[AIR_SYSVAL_BASE_INSTANCE] = true;
+      break;
+   case nir_intrinsic_load_base_instance:
+      need[AIR_SYSVAL_BASE_INSTANCE] = true;
+      break;
+   case nir_intrinsic_load_frag_coord:
+      need[AIR_SYSVAL_POSITION] = true;
+      break;
+   case nir_intrinsic_load_front_face:
+      need[AIR_SYSVAL_FRONT_FACING] = true;
+      break;
+   case nir_intrinsic_load_point_coord:
+      need[AIR_SYSVAL_POINT_COORD] = true;
+      break;
+   case nir_intrinsic_load_sample_id:
+      need[AIR_SYSVAL_SAMPLE_ID] = true;
+      break;
+   case nir_intrinsic_load_sample_mask_in:
+      need[AIR_SYSVAL_SAMPLE_MASK_IN] = true;
+      break;
+   case nir_intrinsic_load_primitive_id:
+      need[AIR_SYSVAL_PRIMITIVE_ID] = true;
+      break;
+   case nir_intrinsic_load_layer_id:
+      need[AIR_SYSVAL_LAYER] = true;
+      break;
+   case nir_intrinsic_load_global_invocation_id:
+      need[AIR_SYSVAL_THREAD_POSITION_IN_GRID] = true;
+      break;
+   case nir_intrinsic_load_local_invocation_id:
+      need[AIR_SYSVAL_THREAD_POSITION_IN_THREADGROUP] = true;
+      break;
+   case nir_intrinsic_load_workgroup_id:
+      need[AIR_SYSVAL_THREADGROUP_POSITION_IN_GRID] = true;
+      break;
+   case nir_intrinsic_load_num_workgroups:
+      need[AIR_SYSVAL_THREADGROUPS_PER_GRID] = true;
+      break;
+   case nir_intrinsic_load_local_invocation_index:
+      need[AIR_SYSVAL_THREAD_INDEX_IN_THREADGROUP] = true;
+      break;
+   default:
+      break;
+   }
+}
+
 static void
 add_system_values(struct air_ctx *ctx)
 {
-   static const struct {
-      gl_system_value value;
-      const char *word;
-      const char *type_name;
-      const char *name;
-   } known[] = {
-      {SYSTEM_VALUE_VERTEX_ID, "air.vertex_id", "uint", "gl_VertexIndex"},
-      {SYSTEM_VALUE_FRAG_COORD, "air.position", "float4", "gl_FragCoord"},
-      {SYSTEM_VALUE_FRONT_FACE, "air.front_facing", "bool", "gl_FrontFacing"},
-   };
+   bool need[AIR_NUM_SYSVALS] = {0};
 
-   for (unsigned i = 0; i < SYSTEM_VALUE_MAX; i++)
-      ctx->sysval_arg[i] = -1;
-
-   unsigned value;
-   BITSET_FOREACH_SET(value, ctx->nir->info.system_values_read,
-                      SYSTEM_VALUE_MAX) {
-      unsigned i;
-      for (i = 0; i < ARRAY_SIZE(known); i++) {
-         if (known[i].value == value)
-            break;
+   nir_foreach_block(block, nir_shader_get_entrypoint(ctx->nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic)
+            sysvals_of(nir_instr_as_intrinsic(instr)->intrinsic, need);
       }
-      if (i == ARRAY_SIZE(known)) {
-         fail(ctx, "the system value %s",
-              gl_system_value_name((gl_system_value)value));
-         continue;
-      }
+   }
 
+   for (unsigned i = 0; i < AIR_NUM_SYSVALS; i++) {
       struct md_list md = {.count = 1};
-      LLVMTypeRef type = ctx->i32;
-      md_add_string(ctx, &md, known[i].word);
-      if (value == SYSTEM_VALUE_FRAG_COORD) {
+      LLVMTypeRef type;
+
+      ctx->sysval_arg[i] = -1;
+      if (!need[i])
+         continue;
+      md_add_string(ctx, &md, air_sysvals[i].word);
+      if (i == AIR_SYSVAL_POSITION) {
          md_add_string(ctx, &md, "air.center");
          md_add_string(ctx, &md, "air.no_perspective");
          type = LLVMVectorType(ctx->f32, 4);
-      } else if (value == SYSTEM_VALUE_FRONT_FACE) {
+      } else if (i == AIR_SYSVAL_POINT_COORD) {
+         type = LLVMVectorType(ctx->f32, 2);
+      } else if (i == AIR_SYSVAL_FRONT_FACING) {
          type = ctx->i1;
+      } else {
+         type = vec_type(ctx->i32, air_sysvals[i].components);
       }
-      md_add_type_and_name(ctx, &md, known[i].type_name, known[i].name);
-      ctx->sysval_arg[value] = add_arg(ctx, type, &md);
+      md_add_type_and_name(ctx, &md, air_sysvals[i].type_name,
+                           air_sysvals[i].name);
+      ctx->sysval_arg[i] = add_arg(ctx, type, &md);
    }
 }
 
@@ -1176,13 +2215,35 @@ struct_type_info(struct air_ctx *ctx, const struct glsl_type *type)
 static const struct glsl_type *
 block_type(nir_shader *nir, const struct air_binding *binding)
 {
-   nir_foreach_variable_with_modes(var, nir,
-                                   nir_var_mem_ubo | nir_var_mem_ssbo) {
-      if (var->data.descriptor_set == binding->set &&
-          var->data.binding == binding->binding)
+   nir_variable_mode modes = binding->push_constants
+                                ? nir_var_mem_push_const
+                                : nir_var_mem_ubo | nir_var_mem_ssbo;
+   nir_foreach_variable_with_modes(var, nir, modes) {
+      if (binding->push_constants ||
+          (var->data.descriptor_set == binding->set &&
+           var->data.binding == binding->binding))
          return glsl_without_array(var->type);
    }
    return NULL;
+}
+
+/* The parameter attribute byval with its type: an array of textures or of
+ * samplers is handed over as a pointer to a copy of the array. */
+static void
+set_byval(struct air_ctx *ctx, unsigned index, LLVMTypeRef type)
+{
+   unsigned kind = LLVMGetEnumAttributeKindForName("byval", 5);
+   LLVMAddAttributeAtIndex(ctx->fn, index + 1,
+                           LLVMCreateTypeAttribute(ctx->lc, kind, type));
+}
+
+static LLVMTypeRef
+binding_array_type(struct air_ctx *ctx, const struct air_binding *binding)
+{
+   LLVMTypeRef pointer = LLVMPointerTypeInContext(
+      ctx->lc,
+      binding->kind == AIR_BINDING_TEXTURE ? AIR_AS_DEVICE : AIR_AS_CONSTANT);
+   return LLVMArrayType2(pointer, binding->count);
 }
 
 static void
@@ -1191,7 +2252,15 @@ add_bindings(struct air_ctx *ctx)
    for (unsigned i = 0; i < ctx->info->num_bindings; i++) {
       const struct air_binding *binding = &ctx->info->bindings[i];
       struct md_list md = {.count = 1};
+      char array_name[80];
+      const char *type_name = binding->type_name;
       LLVMTypeRef type;
+
+      if (binding->count > 1) {
+         snprintf(array_name, sizeof(array_name), "array<%s, %u>",
+                  binding->type_name, binding->count);
+         type_name = array_name;
+      }
 
       switch (binding->kind) {
       case AIR_BINDING_BUFFER: {
@@ -1202,8 +2271,10 @@ add_bindings(struct air_ctx *ctx)
             block ? struct_type_info(ctx, block) : NULL;
 
          md_add_string(ctx, &md, "air.buffer");
-         md_add_string(ctx, &md, "air.buffer_size");
-         md_add_i32(ctx, &md, binding->size);
+         if (!binding->written) {
+            md_add_string(ctx, &md, "air.buffer_size");
+            md_add_i32(ctx, &md, binding->size);
+         }
          md_add_string(ctx, &md, "air.location_index");
          md_add_i32(ctx, &md, binding->slot);
          md_add_i32(ctx, &md, 1);
@@ -1219,28 +2290,38 @@ add_bindings(struct air_ctx *ctx)
          md_add_i32(ctx, &md, binding->size);
          md_add_string(ctx, &md, "air.arg_type_align_size");
          md_add_i32(ctx, &md, 16);
-         md_add_type_and_name(ctx, &md, binding->type_name, binding->name);
+         md_add_type_and_name(ctx, &md, type_name, binding->name);
          type = LLVMPointerTypeInContext(ctx->lc, address_space);
          break;
       }
       case AIR_BINDING_TEXTURE:
+         /* The slot, and how many slots from there. */
          md_add_string(ctx, &md, "air.texture");
          md_add_string(ctx, &md, "air.location_index");
          md_add_i32(ctx, &md, binding->slot);
-         md_add_i32(ctx, &md, 1);
-         md_add_string(ctx, &md, "air.sample");
-         md_add_type_and_name(ctx, &md, binding->type_name, binding->name);
+         md_add_i32(ctx, &md, binding->count);
+         md_add_string(ctx, &md,
+                       strstr(binding->type_name, ", read>")    ? "air.read"
+                       : strstr(binding->type_name, ", write>") ? "air.write"
+                       : strstr(binding->type_name, ", read_write>")
+                          ? "air.read_write"
+                          : "air.sample");
+         md_add_type_and_name(ctx, &md, type_name, binding->name);
          type = LLVMPointerTypeInContext(ctx->lc, AIR_AS_DEVICE);
          break;
       default:
          md_add_string(ctx, &md, "air.sampler");
          md_add_string(ctx, &md, "air.location_index");
          md_add_i32(ctx, &md, binding->slot);
-         md_add_i32(ctx, &md, 1);
-         md_add_type_and_name(ctx, &md, binding->type_name, binding->name);
+         md_add_i32(ctx, &md, binding->count);
+         md_add_type_and_name(ctx, &md, type_name, binding->name);
          type = LLVMPointerTypeInContext(ctx->lc, AIR_AS_CONSTANT);
          break;
       }
+      /* An array is a pointer, in no address space of the dialect's, to
+       * the array of the textures' or samplers' pointers. */
+      if (binding->count > 1)
+         type = LLVMPointerTypeInContext(ctx->lc, 0);
       ctx->binding_arg[i] = add_arg(ctx, type, &md);
    }
 }
@@ -1271,6 +2352,9 @@ add_result(struct air_ctx *ctx, unsigned location, struct md_list *md,
 static void
 add_results(struct air_ctx *ctx)
 {
+   if (ctx->nir->info.stage == MESA_SHADER_COMPUTE)
+      return;
+
    air_gather_io(ctx->nir, nir_var_shader_out, ctx->outputs);
 
    if (ctx->nir->info.stage == MESA_SHADER_VERTEX) {
@@ -1285,7 +2369,7 @@ add_results(struct air_ctx *ctx)
    }
 
    for (unsigned location = 0; location < AIR_IO_SLOTS; location++) {
-      const struct air_io_slot *slot = &ctx->outputs[location];
+      struct air_io_slot *slot = &ctx->outputs[location];
       struct md_list md = {0};
       char user[32];
 
@@ -1297,6 +2381,12 @@ add_results(struct air_ctx *ctx)
             md_add_string(ctx, &md, "air.position");
          } else if (location == VARYING_SLOT_PSIZ) {
             md_add_string(ctx, &md, "air.point_size");
+         } else if (location == VARYING_SLOT_LAYER) {
+            slot->base_type = nir_type_uint;
+            md_add_string(ctx, &md, "air.render_target_array_index");
+         } else if (location == VARYING_SLOT_VIEWPORT) {
+            slot->base_type = nir_type_uint;
+            md_add_string(ctx, &md, "air.viewport_array_index");
          } else if (location >= VARYING_SLOT_VAR0) {
             snprintf(user, sizeof(user), "user(locn%u)",
                      location - VARYING_SLOT_VAR0);
@@ -1314,9 +2404,16 @@ add_results(struct air_ctx *ctx)
             md_add_i32(ctx, &md, location - FRAG_RESULT_DATA0);
             md_add_i32(ctx, &md, 0);
          } else if (location == FRAG_RESULT_DEPTH) {
+            enum gl_frag_depth_layout layout = ctx->nir->info.fs.depth_layout;
             md_add_string(ctx, &md, "air.depth");
             md_add_string(ctx, &md, "air.depth_qualifier");
-            md_add_string(ctx, &md, "air.any");
+            md_add_string(ctx, &md,
+                          layout == FRAG_DEPTH_LAYOUT_GREATER ? "air.greater"
+                          : layout == FRAG_DEPTH_LAYOUT_LESS  ? "air.less"
+                                                              : "air.any");
+         } else if (location == FRAG_RESULT_SAMPLE_MASK) {
+            slot->base_type = nir_type_uint;
+            md_add_string(ctx, &md, "air.sample_mask");
          } else {
             fail(ctx, "the fragment output %s",
                  gl_frag_result_name(location));
@@ -1327,9 +2424,62 @@ add_results(struct air_ctx *ctx)
    }
 }
 
+/*
+ * Blocks. NIR's control flow is structured, and each of its blocks knows
+ * what follows it, so every block becomes one of LLVM's and ends in the
+ * branch that NIR's successors say.
+ */
+
+static void
+emit_phi(struct air_ctx *ctx, nir_phi_instr *phi)
+{
+   LLVMTypeRef element = def_is_float(&phi->def) && phi->def.bit_size >= 16 &&
+                         phi->def.bit_size <= 32
+                            ? float_type(ctx, phi->def.bit_size)
+                            : int_type(ctx, phi->def.bit_size);
+   LLVMValueRef value = LLVMBuildPhi(
+      ctx->b, vec_type(element, phi->def.num_components), "");
+
+   ctx->defs[phi->def.index] = value;
+   ctx->phis[ctx->num_phis].phi = phi;
+   ctx->phis[ctx->num_phis].value = value;
+   ctx->num_phis++;
+}
+
+static void
+fill_phis(struct air_ctx *ctx)
+{
+   for (unsigned i = 0; i < ctx->num_phis; i++) {
+      LLVMValueRef phi = ctx->phis[i].value;
+
+      nir_foreach_phi_src(src, ctx->phis[i].phi) {
+         LLVMBasicBlockRef from = ctx->block_end[src->pred->index];
+         LLVMValueRef value = ctx->defs[src->src.ssa->index];
+         if (!value || !from) {
+            fail(ctx, "a phi whose source was not written");
+            return;
+         }
+         /* A cast, if the source was made as the other kind of type, goes
+          * to the end of the block it comes from. */
+         LLVMPositionBuilderBefore(ctx->b, LLVMGetBasicBlockTerminator(from));
+         value = to_kind_of(ctx, value, phi);
+         LLVMAddIncoming(phi, &value, &from, 1);
+      }
+   }
+}
+
+static void emit_return(struct air_ctx *ctx);
+static bool is_one_element_vector(LLVMValueRef value);
+static LLVMValueRef spell_out(struct air_ctx *ctx, LLVMValueRef value);
+
 static void
 emit_block(struct air_ctx *ctx, nir_block *block)
 {
+   nir_function_impl *impl = nir_cf_node_get_function(&block->cf_node);
+   nir_jump_instr *jump = NULL;
+
+   LLVMPositionBuilderAtEnd(ctx->b, ctx->block_start[block->index]);
+
    nir_foreach_instr(instr, block) {
       switch (instr->type) {
       case nir_instr_type_alu:
@@ -1343,6 +2493,12 @@ emit_block(struct air_ctx *ctx, nir_block *block)
          break;
       case nir_instr_type_tex:
          emit_tex(ctx, nir_instr_as_tex(instr));
+         break;
+      case nir_instr_type_phi:
+         emit_phi(ctx, nir_instr_as_phi(instr));
+         break;
+      case nir_instr_type_jump:
+         jump = nir_instr_as_jump(instr);
          break;
       case nir_instr_type_undef: {
          nir_undef_instr *undef = nir_instr_as_undef(instr);
@@ -1360,6 +2516,163 @@ emit_block(struct air_ctx *ctx, nir_block *block)
       }
       if (ctx->error)
          return;
+   }
+
+   nir_if *following = nir_block_get_following_if(block);
+   if (jump && jump->type != nir_jump_break &&
+       jump->type != nir_jump_continue) {
+      fail(ctx, "a jump that is neither break nor continue");
+   } else if (block == ctx->return_block) {
+      emit_return(ctx);
+   } else if (!jump && following) {
+      LLVMBuildCondBr(ctx->b, get_src(ctx, following->condition),
+                      ctx->block_start[block->successors[0]->index],
+                      ctx->block_start[block->successors[1]->index]);
+   } else if (block->successors[0] && block->successors[0] != impl->end_block) {
+      LLVMBuildBr(ctx->b, ctx->block_start[block->successors[0]->index]);
+   } else {
+      fail(ctx, "a block that ends the function early");
+   }
+   ctx->block_end[block->index] = LLVMGetInsertBlock(ctx->b);
+}
+
+static void
+emit_return(struct air_ctx *ctx)
+{
+   if (!ctx->num_results) {
+      LLVMBuildRetVoid(ctx->b);
+      return;
+   }
+   LLVMTypeRef returns = LLVMGetReturnType(LLVMGlobalGetValueType(ctx->fn));
+   LLVMValueRef whole = LLVMGetUndef(returns);
+   for (unsigned i = 0; i < ctx->num_results; i++) {
+      /* Before the builder folds it into a constant struct. */
+      LLVMValueRef part = ctx->results[i].value;
+      if (LLVMIsAConstantFP(part) && is_one_element_vector(part))
+         part = spell_out(ctx, part);
+      whole = LLVMBuildInsertValue(ctx->b, whole, part, i, "");
+   }
+   LLVMBuildRet(ctx->b, whole);
+}
+
+/*
+ * Vectors of equal floats.
+ *
+ * LLVM 23 keeps a float vector whose elements are all equal as one float
+ * constant of vector type and writes it to bitcode in a form of its own,
+ * where older LLVMs wrote every element. Metal's reader takes that form
+ * without complaint and reads another value: a fragment function that
+ * returns four times 0.5 draws black. So no such constant may reach the
+ * bitcode. Each is written as an instruction, a bitcast from a vector of
+ * twice as many integers of half the width, which LLVM's builder does not
+ * fold and which every reader knows. Equal integers are still written
+ * element by element, unless LLVM is told otherwise; the check below says
+ * if that changes.
+ */
+
+/* All zeroes is written as the null record that every reader knows. */
+static bool
+is_one_element_vector(LLVMValueRef value)
+{
+   return LLVMGetTypeKind(LLVMTypeOf(value)) == LLVMVectorTypeKind &&
+          (LLVMIsAConstantFP(value) || LLVMIsAConstantInt(value)) &&
+          !LLVMIsNull(value);
+}
+
+/* At the builder's place: the same vector as an instruction. */
+static LLVMValueRef
+spell_out(struct air_ctx *ctx, LLVMValueRef value)
+{
+   LLVMTypeRef type = LLVMTypeOf(value);
+   LLVMTypeRef element = LLVMGetElementType(type);
+   unsigned components = LLVMGetVectorSize(type);
+   unsigned bit_size = LLVMGetTypeKind(element) == LLVMHalfTypeKind ? 16 : 32;
+   LLVMBool loses;
+
+   /* The element's bits, through a scalar of its type. */
+   LLVMValueRef scalar =
+      LLVMConstReal(element, LLVMConstRealGetDouble(value, &loses));
+   uint64_t bits = LLVMConstIntGetZExtValue(
+      LLVMConstBitCast(scalar, int_type(ctx, bit_size)));
+
+   LLVMTypeRef half = int_type(ctx, bit_size / 2);
+   LLVMValueRef halves[2 * NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < components; i++) {
+      halves[2 * i] =
+         LLVMConstInt(half, bits & BITFIELD64_MASK(bit_size / 2), false);
+      halves[2 * i + 1] = LLVMConstInt(half, bits >> (bit_size / 2), false);
+   }
+   return LLVMBuildBitCast(ctx->b, LLVMConstVector(halves, 2 * components),
+                           type, "");
+}
+
+static void
+spell_out_equal_floats(struct air_ctx *ctx)
+{
+   for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(ctx->fn); block;
+        block = LLVMGetNextBasicBlock(block)) {
+      LLVMValueRef next;
+      for (LLVMValueRef instr = LLVMGetFirstInstruction(block); instr;
+           instr = next) {
+         next = LLVMGetNextInstruction(instr);
+         bool phi = LLVMIsAPHINode(instr) != NULL;
+         unsigned count = phi ? LLVMCountIncoming(instr)
+                              : (unsigned)LLVMGetNumOperands(instr);
+
+         for (unsigned i = 0; i < count; i++) {
+            LLVMValueRef operand = phi ? LLVMGetIncomingValue(instr, i)
+                                       : LLVMGetOperand(instr, i);
+            if (!operand || !LLVMIsAConstantFP(operand) ||
+                !is_one_element_vector(operand))
+               continue;
+            /* A phi's value is made where it comes from. */
+            if (phi)
+               LLVMPositionBuilderBefore(
+                  ctx->b, LLVMGetBasicBlockTerminator(
+                             LLVMGetIncomingBlock(instr, i)));
+            else
+               LLVMPositionBuilderBefore(ctx->b, instr);
+            LLVMSetOperand(instr, i, spell_out(ctx, operand));
+         }
+      }
+   }
+}
+
+/* Whether a constant holds a vector kept as one element, however deep. */
+static bool
+holds_one_element_vector(LLVMValueRef value, unsigned depth)
+{
+   if (!LLVMIsAConstant(value) || LLVMIsAGlobalValue(value) || depth > 4)
+      return false;
+   if (is_one_element_vector(value))
+      return true;
+   if (LLVMIsAConstantStruct(value) || LLVMIsAConstantArray(value) ||
+       LLVMIsAConstantVector(value) || LLVMIsAConstantExpr(value)) {
+      for (int i = 0; i < LLVMGetNumOperands(value); i++) {
+         if (holds_one_element_vector(LLVMGetOperand(value, i), depth + 1))
+            return true;
+      }
+   }
+   return false;
+}
+
+static void
+check_equal_elements(struct air_ctx *ctx)
+{
+   for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(ctx->fn); block;
+        block = LLVMGetNextBasicBlock(block)) {
+      for (LLVMValueRef instr = LLVMGetFirstInstruction(block); instr;
+           instr = LLVMGetNextInstruction(instr)) {
+         for (int i = 0; i < LLVMGetNumOperands(instr); i++) {
+            if (holds_one_element_vector(LLVMGetOperand(instr, i), 0)) {
+               char *printed = LLVMPrintValueToString(instr);
+               fail(ctx, "LLVM kept a vector of equal elements as one "
+                         "element, which Metal reads wrongly:%s", printed);
+               LLVMDisposeMessage(printed);
+               return;
+            }
+         }
+      }
    }
 }
 
@@ -1404,8 +2717,9 @@ emit_module_metadata(struct air_ctx *ctx)
       md_node(ctx, ctx->arg_md, ctx->num_args),
    };
    md_named(ctx,
-            ctx->nir->info.stage == MESA_SHADER_VERTEX ? "air.vertex"
-                                                       : "air.fragment",
+            ctx->nir->info.stage == MESA_SHADER_VERTEX     ? "air.vertex"
+            : ctx->nir->info.stage == MESA_SHADER_FRAGMENT ? "air.fragment"
+                                                           : "air.kernel",
             md_node(ctx, function, 3));
 
    /* As the public compiler has them when nothing is asked of it. */
@@ -1464,10 +2778,8 @@ nir_to_air(nir_shader *nir, const struct air_options *options,
    LLVMSetTarget(ctx.mod, triple);
    LLVMSetDataLayout(ctx.mod, AIR_DATA_LAYOUT);
 
-   if (impl->structured && !exec_list_is_singular(&impl->body))
-      fail(&ctx, "control flow");
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_discard)
-      fail(&ctx, "discard");
+   nir_metadata_require(impl, nir_metadata_block_index);
+   nir_index_ssa_defs(impl);
 
    add_stage_inputs(&ctx);
    add_system_values(&ctx);
@@ -1485,11 +2797,27 @@ nir_to_air(nir_shader *nir, const struct air_options *options,
    LLVMTypeRef type =
       LLVMFunctionType(returns, ctx.arg_types, ctx.num_args, false);
    ctx.fn = LLVMAddFunction(ctx.mod, info->function, type);
-   LLVMPositionBuilderAtEnd(
-      ctx.b, LLVMAppendBasicBlockInContext(ctx.lc, ctx.fn, ""));
+   for (unsigned i = 0; i < info->num_bindings; i++) {
+      if (info->bindings[i].count > 1)
+         set_byval(&ctx, ctx.binding_arg[i],
+                   binding_array_type(&ctx, &info->bindings[i]));
+   }
 
-   nir_index_ssa_defs(impl);
    ctx.defs = calloc(impl->ssa_alloc, sizeof(ctx.defs[0]));
+   ctx.block_start = calloc(impl->num_blocks + 1, sizeof(ctx.block_start[0]));
+   ctx.block_end = calloc(impl->num_blocks + 1, sizeof(ctx.block_end[0]));
+   unsigned phi_count = 0;
+   nir_foreach_block(block, impl) {
+      ctx.block_start[block->index] =
+         LLVMAppendBasicBlockInContext(ctx.lc, ctx.fn, "");
+      nir_foreach_phi(phi, block)
+         phi_count++;
+      /* Where the function ends: the block that leads to NIR's end block.
+       * With the returns lowered there is one. */
+      if (block->successors[0] == impl->end_block)
+         ctx.return_block = block;
+   }
+   ctx.phis = calloc(phi_count + 1, sizeof(ctx.phis[0]));
 
    if (!ctx.error) {
       nir_foreach_block(block, impl) {
@@ -1498,15 +2826,11 @@ nir_to_air(nir_shader *nir, const struct air_options *options,
             break;
       }
    }
-
-   if (ctx.num_results) {
-      LLVMValueRef whole = LLVMGetUndef(returns);
-      for (unsigned i = 0; i < ctx.num_results; i++)
-         whole = LLVMBuildInsertValue(ctx.b, whole, ctx.results[i].value, i,
-                                      "");
-      LLVMBuildRet(ctx.b, whole);
-   } else {
-      LLVMBuildRetVoid(ctx.b);
+   if (!ctx.error)
+      fill_phis(&ctx);
+   if (!ctx.error) {
+      spell_out_equal_floats(&ctx);
+      check_equal_elements(&ctx);
    }
 
    emit_module_metadata(&ctx);
@@ -1532,6 +2856,9 @@ nir_to_air(nir_shader *nir, const struct air_options *options,
       LLVMDisposeMemoryBuffer(buffer);
    }
 
+   free(ctx.phis);
+   free(ctx.block_start);
+   free(ctx.block_end);
    free(ctx.defs);
    LLVMDisposeBuilder(ctx.b);
    LLVMDisposeModule(ctx.mod);

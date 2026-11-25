@@ -35,6 +35,26 @@ enum air_binding_kind {
    AIR_BINDING_SAMPLER,
 };
 
+#define AIR_MAX_MEMBERS 24
+
+/* One member of a buffer's block, for a caller that wants to fill or to
+ * print one: where it lies and what it is. A struct's members are listed
+ * each on its own, and of an array of structs the first few elements. */
+struct air_member {
+   uint32_t offset;
+   /* nir_type_float, nir_type_int, nir_type_uint or nir_type_bool. */
+   nir_alu_type base_type;
+   uint8_t bit_size;
+   /* A vector has one column, a scalar one row too. */
+   uint8_t columns;
+   uint8_t rows;
+   /* Bytes from one column of a matrix to the next. */
+   uint16_t matrix_stride;
+   /* An array's elements and the bytes from one to the next; 0 if none. */
+   uint32_t count;
+   uint32_t stride;
+};
+
 /* One argument of the function that the caller binds. A combined image and
  * sampler of Vulkan's gives two: a texture and a sampler with the same set
  * and binding. */
@@ -45,12 +65,22 @@ struct air_binding {
    uint32_t binding;
    /* Metal's index among its kind, for this stage. */
    uint32_t slot;
-   /* A buffer: how many bytes the shader may read, and whether it writes. */
+   /* How many slots from there: more than one for an array of textures or
+    * samplers. */
+   uint32_t count;
+   /* A buffer: how many bytes the shader may read, and whether it is a
+    * storage buffer, which the shader may write. */
    uint32_t size;
    bool written;
+   /* A buffer that holds Vulkan's push constants. It has no set and no
+    * binding: the caller binds a buffer with the constants in it. */
+   bool push_constants;
    /* A texture: its type as Metal's source would name it. */
    char type_name[48];
    char name[48];
+   /* A buffer: the first members of its block. */
+   struct air_member members[AIR_MAX_MEMBERS];
+   unsigned num_members;
 };
 
 /* A vertex input or a fragment output. */
