@@ -294,6 +294,13 @@ kk_compile_air(nir_shader *nir, struct msl_compile_data *data)
    if (info == NULL)
       return false;
 
+   /* poly's lowering leaves a TCS a compute shader in all but its stage,
+    * which nir_to_msl writes as a kernel; src/air takes it as one. */
+   if (nir->info.stage == MESA_SHADER_TESS_CTRL) {
+      nir->info.stage = MESA_SHADER_COMPUTE;
+      memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+   }
+
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_intrinsic,
             nir_metadata_control_flow, &state);
    if (state.error) {

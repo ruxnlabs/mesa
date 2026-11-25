@@ -1033,7 +1033,14 @@ kk_init_heap(const void *data)
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    size_t size = 128 * 1024 * 1024;
-   kk_alloc_bo(dev, &dev->vk.base, size, 0, &dev->heap);
+#if KK_AIR
+   /* The guest's kernel driver makes buffer objects of at most 64 MiB. */
+   size = 64 * 1024 * 1024;
+#endif
+   if (kk_alloc_bo(dev, &dev->vk.base, size, 0, &dev->heap) != VK_SUCCESS) {
+      dev->heap = NULL;
+      return;
+   }
 
    struct poly_heap *map = (struct poly_heap *)dev->heap->cpu;
 
@@ -1050,6 +1057,10 @@ kk_heap(struct kk_cmd_buffer *cmd)
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    util_call_once_data(&dev->heap_init_once, kk_init_heap, cmd);
+   if (unlikely(dev->heap == NULL)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return 0;
+   }
 
    /* We need to free all allocations after each command buffer execution */
    if (!cmd->uses_heap) {
@@ -1078,6 +1089,8 @@ kk_heap_indices(struct kk_cmd_buffer *cmd)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    uint64_t heap = kk_heap(cmd);
+   if (unlikely(heap == 0))
+      return (struct kk_addr_range){0};
 
    /* TODO_KOSMICKRISP Self-contained until we have rodata at the device. */
    return (struct kk_addr_range){
