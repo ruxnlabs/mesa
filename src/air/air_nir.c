@@ -796,6 +796,14 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
       *error = strdup("a stage that is not vertex, fragment or compute");
       return false;
    }
+   /* Derefs that nothing uses go first. A driver that reaches its bindings
+    * through memory may have taken the variables out already, as
+    * KosmicKrisp's kk_air.c does with an image whose loads and stores are
+    * bindless: a dead deref_var of it is left, names a variable the shader
+    * no longer has, and fails NIR's validation after the first pass that
+    * changes something. */
+   NIR_PASS(_, nir, nir_remove_dead_derefs);
+
    /* NIR whose inputs and outputs are intrinsics already, as a Vulkan
     * driver's lowering leaves it, keeps its io variables only to say what
     * the interface is: nothing reads or writes them. */
