@@ -662,7 +662,13 @@ kk_get_device_properties(
       .sampledImageStencilSampleCounts = sample_counts,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxSampleMaskWords = 1,
+#if KK_PVG
+      /* No command of the wire writes a timestamp, so the pvg bridge makes
+       * no timestamp pool. */
+      .timestampComputeAndGraphics = false,
+#else
       .timestampComputeAndGraphics = true,
+#endif
       .timestampPeriod = timestamp_period,
       .maxClipDistances = 8,
       .maxCullDistances = 8,
@@ -1421,7 +1427,8 @@ kk_GetPhysicalDeviceQueueFamilyProperties2(
       {
          p->queueFamilyProperties.queueFlags = queue_family->queue_flags;
          p->queueFamilyProperties.queueCount = queue_family->queue_count;
-         p->queueFamilyProperties.timestampValidBits = 64;
+         /* None on the pvg bridge: see timestampComputeAndGraphics. */
+         p->queueFamilyProperties.timestampValidBits = KK_PVG ? 0 : 64;
          p->queueFamilyProperties.minImageTransferGranularity =
             (VkExtent3D){1, 1, 1};
 
