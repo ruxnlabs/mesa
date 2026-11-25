@@ -148,6 +148,28 @@ use_everything(struct pvg_command_buffer *cmd)
       pvg_wire_use_resources(&cmd->wire, ids, count, 3, 3);
 }
 
+/* The same for a compute segment, compute 135, read and write. Held
+ * against the serializer; the helper has not had the library's bytes. */
+static void
+use_everything_compute(struct pvg_command_buffer *cmd)
+{
+   struct pvg_device *dev = cmd->dev;
+   uint32_t ids[256];
+   uint32_t count = 0;
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
+      if (count < ARRAY_SIZE(ids) && *heap != dev->scratch)
+         ids[count++] = (*heap)->id;
+   }
+   util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
+      if (count < ARRAY_SIZE(ids))
+         ids[count++] = (*texture)->id;
+   }
+   simple_mtx_unlock(&dev->lock);
+   if (count)
+      pvg_wire_use_compute_resources(&cmd->wire, ids, count, 3);
+}
+
 void
 pvg_encoder_use_heaps(struct pvg_encoder *encoder)
 {
@@ -174,7 +196,7 @@ encoder_destroy(struct pvg_object *object)
 static uint32_t
 texture_id(struct pvg_texture *texture)
 {
-   return texture ? texture->id : 0;
+   return texture ? texture->render_id : 0;
 }
 
 /* Writes a render encoder's segment, whole. */
@@ -363,8 +385,8 @@ open_compute(struct pvg_compute_encoder *c)
          pvg_wire_set_threadgroup_memory_length(&e->cmd->wire, i,
                                                 c->threadgroup_memory[i]);
    }
-   /* Compute 135, useResource for a compute segment, is not in the library
-    * yet; a kernel that reaches memory by address does not see it. */
+   /* Compute 135: what a kernel reaches by number. */
+   use_everything_compute(e->cmd);
 }
 
 static void
@@ -421,9 +443,7 @@ mtl_copy_from_buffer_to_buffer(mtl_compute_encoder *encoder,
 static uint32_t
 base_id(struct pvg_texture *texture)
 {
-   return texture->parent && texture->parent->id == texture->id
-             ? texture->parent->id
-             : texture->id;
+   return texture->render_id;
 }
 
 void

@@ -1147,6 +1147,19 @@ pvg_wire_use_resources(struct pvg_wire *wire, const uint32_t *resources, uint32_
       put32(at + 16 + 4 * i, resources[i]);
 }
 
+void
+pvg_wire_use_compute_resources(struct pvg_wire *wire, const uint32_t *resources, uint32_t count, uint32_t usage)
+{
+   uint8_t *at = command(wire, 135, 16 + 4 * count);
+
+   if (!at)
+      return;
+   put32(at + 8, count);
+   put16(at + 12, usage);
+   for (uint32_t i = 0; i < count; ++i)
+      put32(at + 16 + 4 * i, resources[i]);
+}
+
 size_t
 pvg_wire_texture_view(void *out, size_t size, uint32_t number, uint32_t base, uint32_t format)
 {

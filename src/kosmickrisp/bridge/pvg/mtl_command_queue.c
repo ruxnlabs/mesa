@@ -25,6 +25,7 @@
 #include "pvg_render.h"
 
 #include "c11/threads.h"
+#include "util/list.h"
 #include "util/os_time.h"
 
 #include <errno.h>
@@ -97,6 +98,9 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
                          mtl_command_allocator *allocator)
 {
    struct pvg_command_buffer *cmd = command_buffer;
+   /* The host reads the segments when it runs them: they are written again
+    * only once the last submit of them is done. */
+   pvg_device_wait(cmd->dev, cmd->last_stamp);
    pvg_wire_init(&cmd->wire, cmd->cpu, cmd->size);
    cmd->segment_count = 0;
    cmd->failed = false;
@@ -202,18 +206,127 @@ mtl_commit_options_add_feedback_handler(mtl_commit_options *options,
    }
 }
 
-/* The queue */
+/* The queue. With QUEUE a commit returns before the GPU is done, and a
+ * thread of the queue's waits for the numbers in their order and then calls
+ * the feedback handlers and signals the events that came after them. */
+
+struct pvg_event;
+static void event_signal(struct pvg_event *event, uint64_t value);
+
+#define PVG_MOST_STAMPS 16
+
+struct pvg_pending {
+   struct list_head link;
+   uint64_t stamps[PVG_MOST_STAMPS];
+   uint32_t stamp_count;
+   bool failed; /* refused before it was queued */
+   const char *message;
+   struct pvg_commit_options *options; /* or NULL */
+   struct pvg_event *event;            /* or NULL */
+   uint64_t value;
+};
 
 struct pvg_queue {
    struct pvg_object base;
    struct pvg_device *dev;
    mtx_t lock;
+   cnd_t changed;
+   struct list_head pending;
+   thrd_t thread;
+   bool has_thread, stop;
 };
+
+static void
+finish(struct pvg_pending *p, enum mtl_command_queue_error error,
+       const char *message)
+{
+   if (p->options) {
+      for (uint32_t i = 0; i < p->options->count; i++) {
+         struct mtl_feedback_data data = {
+            .user_data = p->options->data[i],
+            .error_message = message,
+            .error = error,
+         };
+         p->options->callbacks[i](&data);
+      }
+      mtl_release(p->options);
+   }
+   if (p->event) {
+      pvg_log("an event signalled with %llu\n", (unsigned long long)p->value);
+      event_signal(p->event, p->value);
+      mtl_release(p->event);
+   }
+   free(p);
+}
+
+/* Waits for each number of a pending entry and finishes it. */
+static void
+complete(struct pvg_queue *queue, struct pvg_pending *p)
+{
+   enum mtl_command_queue_error error =
+      p->failed ? MTL_COMMAND_QUEUE_ERROR_INTERNAL : MTL_COMMAND_QUEUE_ERROR_NONE;
+   const char *message = p->message;
+   for (uint32_t i = 0; i < p->stamp_count; i++) {
+      int ret = pvg_device_wait(queue->dev, p->stamps[i]);
+      pvg_log("submit %llu done: %d\n", (unsigned long long)p->stamps[i], ret);
+      if (ret) {
+         error = MTL_COMMAND_QUEUE_ERROR_INTERNAL;
+         message = ret == -EIO ? "the device refused a command buffer"
+                               : "waiting for a submit failed";
+      }
+   }
+   finish(p, error, message);
+}
+
+static int
+queue_thread(void *data)
+{
+   struct pvg_queue *queue = data;
+   mtx_lock(&queue->lock);
+   for (;;) {
+      while (list_is_empty(&queue->pending) && !queue->stop)
+         cnd_wait(&queue->changed, &queue->lock);
+      if (list_is_empty(&queue->pending))
+         break;
+      struct pvg_pending *p =
+         list_first_entry(&queue->pending, struct pvg_pending, link);
+      mtx_unlock(&queue->lock);
+      complete(queue, p);
+      mtx_lock(&queue->lock);
+      list_del(&p->link);
+      cnd_broadcast(&queue->changed);
+   }
+   mtx_unlock(&queue->lock);
+   return 0;
+}
+
+/* Hands an entry to the queue's thread, or finishes it here when submits
+ * wait anyway. */
+static void
+add_pending(struct pvg_queue *queue, struct pvg_pending *p)
+{
+   if (!queue->has_thread) {
+      complete(queue, p);
+      return;
+   }
+   mtx_lock(&queue->lock);
+   list_addtail(&p->link, &queue->pending);
+   cnd_broadcast(&queue->changed);
+   mtx_unlock(&queue->lock);
+}
 
 static void
 queue_destroy(struct pvg_object *object)
 {
    struct pvg_queue *queue = (struct pvg_queue *)object;
+   if (queue->has_thread) {
+      mtx_lock(&queue->lock);
+      queue->stop = true;
+      cnd_broadcast(&queue->changed);
+      mtx_unlock(&queue->lock);
+      thrd_join(queue->thread, NULL);
+   }
+   cnd_destroy(&queue->changed);
    mtx_destroy(&queue->lock);
    mtl_release(queue->dev);
 }
@@ -221,13 +334,18 @@ queue_destroy(struct pvg_object *object)
 mtl_command_queue *
 mtl_new_command_queue(mtl_device *device)
 {
-   /* Falls away: the task's ring is the queue. */
+   /* The task's ring is the queue. */
    struct pvg_queue *queue =
       pvg_object_new(sizeof(*queue), PVG_TYPE_QUEUE, queue_destroy);
    if (queue == NULL)
       return NULL;
    queue->dev = mtl_retain(device);
    mtx_init(&queue->lock, mtx_plain);
+   cnd_init(&queue->changed);
+   list_inithead(&queue->pending);
+   if (queue->dev->queued &&
+       thrd_create(&queue->thread, queue_thread, queue) == thrd_success)
+      queue->has_thread = true;
    return queue;
 }
 
@@ -287,52 +405,51 @@ mtl_command_queue_commit(mtl_command_queue *queue,
 {
    struct pvg_queue *q = queue;
    struct pvg_device *dev = q->dev;
-   struct pvg_commit_options *o = options;
+   struct pvg_pending *p = calloc(1, sizeof(*p));
    struct drm_pvg_resource *list =
       malloc(sizeof(*list) * MAX2(dev->max_resources, 1));
-   const char *message = NULL;
-   enum mtl_command_queue_error error = MTL_COMMAND_QUEUE_ERROR_NONE;
 
-   mtx_lock(&q->lock);
-   for (uint32_t c = 0; c < count && list; c++) {
+   if (p == NULL || list == NULL) {
+      free(list);
+      if (p == NULL)
+         return;
+      p->failed = true;
+      p->message = "no memory for the resource list";
+      p->options = mtl_retain(options);
+      add_pending(q, p);
+      return;
+   }
+   p->options = mtl_retain(options);
+
+   for (uint32_t c = 0; c < count; c++) {
       struct pvg_command_buffer *cmd = command_buffers[c];
       if (cmd->failed) {
-         error = MTL_COMMAND_QUEUE_ERROR_INTERNAL;
-         message = "the bridge could not write a command";
+         p->failed = true;
+         p->message = "the bridge could not write a command";
          continue;
       }
       uint32_t resources = list_resources(dev, cmd, list, dev->max_resources);
       uint32_t per_submit = MIN2(dev->max_buffers, 16);
       for (uint32_t s = 0; s < cmd->segment_count; s += per_submit) {
          uint32_t n = MIN2(per_submit, cmd->segment_count - s);
+         uint64_t stamp = 0;
          int ret = pvg_device_submit(dev, list, resources, &cmd->segments[s], n,
-                                     NULL);
+                                     &stamp);
          if (ret) {
-            error = ret == -EIO ? MTL_COMMAND_QUEUE_ERROR_INTERNAL
-                                : MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED;
-            message = ret == -EIO ? "the device refused a command buffer"
-                                  : strerror(-ret);
+            p->failed = true;
+            p->message = ret == -EIO ? "the device refused a command buffer"
+                                     : "the submit was refused";
+            continue;
          }
+         cmd->last_stamp = stamp;
+         if (p->stamp_count < PVG_MOST_STAMPS)
+            p->stamps[p->stamp_count++] = stamp;
+         else
+            p->stamps[PVG_MOST_STAMPS - 1] = stamp;
       }
-   }
-   mtx_unlock(&q->lock);
-   if (list == NULL) {
-      error = MTL_COMMAND_QUEUE_ERROR_OUT_OF_MEMORY;
-      message = "no memory for the resource list";
    }
    free(list);
-
-   /* Version 1: the GPU is done now. */
-   if (o) {
-      for (uint32_t i = 0; i < o->count; i++) {
-         struct mtl_feedback_data data = {
-            .user_data = o->data[i],
-            .error_message = message,
-            .error = error,
-         };
-         o->callbacks[i](&data);
-      }
-   }
+   add_pending(q, p);
 }
 
 void
@@ -386,22 +503,25 @@ event_signal(struct pvg_event *event, uint64_t value)
    mtx_unlock(&event->lock);
 }
 
-/* Waits until the value is there; false when the time ran out. */
+/* Waits until the value is there; false when the time ran out. C11's timed
+ * wait counts on the calendar's clock, TIME_UTC. */
 static bool
 event_wait(struct pvg_event *event, uint64_t value, uint64_t timeout_ms)
 {
-   int64_t until = os_time_get_nano() + (int64_t)MIN2(timeout_ms, INT64_MAX / 2000000) * 1000000;
+   struct timespec until;
+   timespec_get(&until, TIME_UTC);
+   if (timeout_ms != UINT64_MAX) {
+      uint64_t ns = until.tv_nsec + (timeout_ms % 1000) * 1000000ull;
+      until.tv_sec += timeout_ms / 1000 + ns / 1000000000ull;
+      until.tv_nsec = ns % 1000000000ull;
+   }
    bool reached = true;
    mtx_lock(&event->lock);
    while (event->value < value) {
-      struct timespec ts = {
-         .tv_sec = until / 1000000000,
-         .tv_nsec = until % 1000000000,
-      };
-      if (timeout_ms == UINT64_MAX)
+      if (timeout_ms == UINT64_MAX) {
          cnd_wait(&event->changed, &event->lock);
-      else if (cnd_timedwait(&event->changed, &event->lock, &ts) ==
-               thrd_timedout) {
+      } else if (cnd_timedwait(&event->changed, &event->lock, &until) ==
+                 thrd_timedout) {
          reached = event->value >= value;
          break;
       }
@@ -413,7 +533,16 @@ event_wait(struct pvg_event *event, uint64_t value, uint64_t timeout_ms)
 void
 mtl_signal_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
 {
-   event_signal(event, value);
+   /* Signalled when every submit before it is done: after the entries the
+    * queue's thread has. */
+   struct pvg_pending *p = calloc(1, sizeof(*p));
+   if (p == NULL) {
+      event_signal(event, value);
+      return;
+   }
+   p->event = mtl_retain(event);
+   p->value = value;
+   add_pending(queue, p);
 }
 
 void

@@ -3,8 +3,10 @@
  * What a program asks of the pvg driver, the guest driver for Apple's
  * paravirtualized graphics device, through its DRM file.
  *
- * Version 1. The page of notes beside this file, README.md, says what each
- * call does and who writes which bytes.
+ * Version 2. The page of notes beside this file, README.md, says what each
+ * call does and who writes which bytes. Version 1's calls are as they were;
+ * version 2 adds a submit that does not wait, a call that waits for it, and
+ * the sharing of buffer objects through PRIME.
  *
  * In short: every open file of the device has a task of its own on the host.
  * A program makes buffer objects, which are memory it maps and which lies in
@@ -28,9 +30,12 @@ extern "C" {
 #define DRM_PVG_OBJECT_PLACEMENT	0x04
 #define DRM_PVG_SUBMIT			0x05
 #define DRM_PVG_SYNC			0x06
+/* Version 2. */
+#define DRM_PVG_QUEUE			0x07
+#define DRM_PVG_WAIT			0x08
 
 /* The version of this interface that this file describes. */
-#define PVG_UAPI_VERSION		1
+#define PVG_UAPI_VERSION		2
 
 /* The device counts memory in pages of this size, whatever the guest's is. */
 #define PVG_DEVICE_PAGE_SIZE		0x4000
@@ -48,6 +53,13 @@ extern "C" {
 #define PVG_PARAM_TASK_BYTES		5
 /* The longest description of an object, in bytes. */
 #define PVG_PARAM_MAX_DESCRIPTION	6
+/*
+ * Version 2. Whether the file's task has a ring of its own, which is when
+ * QUEUE returns before the GPU is done: 1 or 0. Asking defines the task.
+ */
+#define PVG_PARAM_OWN_RING		7
+/* How many queued submits of a file can be in flight at once. */
+#define PVG_PARAM_MAX_QUEUED		8
 
 struct drm_pvg_get_param {
 	__u32 param;
@@ -91,6 +103,8 @@ struct drm_pvg_bo_create {
 #define PVG_OBJECT_TEXTURE		2
 #define PVG_OBJECT_FUNCTION		6
 #define PVG_OBJECT_STATE		7
+/* Version 2: a view of a texture of kind 2 or 11, which it names. */
+#define PVG_OBJECT_TEXTURE_VIEW		8
 #define PVG_OBJECT_SURFACE_TEXTURE	11
 
 /* For PVG_OBJECT_BUFFER: the host keeps the bytes, the guest's are not written. */
@@ -116,12 +130,15 @@ struct drm_pvg_bo_create {
  *   STATE            0          nothing                   one operation
  *   SURFACE_TEXTURE  a surface  8: the mapping's id       the operation for a
  *                                                         texture on a surface
+ *   TEXTURE_VIEW     0          nothing                   the operation for a
+ *                                                         view, 7, 8 or 27
  *
  * offset and size name the part of the buffer object the object uses: a
  * buffer's bytes, the memory a texture is loaded from and written back to,
  * a function's Metal library. For BUFFER and TEXTURE the offset has to be a
- * multiple of PVG_DEVICE_PAGE_SIZE, and for TEXTURE the size too. For STATE
- * and SURFACE_TEXTURE both are 0.
+ * multiple of PVG_DEVICE_PAGE_SIZE, and for TEXTURE the size too. For STATE,
+ * SURFACE_TEXTURE and TEXTURE_VIEW both are 0. A texture with views can't be
+ * destroyed before them: EBUSY.
  *
  * The kernel checks what it writes and that the tail's operation names this
  * object's number. The host reads the description later, when a command
@@ -212,6 +229,50 @@ struct drm_pvg_sync {
 	__u32 flags;	/* 0 */
 };
 
+/*
+ * Version 2. Hands the device command buffers as SUBMIT does, with the same
+ * resources and checks, and returns when the command is in the task's ring:
+ * before the GPU has done it. stamp is the submit's number, the file's own:
+ * 1 for its first QUEUE and one more for each after. A ring runs its commands
+ * in order, so when a number is done all lower ones are.
+ *
+ * Until the submit is done, the memory of its command buffers and of what
+ * they read is the host's to read: write it again only after. The buffer
+ * objects the command buffers lie in stay in the task until then, also when
+ * their handles are closed.
+ *
+ * Each queued submit is a fence. Resources named PVG_RESOURCE_WRITTEN get it
+ * in their memory's reservation, so a page flip of that memory waits for it.
+ * With PVG_QUEUE_FENCE_OUT, fence_fd comes back as a sync_file of it.
+ *
+ * Where the task has no ring of its own the call waits as SUBMIT does, and
+ * the number is done when it returns. See README.md.
+ */
+#define PVG_QUEUE_FENCE_OUT		(1 << 0)
+
+struct drm_pvg_queue {
+	__u64 resources;	/* a pointer to resource_count struct drm_pvg_resource */
+	__u64 buffers;		/* a pointer to buffer_count struct drm_pvg_command_buffer */
+	__u32 resource_count;
+	__u32 buffer_count;
+	__u32 flags;		/* PVG_QUEUE_FENCE_OUT or 0 */
+	__s32 fence_fd;		/* out, with PVG_QUEUE_FENCE_OUT: a sync_file; else -1 */
+	__u64 stamp;		/* out: the submit's number */
+};
+
+/*
+ * Version 2. Sleeps until the file's submit with this number is done, or
+ * until timeout_ns, a time on CLOCK_MONOTONIC, has come; 0 only looks.
+ * 0: done. EIO: the device refused it. ETIMEDOUT: the time came first.
+ * EINVAL: a number not handed out yet.
+ */
+struct drm_pvg_wait {
+	__u64 stamp;
+	__s64 timeout_ns;
+	__u32 flags;	/* 0 */
+	__u32 pad;
+};
+
 #define DRM_IOCTL_PVG_GET_PARAM \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_GET_PARAM, struct drm_pvg_get_param)
 #define DRM_IOCTL_PVG_BO_CREATE \
@@ -226,6 +287,10 @@ struct drm_pvg_sync {
 	DRM_IOW(DRM_COMMAND_BASE + DRM_PVG_SUBMIT, struct drm_pvg_submit)
 #define DRM_IOCTL_PVG_SYNC \
 	DRM_IOW(DRM_COMMAND_BASE + DRM_PVG_SYNC, struct drm_pvg_sync)
+#define DRM_IOCTL_PVG_QUEUE \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_QUEUE, struct drm_pvg_queue)
+#define DRM_IOCTL_PVG_WAIT \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_PVG_WAIT, struct drm_pvg_wait)
 
 #if defined(__cplusplus)
 }

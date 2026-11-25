@@ -52,6 +52,7 @@ struct pvg_command_buffer {
    struct pvg_segment segments[PVG_MOST_SEGMENTS];
    uint32_t segment_count;
    bool failed; /* something was not written; the commit is refused */
+   uint64_t last_stamp; /* the last submit of its segments */
 
    /* Textures written by its render passes and blits, to be listed as
     * written. Everything else of the device is listed as read. */

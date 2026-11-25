@@ -118,9 +118,11 @@ struct pvg_device {
    void *own_cpu;
    uint64_t own_size;
 
-   /* The number of the last submit, and of the last one done. On
-    * version 1 of the interface every submit waits, so the two are the same
-    * when a call returns. */
+   /* The number of the last submit, and of the last one known done. On
+    * version 1 of the interface, or on the first ring, every submit waits,
+    * so the two are the same when a call returns. With a ring of the task's
+    * own, version 2's QUEUE returns at once and WAIT waits for a number. */
+   bool queued;
    uint64_t stamp, done;
 };
 
@@ -146,6 +148,10 @@ struct pvg_texture {
    struct pvg_heap *heap; /* NULL for a texture that is another's */
    struct pvg_texture *parent;
    uint32_t id;
+   /* What a pass or a blit names: the texture's own number, or for a view
+    * that is its texture whole, the texture's. Rendering into a view of
+    * kind 8 is not seen yet. */
+   uint32_t render_id;
    uint64_t resource_id;
    struct pvg_wire_texture desc;
 };
@@ -210,6 +216,10 @@ int pvg_device_submit(struct pvg_device *dev,
                       uint32_t resource_count,
                       const struct pvg_segment *segments,
                       uint32_t segment_count, uint64_t *stamp);
+
+/* Waits until submit `stamp` is done: 0, or -EIO when the device refused
+ * it. Returns at once for a number that is known done. */
+int pvg_device_wait(struct pvg_device *dev, uint64_t stamp);
 
 /* Finds the heap whose range holds a GPU address. */
 struct pvg_heap *pvg_device_heap_at(struct pvg_device *dev, uint64_t address,

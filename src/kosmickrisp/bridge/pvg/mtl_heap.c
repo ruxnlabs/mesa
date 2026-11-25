@@ -281,6 +281,7 @@ mtl_new_texture_with_descriptor(mtl_heap *heap,
       goto fail;
    }
    texture->heap = mtl_retain(h);
+   texture->render_id = texture->id;
    texture->base.destroy = texture_destroy;
    simple_mtx_lock(&dev->lock);
    util_dynarray_append(&dev->textures, texture);
@@ -406,12 +407,10 @@ mtl_new_texture_view_with(mtl_texture *texture,
    view->base.destroy = texture_destroy;
    view->parent = mtl_retain(base);
    view->heap = NULL;
-   if (whole)
-      /* A view that is its texture whole is the texture. */
-      return view;
+   view->render_id = whole ? base->id : 0;
 
-   /* Else an object of kind 8: operation 7, 8 or 27 as tools/pvg-wire
-    * writes them. */
+   /* An object of kind 8: operation 7, or 8 and 27 for ranges and swizzles,
+    * as tools/pvg-wire writes them. Version 2 of the interface makes it. */
    uint8_t operation[64];
    uint8_t channels[4];
    size_t length;
@@ -442,10 +441,19 @@ mtl_new_texture_view_with(mtl_texture *texture,
    };
    int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
    if (ret) {
+      pvg_device_free_id(dev, view->id);
+      view->id = base->id;
+      if (whole) {
+         /* Version 1 has no kind 8: a view that is its texture whole is
+          * the texture. */
+         return view;
+      }
       pvg_warn_once("a view of part of a texture needs object kind 8, which "
                     "the kernel driver refused: %s", strerror(-ret));
-      goto fail_id;
+      goto fail;
    }
+   if (!whole)
+      view->render_id = view->id;
    view->desc.format = layout->format.mtl;
    view->desc.type = type;
    view->desc.levels = layout->num_levels;

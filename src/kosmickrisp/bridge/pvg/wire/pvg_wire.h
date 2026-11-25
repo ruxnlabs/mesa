@@ -336,6 +336,10 @@ void pvg_wire_draw_indexed_base(struct pvg_wire *wire, uint32_t primitive, uint6
 
 /* Compute commands. */
 void pvg_wire_set_compute_pipeline(struct pvg_wire *wire, uint32_t pipeline);
+/* pvg_wire_use_resources for a compute pass: the dispatches after it reach
+ * these resources though no binding names them. `usage` is MTLResourceUsage. */
+void pvg_wire_use_compute_resources(struct pvg_wire *wire, const uint32_t *resources, uint32_t count,
+                                    uint32_t usage);
 void pvg_wire_set_buffer(struct pvg_wire *wire, uint32_t index, uint32_t buffer, uint64_t offset);
 void pvg_wire_set_buffer_offset(struct pvg_wire *wire, uint32_t index, uint64_t offset);
 void pvg_wire_set_texture(struct pvg_wire *wire, uint32_t index, uint32_t texture);

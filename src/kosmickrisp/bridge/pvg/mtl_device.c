@@ -14,6 +14,7 @@
 
 #include "pvg_private.h"
 
+#include "util/os_time.h"
 #include "util/u_math.h"
 
 #include <errno.h>
@@ -181,23 +182,72 @@ pvg_device_submit(struct pvg_device *dev,
          .size = segments[i].size,
       };
    }
-   struct drm_pvg_submit submit = {
-      .resources = (uintptr_t)resources,
-      .buffers = (uintptr_t)buffers,
-      .resource_count = resource_count,
-      .buffer_count = segment_count,
-   };
-   /* Version 1's submit returns when the GPU is done. Version 2's QUEUE and
-    * WAIT take the same lists; until the kernel driver has them, this waits. */
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_SUBMIT, &submit);
-   simple_mtx_lock(&dev->lock);
-   uint64_t number = ++dev->stamp;
-   dev->done = number;
-   simple_mtx_unlock(&dev->lock);
+   int ret;
+   uint64_t number;
+   if (dev->queued) {
+      /* Version 2 on a ring of the task's own: QUEUE returns at once with
+       * the submit's number, the file's own. */
+      struct drm_pvg_queue queue = {
+         .resources = (uintptr_t)resources,
+         .buffers = (uintptr_t)buffers,
+         .resource_count = resource_count,
+         .buffer_count = segment_count,
+         .fence_fd = -1,
+      };
+      ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_QUEUE, &queue);
+      simple_mtx_lock(&dev->lock);
+      if (ret == 0)
+         dev->stamp = queue.stamp;
+      number = dev->stamp;
+      simple_mtx_unlock(&dev->lock);
+   } else {
+      /* Version 1's submit, which returns when the GPU is done. */
+      struct drm_pvg_submit submit = {
+         .resources = (uintptr_t)resources,
+         .buffers = (uintptr_t)buffers,
+         .resource_count = resource_count,
+         .buffer_count = segment_count,
+      };
+      ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_SUBMIT, &submit);
+      simple_mtx_lock(&dev->lock);
+      number = ++dev->stamp;
+      dev->done = number;
+      simple_mtx_unlock(&dev->lock);
+   }
    if (stamp)
       *stamp = number;
    pvg_log("submit %llu: %u resources, %u segments: %d\n",
            (unsigned long long)number, resource_count, segment_count, ret);
+   return ret;
+}
+
+int
+pvg_device_wait(struct pvg_device *dev, uint64_t stamp)
+{
+   simple_mtx_lock(&dev->lock);
+   bool done = !dev->queued || stamp == 0 || stamp <= dev->done;
+   simple_mtx_unlock(&dev->lock);
+   if (done)
+      return 0;
+
+   int ret;
+   do {
+      /* A second at a time, so that a wait that never ends says so. */
+      struct drm_pvg_wait wait = {
+         .stamp = stamp,
+         .timeout_ns = os_time_get_nano() + 1000000000ll,
+      };
+      ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_WAIT, &wait);
+      if (ret == -ETIMEDOUT)
+         pvg_log("still waiting for submit %llu\n", (unsigned long long)stamp);
+   } while (ret == -ETIMEDOUT);
+   if (ret == 0 || ret == -EIO) {
+      simple_mtx_lock(&dev->lock);
+      /* Numbers are done in their order. */
+      if (stamp > dev->done)
+         dev->done = stamp;
+      simple_mtx_unlock(&dev->lock);
+   }
    return ret;
 }
 
@@ -257,7 +307,10 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
 
    /* The bridge's own memory is used by one submit at a time: version 1's
     * submit waits. */
-   int ret = pvg_device_submit(dev, list, count, segments, segment_count, NULL);
+   uint64_t stamp;
+   int ret = pvg_device_submit(dev, list, count, segments, segment_count, &stamp);
+   if (ret == 0)
+      ret = pvg_device_wait(dev, stamp);
    if (ret)
       return ret;
 
@@ -376,10 +429,16 @@ mtl_device_create(void)
    dev->max_resources = get_param(fd, PVG_PARAM_MAX_RESOURCES);
    dev->max_buffers = get_param(fd, PVG_PARAM_MAX_BUFFERS);
    dev->task_bytes = get_param(fd, PVG_PARAM_TASK_BYTES);
+   /* A submit that does not wait needs version 2 and a ring of the task's
+    * own; on the first ring QUEUE waits as SUBMIT does. KK_PVG_SUBMIT=1
+    * keeps version 1's submit. */
+   dev->queued = dev->uapi_version >= 2 && !getenv("KK_PVG_SUBMIT") &&
+                 get_param(fd, PVG_PARAM_OWN_RING) == 1;
    pvg_log("interface %u, %u objects, %u resources, %u buffers a submit, "
-           "%llu bytes\n",
+           "%llu bytes, %s\n",
            dev->uapi_version, dev->max_objects, dev->max_resources,
-           dev->max_buffers, (unsigned long long)dev->task_bytes);
+           dev->max_buffers, (unsigned long long)dev->task_bytes,
+           dev->queued ? "QUEUE and WAIT" : "SUBMIT");
    if (dev->uapi_version < 1 || dev->max_objects < 2 ||
        dev->max_buffers < 2 || dev->task_bytes == 0)
       goto fail;
