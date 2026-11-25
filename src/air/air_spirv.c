@@ -43,11 +43,20 @@ air_stage_from_name(const char *name)
       {"vert", MESA_SHADER_VERTEX},
       {"comp", MESA_SHADER_COMPUTE},
    };
+   /* The word that comes last: a set's file is named NAME.STAGE.spv, and
+    * NAME may hold another stage's word, as "fragmentshaderbarycentrics". */
+   const char *last = NULL;
+   mesa_shader_stage stage = MESA_SHADER_NONE;
    for (int i = 0; i < ARRAY_SIZE(stages); i++) {
-      if (strstr(name, stages[i].word))
-         return stages[i].stage;
+      for (const char *at = strstr(name, stages[i].word); at;
+           at = strstr(at + 1, stages[i].word)) {
+         if (!last || at > last) {
+            last = at;
+            stage = stages[i].stage;
+         }
+      }
    }
-   return MESA_SHADER_NONE;
+   return stage;
 }
 
 /* What vk_spirv_to_nir does after the translation, without a device. */

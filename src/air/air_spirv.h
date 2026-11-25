@@ -12,7 +12,7 @@
 /* Reads a SPIR-V file. Returns NULL and says why on stderr. */
 uint32_t *air_read_spirv(const char *filename, size_t *word_count);
 
-/* "vert", "frag" or "comp" somewhere in the name. */
+/* "vert", "frag" or "comp" in the name: the one that comes last. */
 mesa_shader_stage air_stage_from_name(const char *name);
 
 /* SPIR-V for Vulkan to NIR with one entry point, functions inlined and the
