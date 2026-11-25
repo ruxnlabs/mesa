@@ -53,10 +53,13 @@ idep_air = declare_dependency(
   dependencies : air_deps,
 )
 
+# airc also runs one of KosmicKrisp's passes, for a test: its file is built
+# here as it is.
 executable(
   'airc',
-  files('airc.c'),
-  include_directories : [inc_include, inc_src],
+  files('airc.c', '../kosmickrisp/compiler/msl_nir_lower_common.c'),
+  include_directories : [inc_include, inc_src,
+                         include_directories('../kosmickrisp/compiler')],
   dependencies : [idep_air],
   install : true,
 )

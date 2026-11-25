@@ -8,6 +8,8 @@ Built with `-Dtools=air`. `airc` is the command line:
 
 `llvm-dis` of `OUT.bc` prints the module as text, on a machine that has LLVM.
 
+`--triangle-merge` runs KosmicKrisp's `msl_disable_triangle_merge` on a fragment shader's lowered NIR, as the driver does for one that takes derivatives; `air_oracle --triangle-merge` runs it on the oracle's side. The two are for a test of the pass, `tools/pvg-shader/test-edge.sh` in the project that holds this compiler.
+
 ## Who writes the bitcode
 
 The translator builds the module in a small form of our own, `air_ir.h`, and `air_bitcode.c` writes that as LLVM's bitstream. No LLVM is linked, and `meson setup` wants none.
