@@ -906,6 +906,46 @@ pvg_wire_draw_indexed(struct pvg_wire *wire, uint32_t primitive, uint64_t count,
 }
 
 void
+pvg_wire_draw_indirect(struct pvg_wire *wire, uint32_t primitive, uint32_t buffer, uint64_t offset)
+{
+   uint8_t *at = command(wire, 16, 24);
+
+   if (!at)
+      return;
+   put64(at + 8, offset);
+   put32(at + 16, buffer);
+   put16(at + 20, primitive);
+}
+
+void
+pvg_wire_draw_indexed_indirect(struct pvg_wire *wire, uint32_t primitive, uint32_t index_type,
+                               uint32_t index_buffer, uint64_t index_offset, uint32_t indirect_buffer,
+                               uint64_t indirect_offset)
+{
+   uint8_t *at = command(wire, 17, 36);
+
+   if (!at)
+      return;
+   put16(at + 8, primitive);
+   put16(at + 10, index_type);
+   put32(at + 12, index_buffer);
+   put32(at + 16, indirect_buffer);
+   put64(at + 20, index_offset);
+   put64(at + 28, indirect_offset);
+}
+
+void
+pvg_wire_set_visibility_result_mode(struct pvg_wire *wire, uint32_t mode, uint64_t offset)
+{
+   uint8_t *at = command(wire, 132, 24);
+
+   if (!at)
+      return;
+   put64(at + 8, offset);
+   put16(at + 16, mode);
+}
+
+void
 pvg_wire_set_compute_pipeline(struct pvg_wire *wire, uint32_t pipeline)
 {
    command_ref(wire, 208, pipeline);
@@ -944,6 +984,19 @@ pvg_wire_dispatch(struct pvg_wire *wire, const uint64_t groups[3], const uint64_
       return;
    put64s(at + 8, groups);
    put64s(at + 32, threads_per_group);
+}
+
+void
+pvg_wire_dispatch_indirect(struct pvg_wire *wire, uint32_t buffer, uint64_t offset,
+                           const uint64_t threads_per_group[3])
+{
+   uint8_t *at = command(wire, 201, 44);
+
+   if (!at)
+      return;
+   put64s(at + 8, threads_per_group);
+   put64(at + 32, offset);
+   put32(at + 40, buffer);
 }
 
 void

@@ -333,6 +333,17 @@ void pvg_wire_draw_indexed_instanced(struct pvg_wire *wire, uint32_t primitive, 
 void pvg_wire_draw_indexed_base(struct pvg_wire *wire, uint32_t primitive, uint64_t count, uint32_t index_type,
                                 uint32_t buffer, uint64_t offset, uint64_t instances, int64_t base_vertex,
                                 uint64_t base_instance);
+/*
+ * Draws whose arguments the GPU reads from a buffer: 16, and 17 with an
+ * index buffer. The buffer holds Metal's MTLDrawPrimitivesIndirectArguments
+ * or MTLDrawIndexedPrimitivesIndirectArguments at the offset.
+ */
+void pvg_wire_draw_indirect(struct pvg_wire *wire, uint32_t primitive, uint32_t buffer, uint64_t offset);
+void pvg_wire_draw_indexed_indirect(struct pvg_wire *wire, uint32_t primitive, uint32_t index_type,
+                                    uint32_t index_buffer, uint64_t index_offset, uint32_t indirect_buffer,
+                                    uint64_t indirect_offset);
+/* 132: what the draws after it write into the pass's visibility buffer, at an offset. */
+void pvg_wire_set_visibility_result_mode(struct pvg_wire *wire, uint32_t mode, uint64_t offset);
 
 /* Compute commands. */
 void pvg_wire_set_compute_pipeline(struct pvg_wire *wire, uint32_t pipeline);
@@ -345,6 +356,9 @@ void pvg_wire_set_buffer_offset(struct pvg_wire *wire, uint32_t index, uint64_t 
 void pvg_wire_set_texture(struct pvg_wire *wire, uint32_t index, uint32_t texture);
 void pvg_wire_set_sampler(struct pvg_wire *wire, uint32_t index, uint32_t sampler);
 void pvg_wire_dispatch(struct pvg_wire *wire, const uint64_t groups[3], const uint64_t threads_per_group[3]);
+/* 201: as many groups as the buffer says at the offset, three u32 words. */
+void pvg_wire_dispatch_indirect(struct pvg_wire *wire, uint32_t buffer, uint64_t offset,
+                                const uint64_t threads_per_group[3]);
 void pvg_wire_set_stage_in_region(struct pvg_wire *wire, const uint64_t origin[3], const uint64_t size[3]);
 void pvg_wire_set_threadgroup_memory_length(struct pvg_wire *wire, uint32_t index, uint64_t length);
 void pvg_wire_memory_barrier(struct pvg_wire *wire, uint32_t scope); /* MTLBarrierScope */
