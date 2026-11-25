@@ -187,7 +187,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_image_view_min_lod = pdev->info.gpu_apple_family >= 11 ||
                                 KK_EXPERIMENTAL(IMAGE_VIEW_MIN_LOD),
       .EXT_load_store_op_none = true,
-      .EXT_map_memory_placed = true,
+      /* Placing a mapping is done with Mach's calls, kk_bo.c. */
+      .EXT_map_memory_placed = DETECT_OS_APPLE,
       .EXT_memory_budget = true,
       .EXT_multi_draw = true,
       .EXT_mutable_descriptor_type = true,
@@ -478,9 +479,9 @@ kk_get_device_features(
       .minLod = supported_extensions->EXT_image_view_min_lod,
 
       /* VK_EXT_map_memory_placed */
-      .memoryMapPlaced = true,
+      .memoryMapPlaced = DETECT_OS_APPLE,
       .memoryMapRangePlaced = false,
-      .memoryUnmapReserve = true,
+      .memoryUnmapReserve = DETECT_OS_APPLE,
 
       /* VK_EXT_multi_draw */
       .multiDraw = true,

@@ -139,11 +139,13 @@ kk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       goto fail_init;
    }
 
+   /* Mach-O's UUID is 16 bytes. On Linux the build id is a SHA-1 of 20 bytes,
+    * and its first 16 do, as in Mesa's other drivers. */
    unsigned build_id_len = build_id_length(note);
-   if (build_id_len != VK_UUID_SIZE) {
+   if (build_id_len < VK_UUID_SIZE) {
       result = vk_errorf(
          NULL, VK_ERROR_INITIALIZATION_FAILED,
-         "build-id size does not match expected size (VK_UUID_SIZE which is 16 bytes)");
+         "build-id is shorter than VK_UUID_SIZE (16 bytes)");
       goto fail_init;
    }
 

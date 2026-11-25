@@ -136,6 +136,13 @@ kk_bo_map_placed(struct kk_device *dev, struct kk_bo *bo, void **addr)
                        "mach_vm_remap failed: %d", ret);
 
    *addr = (void *)dst_addr;
+#else
+   /* Elsewhere the bridge's own mapping is the one handed out, and placing
+    * one is not offered (EXT_map_memory_placed). */
+   if (*addr != NULL)
+      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                       "placed mappings are not supported here");
+   *addr = bo->cpu;
 #endif /* DETECT_OS_APPLE */
 
    return VK_SUCCESS;
@@ -160,6 +167,11 @@ kk_bo_unmap(struct kk_device *dev, struct kk_bo *bo, void *addr, bool reserved)
        * flag is set, so ignore the result */
       mach_vm_deallocate(mach_task_self(), unmap_addr, bo->size_B);
    }
+#else
+   /* The mapping is the bridge's and stays until the memory is freed. */
+   if (reserved)
+      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                       "reserved unmapping is not supported here");
 #endif /* DETECT_OS_APPLE */
 
    return VK_SUCCESS;

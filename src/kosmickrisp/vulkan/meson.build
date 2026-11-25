@@ -177,7 +177,7 @@ libkk = static_library(
 libvulkan_kosmickrisp = shared_library(
   'vulkan_kosmickrisp',
   link_whole: [libkk],
-  link_args: [ld_args_build_id, '-Wl,-undefined,dynamic_lookup'],
+  link_args: [ld_args_build_id, kk_link_args_undefined],
   gnu_symbol_visibility : 'hidden',
   install : true,
 )
