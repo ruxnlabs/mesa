@@ -118,6 +118,9 @@ air_gather_io(nir_shader *nir, nir_variable_mode mode,
 
       for (unsigned i = 0; i < count; i++) {
          unsigned location = var->data.location + i;
+         if (mode == nir_var_shader_out &&
+             nir->info.stage == MESA_SHADER_FRAGMENT && var->data.index)
+            location += AIR_DUAL_SOURCE;
          if (location >= AIR_IO_SLOTS)
             continue;
          struct air_io_slot *slot = &slots[location];
@@ -640,6 +643,14 @@ gather_interface(nir_shader *nir, struct air_shader_info *info)
       }
       info->writes_point_size =
          nir->info.outputs_written & VARYING_BIT_PSIZ;
+      info->reads_vertex_id =
+         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_VERTEX_ID) ||
+         BITSET_TEST(nir->info.system_values_read,
+                     SYSTEM_VALUE_VERTEX_ID_ZERO_BASE);
+      info->reads_instance_id =
+         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_INSTANCE_ID) ||
+         BITSET_TEST(nir->info.system_values_read,
+                     SYSTEM_VALUE_INSTANCE_INDEX);
    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       air_gather_io(nir, nir_var_shader_out, slots);
       for (unsigned i = FRAG_RESULT_DATA0; i <= FRAG_RESULT_DATA7; i++) {
@@ -695,8 +706,11 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    NIR_PASS(_, nir, nir_lower_frexp);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_lower_system_values);
-   if (nir->info.stage == MESA_SHADER_COMPUTE)
-      NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
+   if (nir->info.stage == MESA_SHADER_COMPUTE) {
+      /* A dispatch starts at 0: no base for a thread's or a group's place. */
+      const nir_lower_compute_system_values_options options = {0};
+      NIR_PASS(_, nir, nir_lower_compute_system_values, &options);
+   }
 
    /* A variable that is still in memory is an array indexed by something
     * that is not a constant. Each such read and write becomes a choice
@@ -845,10 +859,13 @@ air_shader_info_json(const struct air_shader_info *info)
       fprintf(f, "%s],\n", lists[l].count ? "\n " : "");
    }
    fprintf(f, " \"writes_depth\": %s,\n \"writes_point_size\": %s,\n"
-              " \"uses_discard\": %s\n}\n",
+              " \"uses_discard\": %s,\n \"reads_vertex_id\": %s,\n"
+              " \"reads_instance_id\": %s\n}\n",
            info->writes_depth ? "true" : "false",
            info->writes_point_size ? "true" : "false",
-           info->uses_discard ? "true" : "false");
+           info->uses_discard ? "true" : "false",
+           info->reads_vertex_id ? "true" : "false",
+           info->reads_instance_id ? "true" : "false");
    fclose(f);
    return out;
 }

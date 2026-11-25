@@ -1129,6 +1129,9 @@ emit_store_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    }
    unsigned location =
       nir_intrinsic_io_semantics(intr).location + nir_src_as_uint(intr->src[1]);
+   if (ctx->nir->info.stage == MESA_SHADER_FRAGMENT &&
+       nir_intrinsic_io_semantics(intr).dual_source_blend_index)
+      location += AIR_DUAL_SOURCE;
    unsigned first = nir_intrinsic_component(intr);
    unsigned mask = nir_intrinsic_write_mask(intr);
    LLVMValueRef value = get_src(ctx, intr->src[0]);
@@ -2399,10 +2402,16 @@ add_results(struct air_ctx *ctx)
          }
       } else {
          if (location >= FRAG_RESULT_DATA0 && location <= FRAG_RESULT_DATA7) {
-            /* The attachment's index, and a second number that was 0. */
+            /* The attachment's index, and which source of a blend. */
             md_add_string(ctx, &md, "air.render_target");
             md_add_i32(ctx, &md, location - FRAG_RESULT_DATA0);
             md_add_i32(ctx, &md, 0);
+         } else if (location >= FRAG_RESULT_DATA0 + AIR_DUAL_SOURCE &&
+                    location <= FRAG_RESULT_DATA7 + AIR_DUAL_SOURCE) {
+            md_add_string(ctx, &md, "air.render_target");
+            md_add_i32(ctx, &md,
+                       location - FRAG_RESULT_DATA0 - AIR_DUAL_SOURCE);
+            md_add_i32(ctx, &md, 1);
          } else if (location == FRAG_RESULT_DEPTH) {
             enum gl_frag_depth_layout layout = ctx->nir->info.fs.depth_layout;
             md_add_string(ctx, &md, "air.depth");

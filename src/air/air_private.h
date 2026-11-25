@@ -25,6 +25,10 @@ struct air_io_slot {
 
 #define AIR_IO_SLOTS 128
 
+/* A fragment output for the second source of a blend has its attachment's
+ * location, and this added to it to keep the two apart. */
+#define AIR_DUAL_SOURCE 32
+
 /* Fills slots[] from the variables of this mode, by their location. */
 void air_gather_io(nir_shader *nir, nir_variable_mode mode,
                    struct air_io_slot slots[AIR_IO_SLOTS]);

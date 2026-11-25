@@ -119,6 +119,10 @@ struct air_shader_info {
    bool writes_depth;
    bool writes_point_size;
    bool uses_discard;
+   /* Vertex: whether the function asks which vertex and which instance it
+    * is drawing. */
+   bool reads_vertex_id;
+   bool reads_instance_id;
 
    /* Compute: threads in a group. */
    uint32_t local_size[3];
