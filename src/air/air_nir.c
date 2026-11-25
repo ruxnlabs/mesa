@@ -695,8 +695,13 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
       return false;
    }
 
-   NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
-            nir_shader_get_entrypoint(nir), nir_var_shader_out);
+   /* NIR whose inputs and outputs are intrinsics already, as a Vulkan
+    * driver's lowering leaves it, keeps its io variables only to say what
+    * the interface is: nothing reads or writes them. */
+   bool io_lowered = nir->info.io_lowered;
+   if (!io_lowered)
+      NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
+               nir_shader_get_entrypoint(nir), nir_var_shader_out);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
@@ -731,8 +736,9 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    optimize(nir);
 
    NIR_PASS(_, nir, nir_remove_dead_variables,
-            nir_var_shader_in | nir_var_shader_out | nir_var_system_value |
-               nir_var_function_temp | nir_var_mem_push_const,
+            (io_lowered ? 0 : nir_var_shader_in | nir_var_shader_out) |
+               nir_var_system_value | nir_var_function_temp |
+               nir_var_mem_push_const,
             NULL);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    gather_interface(nir, info);
