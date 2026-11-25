@@ -423,6 +423,8 @@ mtl_command_queue_commit(mtl_command_queue *queue,
 
    for (uint32_t c = 0; c < count; c++) {
       struct pvg_command_buffer *cmd = command_buffers[c];
+      pvg_log("commit: a command buffer of %u segments%s\n", cmd->segment_count,
+              cmd->failed ? ", failed" : "");
       if (cmd->failed) {
          p->failed = true;
          p->message = "the bridge could not write a command";
