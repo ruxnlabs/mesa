@@ -15,6 +15,9 @@
  *   --bitcode FILE       our bitcode
  *   --llvm-bitcode FILE  LLVM's, for the same module
  *   --emit-llvm FILE     the module as LLVM's text, as LLVM's path made it
+ *   --fold-equal-floats  the bitcasts that stand for float vectors of equal
+ *                        elements go back to float vectors in ours; also
+ *                        when AIR_FOLD_EQUAL_FLOATS is set to 1
  *
  * This is the only file of the writer's that links LLVM.
  */
@@ -175,6 +178,54 @@ cast_op(LLVMOpcode opcode)
 
 static struct air_value *constant_of(struct from *f, LLVMValueRef v);
 
+/* With --fold-equal-floats: nir_to_air.c writes a float vector of equal
+ * elements as a bitcast from integers, because LLVM 23 writes the constant
+ * in a form Metal misreads. Ours writes every vector element by element, so
+ * here the bitcast goes back to the float vector it stands for, which then
+ * reaches Metal as our DATA record. */
+static bool fold_equal_floats;
+
+static struct air_value *
+folded_bitcast(struct from *f, LLVMValueRef from, struct air_type *type)
+{
+   if (!fold_equal_floats || type->kind != AIR_TYPE_VECTOR || !air_type_is_float(type->element) ||
+       !(LLVMIsAConstantDataVector(from) || LLVMIsAConstantVector(from)))
+      return NULL;
+
+   /* The integers' bits, from the first element's lowest on. */
+   LLVMTypeRef from_type = LLVMTypeOf(from);
+   unsigned count = LLVMGetVectorSize(from_type);
+   unsigned width = LLVMGetIntTypeWidth(LLVMGetElementType(from_type));
+   unsigned element_bits = air_type_bit_size(type->element);
+   uint8_t bits[64] = {0};
+   if (count * width > sizeof(bits) * 8 || type->n * element_bits != count * width)
+      return NULL;
+   for (unsigned i = 0; i < count; i++) {
+      LLVMValueRef e = LLVMGetAggregateElement(from, i);
+      if (!LLVMIsAConstantInt(e))
+         return NULL;
+      uint64_t value = LLVMConstIntGetZExtValue(e);
+      for (unsigned j = 0; j < width; j++) {
+         if ((value >> j) & 1) {
+            unsigned at = i * width + j;
+            bits[at / 8] |= 1u << (at % 8);
+         }
+      }
+   }
+   struct air_value *elements[16];
+   for (unsigned i = 0; i < type->n; i++) {
+      uint64_t value = 0;
+      for (unsigned j = 0; j < element_bits; j++) {
+         unsigned at = i * element_bits + j;
+         if (bits[at / 8] & (1u << (at % 8)))
+            value |= 1ull << j;
+      }
+      elements[i] = air_const_float_bits(type->element, value);
+   }
+   return air_const_vector(elements, type->n);
+}
+
+
 static struct air_value *
 elements_of(struct from *f, LLVMValueRef v, struct air_type *type,
             unsigned count, bool vector)
@@ -228,6 +279,11 @@ constant_of(struct from *f, LLVMValueRef v)
                          false);
    if (LLVMIsAConstantExpr(v)) {
       enum air_op op = cast_op(LLVMGetConstOpcode(v));
+      struct air_value *folded =
+         op == AIR_OP_BITCAST ? folded_bitcast(f, LLVMGetOperand(v, 0), type)
+                              : NULL;
+      if (folded)
+         return folded;
       if (op != AIR_OP_UNREACHABLE)
          return air_const_cast(op, constant_of(f, LLVMGetOperand(v, 0)), type);
       fail(f, "a constant expression of opcode %u", LLVMGetConstOpcode(v));
@@ -309,6 +365,12 @@ instr_of(struct from *f, LLVMValueRef in)
    struct air_value *ops[32];
    unsigned n = LLVMGetNumOperands(in);
    struct air_value *v = NULL;
+
+   struct air_value *folded =
+      opcode == LLVMBitCast ? folded_bitcast(f, LLVMGetOperand(in, 0), type)
+                            : NULL;
+   if (folded)
+      return folded;
 
    if (opcode != LLVMPHI && opcode != LLVMCondBr && opcode != LLVMUncondBr) {
       if (n > ARRAY_SIZE(ops)) {
@@ -732,6 +794,8 @@ main(int argc, char **argv)
          slot->slot = atoi(argv[++i]);
       } else if (!strcmp(a, "--flip-y")) {
          options.flip_y = true;
+      } else if (!strcmp(a, "--fold-equal-floats")) {
+         fold_equal_floats = true;
       } else if (a[0] == '-' && a[1]) {
          fprintf(stderr, "air_from_llvm: unknown option %s\n", a);
          return 1;
@@ -739,6 +803,9 @@ main(int argc, char **argv)
          file = a;
       }
    }
+   const char *fold = getenv("AIR_FOLD_EQUAL_FLOATS");
+   if (fold && !strcmp(fold, "1"))
+      fold_equal_floats = true;
    if (!file) {
       fprintf(stderr, "Usage: air_from_llvm [airc's options] "
                       "[--llvm-bitcode FILE] FILE.spv\n");
