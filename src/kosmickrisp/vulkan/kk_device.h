@@ -75,6 +75,9 @@ struct kk_sampler_heap {
 
 struct kk_precompiled_cache {
    struct kk_precompiled_shader shaders[LIBKK_NUM_PROGRAMS];
+   /* Whether a kernel's pipeline was made, or tried; under the lock. */
+   bool tried[LIBKK_NUM_PROGRAMS];
+   simple_mtx_t lock;
 };
 
 struct kk_device {
@@ -119,6 +122,8 @@ kk_device_physical(const struct kk_device *dev)
 VkResult kk_device_init_meta(struct kk_device *dev);
 void kk_device_finish_meta(struct kk_device *dev);
 VkResult kk_device_init_lib(struct kk_device *dev);
+mtl_compute_pipeline_state *kk_device_lib_pipeline(struct kk_device *dev,
+                                                   enum libkk_program idx);
 void kk_device_finish_lib(struct kk_device *dev);
 void kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap);
 void kk_device_remove_heap_from_residency_set(struct kk_device *dev,

@@ -810,11 +810,12 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
 
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_precompiled_shader *prog = &dev->precompiled_cache.shaders[idx];
+   mtl_compute_pipeline_state *pipeline = kk_device_lib_pipeline(dev, idx);
 
-   /* A kernel the build could not compile (kk_clc --air): the command
-    * buffer can't do what it was asked. */
-   if (unlikely(prog->pipeline == NULL)) {
-      mesa_loge("kk: libkk's kernel %u has no code in this build", idx);
+   /* A kernel the build could not compile (kk_clc --air), or whose pipeline
+    * was not made: the command buffer can't do what it was asked. */
+   if (unlikely(pipeline == NULL)) {
+      mesa_loge("kk: libkk's kernel %u has no pipeline", idx);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -828,7 +829,7 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
       return;
 
    mtl_set_address(cmd->argument_table, data_gpu.gpu, 0u);
-   mtl_compute_set_pipeline_state(encoder, prog->pipeline);
+   mtl_compute_set_pipeline_state(encoder, pipeline);
 
    struct mtl_size local_size = {
       .x = prog->info.workgroup_size[0],

@@ -15,6 +15,7 @@
 #include "pvg_private.h"
 
 #include "util/os_time.h"
+#include "util/bitscan.h"
 #include "util/u_math.h"
 
 #include <errno.h>
@@ -104,7 +105,7 @@ mtl_drawable_get_texture(void *drawable_ptr)
 uint32_t
 pvg_device_new_id(struct pvg_device *dev)
 {
-   uint32_t id = 0;
+   uint32_t id = 0, in_use = 0;
    simple_mtx_lock(&dev->lock);
    for (uint32_t i = 0; i < dev->max_objects - 1; i++) {
       uint32_t n = 1 + (dev->next_id + i) % (dev->max_objects - 1);
@@ -115,7 +116,12 @@ pvg_device_new_id(struct pvg_device *dev)
          break;
       }
    }
+   if (pvg_debug) {
+      for (uint32_t w = 0; w < DIV_ROUND_UP(dev->max_objects, 32); w++)
+         in_use += util_bitcount(dev->ids[w]);
+   }
    simple_mtx_unlock(&dev->lock);
+   pvg_log("object number %u taken, %u in use\n", id, in_use);
    if (id == 0)
       pvg_warn_once("the task has no free object number");
    return id;

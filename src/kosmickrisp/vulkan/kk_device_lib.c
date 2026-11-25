@@ -17,78 +17,109 @@
 #include "nir/nir.h"
 #include "nir/nir_builder.h"
 
-static VkResult
-build_precompiled_shaders(struct kk_device *dev)
+/* One kernel's pipeline. Returns NULL where there is none: a kernel that
+ * src/air could not take, or a library or pipeline that was not made. */
+static mtl_compute_pipeline_state *
+build_precompiled_shader(struct kk_device *dev, uint32_t i)
 {
    UNUSED struct kk_physical_device *pdev = kk_device_physical(dev);
-
-   uint32_t i = 0u;
-   for (; i < LIBKK_NUM_PROGRAMS; ++i) {
-      const uint32_t *bin = libkk_AppleSilicon[i];
-      const struct kk_precompiled_info *info = (void *)bin;
-      struct kk_precompiled_shader *shader = &dev->precompiled_cache.shaders[i];
+   const uint32_t *bin = libkk_AppleSilicon[i];
+   const struct kk_precompiled_info *info = (void *)bin;
 
 #if KK_AIR
-      /* kk_clc --air wrote a Metal library: after the workgroup size, two
-       * bytes of padding, its size as a u32, and its bytes. A kernel that
-       * src/air could not take has none, and a dispatch of it fails. */
-      uint32_t size;
-      memcpy(&size, (const uint8_t *)bin + sizeof(*info) + 2, sizeof(size));
-      memcpy(&shader->info, info, sizeof(*info));
-      shader->pipeline = NULL;
-      if (size == 0)
-         continue;
-      mtl_library *library = mtl_new_library_with_data(
-         dev->mtl_compiler_handle, (const uint8_t *)bin + sizeof(*info) + 6,
-         size);
+   /* kk_clc --air wrote a Metal library: after the workgroup size, two
+    * bytes of padding, its size as a u32, and its bytes. */
+   uint32_t size;
+   memcpy(&size, (const uint8_t *)bin + sizeof(*info) + 2, sizeof(size));
+   if (size == 0)
+      return NULL;
+   mtl_library *library = mtl_new_library_with_data(
+      dev->mtl_compiler_handle, (const uint8_t *)bin + sizeof(*info) + 6, size);
 #else
-      const char *msl = (const char *)bin + sizeof(*info);
+   const char *msl = (const char *)bin + sizeof(*info);
 
-      mtl_library *library = mtl_new_library(
-         dev->mtl_compiler_handle, msl, pdev->info.msl_version,
-         MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+   mtl_library *library = mtl_new_library(
+      dev->mtl_compiler_handle, msl, pdev->info.msl_version,
+      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
 #endif
-      if (library == NULL)
-         goto fail;
+   if (library == NULL)
+      return NULL;
 
-      /* TODO_KOSMICKRISP Do not hardcode the entrypoint */
-      mtl_function_descriptor *function =
-         mtl_new_library_function_descriptor(library, "main_entrypoint");
-      uint32_t local_size_threads = info->workgroup_size[0] *
-                                    info->workgroup_size[1] *
-                                    info->workgroup_size[2];
-      shader->pipeline = mtl_new_compute_pipeline_state(
-         dev->mtl_compiler_handle, function, local_size_threads);
-      mtl_release(function);
-      mtl_release(library);
+   /* TODO_KOSMICKRISP Do not hardcode the entrypoint */
+   mtl_function_descriptor *function =
+      mtl_new_library_function_descriptor(library, "main_entrypoint");
+   uint32_t local_size_threads = info->workgroup_size[0] *
+                                 info->workgroup_size[1] *
+                                 info->workgroup_size[2];
+   mtl_compute_pipeline_state *pipeline = mtl_new_compute_pipeline_state(
+      dev->mtl_compiler_handle, function, local_size_threads);
+   mtl_release(function);
+   mtl_release(library);
+   return pipeline;
+}
 
-      if (!shader->pipeline)
-         goto fail;
-
-      memcpy(&shader->info, info, sizeof(*info));
+static void
+finish_precompiled_shaders(struct kk_device *dev)
+{
+   for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i) {
+      if (dev->precompiled_cache.shaders[i].pipeline)
+         mtl_release(dev->precompiled_cache.shaders[i].pipeline);
+      dev->precompiled_cache.shaders[i].pipeline = NULL;
    }
-
-   return VK_SUCCESS;
-
-fail:
-   for (uint32_t j = 0u; j < i; ++j) {
-      if (dev->precompiled_cache.shaders[j].pipeline)
-         mtl_release(dev->precompiled_cache.shaders[j].pipeline);
-   }
-   return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
 }
 
 VkResult
 kk_device_init_lib(struct kk_device *dev)
 {
-   return build_precompiled_shaders(dev);
+   struct kk_precompiled_cache *cache = &dev->precompiled_cache;
+
+   simple_mtx_init(&cache->lock, mtx_plain);
+   for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i) {
+      memcpy(&cache->shaders[i].info, libkk_AppleSilicon[i],
+             sizeof(cache->shaders[i].info));
+      cache->shaders[i].pipeline = NULL;
+      cache->tried[i] = false;
+   }
+
+#if !KK_AIR
+   /* Metal makes them all when the device is made. */
+   for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i) {
+      cache->shaders[i].pipeline = build_precompiled_shader(dev, i);
+      cache->tried[i] = true;
+      if (!cache->shaders[i].pipeline) {
+         finish_precompiled_shaders(dev);
+         simple_mtx_destroy(&cache->lock);
+         return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+      }
+   }
+#endif
+   return VK_SUCCESS;
+}
+
+/*
+ * A kernel's pipeline, made on its first use with the bridge pvg: each takes
+ * three of the task's object numbers (the library's memory, the function and
+ * the pipeline), and a device that never draws indirectly, queries or
+ * tessellates should take none.
+ */
+mtl_compute_pipeline_state *
+kk_device_lib_pipeline(struct kk_device *dev, enum libkk_program idx)
+{
+   struct kk_precompiled_cache *cache = &dev->precompiled_cache;
+
+   simple_mtx_lock(&cache->lock);
+   if (!cache->tried[idx]) {
+      cache->shaders[idx].pipeline = build_precompiled_shader(dev, idx);
+      cache->tried[idx] = true;
+   }
+   mtl_compute_pipeline_state *pipeline = cache->shaders[idx].pipeline;
+   simple_mtx_unlock(&cache->lock);
+   return pipeline;
 }
 
 void
 kk_device_finish_lib(struct kk_device *dev)
 {
-   for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i) {
-      if (dev->precompiled_cache.shaders[i].pipeline)
-         mtl_release(dev->precompiled_cache.shaders[i].pipeline);
-   }
+   finish_precompiled_shaders(dev);
+   simple_mtx_destroy(&dev->precompiled_cache.lock);
 }
