@@ -716,6 +716,17 @@ air_build_store(struct air_builder *b, struct air_value *value,
 }
 
 struct air_value *
+air_build_alloca(struct air_builder *b, struct air_type *type, unsigned align)
+{
+   struct air_value *count = air_const_int(air_type_int(b->module, 32), 1);
+   struct air_value *value =
+      build(b, AIR_OP_ALLOCA, air_type_pointer(b->module, 0), &count, 1);
+   value->instr.source_type = type;
+   value->instr.align = align;
+   return value;
+}
+
+struct air_value *
 air_build_gep(struct air_builder *b, struct air_type *source_type,
               struct air_value *pointer, struct air_value *const *indices,
               unsigned count)
@@ -896,6 +907,16 @@ check_instr(struct check *c, const struct air_function *function,
                          function->name);
       break;
    }
+   case AIR_OP_ALLOCA:
+      if (!instr->source_type || !air_value_is_constant(ops[0]) ||
+          value->type->kind != AIR_TYPE_POINTER)
+         return complain(c, "%s: an alloca with no type or count",
+                         function->name);
+      if (instr->block != list_first_entry(&function->blocks, struct air_block,
+                                           link))
+         return complain(c, "%s: an alloca outside the entry block",
+                         function->name);
+      break;
    case AIR_OP_GEP:
       if (!instr->source_type || ops[0]->type->kind != AIR_TYPE_POINTER)
          return complain(c, "%s: a GEP with no type or pointer", function->name);

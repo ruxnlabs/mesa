@@ -103,6 +103,7 @@ enum {
    FUNC_INST_BR = 11,
    FUNC_INST_UNREACHABLE = 15,
    FUNC_INST_PHI = 16,
+   FUNC_INST_ALLOCA = 19,
    FUNC_INST_LOAD = 20,
    FUNC_INST_EXTRACTVAL = 26,
    FUNC_INST_INSERTVAL = 27,
@@ -1267,6 +1268,19 @@ write_instr(struct ctx *c, struct air_value *v, unsigned id)
       for (unsigned i = 0; i < in->num_indices; i++)
          push(&c->r, in->indices[i]);
       break;
+   case AIR_OP_ALLOCA: {
+      /* The type held, the count's type, the count by its absolute number,
+       * and a word of bits: the alignment's code in bits 0-4 and 8-10, and
+       * bit 6 that says the type is given. Address space 0 is the default,
+       * which needs no field. */
+      code = FUNC_INST_ALLOCA;
+      unsigned align = encoded_align(in->align);
+      push(&c->r, type_id(in->source_type));
+      push(&c->r, type_id(ops[0]->type));
+      push(&c->r, value_id(c, ops[0]));
+      push(&c->r, (align & 31) | 1u << 6 | (align >> 5) << 8);
+      break;
+   }
    case AIR_OP_LOAD:
       code = FUNC_INST_LOAD;
       push_value_and_type(c, ops[0], id);

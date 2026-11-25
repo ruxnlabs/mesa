@@ -224,6 +224,10 @@ main(int argc, char **argv)
       &b, a4i32, &g->value, (struct air_value *[]){zero, n}, 2);
    struct air_value *from_table = air_build_load(&b, i32, table, 4);
    (void)texture_sampler;
+   /* Memory of the function's own, written and read again. */
+   struct air_value *own = air_build_alloca(&b, i32, 4);
+   air_build_store(&b, from_table, own, 4);
+   from_table = air_build_load(&b, i32, own, 4);
    /* A use before its value is made: the branch's condition is in the loop
     * block, made below. */
    air_build_br(&b, loop);

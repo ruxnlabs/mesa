@@ -208,6 +208,9 @@ enum air_op {
    /* aggregate, member; indices[] */
    AIR_OP_INSERTVALUE,
 
+   /* memory of the function's own, in address space 0, for one value of
+    * source_type: the operand is how many, an i32 constant */
+   AIR_OP_ALLOCA,
    /* pointer; the value's type is what is loaded */
    AIR_OP_LOAD,
    /* value, pointer */
@@ -318,11 +321,12 @@ struct air_instr {
    /* AIR_FAST_* on a float operation, an FCMP, a select or a call of a
     * float. */
    uint32_t fast_math;
-   /* LOAD and STORE: in bytes, 0 for none given. */
+   /* ALLOCA, LOAD and STORE: in bytes, 0 for none given. */
    uint32_t align;
    /* GEP. */
    bool inbounds;
-   /* GEP: what the pointer points at. CALL: the callee's function type. */
+   /* GEP: what the pointer points at. CALL: the callee's function type.
+    * ALLOCA: what the memory holds. */
    struct air_type *source_type;
 
    struct air_value **operands;
@@ -661,6 +665,10 @@ struct air_value *air_build_load(struct air_builder *b, struct air_type *type,
                                  struct air_value *pointer, unsigned align);
 struct air_value *air_build_store(struct air_builder *b, struct air_value *value,
                                   struct air_value *pointer, unsigned align);
+/* Memory of the function's own for one value of a type, a pointer in address
+ * space 0. LLVM wants it in the entry block. */
+struct air_value *air_build_alloca(struct air_builder *b, struct air_type *type,
+                                   unsigned align);
 struct air_value *air_build_gep(struct air_builder *b,
                                 struct air_type *source_type,
                                 struct air_value *pointer,

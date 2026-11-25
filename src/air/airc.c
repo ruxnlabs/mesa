@@ -23,6 +23,8 @@
  *                      where a binding goes: KIND is buffer, texture or
  *                      sampler. The others get the lowest free slots
  *   --first-buffer N   the first buffer slot given out
+ *   --scratch BYTES    a local array of more bytes, indexed by a variable,
+ *                      goes to the function's own memory
  *   --flip-y           a vertex function writes its position with y turned
  *                      over, from Vulkan's clip space to Metal's
  *   --nir              print the NIR that is translated, to stderr
@@ -106,6 +108,8 @@ main(int argc, char **argv)
          entry = argv[++i];
       } else if (!strcmp(a, "--name") && more) {
          options.function = argv[++i];
+      } else if (!strcmp(a, "--scratch") && more) {
+         options.scratch_threshold = atoi(argv[++i]);
       } else if (!strcmp(a, "--first-buffer") && more) {
          options.first_buffer_slot = atoi(argv[++i]);
       } else if (!strcmp(a, "--wrap") && i + 2 < argc) {
