@@ -24,6 +24,8 @@
  *                      where a binding goes: KIND is buffer, texture or
  *                      sampler. The others get the lowest free slots
  *   --first-buffer N   the first buffer slot given out
+ *   --flip-y           a vertex function writes its position with y turned
+ *                      over, from Vulkan's clip space to Metal's
  *   --nir              print the NIR that is translated, to stderr
  */
 
@@ -125,6 +127,8 @@ main(int argc, char **argv)
          slot->set = atoi(argv[++i]);
          slot->binding = atoi(argv[++i]);
          slot->slot = atoi(argv[++i]);
+      } else if (!strcmp(a, "--flip-y")) {
+         options.flip_y = true;
       } else if (!strcmp(a, "--nir")) {
          print_nir = true;
       } else if (a[0] == '-' && a[1]) {

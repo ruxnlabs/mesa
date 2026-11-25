@@ -5,6 +5,10 @@
 # Apple's dialect, "AIR", in a container of our own writing. No tool and no
 # library of Apple's is used. See README.md.
 
+if not dep_llvm.found()
+  error('The tool air needs LLVM: -Dllvm=enabled')
+endif
+
 libair = static_library(
   'air',
   files(

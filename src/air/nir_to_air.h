@@ -154,6 +154,12 @@ struct air_options {
    /* The first buffer slot given out to an unlisted buffer. A vertex
     * function shares its buffer slots with the vertex buffers. */
    uint32_t first_buffer_slot;
+
+   /* Vertex: write the position with y turned over. Vulkan's clip space
+    * has y down and Metal's has it up; a caller that doesn't turn the
+    * picture by its matrix or its viewport asks for this, and then draws
+    * with the winding turned too. */
+   bool flip_y;
 };
 
 /* The NIR options the back end wants spirv_to_nir and the passes to see. */

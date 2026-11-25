@@ -1493,9 +1493,13 @@ struct tex_kind {
 static bool
 get_tex_kind(struct air_ctx *ctx, nir_tex_instr *tex, struct tex_kind *kind)
 {
+   memset(kind, 0, sizeof(*kind));
+   if (tex->texture_index >= ctx->info->num_bindings) {
+      fail(ctx, "a texture that is no binding");
+      return false;
+   }
    const struct air_binding *binding = &ctx->info->bindings[tex->texture_index];
 
-   memset(kind, 0, sizeof(*kind));
    kind->array = tex->is_array;
    kind->depth = !strncmp(binding->type_name, "depth", 5) ||
                  strstr(binding->type_name, "<depth") != NULL;
@@ -1724,7 +1728,6 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
    push(&args, where);
 
    LLVMTypeRef result_members[] = {returns_value, ctx->i8};
-   bool returns_struct = true;
 
    switch (tex->op) {
    case nir_texop_tex:
@@ -1821,8 +1824,8 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
       LLVMStructTypeInContext(ctx->lc, result_members, 2, false);
    LLVMValueRef call =
       air_call(ctx, name, returns, args.values, args.count);
-   LLVMValueRef value =
-      returns_struct ? LLVMBuildExtractValue(ctx->b, call, 0, "") : call;
+   /* What is read, and a byte beside it that says nothing here. */
+   LLVMValueRef value = LLVMBuildExtractValue(ctx->b, call, 0, "");
 
    unsigned have = components_of(value);
    if (have == 1 && tex->def.num_components > 1) {
@@ -2555,8 +2558,16 @@ emit_return(struct air_ctx *ctx)
    LLVMTypeRef returns = LLVMGetReturnType(LLVMGlobalGetValueType(ctx->fn));
    LLVMValueRef whole = LLVMGetUndef(returns);
    for (unsigned i = 0; i < ctx->num_results; i++) {
-      /* Before the builder folds it into a constant struct. */
       LLVMValueRef part = ctx->results[i].value;
+      if (ctx->options->flip_y &&
+          ctx->nir->info.stage == MESA_SHADER_VERTEX &&
+          ctx->results[i].location == VARYING_SLOT_POS) {
+         LLVMValueRef one = const_i32(ctx, 1);
+         LLVMValueRef y = LLVMBuildExtractElement(ctx->b, part, one, "");
+         part = LLVMBuildInsertElement(ctx->b, part,
+                                       LLVMBuildFNeg(ctx->b, y, ""), one, "");
+      }
+      /* Before the builder folds it into a constant struct. */
       if (LLVMIsAConstantFP(part) && is_one_element_vector(part))
          part = spell_out(ctx, part);
       whole = LLVMBuildInsertValue(ctx->b, whole, part, i, "");
