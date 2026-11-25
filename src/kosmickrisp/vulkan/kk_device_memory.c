@@ -9,6 +9,7 @@
 
 #include "kk_device.h"
 #include "kk_entrypoints.h"
+#include "kk_image.h"
 #include "kk_physical_device.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -29,6 +30,15 @@ const VkExternalMemoryProperties kk_mtlheap_mem_props = {
    .exportFromImportedHandleTypes =
       VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT,
    .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT,
+};
+
+/* Memory goes out as a dma-buf of the kernel driver's buffer object; none is
+ * taken in yet. */
+const VkExternalMemoryProperties kk_dma_buf_mem_props = {
+   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT,
+   .exportFromImportedHandleTypes = 0,
+   .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+                            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
 };
 
 const VkExternalMemoryProperties kk_host_mem_props = {
@@ -86,6 +96,52 @@ kk_GetMemoryHostPointerPropertiesEXT(
    return VK_SUCCESS;
 }
 
+#if KK_PVG
+/* A swapchain image the display shows: its memory is a surface of the kernel
+ * driver, which the window system exports and the display flips to. */
+static VkResult
+kk_alloc_surface_bo(struct kk_device *dev, struct kk_image *image,
+                    struct kk_bo **bo_out)
+{
+   uint32_t width = image->vk.extent.width, height = image->vk.extent.height;
+   uint32_t pitch_B = 0;
+
+   if (image->plane_count != 1 || image->vk.mip_levels != 1 ||
+       image->vk.array_layers != 1 || image->vk.samples != 1)
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "a scanout image is one plane, level and layer");
+
+   mtl_heap *heap = mtl_new_heap_surface(dev->mtl_handle, width, height,
+                                         &pitch_B);
+   if (heap == NULL)
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "no surface of %ux%u", width, height);
+
+   uint64_t size_B = mtl_heap_get_size(heap);
+   mtl_buffer *map = mtl_new_buffer_with_length(heap, size_B, 0u);
+   struct kk_bo *bo = CALLOC_STRUCT(kk_bo);
+   if (map == NULL || bo == NULL) {
+      if (map)
+         mtl_release(map);
+      FREE(bo);
+      mtl_release(heap);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   bo->mtl_handle = heap;
+   bo->size_B = size_B;
+   bo->map = map;
+   /* A surface does not lie in the task: no shader reaches it by address. */
+   bo->gpu = 0;
+   bo->cpu = mtl_get_contents(map);
+   kk_device_add_heap_to_residency_set(dev, heap);
+
+   image->scanout_pitch_B = pitch_B;
+   *bo_out = bo;
+   return VK_SUCCESS;
+}
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
                   const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMem)
@@ -111,6 +167,28 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    bool import_metal = metal_info && metal_info->handleType;
    bool import_host = host_info && host_info->handleType;
+
+#if KK_PVG
+   const VkMemoryDedicatedAllocateInfo *dedicated = vk_find_struct_const(
+      pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+   const VkImportMemoryFdInfoKHR *fd_info =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+   if (fd_info && fd_info->handleType) {
+      result = vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                         "memory is not taken in from a file yet");
+      goto fail_alloc;
+   }
+   if (dedicated && dedicated->image != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(kk_image, image, dedicated->image);
+      if (image->scanout) {
+         result = kk_alloc_surface_bo(dev, image, &mem->bo);
+         if (result != VK_SUCCESS)
+            goto fail_alloc;
+         *pMem = kk_device_memory_to_handle(mem);
+         return VK_SUCCESS;
+      }
+   }
+#endif
 
    if (import_metal || import_host) {
       mem->bo = CALLOC_STRUCT(kk_bo);
@@ -309,6 +387,47 @@ kk_GetMemoryMetalHandleEXT(
    return VK_SUCCESS;
 }
 #endif /* VK_USE_PLATFORM_METAL_EXT */
+
+#if KK_PVG
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_GetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo,
+                  int *pFD)
+{
+   VK_FROM_HANDLE(kk_device, dev, device);
+   VK_FROM_HANDLE(kk_device_memory, mem, pGetFdInfo->memory);
+
+   switch (pGetFdInfo->handleType) {
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+      break;
+   default:
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
+
+   /* Memory taken in from a host pointer has no heap. */
+   if (!mem->bo->mtl_handle)
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   int fd = mtl_heap_export_dma_buf(mem->bo->mtl_handle);
+   if (fd < 0)
+      return vk_errorf(dev, VK_ERROR_TOO_MANY_OBJECTS, "no dma-buf: %m");
+
+   *pFD = fd;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_GetMemoryFdPropertiesKHR(VkDevice device,
+                            VkExternalMemoryHandleTypeFlagBits handleType,
+                            int fd,
+                            VkMemoryFdPropertiesKHR *pMemoryFdProperties)
+{
+   VK_FROM_HANDLE(kk_device, dev, device);
+
+   /* Nothing is taken in from a file yet. */
+   return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+}
+#endif
 
 VKAPI_ATTR uint64_t VKAPI_CALL
 kk_GetDeviceMemoryOpaqueCaptureAddress(

@@ -1646,6 +1646,13 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
             pipeline_descriptor, i, vs->info.vs.rt_formats[i]);
    }
 
+   if (vs->info.vs.d_format != MTL_PIXEL_FORMAT_INVALID)
+      mtl_render_pipeline_descriptor_set_depth_attachment_format(
+         pipeline_descriptor, vs->info.vs.d_format);
+   if (vs->info.vs.s_format != MTL_PIXEL_FORMAT_INVALID)
+      mtl_render_pipeline_descriptor_set_stencil_attachment_format(
+         pipeline_descriptor, vs->info.vs.s_format);
+
    if (vs->info.vs.has_ds) {
       pipe->gfx.ds_handle = kk_compile_ds_state(device, &vs->info);
    }

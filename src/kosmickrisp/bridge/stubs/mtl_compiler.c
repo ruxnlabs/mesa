@@ -82,6 +82,18 @@ mtl_render_pipeline_descriptor_set_color_attachment_format(
 }
 
 void
+mtl_render_pipeline_descriptor_set_depth_attachment_format(
+   mtl_render_pipeline_descriptor *descriptor, enum mtl_pixel_format format)
+{
+}
+
+void
+mtl_render_pipeline_descriptor_set_stencil_attachment_format(
+   mtl_render_pipeline_descriptor *descriptor, enum mtl_pixel_format format)
+{
+}
+
+void
 mtl_render_pipeline_descriptor_set_raster_sample_count(
    mtl_render_pipeline_descriptor *descriptor, uint32_t sample_count)
 {

@@ -53,6 +53,13 @@ struct kk_image {
    /* Forces alpha value to be one when creating views. Needed for WSI */
    bool wsi_opaque_alpha;
 
+   /* A swapchain image the display shows from its own memory, as Mesa's
+    * window system asks with wsi_image_create_info::scanout. With the bridge
+    * for the Linux guest its memory is a surface of the kernel driver, whose
+    * row pitch is set when that memory is made. */
+   bool scanout;
+   uint32_t scanout_pitch_B;
+
    uint8_t plane_count;
    struct kk_image_plane planes[3];
 };

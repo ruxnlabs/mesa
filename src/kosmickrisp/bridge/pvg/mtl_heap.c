@@ -6,6 +6,8 @@
  * the kernel driver and one object of kind 1 over them; there is no heap
  * object on the wire (kind 13 is one, and it stays untouched). A buffer is a
  * range of it, a texture an object of kind 2 whose memory is a range of it.
+ * A surface heap is a surface of the kernel driver, for the window system:
+ * its one texture is an object of kind 11 over it.
  */
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -21,6 +23,7 @@
 #include "util/u_math.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <string.h>
 #include <sys/mman.h>
 
@@ -29,6 +32,14 @@ heap_destroy(struct pvg_object *object)
 {
    struct pvg_heap *heap = (struct pvg_heap *)object;
    struct pvg_device *dev = heap->dev;
+
+   if (heap->surface) {
+      if (heap->cpu)
+         munmap(heap->cpu, heap->size);
+      struct drm_gem_close close_bo = {.handle = heap->handle};
+      pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+      return;
+   }
 
    simple_mtx_lock(&dev->lock);
    util_dynarray_delete_unordered(&dev->heaps, struct pvg_heap *, heap);
@@ -109,9 +120,74 @@ fail:
    return NULL;
 }
 
+mtl_heap *
+mtl_new_heap_surface(mtl_device *device, uint32_t width, uint32_t height,
+                     uint32_t *pitch_B)
+{
+   struct pvg_device *dev = device;
+   struct pvg_heap *heap =
+      pvg_object_new(sizeof(*heap), PVG_TYPE_HEAP, NULL);
+   if (heap == NULL)
+      return NULL;
+   heap->dev = dev;
+
+   struct drm_pvg_bo_create bo = {
+      .flags = PVG_BO_SURFACE,
+      .width = width,
+      .height = height,
+   };
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo);
+   if (ret) {
+      pvg_log("a surface of %ux%u: %s\n", width, height, strerror(-ret));
+      free(heap);
+      return NULL;
+   }
+   heap->handle = bo.handle;
+   heap->size = bo.size;
+   heap->surface = true;
+   heap->width = width;
+   heap->height = height;
+   heap->pitch = bo.pitch;
+   heap->cpu = mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
+                    bo.offset);
+   if (heap->cpu == MAP_FAILED) {
+      heap->cpu = NULL;
+      struct drm_gem_close close_bo = {.handle = heap->handle};
+      pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+      free(heap);
+      return NULL;
+   }
+   heap->base.destroy = heap_destroy;
+   if (pitch_B)
+      *pitch_B = bo.pitch;
+   pvg_log("surface: %ux%u, pitch %u, %llu bytes, handle %u\n", width, height,
+           bo.pitch, (unsigned long long)bo.size, heap->handle);
+   return heap;
+}
+
+int
+mtl_heap_export_dma_buf(mtl_heap *heap)
+{
+   struct pvg_heap *h = heap;
+   struct drm_prime_handle prime = {
+      .handle = h->handle,
+      .flags = DRM_CLOEXEC | DRM_RDWR,
+      .fd = -1,
+   };
+   int ret = pvg_ioctl(h->dev->fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime);
+   if (ret) {
+      pvg_log("a dma-buf of handle %u: %s\n", h->handle, strerror(-ret));
+      return -1;
+   }
+   return prime.fd;
+}
+
 uint64_t
 pvg_heap_gpu(struct pvg_heap *heap)
 {
+   /* A surface does not lie in the task. */
+   if (heap->surface)
+      return 0;
    if (heap->gpu == 0) {
       uint64_t word = 0;
       if (pvg_device_place(heap->dev, &heap->id, 1, NULL, 0, NULL, 0, &word) == 0)
@@ -230,6 +306,88 @@ texture_destroy(struct pvg_object *object)
    mtl_release(texture->heap);
 }
 
+/* MTLPixelFormatBGRA8Unorm, MTLTextureUsageShaderRead | RenderTarget and
+ * MTLStorageModeShared, from Metal's public headers: the cube's picture on
+ * the display, the one form of kind 11 the helper has taken. */
+#define PVG_SURFACE_FORMAT 80
+#define PVG_SURFACE_USAGE 5
+#define PVG_SURFACE_STORAGE 0
+
+/* The texture that is a surface heap's picture: an object of kind 11, made
+ * as the cube makes it. The kernel writes the head, the surface's mapping. */
+static mtl_texture *
+surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
+                uint64_t offset)
+{
+   struct pvg_device *dev = h->dev;
+   uint8_t description[PVG_WIRE_MOST_DESCRIPTION];
+
+   if (layout->type != MTL_TEXTURE_TYPE_2D || layout->layers != 1 ||
+       layout->levels != 1 || layout->sample_count_sa != 1 ||
+       layout->depth_px != 1 || layout->width_px != h->width ||
+       layout->height_px != h->height || offset != 0 ||
+       layout->format.mtl != PVG_SURFACE_FORMAT) {
+      pvg_warn_once("a surface's texture is one level of %ux%u in BGRA8 "
+                    "unorm, and this is %ux%u format %u with %u levels",
+                    h->width, h->height, layout->width_px, layout->height_px,
+                    layout->format.mtl, layout->levels);
+      return NULL;
+   }
+
+   struct pvg_texture *texture =
+      pvg_object_new(sizeof(*texture), PVG_TYPE_TEXTURE, NULL);
+   if (texture == NULL)
+      return NULL;
+   texture->dev = dev;
+   texture->surface = true;
+   pvg_wire_texture_init(&texture->desc);
+   texture->desc.format = PVG_SURFACE_FORMAT;
+   texture->desc.width = h->width;
+   texture->desc.height = h->height;
+   texture->desc.usage = PVG_SURFACE_USAGE;
+   texture->desc.storage = PVG_SURFACE_STORAGE;
+   if (layout->usage & ~(uint32_t)PVG_SURFACE_USAGE)
+      pvg_log("a surface's texture asked for usage %#x, made with %#x\n",
+              layout->usage, PVG_SURFACE_USAGE);
+   texture->id = pvg_device_new_id(dev);
+   if (texture->id == 0) {
+      free(texture);
+      return NULL;
+   }
+   size_t length = pvg_wire_surface_texture(description, sizeof(description),
+                                            texture->id, &texture->desc, 0, 0);
+   if (length <= PVG_WIRE_HEAD_SURFACE_TEXTURE)
+      goto fail;
+   struct drm_pvg_object_create create = {
+      .id = texture->id,
+      .kind = PVG_OBJECT_SURFACE_TEXTURE,
+      .handle = h->handle,
+      .data = (uintptr_t)(description + PVG_WIRE_HEAD_SURFACE_TEXTURE),
+      .data_size = length - PVG_WIRE_HEAD_SURFACE_TEXTURE,
+   };
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   if (ret) {
+      pvg_log("object %u of kind 11: %s\n", texture->id, strerror(-ret));
+      goto fail;
+   }
+   texture->heap = mtl_retain(h);
+   texture->render_id = texture->id;
+   texture->base.destroy = texture_destroy;
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_append(&dev->textures, texture);
+   simple_mtx_unlock(&dev->lock);
+   /* No placement is asked for: its resource id is only for a shader that
+    * samples it, and no submit has named a kind 11 for that yet. */
+   pvg_log("surface texture %u: %ux%u over handle %u\n", texture->id,
+           h->width, h->height, h->handle);
+   return texture;
+
+fail:
+   pvg_device_free_id(dev, texture->id);
+   free(texture);
+   return NULL;
+}
+
 mtl_texture *
 mtl_new_texture_with_descriptor(mtl_heap *heap,
                                 const struct kk_image_layout *layout,
@@ -239,6 +397,9 @@ mtl_new_texture_with_descriptor(mtl_heap *heap,
    struct pvg_device *dev = h->dev;
    struct pvg_wire_texture desc;
    uint8_t description[PVG_WIRE_MOST_DESCRIPTION];
+
+   if (h->surface)
+      return surface_texture(h, layout, offset);
 
    if (!texture_desc(layout, &desc)) {
       pvg_warn_once("a texture that is not 2D of one slice and one sample "
@@ -408,6 +569,19 @@ mtl_new_texture_view_with(mtl_texture *texture,
    view->parent = mtl_retain(base);
    view->heap = NULL;
    view->render_id = whole ? base->id : 0;
+
+   if (base->surface) {
+      /* A view of kind 8 over kind 11 has not been through the helper. A
+       * view that is the surface's texture whole is that texture. */
+      if (whole) {
+         view->id = base->id;
+         return view;
+      }
+      pvg_warn_once("a view of part of a surface's texture is not written");
+      mtl_release(view->parent);
+      free(view);
+      return NULL;
+   }
 
    /* An object of kind 8: operation 7, or 8 and 27 for ranges and swizzles,
     * as tools/pvg-wire writes them. Version 2 of the interface makes it. */
