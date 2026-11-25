@@ -356,6 +356,8 @@ void pvg_wire_set_buffer_offset(struct pvg_wire *wire, uint32_t index, uint64_t 
 void pvg_wire_set_texture(struct pvg_wire *wire, uint32_t index, uint32_t texture);
 void pvg_wire_set_sampler(struct pvg_wire *wire, uint32_t index, uint32_t sampler);
 void pvg_wire_dispatch(struct pvg_wire *wire, const uint64_t groups[3], const uint64_t threads_per_group[3]);
+/* 202: as many threads as asked, the last groups in each direction cut short. */
+void pvg_wire_dispatch_threads(struct pvg_wire *wire, const uint64_t threads[3], const uint64_t threads_per_group[3]);
 /* 201: as many groups as the buffer says at the offset, three u32 words. */
 void pvg_wire_dispatch_indirect(struct pvg_wire *wire, uint32_t buffer, uint64_t offset,
                                 const uint64_t threads_per_group[3]);

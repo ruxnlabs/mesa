@@ -987,6 +987,17 @@ pvg_wire_dispatch(struct pvg_wire *wire, const uint64_t groups[3], const uint64_
 }
 
 void
+pvg_wire_dispatch_threads(struct pvg_wire *wire, const uint64_t threads[3], const uint64_t threads_per_group[3])
+{
+   uint8_t *at = command(wire, 202, 56);
+
+   if (!at)
+      return;
+   put64s(at + 8, threads);
+   put64s(at + 32, threads_per_group);
+}
+
+void
 pvg_wire_dispatch_indirect(struct pvg_wire *wire, uint32_t buffer, uint64_t offset,
                            const uint64_t threads_per_group[3])
 {

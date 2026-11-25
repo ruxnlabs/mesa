@@ -579,19 +579,22 @@ mtl_dispatch_threads(mtl_compute_encoder *encoder, struct mtl_size grid_size,
    struct pvg_compute_encoder *c = encoder;
    open_compute(c);
    sync_table(&c->e, NULL);
-   /* Command 202 is not in the library: whole groups, when the grid is
-    * made of them. */
-   if (local_size.x == 0 || local_size.y == 0 || local_size.z == 0 ||
-       grid_size.x % local_size.x || grid_size.y % local_size.y ||
-       grid_size.z % local_size.z) {
-      pvg_warn_once("a dispatch of threads that are not whole groups is not "
-                    "written yet");
+   if (local_size.x == 0 || local_size.y == 0 || local_size.z == 0) {
+      pvg_warn_once("a dispatch with an empty group");
       c->e.cmd->failed = true;
+      return;
+   }
+   uint64_t threads[3] = {local_size.x, local_size.y, local_size.z};
+   /* Whole groups by 200, as before; a grid that is not made of them by
+    * 202, which cuts the last groups short. */
+   if (grid_size.x % local_size.x || grid_size.y % local_size.y ||
+       grid_size.z % local_size.z) {
+      uint64_t grid[3] = {grid_size.x, grid_size.y, grid_size.z};
+      pvg_wire_dispatch_threads(&c->e.cmd->wire, grid, threads);
       return;
    }
    uint64_t groups[3] = {grid_size.x / local_size.x, grid_size.y / local_size.y,
                          grid_size.z / local_size.z};
-   uint64_t threads[3] = {local_size.x, local_size.y, local_size.z};
    pvg_wire_dispatch(&c->e.cmd->wire, groups, threads);
 }
 
