@@ -8,7 +8,12 @@ mtl_bridge_files = files(
   'mtl_format.h',
 )
 
-if host_machine.system() == 'darwin'
+kk_bridge = get_option('kosmickrisp-bridge')
+if kk_bridge == 'auto'
+  kk_bridge = host_machine.system() == 'darwin' ? 'metal' : 'stubs'
+endif
+
+if kk_bridge == 'metal'
   mtl_bridge_files += files(
     'mtl_argument_table.m',
     'mtl_bridge.m',
@@ -25,6 +30,20 @@ if host_machine.system() == 'darwin'
     'mtl_sync.m',
     'mtl_texture.m',
     'ns_process_info.m',
+  )
+elif kk_bridge == 'pvg'
+  # The wire of Apple's paravirtualized graphics device, through the guest's
+  # kernel driver pvg. pvg/wire/ holds tools/pvg-wire and the driver's
+  # interface, uapi/pvg_drm.h, as copies.
+  mtl_bridge_files += files(
+    'pvg/mtl_command_queue.c',
+    'pvg/mtl_compiler.c',
+    'pvg/mtl_device.c',
+    'pvg/mtl_encoder.c',
+    'pvg/mtl_heap.c',
+    'pvg/mtl_render_state.c',
+    'pvg/mtl_sampler.c',
+    'pvg/wire/pvg_wire.c',
   )
 else
   mtl_bridge_files += files(
@@ -51,7 +70,11 @@ mtl_bridge_dependencies = [
   idep_vulkan_util
 ]
 
-if host_machine.system() == 'darwin'
+if kk_bridge == 'pvg'
+  mtl_bridge_dependencies += [idep_mesautil, dep_libdrm]
+endif
+
+if kk_bridge == 'metal'
   mtl_bridge_dependencies += dependency(
     'appleframeworks',
     modules : ['Foundation']
@@ -61,7 +84,7 @@ endif
 libmtl_bridge = static_library(
   'mtl_bridge',
   [mtl_bridge_files],
-  include_directories : [include_directories('../vulkan/'), inc_include, inc_src],
+  include_directories : [include_directories('../vulkan/', 'pvg'), inc_include, inc_src],
   dependencies : mtl_bridge_dependencies,
   gnu_symbol_visibility: 'hidden',
   build_by_default: false,

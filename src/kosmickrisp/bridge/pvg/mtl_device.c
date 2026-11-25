@@ -1,0 +1,591 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * mtl_device.h: the device is an open file of the kernel driver pvg, which
+ * is a task on the host (ring command 56, written by the kernel). What Metal
+ * would say of its GPU is answered from the kernel driver's limits and, where
+ * the guest has no way to ask, from constants of the host's GPU.
+ */
+
+#include "kosmickrisp/bridge/mtl_device.h"
+#include "kosmickrisp/bridge/mtl_bridge.h"
+#include "kosmickrisp/bridge/ns_process_info.h"
+
+#include "pvg_private.h"
+
+#include "util/u_math.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+bool pvg_debug;
+
+/* The host's GPU as Metal's public calls give it on the Mac this was written
+ * on, an Apple M5 on macOS 27.2.1 (tools/pvg-kk/mac/limits.m). A guest has
+ * no call that asks them: ring command 58 is the kernel's, and the interface
+ * has no way to it. */
+#define PVG_HOST_NAME                   "Apple M5 (paravirtualized)"
+#define PVG_HOST_ARCHITECTURE           "applegpu_g17g"
+#define PVG_HOST_APPLE_FAMILY           10u
+#define PVG_HOST_THREADS_PER_GROUP      1024u
+#define PVG_HOST_THREADGROUP_MEMORY     32768u
+#define PVG_HOST_MAX_BUFFER             9534832640ull
+/* A sampler is an object of the task, and the task has 1023 numbers for all
+ * of them. Metal's own answer is 500000. */
+#define PVG_HOST_SAMPLERS               256u
+
+/* Metal 4's version of macOS is the host's; the device's protocol is that of
+ * macOS 27. */
+bool
+ns_is_os_version_at_least(uint32_t major, uint32_t minor, uint32_t patch)
+{
+   return major < 27 || (major == 27 && minor <= 2);
+}
+
+int
+pvg_ioctl(int fd, unsigned long request, void *arg)
+{
+   int ret;
+   do {
+      ret = ioctl(fd, request, arg);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+   return ret == -1 ? -errno : ret;
+}
+
+void *
+pvg_object_new(size_t size, enum pvg_type type,
+               void (*destroy)(struct pvg_object *object))
+{
+   struct pvg_object *object = calloc(1, size);
+   if (object == NULL)
+      return NULL;
+   object->type = type;
+   object->refs = 1;
+   object->destroy = destroy;
+   return object;
+}
+
+void *
+mtl_retain(void *handle)
+{
+   struct pvg_object *object = handle;
+   if (object != NULL)
+      p_atomic_inc(&object->refs);
+   return handle;
+}
+
+void
+mtl_release(void *handle)
+{
+   struct pvg_object *object = handle;
+   if (object != NULL && p_atomic_dec_zero(&object->refs)) {
+      if (object->destroy)
+         object->destroy(object);
+      free(object);
+   }
+}
+
+mtl_texture *
+mtl_drawable_get_texture(void *drawable_ptr)
+{
+   /* Replaced: the guest presents through its own kernel driver. */
+   return NULL;
+}
+
+/* Object numbers. */
+
+uint32_t
+pvg_device_new_id(struct pvg_device *dev)
+{
+   uint32_t id = 0;
+   simple_mtx_lock(&dev->lock);
+   for (uint32_t i = 0; i < dev->max_objects - 1; i++) {
+      uint32_t n = 1 + (dev->next_id + i) % (dev->max_objects - 1);
+      if (!(dev->ids[n / 32] & (1u << (n % 32)))) {
+         dev->ids[n / 32] |= 1u << (n % 32);
+         dev->next_id = n;
+         id = n;
+         break;
+      }
+   }
+   simple_mtx_unlock(&dev->lock);
+   if (id == 0)
+      pvg_warn_once("the task has no free object number");
+   return id;
+}
+
+void
+pvg_device_free_id(struct pvg_device *dev, uint32_t id)
+{
+   if (id == 0)
+      return;
+   simple_mtx_lock(&dev->lock);
+   dev->ids[id / 32] &= ~(1u << (id % 32));
+   simple_mtx_unlock(&dev->lock);
+}
+
+uint32_t
+pvg_device_new_state(struct pvg_device *dev, const void *operation,
+                     size_t length)
+{
+   uint32_t id = 0;
+   /* The operation names its object's number in its third word, which the
+    * caller wrote. */
+   memcpy(&id, (const uint8_t *)operation + 8, sizeof(id));
+   struct drm_pvg_object_create create = {
+      .id = id,
+      .kind = PVG_OBJECT_STATE,
+      .data = (uintptr_t)operation,
+      .data_size = length,
+   };
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   if (ret) {
+      pvg_log("a state object %u: %s\n", id, strerror(-ret));
+      return 0;
+   }
+   return id;
+}
+
+void
+pvg_device_destroy_object(struct pvg_device *dev, uint32_t id)
+{
+   if (id == 0)
+      return;
+   struct drm_pvg_object_destroy destroy = {.id = id};
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_DESTROY, &destroy);
+   if (ret)
+      pvg_log("destroying object %u: %s\n", id, strerror(-ret));
+   pvg_device_free_id(dev, id);
+}
+
+int
+pvg_device_submit(struct pvg_device *dev,
+                  const struct drm_pvg_resource *resources,
+                  uint32_t resource_count, const struct pvg_segment *segments,
+                  uint32_t segment_count, uint64_t *stamp)
+{
+   struct drm_pvg_command_buffer buffers[16];
+   if (segment_count > ARRAY_SIZE(buffers) || segment_count > dev->max_buffers ||
+       resource_count > dev->max_resources)
+      return -E2BIG;
+   for (uint32_t i = 0; i < segment_count; i++) {
+      buffers[i] = (struct drm_pvg_command_buffer){
+         .handle = segments[i].handle,
+         .offset = segments[i].offset,
+         .size = segments[i].size,
+      };
+   }
+   struct drm_pvg_submit submit = {
+      .resources = (uintptr_t)resources,
+      .buffers = (uintptr_t)buffers,
+      .resource_count = resource_count,
+      .buffer_count = segment_count,
+   };
+   /* Version 1's submit returns when the GPU is done. Version 2's QUEUE and
+    * WAIT take the same lists; until the kernel driver has them, this waits. */
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_SUBMIT, &submit);
+   simple_mtx_lock(&dev->lock);
+   uint64_t number = ++dev->stamp;
+   dev->done = number;
+   simple_mtx_unlock(&dev->lock);
+   if (stamp)
+      *stamp = number;
+   pvg_log("submit %llu: %u resources, %u segments: %d\n",
+           (unsigned long long)number, resource_count, segment_count, ret);
+   return ret;
+}
+
+int
+pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
+                 uint32_t resource_count, const uint32_t *samplers,
+                 uint32_t sampler_count, const uint32_t *views,
+                 uint32_t view_count, uint64_t *words)
+{
+   struct drm_pvg_resource list[64];
+   struct pvg_segment segments[2];
+   struct pvg_wire wire;
+   uint32_t count = 0, segment_count = 0;
+
+   if (resource_count + 1 > ARRAY_SIZE(list) || sampler_count > 16 ||
+       view_count > 16)
+      return -E2BIG;
+
+   simple_mtx_lock(&dev->lock);
+
+   /* The scratch page is written; the others are only listed. A buffer is
+    * made when it is listed, and a texture has its pair then. */
+   list[count++] = (struct drm_pvg_resource){
+      .id = dev->scratch->id,
+      .flags = PVG_RESOURCE_WRITTEN,
+   };
+   for (uint32_t i = 0; i < resource_count; i++)
+      list[count++] = (struct drm_pvg_resource){.id = resources[i]};
+
+   pvg_wire_init(&wire, dev->own_cpu, dev->own_size);
+   pvg_wire_begin_blit(&wire);
+   pvg_wire_fill_buffer(&wire, dev->scratch->id, 0, PVG_WIRE_PAGE, 0);
+   size_t length = pvg_wire_end(&wire);
+   segments[segment_count++] = (struct pvg_segment){
+      .handle = dev->own_handle,
+      .offset = wire.segment,
+      .size = length,
+   };
+   /* A sampler has its pair once a command has named it. */
+   if (sampler_count || view_count) {
+      pvg_wire_begin_compute(&wire);
+      for (uint32_t i = 0; i < sampler_count; i++)
+         pvg_wire_set_sampler(&wire, i, samplers[i]);
+      /* Not seen yet: a view named in a compute segment. */
+      for (uint32_t i = 0; i < view_count; i++)
+         pvg_wire_set_texture(&wire, i, views[i]);
+      length = pvg_wire_end(&wire);
+      segments[segment_count++] = (struct pvg_segment){
+         .handle = dev->own_handle,
+         .offset = wire.segment,
+         .size = length,
+      };
+   }
+   simple_mtx_unlock(&dev->lock);
+   if (wire.failed)
+      return -ENOSPC;
+
+   /* The bridge's own memory is used by one submit at a time: version 1's
+    * submit waits. */
+   int ret = pvg_device_submit(dev, list, count, segments, segment_count, NULL);
+   if (ret)
+      return ret;
+
+   for (uint32_t i = 0; i < resource_count + sampler_count + view_count; i++) {
+      uint32_t id = i < resource_count ? resources[i]
+                    : i < resource_count + sampler_count
+                       ? samplers[i - resource_count]
+                       : views[i - resource_count - sampler_count];
+      struct drm_pvg_object_placement placement = {.id = id};
+      ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_PLACEMENT, &placement);
+      if (ret)
+         return ret;
+      words[i] = placement.words[0];
+      pvg_log("object %u placed at %#llx\n", placement.id,
+              (unsigned long long)placement.words[0]);
+   }
+   return 0;
+}
+
+struct pvg_heap *
+pvg_device_heap_at(struct pvg_device *dev, uint64_t address, uint64_t *offset)
+{
+   struct pvg_heap *found = NULL;
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
+      if ((*heap)->gpu && address >= (*heap)->gpu &&
+          address < (*heap)->gpu + (*heap)->size) {
+         found = *heap;
+         *offset = address - (*heap)->gpu;
+         break;
+      }
+   }
+   simple_mtx_unlock(&dev->lock);
+   return found;
+}
+
+/* Device creation */
+
+static uint64_t
+get_param(int fd, uint32_t param)
+{
+   struct drm_pvg_get_param get = {.param = param};
+   if (pvg_ioctl(fd, DRM_IOCTL_PVG_GET_PARAM, &get))
+      return 0;
+   return get.value;
+}
+
+static int
+open_pvg(void)
+{
+   const char *path = getenv("KK_PVG_DEVICE");
+   if (path)
+      return open(path, O_RDWR | O_CLOEXEC);
+
+   for (int minor = 128; minor < 192; minor++) {
+      char name[64];
+      snprintf(name, sizeof(name), "/dev/dri/renderD%d", minor);
+      int fd = open(name, O_RDWR | O_CLOEXEC);
+      if (fd < 0)
+         continue;
+      char driver[16] = {0};
+      struct drm_version version = {
+         .name = driver,
+         .name_len = sizeof(driver) - 1,
+      };
+      if (pvg_ioctl(fd, DRM_IOCTL_VERSION, &version) == 0 &&
+          strcmp(driver, "pvg") == 0)
+         return fd;
+      close(fd);
+   }
+   return -1;
+}
+
+static void
+device_destroy(struct pvg_object *object)
+{
+   struct pvg_device *dev = (struct pvg_device *)object;
+   mtl_release(dev->scratch);
+   if (dev->own_cpu)
+      munmap(dev->own_cpu, dev->own_size);
+   if (dev->own_handle) {
+      struct drm_gem_close close_bo = {.handle = dev->own_handle};
+      pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+   }
+   util_dynarray_fini(&dev->heaps);
+   util_dynarray_fini(&dev->textures);
+   free(dev->ids);
+   simple_mtx_destroy(&dev->lock);
+   /* Closing the file deletes the task and all it held. */
+   close(dev->fd);
+}
+
+mtl_device *
+mtl_device_create(void)
+{
+   pvg_debug = getenv("KK_PVG_DEBUG") != NULL;
+
+   int fd = open_pvg();
+   if (fd < 0) {
+      pvg_log("no pvg render node\n");
+      return NULL;
+   }
+
+   struct pvg_device *dev =
+      pvg_object_new(sizeof(*dev), PVG_TYPE_DEVICE, device_destroy);
+   if (dev == NULL) {
+      close(fd);
+      return NULL;
+   }
+   dev->fd = fd;
+   simple_mtx_init(&dev->lock, mtx_plain);
+   util_dynarray_init(&dev->heaps, NULL);
+   util_dynarray_init(&dev->textures, NULL);
+   dev->uapi_version = get_param(fd, PVG_PARAM_UAPI_VERSION);
+   dev->max_objects = get_param(fd, PVG_PARAM_MAX_OBJECTS);
+   dev->max_resources = get_param(fd, PVG_PARAM_MAX_RESOURCES);
+   dev->max_buffers = get_param(fd, PVG_PARAM_MAX_BUFFERS);
+   dev->task_bytes = get_param(fd, PVG_PARAM_TASK_BYTES);
+   pvg_log("interface %u, %u objects, %u resources, %u buffers a submit, "
+           "%llu bytes\n",
+           dev->uapi_version, dev->max_objects, dev->max_resources,
+           dev->max_buffers, (unsigned long long)dev->task_bytes);
+   if (dev->uapi_version < 1 || dev->max_objects < 2 ||
+       dev->max_buffers < 2 || dev->task_bytes == 0)
+      goto fail;
+
+   dev->ids = calloc(DIV_ROUND_UP(dev->max_objects, 32), sizeof(uint32_t));
+   if (dev->ids == NULL)
+      goto fail;
+
+   /* The bridge's own memory, for the commands it sends of its own. */
+   struct drm_pvg_bo_create bo = {.size = PVG_WIRE_PAGE};
+   if (pvg_ioctl(fd, DRM_IOCTL_PVG_BO_CREATE, &bo))
+      goto fail;
+   dev->own_handle = bo.handle;
+   dev->own_size = bo.size;
+   dev->own_cpu =
+      mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, bo.offset);
+   if (dev->own_cpu == MAP_FAILED) {
+      dev->own_cpu = NULL;
+      goto fail;
+   }
+   dev->allocated += bo.size;
+
+   /* The page that placing submits write. */
+   dev->scratch = mtl_new_heap(dev, PVG_WIRE_PAGE, 0);
+   if (dev->scratch == NULL)
+      goto fail;
+   uint64_t word;
+   if (pvg_device_place(dev, NULL, 0, NULL, 0, NULL, 0, &word))
+      goto fail;
+   /* The scratch page is listed in that submit too. */
+   struct drm_pvg_object_placement placement = {.id = dev->scratch->id};
+   if (pvg_ioctl(fd, DRM_IOCTL_PVG_OBJECT_PLACEMENT, &placement) == 0)
+      dev->scratch->gpu = placement.words[0];
+   pvg_log("the scratch page is at %#llx\n",
+           (unsigned long long)dev->scratch->gpu);
+
+   return dev;
+
+fail:
+   pvg_log("the device could not be set up\n");
+   mtl_release(dev);
+   return NULL;
+}
+
+/* Device operations */
+void
+mtl_start_gpu_capture(mtl_device *mtl_dev_handle, const char *directory)
+{
+   /* Falls away: there is no capture on the wire. */
+}
+
+void
+mtl_stop_gpu_capture(void)
+{
+}
+
+/* Device feature query: constants of the guest's driver. */
+void
+mtl_device_get_name(mtl_device *dev, char buffer[256])
+{
+   snprintf(buffer, 256, "%s", PVG_HOST_NAME);
+}
+
+void
+mtl_device_get_architecture_name(mtl_device *dev, char buffer[256])
+{
+   snprintf(buffer, 256, "%s", PVG_HOST_ARCHITECTURE);
+}
+
+uint32_t
+mtl_device_get_gpu_apple_family(mtl_device *dev)
+{
+   return PVG_HOST_APPLE_FAMILY;
+}
+
+uint64_t
+mtl_device_get_registry_id(mtl_device *dev)
+{
+   /* Only a UUID is made from it. */
+   return 0x70766700u; /* "pvg" */
+}
+
+bool
+mtl_device_supports_sample_count(mtl_device *dev, uint32_t sample_count)
+{
+   /* The library writes no texture of several samples yet, nor the
+    * pipeline's sample count. */
+   return sample_count == 1;
+}
+
+struct mtl_size
+mtl_device_max_threads_per_threadgroup(mtl_device *dev)
+{
+   return (struct mtl_size){PVG_HOST_THREADS_PER_GROUP,
+                            PVG_HOST_THREADS_PER_GROUP,
+                            PVG_HOST_THREADS_PER_GROUP};
+}
+
+uint32_t
+mtl_device_max_threadgroup_memory_length(mtl_device *dev)
+{
+   return PVG_HOST_THREADGROUP_MEMORY;
+}
+
+uint64_t
+mtl_device_max_buffer_length(mtl_device *dev)
+{
+   struct pvg_device *pdev = dev;
+   return MIN2(PVG_HOST_MAX_BUFFER, pdev->task_bytes);
+}
+
+uint64_t
+mtl_device_recommended_max_working_set_size(mtl_device *dev)
+{
+   /* A task's memory is the guest's, and the task is this large. */
+   struct pvg_device *pdev = dev;
+   return pdev->task_bytes;
+}
+
+uint64_t
+mtl_device_current_allocated_size(mtl_device *dev)
+{
+   struct pvg_device *pdev = dev;
+   return pdev->allocated;
+}
+
+uint32_t
+mtl_device_max_argument_buffer_sampler_count(mtl_device *dev)
+{
+   return PVG_HOST_SAMPLERS;
+}
+
+bool
+mtl_device_supports_bc_texture_compression(mtl_device *dev)
+{
+   /* The library writes no compressed texture yet. */
+   return false;
+}
+
+bool
+mtl_device_supports_32_bit_float_filtering(mtl_device *dev)
+{
+   return true;
+}
+
+/* Timestamp query: no counterpart on the wire. */
+uint64_t
+mtl_device_get_gpu_timestamp(mtl_device *dev)
+{
+   return 0u;
+}
+
+uint64_t
+mtl_device_timestamp_frequency(mtl_device *dev)
+{
+   return 1u;
+}
+
+mtl_counter_heap *
+mtl_new_timestamp_counter_heap(mtl_device *dev, uint32_t count)
+{
+   return NULL;
+}
+
+/* Resource queries. The serializer's questions 22, 23 and 33 have no answer
+ * that a guest gets, so the bridge computes: whole pages of the device. */
+void
+mtl_heap_buffer_size_and_align_with_length(mtl_device *device,
+                                           uint64_t *size_B, uint64_t *align_B)
+{
+   *size_B = align64(*size_B, 256);
+   *align_B = 256;
+}
+
+uint64_t
+mtl_minimum_linear_texture_alignment_for_pixel_format(
+   mtl_device *device, enum mtl_pixel_format format)
+{
+   return 16u;
+}
+
+uint32_t
+mtl_sparse_tile_size_in_bytes(mtl_device *device)
+{
+   return 0u;
+}
+
+struct mtl_size
+mtl_sparse_tile_size(mtl_device *device, struct kk_image_layout *layout)
+{
+   return (struct mtl_size){0u, 0u, 0u};
+}
+
+struct mtl_size
+mtl_sparse_tile_count(mtl_device *device, struct kk_image_layout *layout,
+                      struct mtl_size tile_size)
+{
+   return (struct mtl_size){0u, 0u, 0u};
+}
+
+/* Resource creation */
+mtl_buffer *
+mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
+                                  uint64_t size_B)
+{
+   /* Would need the kernel driver to pin a program's pages. */
+   pvg_warn_once("memory of the program's own can't be a buffer yet");
+   return NULL;
+}

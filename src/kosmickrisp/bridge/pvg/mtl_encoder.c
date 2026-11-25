@@ -1,0 +1,829 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * mtl_encoder.h: an encoder writes one wire segment, render or compute; a
+ * copy on Metal 4's compute encoder closes the compute segment and goes into
+ * a blit segment. KosmicKrisp sets a render pass's store actions when the
+ * pass ends, and render command 26, which starts the segment, carries them,
+ * so a render encoder keeps its commands and writes the segment at its end.
+ *
+ * The argument table's addresses become a buffer and an offset at an index
+ * (render 125 and 110, compute 203) when a draw or a dispatch is encoded.
+ * Everything of the device that a shader reaches by number is named by
+ * useResource (render 137) at the start of a render segment.
+ */
+
+#include "kosmickrisp/bridge/mtl_bridge.h"
+#include "kosmickrisp/bridge/mtl_encoder.h"
+
+#include "pvg_private.h"
+#include "pvg_render.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* What a render encoder keeps until its end. */
+enum render_op_kind {
+   OP_PIPELINE,
+   OP_DEPTH_STENCIL,
+   OP_VERTEX_BUFFER,
+   OP_FRAGMENT_BUFFER,
+   OP_VIEWPORT,
+   OP_SCISSOR,
+   OP_CULL,
+   OP_WINDING,
+   OP_STENCIL_REFERENCE,
+   OP_DRAW,
+   OP_DRAW_INDEXED,
+};
+
+struct render_op {
+   enum render_op_kind kind;
+   union {
+      uint32_t id;
+      struct {
+         uint32_t index, buffer;
+         uint64_t offset;
+      } bind;
+      double viewport[6];
+      uint64_t scissor[4];
+      uint32_t value[2];
+      struct {
+         uint32_t primitive;
+         uint64_t start, count, instances;
+      } draw;
+      struct {
+         uint32_t primitive, index_type, buffer;
+         uint64_t count, offset, instances, base_instance;
+         int64_t base_vertex;
+      } indexed;
+   };
+};
+
+struct pvg_render_encoder {
+   struct pvg_encoder e;
+   struct pvg_render_pass pass; /* a copy, with its textures retained */
+   struct util_dynarray ops;    /* struct render_op */
+};
+
+struct pvg_compute_encoder {
+   struct pvg_encoder e;
+   uint32_t pipeline; /* to set again after a blit segment */
+   uint32_t threadgroup_memory[4];
+};
+
+static void
+add_op(struct pvg_render_encoder *encoder, struct render_op op)
+{
+   util_dynarray_append(&encoder->ops, op);
+}
+
+/* The argument table at the moment of a draw or a dispatch: a buffer and an
+ * offset for each address that changed. */
+static void
+sync_table(struct pvg_encoder *encoder, struct pvg_render_encoder *render)
+{
+   struct pvg_argument_table *table = encoder->table;
+   if (table == NULL)
+      return;
+   for (uint32_t b = 0; b < table->count; b++) {
+      uint64_t address = table->addresses[b];
+      if (address == 0)
+         continue;
+      uint64_t offset = 0;
+      struct pvg_heap *heap =
+         pvg_device_heap_at(encoder->cmd->dev, address, &offset);
+      if (heap == NULL) {
+         pvg_warn_once("an address in the argument table lies in no heap");
+         encoder->cmd->failed = true;
+         continue;
+      }
+      for (unsigned stage = 0; stage < 2; stage++) {
+         if (render == NULL && stage == 1)
+            break;
+         if (render && !(encoder->table_stages & (1u << stage)))
+            continue;
+         if (encoder->bound_valid[stage][b] &&
+             encoder->bound_object[stage][b] == heap->id &&
+             encoder->bound_offset[stage][b] == offset)
+            continue;
+         encoder->bound_valid[stage][b] = true;
+         encoder->bound_object[stage][b] = heap->id;
+         encoder->bound_offset[stage][b] = offset;
+         if (render) {
+            add_op(render, (struct render_op){
+                              .kind = stage == 0 ? OP_VERTEX_BUFFER
+                                                 : OP_FRAGMENT_BUFFER,
+                              .bind = {b, heap->id, offset},
+                           });
+         } else {
+            pvg_wire_set_buffer(&encoder->cmd->wire, b, heap->id, offset);
+         }
+      }
+   }
+}
+
+/* useResource for what a shader reaches by number: every heap and every
+ * texture of the device. */
+static void
+use_everything(struct pvg_command_buffer *cmd)
+{
+   struct pvg_device *dev = cmd->dev;
+   uint32_t ids[256];
+   uint32_t count = 0;
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
+      if (count < ARRAY_SIZE(ids) && *heap != dev->scratch)
+         ids[count++] = (*heap)->id;
+   }
+   util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
+      if (count < ARRAY_SIZE(ids))
+         ids[count++] = (*texture)->id;
+   }
+   simple_mtx_unlock(&dev->lock);
+   /* MTLResourceUsageRead | Write, MTLRenderStageVertex | Fragment. A list
+    * this long is not seen yet: one and two resources are. */
+   if (count)
+      pvg_wire_use_resources(&cmd->wire, ids, count, 3, 3);
+}
+
+void
+pvg_encoder_use_heaps(struct pvg_encoder *encoder)
+{
+   use_everything(encoder->cmd);
+}
+
+static void
+encoder_destroy(struct pvg_object *object)
+{
+   struct pvg_encoder *encoder = (struct pvg_encoder *)object;
+   if (encoder->kind == PVG_ENCODER_RENDER) {
+      struct pvg_render_encoder *render = (struct pvg_render_encoder *)encoder;
+      for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
+         mtl_release(render->pass.attachments[i].texture);
+         mtl_release(render->pass.attachments[i].resolve);
+      }
+      mtl_release(render->pass.visibility);
+      util_dynarray_fini(&render->ops);
+   }
+   mtl_release(encoder->table);
+   mtl_release(encoder->cmd);
+}
+
+static uint32_t
+texture_id(struct pvg_texture *texture)
+{
+   return texture ? texture->id : 0;
+}
+
+/* Writes a render encoder's segment, whole. */
+static void
+write_render(struct pvg_render_encoder *render)
+{
+   struct pvg_command_buffer *cmd = render->e.cmd;
+   struct pvg_wire *wire = &cmd->wire;
+   struct pvg_wire_pass pass;
+
+   pvg_wire_pass_init(&pass);
+   for (unsigned i = 0; i < PVG_WIRE_MOST_COLOURS; i++) {
+      struct pvg_pass_attachment *a =
+         &render->pass.attachments[PVG_PASS_COLOUR + i];
+      pass.colours[i] = a->wire;
+      pass.colours[i].texture = texture_id(a->texture);
+      pass.colours[i].resolve_texture = texture_id(a->resolve);
+      if (a->texture)
+         pvg_command_buffer_written(cmd, a->texture->parent
+                                            ? a->texture->parent->id
+                                            : a->texture->id);
+   }
+   pass.depth = render->pass.attachments[PVG_PASS_DEPTH].wire;
+   pass.depth.texture = texture_id(render->pass.attachments[PVG_PASS_DEPTH].texture);
+   pass.stencil = render->pass.attachments[PVG_PASS_STENCIL].wire;
+   pass.stencil.texture =
+      texture_id(render->pass.attachments[PVG_PASS_STENCIL].texture);
+   for (unsigned i = PVG_PASS_DEPTH; i <= PVG_PASS_STENCIL; i++) {
+      struct pvg_texture *t = render->pass.attachments[i].texture;
+      if (t)
+         pvg_command_buffer_written(cmd, t->parent ? t->parent->id : t->id);
+   }
+   pass.width = render->pass.width;
+   pass.height = render->pass.height;
+   pass.array_length = render->pass.array_length;
+   if (render->pass.visibility)
+      pvg_warn_once("a pass's visibility buffer is not written");
+
+   pvg_wire_begin_render(wire, &pass);
+   use_everything(cmd);
+   util_dynarray_foreach(&render->ops, struct render_op, op) {
+      switch (op->kind) {
+      case OP_PIPELINE:
+         pvg_wire_set_render_pipeline(wire, op->id);
+         break;
+      case OP_DEPTH_STENCIL:
+         pvg_wire_set_depth_stencil(wire, op->id);
+         break;
+      case OP_VERTEX_BUFFER:
+         pvg_wire_set_vertex_buffer(wire, op->bind.index, op->bind.buffer,
+                                    op->bind.offset);
+         break;
+      case OP_FRAGMENT_BUFFER:
+         pvg_wire_set_fragment_buffer(wire, op->bind.index, op->bind.buffer,
+                                      op->bind.offset);
+         break;
+      case OP_VIEWPORT:
+         pvg_wire_set_viewport(wire, op->viewport[0], op->viewport[1],
+                               op->viewport[2], op->viewport[3],
+                               op->viewport[4], op->viewport[5]);
+         break;
+      case OP_SCISSOR:
+         pvg_wire_set_scissor(wire, op->scissor[0], op->scissor[1],
+                              op->scissor[2], op->scissor[3]);
+         break;
+      case OP_CULL:
+         pvg_wire_set_cull_mode(wire, op->value[0]);
+         break;
+      case OP_WINDING:
+         pvg_wire_set_front_facing(wire, op->value[0]);
+         break;
+      case OP_STENCIL_REFERENCE:
+         pvg_wire_set_stencil_reference(wire, op->value[0], op->value[1]);
+         break;
+      case OP_DRAW:
+         if (op->draw.instances == 1)
+            pvg_wire_draw(wire, op->draw.primitive, op->draw.start,
+                          op->draw.count);
+         else
+            pvg_wire_draw_instanced(wire, op->draw.primitive, op->draw.start,
+                                    op->draw.count, op->draw.instances);
+         break;
+      case OP_DRAW_INDEXED:
+         pvg_wire_draw_indexed_base(wire, op->indexed.primitive,
+                                    op->indexed.count, op->indexed.index_type,
+                                    op->indexed.buffer, op->indexed.offset,
+                                    op->indexed.instances,
+                                    op->indexed.base_vertex,
+                                    op->indexed.base_instance);
+         break;
+      }
+   }
+   pvg_command_buffer_segment_end(cmd);
+}
+
+/* Common encoder utils */
+void
+mtl_end_encoding(void *encoder)
+{
+   struct pvg_encoder *e = encoder;
+   if (e->kind == PVG_ENCODER_RENDER) {
+      write_render((struct pvg_render_encoder *)e);
+   } else if (e->open != PVG_OPEN_NONE) {
+      pvg_command_buffer_segment_end(e->cmd);
+   }
+   e->open = PVG_OPEN_NONE;
+}
+
+void
+mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
+                         enum mtl_stages before_queue_stages)
+{
+   /* Between segments the old encoders order their work themselves; whether
+    * that holds for the helper's buffers is open. Inside a compute segment
+    * compute 215. */
+   struct pvg_encoder *e = encoder;
+   if (e->kind == PVG_ENCODER_COMPUTE && e->open == PVG_OPEN_COMPUTE)
+      pvg_wire_memory_barrier(&e->cmd->wire, MTL_BARRIER_SCOPE_BUFFERS |
+                                                MTL_BARRIER_SCOPE_TEXTURES);
+}
+
+void
+mtl_barrier_after_encoder_stages(void *encoder, enum mtl_stages after_stages,
+                                 enum mtl_stages before_queue_stages)
+{
+   mtl_barrier_after_stages(encoder, after_stages, before_queue_stages);
+}
+
+void
+mtl_barrier_after_queue_stages(void *encoder,
+                               enum mtl_stages after_queue_stages,
+                               enum mtl_stages before_stages)
+{
+   mtl_barrier_after_stages(encoder, after_queue_stages, before_stages);
+}
+
+void
+mtl_update_fence(void *encoder, mtl_fence *fence, enum mtl_stages after_stages)
+{
+   /* Unused by the driver. */
+}
+
+void
+mtl_wait_for_fence(void *encoder, mtl_fence *fence,
+                   enum mtl_stages before_stages)
+{
+}
+
+void
+mtl_encoder_set_label(void *encoder, const char *label)
+{
+}
+
+void
+mtl_encoder_insert_debug_signpost(void *encoder, const char *label)
+{
+}
+
+void
+mtl_encoder_push_debug_group(void *encoder, const char *label)
+{
+}
+
+void
+mtl_encoder_pop_debug_group(void *encoder)
+{
+}
+
+/* MTLComputeEncoder */
+
+static void
+open_compute(struct pvg_compute_encoder *c)
+{
+   struct pvg_encoder *e = &c->e;
+   if (e->open == PVG_OPEN_COMPUTE)
+      return;
+   if (e->open == PVG_OPEN_BLIT)
+      pvg_command_buffer_segment_end(e->cmd);
+   pvg_wire_begin_compute(&e->cmd->wire);
+   e->open = PVG_OPEN_COMPUTE;
+   memset(e->bound_valid, 0, sizeof(e->bound_valid));
+   if (c->pipeline)
+      pvg_wire_set_compute_pipeline(&e->cmd->wire, c->pipeline);
+   for (unsigned i = 0; i < ARRAY_SIZE(c->threadgroup_memory); i++) {
+      if (c->threadgroup_memory[i])
+         pvg_wire_set_threadgroup_memory_length(&e->cmd->wire, i,
+                                                c->threadgroup_memory[i]);
+   }
+   /* Compute 135, useResource for a compute segment, is not in the library
+    * yet; a kernel that reaches memory by address does not see it. */
+}
+
+static void
+open_blit(struct pvg_compute_encoder *c)
+{
+   struct pvg_encoder *e = &c->e;
+   if (e->open == PVG_OPEN_BLIT)
+      return;
+   if (e->open == PVG_OPEN_COMPUTE)
+      pvg_command_buffer_segment_end(e->cmd);
+   pvg_wire_begin_blit(&e->cmd->wire);
+   e->open = PVG_OPEN_BLIT;
+}
+
+mtl_compute_encoder *
+mtl_new_compute_command_encoder(mtl_command_buffer *cmd_buffer)
+{
+   struct pvg_compute_encoder *c =
+      pvg_object_new(sizeof(*c), PVG_TYPE_ENCODER, encoder_destroy);
+   if (c == NULL)
+      return NULL;
+   c->e.kind = PVG_ENCODER_COMPUTE;
+   c->e.cmd = mtl_retain(cmd_buffer);
+   return c;
+}
+
+static bool
+buffer_at(struct pvg_encoder *e, struct pvg_buffer *buffer, uint32_t *id,
+          uint64_t *offset)
+{
+   if (buffer == NULL)
+      return false;
+   *id = buffer->heap->id;
+   *offset += buffer->offset;
+   return true;
+}
+
+void
+mtl_copy_from_buffer_to_buffer(mtl_compute_encoder *encoder,
+                               mtl_buffer *src_buf, size_t src_offset,
+                               mtl_buffer *dst_buf, size_t dst_offset,
+                               size_t size)
+{
+   struct pvg_compute_encoder *c = encoder;
+   uint32_t src, dst;
+   uint64_t so = src_offset, d = dst_offset;
+   if (!buffer_at(&c->e, src_buf, &src, &so) ||
+       !buffer_at(&c->e, dst_buf, &dst, &d))
+      return;
+   open_blit(c);
+   pvg_wire_copy_buffer(&c->e.cmd->wire, src, so, dst, d, size);
+}
+
+static uint32_t
+base_id(struct pvg_texture *texture)
+{
+   return texture->parent && texture->parent->id == texture->id
+             ? texture->parent->id
+             : texture->id;
+}
+
+void
+mtl_copy_from_buffer_to_texture(mtl_compute_encoder *encoder,
+                                struct mtl_buffer_image_copy *data)
+{
+   struct pvg_compute_encoder *c = encoder;
+   struct pvg_texture *texture = data->image;
+   uint32_t buffer;
+   uint64_t offset = data->buffer_offset_B;
+   if (!buffer_at(&c->e, data->buffer, &buffer, &offset) || texture == NULL)
+      return;
+   uint64_t size[3] = {data->image_size.x, data->image_size.y,
+                       data->image_size.z};
+   uint64_t origin[3] = {data->image_origin.x, data->image_origin.y,
+                         data->image_origin.z};
+   open_blit(c);
+   pvg_wire_copy_buffer_to_texture(&c->e.cmd->wire, buffer, offset,
+                                   data->buffer_stride_B,
+                                   data->buffer_2d_image_size_B, size,
+                                   base_id(texture), data->image_slice,
+                                   data->image_level, origin);
+   pvg_command_buffer_written(c->e.cmd, base_id(texture));
+}
+
+void
+mtl_copy_from_texture_to_buffer(mtl_compute_encoder *encoder,
+                                struct mtl_buffer_image_copy *data)
+{
+   struct pvg_compute_encoder *c = encoder;
+   struct pvg_texture *texture = data->image;
+   uint32_t buffer;
+   uint64_t offset = data->buffer_offset_B;
+   if (!buffer_at(&c->e, data->buffer, &buffer, &offset) || texture == NULL)
+      return;
+   uint64_t size[3] = {data->image_size.x, data->image_size.y,
+                       data->image_size.z};
+   uint64_t origin[3] = {data->image_origin.x, data->image_origin.y,
+                         data->image_origin.z};
+   open_blit(c);
+   pvg_wire_copy_texture_to_buffer(&c->e.cmd->wire, base_id(texture),
+                                   data->image_slice, data->image_level, origin,
+                                   size, buffer, offset, data->buffer_stride_B,
+                                   data->buffer_2d_image_size_B);
+}
+
+void
+mtl_copy_from_texture_to_texture(
+   mtl_compute_encoder *encoder, mtl_texture *src_tex_handle, size_t src_slice,
+   size_t src_level, struct mtl_origin src_origin, struct mtl_size src_size,
+   mtl_texture *dst_tex_handle, size_t dst_slice, size_t dst_level,
+   struct mtl_origin dst_origin)
+{
+   struct pvg_compute_encoder *c = encoder;
+   uint64_t so[3] = {src_origin.x, src_origin.y, src_origin.z};
+   uint64_t size[3] = {src_size.x, src_size.y, src_size.z};
+   uint64_t d[3] = {dst_origin.x, dst_origin.y, dst_origin.z};
+   open_blit(c);
+   pvg_wire_copy_texture(&c->e.cmd->wire, base_id(src_tex_handle), src_slice,
+                         src_level, so, size, base_id(dst_tex_handle),
+                         dst_slice, dst_level, d);
+   pvg_command_buffer_written(c->e.cmd, base_id(dst_tex_handle));
+}
+
+void
+mtl_compute_set_pipeline_state(mtl_compute_encoder *encoder,
+                               mtl_compute_pipeline_state *state_handle)
+{
+   struct pvg_compute_encoder *c = encoder;
+   struct pvg_pipeline *pipeline = state_handle;
+   if (pipeline == NULL || pipeline->id == 0) {
+      pvg_warn_once("a compute pipeline with no code is not sent");
+      c->e.cmd->failed = true;
+      return;
+   }
+   c->pipeline = pipeline->id;
+   if (c->e.open == PVG_OPEN_COMPUTE)
+      pvg_wire_set_compute_pipeline(&c->e.cmd->wire, pipeline->id);
+}
+
+void
+mtl_compute_set_argument_table(mtl_compute_encoder *encoder,
+                               mtl_argument_table *table)
+{
+   struct pvg_compute_encoder *c = encoder;
+   mtl_release(c->e.table);
+   c->e.table = mtl_retain(table);
+   memset(c->e.bound_valid, 0, sizeof(c->e.bound_valid));
+}
+
+void
+mtl_set_threadgroup_memory_length(mtl_compute_encoder *encoder,
+                                  uint32_t length, uint32_t index)
+{
+   struct pvg_compute_encoder *c = encoder;
+   if (index < ARRAY_SIZE(c->threadgroup_memory))
+      c->threadgroup_memory[index] = length;
+   if (c->e.open == PVG_OPEN_COMPUTE)
+      pvg_wire_set_threadgroup_memory_length(&c->e.cmd->wire, index, length);
+}
+
+void
+mtl_dispatch_threads(mtl_compute_encoder *encoder, struct mtl_size grid_size,
+                     struct mtl_size local_size)
+{
+   struct pvg_compute_encoder *c = encoder;
+   open_compute(c);
+   sync_table(&c->e, NULL);
+   /* Command 202 is not in the library: whole groups, when the grid is
+    * made of them. */
+   if (local_size.x == 0 || local_size.y == 0 || local_size.z == 0 ||
+       grid_size.x % local_size.x || grid_size.y % local_size.y ||
+       grid_size.z % local_size.z) {
+      pvg_warn_once("a dispatch of threads that are not whole groups is not "
+                    "written yet");
+      c->e.cmd->failed = true;
+      return;
+   }
+   uint64_t groups[3] = {grid_size.x / local_size.x, grid_size.y / local_size.y,
+                         grid_size.z / local_size.z};
+   uint64_t threads[3] = {local_size.x, local_size.y, local_size.z};
+   pvg_wire_dispatch(&c->e.cmd->wire, groups, threads);
+}
+
+void
+mtl_dispatch_threadgroups_with_indirect_buffer(mtl_compute_encoder *encoder,
+                                               uint64_t addr,
+                                               struct mtl_size local_size)
+{
+   struct pvg_compute_encoder *c = encoder;
+   pvg_warn_once("an indirect dispatch is not in the library yet");
+   c->e.cmd->failed = true;
+}
+
+void
+mtl_dispatch_threads_with_indirect_buffer(mtl_compute_encoder *encoder,
+                                          uint64_t addr)
+{
+   struct pvg_compute_encoder *c = encoder;
+   pvg_warn_once("a dispatch of threads from an indirect buffer has no "
+                 "counterpart");
+   c->e.cmd->failed = true;
+}
+
+/* MTLRenderEncoder */
+mtl_render_encoder *
+mtl_new_render_command_encoder_with_descriptor(
+   mtl_command_buffer *command_buffer, mtl_render_pass_descriptor *descriptor)
+{
+   struct pvg_render_encoder *r =
+      pvg_object_new(sizeof(*r), PVG_TYPE_ENCODER, encoder_destroy);
+   if (r == NULL)
+      return NULL;
+   r->e.kind = PVG_ENCODER_RENDER;
+   r->e.cmd = mtl_retain(command_buffer);
+   r->e.open = PVG_OPEN_RENDER;
+   r->pass = *(struct pvg_render_pass *)descriptor;
+   for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
+      mtl_retain(r->pass.attachments[i].texture);
+      mtl_retain(r->pass.attachments[i].resolve);
+   }
+   mtl_retain(r->pass.visibility);
+   util_dynarray_init(&r->ops, NULL);
+   return r;
+}
+
+void
+mtl_set_viewports(mtl_render_encoder *encoder, struct mtl_viewport *viewports,
+                  uint32_t count)
+{
+   if (count == 0)
+      return;
+   if (count > 1)
+      pvg_warn_once("only the first of several viewports is written");
+   struct render_op op = {.kind = OP_VIEWPORT};
+   op.viewport[0] = viewports[0].originX;
+   op.viewport[1] = viewports[0].originY;
+   op.viewport[2] = viewports[0].width;
+   op.viewport[3] = viewports[0].height;
+   op.viewport[4] = viewports[0].znear;
+   op.viewport[5] = viewports[0].zfar;
+   add_op(encoder, op);
+}
+
+void
+mtl_set_scissor_rects(mtl_render_encoder *encoder,
+                      struct mtl_scissor_rect *scissor_rects, uint32_t count)
+{
+   if (count == 0)
+      return;
+   if (count > 1)
+      pvg_warn_once("only the first of several scissors is written");
+   add_op(encoder, (struct render_op){
+                      .kind = OP_SCISSOR,
+                      .scissor = {scissor_rects[0].x, scissor_rects[0].y,
+                                  scissor_rects[0].width,
+                                  scissor_rects[0].height},
+                   });
+}
+
+void
+mtl_render_set_pipeline_state(mtl_render_encoder *encoder,
+                              mtl_render_pipeline_state *pipeline)
+{
+   struct pvg_render_encoder *r = encoder;
+   struct pvg_pipeline *p = pipeline;
+   if (p == NULL || p->id == 0) {
+      pvg_warn_once("a render pipeline with no code is not sent");
+      r->e.cmd->failed = true;
+      return;
+   }
+   add_op(r, (struct render_op){.kind = OP_PIPELINE, .id = p->id});
+}
+
+void
+mtl_set_depth_stencil_state(mtl_render_encoder *encoder,
+                            mtl_depth_stencil_state *state)
+{
+   struct pvg_depth_stencil *s = state;
+   if (s)
+      add_op(encoder, (struct render_op){.kind = OP_DEPTH_STENCIL, .id = s->id});
+}
+
+void
+mtl_set_stencil_references(mtl_render_encoder *encoder, uint32_t front,
+                           uint32_t back)
+{
+   add_op(encoder, (struct render_op){.kind = OP_STENCIL_REFERENCE,
+                                      .value = {front, back}});
+}
+
+void
+mtl_set_front_face_winding(mtl_render_encoder *encoder,
+                           enum mtl_winding winding)
+{
+   add_op(encoder, (struct render_op){.kind = OP_WINDING, .value = {winding}});
+}
+
+void
+mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode)
+{
+   add_op(encoder, (struct render_op){.kind = OP_CULL, .value = {mode}});
+}
+
+void
+mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
+                               enum mtl_visibility_result_mode mode,
+                               size_t offset)
+{
+   if (mode != MTL_VISIBILITY_RESULT_MODE_DISABLED)
+      pvg_warn_once("occlusion queries are not written yet");
+}
+
+void
+mtl_set_depth_bias(mtl_render_encoder *encoder, float depth_bias,
+                   float slope_scale, float clamp)
+{
+   if (depth_bias != 0.0f || slope_scale != 0.0f)
+      pvg_warn_once("a depth bias is not written yet");
+}
+
+void
+mtl_set_depth_clip_mode(mtl_render_encoder *encoder,
+                        enum mtl_depth_clip_mode mode)
+{
+   if (mode != MTL_DEPTH_CLIP_MODE_CLIP)
+      pvg_warn_once("depth clamping is not written yet");
+}
+
+void
+mtl_set_depth_test_bounds(mtl_render_encoder *encoder, float min, float max)
+{
+   /* No counterpart. */
+}
+
+void
+mtl_set_vertex_amplification_count(mtl_render_encoder *encoder,
+                                   uint32_t *layer_ids, uint32_t id_count)
+{
+   if (id_count > 1)
+      pvg_warn_once("vertex amplification has no counterpart");
+}
+
+void
+mtl_render_set_argument_table(mtl_render_encoder *encoder,
+                              mtl_argument_table *table,
+                              enum mtl_render_stages stages)
+{
+   struct pvg_render_encoder *r = encoder;
+   mtl_release(r->e.table);
+   r->e.table = mtl_retain(table);
+   r->e.table_stages = stages;
+   memset(r->e.bound_valid, 0, sizeof(r->e.bound_valid));
+}
+
+void
+mtl_draw_primitives(mtl_render_encoder *encoder,
+                    enum mtl_primitive_type primitve_type, uint32_t vertexStart,
+                    uint32_t vertexCount, uint32_t instanceCount,
+                    uint32_t baseInstance)
+{
+   struct pvg_render_encoder *r = encoder;
+   sync_table(&r->e, r);
+   if (baseInstance != 0) {
+      pvg_warn_once("a draw with a base instance is not written yet");
+      r->e.cmd->failed = true;
+      return;
+   }
+   add_op(r, (struct render_op){
+                .kind = OP_DRAW,
+                .draw = {primitve_type, vertexStart, vertexCount,
+                         instanceCount},
+             });
+}
+
+void
+mtl_draw_indexed_primitives(mtl_render_encoder *encoder,
+                            enum mtl_primitive_type primitve_type,
+                            uint32_t index_count, enum mtl_index_type index_type,
+                            uint64_t index_addr, uint64_t index_buffer_length,
+                            uint32_t instance_count, int32_t base_vertex,
+                            uint32_t base_instance)
+{
+   struct pvg_render_encoder *r = encoder;
+   sync_table(&r->e, r);
+   uint64_t offset = 0;
+   struct pvg_heap *heap = pvg_device_heap_at(r->e.cmd->dev, index_addr, &offset);
+   if (heap == NULL) {
+      pvg_warn_once("an index buffer's address lies in no heap");
+      r->e.cmd->failed = true;
+      return;
+   }
+   add_op(r, (struct render_op){
+                .kind = OP_DRAW_INDEXED,
+                .indexed = {primitve_type, index_type, heap->id, index_count,
+                            offset, instance_count, base_instance, base_vertex},
+             });
+}
+
+void
+mtl_draw_primitives_indirect(mtl_render_encoder *encoder,
+                             enum mtl_primitive_type primitve_type,
+                             uint64_t addr)
+{
+   struct pvg_render_encoder *r = encoder;
+   pvg_warn_once("indirect draws are not in the library yet");
+   r->e.cmd->failed = true;
+}
+
+void
+mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
+                                     enum mtl_primitive_type primitve_type,
+                                     enum mtl_index_type index_type,
+                                     uint64_t index_addr,
+                                     uint64_t index_buffer_length,
+                                     uint64_t addr)
+{
+   struct pvg_render_encoder *r = encoder;
+   pvg_warn_once("indirect draws are not in the library yet");
+   r->e.cmd->failed = true;
+}
+
+void
+mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
+                            mtl_counter_heap *heap, uint32_t index)
+{
+   /* No counterpart. */
+}
+
+void
+mtl_render_write_timestamp(mtl_render_encoder *encoder,
+                           enum mtl_render_stages stage,
+                           mtl_counter_heap *heap, uint32_t index)
+{
+}
+
+/* The store actions go into command 26, which is written at the end. */
+void
+mtl_render_set_color_store_action(mtl_render_encoder *encoder,
+                                  enum mtl_store_action action, uint32_t index)
+{
+   struct pvg_render_encoder *r = encoder;
+   if (index < PVG_WIRE_MOST_COLOURS)
+      r->pass.attachments[PVG_PASS_COLOUR + index].wire.store = action;
+}
+
+void
+mtl_render_set_depth_store_action(mtl_render_encoder *encoder,
+                                  enum mtl_store_action action)
+{
+   ((struct pvg_render_encoder *)encoder)
+      ->pass.attachments[PVG_PASS_DEPTH]
+      .wire.store = action;
+}
+
+void
+mtl_render_set_stencil_store_action(mtl_render_encoder *encoder,
+                                    enum mtl_store_action action)
+{
+   ((struct pvg_render_encoder *)encoder)
+      ->pass.attachments[PVG_PASS_STENCIL]
+      .wire.store = action;
+}

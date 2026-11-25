@@ -201,6 +201,17 @@ option(
                 'will be built'
 )
 
+option(
+  'kosmickrisp-bridge',
+  type : 'combo',
+  value : 'auto',
+  choices : ['auto', 'metal', 'stubs', 'pvg'],
+  description : 'What is behind KosmicKrisp\'s calls of Metal: Metal itself ' +
+                '(macOS), stubs, or the wire of Apple\'s paravirtualized ' +
+                'graphics device in a Linux guest. auto is metal on macOS ' +
+                'and stubs elsewhere.'
+)
+
 # Note that the freedreno gallium driver doesn't support KGSL.
 # On those systems, zink with Turnip should be used instead.
 # WSL is only supported for the replay tool.

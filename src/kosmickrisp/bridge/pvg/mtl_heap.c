@@ -1,0 +1,479 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * mtl_heap.h, mtl_buffer.h and mtl_texture.h: memory. A heap is pages from
+ * the kernel driver and one object of kind 1 over them; there is no heap
+ * object on the wire (kind 13 is one, and it stays untouched). A buffer is a
+ * range of it, a texture an object of kind 2 whose memory is a range of it.
+ */
+
+#include "kosmickrisp/bridge/mtl_bridge.h"
+#include "kosmickrisp/bridge/mtl_buffer.h"
+#include "kosmickrisp/bridge/mtl_heap.h"
+#include "kosmickrisp/bridge/mtl_texture.h"
+
+#include "kk_image_layout.h"
+
+#include "pvg_private.h"
+
+#include "util/format/u_format.h"
+#include "util/u_math.h"
+
+#include <errno.h>
+#include <string.h>
+#include <sys/mman.h>
+
+static void
+heap_destroy(struct pvg_object *object)
+{
+   struct pvg_heap *heap = (struct pvg_heap *)object;
+   struct pvg_device *dev = heap->dev;
+
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_delete_unordered(&dev->heaps, struct pvg_heap *, heap);
+   dev->allocated -= heap->size;
+   simple_mtx_unlock(&dev->lock);
+
+   /* Command 37 for the buffer; the kernel keeps the memory until the host
+    * has let go of it. */
+   pvg_device_destroy_object(dev, heap->id);
+   if (heap->cpu)
+      munmap(heap->cpu, heap->size);
+   struct drm_gem_close close_bo = {.handle = heap->handle};
+   pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+}
+
+/* Creation */
+mtl_heap *
+mtl_new_heap(mtl_device *device, uint64_t size,
+             enum mtl_resource_options resource_options)
+{
+   struct pvg_device *dev = device;
+   struct pvg_heap *heap =
+      pvg_object_new(sizeof(*heap), PVG_TYPE_HEAP, NULL);
+   if (heap == NULL)
+      return NULL;
+   heap->dev = dev;
+
+   struct drm_pvg_bo_create bo = {.size = align64(size, PVG_WIRE_PAGE)};
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo);
+   if (ret) {
+      pvg_log("a buffer object of %llu bytes: %s\n", (unsigned long long)size,
+              strerror(-ret));
+      free(heap);
+      return NULL;
+   }
+   heap->handle = bo.handle;
+   heap->size = bo.size;
+   heap->cpu = mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
+                    bo.offset);
+   if (heap->cpu == MAP_FAILED) {
+      heap->cpu = NULL;
+      goto fail;
+   }
+
+   heap->id = pvg_device_new_id(dev);
+   if (heap->id == 0)
+      goto fail;
+   struct drm_pvg_object_create create = {
+      .id = heap->id,
+      .kind = PVG_OBJECT_BUFFER,
+      .handle = heap->handle,
+      .offset = 0,
+      .size = heap->size,
+   };
+   ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   if (ret) {
+      pvg_log("object %u of kind 1: %s\n", heap->id, strerror(-ret));
+      pvg_device_free_id(dev, heap->id);
+      heap->id = 0;
+      goto fail;
+   }
+
+   heap->base.destroy = heap_destroy;
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_append(&dev->heaps, heap);
+   dev->allocated += heap->size;
+   simple_mtx_unlock(&dev->lock);
+   pvg_log("heap %u: %llu bytes, handle %u\n", heap->id,
+           (unsigned long long)heap->size, heap->handle);
+   return heap;
+
+fail:
+   if (heap->cpu)
+      munmap(heap->cpu, heap->size);
+   struct drm_gem_close close_bo = {.handle = heap->handle};
+   pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+   free(heap);
+   return NULL;
+}
+
+uint64_t
+pvg_heap_gpu(struct pvg_heap *heap)
+{
+   if (heap->gpu == 0) {
+      uint64_t word = 0;
+      if (pvg_device_place(heap->dev, &heap->id, 1, NULL, 0, NULL, 0, &word) == 0)
+         heap->gpu = word;
+   }
+   return heap->gpu;
+}
+
+/* Utils */
+uint64_t
+mtl_heap_get_size(mtl_heap *heap)
+{
+   return ((struct pvg_heap *)heap)->size;
+}
+
+static void
+buffer_destroy(struct pvg_object *object)
+{
+   struct pvg_buffer *buffer = (struct pvg_buffer *)object;
+   mtl_release(buffer->heap);
+}
+
+/* Allocation from heap: a range of the heap's one buffer. */
+mtl_buffer *
+mtl_new_buffer_with_length(mtl_heap *heap, uint64_t size_B, uint64_t offset_B)
+{
+   struct pvg_heap *h = heap;
+   if (offset_B + size_B > h->size)
+      return NULL;
+   struct pvg_buffer *buffer =
+      pvg_object_new(sizeof(*buffer), PVG_TYPE_BUFFER, buffer_destroy);
+   if (buffer == NULL)
+      return NULL;
+   buffer->heap = mtl_retain(h);
+   buffer->offset = offset_B;
+   buffer->length = size_B;
+   return buffer;
+}
+
+uint64_t
+mtl_buffer_get_length(mtl_buffer *buffer)
+{
+   return ((struct pvg_buffer *)buffer)->length;
+}
+
+uint64_t
+mtl_buffer_get_gpu_address(mtl_buffer *buffer)
+{
+   struct pvg_buffer *b = buffer;
+   uint64_t gpu = pvg_heap_gpu(b->heap);
+   return gpu ? gpu + b->offset : 0;
+}
+
+void *
+mtl_get_contents(mtl_buffer *buffer)
+{
+   struct pvg_buffer *b = buffer;
+   return (uint8_t *)b->heap->cpu + b->offset;
+}
+
+/* Textures */
+
+static bool
+texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc)
+{
+   pvg_wire_texture_init(desc);
+   desc->type = layout->type;
+   desc->format = layout->format.mtl;
+   desc->width = layout->width_px;
+   desc->height = layout->height_px;
+   desc->depth = layout->depth_px;
+   desc->levels = layout->levels;
+   desc->samples = layout->sample_count_sa;
+   desc->array_length = layout->layers;
+   desc->usage = layout->usage;
+   desc->gpu_optimized = layout->optimized_layout;
+   /* The library writes 2D textures of one sample and one slice. */
+   return layout->type == MTL_TEXTURE_TYPE_2D && layout->layers == 1 &&
+          layout->depth_px == 1 && layout->sample_count_sa == 1 &&
+          !util_format_is_compressed(layout->format.pipe) &&
+          util_format_get_num_planes(layout->format.pipe) == 1;
+}
+
+void
+mtl_heap_texture_size_and_align_with_descriptor(mtl_device *device,
+                                                struct kk_image_layout *layout,
+                                                uint64_t *size_B,
+                                                uint64_t *align_B)
+{
+   struct pvg_wire_texture desc;
+   texture_desc(layout, &desc);
+   uint64_t bytes = pvg_wire_texture_bytes(
+      &desc, util_format_get_blocksize(layout->format.pipe));
+   if (size_B)
+      *size_B = align64(MAX2(bytes, 1), PVG_WIRE_PAGE);
+   if (align_B)
+      *align_B = PVG_WIRE_PAGE;
+}
+
+static void
+texture_destroy(struct pvg_object *object)
+{
+   struct pvg_texture *texture = (struct pvg_texture *)object;
+   if (texture->parent) {
+      /* A view: of kind 8, or the texture itself. */
+      if (texture->id != texture->parent->id)
+         pvg_device_destroy_object(texture->dev, texture->id);
+      mtl_release(texture->parent);
+      return;
+   }
+   simple_mtx_lock(&texture->dev->lock);
+   util_dynarray_delete_unordered(&texture->dev->textures, struct pvg_texture *,
+                                  texture);
+   simple_mtx_unlock(&texture->dev->lock);
+   pvg_device_destroy_object(texture->dev, texture->id);
+   mtl_release(texture->heap);
+}
+
+mtl_texture *
+mtl_new_texture_with_descriptor(mtl_heap *heap,
+                                const struct kk_image_layout *layout,
+                                uint64_t offset)
+{
+   struct pvg_heap *h = heap;
+   struct pvg_device *dev = h->dev;
+   struct pvg_wire_texture desc;
+   uint8_t description[PVG_WIRE_MOST_DESCRIPTION];
+
+   if (!texture_desc(layout, &desc)) {
+      pvg_warn_once("a texture that is not 2D of one slice and one sample "
+                    "is not written yet");
+      return NULL;
+   }
+   uint32_t bpp = util_format_get_blocksize(layout->format.pipe);
+   uint64_t bytes = align64(pvg_wire_texture_bytes(&desc, bpp), PVG_WIRE_PAGE);
+   if (offset % PVG_WIRE_PAGE || offset + bytes > h->size)
+      return NULL;
+
+   struct pvg_texture *texture =
+      pvg_object_new(sizeof(*texture), PVG_TYPE_TEXTURE, NULL);
+   if (texture == NULL)
+      return NULL;
+   texture->dev = dev;
+   texture->desc = desc;
+   texture->id = pvg_device_new_id(dev);
+   if (texture->id == 0) {
+      free(texture);
+      return NULL;
+   }
+   /* The kernel writes the head, the length and the page. */
+   size_t length = pvg_wire_texture(description, sizeof(description),
+                                    texture->id, &desc, 0, bpp);
+   if (length <= PVG_WIRE_HEAD_TEXTURE)
+      goto fail;
+   struct drm_pvg_object_create create = {
+      .id = texture->id,
+      .kind = PVG_OBJECT_TEXTURE,
+      .handle = h->handle,
+      .offset = offset,
+      .size = bytes,
+      .data = (uintptr_t)(description + PVG_WIRE_HEAD_TEXTURE),
+      .data_size = length - PVG_WIRE_HEAD_TEXTURE,
+   };
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   if (ret) {
+      pvg_log("object %u of kind 2: %s\n", texture->id, strerror(-ret));
+      goto fail;
+   }
+   texture->heap = mtl_retain(h);
+   texture->base.destroy = texture_destroy;
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_append(&dev->textures, texture);
+   simple_mtx_unlock(&dev->lock);
+
+   uint64_t word = 0;
+   if (pvg_device_place(dev, &texture->id, 1, NULL, 0, NULL, 0, &word) == 0)
+      texture->resource_id = word;
+   pvg_log("texture %u: %ux%u format %u, resource id %#llx\n", texture->id,
+           desc.width, desc.height, desc.format,
+           (unsigned long long)texture->resource_id);
+   return texture;
+
+fail:
+   pvg_device_free_id(dev, texture->id);
+   free(texture);
+   return NULL;
+}
+
+mtl_texture *
+mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
+                                       const struct kk_image_layout *layout,
+                                       uint64_t offset)
+{
+   /* Operation 9 exists; whether kind 8 carries it was not tried. */
+   pvg_warn_once("a texture over a buffer has no counterpart yet");
+   return NULL;
+}
+
+void
+mtl_heap_set_label(mtl_heap *heap, const char *label)
+{
+}
+
+void
+mtl_resource_set_label(mtl_resource *resource, const char *label)
+{
+}
+
+uint64_t
+mtl_texture_get_gpu_resource_id(mtl_texture *texture)
+{
+   return ((struct pvg_texture *)texture)->resource_id;
+}
+
+uint32_t
+mtl_texture_first_mipmap_in_tail(mtl_texture *texture)
+{
+   /* Sparse only. */
+   return 0u;
+}
+
+/* Kind 8 is in version 2 of the interface: its tail is the whole operation,
+ * with no head. */
+#ifndef PVG_OBJECT_TEXTURE_VIEW
+#define PVG_OBJECT_TEXTURE_VIEW 8
+#endif
+
+static uint8_t
+mtl_swizzle(uint8_t pipe)
+{
+   /* MTLTextureSwizzle from pipe_swizzle. */
+   static const uint8_t map[] = {
+      [PIPE_SWIZZLE_X] = MTL_TEXTURE_SWIZZLE_RED,
+      [PIPE_SWIZZLE_Y] = MTL_TEXTURE_SWIZZLE_GREEN,
+      [PIPE_SWIZZLE_Z] = MTL_TEXTURE_SWIZZLE_BLUE,
+      [PIPE_SWIZZLE_W] = MTL_TEXTURE_SWIZZLE_ALPHA,
+      [PIPE_SWIZZLE_0] = MTL_TEXTURE_SWIZZLE_ZERO,
+      [PIPE_SWIZZLE_1] = MTL_TEXTURE_SWIZZLE_ONE,
+   };
+   return pipe < ARRAY_SIZE(map) ? map[pipe] : MTL_TEXTURE_SWIZZLE_ZERO;
+}
+
+static uint32_t
+view_type(VkImageViewType type)
+{
+   switch (type) {
+   case VK_IMAGE_VIEW_TYPE_1D:
+      return MTL_TEXTURE_TYPE_1D;
+   case VK_IMAGE_VIEW_TYPE_1D_ARRAY:
+      return MTL_TEXTURE_TYPE_1D_ARRAY;
+   case VK_IMAGE_VIEW_TYPE_2D_ARRAY:
+      return MTL_TEXTURE_TYPE_2D_ARRAY;
+   case VK_IMAGE_VIEW_TYPE_CUBE:
+      return MTL_TEXTURE_TYPE_CUBE;
+   case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:
+      return MTL_TEXTURE_TYPE_CUBE_ARRAY;
+   case VK_IMAGE_VIEW_TYPE_3D:
+      return MTL_TEXTURE_TYPE_3D;
+   default:
+      return MTL_TEXTURE_TYPE_2D;
+   }
+}
+
+mtl_texture *
+mtl_new_texture_view_with(mtl_texture *texture,
+                          const struct kk_view_layout *layout, bool swizzle)
+{
+   struct pvg_texture *base = texture;
+   while (base->parent)
+      base = base->parent;
+   struct pvg_device *dev = base->dev;
+
+   bool identity = !swizzle || (layout->swizzle.red == PIPE_SWIZZLE_X &&
+                                layout->swizzle.green == PIPE_SWIZZLE_Y &&
+                                layout->swizzle.blue == PIPE_SWIZZLE_Z &&
+                                layout->swizzle.alpha == PIPE_SWIZZLE_W);
+   uint32_t type = view_type(layout->view_type);
+   bool whole = layout->format.mtl == base->desc.format &&
+                layout->base_array_layer == 0 && layout->array_len == 1 &&
+                layout->base_level == 0 &&
+                layout->num_levels == base->desc.levels &&
+                (type == MTL_TEXTURE_TYPE_2D ||
+                 type == MTL_TEXTURE_TYPE_2D_ARRAY) &&
+                identity;
+
+   struct pvg_texture *view =
+      pvg_object_new(sizeof(*view), PVG_TYPE_TEXTURE, texture_destroy);
+   if (view == NULL)
+      return NULL;
+   *view = *base;
+   view->base.refs = 1;
+   view->base.destroy = texture_destroy;
+   view->parent = mtl_retain(base);
+   view->heap = NULL;
+   if (whole)
+      /* A view that is its texture whole is the texture. */
+      return view;
+
+   /* Else an object of kind 8: operation 7, 8 or 27 as tools/pvg-wire
+    * writes them. */
+   uint8_t operation[64];
+   uint8_t channels[4];
+   size_t length;
+   view->id = pvg_device_new_id(dev);
+   if (view->id == 0)
+      goto fail;
+   if (identity && layout->base_array_layer == 0 && layout->array_len == 1 &&
+       layout->base_level == 0 && layout->num_levels == base->desc.levels &&
+       type == MTL_TEXTURE_TYPE_2D) {
+      length = pvg_wire_texture_view(operation, sizeof(operation), view->id,
+                                     base->id, layout->format.mtl);
+   } else {
+      for (unsigned i = 0; i < 4; i++)
+         channels[i] = mtl_swizzle(layout->swizzle.channels[i]);
+      length = pvg_wire_texture_view_range(
+         operation, sizeof(operation), view->id, base->id, layout->format.mtl,
+         type, layout->base_level, layout->num_levels,
+         layout->base_array_layer, layout->array_len,
+         identity ? NULL : channels);
+   }
+   if (length == 0)
+      goto fail_id;
+   struct drm_pvg_object_create create = {
+      .id = view->id,
+      .kind = PVG_OBJECT_TEXTURE_VIEW,
+      .data = (uintptr_t)operation,
+      .data_size = length,
+   };
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   if (ret) {
+      pvg_warn_once("a view of part of a texture needs object kind 8, which "
+                    "the kernel driver refused: %s", strerror(-ret));
+      goto fail_id;
+   }
+   view->desc.format = layout->format.mtl;
+   view->desc.type = type;
+   view->desc.levels = layout->num_levels;
+   /* A view is no resource: its base is listed, and the view named. */
+   uint64_t words[2] = {0};
+   if (pvg_device_place(dev, &base->id, 1, NULL, 0, &view->id, 1, words) == 0)
+      view->resource_id = words[1];
+   return view;
+
+fail_id:
+   pvg_device_free_id(dev, view->id);
+fail:
+   mtl_release(view->parent);
+   free(view);
+   return NULL;
+}
+
+void
+mtl_texture_get_bytes(mtl_texture *texture, void *host_ptr,
+                      struct mtl_texture_memory_copy *data)
+{
+   /* The texture's paging memory, written back by ring command 53. */
+   pvg_warn_once("reading a texture from the host is not written yet");
+}
+
+void
+mtl_texture_replace_region(mtl_texture *texture, const void *host_ptr,
+                           struct mtl_texture_memory_copy *data)
+{
+   pvg_warn_once("writing a texture from the host is not written yet");
+}

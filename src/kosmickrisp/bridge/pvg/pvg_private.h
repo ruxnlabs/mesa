@@ -1,0 +1,218 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * KosmicKrisp's bridge for a Linux guest on Apple's paravirtualized graphics
+ * device. In place of Metal's calls it writes what the device takes, with
+ * tools/pvg-wire (copied into wire/), and hands it to the guest's kernel
+ * driver through its interface for programs (wire/pvg_drm.h). The study of
+ * the seam is docs/apple-host/kosmickrisp-seam.md of the project that has
+ * the wire and the driver; each function here is written as its row says.
+ *
+ * What the bridge keeps:
+ * - A device is one open file of the kernel driver, and so one task on the
+ *   host. Objects are named by numbers the bridge hands out.
+ * - A heap is one buffer object of the kernel driver and one object of kind
+ *   1 over all of it. Buffers are ranges of it. Its GPU address is what the
+ *   host writes into the placement list once a submit has named it.
+ * - A command buffer is a list of segments, each one wire command buffer,
+ *   in memory of the bridge's own; a commit sends them in one submit.
+ */
+
+#ifndef PVG_PRIVATE_H
+#define PVG_PRIVATE_H 1
+
+#include "kosmickrisp/bridge/mtl_types.h"
+
+#include "util/simple_mtx.h"
+#include "util/u_dynarray.h"
+
+#include "wire/pvg_drm.h"
+#include "wire/pvg_wire.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+enum pvg_type {
+   PVG_TYPE_DEVICE = 1,
+   PVG_TYPE_HEAP,
+   PVG_TYPE_BUFFER,
+   PVG_TYPE_TEXTURE,
+   PVG_TYPE_SAMPLER_DESCRIPTOR,
+   PVG_TYPE_SAMPLER,
+   PVG_TYPE_COMPILER,
+   PVG_TYPE_LIBRARY,
+   PVG_TYPE_FUNCTION,
+   PVG_TYPE_RENDER_PIPELINE_DESCRIPTOR,
+   PVG_TYPE_PIPELINE,
+   PVG_TYPE_RENDER_PASS_DESCRIPTOR,
+   PVG_TYPE_STENCIL_DESCRIPTOR,
+   PVG_TYPE_DEPTH_STENCIL_DESCRIPTOR,
+   PVG_TYPE_DEPTH_STENCIL,
+   PVG_TYPE_QUEUE,
+   PVG_TYPE_COMMAND_ALLOCATOR,
+   PVG_TYPE_COMMAND_BUFFER,
+   PVG_TYPE_ENCODER,
+   PVG_TYPE_ARGUMENT_TABLE_DESCRIPTOR,
+   PVG_TYPE_ARGUMENT_TABLE,
+   PVG_TYPE_RESIDENCY_SET,
+   PVG_TYPE_COMMIT_OPTIONS,
+   PVG_TYPE_EVENT,
+   PVG_TYPE_FENCE,
+};
+
+/* Every handle the bridge hands out starts with this. */
+struct pvg_object {
+   enum pvg_type type;
+   int refs;
+   void (*destroy)(struct pvg_object *object);
+};
+
+void *pvg_object_new(size_t size, enum pvg_type type,
+                     void (*destroy)(struct pvg_object *object));
+
+/* Says why something is not done, once for each place, on stderr. */
+#define pvg_warn_once(...)                                                     \
+   do {                                                                        \
+      static bool _warned;                                                     \
+      if (!_warned) {                                                          \
+         _warned = true;                                                       \
+         fprintf(stderr, "kk-pvg: " __VA_ARGS__);                              \
+         fprintf(stderr, "\n");                                                \
+      }                                                                        \
+   } while (0)
+
+extern bool pvg_debug;
+#define pvg_log(...)                                                           \
+   do {                                                                        \
+      if (pvg_debug)                                                           \
+         fprintf(stderr, "kk-pvg: " __VA_ARGS__);                              \
+   } while (0)
+
+struct pvg_heap;
+
+struct pvg_device {
+   struct pvg_object base;
+   int fd;
+   uint32_t uapi_version;
+   uint32_t max_objects, max_resources, max_buffers;
+   uint64_t task_bytes;
+   uint64_t allocated; /* bytes of buffer objects made */
+
+   simple_mtx_t lock;
+   uint32_t *ids;    /* a bit for each object number in use */
+   uint32_t next_id; /* where the search for a free number starts */
+
+   /* Every heap, for finding a heap from an address, and every texture of
+    * kind 2: each submit lists them all. */
+   struct util_dynarray heaps;
+   struct util_dynarray textures;
+
+   /* One page with an object of kind 1, which a submit that only names
+    * new objects writes into, as the fill of tools/pvg-wire's scenes. */
+   struct pvg_heap *scratch;
+
+   /* Memory for commands that the bridge sends of its own. */
+   uint32_t own_handle;
+   void *own_cpu;
+   uint64_t own_size;
+
+   /* The number of the last submit, and of the last one done. On
+    * version 1 of the interface every submit waits, so the two are the same
+    * when a call returns. */
+   uint64_t stamp, done;
+};
+
+struct pvg_heap {
+   struct pvg_object base;
+   struct pvg_device *dev;
+   uint32_t handle; /* the kernel driver's buffer object */
+   uint64_t size;
+   void *cpu;
+   uint32_t id; /* the object of kind 1 over all of it */
+   uint64_t gpu; /* 0 until a submit named it */
+};
+
+struct pvg_buffer {
+   struct pvg_object base;
+   struct pvg_heap *heap;
+   uint64_t offset, length;
+};
+
+struct pvg_texture {
+   struct pvg_object base;
+   struct pvg_device *dev;
+   struct pvg_heap *heap; /* NULL for a texture that is another's */
+   struct pvg_texture *parent;
+   uint32_t id;
+   uint64_t resource_id;
+   struct pvg_wire_texture desc;
+};
+
+struct pvg_sampler {
+   struct pvg_object base;
+   struct pvg_device *dev;
+   uint32_t id;
+   uint64_t resource_id;
+};
+
+/* What a function of a library is: the library file of one function. */
+struct pvg_function {
+   struct pvg_object base;
+   struct pvg_device *dev;
+   uint32_t id; /* 0 when there is no code for it */
+};
+
+struct pvg_pipeline {
+   struct pvg_object base;
+   struct pvg_device *dev;
+   uint32_t id; /* 0 when it could not be made */
+};
+
+struct pvg_depth_stencil {
+   struct pvg_object base;
+   struct pvg_device *dev;
+   uint32_t id;
+};
+
+/* The device's calls, pvg_device.c. */
+uint32_t pvg_device_new_id(struct pvg_device *dev);
+void pvg_device_free_id(struct pvg_device *dev, uint32_t id);
+int pvg_ioctl(int fd, unsigned long request, void *arg);
+
+/* Makes an object of a kind whose description has no head, kind 7. */
+uint32_t pvg_device_new_state(struct pvg_device *dev, const void *operation,
+                              size_t length);
+void pvg_device_destroy_object(struct pvg_device *dev, uint32_t id);
+
+/* Has the host make the objects named, by a submit that lists the buffers
+ * and textures, names the samplers and the views in a compute segment, and
+ * reads their placements: words has one for each, in that order. */
+int pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
+                     uint32_t resource_count, const uint32_t *samplers,
+                     uint32_t sampler_count, const uint32_t *views,
+                     uint32_t view_count, uint64_t *words);
+
+/* One segment of a command buffer, as it is handed to the kernel. */
+struct pvg_segment {
+   uint32_t handle;
+   uint64_t offset, size;
+};
+
+/* A submit: the resources with their flags and the segments. Returns 0 or a
+ * negative errno; on version 1 it returns when the GPU is done. */
+int pvg_device_submit(struct pvg_device *dev,
+                      const struct drm_pvg_resource *resources,
+                      uint32_t resource_count,
+                      const struct pvg_segment *segments,
+                      uint32_t segment_count, uint64_t *stamp);
+
+/* Finds the heap whose range holds a GPU address. */
+struct pvg_heap *pvg_device_heap_at(struct pvg_device *dev, uint64_t address,
+                                    uint64_t *offset);
+
+/* The heap's address, placed on first use. */
+uint64_t pvg_heap_gpu(struct pvg_heap *heap);
+
+#endif /* PVG_PRIVATE_H */
