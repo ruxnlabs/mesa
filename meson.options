@@ -561,6 +561,15 @@ option(
 )
 
 option(
+  'air-writer',
+  type : 'combo',
+  value : 'llvm',
+  choices : ['llvm', 'own'],
+  description : 'Who writes the bitcode of the tool air: its own writer, ' +
+                'or LLVM, for holding the two against each other',
+)
+
+option(
   'tools',
   type : 'array',
   value : [],

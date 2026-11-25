@@ -21,28 +21,40 @@ idep_air_ir = declare_dependency(
   dependencies : [idep_mesautil],
 )
 
-if not dep_llvm.found()
-  error('The tool air needs LLVM: -Dllvm=enabled')
+# Who writes the bitcode: our own writer, or LLVM through air_llvm.c, so
+# that the two can be held against each other.
+air_writer = get_option('air-writer')
+air_files = files(
+  'air_metallib.c',
+  'air_nir.c',
+  'air_spirv.c',
+  'nir_to_air.c',
+)
+air_deps = [idep_nir, idep_vtn, idep_mesautil, idep_air_ir]
+if air_writer == 'llvm'
+  if not dep_llvm.found()
+    error('-Dair-writer=llvm needs LLVM: -Dllvm=enabled')
+  endif
+  air_files += files('air_llvm.c')
+  air_deps += dep_llvm
+else
+  air_files += files('air_bitcode.c')
 endif
 
 libair = static_library(
   'air',
-  files(
-    'air_metallib.c',
-    'air_nir.c',
-    'air_spirv.c',
-    'nir_to_air.c',
-  ),
+  air_files,
   include_directories : [inc_include, inc_src],
-  c_args : [no_override_init_args],
-  dependencies : [idep_nir, idep_vtn, idep_mesautil, dep_llvm],
+  c_args : [no_override_init_args,
+            '-DAIR_WRITER_LLVM=@0@'.format(air_writer == 'llvm' ? 1 : 0)],
+  dependencies : air_deps,
   gnu_symbol_visibility : 'hidden',
 )
 
 idep_air = declare_dependency(
   link_with : libair,
   include_directories : include_directories('.'),
-  dependencies : [idep_nir, idep_vtn, idep_mesautil, dep_llvm],
+  dependencies : air_deps,
 )
 
 executable(

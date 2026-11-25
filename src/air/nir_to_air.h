@@ -179,8 +179,9 @@ bool air_lower_nir(nir_shader *nir, const struct air_options *options,
                    struct air_shader_info *info, char **error);
 
 /* Translates. On success *bitcode is malloc'ed bitcode of *size bytes. If
- * text is not NULL, *text gets the module as LLVM text, malloc'ed, also when
- * the translation fails halfway. */
+ * text is not NULL, *text gets the module as LLVM text, malloc'ed, when the
+ * build's writer is LLVM, and a line that says there is none when it is our
+ * own. */
 bool nir_to_air(nir_shader *nir, const struct air_options *options,
                 const struct air_shader_info *info, void **bitcode,
                 size_t *size, char **text, char **error);
