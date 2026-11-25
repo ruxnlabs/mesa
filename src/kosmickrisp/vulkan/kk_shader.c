@@ -1007,8 +1007,20 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
 {
    NIR_PASS(_, nir, kk_nir_lower_poly);
 
+   /* What the driver's lowering hands the back end, before the back end's
+    * own passes. */
+   if (KK_DEBUG(NIR)) {
+      fprintf(stderr, "kk: NIR handed to the back end:\n");
+      nir_print_shader(nir, stderr);
+   }
+
    msl_optimize_nir(nir);
    modify_nir_info(nir);
+
+   if (KK_DEBUG(NIR)) {
+      fprintf(stderr, "kk: NIR after the back end's own passes:\n");
+      nir_print_shader(nir, stderr);
+   }
 
    struct nir_to_msl_options translate_options = {
       .mem_ctx = NULL,
