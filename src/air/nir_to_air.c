@@ -14,9 +14,7 @@
  * Nothing here comes from a tool or a library of Apple's.
  *
  * The module is built in a form of our own, air_ir.h, and written as
- * bitcode by air_bitcode.c, with no LLVM. Built with -Dair-writer=llvm, the
- * same module is handed to LLVM to write instead (air_llvm.c), so that the
- * two writers can be held against each other.
+ * bitcode by air_bitcode.c, with no LLVM.
  *
  * Values. An SSA value of NIR has no type beyond its width. Here each one
  * is kept in the type it was made with, an integer, a float or a vector of
@@ -3278,20 +3276,10 @@ emit_module_metadata(struct air_ctx *ctx)
    md_named(ctx, "air.language_version", md_node(ctx, language, 4));
 }
 
-/* Writes the module: with LLVM where the build asks for it, else with our
- * own writer. */
+/* Checks the module and writes it with our writer. */
 static bool
-write_module(struct air_module *m, void **bitcode, size_t *size, char **text,
-             char **error)
+write_module(struct air_module *m, void **bitcode, size_t *size, char **error)
 {
-#if AIR_WRITER_LLVM
-   return air_llvm_write(m, bitcode, size, text, error);
-#else
-   if (text) {
-      static const char none[] =
-         "; Built with -Dair-writer=own: no LLVM to print the module.\n";
-      *text = strdup(none);
-   }
    char *complaint = NULL;
    if (!air_module_check(m, &complaint)) {
       if (asprintf(error, "the module is not whole: %s", complaint) < 0)
@@ -3306,7 +3294,6 @@ write_module(struct air_module *m, void **bitcode, size_t *size, char **text,
       return false;
    }
    return true;
-#endif
 }
 
 bool
@@ -3413,7 +3400,7 @@ nir_to_air(nir_shader *nir, const struct air_options *options,
    emit_module_metadata(&ctx);
 
    if (!ctx.error)
-      write_module(ctx.m, bitcode, size, text, &ctx.error);
+      write_module(ctx.m, bitcode, size, &ctx.error);
 
    free(ctx.phis);
    free(ctx.block_start);

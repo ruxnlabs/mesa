@@ -178,10 +178,10 @@ extern const nir_shader_compiler_options air_nir_options;
 bool air_lower_nir(nir_shader *nir, const struct air_options *options,
                    struct air_shader_info *info, char **error);
 
-/* Translates. On success *bitcode is malloc'ed bitcode of *size bytes. If
- * text is not NULL, *text gets the module as LLVM text, malloc'ed, when the
- * build's writer is LLVM, and a line that says there is none when it is our
- * own. */
+/* Translates. On success *bitcode is malloc'ed bitcode of *size bytes.
+ * There is no text of the module: if text is not NULL, *text is set to NULL.
+ * The argument is kept for the callers that pass it; llvm-dis of the bitcode
+ * prints the module on a machine that has LLVM. */
 bool nir_to_air(nir_shader *nir, const struct air_options *options,
                 const struct air_shader_info *info, void **bitcode,
                 size_t *size, char **text, char **error);

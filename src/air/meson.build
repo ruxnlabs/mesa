@@ -30,9 +30,6 @@ air_ir_test = executable(
 )
 test('air_ir', air_ir_test, suite : ['air'])
 
-# Who writes the bitcode: our own writer (in libair_ir), or LLVM through
-# air_llvm.c, so that the two can be held against each other.
-air_writer = get_option('air-writer')
 air_files = files(
   'air_metallib.c',
   'air_nir.c',
@@ -40,20 +37,12 @@ air_files = files(
   'nir_to_air.c',
 )
 air_deps = [idep_nir, idep_vtn, idep_mesautil, idep_air_ir]
-if air_writer == 'llvm'
-  if not dep_llvm.found()
-    error('-Dair-writer=llvm needs LLVM: -Dllvm=enabled')
-  endif
-  air_files += files('air_llvm.c')
-  air_deps += dep_llvm
-endif
 
 libair = static_library(
   'air',
   air_files,
   include_directories : [inc_include, inc_src],
-  c_args : [no_override_init_args,
-            '-DAIR_WRITER_LLVM=@0@'.format(air_writer == 'llvm' ? 1 : 0)],
+  c_args : [no_override_init_args],
   dependencies : air_deps,
   gnu_symbol_visibility : 'hidden',
 )
@@ -104,17 +93,5 @@ if host_machine.system() == 'darwin'
     c_args : [no_override_init_args],
     dependencies : [idep_nir, idep_vtn, idep_mesautil],
     gnu_symbol_visibility : 'hidden',
-  )
-endif
-
-# The writer of bitcode held against LLVM's, for development on a Mac: the
-# module LLVM's path builds, made again in our form and written by ours. The
-# only one of the writer's files that links LLVM.
-if host_machine.system() == 'darwin' and dep_llvm.found()
-  executable(
-    'air_from_llvm',
-    files('air_from_llvm.c'),
-    include_directories : [inc_include, inc_src],
-    dependencies : [idep_air, idep_air_ir, dep_llvm],
   )
 endif

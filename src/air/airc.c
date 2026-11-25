@@ -10,8 +10,7 @@
  * Usage: airc [options] FILE.spv
  *   -o FILE            the Metal library
  *   --reflect FILE     the bindings and the inputs, as JSON ("-" for stdout)
- *   --emit-llvm FILE   the module as LLVM text
- *   --bitcode FILE     the bitcode alone
+ *   --bitcode FILE     the bitcode alone, which llvm-dis prints as text
  *   --wrap KIND NAME   make no shader: FILE is bitcode, and -o gets the
  *                      library around it. KIND is vertex, fragment or kernel
  *   --attribute NAME INDEX TYPE USED
@@ -79,7 +78,7 @@ debug_callback(void *priv, enum nir_spirv_debug_level level, size_t offset,
 int
 main(int argc, char **argv)
 {
-   const char *file = NULL, *out = NULL, *reflect = NULL, *llvm = NULL;
+   const char *file = NULL, *out = NULL, *reflect = NULL;
    const char *bitcode_file = NULL, *stage_name = NULL, *entry = "main";
    const char *wrap_kind = NULL;
    struct air_options options = {0};
@@ -95,8 +94,6 @@ main(int argc, char **argv)
          out = argv[++i];
       } else if (!strcmp(a, "--reflect") && more) {
          reflect = argv[++i];
-      } else if (!strcmp(a, "--emit-llvm") && more) {
-         llvm = argv[++i];
       } else if (!strcmp(a, "--bitcode") && more) {
          bitcode_file = argv[++i];
       } else if (!strcmp(a, "--stage") && more) {
@@ -140,7 +137,7 @@ main(int argc, char **argv)
    }
    if (!file) {
       fprintf(stderr, "Usage: airc [-o OUT.metallib] [--reflect FILE] "
-                      "[--emit-llvm FILE] [--stage vert|frag] FILE.spv\n");
+                      "[--bitcode FILE] [--stage vert|frag] FILE.spv\n");
       return 1;
    }
 
@@ -189,7 +186,7 @@ main(int argc, char **argv)
    }
 
    struct air_shader_info info;
-   char *error = NULL, *text = NULL;
+   char *error = NULL;
    void *bitcode = NULL;
    size_t bitcode_size = 0;
    int status = 0;
@@ -199,9 +196,7 @@ main(int argc, char **argv)
       nir_print_shader(nir, stderr);
    if (ok)
       ok = nir_to_air(nir, &options, &info, &bitcode, &bitcode_size,
-                      llvm ? &text : NULL, &error);
-   if (llvm && text)
-      status |= write_file(llvm, text, strlen(text));
+                      NULL, &error);
    if (!ok) {
       fprintf(stderr, "airc: %s: not there yet: %s\n", file,
               error ? error : "?");
@@ -224,7 +219,6 @@ main(int argc, char **argv)
    }
 
    free(bitcode);
-   free(text);
    free(error);
    ralloc_free(nir);
    glsl_type_singleton_decref();
