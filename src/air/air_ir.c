@@ -569,7 +569,7 @@ all_ones(struct air_type *type)
 {
    if (type->kind != AIR_TYPE_VECTOR)
       return air_const_int(type, ~0ull);
-   struct air_value *elements[16];
+   struct air_value *elements[16] = {NULL};
    assert(type->n <= ARRAY_SIZE(elements));
    for (unsigned i = 0; i < type->n; i++)
       elements[i] = air_const_int(type->element, ~0ull);
