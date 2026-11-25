@@ -133,7 +133,10 @@ struct kk_pipeline_handles {
 };
 
 struct msl_compile_data {
+   /* Metal's shading language as text, or with code_size a Metal library
+    * that src/air wrote. */
    char *code;
+   uint32_t code_size;
    char *entrypoint_name;
 };
 

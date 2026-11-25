@@ -114,6 +114,14 @@ kk_files = files(
   'kk_wsi.c',
 )
 
+# With the bridge for Apple's paravirtualized graphics device the shaders go
+# to src/air, since a guest has no Metal compiler.
+kk_air = get_option('kosmickrisp-bridge') == 'pvg'
+kk_c_args = ['-DKK_AIR=@0@'.format(kk_air ? 1 : 0)]
+if kk_air
+  kk_files += files('kk_air.c', 'kk_air.h')
+endif
+
 kk_drirc = custom_target(
   'kk_drirc',
   input  : [files('kk_drirc_gen.py'), drirc_gen, '00-kk-defaults.conf'],
@@ -155,6 +163,9 @@ kk_deps = [
   idep_libkk,
   idep_libkk_shaders_h,
 ]
+if kk_air
+  kk_deps += idep_air
+endif
 
 libkk = static_library(
   'kk',
@@ -169,6 +180,7 @@ libkk = static_library(
     inc_src,
   ],
   dependencies : [kk_deps],
+  c_args : kk_c_args,
   gnu_symbol_visibility : 'hidden',
 )
 

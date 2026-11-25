@@ -168,6 +168,9 @@ struct pvg_pipeline {
    struct pvg_object base;
    struct pvg_device *dev;
    uint32_t id; /* 0 when it could not be made */
+   /* The host makes a pipeline when a command first names it, and then
+    * needs its functions: they stay as long as the pipeline. */
+   struct pvg_function *functions[2];
 };
 
 struct pvg_depth_stencil {

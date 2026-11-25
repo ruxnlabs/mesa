@@ -24,6 +24,9 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
                 enum mtl_language_version msl_version,
                 enum mtl_math_mode math_mode,
                 enum mtl_math_floating_point_functions math_fp_fns);
+/* A library from a Metal library file's bytes, as src/air writes one. */
+mtl_library *mtl_new_library_with_data(mtl_compiler *compiler,
+                                       const void *data, size_t size);
 mtl_function_descriptor *
 mtl_new_library_function_descriptor(mtl_library *library,
                                     const char *entry_point);

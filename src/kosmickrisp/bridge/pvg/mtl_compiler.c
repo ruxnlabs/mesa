@@ -24,9 +24,17 @@ struct pvg_compiler {
    struct pvg_device *dev;
 };
 
+/* A library is its file's bytes in a heap of its own, a page or more. */
 struct pvg_library {
    struct pvg_object base;
    struct pvg_device *dev;
+   struct pvg_heap *heap; /* NULL for a library of source text */
+   uint64_t size;
+};
+
+struct pvg_function_object {
+   struct pvg_function f;
+   struct pvg_heap *heap;
 };
 
 struct pvg_render_pipeline_descriptor {
@@ -68,15 +76,86 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
    return library;
 }
 
+static void
+library_destroy(struct pvg_object *object)
+{
+   mtl_release(((struct pvg_library *)object)->heap);
+}
+
+mtl_library *
+mtl_new_library_with_data(mtl_compiler *compiler, const void *data,
+                          size_t size)
+{
+   struct pvg_device *dev = ((struct pvg_compiler *)compiler)->dev;
+   struct pvg_library *library =
+      pvg_object_new(sizeof(*library), PVG_TYPE_LIBRARY, library_destroy);
+   if (library == NULL)
+      return NULL;
+   library->dev = dev;
+   library->size = size;
+   library->heap = mtl_new_heap(dev, size, 0);
+   if (library->heap == NULL) {
+      free(library);
+      return NULL;
+   }
+   memcpy(library->heap->cpu, data, size);
+   return library;
+}
+
+static void
+function_destroy(struct pvg_object *object)
+{
+   struct pvg_function_object *function = (struct pvg_function_object *)object;
+   pvg_device_destroy_object(function->f.dev, function->f.id);
+   mtl_release(function->heap);
+}
+
+/* An object of kind 6: the library's memory, and the serializer's operation
+ * 15 behind the head the kernel writes. One function to a library, so the
+ * entry point's name is the library's business. */
 mtl_function_descriptor *
 mtl_new_library_function_descriptor(mtl_library *library,
                                     const char *entry_point)
 {
-   struct pvg_function *function =
+   struct pvg_library *l = library;
+   struct pvg_device *dev = l->dev;
+   struct pvg_function_object *function =
       pvg_object_new(sizeof(*function), PVG_TYPE_FUNCTION, NULL);
-   if (function)
-      function->dev = ((struct pvg_library *)library)->dev;
-   /* id 0: no object of kind 6 behind it. */
+   if (function == NULL)
+      return NULL;
+   function->f.dev = dev;
+   if (l->heap == NULL)
+      return function; /* id 0: no code */
+
+   uint8_t description[64];
+   uint32_t id = pvg_device_new_id(dev);
+   size_t length = id ? pvg_wire_function(description, sizeof(description), id,
+                                          0, l->size)
+                      : 0;
+   if (length <= PVG_WIRE_HEAD_FUNCTION) {
+      pvg_device_free_id(dev, id);
+      return function;
+   }
+   struct drm_pvg_object_create create = {
+      .id = id,
+      .kind = PVG_OBJECT_FUNCTION,
+      .handle = l->heap->handle,
+      .offset = 0,
+      .size = l->size,
+      .data = (uintptr_t)(description + PVG_WIRE_HEAD_FUNCTION),
+      .data_size = length - PVG_WIRE_HEAD_FUNCTION,
+   };
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   if (ret) {
+      pvg_log("object %u of kind 6: %s\n", id, strerror(-ret));
+      pvg_device_free_id(dev, id);
+      return function;
+   }
+   function->f.id = id;
+   function->heap = mtl_retain(l->heap);
+   function->f.base.destroy = function_destroy;
+   pvg_log("function %u: a library of %llu bytes\n", id,
+           (unsigned long long)l->size);
    return function;
 }
 
@@ -85,11 +164,14 @@ pipeline_destroy(struct pvg_object *object)
 {
    struct pvg_pipeline *pipeline = (struct pvg_pipeline *)object;
    pvg_device_destroy_object(pipeline->dev, pipeline->id);
+   mtl_release(pipeline->functions[0]);
+   mtl_release(pipeline->functions[1]);
 }
 
 static struct pvg_pipeline *
 new_pipeline(struct pvg_device *dev, uint32_t id, const void *operation,
-             size_t length)
+             size_t length, struct pvg_function *first,
+             struct pvg_function *second)
 {
    struct pvg_pipeline *pipeline =
       pvg_object_new(sizeof(*pipeline), PVG_TYPE_PIPELINE, NULL);
@@ -98,6 +180,8 @@ new_pipeline(struct pvg_device *dev, uint32_t id, const void *operation,
    pipeline->dev = dev;
    if (id && length && pvg_device_new_state(dev, operation, length) == id) {
       pipeline->id = id;
+      pipeline->functions[0] = mtl_retain(first);
+      pipeline->functions[1] = mtl_retain(second);
       pipeline->base.destroy = pipeline_destroy;
    } else {
       pvg_device_free_id(dev, id);
@@ -124,7 +208,7 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
          length = pvg_wire_compute_pipeline(operation, sizeof(operation), id,
                                             f->id);
    }
-   return new_pipeline(dev, id, operation, length);
+   return new_pipeline(dev, id, operation, length, f, NULL);
 }
 
 static void
@@ -227,5 +311,6 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
          length = pvg_wire_render_pipeline(operation, sizeof(operation), id,
                                            &desc->wire);
    }
-   return new_pipeline(dev, id, operation, length);
+   return new_pipeline(dev, id, operation, length, desc->vertex,
+                       desc->fragment);
 }

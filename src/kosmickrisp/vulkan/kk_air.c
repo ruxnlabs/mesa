@@ -1,0 +1,362 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * The back end for a guest with no Metal compiler: the NIR the driver's
+ * lowering leaves goes to src/air, which writes a Metal library of one
+ * function. In place of nir_to_msl, with -Dkosmickrisp-bridge=pvg.
+ *
+ * src/air takes NIR whose inputs and outputs are variables and whose
+ * bindings are slots. KosmicKrisp's is lowered further: its inputs and
+ * outputs are intrinsics, and everything is reached through memory from the
+ * buffers at the argument table's indices. So this file puts the variables
+ * back, turns what only nir_to_msl knows into plain loads, and tells src/air
+ * which buffer slots the function has.
+ */
+
+#include "kk_air.h"
+
+#include "kk_debug.h"
+
+#include "nir_to_air.h"
+
+#include "nir.h"
+#include "nir_builder.h"
+#include "util/format/u_format.h"
+#include "util/ralloc.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The interpolation of each input location, from the barycentrics its load
+ * named. */
+struct kk_air_state {
+   uint8_t interpolation[VARYING_SLOT_MAX];
+   bool centroid[VARYING_SLOT_MAX];
+   bool sample[VARYING_SLOT_MAX];
+   bool interpolated[VARYING_SLOT_MAX];
+   bool uses_slot[3];
+   const char *error;
+};
+
+static nir_def *
+global_load(nir_builder *b, nir_intrinsic_instr *intr, nir_def *address,
+            unsigned align)
+{
+   return nir_load_global_constant(b, intr->def.num_components,
+                                   intr->def.bit_size, address,
+                                   .align_mul = align, .align_offset = 0);
+}
+
+/* One of the constant data's values at a place a load may name. */
+static nir_def *
+constant_at(nir_builder *b, nir_shader *nir, unsigned offset,
+            unsigned components, unsigned bit_size)
+{
+   nir_const_value values[NIR_MAX_VEC_COMPONENTS];
+   const uint8_t *data = nir->constant_data;
+   for (unsigned i = 0; i < components; i++) {
+      uint64_t word = 0;
+      unsigned at = offset + i * bit_size / 8;
+      if (at + bit_size / 8 <= nir->constant_data_size)
+         memcpy(&word, data + at, bit_size / 8);
+      values[i] = nir_const_value_for_uint(word, bit_size);
+   }
+   return nir_build_imm(b, components, bit_size, values);
+}
+
+static bool
+lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct kk_air_state *state = data;
+   b->cursor = nir_before_instr(&intr->instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global_constant_offset:
+   case nir_intrinsic_load_global_constant_bounded: {
+      /* The bound is robustness's; the address is the base plus the
+       * offset. TODO: the bound. */
+      nir_def *address =
+         nir_iadd(b, intr->src[0].ssa, nir_u2u64(b, intr->src[1].ssa));
+      nir_def_replace(&intr->def,
+                      global_load(b, intr, address, nir_intrinsic_align(intr)));
+      return true;
+   }
+   case nir_intrinsic_load_constant_agx: {
+      /* (constant format_type *)base + index, read as the value's type, as
+       * nir_to_msl writes it. */
+      enum pipe_format format = nir_intrinsic_format(intr);
+      unsigned element = util_format_get_blocksize(format);
+      nir_def *offset = nir_imul_imm(b, intr->src[1].ssa, element);
+      nir_def *address = nir_iadd(b, intr->src[0].ssa, nir_u2u64(b, offset));
+      nir_def_replace(&intr->def, global_load(b, intr, address, element));
+      return true;
+   }
+   case nir_intrinsic_load_constant: {
+      /* The shader's constant data, which src/air does not place: each place
+       * the load may name, as a choice among immediates. */
+      unsigned bytes = intr->def.num_components * intr->def.bit_size / 8;
+      unsigned align = MAX2(nir_intrinsic_align_mul(intr), 1);
+      unsigned base = nir_intrinsic_base(intr);
+      unsigned range = nir_intrinsic_range(intr);
+      nir_def *offset = intr->src[0].ssa;
+      nir_def *value;
+      if (nir_src_is_const(intr->src[0])) {
+         value = constant_at(b, b->shader, base + nir_src_as_uint(intr->src[0]),
+                             intr->def.num_components, intr->def.bit_size);
+      } else {
+         if (range / align > 256) {
+            state->error = "constant data that is too long to choose from";
+            return false;
+         }
+         value = nir_undef(b, intr->def.num_components, intr->def.bit_size);
+         for (unsigned at = 0; at + bytes <= range; at += align) {
+            value = nir_bcsel(b, nir_ieq_imm(b, offset, at),
+                              constant_at(b, b->shader, base + at,
+                                          intr->def.num_components,
+                                          intr->def.bit_size),
+                              value);
+         }
+      }
+      nir_def_replace(&intr->def, value);
+      return true;
+   }
+   case nir_intrinsic_load_interpolated_input: {
+      nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
+      nir_io_semantics io = nir_intrinsic_io_semantics(intr);
+      if (bary == NULL || io.location >= VARYING_SLOT_MAX) {
+         state->error = "an input interpolated with no barycentrics";
+         return false;
+      }
+      switch (bary->intrinsic) {
+      case nir_intrinsic_load_barycentric_pixel:
+         break;
+      case nir_intrinsic_load_barycentric_centroid:
+         state->centroid[io.location] = true;
+         break;
+      case nir_intrinsic_load_barycentric_sample:
+         state->sample[io.location] = true;
+         break;
+      default:
+         state->error = "an input interpolated at an offset or a sample";
+         return false;
+      }
+      state->interpolation[io.location] = nir_intrinsic_interp_mode(bary);
+      state->interpolated[io.location] = true;
+      nir_def *value = nir_load_input(
+         b, intr->def.num_components, intr->def.bit_size, intr->src[1].ssa,
+         .base = nir_intrinsic_base(intr),
+         .component = nir_intrinsic_component(intr),
+         .dest_type = nir_intrinsic_dest_type(intr), .io_semantics = io);
+      nir_def_replace(&intr->def, value);
+      return true;
+   }
+   case nir_intrinsic_load_buffer_ptr_kk:
+      if (nir_intrinsic_binding(intr) < 3)
+         state->uses_slot[nir_intrinsic_binding(intr)] = true;
+      return false;
+   case nir_intrinsic_load_per_draw_ptr_kk:
+      state->uses_slot[2] = true;
+      return false;
+   case nir_intrinsic_load_sampler_handle_kk:
+      state->uses_slot[1] = true;
+      return false;
+   default:
+      return false;
+   }
+}
+
+static const struct glsl_type *
+io_type(nir_alu_type type, unsigned components)
+{
+   nir_alu_type base = nir_alu_type_get_base_type(type);
+   unsigned bits = nir_alu_type_get_type_size(type);
+   enum glsl_base_type glsl =
+      base == nir_type_int    ? (bits == 16 ? GLSL_TYPE_INT16 : GLSL_TYPE_INT)
+      : base == nir_type_uint ? (bits == 16 ? GLSL_TYPE_UINT16 : GLSL_TYPE_UINT)
+      : base == nir_type_bool ? GLSL_TYPE_BOOL
+                              : (bits == 16 ? GLSL_TYPE_FLOAT16 : GLSL_TYPE_FLOAT);
+   return glsl_vector_type(glsl, components);
+}
+
+/* The variables src/air reads the interface from, one for each location
+ * the intrinsics name. */
+static void
+add_io_variables(nir_shader *nir, struct kk_air_state *state)
+{
+   struct {
+      unsigned components;
+      nir_alu_type type;
+      bool dual;
+   } in[VARYING_SLOT_MAX] = {0}, out[FRAG_RESULT_MAX + VARYING_SLOT_MAX] = {0};
+
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_input &&
+             intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+         nir_io_semantics io = nir_intrinsic_io_semantics(intr);
+         bool input = intr->intrinsic == nir_intrinsic_load_input;
+         unsigned components =
+            nir_intrinsic_component(intr) +
+            (input ? intr->def.num_components
+                   : util_last_bit(nir_intrinsic_write_mask(intr)));
+         nir_alu_type type = input ? nir_intrinsic_dest_type(intr)
+                                   : nir_intrinsic_src_type(intr);
+         unsigned slots = MAX2(io.num_slots, 1);
+         for (unsigned s = 0; s < slots; s++) {
+            unsigned location = io.location + s;
+            if (input && location < VARYING_SLOT_MAX) {
+               in[location].components =
+                  MAX2(in[location].components, MIN2(components, 4));
+               in[location].type = type;
+            } else if (!input && location < ARRAY_SIZE(out)) {
+               out[location].components =
+                  MAX2(out[location].components, MIN2(components, 4));
+               out[location].type = type;
+               out[location].dual |= io.dual_source_blend_index;
+            }
+         }
+      }
+   }
+
+   for (unsigned location = 0; location < VARYING_SLOT_MAX; location++) {
+      if (!in[location].components)
+         continue;
+      char name[32];
+      snprintf(name, sizeof(name), "in%u", location);
+      nir_variable *var =
+         nir_variable_create(nir, nir_var_shader_in,
+                             io_type(in[location].type, in[location].components),
+                             name);
+      var->data.location = location;
+      var->data.driver_location = location;
+      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+         nir_alu_type base = nir_alu_type_get_base_type(in[location].type);
+         bool integer = base == nir_type_int || base == nir_type_uint;
+         var->data.interpolation = state->interpolated[location] && !integer
+                                      ? state->interpolation[location]
+                                      : INTERP_MODE_FLAT;
+         var->data.centroid = state->centroid[location];
+         var->data.sample = state->sample[location];
+      }
+   }
+   for (unsigned location = 0; location < ARRAY_SIZE(out); location++) {
+      if (!out[location].components)
+         continue;
+      char name[32];
+      snprintf(name, sizeof(name), "out%u", location);
+      unsigned components = out[location].components;
+      if (location == VARYING_SLOT_POS && nir->info.stage == MESA_SHADER_VERTEX)
+         components = 4;
+      nir_variable *var = nir_variable_create(
+         nir, nir_var_shader_out, io_type(out[location].type, components), name);
+      var->data.location = location;
+      var->data.driver_location = location;
+      var->data.index = out[location].dual;
+   }
+}
+
+static void
+add_buffer(struct air_shader_info *info, unsigned slot, unsigned size,
+           const char *name)
+{
+   if (info->num_bindings == AIR_MAX_BINDINGS)
+      return;
+   struct air_binding *binding = &info->bindings[info->num_bindings++];
+   memset(binding, 0, sizeof(*binding));
+   binding->kind = AIR_BINDING_BUFFER;
+   binding->set = UINT32_MAX;
+   binding->binding = slot;
+   binding->slot = slot;
+   binding->count = 1;
+   binding->size = size;
+   snprintf(binding->type_name, sizeof(binding->type_name), "%s",
+            slot == 1 ? "SamplerTable" : "Buffer");
+   snprintf(binding->name, sizeof(binding->name), "%s", name);
+}
+
+bool
+kk_compile_air(nir_shader *nir, struct msl_compile_data *data)
+{
+   struct kk_air_state state = {0};
+   struct air_shader_info *info = calloc(1, sizeof(*info));
+   struct air_options options = {.function = "main_entrypoint"};
+   char *error = NULL;
+   void *bitcode = NULL;
+   size_t bitcode_size = 0;
+   bool ok = false;
+
+   if (info == NULL)
+      return false;
+
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_intrinsic,
+            nir_metadata_control_flow, &state);
+   if (state.error) {
+      fprintf(stderr, "kk: air: %s\n", state.error);
+      goto out;
+   }
+   /* Bindings are reached through memory: the variables are not bound. */
+   nir_foreach_variable_with_modes_safe(var, nir,
+                                        nir_var_mem_ubo | nir_var_mem_ssbo |
+                                           nir_var_uniform | nir_var_image |
+                                           nir_var_shader_in |
+                                           nir_var_shader_out)
+      exec_node_remove(&var->node);
+   add_io_variables(nir, &state);
+
+   if (KK_DEBUG(NIR)) {
+      fprintf(stderr, "kk: NIR handed to src/air:\n");
+      nir_print_shader(nir, stderr);
+   }
+
+   if (!air_lower_nir(nir, &options, info, &error)) {
+      fprintf(stderr, "kk: air: %s\n", error ? error : "lowering failed");
+      goto out;
+   }
+   if (info->num_bindings) {
+      fprintf(stderr, "kk: air: the shader still names %u bindings\n",
+              info->num_bindings);
+      goto out;
+   }
+   /* The argument table's buffers, as Metal's source declares them. */
+   if (state.uses_slot[0])
+      add_buffer(info, 0, 8, "buf0");
+   if (state.uses_slot[1])
+      add_buffer(info, 1, 4096 * 8, "sampler_table");
+   if (state.uses_slot[2])
+      add_buffer(info, 2, 8, "per_draw");
+
+   if (!nir_to_air(nir, &options, info, &bitcode, &bitcode_size, NULL,
+                   &error)) {
+      fprintf(stderr, "kk: air: %s\n", error ? error : "translation failed");
+      goto out;
+   }
+   size_t size = 0;
+   void *library = air_metallib(&options, info, bitcode, bitcode_size, &size);
+   if (library == NULL || size == 0) {
+      free(library);
+      goto out;
+   }
+   data->code = ralloc_memdup(NULL, library, size);
+   data->code_size = size;
+   data->entrypoint_name = ralloc_strdup(NULL, info->function);
+   free(library);
+   if (KK_DEBUG(MSL)) {
+      char *json = air_shader_info_json(info);
+      fprintf(stderr, "kk: air: a library of %zu bytes, %zu of bitcode\n%s\n",
+              size, bitcode_size, json ? json : "");
+      free(json);
+   }
+   ok = true;
+
+out:
+   free(error);
+   free(bitcode);
+   free(info);
+   return ok;
+}

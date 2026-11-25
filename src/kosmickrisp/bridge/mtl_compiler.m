@@ -64,6 +64,15 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
    }
 }
 
+mtl_library *
+mtl_new_library_with_data(mtl_compiler *compiler, const void *data,
+                          size_t size)
+{
+   /* For the guest's bridge, which has no compiler. Metal's own path takes
+    * source text. */
+   return NULL;
+}
+
 mtl_function_descriptor *
 mtl_new_library_function_descriptor(mtl_library *library, const char *entry_point)
 {

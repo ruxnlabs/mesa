@@ -9,6 +9,9 @@
 
 #include "kk_cmd_buffer.h"
 #include "kk_debug.h"
+#if KK_AIR
+#include "kk_air.h"
+#endif
 #include "kk_descriptor_set_layout.h"
 #include "kk_device.h"
 #include "kk_format.h"
@@ -597,7 +600,8 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
                             (pdev->info.gpu_apple_family == 7 ||
                              pdev->info.gpu_apple_family == 8) &&
                             state->ms && state->ms->rasterization_samples > 1;
-      if (!ms_bug_present)
+      /* src/air has no barycentric coordinates yet, which the pass reads. */
+      if (!ms_bug_present && !KK_AIR)
          NIR_PASS(_, nir, msl_disable_triangle_merge);
    }
 
@@ -1014,6 +1018,17 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
       nir_print_shader(nir, stderr);
    }
 
+#if KK_AIR
+   /* A guest has no Metal compiler: src/air writes the library. */
+   if (!kk_compile_air(nir, data)) {
+      data->code = NULL;
+      data->code_size = 0;
+      data->entrypoint_name = ralloc_strdup(NULL, "main_entrypoint");
+   }
+   ralloc_free(nir);
+   return;
+#endif
+
    msl_optimize_nir(nir);
    modify_nir_info(nir);
 
@@ -1299,17 +1314,28 @@ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
    return nir;
 }
 
+/* A library from what kk_compile_msl made: source text, or a library file. */
+static mtl_library *
+kk_new_library(struct kk_device *device, const struct msl_compile_data *data)
+{
+   struct kk_physical_device *pdev = kk_device_physical(device);
+   if (data->code == NULL)
+      return NULL;
+   if (data->code_size)
+      return mtl_new_library_with_data(device->mtl_compiler_handle, data->code,
+                                       data->code_size);
+   return mtl_new_library(device->mtl_compiler_handle, data->code,
+                          pdev->info.msl_version, MTL_MATH_MODE_FAST,
+                          MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+}
+
 static VkResult
 kk_compile_compute_pipeline(struct kk_device *device,
                             const struct msl_compile_data *data,
                             uint32_t local_size_threads,
                             mtl_compute_pipeline_state **pipe)
 {
-   struct kk_physical_device *pdev = kk_device_physical(device);
-
-   mtl_library *library = mtl_new_library(
-      device->mtl_compiler_handle, data->code, pdev->info.msl_version,
-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+   mtl_library *library = kk_new_library(device, data);
    if (library == NULL)
       return VK_ERROR_INVALID_SHADER_NV;
 
@@ -1429,7 +1455,11 @@ kk_compile_depth_stencil_state(struct kk_device *device,
 static void
 kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
 {
-   dst->code = ralloc_strdup(NULL, src->code);
+   if (src->code_size)
+      dst->code = ralloc_memdup(NULL, src->code, src->code_size);
+   else
+      dst->code = src->code ? ralloc_strdup(NULL, src->code) : NULL;
+   dst->code_size = src->code_size;
    dst->entrypoint_name = ralloc_strdup(NULL, src->entrypoint_name);
 }
 
@@ -1543,8 +1573,6 @@ gather_graphics_pipeline_create_info(
 static VkResult
 kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
 {
-   struct kk_physical_device *pdev = kk_device_physical(device);
-
    VkResult result = VK_SUCCESS;
    struct kk_pipeline_handles *pipe = &vs->pipeline;
    mesa_shader_stage vs_stage = MESA_SHADER_VERTEX;
@@ -1580,9 +1608,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
    }
 
    const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
-   mtl_library *vertex_library = mtl_new_library(
-      device->mtl_compiler_handle, vs_data->code, pdev->info.msl_version,
-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+   mtl_library *vertex_library = kk_new_library(device, vs_data);
    if (vertex_library == NULL)
       return VK_ERROR_INVALID_SHADER_NV;
 
@@ -1591,9 +1617,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
                                           vs_data->entrypoint_name);
 
    const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
-   mtl_library *fragment_library = mtl_new_library(
-      device->mtl_compiler_handle, fs_data->code, pdev->info.msl_version,
-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+   mtl_library *fragment_library = kk_new_library(device, fs_data);
    if (fragment_library == NULL) {
       result = VK_ERROR_INVALID_SHADER_NV;
       goto destroy_vertex;
@@ -1855,9 +1879,11 @@ static void
 kk_msl_serialize(const struct msl_compile_data *data, struct blob *blob)
 {
    uint32_t entrypoint_length = strlen(data->entrypoint_name) + 1;
-   uint32_t code_length = strlen(data->code) + 1;
+   uint32_t code_length =
+      data->code_size ? data->code_size : (data->code ? strlen(data->code) + 1 : 0);
    blob_write_uint32(blob, entrypoint_length);
    blob_write_uint32(blob, code_length);
+   blob_write_uint32(blob, data->code_size);
    blob_write_bytes(blob, data->entrypoint_name, entrypoint_length);
    blob_write_bytes(blob, data->code, code_length);
 }
@@ -1886,6 +1912,7 @@ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
 {
    const uint32_t entrypoint_length = blob_read_uint32(blob);
    const uint32_t code_length = blob_read_uint32(blob);
+   data->code_size = blob_read_uint32(blob);
    data->entrypoint_name = ralloc_array(NULL, char, entrypoint_length);
    if (data->entrypoint_name == NULL)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
