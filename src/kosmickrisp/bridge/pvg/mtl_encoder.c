@@ -36,6 +36,9 @@ enum render_op_kind {
    OP_STENCIL_REFERENCE,
    OP_DRAW,
    OP_DRAW_INDEXED,
+   OP_DRAW_INDIRECT,
+   OP_DRAW_INDEXED_INDIRECT,
+   OP_VISIBILITY,
 };
 
 struct render_op {
@@ -58,6 +61,14 @@ struct render_op {
          uint64_t count, offset, instances, base_instance;
          int64_t base_vertex;
       } indexed;
+      struct {
+         uint32_t primitive, index_type, index_buffer, buffer;
+         uint64_t index_offset, offset;
+      } indirect;
+      struct {
+         uint32_t mode;
+         uint64_t offset;
+      } visibility;
    };
 };
 
@@ -234,8 +245,10 @@ write_render(struct pvg_render_encoder *render)
    pass.width = render->pass.width;
    pass.height = render->pass.height;
    pass.array_length = render->pass.array_length;
+   /* The visibility buffer is its heap's object; the offsets of render 132
+    * are counted from the heap's start. */
    if (render->pass.visibility)
-      pvg_warn_once("a pass's visibility buffer is not written");
+      pass.visibility_buffer = render->pass.visibility->heap->id;
 
    pvg_wire_begin_render(wire, &pass);
    use_everything(cmd);
@@ -288,6 +301,20 @@ write_render(struct pvg_render_encoder *render)
                                     op->indexed.instances,
                                     op->indexed.base_vertex,
                                     op->indexed.base_instance);
+         break;
+      case OP_DRAW_INDIRECT:
+         pvg_wire_draw_indirect(wire, op->indirect.primitive,
+                                op->indirect.buffer, op->indirect.offset);
+         break;
+      case OP_DRAW_INDEXED_INDIRECT:
+         pvg_wire_draw_indexed_indirect(
+            wire, op->indirect.primitive, op->indirect.index_type,
+            op->indirect.index_buffer, op->indirect.index_offset,
+            op->indirect.buffer, op->indirect.offset);
+         break;
+      case OP_VISIBILITY:
+         pvg_wire_set_visibility_result_mode(wire, op->visibility.mode,
+                                             op->visibility.offset);
          break;
       }
    }
@@ -576,8 +603,17 @@ mtl_dispatch_threadgroups_with_indirect_buffer(mtl_compute_encoder *encoder,
                                                struct mtl_size local_size)
 {
    struct pvg_compute_encoder *c = encoder;
-   pvg_warn_once("an indirect dispatch is not in the library yet");
-   c->e.cmd->failed = true;
+   open_compute(c);
+   sync_table(&c->e, NULL);
+   uint64_t offset = 0;
+   struct pvg_heap *heap = pvg_device_heap_at(c->e.cmd->dev, addr, &offset);
+   if (heap == NULL) {
+      pvg_warn_once("an indirect dispatch's address lies in no heap");
+      c->e.cmd->failed = true;
+      return;
+   }
+   uint64_t threads[3] = {local_size.x, local_size.y, local_size.z};
+   pvg_wire_dispatch_indirect(&c->e.cmd->wire, heap->id, offset, threads);
 }
 
 void
@@ -695,8 +731,17 @@ mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
                                enum mtl_visibility_result_mode mode,
                                size_t offset)
 {
-   if (mode != MTL_VISIBILITY_RESULT_MODE_DISABLED)
-      pvg_warn_once("occlusion queries are not written yet");
+   struct pvg_render_encoder *r = encoder;
+   struct pvg_buffer *visibility = r->pass.visibility;
+   if (visibility == NULL) {
+      if (mode != MTL_VISIBILITY_RESULT_MODE_DISABLED)
+         pvg_warn_once("a visibility mode with no visibility buffer");
+      return;
+   }
+   add_op(r, (struct render_op){
+                .kind = OP_VISIBILITY,
+                .visibility = {mode, visibility->offset + offset},
+             });
 }
 
 void
@@ -791,8 +836,20 @@ mtl_draw_primitives_indirect(mtl_render_encoder *encoder,
                              uint64_t addr)
 {
    struct pvg_render_encoder *r = encoder;
-   pvg_warn_once("indirect draws are not in the library yet");
-   r->e.cmd->failed = true;
+   sync_table(&r->e, r);
+   uint64_t offset = 0;
+   struct pvg_heap *heap = pvg_device_heap_at(r->e.cmd->dev, addr, &offset);
+   if (heap == NULL) {
+      pvg_warn_once("an indirect draw's address lies in no heap");
+      r->e.cmd->failed = true;
+      return;
+   }
+   add_op(r, (struct render_op){
+                .kind = OP_DRAW_INDIRECT,
+                .indirect = {.primitive = primitve_type,
+                             .buffer = heap->id,
+                             .offset = offset},
+             });
 }
 
 void
@@ -804,8 +861,22 @@ mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
                                      uint64_t addr)
 {
    struct pvg_render_encoder *r = encoder;
-   pvg_warn_once("indirect draws are not in the library yet");
-   r->e.cmd->failed = true;
+   sync_table(&r->e, r);
+   uint64_t offset = 0, index_offset = 0;
+   struct pvg_heap *heap = pvg_device_heap_at(r->e.cmd->dev, addr, &offset);
+   struct pvg_heap *indices =
+      pvg_device_heap_at(r->e.cmd->dev, index_addr, &index_offset);
+   if (heap == NULL || indices == NULL) {
+      pvg_warn_once("an indirect draw's or its indices' address lies in no "
+                    "heap");
+      r->e.cmd->failed = true;
+      return;
+   }
+   add_op(r, (struct render_op){
+                .kind = OP_DRAW_INDEXED_INDIRECT,
+                .indirect = {primitve_type, index_type, indices->id, heap->id,
+                             index_offset, offset},
+             });
 }
 
 void

@@ -7,6 +7,13 @@ libpoly_shader_files = files(
   'tessellation.cl',
 )
 
+if with_kosmickrisp_kept_spirv and not with_driver_needing_clc
+  # KosmicKrisp's SPIR-V of an earlier build, so that this one needs no
+  # mesa_clc (-Dkosmickrisp-spirv).
+  libpoly_shaders_spv = files(join_paths(meson.project_source_root(),
+                                         get_option('kosmickrisp-spirv'),
+                                         'libpoly.spv'))[0]
+else
 libpoly_shaders_spv = custom_target(
   input : libpoly_shader_files,
   output : 'libpoly.spv',
@@ -22,6 +29,7 @@ libpoly_shaders_spv = custom_target(
   depends : [],
   depfile : 'libpoly_shaders.h.d',
 )
+endif
 
 libpoly_shaders = custom_target(
   input : libpoly_shaders_spv,

@@ -212,6 +212,15 @@ option(
                 'and stubs elsewhere.'
 )
 
+option(
+  'kosmickrisp-spirv',
+  type : 'string',
+  value : '',
+  description : 'A folder with libkk.spv and libpoly.spv kept from an ' +
+                'earlier build of KosmicKrisp. When set, mesa_clc is not ' +
+                'run for its kernels, so that the driver builds with no LLVM.'
+)
+
 # Note that the freedreno gallium driver doesn't support KGSL.
 # On those systems, zink with Turnip should be used instead.
 # WSL is only supported for the replay tool.

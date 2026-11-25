@@ -17,6 +17,10 @@
 #include "nir_precompiled.h"
 #include "shader_enums.h"
 
+#if KK_CLC_AIR
+#include "nir_to_air.h"
+#endif
+
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -189,6 +193,132 @@ print_shader(FILE *fp, const char *name, const char *suffix, uint32_t variant,
    free(mem);
 }
 
+#if KK_CLC_AIR
+/* With --air each kernel is a Metal library that src/air wrote, for a guest
+ * with no Metal compiler. The blob is the workgroup size, two bytes of
+ * padding, the library's size as a u32 and the library. A kernel that src/air
+ * can't take gets a size of 0, and a line on stderr that says why. */
+static void
+print_shader_air(FILE *fp, const char *name, const char *suffix,
+                 uint32_t variant, const void *library, uint32_t size,
+                 nir_shader *nir)
+{
+   uint32_t header = sizeof(nir->info.workgroup_size) + 2 + 4;
+   size_t sz_B = header + size;
+   uint32_t *mem = calloc(DIV_ROUND_UP(sz_B, 4), 4);
+
+   memcpy(mem, nir->info.workgroup_size, sizeof(nir->info.workgroup_size));
+   memcpy((uint8_t *)mem + header - 4, &size, 4);
+   if (size)
+      memcpy((uint8_t *)mem + header, library, size);
+
+   nir_precomp_print_blob(fp, name, suffix, variant, mem, sz_B, true);
+   free(mem);
+}
+
+/* What only nir_to_msl knows, done as it does. poly's code asserts with
+ * printf_abort even though printf is off; nir_to_msl returns there. */
+static bool
+lower_for_air(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+
+   /* poly's read-only sink: nir_to_msl writes 0 for it, and so does this. */
+   if (intr->intrinsic == nir_intrinsic_load_ro_sink_address_poly) {
+      nir_def_replace(&intr->def, nir_imm_int64(b, 0));
+      return true;
+   }
+
+   if (intr->intrinsic != nir_intrinsic_printf_abort)
+      return false;
+   nir_push_if(b, nir_imm_true(b));
+   nir_jump(b, nir_jump_return);
+   nir_pop_if(b, NULL);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* OpenCL's decay of an array to a pointer to its first element, a cast,
+ * becomes the array's element 0, which nir_opt_deref then folds with the
+ * pointer's indexing into plain array derefs. */
+static bool
+lower_array_decay(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_deref)
+      return false;
+   nir_deref_instr *cast = nir_instr_as_deref(instr);
+   if (cast->deref_type != nir_deref_type_cast)
+      return false;
+   nir_deref_instr *parent = nir_src_as_deref(cast->parent);
+   if (parent == NULL || !glsl_type_is_array(parent->type) ||
+       glsl_get_array_element(parent->type) != cast->type ||
+       glsl_get_explicit_stride(parent->type) != cast->cast.ptr_stride ||
+       cast->cast.ptr_stride == 0)
+      return false;
+   b->cursor = nir_after_instr(&parent->instr);
+   nir_deref_instr *first = nir_build_deref_array_imm(b, parent, 0);
+   nir_def_replace(&cast->def, &first->def);
+   return true;
+}
+
+/* The kernel's NIR as src/air takes it: still in SSA, with its global memory
+ * reached by plain 64-bit addresses. Its arguments are read through the
+ * address of the buffer at the argument table's index 0. */
+static void *
+compile_air(nir_shader *s, const char *name, uint32_t *size)
+{
+   struct air_options options = {.function = "main_entrypoint"};
+   struct air_shader_info *info = calloc(1, sizeof(*info));
+   char *error = NULL;
+   void *bitcode = NULL;
+   size_t bitcode_size = 0;
+   void *library = NULL;
+   size_t library_size = 0;
+
+   *size = 0;
+   if (!air_lower_nir(s, &options, info, &error))
+      goto out;
+   if (info->num_bindings) {
+      asprintf(&error, "the kernel names %u bindings", info->num_bindings);
+      goto out;
+   }
+
+   struct air_binding *buf0 = &info->bindings[info->num_bindings++];
+   memset(buf0, 0, sizeof(*buf0));
+   buf0->kind = AIR_BINDING_BUFFER;
+   buf0->set = UINT32_MAX;
+   buf0->binding = 0;
+   buf0->slot = 0;
+   buf0->count = 1;
+   buf0->size = 8;
+   snprintf(buf0->type_name, sizeof(buf0->type_name), "Buffer");
+   snprintf(buf0->name, sizeof(buf0->name), "buf0");
+
+   if (!nir_to_air(s, &options, info, &bitcode, &bitcode_size, NULL, &error))
+      goto out;
+   library = air_metallib(&options, info, bitcode, bitcode_size,
+                          &library_size);
+   if (library == NULL || library_size == 0 || library_size > UINT32_MAX) {
+      free(library);
+      library = NULL;
+      error = strdup("no library was written");
+      goto out;
+   }
+   *size = library_size;
+
+out:
+   if (error) {
+      fprintf(stderr, "kk_clc: air: %s: %s\n", name, error);
+      if (getenv("KK_CLC_AIR_NIR"))
+         nir_print_shader(s, stderr);
+   }
+   free(error);
+   free(bitcode);
+   free(info);
+   return library;
+}
+#endif
+
 static nir_def *
 load_kernel_input(nir_builder *b, unsigned num_components, unsigned bit_size,
                   unsigned offset_B)
@@ -211,8 +341,21 @@ type_size_vec4(const struct glsl_type *type, bool bindless)
 int
 main(int argc, char **argv)
 {
+   bool air = false;
+   if (argc == 5 && strcmp(argv[1], "--air") == 0) {
+#if KK_CLC_AIR
+      air = true;
+      argc--;
+      argv++;
+#else
+      fprintf(stderr, "%s: built without src/air\n", argv[0]);
+      return 1;
+#endif
+   }
+
    if (argc != 4) {
-      fprintf(stderr, "Usage: %s [input spir-v] [output header] [output C]\n",
+      fprintf(stderr,
+              "Usage: %s [--air] [input spir-v] [output header] [output C]\n",
               argv[0]);
       return 1;
    }
@@ -284,6 +427,50 @@ main(int argc, char **argv)
           * so we need to lower compute system values again now that it is a
           * variant with a distinct entry-point. */
          NIR_PASS(_, s, nir_lower_compute_system_values, NULL);
+
+#if KK_CLC_AIR
+         if (air) {
+            if (getenv("KK_CLC_AIR_NIR"))
+               fprintf(stderr, "kk_clc: air: %s\n", libfunc->name);
+            /* src/air wants SSA. Shared memory and global memory become
+             * offsets and plain 64-bit addresses here, since their derefs
+             * are of OpenCL's 64-bit generic pointers; src/air takes
+             * temporaries as they are. */
+            NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_shared,
+                     nir_address_format_62bit_generic);
+            /* Temporaries that OpenCL reaches through a pointer, with the
+             * casts folded away where the indices are constants, so that
+             * they become values. */
+            bool progress;
+            do {
+               progress = false;
+               NIR_PASS(progress, s, nir_shader_instructions_pass,
+                        lower_array_decay, nir_metadata_control_flow, NULL);
+               NIR_PASS(progress, s, nir_opt_copy_prop);
+               NIR_PASS(progress, s, nir_opt_constant_folding);
+               NIR_PASS(progress, s, nir_opt_deref);
+               NIR_PASS(progress, s, nir_lower_vars_to_ssa);
+               NIR_PASS(progress, s, nir_opt_dce);
+            } while (progress);
+            NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_global,
+                     nir_address_format_64bit_global);
+            bool lowered = false;
+            NIR_PASS(lowered, s, nir_shader_intrinsics_pass, lower_for_air,
+                     nir_metadata_none, NULL);
+            if (lowered) {
+               NIR_PASS(_, s, nir_lower_returns);
+               NIR_PASS(_, s, nir_opt_dead_cf);
+            }
+            nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
+
+            uint32_t size;
+            void *library = compile_air(s, libfunc->name, &size);
+            print_shader_air(fp_c, libfunc->name, target, v, library, size, s);
+            free(library);
+            ralloc_free(s);
+            continue;
+         }
+#endif
 
          NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_shared,
                   nir_address_format_62bit_generic);
