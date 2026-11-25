@@ -1034,6 +1034,18 @@ with_driver_using_cl = [
   with_kosmickrisp_vk,
 ].contains(true)
 
+# KosmicKrisp's kernels may come as SPIR-V kept from an earlier build
+# (-Dkosmickrisp-spirv), and then it needs no mesa_clc and no LLVM.
+with_kosmickrisp_kept_spirv = get_option('kosmickrisp-spirv') != ''
+with_driver_needing_clc = [
+  with_gallium_iris, with_gallium_crocus, with_intel_vk, with_intel_hasvk,
+  with_gallium_asahi, with_asahi_vk, with_tools.contains('asahi'),
+  with_gallium_panfrost, with_panfrost_vk,
+  with_gallium_rusticl,
+  with_nouveau_vk, with_imagination_vk,
+  with_kosmickrisp_vk and not with_kosmickrisp_kept_spirv,
+].contains(true)
+
 if get_option('mesa-clc') == 'system'
   prog_mesa_clc = find_program('mesa_clc', native : true)
   prog_vtn_bindgen2 = find_program('vtn_bindgen2', native : true)
@@ -1042,7 +1054,7 @@ if get_option('mesa-clc') == 'system'
 else
   with_clc = get_option('mesa-clc') != 'auto' or \
              with_microsoft_clc or \
-             with_drivers_clc or with_driver_using_cl
+             with_drivers_clc or with_driver_needing_clc
 endif
 
 with_llvm = with_llvm \

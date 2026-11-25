@@ -10,6 +10,11 @@ libkk_shader_files = files(
   'kk_tessellator.cl',
 )
 
+if with_kosmickrisp_kept_spirv
+  # The SPIR-V of an earlier build, so that this one needs no mesa_clc.
+  libkk_spv = files(join_paths(meson.project_source_root(),
+                               get_option('kosmickrisp-spirv'), 'libkk.spv'))[0]
+else
 libkk_spv = custom_target(
   input : libkk_shader_files,
   output : 'libkk.spv',
@@ -26,6 +31,7 @@ libkk_spv = custom_target(
     ],
   depfile : 'libkk_shaders.h.d',
 )
+endif
 
 libkk = custom_target(
   input : libkk_spv,
