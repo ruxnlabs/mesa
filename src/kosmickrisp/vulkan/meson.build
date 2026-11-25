@@ -118,6 +118,9 @@ kk_files = files(
 # to src/air, since a guest has no Metal compiler.
 kk_air = get_option('kosmickrisp-bridge') == 'pvg'
 kk_c_args = ['-DKK_AIR=@0@'.format(kk_air ? 1 : 0)]
+# What else only that bridge has: the display through its card node, and
+# memory that goes out as a dma-buf.
+kk_c_args += ['-DKK_PVG=@0@'.format(kk_air ? 1 : 0)]
 if kk_air
   kk_files += files('kk_air.c', 'kk_air.h')
 endif
@@ -164,7 +167,7 @@ kk_deps = [
   idep_libkk_shaders_h,
 ]
 if kk_air
-  kk_deps += idep_air
+  kk_deps += [idep_air, dep_libdrm]
 endif
 
 libkk = static_library(
