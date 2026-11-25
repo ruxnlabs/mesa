@@ -47,7 +47,8 @@ idep_libkk = declare_dependency(
 libkk_shaders = custom_target(
   input : libkk_spv,
   output : ['libkk_shaders.h', 'libkk_shaders.c'],
-  command : [prog_kk_clc, libkk_spv, '@OUTPUT0@', '@OUTPUT1@']
+  command : [prog_kk_clc] + (kk_bridge_pvg ? ['--air'] : []) +
+            [libkk_spv, '@OUTPUT0@', '@OUTPUT1@']
 )
 
 # TODO_KOSMICKRISP We can get rid of this library once we remove the generated entrypoints for the trampoline

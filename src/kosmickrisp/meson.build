@@ -10,6 +10,10 @@ if host_machine.system() == 'darwin'
   kk_link_args_undefined = ['-Wl,-undefined,dynamic_lookup']
 endif
 
+# The bridge for Apple's paravirtualized graphics device: shaders and the
+# kernels of libkk go through src/air.
+kk_bridge_pvg = get_option('kosmickrisp-bridge') == 'pvg'
+
 subdir('bridge')
 subdir('compiler')
 subdir('util')
