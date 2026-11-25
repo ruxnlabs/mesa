@@ -769,11 +769,27 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
             nir_address_format_32bit_index_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
+   /* Memory that the shader reaches by an address it was handed as a
+    * number, Vulkan's buffer device address: load_global and store_global
+    * with the address as it is. */
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+            nir_address_format_64bit_global);
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             type_size_vec4, (nir_lower_io_options)0);
 
    optimize(nir);
    NIR_PASS(_, nir, nir_opt_dce);
+
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op == nir_intrinsic_load_global || op == nir_intrinsic_store_global ||
+             op == nir_intrinsic_load_global_constant)
+            info->uses_addresses = true;
+      }
+   }
 
    return true;
 }
@@ -860,12 +876,13 @@ air_shader_info_json(const struct air_shader_info *info)
    }
    fprintf(f, " \"writes_depth\": %s,\n \"writes_point_size\": %s,\n"
               " \"uses_discard\": %s,\n \"reads_vertex_id\": %s,\n"
-              " \"reads_instance_id\": %s\n}\n",
+              " \"reads_instance_id\": %s,\n \"uses_addresses\": %s\n}\n",
            info->writes_depth ? "true" : "false",
            info->writes_point_size ? "true" : "false",
            info->uses_discard ? "true" : "false",
            info->reads_vertex_id ? "true" : "false",
-           info->reads_instance_id ? "true" : "false");
+           info->reads_instance_id ? "true" : "false",
+           info->uses_addresses ? "true" : "false");
    fclose(f);
    return out;
 }

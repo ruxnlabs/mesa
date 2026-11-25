@@ -123,6 +123,9 @@ struct air_shader_info {
     * is drawing. */
    bool reads_vertex_id;
    bool reads_instance_id;
+   /* The function reads or writes through 64-bit addresses that it is
+    * handed as numbers: what they point at is the caller's to keep there. */
+   bool uses_addresses;
 
    /* Compute: threads in a group. */
    uint32_t local_size[3];

@@ -1268,16 +1268,39 @@ emit_load_buffer(struct air_ctx *ctx, nir_intrinsic_instr *intr)
                  nir_intrinsic_align(intr));
 }
 
+/* A 64-bit number as a pointer: what Metal's source writes as a cast to a
+ * pointer, and the public compiler as a plain inttoptr. Memory that is only
+ * read is in the constant address space, the rest in the device's. */
+static LLVMValueRef
+address_pointer(struct air_ctx *ctx, nir_src address, bool constant)
+{
+   LLVMValueRef number = to_int(ctx, get_src(ctx, address));
+   if (bit_size_of(number) != 64 || components_of(number) != 1) {
+      fail(ctx, "an address that is not one number of 64 bits");
+      return LLVMGetUndef(LLVMPointerTypeInContext(ctx->lc, AIR_AS_DEVICE));
+   }
+   return LLVMBuildIntToPtr(
+      ctx->b, number,
+      LLVMPointerTypeInContext(ctx->lc,
+                               constant ? AIR_AS_CONSTANT : AIR_AS_DEVICE),
+      "");
+}
+
 static void
 emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 {
-   if (!nir_src_is_const(intr->src[1])) {
-      fail(ctx, "a buffer chosen by a variable");
-      return;
+   LLVMValueRef pointer;
+
+   if (intr->intrinsic == nir_intrinsic_store_global) {
+      pointer = address_pointer(ctx, intr->src[1], false);
+   } else {
+      if (!nir_src_is_const(intr->src[1])) {
+         fail(ctx, "a buffer chosen by a variable");
+         return;
+      }
+      pointer = buffer_pointer(ctx, nir_src_as_uint(intr->src[1]),
+                               get_src(ctx, intr->src[2]));
    }
-   unsigned entry = nir_src_as_uint(intr->src[1]);
-   LLVMValueRef pointer =
-      buffer_pointer(ctx, entry, get_src(ctx, intr->src[2]));
    LLVMValueRef value = get_src(ctx, intr->src[0]);
    unsigned components = intr->src[0].ssa->num_components;
    unsigned mask = nir_intrinsic_write_mask(intr);
@@ -1362,7 +1385,16 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       emit_load_buffer(ctx, intr);
       break;
    case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_global:
       emit_store_ssbo(ctx, intr);
+      break;
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+      *def = load_value(
+         ctx, &intr->def,
+         address_pointer(ctx, intr->src[0],
+                         intr->intrinsic == nir_intrinsic_load_global_constant),
+         nir_intrinsic_align(intr));
       break;
    case nir_intrinsic_image_load:
    case nir_intrinsic_image_store:
