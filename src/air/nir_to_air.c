@@ -1642,6 +1642,70 @@ emit_derivative(struct air_ctx *ctx, nir_intrinsic_instr *intr,
    ctx->defs[intr->def.index] = air_math(ctx, name, false, true, &value, 1);
 }
 
+/*
+ * KosmicKrisp's driver intrinsics. Its shaders reach everything through
+ * memory: the buffers bound at the argument table's indices are the only
+ * arguments, and a texture or a sampler is read from memory as Metal's
+ * source reads one from an argument buffer.
+ */
+
+/* The binding of a buffer at a buffer slot, -1 if none. */
+static int
+buffer_at_slot(struct air_ctx *ctx, unsigned slot)
+{
+   for (unsigned i = 0; i < ctx->info->num_bindings; i++) {
+      const struct air_binding *binding = &ctx->info->bindings[i];
+      if (binding->kind == AIR_BINDING_BUFFER && binding->slot == slot &&
+          !binding->push_constants)
+         return i;
+   }
+   return -1;
+}
+
+/* load_buffer_ptr_kk and load_per_draw_ptr_kk: the address of the buffer
+ * bound at a slot, as Metal's source writes (ulong)&buf.contents[0]. */
+static struct air_value *
+buffer_address(struct air_ctx *ctx, unsigned slot)
+{
+   int entry = buffer_at_slot(ctx, slot);
+   if (entry < 0) {
+      fail(ctx, "an address of buffer %u, which is no binding", slot);
+      return air_const_undef(ctx->i64);
+   }
+   return air_build_cast(&ctx->b, AIR_OP_PTRTOINT,
+                         arg(ctx, ctx->binding_arg[entry]), ctx->i64);
+}
+
+/* load_texture_handle_kk and load_depth_texture_kk: the texture whose
+ * handle lies at an address, *(constant texture2d<...> *)address. */
+static struct air_value *
+texture_from_memory(struct air_ctx *ctx, nir_src address)
+{
+   return air_build_load(&ctx->b, pointer_type(ctx, AIR_AS_DEVICE),
+                         address_pointer(ctx, address, true), 8);
+}
+
+/* load_sampler_handle_kk: element `index` of the sampler table, the buffer
+ * at slot 1 that Metal's source declares as sampler handles[4096]. */
+static struct air_value *
+sampler_from_table(struct air_ctx *ctx, nir_src index)
+{
+   int entry = buffer_at_slot(ctx, 1);
+   if (entry < 0) {
+      fail(ctx, "a sampler with no sampler table bound");
+      return air_const_undef(pointer_type(ctx, AIR_AS_CONSTANT));
+   }
+   struct air_value *element = to_int(ctx, get_src(ctx, index));
+   if (bit_size_of(element) != 64)
+      element = build_resize(ctx, AIR_OP_ZEXT, element, ctx->i64);
+   struct air_value *offset =
+      build_binop(ctx, AIR_OP_MUL, element, air_const_int(ctx->i64, 8));
+   struct air_value *place =
+      gep_bytes(ctx, arg(ctx, ctx->binding_arg[entry]), offset);
+   return air_build_load(&ctx->b, pointer_type(ctx, AIR_AS_CONSTANT), place,
+                         8);
+}
+
 static void emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr);
 
 static void
@@ -1679,6 +1743,20 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_image_store:
    case nir_intrinsic_image_size:
       emit_image(ctx, intr);
+      break;
+
+   case nir_intrinsic_load_buffer_ptr_kk:
+      *def = buffer_address(ctx, nir_intrinsic_binding(intr));
+      break;
+   case nir_intrinsic_load_per_draw_ptr_kk:
+      *def = buffer_address(ctx, 2);
+      break;
+   case nir_intrinsic_load_texture_handle_kk:
+   case nir_intrinsic_load_depth_texture_kk:
+      *def = texture_from_memory(ctx, intr->src[0]);
+      break;
+   case nir_intrinsic_load_sampler_handle_kk:
+      *def = sampler_from_table(ctx, intr->src[0]);
       break;
 
    case nir_intrinsic_load_vertex_id:
@@ -1801,19 +1879,26 @@ struct tex_kind {
    bool depth;
 };
 
+/* A texture read from memory by its handle is no binding: whether it is a
+ * depth texture is the instruction's to say. */
 static bool
-get_tex_kind(struct air_ctx *ctx, nir_tex_instr *tex, struct tex_kind *kind)
+get_tex_kind(struct air_ctx *ctx, nir_tex_instr *tex, bool handle,
+             struct tex_kind *kind)
 {
    memset(kind, 0, sizeof(*kind));
-   if (tex->texture_index >= ctx->info->num_bindings) {
-      fail(ctx, "a texture that is no binding");
-      return false;
-   }
-   const struct air_binding *binding = &ctx->info->bindings[tex->texture_index];
-
    kind->array = tex->is_array;
-   kind->depth = !strncmp(binding->type_name, "depth", 5) ||
-                 strstr(binding->type_name, "<depth") != NULL;
+   if (handle) {
+      kind->depth = tex->is_shadow;
+   } else {
+      if (tex->texture_index >= ctx->info->num_bindings) {
+         fail(ctx, "a texture that is no binding");
+         return false;
+      }
+      const struct air_binding *binding =
+         &ctx->info->bindings[tex->texture_index];
+      kind->depth = !strncmp(binding->type_name, "depth", 5) ||
+                    strstr(binding->type_name, "<depth") != NULL;
+   }
    switch (tex->sampler_dim) {
    case GLSL_SAMPLER_DIM_1D:
       kind->dim = kind->array ? "1d_array" : "1d";
@@ -1911,6 +1996,7 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
    struct air_value *offset = NULL, *ddx = NULL, *ddy = NULL, *sample = NULL;
    struct air_value *min_lod = NULL, *texture_element = NULL;
    struct air_value *sampler_element = NULL;
+   struct air_value *texture_handle = NULL, *sampler_handle = NULL;
    struct tex_kind kind;
 
    for (unsigned i = 0; i < tex->num_srcs; i++) {
@@ -1949,17 +2035,24 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
       case nir_tex_src_sampler_offset:
          sampler_element = value;
          break;
+      case nir_tex_src_texture_handle:
+         texture_handle = value;
+         break;
+      case nir_tex_src_sampler_handle:
+         sampler_handle = value;
+         break;
       default:
          fail(ctx, "a texture read with a source of kind %u",
               tex->src[i].src_type);
          return;
       }
    }
-   if (!get_tex_kind(ctx, tex, &kind))
+   if (!get_tex_kind(ctx, tex, texture_handle != NULL, &kind))
       return;
 
    struct air_value *texture =
-      tex_object(ctx, tex->texture_index, texture_element);
+      texture_handle ? texture_handle
+                     : tex_object(ctx, tex->texture_index, texture_element);
    const char *prefix = kind.depth ? "depth" : "texture";
    nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
    const char *returns_name = kind.depth               ? "f32"
@@ -2041,8 +2134,9 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
    }
 
    struct air_value *sampler =
-      fetch ? read_sampler(ctx)
-            : tex_object(ctx, tex->sampler_index, sampler_element);
+      fetch            ? read_sampler(ctx)
+      : sampler_handle ? sampler_handle
+                       : tex_object(ctx, tex->sampler_index, sampler_element);
 
    push(&args, texture);
    push(&args, sampler);
