@@ -5,6 +5,22 @@
 # Apple's dialect, "AIR", in a container of our own writing. No tool and no
 # library of Apple's is used. See README.md.
 
+# The form of a module of our own, air_ir.h, and what writes it as bitcode.
+# Neither needs LLVM.
+libair_ir = static_library(
+  'air_ir',
+  files('air_ir.c'),
+  include_directories : [inc_include, inc_src],
+  dependencies : [idep_mesautil],
+  gnu_symbol_visibility : 'hidden',
+)
+
+idep_air_ir = declare_dependency(
+  link_with : libair_ir,
+  include_directories : include_directories('.'),
+  dependencies : [idep_mesautil],
+)
+
 if not dep_llvm.found()
   error('The tool air needs LLVM: -Dllvm=enabled')
 endif
