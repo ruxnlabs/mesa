@@ -413,7 +413,8 @@ gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_store:
-   case nir_intrinsic_image_deref_size: {
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_atomic: {
       /* A storage image is a texture that is read or written in place,
        * with no sampler. */
       nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
@@ -439,9 +440,8 @@ gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    }
    case nir_intrinsic_image_deref_samples:
-   case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
-      fail(state, "an atomic operation on a storage image");
+      fail(state, "a comparing exchange on a storage image");
       return false;
    case nir_intrinsic_get_ssbo_size:
       fail(state, "a storage buffer whose length is asked for");
@@ -562,7 +562,8 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    if (intr->intrinsic == nir_intrinsic_image_deref_load ||
        intr->intrinsic == nir_intrinsic_image_deref_store ||
-       intr->intrinsic == nir_intrinsic_image_deref_size) {
+       intr->intrinsic == nir_intrinsic_image_deref_size ||
+       intr->intrinsic == nir_intrinsic_image_deref_atomic) {
       nir_variable *var = nir_src_as_deref(intr->src[0])->var;
       int entry = find_binding(state->info, AIR_BINDING_TEXTURE,
                                var->data.descriptor_set, var->data.binding);
@@ -690,11 +691,6 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
       *error = strdup("a stage that is not vertex, fragment or compute");
       return false;
    }
-   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared) {
-      *error = strdup("memory that a thread group shares");
-      return false;
-   }
-
    /* NIR whose inputs and outputs are intrinsics already, as a Vulkan
     * driver's lowering leaves it, keeps its io variables only to say what
     * the interface is: nothing reads or writes them. */
@@ -775,6 +771,11 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
             nir_address_format_32bit_index_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
+   /* Memory a thread group shares: one array of bytes, with offsets. */
+   NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
+            glsl_get_natural_size_align_bytes);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
+            nir_address_format_32bit_offset);
    /* Memory that the shader reaches by an address it was handed as a
     * number, Vulkan's buffer device address: load_global and store_global
     * with the address as it is. */
@@ -792,7 +793,8 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
             continue;
          nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
          if (op == nir_intrinsic_load_global || op == nir_intrinsic_store_global ||
-             op == nir_intrinsic_load_global_constant)
+             op == nir_intrinsic_load_global_constant ||
+             op == nir_intrinsic_global_atomic)
             info->uses_addresses = true;
       }
    }

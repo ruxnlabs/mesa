@@ -51,9 +51,9 @@ The position is written as the shader computes it. Vulkan's clip space has y dow
 
 ## What is there
 
-Vertex, fragment and compute functions. Branches and loops, integers and floats of 16 and 32 bits, the texture functions of every dimension with levels, offsets, gradients, comparisons and gathers, arrays of textures and samplers, storage images, constant and storage buffers, push constants, discard, derivatives, the vertex's, instance's and thread's numbers, several colour outputs and the second source of a blend.
+Vertex, fragment and compute functions. Branches and loops, integers and floats of 16 and 32 bits, the texture functions of every dimension with levels, offsets, gradients, comparisons and gathers, arrays of textures and samplers, storage images, constant and storage buffers, push constants, memory reached by a 64-bit address, discard, derivatives, the vertex's, instance's and thread's numbers, several colour outputs and the second source of a blend, clip distances, memory a thread group shares with its barriers, and atomics of 32 bits on storage buffers, on that memory and on plain 2D storage images.
 
-Not there: arrays of buffers, arrays of textures with no length, a storage buffer's length, atomics, memory a thread group shares, input attachments, clip distances, multiview, sample shading by `interpolateAt`, tessellation and geometry stages.
+Not there: arrays of buffers, arrays of textures with no length, a storage buffer's length, a comparing exchange (it takes memory of the function's own, which the form has not), cull distances, input attachments, multiview, sample shading by `interpolateAt`, tessellation and geometry stages.
 
 ## One thing to know about LLVM
 
