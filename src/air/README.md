@@ -1,10 +1,23 @@
 # air: NIR to the form a Metal library holds
 
-A compiler from NIR to the LLVM bitcode that Apple's Metal takes for a shader function, and the library file around it. It is for a guest's driver whose host is a Mac: the guest hands the host a Metal library for each function, and nothing of Apple's runs in the guest. It needs LLVM, through LLVM's C interface, and no tool or library of Apple's.
+A compiler from NIR to the LLVM bitcode that Apple's Metal takes for a shader function, and the library file around it. It is for a guest's driver whose host is a Mac: the guest hands the host a Metal library for each function, and nothing of Apple's runs in the guest. It writes the bitcode itself and needs neither LLVM nor any tool or library of Apple's.
 
 Built with `-Dtools=air`. `airc` is the command line:
 
     airc -o OUT.metallib --reflect OUT.json [--emit-llvm OUT.ll] FILE.spv
+
+## Who writes the bitcode
+
+The translator builds the module in a small form of our own, `air_ir.h`, and `air_bitcode.c` writes that as LLVM's bitstream. `-Dair-writer` chooses:
+
+- `own`, the default: our writer. No LLVM is linked, and `meson setup` wants none (`-Dllvm=disabled`).
+- `llvm`: `air_llvm.c` makes the same module in LLVM's form through LLVM's C interface and has LLVM write it. It is there to hold the two writers against each other, module by module, and it needs `-Dllvm=enabled`. `--emit-llvm` prints LLVM's text only with this writer.
+
+Our writer writes every vector of floats element by element, as older LLVMs did, which Metal reads right. A current LLVM writes a vector of equal floats in a newer form that Metal reads as another value without a word; the LLVM path works around that, and it is the only place that has to.
+
+The form's builder folds nothing. The translator folds constants where LLVM's builder did and it is plain: casts that keep the bits, a vector's elements, integer arithmetic. What else LLVM would have folded stays an instruction with constant operands, which Metal's compiler folds on the host.
+
+NIR folds constants with the C compiler's arithmetic, and a C compiler that fuses a multiplication and an addition gives other bits in a few places (clang does by default, GCC building Mesa as ISO C does not). For a guest's libraries to be byte for byte those of a Mac's build, both are built with `CFLAGS=-ffp-contract=off`.
 
 ## The form
 
@@ -27,10 +40,14 @@ The position is written as the shader computes it. Vulkan's clip space has y dow
 |---|---|
 | `air_spirv.c` | SPIR-V to NIR as Mesa's Vulkan runtime leaves it for a driver |
 | `air_nir.c` | the lowering to what the translator takes, the bindings and their slots, the JSON |
-| `nir_to_air.c` | the translator |
+| `nir_to_air.c` | the translator, from NIR to the form |
+| `air_ir.h`, `air_ir.c` | the form of a module, and its builder and check |
+| `air_bitcode.c` | the writer of bitcode |
+| `air_llvm.c` | with `-Dair-writer=llvm`: the module handed to LLVM to write |
 | `air_metallib.c` | the library file, and a SHA-256 |
 | `airc.c` | the command line |
 | `air_oracle.c` | for development on a Mac: Metal source for a SPIR-V shader through KosmicKrisp's `nir_to_msl`, to hold Apple's compiler's output for it against ours |
+| `air_from_llvm.c`, `air_ir_test.c` | tests of the writer: LLVM's module made again in the form and written by ours; a module with every part of the form |
 
 ## What is there
 
@@ -40,4 +57,4 @@ Not there: arrays of buffers, arrays of textures with no length, a storage buffe
 
 ## One thing to know about LLVM
 
-The bitcode is whatever the LLVM at hand writes, and Metal's reader is an older LLVM's. LLVM 23 writes a float vector whose elements are all equal in a form of its own; Metal takes it without complaint and reads another value. `nir_to_air.c` writes such a vector as a bitcast from a vector of integers, and refuses to write a module that still holds one. A newer LLVM may bring the next such form, and it will be as silent: test by drawing.
+With `-Dair-writer=llvm` the bitcode is whatever the LLVM at hand writes, and Metal's reader is an older LLVM's. LLVM 23 writes a float vector whose elements are all equal in a form of its own; Metal takes it without complaint and reads another value. `air_llvm.c` writes such a vector as a bitcast from a vector of integers, and refuses to write a module that still holds one. A newer LLVM may bring the next such form, and it will be as silent: test by drawing. Our own writer is the way that doesn't depend on it.

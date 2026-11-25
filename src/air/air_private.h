@@ -37,6 +37,13 @@ void air_gather_io(nir_shader *nir, nir_variable_mode mode,
 void air_type_name(char *out, size_t size, nir_alu_type base_type,
                    unsigned bit_size, unsigned components);
 
+struct air_module;
+
+/* -Dair-writer=llvm: the module written by LLVM, air_llvm.c. *text gets it
+ * as LLVM's text when text is not NULL. */
+bool air_llvm_write(struct air_module *m, void **bitcode, size_t *size,
+                    char **text, char **error);
+
 /* SHA-256 of some bytes. */
 void air_sha256(const void *data, size_t size, uint8_t digest[32]);
 
