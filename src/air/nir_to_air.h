@@ -163,6 +163,11 @@ struct air_options {
     * picture by its matrix or its viewport asks for this, and then draws
     * with the winding turned too. */
    bool flip_y;
+
+   /* A local array of more bytes than this that is indexed by a variable
+    * goes to the function's own memory, an alloca, in place of a choice
+    * among its elements. 0 leaves every such array to the choice. */
+   uint32_t scratch_threshold;
 };
 
 /* The NIR options the back end wants spirv_to_nir and the passes to see. */

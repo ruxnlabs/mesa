@@ -673,6 +673,49 @@ gather_interface(nir_shader *nir, struct air_shader_info *info)
    }
 }
 
+static bool
+has_function_temp_vars(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      if (!exec_list_is_empty(&impl->locals))
+         return true;
+   }
+   return false;
+}
+
+static bool
+uses_scratch(nir_shader *nir)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op == nir_intrinsic_load_scratch ||
+             op == nir_intrinsic_store_scratch)
+            return true;
+      }
+   }
+   return false;
+}
+
+/* How wide the derefs of the function's own memory are: 64 bits in an
+ * OpenCL C kernel, 32 in Vulkan's shaders. */
+static unsigned
+function_temp_deref_bits(nir_shader *nir)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+         nir_deref_instr *deref = nir_instr_as_deref(instr);
+         if (deref->modes & nir_var_function_temp)
+            return deref->def.bit_size;
+      }
+   }
+   return 32;
+}
+
 bool
 air_lower_nir(nir_shader *nir, const struct air_options *options,
               struct air_shader_info *info, char **error)
@@ -714,8 +757,13 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    }
 
    /* A variable that is still in memory is an array indexed by something
-    * that is not a constant. Each such read and write becomes a choice
-    * among the elements, and then it is a value like the rest. */
+    * that is not a constant. Those of more bytes than the caller says go to
+    * the function's own memory. Each read and write of the rest becomes a
+    * choice among the elements, and then it is a value like the rest. */
+   if (options->scratch_threshold)
+      NIR_PASS(_, nir, nir_lower_vars_to_scratch, options->scratch_threshold,
+               glsl_get_natural_size_align_bytes,
+               glsl_get_natural_size_align_bytes);
    NIR_PASS(_, nir, nir_split_array_vars,
             nir_var_function_temp | nir_var_shader_in | nir_var_shader_out);
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
@@ -776,6 +824,21 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
             glsl_get_natural_size_align_bytes);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
             nir_address_format_32bit_offset);
+   /* The function's own memory that is still there, as OpenCL C's casts
+    * of a local's address leave it: one array of bytes, scratch, with
+    * offsets. The derefs keep their width, 32 or 64 bits. Locations are
+    * given again from 0 where nothing is in scratch yet: a size the
+    * shader brings along is for no layout of ours. */
+   if (has_function_temp_vars(nir)) {
+      if (!uses_scratch(nir))
+         nir->scratch_size = 0;
+      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_function_temp,
+               glsl_get_natural_size_align_bytes);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_function_temp,
+               function_temp_deref_bits(nir) == 64
+                  ? nir_address_format_32bit_offset_as_64bit
+                  : nir_address_format_32bit_offset);
+   }
    /* Memory that the shader reaches by an address it was handed as a
     * number, Vulkan's buffer device address: load_global and store_global
     * with the address as it is. */
@@ -794,7 +857,8 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
          nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
          if (op == nir_intrinsic_load_global || op == nir_intrinsic_store_global ||
              op == nir_intrinsic_load_global_constant ||
-             op == nir_intrinsic_global_atomic)
+             op == nir_intrinsic_global_atomic ||
+             op == nir_intrinsic_global_atomic_swap)
             info->uses_addresses = true;
       }
    }

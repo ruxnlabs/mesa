@@ -45,6 +45,7 @@
    "v1024:1024:1024-n8:16:32"
 
 /* Address spaces of the dialect's pointers. */
+#define AIR_AS_PRIVATE  0 /* memory of the function's own */
 #define AIR_AS_DEVICE   1 /* textures, and buffers a shader may write */
 #define AIR_AS_CONSTANT 2 /* samplers and constant buffers */
 #define AIR_AS_THREADGROUP 3 /* memory a thread group shares */
@@ -210,6 +211,11 @@ struct air_ctx {
 
    /* Memory a thread group shares: one array of bytes, or NULL. */
    struct air_global *shared;
+   /* Memory of the function's own, each an alloca in the entry block, made
+    * when first needed: NIR's scratch as one array of bytes, and the word a
+    * comparing exchange takes its expected value in. */
+   struct air_value *scratch;
+   struct air_value *expected;
 
    struct air_io_slot outputs[AIR_IO_SLOTS];
    struct air_result results[MAX_RESULTS];
@@ -1656,6 +1662,43 @@ shared_pointer(struct air_ctx *ctx, nir_src offset, unsigned base)
    return gep_bytes(ctx, &ctx->shared->value, at);
 }
 
+/* An alloca at the start of the entry block, where LLVM wants it, made from
+ * wherever the translation is. */
+static struct air_value *
+entry_alloca(struct air_ctx *ctx, struct air_type *type, unsigned align)
+{
+   struct air_builder saved = ctx->b;
+   struct air_block *entry = ctx->block_start[0];
+   if (list_is_empty(&entry->instrs))
+      air_position_at_end(&ctx->b, entry);
+   else
+      air_position_before(&ctx->b,
+                          list_first_entry(&entry->instrs, struct air_value,
+                                           instr.link));
+   struct air_value *memory = air_build_alloca(&ctx->b, type, align);
+   ctx->b = saved;
+   return memory;
+}
+
+/* A place in NIR's scratch, the function's own memory: a byte offset, and a
+ * base, which load_scratch and store_scratch have none of. */
+static struct air_value *
+scratch_pointer(struct air_ctx *ctx, nir_src offset, unsigned base)
+{
+   if (!ctx->nir->scratch_size) {
+      fail(ctx, "scratch memory of no size");
+      return air_const_undef(pointer_type(ctx, AIR_AS_PRIVATE));
+   }
+   if (!ctx->scratch)
+      ctx->scratch = entry_alloca(
+         ctx, air_type_array(ctx->m, ctx->i8, align(ctx->nir->scratch_size, 16)),
+         16);
+   struct air_value *at = to_int(ctx, get_src(ctx, offset));
+   if (base)
+      at = build_binop(ctx, AIR_OP_ADD, at, const_i32(ctx, base));
+   return gep_bytes(ctx, ctx->scratch, at);
+}
+
 /*
  * Barriers and atomics, as the public compiler writes them for Metal's
  * threadgroup_barrier and atomic_*_explicit with memory_order_relaxed
@@ -1668,8 +1711,15 @@ shared_pointer(struct air_ctx *ctx, nir_src offset, unsigned base)
  *   air.atomic.local.OP.T(pointer, value, 0, 1, 0, false)
  *
  * with OP add.u, min.s, max.u, and.u, xchg and so on, and T i32. A
- * comparing exchange takes the expected value through a pointer to memory
- * of the function's own, which the form has not.
+ * comparing exchange, atomic_compare_exchange_weak_explicit
+ * (tools/pvg-shader/probes/a1.metal), takes the expected value through a
+ * pointer to memory of the function's own and returns the old value:
+ *
+ *   air.atomic.global.cmpxchg.weak.i32(pointer, expected, desired, 0, 0,
+ *                                       2, 0, false)
+ *
+ * and local with 1. The public compiler takes the exchange as done where
+ * the old value is the expected one, which is NIR's meaning as well.
  */
 
 static void
@@ -1709,7 +1759,7 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       {nir_atomic_op_umin, "min.u"}, {nir_atomic_op_imax, "max.s"},
       {nir_atomic_op_umax, "max.u"}, {nir_atomic_op_iand, "and.u"},
       {nir_atomic_op_ior, "or.u"},   {nir_atomic_op_ixor, "xor.u"},
-      {nir_atomic_op_xchg, "xchg"},
+      {nir_atomic_op_xchg, "xchg"},  {nir_atomic_op_cmpxchg, "cmpxchg.weak"},
    };
    nir_atomic_op op = nir_intrinsic_atomic_op(intr);
    const char *op_name = NULL;
@@ -1727,33 +1777,50 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    }
 
    struct air_value *pointer;
-   nir_src data;
+   unsigned data;
    bool local = false;
    switch (intr->intrinsic) {
    case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
       if (!nir_src_is_const(intr->src[0])) {
          fail(ctx, "a buffer chosen by a variable");
          return;
       }
       pointer = buffer_pointer(ctx, nir_src_as_uint(intr->src[0]),
                                get_src(ctx, intr->src[1]));
-      data = intr->src[2];
+      data = 2;
       break;
    case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap:
       pointer = shared_pointer(ctx, intr->src[0], nir_intrinsic_base(intr));
-      data = intr->src[1];
+      data = 1;
       local = true;
       break;
    default:
       pointer = address_pointer(ctx, intr->src[0], false);
-      data = intr->src[1];
+      data = 1;
       break;
    }
    char name[64];
    snprintf(name, sizeof(name), "air.atomic.%s.%s.i32",
             local ? "local" : "global", op_name);
+   if (op == nir_atomic_op_cmpxchg) {
+      /* The value to write comes after the expected one. */
+      nir_src desired = intr->src[data + 1];
+      if (!ctx->expected)
+         ctx->expected = entry_alloca(ctx, ctx->i32, 4);
+      air_build_store(&ctx->b, to_int(ctx, get_src(ctx, intr->src[data])), ctx->expected,
+                      4);
+      struct air_value *args[] = {
+         pointer,           ctx->expected,      to_int(ctx, get_src(ctx, desired)),
+         const_i32(ctx, 0), const_i32(ctx, 0),  const_i32(ctx, local ? 1 : 2),
+         const_i32(ctx, 0), const_bool(ctx, false),
+      };
+      ctx->defs[intr->def.index] = air_call(ctx, name, ctx->i32, args, 8);
+      return;
+   }
    struct air_value *args[] = {
-      pointer,           to_int(ctx, get_src(ctx, data)), const_i32(ctx, 0),
+      pointer, to_int(ctx, get_src(ctx, intr->src[data])), const_i32(ctx, 0),
       const_i32(ctx, local ? 1 : 2), const_i32(ctx, 0),  const_bool(ctx, false),
    };
    ctx->defs[intr->def.index] = air_call(ctx, name, ctx->i32, args, 6);
@@ -1766,6 +1833,8 @@ emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 
    if (intr->intrinsic == nir_intrinsic_store_global) {
       pointer = address_pointer(ctx, intr->src[1], false);
+   } else if (intr->intrinsic == nir_intrinsic_store_scratch) {
+      pointer = scratch_pointer(ctx, intr->src[1], 0);
    } else if (intr->intrinsic == nir_intrinsic_store_shared) {
       pointer = shared_pointer(ctx, intr->src[1], nir_intrinsic_base(intr));
    } else {
@@ -2044,13 +2113,18 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_global_atomic:
-      emit_atomic(ctx, intr);
-      break;
    case nir_intrinsic_ssbo_atomic_swap:
    case nir_intrinsic_shared_atomic_swap:
    case nir_intrinsic_global_atomic_swap:
-      fail(ctx, "a comparing exchange, which takes memory of the function's "
-                "own that the form has not");
+      emit_atomic(ctx, intr);
+      break;
+   case nir_intrinsic_load_scratch:
+      *def = load_value(ctx, &intr->def,
+                        scratch_pointer(ctx, intr->src[0], 0),
+                        nir_intrinsic_align(intr));
+      break;
+   case nir_intrinsic_store_scratch:
+      emit_store_ssbo(ctx, intr);
       break;
 
    default:
