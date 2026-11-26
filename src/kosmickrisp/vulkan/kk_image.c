@@ -70,6 +70,10 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
     * does not make yet. Programs then take the staging path. */
    if (tiling == VK_IMAGE_TILING_LINEAR)
       return 0;
+   /* Nor does it write a compressed texture. Mesa's state tracker then
+    * decompresses on the CPU. */
+   if (vk_format_is_compressed(vk_format))
+      return 0;
 #endif
 
    if (!pdev->info.supports_bc_texture_compression &&
@@ -146,7 +150,8 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
       features |= VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
 
       /* Metal does not allow CPU access to combined depth-stencil */
-      if (!util_format_is_depth_and_stencil(p_format))
+      if (!util_format_is_depth_and_stencil(p_format) &&
+          pdev->vk.supported_extensions.EXT_host_image_copy)
          features |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
    }
 
@@ -164,6 +169,11 @@ kk_get_image_format_features(struct kk_physical_device *pdev,
       return kk_get_image_plane_format_features(pdev, vk_format, tiling,
                                                 drm_format_mod);
    }
+
+   /* The pvg bridge writes no texture of several planes, and samples none
+    * through a conversion. */
+   if (KK_PVG)
+      return 0;
 
    /* For multi-plane, we get the feature flags of each plane separately,
     * then take their intersection as the overall format feature flags
@@ -322,7 +332,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
       }
    }
 
-   if (features == 0)
+   if (features == 0 || (KK_PVG && ycbcr_info != NULL))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
