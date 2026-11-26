@@ -71,6 +71,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
        * look at queue families. */
       .EXT_physical_device_drm = true,
       .EXT_queue_family_foreign = true,
+      /* One modifier, LINEAR, which is a surface of the kernel driver. */
+      .EXT_image_drm_format_modifier = true,
 #endif
       .KHR_external_semaphore = true,
       .KHR_get_memory_requirements2 = true,

@@ -58,6 +58,45 @@ format_is_32bit_float(enum pipe_format p_format)
           desc->channel[c].size == 32;
 }
 
+#if KK_PVG
+/* DRM_FORMAT_MOD_LINEAR, from drm_fourcc.h. */
+#define KK_DRM_FORMAT_MOD_LINEAR 0ull
+
+/* What the bridge of the Linux guest makes a surface of the kernel driver:
+ * one plane, level, layer and sample of BGRA8 unorm in 2D, four bytes a
+ * pixel from one row to the next. A surface's texture is of kind 11. It is
+ * the one picture the display and other files take, so it is what an
+ * exported image and the LINEAR modifier are. */
+static bool
+kk_is_surface_form(VkFormat format, VkImageType type, uint32_t levels,
+                   uint32_t layers, VkSampleCountFlagBits samples,
+                   VkImageCreateFlags flags)
+{
+   return format == VK_FORMAT_B8G8R8A8_UNORM && type == VK_IMAGE_TYPE_2D &&
+          levels == 1 && layers == 1 && samples == VK_SAMPLE_COUNT_1_BIT &&
+          !(flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                     VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                     VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+                     VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+                     VK_IMAGE_CREATE_DISJOINT_BIT |
+                     VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT));
+}
+
+/* A surface's texture is made with ShaderRead and RenderTarget only. */
+#define KK_SURFACE_USAGE                                                      \
+   (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |         \
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+
+#define KK_SURFACE_FEATURES                                                   \
+   (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |                                    \
+    VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |                      \
+    VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |                                 \
+    VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |                           \
+    VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |                                     \
+    VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |  \
+    VK_FORMAT_FEATURE_2_BLIT_DST_BIT)
+#endif
+
 static VkFormatFeatureFlags2
 kk_get_image_plane_format_features(struct kk_physical_device *pdev,
                                    VkFormat vk_format, VkImageTiling tiling,
@@ -230,6 +269,21 @@ kk_get_image_format_features(struct kk_physical_device *pdev,
    return features;
 }
 
+#if KK_PVG
+/* The features of the one modifier, LINEAR, for a format: only BGRA8 unorm
+ * has it, as a surface. */
+VkFormatFeatureFlags2
+kk_get_linear_modifier_features(struct kk_physical_device *pdev,
+                                VkFormat vk_format)
+{
+   if (vk_format != VK_FORMAT_B8G8R8A8_UNORM)
+      return 0;
+   return kk_get_image_plane_format_features(pdev, vk_format,
+                                             VK_IMAGE_TILING_OPTIMAL, 0) &
+          KK_SURFACE_FEATURES;
+}
+#endif
+
 static VkFormatFeatureFlags2
 vk_image_usage_to_format_features(VkImageUsageFlagBits2KHR usage_flag)
 {
@@ -296,6 +350,23 @@ kk_GetPhysicalDeviceImageFormatProperties2(
    /* Initialize to zero in case we return VK_ERROR_FORMAT_NOT_SUPPORTED */
    memset(&pImageFormatProperties->imageFormatProperties, 0,
           sizeof(pImageFormatProperties->imageFormatProperties));
+
+#if KK_PVG
+   /* The one modifier is LINEAR, and an image of it is a surface. */
+   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info =
+         vk_find_struct_const(
+            pImageFormatInfo->pNext,
+            PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+      if (mod_info == NULL ||
+          mod_info->drmFormatModifier != KK_DRM_FORMAT_MOD_LINEAR ||
+          !kk_is_surface_form(pImageFormatInfo->format, pImageFormatInfo->type,
+                              1, 1, VK_SAMPLE_COUNT_1_BIT,
+                              pImageFormatInfo->flags) ||
+          (all_usage & ~(VkImageUsageFlags2KHR)KK_SURFACE_USAGE))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+#endif
 
    /* Metal does not support depth/stencil textures that are not 2D (we make 1D
     * textures 2D) */
@@ -605,6 +676,45 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
    image->scanout = wsi_info && wsi_info->scanout;
 
+#if KK_PVG
+   /* An image of the LINEAR modifier, or one that goes out as a dma-buf,
+    * has a surface as its memory when it has a surface's form. */
+   bool surface_form = kk_is_surface_form(
+      pCreateInfo->format, pCreateInfo->imageType, pCreateInfo->mipLevels,
+      pCreateInfo->arrayLayers, pCreateInfo->samples, pCreateInfo->flags);
+   if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      const VkImageDrmFormatModifierListCreateInfoEXT *mod_list =
+         vk_find_struct_const(pCreateInfo->pNext,
+                              IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+      const VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_explicit =
+         vk_find_struct_const(
+            pCreateInfo->pNext,
+            IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+      bool linear = false;
+      if (mod_list) {
+         for (uint32_t i = 0; i < mod_list->drmFormatModifierCount; i++)
+            linear |= mod_list->pDrmFormatModifiers[i] ==
+                      KK_DRM_FORMAT_MOD_LINEAR;
+      } else if (mod_explicit) {
+         linear =
+            mod_explicit->drmFormatModifier == KK_DRM_FORMAT_MOD_LINEAR &&
+            mod_explicit->drmFormatModifierPlaneCount == 1 &&
+            mod_explicit->pPlaneLayouts[0].offset == 0 &&
+            mod_explicit->pPlaneLayouts[0].rowPitch ==
+               (VkDeviceSize)pCreateInfo->extent.width * 4;
+      }
+      if (!linear || !surface_form)
+         return vk_errorf(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
+                          "the one modifier is LINEAR, a surface of BGRA8 "
+                          "with four bytes a pixel");
+      image->vk.drm_format_mod = KK_DRM_FORMAT_MOD_LINEAR;
+      image->scanout = true;
+   } else if (surface_form && (image->vk.external_handle_types &
+                               VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
+      image->scanout = true;
+   }
+#endif
+
    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
        image->vk.samples > 1) {
@@ -641,6 +751,21 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
                            width_scale, height_scale,
                            &image->planes[plane].layout);
    }
+
+#if KK_PVG
+   if (image->scanout) {
+      /* A surface's texture is not a texture over a buffer, whatever the
+       * tiling says, and its rows are four bytes a pixel apart, as the
+       * kernel driver makes them. */
+      struct kk_image_layout *layout = &image->planes[0].layout;
+      layout->linear = false;
+      layout->linear_stride_B = image->vk.extent.width * 4;
+      layout->layer_stride_B =
+         (uint64_t)layout->linear_stride_B * image->vk.extent.height;
+      layout->size_B = layout->layer_stride_B;
+      image->scanout_pitch_B = layout->linear_stride_B;
+   }
+#endif
 
    return VK_SUCCESS;
 }
@@ -777,10 +902,12 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
       switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *dedicated = ext;
+         /* A surface is memory of its own. */
          dedicated->prefersDedicatedAllocation =
-            image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+            image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+            (KK_PVG && image->scanout);
          dedicated->requiresDedicatedAllocation =
-            image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+            dedicated->prefersDedicatedAllocation;
          break;
       }
       default:

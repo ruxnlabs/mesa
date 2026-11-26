@@ -16,6 +16,7 @@
 
 #include "vk_enum_defines.h"
 #include "vk_format.h"
+#include "vk_util.h"
 
 #define MTL_FMT_ALL_NO_ATOMIC(width)                                           \
    .bit_widths = width, .filter = 1u, .write = 1u, .color = 1u, .blend = 1u,   \
@@ -447,6 +448,45 @@ kk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
          p->bufferFeatures = buffer2;
          break;
       }
+
+#if KK_PVG
+      /* One modifier, LINEAR, for the one form a surface has. */
+      case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT: {
+         VkDrmFormatModifierPropertiesListEXT *list = ext;
+         VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierPropertiesEXT, out,
+                                list->pDrmFormatModifierProperties,
+                                &list->drmFormatModifierCount);
+         VkFormatFeatureFlags2 features =
+            kk_get_linear_modifier_features(pdevice, format);
+         if (features) {
+            vk_outarray_append_typed(VkDrmFormatModifierPropertiesEXT, &out,
+                                     mod) {
+               mod->drmFormatModifier = 0; /* DRM_FORMAT_MOD_LINEAR */
+               mod->drmFormatModifierPlaneCount = 1;
+               mod->drmFormatModifierTilingFeatures =
+                  vk_format_features2_to_features(features);
+            }
+         }
+         break;
+      }
+      case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT: {
+         VkDrmFormatModifierPropertiesList2EXT *list = ext;
+         VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierProperties2EXT, out,
+                                list->pDrmFormatModifierProperties,
+                                &list->drmFormatModifierCount);
+         VkFormatFeatureFlags2 features =
+            kk_get_linear_modifier_features(pdevice, format);
+         if (features) {
+            vk_outarray_append_typed(VkDrmFormatModifierProperties2EXT, &out,
+                                     mod) {
+               mod->drmFormatModifier = 0; /* DRM_FORMAT_MOD_LINEAR */
+               mod->drmFormatModifierPlaneCount = 1;
+               mod->drmFormatModifierTilingFeatures = features;
+            }
+         }
+         break;
+      }
+#endif
 
       default:
          vk_debug_ignored_stype(sType);
