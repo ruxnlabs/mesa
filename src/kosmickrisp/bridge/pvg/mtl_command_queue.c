@@ -290,10 +290,11 @@ queue_thread(void *data)
          break;
       struct pvg_pending *p =
          list_first_entry(&queue->pending, struct pvg_pending, link);
+      /* complete() frees the entry, so it leaves the list first. */
+      list_del(&p->link);
       mtx_unlock(&queue->lock);
       complete(queue, p);
       mtx_lock(&queue->lock);
-      list_del(&p->link);
       cnd_broadcast(&queue->changed);
    }
    mtx_unlock(&queue->lock);
