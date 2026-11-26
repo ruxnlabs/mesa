@@ -157,8 +157,10 @@ use_everything(struct pvg_command_buffer *cmd)
          ids[count++] = (*heap)->id;
    }
    util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
-      /* A surface's texture is an attachment and no shader's. */
-      if (count < ARRAY_SIZE(ids) && !(*texture)->surface)
+      /* A surface's texture is an attachment, and a shader's only when
+       * that is on (pvg_surface_sampling). */
+      if (count < ARRAY_SIZE(ids) &&
+          (!(*texture)->surface || pvg_surface_sampling() >= PVG_SURFACE_USED))
          ids[count++] = (*texture)->id;
    }
    simple_mtx_unlock(&dev->lock);
@@ -182,8 +184,10 @@ use_everything_compute(struct pvg_command_buffer *cmd)
          ids[count++] = (*heap)->id;
    }
    util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
-      /* A surface's texture is an attachment and no shader's. */
-      if (count < ARRAY_SIZE(ids) && !(*texture)->surface)
+      /* A surface's texture is an attachment, and a shader's only when
+       * that is on (pvg_surface_sampling). */
+      if (count < ARRAY_SIZE(ids) &&
+          (!(*texture)->surface || pvg_surface_sampling() >= PVG_SURFACE_USED))
          ids[count++] = (*texture)->id;
    }
    simple_mtx_unlock(&dev->lock);

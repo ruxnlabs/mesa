@@ -142,6 +142,8 @@ struct pvg_heap {
     * address. A texture over it is an object of kind 11. */
    bool surface;
    uint32_t width, height, pitch;
+   /* Taken in from a dma-buf of another file. */
+   bool imported;
 };
 
 struct pvg_buffer {
@@ -162,10 +164,27 @@ struct pvg_texture {
    uint32_t render_id;
    uint64_t resource_id;
    struct pvg_wire_texture desc;
-   /* An object of kind 11 over a surface: listed in each submit, but kept
-    * out of useResource, and sampled by no shader. */
+   /* An object of kind 11 over a surface: listed in each submit. Placed,
+    * and so given a resource id, and named in useResource, only with
+    * pvg_surface_sampling() of PVG_SURFACE_PLACED or PVG_SURFACE_USED. */
    bool surface;
+   /* For a kind 11 over a surface taken in from another file: a texture of
+    * kind 2 of the same picture, which shaders read by its resource id, and
+    * which the GPU copies the surface into before each submit
+    * (mtl_device_copy_surface_shadows). A kind 11 has no resource id. */
+   struct pvg_texture *shadow;
 };
+
+/* How far a surface's texture is a texture for shaders, while that goes
+ * through the helper a step at a time: KK_PVG_SURFACE_SAMPLE=place has its
+ * object placed for a resource id, =use also names it in each segment's
+ * useResource, so that a shader can sample it. Unset, neither. */
+enum pvg_surface_sampling {
+   PVG_SURFACE_ATTACHMENT,
+   PVG_SURFACE_PLACED,
+   PVG_SURFACE_USED,
+};
+enum pvg_surface_sampling pvg_surface_sampling(void);
 
 struct pvg_sampler {
    struct pvg_object base;

@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
@@ -165,6 +166,146 @@ mtl_new_heap_surface(mtl_device *device, uint32_t width, uint32_t height,
    return heap;
 }
 
+#ifndef DRM_IOCTL_PVG_BO_INFO
+/* BO_INFO of version 3 of the interface, from tools/pvg-linux/uapi/pvg_drm.h
+ * at 6ac8562, until the bridge's copy of that header is of version 3. */
+#define DRM_PVG_BO_INFO 0x09
+#define PVG_BO_INFO_OTHER_DEVICE (1u << 31)
+struct drm_pvg_bo_info {
+   __u32 handle;
+   __u32 flags;
+   __u32 width;
+   __u32 height;
+   __u32 pitch;
+   __u32 pad;
+   __u64 size;
+   __u64 offset;
+   __u64 address;
+};
+#define DRM_IOCTL_PVG_BO_INFO                                                  \
+   DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_BO_INFO, struct drm_pvg_bo_info)
+#endif
+
+/* A heap of this file over the handle, when it has one: PRIME gives a
+ * buffer object of the same file back as the handle it already has, which
+ * must not be closed twice. */
+static struct pvg_heap *
+heap_with_handle(struct pvg_device *dev, uint32_t handle)
+{
+   struct pvg_heap *found = NULL;
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
+      if ((*heap)->handle == handle)
+         found = *heap;
+   }
+   util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
+      if ((*texture)->surface && (*texture)->heap &&
+          (*texture)->heap->handle == handle)
+         found = (*texture)->heap;
+   }
+   if (found)
+      mtl_retain(found);
+   simple_mtx_unlock(&dev->lock);
+   return found;
+}
+
+mtl_heap *
+mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
+                          uint32_t *width, uint32_t *height)
+{
+   struct pvg_device *dev = device;
+   struct drm_prime_handle prime = {.fd = fd};
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime);
+   if (ret) {
+      pvg_log("taking in dma-buf %d: %s\n", fd, strerror(-ret));
+      return NULL;
+   }
+   struct drm_pvg_bo_info info = {.handle = prime.handle};
+   ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_INFO, &info);
+   if (ret || (info.flags & PVG_BO_INFO_OTHER_DEVICE)) {
+      pvg_warn_once("taking in a dma-buf needs BO_INFO of the interface's "
+                    "version 3, and one of this device: %s, flags %#x",
+                    strerror(-ret), info.flags);
+      struct pvg_heap *own = heap_with_handle(dev, prime.handle);
+      if (own) {
+         /* This file's own handle stays open. */
+         mtl_release(own);
+      } else {
+         struct drm_gem_close close_bo = {.handle = prime.handle};
+         pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+      }
+      return NULL;
+   }
+   *surface = info.flags & PVG_BO_SURFACE;
+   *width = info.width;
+   *height = info.height;
+
+   struct pvg_heap *own = heap_with_handle(dev, prime.handle);
+   if (own) {
+      pvg_log("dma-buf %d is this file's handle %u\n", fd, prime.handle);
+      return own;
+   }
+
+   struct pvg_heap *heap = pvg_object_new(sizeof(*heap), PVG_TYPE_HEAP, NULL);
+   if (heap == NULL)
+      goto fail_close;
+   heap->dev = dev;
+   heap->handle = prime.handle;
+   heap->size = info.size;
+   heap->imported = true;
+   heap->cpu = mmap(NULL, info.size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                    dev->fd, info.offset);
+   if (heap->cpu == MAP_FAILED) {
+      heap->cpu = NULL;
+      goto fail_free;
+   }
+   if (*surface) {
+      heap->surface = true;
+      heap->width = info.width;
+      heap->height = info.height;
+      heap->pitch = info.pitch;
+   } else {
+      /* A plain buffer object lies in this file's task too, at an address
+       * of its own: an object of kind 1 over it, as mtl_new_heap makes. */
+      heap->id = pvg_device_new_id(dev);
+      if (heap->id == 0)
+         goto fail_unmap;
+      struct drm_pvg_object_create create = {
+         .id = heap->id,
+         .kind = PVG_OBJECT_BUFFER,
+         .handle = heap->handle,
+         .offset = 0,
+         .size = heap->size,
+      };
+      ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+      if (ret) {
+         pvg_log("object %u of kind 1 over a dma-buf: %s\n", heap->id,
+                 strerror(-ret));
+         pvg_device_free_id(dev, heap->id);
+         goto fail_unmap;
+      }
+      simple_mtx_lock(&dev->lock);
+      util_dynarray_append(&dev->heaps, heap);
+      dev->allocated += heap->size;
+      simple_mtx_unlock(&dev->lock);
+   }
+   heap->base.destroy = heap_destroy;
+   pvg_log("dma-buf %d taken in: handle %u, %s %ux%u pitch %u, %llu bytes\n",
+           fd, heap->handle, *surface ? "surface" : "buffer", info.width,
+           info.height, info.pitch, (unsigned long long)info.size);
+   return heap;
+
+fail_unmap:
+   munmap(heap->cpu, heap->size);
+fail_free:
+   free(heap);
+fail_close: {
+   struct drm_gem_close close_bo = {.handle = prime.handle};
+   pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+   }
+   return NULL;
+}
+
 int
 mtl_heap_export_dma_buf(mtl_heap *heap)
 {
@@ -250,6 +391,20 @@ mtl_get_contents(mtl_buffer *buffer)
 
 /* Textures */
 
+enum pvg_surface_sampling
+pvg_surface_sampling(void)
+{
+   static int sampling = -1;
+   if (sampling < 0) {
+      const char *how = getenv("KK_PVG_SURFACE_SAMPLE");
+      sampling = !how                   ? PVG_SURFACE_ATTACHMENT
+                 : !strcmp(how, "use")   ? PVG_SURFACE_USED
+                 : !strcmp(how, "place") ? PVG_SURFACE_PLACED
+                                         : PVG_SURFACE_ATTACHMENT;
+   }
+   return sampling;
+}
+
 static bool
 texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc)
 {
@@ -291,6 +446,8 @@ static void
 texture_destroy(struct pvg_object *object)
 {
    struct pvg_texture *texture = (struct pvg_texture *)object;
+   if (texture->shadow && !texture->parent)
+      mtl_release(texture->shadow);
    if (texture->parent) {
       /* A view: of kind 8, or the texture itself. */
       if (texture->id != texture->parent->id)
@@ -373,13 +530,36 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
    texture->heap = mtl_retain(h);
    texture->render_id = texture->id;
    texture->base.destroy = texture_destroy;
+
+   /* Another file's picture is for shaders to read: they read a copy. */
+   if (h->imported) {
+      struct kk_image_layout copy = *layout;
+      copy.linear = false;
+      copy.usage &= PVG_SURFACE_USAGE;
+      uint64_t bytes = 0;
+      mtl_heap_texture_size_and_align_with_descriptor(dev, &copy, &bytes, NULL);
+      struct pvg_heap *shadow_heap = mtl_new_heap(dev, bytes, 0);
+      if (shadow_heap) {
+         texture->shadow =
+            mtl_new_texture_with_descriptor(shadow_heap, &copy, 0);
+         mtl_release(shadow_heap);
+      }
+      if (texture->shadow == NULL)
+         pvg_log("no copy for surface texture %u to be read\n", texture->id);
+   }
+
    simple_mtx_lock(&dev->lock);
    util_dynarray_append(&dev->textures, texture);
    simple_mtx_unlock(&dev->lock);
-   /* No placement is asked for: its resource id is only for a shader that
-    * samples it, and no submit has named a kind 11 for that yet. */
-   pvg_log("surface texture %u: %ux%u over handle %u\n", texture->id,
-           h->width, h->height, h->handle);
+   /* Its resource id is only for a shader that samples it. */
+   if (pvg_surface_sampling() >= PVG_SURFACE_PLACED) {
+      uint64_t word = 0;
+      if (pvg_device_place(dev, &texture->id, 1, NULL, 0, NULL, 0, &word) == 0)
+         texture->resource_id = word;
+   }
+   pvg_log("surface texture %u: %ux%u over handle %u, resource id %#llx\n",
+           texture->id, h->width, h->height, h->handle,
+           (unsigned long long)texture->resource_id);
    return texture;
 
 fail:
@@ -485,7 +665,41 @@ mtl_resource_set_label(mtl_resource *resource, const char *label)
 uint64_t
 mtl_texture_get_gpu_resource_id(mtl_texture *texture)
 {
-   return ((struct pvg_texture *)texture)->resource_id;
+   struct pvg_texture *t = texture;
+   if (t->shadow)
+      return t->shadow->resource_id;
+   return t->resource_id;
+}
+
+uint32_t
+mtl_device_copy_surface_shadows(mtl_device *device,
+                                mtl_command_buffer *command_buffer)
+{
+   struct pvg_device *dev = device;
+   struct pvg_texture *copies[64];
+   uint32_t count = 0;
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
+      if ((*texture)->shadow && count < ARRAY_SIZE(copies))
+         copies[count++] = mtl_retain(*texture);
+   }
+   simple_mtx_unlock(&dev->lock);
+   if (count == 0)
+      return 0;
+   mtl_compute_encoder *encoder =
+      mtl_new_compute_command_encoder(command_buffer);
+   for (uint32_t i = 0; i < count; i++) {
+      struct pvg_texture *t = copies[i];
+      mtl_copy_from_texture_to_texture(
+         encoder, t, 0, 0, (struct mtl_origin){0, 0, 0},
+         (struct mtl_size){t->desc.width, t->desc.height, 1}, t->shadow, 0, 0,
+         (struct mtl_origin){0, 0, 0});
+   }
+   mtl_end_encoding(encoder);
+   mtl_release(encoder);
+   for (uint32_t i = 0; i < count; i++)
+      mtl_release(copies[i]);
+   return count;
 }
 
 uint32_t
@@ -574,7 +788,18 @@ mtl_new_texture_view_with(mtl_texture *texture,
       /* A view of kind 8 over kind 11 has not been through the helper. A
        * view that is the surface's texture whole is that texture. */
       if (whole) {
+         /* A placement asked for again, once a submit has named it. */
+         if (pvg_surface_sampling() >= PVG_SURFACE_PLACED &&
+             base->resource_id == 0) {
+            struct drm_pvg_object_placement placement = {.id = base->id};
+            if (pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_PLACEMENT,
+                          &placement) == 0)
+               base->resource_id = placement.words[0];
+            pvg_log("surface texture %u placed at %#llx\n", base->id,
+                    (unsigned long long)base->resource_id);
+         }
          view->id = base->id;
+         view->resource_id = base->resource_id;
          return view;
       }
       pvg_warn_once("a view of part of a surface's texture is not written");
