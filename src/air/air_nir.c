@@ -855,6 +855,74 @@ function_temp_deref_bits(nir_shader *nir)
    return 32;
 }
 
+/*
+ * What a Vulkan driver lowers before its back end and airc has no driver
+ * for: a subpass input, read as a texture at the fragment's place, which
+ * is what SPIRV-Cross makes of one for a Mac (a texture2d read at
+ * gl_FragCoord.xy); and the view's index, 0 where there is no multiview.
+ * KosmicKrisp lowers both itself, so in the guest none is left.
+ */
+static bool
+is_subpass(const struct glsl_type *type)
+{
+   type = glsl_without_array(type);
+   return glsl_type_is_image(type) &&
+          glsl_get_sampler_dim(type) == GLSL_SAMPLER_DIM_SUBPASS;
+}
+
+static bool
+lower_driver_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   if (intr->intrinsic == nir_intrinsic_load_view_index) {
+      nir_def_replace(&intr->def, nir_imm_int(b, 0));
+      return true;
+   }
+   if (intr->intrinsic != nir_intrinsic_image_deref_load)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS)
+      return false;
+   nir_def *place = nir_f2i32(b, nir_trim_vector(b, nir_load_frag_coord(b), 2));
+   nir_def *coord = nir_iadd(b, place, nir_trim_vector(b, intr->src[1].ssa, 2));
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_intrinsic_dest_type(intr);
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   nir_def_replace(&intr->def,
+                   nir_trim_vector(b, &tex->def, intr->def.num_components));
+   return true;
+}
+
+static bool
+lower_driver_things(nir_shader *nir)
+{
+   bool progress = nir_shader_intrinsics_pass(nir, lower_driver_intrinsic,
+                                              nir_metadata_control_flow, NULL);
+   bool retyped = false;
+   nir_foreach_variable_with_modes(var, nir, nir_var_image) {
+      if (!is_subpass(var->type))
+         continue;
+      const struct glsl_type *texture = glsl_texture_type(
+         GLSL_SAMPLER_DIM_2D, false,
+         glsl_get_sampler_result_type(glsl_without_array(var->type)));
+      var->type = glsl_type_wrap_in_arrays(texture, var->type);
+      var->data.mode = nir_var_uniform;
+      retyped = true;
+   }
+   if (retyped) {
+      nir_fixup_deref_modes(nir);
+      nir_fixup_deref_types(nir);
+   }
+   return progress || retyped;
+}
+
 bool
 air_lower_nir(nir_shader *nir, const struct air_options *options,
               struct air_shader_info *info, char **error)
@@ -897,6 +965,7 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    NIR_PASS(_, nir, nir_lower_frexp);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_lower_system_values);
+   NIR_PASS(_, nir, lower_driver_things);
    if (nir->info.stage == MESA_SHADER_COMPUTE) {
       /* A dispatch starts at 0: no base for a thread's or a group's place. */
       const nir_lower_compute_system_values_options options = {0};
