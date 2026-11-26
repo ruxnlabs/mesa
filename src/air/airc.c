@@ -31,6 +31,9 @@
  *   --triangle-merge   a fragment function: KosmicKrisp's pass that keeps
  *                      Metal from merging triangles, run on the lowered NIR
  *                      as the driver runs it, for a test of the pass
+ *   --scalar           every operation made one of single values, as
+ *                      KosmicKrisp's msl_optimize_nir leaves them, for a
+ *                      test of what that costs on the GPU
  *   --images-by-handle every storage image is reached by its handle in
  *                      memory, as KosmicKrisp reaches it: the push constants
  *                      are one 64-bit address of a table, and binding B's
@@ -187,6 +190,7 @@ main(int argc, char **argv)
    struct air_slot slots[AIR_MAX_BINDINGS];
    struct air_shader_info wrapped = {0};
    bool print_nir = false, triangle_merge = false, by_handle = false;
+   bool scalar = false;
 
    options.slots = slots;
    for (int i = 1; i < argc; i++) {
@@ -232,6 +236,8 @@ main(int argc, char **argv)
          triangle_merge = true;
       } else if (!strcmp(a, "--images-by-handle")) {
          by_handle = true;
+      } else if (!strcmp(a, "--scalar")) {
+         scalar = true;
       } else if (!strcmp(a, "--flip-y")) {
          options.flip_y = true;
       } else if (!strcmp(a, "--nir")) {
@@ -302,6 +308,11 @@ main(int argc, char **argv)
    if (by_handle && !images_by_handle(nir))
       return 4;
    bool ok = air_lower_nir(nir, &options, &info, &error);
+   if (ok && scalar) {
+      NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
    if (ok && triangle_merge && nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, msl_disable_triangle_merge);
    if (print_nir)
