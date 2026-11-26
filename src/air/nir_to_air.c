@@ -1437,11 +1437,18 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
    case nir_op_f2f16:
    case nir_op_f2f16_rtne:
    case nir_op_f2f32:
+      /* As Apple's public compiler writes half(x) and float(h): a cast for
+       * one value, air.convert for a vector (probes/c3.metal). */
       src[0] = to_float(ctx, src[0]);
-      result = bit_size_of(src[0]) == bit_size
-                  ? src[0]
-                  : air_convert(ctx, src[0], 'f', 'f',
-                                float_type(ctx, bit_size));
+      if (bit_size_of(src[0]) == bit_size)
+         result = src[0];
+      else if (components_of(src[0]) == 1)
+         result = air_build_cast(&ctx->b,
+                                 bit_size < bit_size_of(src[0]) ? AIR_OP_FPTRUNC
+                                                                : AIR_OP_FPEXT,
+                                 src[0], float_type(ctx, bit_size));
+      else
+         result = air_convert(ctx, src[0], 'f', 'f', float_type(ctx, bit_size));
       break;
    case nir_op_i2i8:
    case nir_op_i2i16:
