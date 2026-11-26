@@ -961,34 +961,6 @@ lower_driver_things(nir_shader *nir)
    return progress || retyped;
 }
 
-static uint8_t
-vectorize_width(const nir_instr *instr, const void *data)
-{
-   if (instr->type != nir_instr_type_alu)
-      return 0;
-   const nir_alu_instr *alu = nir_instr_as_alu(instr);
-   if (alu->def.bit_size != 32 && alu->def.bit_size != 16)
-      return 0;
-   switch (alu->op) {
-   case nir_op_fadd:
-   case nir_op_fsub:
-   case nir_op_fmul:
-   case nir_op_ffma:
-   case nir_op_ffma_weak:
-   case nir_op_fneg:
-   case nir_op_fabs:
-   case nir_op_ffract:
-   case nir_op_ffloor:
-   case nir_op_fceil:
-   case nir_op_fmin:
-   case nir_op_fmax:
-   case nir_op_fsat:
-      return 4;
-   default:
-      return 0;
-   }
-}
-
 bool
 air_lower_nir(nir_shader *nir, const struct air_options *options,
               struct air_shader_info *info, char **error)
@@ -1154,11 +1126,6 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
             type_size_vec4, (nir_lower_io_options)0);
 
    optimize(nir);
-   if (options->vectorize) {
-      NIR_PASS(_, nir, nir_opt_vectorize, vectorize_width, NULL);
-      NIR_PASS(_, nir, nir_opt_copy_prop);
-      NIR_PASS(_, nir, nir_opt_dce);
-   }
    NIR_PASS(_, nir, nir_shader_alu_pass, lower_float_class,
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_opt_dce);
