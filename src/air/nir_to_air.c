@@ -206,6 +206,9 @@ struct air_ctx {
    /* Which argument a stage input, a system value or a binding is. */
    int input_arg[AIR_IO_SLOTS];
    struct air_io_slot inputs[AIR_IO_SLOTS];
+   /* A fragment function's colour attachment read, load_output, as an
+    * argument of its own: Metal's [[color(n)]]. -1 where none is read. */
+   int fetch_arg[8];
    int sysval_arg[AIR_NUM_SYSVALS];
    int binding_arg[AIR_MAX_BINDINGS];
 
@@ -1527,6 +1530,26 @@ emit_load_input(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 }
 
 static void
+emit_load_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
+{
+   unsigned location = nir_intrinsic_io_semantics(intr).location;
+   if (ctx->nir->info.stage != MESA_SHADER_FRAGMENT ||
+       location < FRAG_RESULT_DATA0 || location > FRAG_RESULT_DATA7 ||
+       !nir_src_is_const(intr->src[0]) || nir_src_as_uint(intr->src[0]) != 0 ||
+       ctx->fetch_arg[location - FRAG_RESULT_DATA0] < 0) {
+      fail(ctx, "an output read back that is no colour attachment");
+      return;
+   }
+   unsigned first = nir_intrinsic_component(intr);
+   uint8_t components[4];
+   for (unsigned i = 0; i < intr->def.num_components; i++)
+      components[i] = first + i;
+   ctx->defs[intr->def.index] =
+      swizzle(ctx, arg(ctx, ctx->fetch_arg[location - FRAG_RESULT_DATA0]),
+              components, intr->def.num_components);
+}
+
+static void
 emit_store_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 {
    if (!nir_src_is_const(intr->src[1])) {
@@ -2258,6 +2281,9 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       break;
    case nir_intrinsic_store_output:
       emit_store_output(ctx, intr);
+      break;
+   case nir_intrinsic_load_output:
+      emit_load_output(ctx, intr);
       break;
    case nir_intrinsic_load_ubo:
    case nir_intrinsic_load_ssbo:
@@ -3203,6 +3229,59 @@ add_arg(struct air_ctx *ctx, struct air_type *type, struct md_list *md)
    return index;
 }
 
+/*
+ * A colour attachment read in a fragment function, load_output, as
+ * KosmicKrisp's blending in the shader (nir_lower_blend) and Zink's
+ * framebuffer fetch make it: an argument of four components of the
+ * attachment's kind, which Apple's public compiler writes for Metal's
+ * `float4 have [[color(0)]]` as
+ *
+ *   !{i32 ARG, !"air.render_target", i32 N, !"air.arg_type_name",
+ *     !"float4", !"air.arg_name", !"have"}
+ *
+ * (tools/pvg-shader/probes/t4.metal, t4_fetch).
+ */
+static void
+add_fetch_inputs(struct air_ctx *ctx)
+{
+   nir_alu_type base[8] = {0};
+   unsigned bits[8] = {0};
+
+   for (unsigned i = 0; i < 8; i++)
+      ctx->fetch_arg[i] = -1;
+   nir_foreach_function_impl(impl, ctx->nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_output)
+               continue;
+            unsigned location = nir_intrinsic_io_semantics(intr).location;
+            if (location < FRAG_RESULT_DATA0 || location > FRAG_RESULT_DATA7)
+               continue;
+            unsigned n = location - FRAG_RESULT_DATA0;
+            base[n] = nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
+            if (!base[n])
+               base[n] = nir_type_float;
+            bits[n] = intr->def.bit_size;
+         }
+      }
+   }
+   for (unsigned n = 0; n < 8; n++) {
+      if (!bits[n])
+         continue;
+      struct md_list md = {.count = 1};
+      char type_name[16], name[16];
+      air_type_name(type_name, sizeof(type_name), base[n], bits[n], 4);
+      snprintf(name, sizeof(name), "color_%u", n);
+      md_add_string(ctx, &md, "air.render_target");
+      md_add_i32(ctx, &md, n);
+      md_add_type_and_name(ctx, &md, type_name, name);
+      ctx->fetch_arg[n] = add_arg(ctx, type_for(ctx, base[n], bits[n], 4), &md);
+   }
+}
+
 static void
 add_stage_inputs(struct air_ctx *ctx)
 {
@@ -3270,6 +3349,8 @@ add_stage_inputs(struct air_ctx *ctx)
          type_for(ctx, slot->base_type, slot->bit_size, slot->components),
          &md);
    }
+   if (fragment)
+      add_fetch_inputs(ctx);
 }
 
 /* Which of the function's extra arguments an intrinsic reads. */

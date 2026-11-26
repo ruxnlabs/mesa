@@ -31,6 +31,11 @@
  *   --triangle-merge   a fragment function: KosmicKrisp's pass that keeps
  *                      Metal from merging triangles, run on the lowered NIR
  *                      as the driver runs it, for a test of the pass
+ *   --blend            a fragment function blends its first colour output
+ *                      itself, source alpha and one minus it, as
+ *                      KosmicKrisp's nir_lower_blend has it do: the
+ *                      attachment is read by load_output. For a test of
+ *                      that read against Metal's own blending
  *   --scalar           every operation made one of single values, as
  *                      KosmicKrisp's msl_optimize_nir leaves them, for a
  *                      test of what that costs on the GPU
@@ -50,6 +55,7 @@
 #include "nir_to_msl.h"
 
 #include "nir_builder.h"
+#include "nir_lower_blend.h"
 
 static int
 write_file(const char *path, const void *data, size_t size)
@@ -190,7 +196,7 @@ main(int argc, char **argv)
    struct air_slot slots[AIR_MAX_BINDINGS];
    struct air_shader_info wrapped = {0};
    bool print_nir = false, triangle_merge = false, by_handle = false;
-   bool scalar = false;
+   bool scalar = false, blend = false;
 
    options.slots = slots;
    for (int i = 1; i < argc; i++) {
@@ -238,6 +244,8 @@ main(int argc, char **argv)
          by_handle = true;
       } else if (!strcmp(a, "--scalar")) {
          scalar = true;
+      } else if (!strcmp(a, "--blend")) {
+         blend = true;
       } else if (!strcmp(a, "--flip-y")) {
          options.flip_y = true;
       } else if (!strcmp(a, "--nir")) {
@@ -308,6 +316,21 @@ main(int argc, char **argv)
    if (by_handle && !images_by_handle(nir))
       return 4;
    bool ok = air_lower_nir(nir, &options, &info, &error);
+   if (ok && blend && nir->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_lower_blend_options opts = {0};
+      for (unsigned i = 0; i < 8; i++)
+         opts.rt[i].format = PIPE_FORMAT_NONE;
+      opts.rt[0] = (nir_lower_blend_rt){
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .rgb = {PIPE_BLEND_ADD, PIPE_BLENDFACTOR_SRC_ALPHA,
+                 PIPE_BLENDFACTOR_INV_SRC_ALPHA},
+         .alpha = {PIPE_BLEND_ADD, PIPE_BLENDFACTOR_SRC_ALPHA,
+                   PIPE_BLENDFACTOR_INV_SRC_ALPHA},
+         .colormask = 0xf,
+      };
+      NIR_PASS(_, nir, nir_lower_blend, &opts);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
    if (ok && scalar) {
       NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
       NIR_PASS(_, nir, nir_opt_copy_prop);
