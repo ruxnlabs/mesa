@@ -81,6 +81,16 @@ kk_is_surface_form(VkFormat format, VkImageType type, uint32_t levels,
                      VK_IMAGE_CREATE_DISJOINT_BIT));
 }
 
+/* The rows of a surface the bridge makes for an image this wide: the surface
+ * is made as wide as the next multiple of four pixels, since Metal takes an
+ * IOSurface's texture only with rows a multiple of 16 bytes apart (the
+ * helper: "Invalid row byte alignment (3e8) vs (10)" for 250 pixels). */
+uint32_t
+kk_surface_pitch(uint32_t width)
+{
+   return align(width, 4) * 4;
+}
+
 /* A surface's texture is made with ShaderRead and RenderTarget only, in
  * its own format; Zink asks for a mutable format with every image it
  * shares, and a view of another format over a surface is refused by the
@@ -707,7 +717,7 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
             mod_explicit->drmFormatModifierPlaneCount == 1 &&
             mod_explicit->pPlaneLayouts[0].offset == 0 &&
             mod_explicit->pPlaneLayouts[0].rowPitch ==
-               (VkDeviceSize)pCreateInfo->extent.width * 4;
+               (VkDeviceSize)kk_surface_pitch(pCreateInfo->extent.width);
       }
       if (!linear || !surface_form)
          return vk_errorf(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
@@ -765,7 +775,7 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
        * kernel driver makes them. */
       struct kk_image_layout *layout = &image->planes[0].layout;
       layout->linear = false;
-      layout->linear_stride_B = image->vk.extent.width * 4;
+      layout->linear_stride_B = kk_surface_pitch(image->vk.extent.width);
       layout->layer_stride_B =
          (uint64_t)layout->linear_stride_B * image->vk.extent.height;
       layout->size_B = layout->layer_stride_B;

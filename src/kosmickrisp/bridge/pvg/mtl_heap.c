@@ -479,9 +479,12 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
    struct pvg_device *dev = h->dev;
    uint8_t description[PVG_WIRE_MOST_DESCRIPTION];
 
+   /* The surface may be wider than the image, up to the next multiple of
+    * four pixels, for its rows to lie 16 bytes apart. */
    if (layout->type != MTL_TEXTURE_TYPE_2D || layout->layers != 1 ||
        layout->levels != 1 || layout->sample_count_sa != 1 ||
-       layout->depth_px != 1 || layout->width_px != h->width ||
+       layout->depth_px != 1 || layout->width_px > h->width ||
+       align(layout->width_px, 4) != h->width ||
        layout->height_px != h->height || offset != 0 ||
        layout->format.mtl != PVG_SURFACE_FORMAT) {
       pvg_warn_once("a surface's texture is one level of %ux%u in BGRA8 "
@@ -690,10 +693,12 @@ mtl_device_copy_surface_shadows(mtl_device *device,
       mtl_new_compute_command_encoder(command_buffer);
    for (uint32_t i = 0; i < count; i++) {
       struct pvg_texture *t = copies[i];
+      /* The copy is the image's size, which may be narrower. */
       mtl_copy_from_texture_to_texture(
          encoder, t, 0, 0, (struct mtl_origin){0, 0, 0},
-         (struct mtl_size){t->desc.width, t->desc.height, 1}, t->shadow, 0, 0,
-         (struct mtl_origin){0, 0, 0});
+         (struct mtl_size){MIN2(t->desc.width, t->shadow->desc.width),
+                           MIN2(t->desc.height, t->shadow->desc.height), 1},
+         t->shadow, 0, 0, (struct mtl_origin){0, 0, 0});
    }
    mtl_end_encoding(encoder);
    mtl_release(encoder);

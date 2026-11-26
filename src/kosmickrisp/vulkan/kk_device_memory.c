@@ -115,8 +115,11 @@ kk_import_dma_buf(struct kk_device *dev, int fd, struct kk_image *image,
    if (heap == NULL)
       return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                        "the dma-buf is not one of this device");
+   /* The surface may be wider than the image, to the pitch the image says. */
    if (surface && image && (!image->scanout ||
-                            image->vk.extent.width != width ||
+                            image->vk.extent.width > width ||
+                            kk_surface_pitch(image->vk.extent.width) !=
+                               width * 4 ||
                             image->vk.extent.height != height)) {
       mtl_release(heap);
       return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
@@ -164,7 +167,10 @@ kk_alloc_surface_bo(struct kk_device *dev, struct kk_image *image,
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "a scanout image is one plane, level and layer");
 
-   mtl_heap *heap = mtl_new_heap_surface(dev->mtl_handle, width, height,
+   /* As wide as kk_surface_pitch says; the texture over it is the whole
+    * surface, and the image uses its left part. */
+   mtl_heap *heap = mtl_new_heap_surface(dev->mtl_handle,
+                                         kk_surface_pitch(width) / 4, height,
                                          &pitch_B);
    if (heap == NULL)
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
