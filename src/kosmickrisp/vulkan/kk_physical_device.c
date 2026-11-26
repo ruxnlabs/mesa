@@ -29,8 +29,10 @@
 #include "vk_drm_syncobj.h"
 #include "vk_shader_module.h"
 
-#if KK_PVG && defined(VK_USE_PLATFORM_DISPLAY_KHR)
+#if KK_PVG
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #endif
@@ -64,6 +66,11 @@ kk_get_device_extensions(const struct kk_instance *instance,
       /* Swapchain images go to the display as dma-bufs. */
       .KHR_external_memory_fd = true,
       .EXT_external_memory_dma_buf = true,
+      /* Zink finds the device of a DRM file by its numbers, and offers
+       * dma-bufs only with the foreign queue family; barriers here do not
+       * look at queue families. */
+      .EXT_physical_device_drm = true,
+      .EXT_queue_family_foreign = true,
 #endif
       .KHR_external_semaphore = true,
       .KHR_get_memory_requirements2 = true,
@@ -1204,6 +1211,34 @@ kk_open_pvg_card(void)
 }
 #endif
 
+#if KK_PVG
+/* VK_EXT_physical_device_drm: the numbers of the render node the bridge
+ * draws through, and of the card node of the same device. */
+static void
+kk_get_drm_properties(struct kk_physical_device *pdev,
+                      struct vk_properties *properties)
+{
+   int fd = mtl_device_get_drm_fd(pdev->mtl_dev_handle);
+   struct stat st;
+   if (fd < 0 || fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode))
+      return;
+   properties->drmHasRender = true;
+   properties->drmRenderMajor = major(st.st_rdev);
+   properties->drmRenderMinor = minor(st.st_rdev);
+
+   drmDevicePtr device = NULL;
+   if (drmGetDevice2(fd, 0, &device) != 0)
+      return;
+   if ((device->available_nodes & (1 << DRM_NODE_PRIMARY)) &&
+       stat(device->nodes[DRM_NODE_PRIMARY], &st) == 0 && S_ISCHR(st.st_mode)) {
+      properties->drmHasPrimary = true;
+      properties->drmPrimaryMajor = major(st.st_rdev);
+      properties->drmPrimaryMinor = minor(st.st_rdev);
+   }
+   drmFreeDevice(&device);
+}
+#endif
+
 VkResult
 kk_enumerate_physical_devices(struct vk_instance *_instance)
 {
@@ -1244,6 +1279,9 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    kk_get_device_properties(pdev, instance, &supported_extensions, &properties);
 
    properties.drmHasRender = false;
+#if KK_PVG
+   kk_get_drm_properties(pdev, &properties);
+#endif
 
    result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                     &supported_extensions, &supported_features,

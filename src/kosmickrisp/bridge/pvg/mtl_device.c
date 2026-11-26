@@ -353,6 +353,13 @@ pvg_device_heap_at(struct pvg_device *dev, uint64_t address, uint64_t *offset)
    return found;
 }
 
+int
+mtl_device_get_drm_fd(mtl_device *device)
+{
+   struct pvg_device *dev = device;
+   return dev ? dev->fd : -1;
+}
+
 /* Device creation */
 
 static uint64_t
