@@ -556,6 +556,16 @@ kk_GetPhysicalDeviceImageFormatProperties2(
 #if KK_PVG
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+         /* What another file takes is a surface: BGRA8 in 2D. An image
+          * of another format would go out as memory laid out for the GPU,
+          * and a client that picked one (es2gears took a 10-bit config)
+          * got no dma-buf. */
+         if (!kk_is_surface_form(pImageFormatInfo->format,
+                                 pImageFormatInfo->type, 1, 1,
+                                 VK_SAMPLE_COUNT_1_BIT,
+                                 pImageFormatInfo->flags))
+            return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                             "a dma-buf is a surface of BGRA8 in 2D");
          ext_mem_props = &kk_dma_buf_mem_props;
          break;
 #endif
