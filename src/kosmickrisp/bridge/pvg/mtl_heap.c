@@ -692,7 +692,7 @@ mtl_new_texture_view_with(mtl_texture *texture,
    while (base->parent)
       base = base->parent;
    struct pvg_device *dev = base->dev;
-   uint32_t format = format;
+   uint32_t format = layout->format.mtl;
    /* Of a Depth32Float_Stencil8 made as two textures: the stencil's view is
     * of the second, in Stencil8, the depth's of the first. */
    if (base->stencil) {
