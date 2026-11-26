@@ -807,6 +807,14 @@ mtl_new_texture_view_with(mtl_texture *texture,
          view->resource_id = base->resource_id;
          return view;
       }
+      /* Another file's surface is read through its copy, and a view of
+       * kind 8 over a kind 2 is written: Zink makes one with alpha one for
+       * a client's XRGB buffer. */
+      if (base->shadow) {
+         mtl_release(view->parent);
+         free(view);
+         return mtl_new_texture_view_with(base->shadow, layout, swizzle);
+      }
       pvg_warn_once("a view of part of a surface's texture is not written");
       mtl_release(view->parent);
       free(view);
