@@ -112,6 +112,23 @@ kk_get_blit_queue(VkDevice device)
    return &dev->queue.vk;
 }
 
+#if KK_PVG
+static PFN_vkGetPhysicalDeviceFormatProperties kk_wsi_format_properties_next;
+
+/* What the window system may make a swapchain image of: a surface, which is
+ * BGRA8 unorm alone. Wayland's lists every format the compositor takes that
+ * can be rendered to, and vkcube took the first, RGBA16F, which the bridge
+ * cannot give the compositor. */
+static VKAPI_ATTR void VKAPI_CALL
+kk_wsi_format_properties(VkPhysicalDevice physicalDevice, VkFormat format,
+                         VkFormatProperties *props)
+{
+   kk_wsi_format_properties_next(physicalDevice, format, props);
+   if (format != VK_FORMAT_B8G8R8A8_UNORM)
+      props->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+}
+#endif
+
 VkResult
 kk_init_wsi(struct kk_physical_device *pdev)
 {
@@ -131,6 +148,16 @@ kk_init_wsi(struct kk_physical_device *pdev)
                       &wsi_options);
    if (result != VK_SUCCESS)
       return result;
+
+#if KK_PVG
+   kk_wsi_format_properties_next = wsi->GetPhysicalDeviceFormatProperties;
+   wsi->GetPhysicalDeviceFormatProperties = kk_wsi_format_properties;
+   /* Swapchain images of the LINEAR modifier, which are surfaces, and which
+    * a compositor takes in as LINEAR; with no modifier they went out as
+    * DRM_FORMAT_MOD_INVALID, which Zink in weston takes in as linear tiling,
+    * which there is none of. */
+   wsi->supports_modifiers = true;
+#endif
 
    /* With the bridge of the Linux guest, a semaphore exported as SYNC_FD
     * is a sync_file of the kernel driver (kk_sync_file_type), so Mesa's
