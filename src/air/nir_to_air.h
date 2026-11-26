@@ -174,6 +174,13 @@ struct air_options {
     * goes to the function's own memory, an alloca, in place of a choice
     * among its elements. 0 leaves every such array to the choice. */
    uint32_t scratch_threshold;
+
+   /* Float arithmetic that a driver's NIR left one value at a time is made
+    * vectors of up to four again. KosmicKrisp scalarizes everything for its
+    * Metal source; in an order of its passes that Metal's compiler makes
+    * slower code of (tools/pvg-shader/kkfill.m), where the vector form of
+    * the same shader is as fast as the best scalar order. */
+   bool vectorize;
 };
 
 /* The NIR options the back end wants spirv_to_nir and the passes to see. */

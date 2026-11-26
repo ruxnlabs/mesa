@@ -36,6 +36,10 @@
  *                      KosmicKrisp's nir_lower_blend has it do: the
  *                      attachment is read by load_output. For a test of
  *                      that read against Metal's own blending
+ *   --vectorize        air_options.vectorize: float arithmetic of single
+ *                      values made vectors again, as KosmicKrisp asks
+ *   --scalar-early     the same before the lowering's optimizations, as
+ *                      KosmicKrisp's msl_preprocess_nir has it
  *   --scalar           every operation made one of single values, as
  *                      KosmicKrisp's msl_optimize_nir leaves them, for a
  *                      test of what that costs on the GPU
@@ -196,7 +200,7 @@ main(int argc, char **argv)
    struct air_slot slots[AIR_MAX_BINDINGS];
    struct air_shader_info wrapped = {0};
    bool print_nir = false, triangle_merge = false, by_handle = false;
-   bool scalar = false, blend = false;
+   bool scalar = false, blend = false, scalar_early = false;
 
    options.slots = slots;
    for (int i = 1; i < argc; i++) {
@@ -244,6 +248,10 @@ main(int argc, char **argv)
          by_handle = true;
       } else if (!strcmp(a, "--scalar")) {
          scalar = true;
+      } else if (!strcmp(a, "--scalar-early")) {
+         scalar_early = true;
+      } else if (!strcmp(a, "--vectorize")) {
+         options.vectorize = true;
       } else if (!strcmp(a, "--blend")) {
          blend = true;
       } else if (!strcmp(a, "--flip-y")) {
@@ -315,6 +323,12 @@ main(int argc, char **argv)
 
    if (by_handle && !images_by_handle(nir))
       return 4;
+   /* --scalar-early: scalar from the start, as KosmicKrisp's
+    * msl_preprocess_nir leaves its NIR before the optimizations run. */
+   if (scalar_early) {
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+   }
    bool ok = air_lower_nir(nir, &options, &info, &error);
    if (ok && blend && nir->info.stage == MESA_SHADER_FRAGMENT) {
       nir_lower_blend_options opts = {0};
