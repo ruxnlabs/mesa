@@ -142,7 +142,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_ycbcr_2plane_444_formats = !KK_PVG,
 
       /* Vulkan 1.4 */
-      .KHR_dynamic_rendering_local_read = true,
+      /* Reads of attachments in a shader are reads of 2D arrays, which the
+       * pvg bridge does not write yet. */
+      .KHR_dynamic_rendering_local_read = !KK_PVG,
       .KHR_global_priority = true,
       .KHR_line_rasterization = true,
       .KHR_index_type_uint8 = true,
@@ -370,7 +372,7 @@ kk_get_device_features(
 
       /* Vulkan 1.4 */
       .bresenhamLines = true,
-      .dynamicRenderingLocalRead = true,
+      .dynamicRenderingLocalRead = !KK_PVG,
       .globalPriorityQuery = true,
       .hostImageCopy = !KK_PVG,
       .indexTypeUint8 = true,
