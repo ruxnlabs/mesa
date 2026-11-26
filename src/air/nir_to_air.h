@@ -36,6 +36,7 @@ enum air_binding_kind {
 };
 
 #define AIR_MAX_MEMBERS 24
+#define AIR_BUFFER_SIZES_SLOT 25
 
 /* One member of a buffer's block, for a caller that wants to fill or to
  * print one: where it lies and what it is. A struct's members are listed
@@ -75,6 +76,11 @@ struct air_binding {
    /* A buffer that holds Vulkan's push constants. It has no set and no
     * binding: the caller binds a buffer with the constants in it. */
    bool push_constants;
+   /* A buffer of the byte lengths of the storage buffers, a 32-bit word
+    * for each buffer slot, at AIR_BUFFER_SIZES_SLOT: where a shader asks
+    * for a buffer's length. It is SPIRV-Cross's spvBufferSizeConstants,
+    * at the slot SPIRV-Cross gives it. */
+   bool buffer_sizes;
    /* A texture: its type as Metal's source would name it. */
    char type_name[48];
    char name[48];

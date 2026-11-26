@@ -59,4 +59,6 @@ Vertex, fragment and compute functions. Branches and loops, integers and floats 
 
 Without a driver, as `airc` runs: a subpass input is read as a texture at the fragment's place, as SPIRV-Cross makes it for a Mac, and the view's index is 0 (KosmicKrisp lowers both itself).
 
-Not there: arrays of buffers, arrays of textures with no length, a storage buffer's length, cull distances, multiview, sample shading by `interpolateAt` and barycentric coordinates at a sample by its number or at an offset, which Metal has no argument for, tessellation and geometry stages.
+A storage buffer's length is read from a buffer of lengths, a 32-bit word for each buffer slot, at buffer slot 25 (`buffer_sizes` in the JSON): SPIRV-Cross's `spvBufferSizeConstants`, where SPIRV-Cross puts it. KosmicKrisp lowers lengths itself.
+
+Not there: arrays of buffers, arrays of textures with no length, cull distances, multiview, sample shading by `interpolateAt` and barycentric coordinates at a sample by its number or at an offset, which Metal has no argument for, tessellation and geometry stages.

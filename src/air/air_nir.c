@@ -152,6 +152,8 @@ air_gather_io(nir_shader *nir, nir_variable_mode mode,
 struct lower_state {
    struct air_shader_info *info;
    char *error;
+   /* A storage buffer's length is asked for. */
+   bool wants_sizes;
 };
 
 static void
@@ -449,7 +451,8 @@ gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       fail(state, "the samples of a storage image");
       return false;
    case nir_intrinsic_get_ssbo_size:
-      fail(state, "a storage buffer whose length is asked for");
+   case nir_intrinsic_deref_buffer_array_length:
+      state->wants_sizes = true;
       return false;
    default:
       return false;
@@ -484,6 +487,11 @@ assign_slots(struct lower_state *state, const struct air_options *options)
    for (unsigned i = 0; i < info->num_bindings; i++) {
       struct air_binding *b = &info->bindings[i];
       b->slot = UINT32_MAX;
+      if (b->buffer_sizes) {
+         b->slot = AIR_BUFFER_SIZES_SLOT;
+         taken[b->kind][b->slot / 64] |= BITFIELD64_BIT(b->slot % 64);
+         continue;
+      }
       for (unsigned j = 0; j < options->num_slots; j++) {
          const struct air_slot *s = &options->slots[j];
          if (s->kind == b->kind && s->set == b->set &&
@@ -593,6 +601,36 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    b->cursor = nir_before_instr(&intr->instr);
    /* The address of a block: its entry, and an offset of nothing. */
    nir_def_replace(&intr->def, nir_imm_ivec2(b, entry, 0));
+   return true;
+}
+
+/* A storage buffer's length, get_ssbo_size, which nir_lower_explicit_io
+ * makes of SPIR-V's OpArrayLength: the buffer's entry is the first word
+ * of its address, which the descriptor's lowering made an immediate, and
+ * its length is word SLOT of the buffer of lengths. */
+static bool
+lower_buffer_length(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct lower_state *state = data;
+   if (intr->intrinsic != nir_intrinsic_get_ssbo_size)
+      return false;
+   int sizes = -1;
+   for (unsigned i = 0; i < state->info->num_bindings; i++) {
+      if (state->info->bindings[i].buffer_sizes)
+         sizes = i;
+   }
+   nir_scalar address = nir_scalar_resolved(intr->src[0].ssa, 0);
+   if (sizes < 0 || !nir_scalar_is_const(address)) {
+      fail(state, "a length of a storage buffer chosen by a variable");
+      return false;
+   }
+   unsigned slot = state->info->bindings[nir_scalar_as_uint(address)].slot;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *length =
+      nir_load_ubo(b, 1, 32, nir_imm_int(b, sizes), nir_imm_int(b, 4 * slot),
+                   .align_mul = 4, .align_offset = 0, .range_base = 0,
+                   .range = ~0);
+   nir_def_replace(&intr->def, length);
    return true;
 }
 
@@ -1021,6 +1059,20 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
       snprintf(entry->name, sizeof(entry->name), "%s",
                var->name ? var->name : "push_constants");
    }
+   if (state.wants_sizes) {
+      struct air_binding *entry =
+         add_binding(&state, AIR_BINDING_BUFFER, UINT32_MAX, UINT32_MAX - 1);
+      if (entry) {
+         entry->buffer_sizes = true;
+         entry->size = 4 * 31;
+         entry->members[0] = (struct air_member){
+            .base_type = nir_type_uint, .bit_size = 32, .columns = 1,
+            .rows = 1, .count = 31, .stride = 4};
+         entry->num_members = 1;
+         snprintf(entry->type_name, sizeof(entry->type_name), "uint");
+         snprintf(entry->name, sizeof(entry->name), "buffer_sizes");
+      }
+   }
    if (!state.error)
       assign_slots(&state, options);
    if (state.error) {
@@ -1034,6 +1086,15 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
             nir_address_format_32bit_index_offset);
+   if (state.wants_sizes) {
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_buffer_length,
+               nir_metadata_control_flow, &state);
+      if (state.error) {
+         *error = state.error;
+         return false;
+      }
+   }
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
    /* Memory a thread group shares: one array of bytes, with offsets. */
@@ -1114,7 +1175,7 @@ air_shader_info_json(const struct air_shader_info *info)
    for (unsigned i = 0; i < info->num_bindings; i++) {
       const struct air_binding *b = &info->bindings[i];
       fprintf(f, "%s\n  {\"kind\": \"%s\", ", i ? "," : "", kinds[b->kind]);
-      if (!b->push_constants)
+      if (!b->push_constants && !b->buffer_sizes)
          fprintf(f, "\"set\": %u, \"binding\": %u, ", b->set, b->binding);
       fprintf(f, "\"slot\": %u, \"name\": \"%s\", \"type\": \"%s\"", b->slot,
               b->name, b->type_name);
@@ -1123,7 +1184,9 @@ air_shader_info_json(const struct air_shader_info *info)
       if (b->kind == AIR_BINDING_BUFFER) {
          fprintf(f, ", \"size\": %u, \"written\": %s%s", b->size,
                  b->written ? "true" : "false",
-                 b->push_constants ? ", \"push_constants\": true" : "");
+                 b->push_constants ? ", \"push_constants\": true"
+                 : b->buffer_sizes ? ", \"buffer_sizes\": true"
+                                   : "");
          fprintf(f, ",\n   \"members\": [");
          for (unsigned m = 0; m < b->num_members; m++) {
             const struct air_member *member = &b->members[m];
