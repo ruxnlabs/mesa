@@ -150,8 +150,10 @@ pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zin
       ddev->base.driver_name = strdup("radeonsi");
    }
 
-   /* powervr has no Gallium driver and relies on Zink */
-   if (strcmp(ddev->base.driver_name, "powervr") == 0) {
+   /* powervr has no Gallium driver and relies on Zink, and so does pvg,
+    * Apple's paravirtualized GPU in a Linux guest, on KosmicKrisp. */
+   if (strcmp(ddev->base.driver_name, "powervr") == 0 ||
+       strcmp(ddev->base.driver_name, "pvg") == 0) {
       FREE(ddev->base.driver_name);
       ddev->base.driver_name = strdup("zink");
    }
