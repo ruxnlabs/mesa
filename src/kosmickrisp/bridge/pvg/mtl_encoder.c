@@ -39,6 +39,8 @@ enum render_op_kind {
    OP_DRAW_INDIRECT,
    OP_DRAW_INDEXED_INDIRECT,
    OP_VISIBILITY,
+   OP_DEPTH_BIAS,
+   OP_DEPTH_CLIP_MODE,
 };
 
 struct render_op {
@@ -52,6 +54,7 @@ struct render_op {
       double viewport[6];
       uint64_t scissor[4];
       uint32_t value[2];
+      float bias[3];
       struct {
          uint32_t primitive;
          uint64_t start, count, instances;
@@ -315,6 +318,12 @@ write_render(struct pvg_render_encoder *render)
       case OP_VISIBILITY:
          pvg_wire_set_visibility_result_mode(wire, op->visibility.mode,
                                              op->visibility.offset);
+         break;
+      case OP_DEPTH_BIAS:
+         pvg_wire_set_depth_bias(wire, op->bias[0], op->bias[1], op->bias[2]);
+         break;
+      case OP_DEPTH_CLIP_MODE:
+         pvg_wire_set_depth_clip_mode(wire, op->value[0]);
          break;
       }
    }
@@ -747,20 +756,24 @@ mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
              });
 }
 
+/* Render 108 and 109, as tools/pvg-wire writes them; the helper draws with
+ * them what Metal draws (captures/pvg-desktop/X, "render 108, 109 and 124"). */
 void
 mtl_set_depth_bias(mtl_render_encoder *encoder, float depth_bias,
                    float slope_scale, float clamp)
 {
-   if (depth_bias != 0.0f || slope_scale != 0.0f)
-      pvg_warn_once("a depth bias is not written yet");
+   add_op(encoder, (struct render_op){
+                      .kind = OP_DEPTH_BIAS,
+                      .bias = {depth_bias, slope_scale, clamp},
+                   });
 }
 
 void
 mtl_set_depth_clip_mode(mtl_render_encoder *encoder,
                         enum mtl_depth_clip_mode mode)
 {
-   if (mode != MTL_DEPTH_CLIP_MODE_CLIP)
-      pvg_warn_once("depth clamping is not written yet");
+   add_op(encoder,
+          (struct render_op){.kind = OP_DEPTH_CLIP_MODE, .value = {mode}});
 }
 
 void

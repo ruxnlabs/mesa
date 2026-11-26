@@ -521,6 +521,17 @@ kk_GetPhysicalDeviceImageFormatProperties2(
        (all_usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
+#if KK_PVG
+   /* A 2D view of a 3D image is made over a second texture on the same
+    * memory (kk_image_plane_bind). With the pvg bridge a texture's content
+    * is the host's, and two textures over the same pages are two contents. */
+   if (pImageFormatInfo->type == VK_IMAGE_TYPE_3D &&
+       (pImageFormatInfo->flags &
+        (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+         VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT)))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+#endif
+
    pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){
       .maxExtent = maxExtent,
       .maxMipLevels = maxMipLevels,

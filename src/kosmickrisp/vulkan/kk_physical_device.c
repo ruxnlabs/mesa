@@ -194,7 +194,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_external_memory_metal = true,
       .EXT_external_memory_host = true,
       .EXT_hdr_metadata = true,
-      .EXT_image_2d_view_of_3d = true,
+      /* A 2D view of a 3D image is a second texture on its memory, which the
+       * pvg bridge cannot alias (kk_image.c). */
+      .EXT_image_2d_view_of_3d = !KK_PVG,
       .EXT_image_view_min_lod = pdev->info.gpu_apple_family >= 11 ||
                                 KK_EXPERIMENTAL(IMAGE_VIEW_MIN_LOD),
       .EXT_load_store_op_none = true,

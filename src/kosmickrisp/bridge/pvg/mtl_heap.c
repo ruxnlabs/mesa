@@ -264,9 +264,15 @@ texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc
    desc->array_length = layout->layers;
    desc->usage = layout->usage;
    desc->gpu_optimized = layout->optimized_layout;
-   /* The library writes 2D textures of one sample and one slice. */
-   return layout->type == MTL_TEXTURE_TYPE_2D && layout->layers == 1 &&
-          layout->depth_px == 1 && layout->sample_count_sa == 1 &&
+   /* What tools/pvg-wire writes and the helper was seen to take: 2D
+    * textures, 2D arrays and 3D textures, with levels, of one sample. The
+    * types KosmicKrisp makes; its cubes are views of 2D arrays. */
+   bool type = (layout->type == MTL_TEXTURE_TYPE_2D && layout->layers == 1 &&
+                layout->depth_px == 1) ||
+               (layout->type == MTL_TEXTURE_TYPE_2D_ARRAY &&
+                layout->depth_px == 1) ||
+               (layout->type == MTL_TEXTURE_TYPE_3D && layout->layers == 1);
+   return type && layout->sample_count_sa == 1 &&
           !util_format_is_compressed(layout->format.pipe) &&
           util_format_get_num_planes(layout->format.pipe) == 1;
 }
@@ -279,8 +285,15 @@ mtl_heap_texture_size_and_align_with_descriptor(mtl_device *device,
 {
    struct pvg_wire_texture desc;
    texture_desc(layout, &desc);
-   uint64_t bytes = pvg_wire_texture_bytes(
-      &desc, util_format_get_blocksize(layout->format.pipe));
+   uint32_t bpp = util_format_get_blocksize(layout->format.pipe);
+   uint64_t bytes = pvg_wire_texture_bytes(&desc, bpp);
+   /* KosmicKrisp takes an array's layer stride as the size of one layer
+    * asked alone, and holds that times the layers against the whole: room
+    * for each slice in whole pages, though the texture's slices lie a slice
+    * apart. */
+   if (desc.array_length > 1)
+      bytes = desc.array_length *
+              align64(pvg_wire_texture_slice_bytes(&desc, bpp), PVG_WIRE_PAGE);
    if (size_B)
       *size_B = align64(MAX2(bytes, 1), PVG_WIRE_PAGE);
    if (align_B)
@@ -402,8 +415,8 @@ mtl_new_texture_with_descriptor(mtl_heap *heap,
       return surface_texture(h, layout, offset);
 
    if (!texture_desc(layout, &desc)) {
-      pvg_warn_once("a texture that is not 2D of one slice and one sample "
-                    "is not written yet");
+      pvg_warn_once("a texture of type %u with %u samples is not written yet",
+                    layout->type, layout->sample_count_sa);
       return NULL;
    }
    uint32_t bpp = util_format_get_blocksize(layout->format.pipe);
@@ -558,6 +571,13 @@ mtl_new_texture_view_with(mtl_texture *texture,
                 (type == MTL_TEXTURE_TYPE_2D ||
                  type == MTL_TEXTURE_TYPE_2D_ARRAY) &&
                 identity;
+   /* A view of a 3D texture as all of it is that texture: no kind 8 of type
+    * 3D has been through the helper. */
+   bool whole_3d = type == MTL_TEXTURE_TYPE_3D &&
+                   base->desc.type == MTL_TEXTURE_TYPE_3D &&
+                   layout->format.mtl == base->desc.format &&
+                   layout->base_level == 0 &&
+                   layout->num_levels == base->desc.levels && identity;
 
    struct pvg_texture *view =
       pvg_object_new(sizeof(*view), PVG_TYPE_TEXTURE, texture_destroy);
@@ -569,6 +589,21 @@ mtl_new_texture_view_with(mtl_texture *texture,
    view->parent = mtl_retain(base);
    view->heap = NULL;
    view->render_id = whole ? base->id : 0;
+
+   if (whole_3d) {
+      view->id = base->id;
+      view->render_id = base->id;
+      return view;
+   }
+   if (type == MTL_TEXTURE_TYPE_3D || type == MTL_TEXTURE_TYPE_1D ||
+       type == MTL_TEXTURE_TYPE_1D_ARRAY) {
+      /* Kind 8 was held against the helper with types 2D, 2D array, cube and
+       * cube array (tools/pvg-wire's README). */
+      pvg_warn_once("a view of type %u is not written", type);
+      mtl_release(view->parent);
+      free(view);
+      return NULL;
+   }
 
    if (base->surface) {
       /* A view of kind 8 over kind 11 has not been through the helper. A

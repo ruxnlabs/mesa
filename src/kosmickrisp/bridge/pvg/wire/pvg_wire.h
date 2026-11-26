@@ -113,16 +113,23 @@ void pvg_wire_texture_init(struct pvg_wire_texture *texture);
 
 /*
  * How many bytes of the task's memory a texture's content takes, whole
- * pages: the levels one after the other, each row `width` pixels long.
+ * pages: its slices one after the other, an array's elements and a cube's
+ * six faces, each slice its levels one after the other, a level's rows
+ * `width` pixels long, a pixel's samples side by side, a 3D level's depth
+ * planes one after the other.
  */
 uint64_t pvg_wire_texture_bytes(const struct pvg_wire_texture *texture, uint32_t bytes_per_pixel);
+
+/* The bytes of one slice, all its levels: how far apart the slices lie. Not rounded to pages. */
+uint64_t pvg_wire_texture_slice_bytes(const struct pvg_wire_texture *texture, uint32_t bytes_per_pixel);
 
 /*
  * A texture, kind 2. Its content is the host's. The task's memory from page
  * `page` on is where it is loaded from at first use and written back to by
  * command 53 when a command buffer marked it as written; it has to be
  * pvg_wire_texture_bytes long. `number` is the object's number. Written for
- * textures that are not arrays, cubes or compressed.
+ * the types of texture README.md names as taken by the helper, not for
+ * compressed formats or two planes; 0 for others.
  */
 size_t pvg_wire_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_texture *texture,
                         uint32_t page, uint32_t bytes_per_pixel);
@@ -301,6 +308,15 @@ void pvg_wire_set_scissor(struct pvg_wire *wire, uint64_t x, uint64_t y, uint64_
 void pvg_wire_set_cull_mode(struct pvg_wire *wire, uint32_t mode);  /* MTLCullMode */
 void pvg_wire_set_front_facing(struct pvg_wire *wire, uint32_t winding); /* MTLWinding */
 void pvg_wire_set_blend_colour(struct pvg_wire *wire, float red, float green, float blue, float alpha);
+/*
+ * 108: a constant and a slope-scaled offset added to each fragment's depth,
+ * at most `clamp` (0 for no clamp), as Vulkan's depth bias.
+ */
+void pvg_wire_set_depth_bias(struct pvg_wire *wire, float bias, float slope_scale, float clamp);
+/* 109: MTLDepthClipMode; 1 clamps depth to the viewport's range in place of clipping it. */
+void pvg_wire_set_depth_clip_mode(struct pvg_wire *wire, uint32_t mode);
+/* 124: MTLTriangleFillMode; 1 draws a triangle's edges as lines. */
+void pvg_wire_set_triangle_fill_mode(struct pvg_wire *wire, uint32_t mode);
 /* The value a stencil test compares with, for front and back faces. */
 void pvg_wire_set_stencil_reference(struct pvg_wire *wire, uint32_t front, uint32_t back);
 
