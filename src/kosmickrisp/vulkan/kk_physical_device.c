@@ -211,9 +211,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_primitive_topology_list_restart = true,
       .EXT_provoking_vertex = true,
       .EXT_robustness2 = true,
-      /* With one sample count it has none to give. */
-      .EXT_sample_locations =
-         util_bitcount(pdev->info.supported_sample_counts) > 1,
+      /* The pvg bridge writes no sample positions: no field of render 26
+       * or command of the wire is known for them. */
+      .EXT_sample_locations = !KK_PVG,
       .EXT_shader_atomic_float = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
@@ -484,7 +484,7 @@ kk_get_device_features(
       .extendedDynamicState3DepthClipNegativeOneToOne = true,
       .extendedDynamicState3LineRasterizationMode = true,
       .extendedDynamicState3ProvokingVertexMode = true,
-      .extendedDynamicState3SampleLocationsEnable = true,
+      .extendedDynamicState3SampleLocationsEnable = !KK_PVG,
       .extendedDynamicState3TessellationDomainOrigin = true,
 
       /* EXT_image_2d_view_of_3d */
