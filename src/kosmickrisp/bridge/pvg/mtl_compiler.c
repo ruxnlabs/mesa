@@ -270,8 +270,11 @@ mtl_render_pipeline_descriptor_set_input_primitive_topology(
    mtl_render_pipeline_descriptor *descriptor,
    enum mtl_primitive_topology_class topology_class)
 {
-   /* Key 26 is in the notes and not in the library. Metal does without it
-    * for everything but layered rendering. */
+   /* Key 11 of the descriptor. Metal refuses a pipeline whose vertex
+    * function writes the render target's slice without it (N's finding,
+    * G10); held against the helper by tools/pvg-wire's scene topology. */
+   ((struct pvg_render_pipeline_descriptor *)descriptor)->wire.topology =
+      topology_class;
 }
 
 void
@@ -290,6 +293,9 @@ void
 mtl_render_pipeline_descriptor_set_depth_attachment_format(
    mtl_render_pipeline_descriptor *descriptor, enum mtl_pixel_format format)
 {
+   /* Depth32Float_Stencil8 is two textures here (mtl_heap.c). */
+   if (format == MTL_PIXEL_FORMAT_Z32_FLOAT_S8X24_UINT)
+      format = MTL_PIXEL_FORMAT_Z32_FLOAT;
    ((struct pvg_render_pipeline_descriptor *)descriptor)->wire.depth_format =
       format;
 }
@@ -298,6 +304,9 @@ void
 mtl_render_pipeline_descriptor_set_stencil_attachment_format(
    mtl_render_pipeline_descriptor *descriptor, enum mtl_pixel_format format)
 {
+   /* Depth32Float_Stencil8 is two textures here (mtl_heap.c). */
+   if (format == MTL_PIXEL_FORMAT_Z32_FLOAT_S8X24_UINT)
+      format = MTL_PIXEL_FORMAT_S8_UINT;
    ((struct pvg_render_pipeline_descriptor *)descriptor)->wire.stencil_format =
       format;
 }

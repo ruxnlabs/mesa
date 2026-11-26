@@ -41,6 +41,8 @@ enum render_op_kind {
    OP_VISIBILITY,
    OP_DEPTH_BIAS,
    OP_DEPTH_CLIP_MODE,
+   OP_VIEWPORTS,
+   OP_SCISSORS,
 };
 
 struct render_op {
@@ -55,6 +57,9 @@ struct render_op {
       uint64_t scissor[4];
       uint32_t value[2];
       float bias[3];
+      struct {
+         uint32_t offset, count; /* into the encoder's lists */
+      } list;
       struct {
          uint32_t primitive;
          uint64_t start, count, instances;
@@ -79,6 +84,7 @@ struct pvg_render_encoder {
    struct pvg_encoder e;
    struct pvg_render_pass pass; /* a copy, with its textures retained */
    struct util_dynarray ops;    /* struct render_op */
+   struct util_dynarray lists;  /* several viewports' or scissors' numbers */
 };
 
 struct pvg_compute_encoder {
@@ -204,6 +210,7 @@ encoder_destroy(struct pvg_object *object)
       }
       mtl_release(render->pass.visibility);
       util_dynarray_fini(&render->ops);
+      util_dynarray_fini(&render->lists);
    }
    mtl_release(encoder->table);
    mtl_release(encoder->cmd);
@@ -213,6 +220,17 @@ static uint32_t
 texture_id(struct pvg_texture *texture)
 {
    return texture ? texture->render_id : 0;
+}
+
+/* The texture that holds a Depth32Float_Stencil8's stencil (mtl_heap.c), or
+ * the texture itself. */
+static struct pvg_texture *
+stencil_plane(struct pvg_texture *texture)
+{
+   if (texture == NULL)
+      return NULL;
+   struct pvg_texture *base = texture->parent ? texture->parent : texture;
+   return base->stencil ? base->stencil : texture;
 }
 
 /* Writes a render encoder's segment, whole. */
@@ -244,13 +262,17 @@ write_render(struct pvg_render_encoder *render)
    pass.depth.resolve_texture =
       texture_id(render->pass.attachments[PVG_PASS_DEPTH].resolve);
    pass.stencil = render->pass.attachments[PVG_PASS_STENCIL].wire;
-   pass.stencil.texture =
-      texture_id(render->pass.attachments[PVG_PASS_STENCIL].texture);
-   pass.stencil.resolve_texture =
-      texture_id(render->pass.attachments[PVG_PASS_STENCIL].resolve);
+   pass.stencil.texture = texture_id(
+      stencil_plane(render->pass.attachments[PVG_PASS_STENCIL].texture));
+   pass.stencil.resolve_texture = texture_id(
+      stencil_plane(render->pass.attachments[PVG_PASS_STENCIL].resolve));
    for (unsigned i = PVG_PASS_DEPTH; i <= PVG_PASS_STENCIL; i++) {
       struct pvg_texture *t = render->pass.attachments[i].texture;
       struct pvg_texture *r = render->pass.attachments[i].resolve;
+      if (i == PVG_PASS_STENCIL) {
+         t = stencil_plane(t);
+         r = stencil_plane(r);
+      }
       if (t)
          pvg_command_buffer_written(cmd, t->parent ? t->parent->id : t->id);
       if (r)
@@ -335,6 +357,19 @@ write_render(struct pvg_render_encoder *render)
          break;
       case OP_DEPTH_CLIP_MODE:
          pvg_wire_set_depth_clip_mode(wire, op->value[0]);
+         break;
+      case OP_VIEWPORTS:
+         pvg_wire_set_viewports(
+            wire,
+            (const double(*)[6])((uint8_t *)render->lists.data + op->list.offset),
+            op->list.count);
+         break;
+      case OP_SCISSORS:
+         pvg_wire_set_scissors(
+            wire,
+            (const uint64_t(*)[4])((uint8_t *)render->lists.data +
+                                   op->list.offset),
+            op->list.count);
          break;
       }
    }
@@ -495,6 +530,15 @@ base_id(struct pvg_texture *texture)
    return texture->render_id;
 }
 
+/* The plane of a Depth32Float_Stencil8 a blit's options name. */
+static struct pvg_texture *
+blit_plane(struct pvg_texture *texture, enum mtl_blit_options options)
+{
+   if (options & MTL_BLIT_OPTION_STENCIL_FROM_DEPTH_STENCIL)
+      return stencil_plane(texture);
+   return texture;
+}
+
 void
 mtl_copy_from_buffer_to_texture(mtl_compute_encoder *encoder,
                                 struct mtl_buffer_image_copy *data)
@@ -505,6 +549,7 @@ mtl_copy_from_buffer_to_texture(mtl_compute_encoder *encoder,
    uint64_t offset = data->buffer_offset_B;
    if (!buffer_at(&c->e, data->buffer, &buffer, &offset) || texture == NULL)
       return;
+   texture = blit_plane(texture, data->options);
    uint64_t size[3] = {data->image_size.x, data->image_size.y,
                        data->image_size.z};
    uint64_t origin[3] = {data->image_origin.x, data->image_origin.y,
@@ -528,6 +573,7 @@ mtl_copy_from_texture_to_buffer(mtl_compute_encoder *encoder,
    uint64_t offset = data->buffer_offset_B;
    if (!buffer_at(&c->e, data->buffer, &buffer, &offset) || texture == NULL)
       return;
+   texture = blit_plane(texture, data->options);
    uint64_t size[3] = {data->image_size.x, data->image_size.y,
                        data->image_size.z};
    uint64_t origin[3] = {data->image_origin.x, data->image_origin.y,
@@ -555,6 +601,16 @@ mtl_copy_from_texture_to_texture(
                          src_level, so, size, base_id(dst_tex_handle),
                          dst_slice, dst_level, d);
    pvg_command_buffer_written(c->e.cmd, base_id(dst_tex_handle));
+   /* A Depth32Float_Stencil8's stencil is a texture of its own. */
+   struct pvg_texture *src_stencil = stencil_plane(src_tex_handle);
+   struct pvg_texture *dst_stencil = stencil_plane(dst_tex_handle);
+   if (src_stencil != (struct pvg_texture *)src_tex_handle &&
+       dst_stencil != (struct pvg_texture *)dst_tex_handle) {
+      pvg_wire_copy_texture(&c->e.cmd->wire, base_id(src_stencil), src_slice,
+                            src_level, so, size, base_id(dst_stencil),
+                            dst_slice, dst_level, d);
+      pvg_command_buffer_written(c->e.cmd, base_id(dst_stencil));
+   }
 }
 
 void
@@ -668,6 +724,7 @@ mtl_new_render_command_encoder_with_descriptor(
    }
    mtl_retain(r->pass.visibility);
    util_dynarray_init(&r->ops, NULL);
+   util_dynarray_init(&r->lists, NULL);
    return r;
 }
 
@@ -677,8 +734,22 @@ mtl_set_viewports(mtl_render_encoder *encoder, struct mtl_viewport *viewports,
 {
    if (count == 0)
       return;
-   if (count > 1)
-      pvg_warn_once("only the first of several viewports is written");
+   if (count > 1) {
+      /* Render 131, held against the helper and Metal's picture
+       * (tools/pvg-wire's README, viewports). */
+      struct pvg_render_encoder *r = encoder;
+      struct render_op op = {.kind = OP_VIEWPORTS};
+      op.list.offset = r->lists.size;
+      op.list.count = count;
+      for (uint32_t i = 0; i < count; i++) {
+         const double v[6] = {viewports[i].originX, viewports[i].originY,
+                              viewports[i].width,   viewports[i].height,
+                              viewports[i].znear,   viewports[i].zfar};
+         util_dynarray_append_array(&r->lists, double, v, 6);
+      }
+      add_op(r, op);
+      return;
+   }
    struct render_op op = {.kind = OP_VIEWPORT};
    op.viewport[0] = viewports[0].originX;
    op.viewport[1] = viewports[0].originY;
@@ -695,8 +766,21 @@ mtl_set_scissor_rects(mtl_render_encoder *encoder,
 {
    if (count == 0)
       return;
-   if (count > 1)
-      pvg_warn_once("only the first of several scissors is written");
+   if (count > 1) {
+      /* Render 118, as render 131 above. */
+      struct pvg_render_encoder *r = encoder;
+      struct render_op op = {.kind = OP_SCISSORS};
+      op.list.offset = r->lists.size;
+      op.list.count = count;
+      for (uint32_t i = 0; i < count; i++) {
+         const uint64_t rect[4] = {scissor_rects[i].x, scissor_rects[i].y,
+                                   scissor_rects[i].width,
+                                   scissor_rects[i].height};
+         util_dynarray_append_array(&r->lists, uint64_t, rect, 4);
+      }
+      add_op(r, op);
+      return;
+   }
    add_op(encoder, (struct render_op){
                       .kind = OP_SCISSOR,
                       .scissor = {scissor_rects[0].x, scissor_rects[0].y,

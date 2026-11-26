@@ -121,6 +121,7 @@ enum {
    OP_DEPTH_STENCIL = 4,
    OP_TEXTURE_VIEW = 7,
    OP_TEXTURE_VIEW_RANGE = 8,
+   OP_TEXTURE_BUFFER = 9,
    OP_TEXTURE_VIEW_SWIZZLE = 27,
    OP_COMPUTE_PIPELINE = 11,
    OP_SURFACE_TEXTURE = 12,
@@ -353,6 +354,23 @@ pvg_wire_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_
 }
 
 size_t
+pvg_wire_texture_buffer(void *out, size_t size, uint32_t number, uint32_t buffer, uint64_t offset,
+                        uint64_t bytes_per_row, const struct pvg_wire_texture *texture)
+{
+   uint8_t *at = out;
+
+   if (size < 64)
+      return 0;
+   memset(at, 0, 64);
+   operation(at, OP_TEXTURE_BUFFER, 64, number);
+   put32(at + 12, buffer);
+   put64(at + 16, offset);
+   put64(at + 24, bytes_per_row);
+   texture_descriptor(at + 32, texture);
+   return 64;
+}
+
+size_t
 pvg_wire_surface_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_texture *texture,
                          uint64_t mapping, uint32_t plane)
 {
@@ -538,6 +556,7 @@ enum {
    RENDER_COLOURS = 8,
    RENDER_DEPTH_FORMAT = 9,
    RENDER_STENCIL_FORMAT = 10,
+   RENDER_INPUT_TOPOLOGY = 11,
    RENDER_VERTEX_FUNCTION = 1,
    RENDER_FRAGMENT_FUNCTION = 2,
    /* A vertex descriptor's. */
@@ -711,7 +730,7 @@ pvg_wire_render_pipeline(void *out, size_t size, uint32_t number, const struct p
 
    settings_open(&settings, &wire,
                  (attributes != 0) + (pipeline->samples > 1) + (colours != 0) + (pipeline->depth_format != 0) +
-                    (pipeline->stencil_format != 0) + (pipeline->vertex_function != 0) +
+                    (pipeline->stencil_format != 0) + (pipeline->topology != 0) + (pipeline->vertex_function != 0) +
                     (pipeline->fragment_function != 0));
    if (attributes)
       vertex_slot = settings_put(&settings, RENDER_VERTEX_DESCRIPTOR, 0);
@@ -723,6 +742,8 @@ pvg_wire_render_pipeline(void *out, size_t size, uint32_t number, const struct p
       settings_put(&settings, RENDER_DEPTH_FORMAT, pipeline->depth_format);
    if (pipeline->stencil_format)
       settings_put(&settings, RENDER_STENCIL_FORMAT, pipeline->stencil_format);
+   if (pipeline->topology)
+      settings_put(&settings, RENDER_INPUT_TOPOLOGY, pipeline->topology);
    if (pipeline->vertex_function)
       settings_put(&settings, RENDER_VERTEX_FUNCTION, pipeline->vertex_function);
    if (pipeline->fragment_function)
@@ -1263,6 +1284,32 @@ pvg_wire_set_scissor(struct pvg_wire *wire, uint64_t x, uint64_t y, uint64_t wid
    put64(at + 16, y);
    put64(at + 24, width);
    put64(at + 32, height);
+}
+
+void
+pvg_wire_set_viewports(struct pvg_wire *wire, const double (*viewports)[6], uint32_t count)
+{
+   uint8_t *at = command(wire, 131, 12 + 48 * count);
+
+   if (!at)
+      return;
+   put32(at + 8, count);
+   for (uint32_t v = 0; v < count; ++v)
+      for (unsigned i = 0; i < 6; ++i)
+         put_double(at + 12 + 48 * v + 8 * i, viewports[v][i]);
+}
+
+void
+pvg_wire_set_scissors(struct pvg_wire *wire, const uint64_t (*rects)[4], uint32_t count)
+{
+   uint8_t *at = command(wire, 118, 16 + 32 * count);
+
+   if (!at)
+      return;
+   put64(at + 8, count);
+   for (uint32_t r = 0; r < count; ++r)
+      for (unsigned i = 0; i < 4; ++i)
+         put64(at + 16 + 32 * r + 8 * i, rects[r][i]);
 }
 
 void

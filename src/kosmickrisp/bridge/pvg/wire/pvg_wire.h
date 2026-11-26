@@ -151,6 +151,14 @@ size_t pvg_wire_texture_view_range(void *out, size_t size, uint32_t number, uint
                                    uint32_t type, uint64_t first_level, uint64_t levels, uint64_t first_slice,
                                    uint64_t slices, const uint8_t *swizzle);
 
+/*
+ * A texture whose content is a buffer's memory from `offset` on, rows
+ * `bytes_per_row` apart: operation 9, an object with no head, as a view's.
+ * The buffer is named by its object number.
+ */
+size_t pvg_wire_texture_buffer(void *out, size_t size, uint32_t number, uint32_t buffer, uint64_t offset,
+                               uint64_t bytes_per_row, const struct pvg_wire_texture *texture);
+
 /* A texture over the surface of a mapping of the IOSurface mapper, kind 11. Rendering into it writes the surface. */
 size_t pvg_wire_surface_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_texture *texture,
                                 uint64_t mapping, uint32_t plane);
@@ -231,6 +239,7 @@ struct pvg_wire_render_pipeline {
    struct pvg_wire_colour colours[PVG_WIRE_MOST_COLOURS];
    uint32_t depth_format, stencil_format; /* MTLPixelFormat; 0 for none */
    uint32_t samples; /* rasterSampleCount; 0 or 1 for one */
+   uint32_t topology; /* inputPrimitiveTopology, MTLPrimitiveTopologyClass; 0 unspecified */
 };
 
 void pvg_wire_render_pipeline_init(struct pvg_wire_render_pipeline *pipeline);
@@ -306,6 +315,10 @@ void pvg_wire_set_fragment_sampler(struct pvg_wire *wire, uint32_t index, uint32
 void pvg_wire_set_viewport(struct pvg_wire *wire, double x, double y, double width, double height, double near,
                            double far);
 void pvg_wire_set_scissor(struct pvg_wire *wire, uint64_t x, uint64_t y, uint64_t width, uint64_t height);
+/* 131 and 118: several viewports (x, y, width, height, near, far each) and scissor rectangles, for a vertex
+ * stage that picks one by its viewport index. */
+void pvg_wire_set_viewports(struct pvg_wire *wire, const double (*viewports)[6], uint32_t count);
+void pvg_wire_set_scissors(struct pvg_wire *wire, const uint64_t (*rects)[4], uint32_t count);
 void pvg_wire_set_cull_mode(struct pvg_wire *wire, uint32_t mode);  /* MTLCullMode */
 void pvg_wire_set_front_facing(struct pvg_wire *wire, uint32_t winding); /* MTLWinding */
 void pvg_wire_set_blend_colour(struct pvg_wire *wire, float red, float green, float blue, float alpha);

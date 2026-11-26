@@ -285,25 +285,62 @@ texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc
           util_format_get_num_planes(layout->format.pipe) == 1;
 }
 
+/*
+ * The room a texture takes in its heap, whole pages. KosmicKrisp takes an
+ * array's layer stride as the size of one layer asked alone, and holds that
+ * times the layers against the whole: room for each slice in whole pages,
+ * though the texture's slices lie a slice apart.
+ */
+static uint64_t
+texture_room(const struct pvg_wire_texture *desc, uint32_t bpp)
+{
+   uint64_t bytes = pvg_wire_texture_bytes(desc, bpp);
+   if (desc->array_length > 1)
+      bytes = desc->array_length *
+              align64(pvg_wire_texture_slice_bytes(desc, bpp), PVG_WIRE_PAGE);
+   return align64(MAX2(bytes, 1), PVG_WIRE_PAGE);
+}
+
+/*
+ * Depth32Float_Stencil8 is a texture of two planes to the helper, which
+ * refuses it as one plane ("Dual plane mismatch pixelFormat: 260 planeCount:
+ * 1"); the kernel driver makes no object of two planes. So the bridge makes
+ * two textures of kind 2, one after the other in the memory: the depth in
+ * Depth32Float, then the stencil in Stencil8. Passes, pipelines, views and
+ * blits name each where Metal names a plane of the one texture.
+ */
+static bool
+texture_is_split(const struct pvg_wire_texture *desc)
+{
+   return desc->format == MTL_PIXEL_FORMAT_Z32_FLOAT_S8X24_UINT;
+}
+
+static void
+split_desc(const struct pvg_wire_texture *desc, struct pvg_wire_texture *depth,
+           struct pvg_wire_texture *stencil)
+{
+   *depth = *stencil = *desc;
+   depth->format = MTL_PIXEL_FORMAT_Z32_FLOAT;
+   stencil->format = MTL_PIXEL_FORMAT_S8_UINT;
+}
+
 void
 mtl_heap_texture_size_and_align_with_descriptor(mtl_device *device,
                                                 struct kk_image_layout *layout,
                                                 uint64_t *size_B,
                                                 uint64_t *align_B)
 {
-   struct pvg_wire_texture desc;
+   struct pvg_wire_texture desc, depth, stencil;
    texture_desc(layout, &desc);
-   uint32_t bpp = util_format_get_blocksize(layout->format.pipe);
-   uint64_t bytes = pvg_wire_texture_bytes(&desc, bpp);
-   /* KosmicKrisp takes an array's layer stride as the size of one layer
-    * asked alone, and holds that times the layers against the whole: room
-    * for each slice in whole pages, though the texture's slices lie a slice
-    * apart. */
-   if (desc.array_length > 1)
-      bytes = desc.array_length *
-              align64(pvg_wire_texture_slice_bytes(&desc, bpp), PVG_WIRE_PAGE);
+   uint64_t bytes;
+   if (texture_is_split(&desc)) {
+      split_desc(&desc, &depth, &stencil);
+      bytes = texture_room(&depth, 4) + texture_room(&stencil, 1);
+   } else {
+      bytes = texture_room(&desc, util_format_get_blocksize(layout->format.pipe));
+   }
    if (size_B)
-      *size_B = align64(MAX2(bytes, 1), PVG_WIRE_PAGE);
+      *size_B = bytes;
    if (align_B)
       *align_B = PVG_WIRE_PAGE;
 }
@@ -312,6 +349,12 @@ static void
 texture_destroy(struct pvg_object *object)
 {
    struct pvg_texture *texture = (struct pvg_texture *)object;
+   if (texture->linear) {
+      /* Over a buffer: not among the device's textures. */
+      pvg_device_destroy_object(texture->dev, texture->id);
+      mtl_release(texture->heap);
+      return;
+   }
    if (texture->parent) {
       /* A view: of kind 8, or the texture itself. */
       if (texture->id != texture->parent->id)
@@ -324,6 +367,8 @@ texture_destroy(struct pvg_object *object)
                                   texture);
    simple_mtx_unlock(&texture->dev->lock);
    pvg_device_destroy_object(texture->dev, texture->id);
+   if (texture->stencil)
+      mtl_release(texture->stencil);
    mtl_release(texture->heap);
 }
 
@@ -409,25 +454,14 @@ fail:
    return NULL;
 }
 
-mtl_texture *
-mtl_new_texture_with_descriptor(mtl_heap *heap,
-                                const struct kk_image_layout *layout,
-                                uint64_t offset)
+/* A texture of kind 2 over the heap's memory from `offset` on. */
+static struct pvg_texture *
+new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
+            uint32_t bpp, uint64_t offset)
 {
-   struct pvg_heap *h = heap;
    struct pvg_device *dev = h->dev;
-   struct pvg_wire_texture desc;
+   struct pvg_wire_texture desc = *wire_desc;
    uint8_t description[PVG_WIRE_MOST_DESCRIPTION];
-
-   if (h->surface)
-      return surface_texture(h, layout, offset);
-
-   if (!texture_desc(layout, &desc)) {
-      pvg_warn_once("a texture of type %u with %u samples is not written yet",
-                    layout->type, layout->sample_count_sa);
-      return NULL;
-   }
-   uint32_t bpp = util_format_get_blocksize(layout->format.pipe);
    uint64_t bytes = align64(pvg_wire_texture_bytes(&desc, bpp), PVG_WIRE_PAGE);
    if (offset % PVG_WIRE_PAGE || offset + bytes > h->size)
       return NULL;
@@ -484,13 +518,105 @@ fail:
 }
 
 mtl_texture *
+mtl_new_texture_with_descriptor(mtl_heap *heap,
+                                const struct kk_image_layout *layout,
+                                uint64_t offset)
+{
+   struct pvg_heap *h = heap;
+   struct pvg_wire_texture desc, depth, stencil;
+
+   if (h->surface)
+      return surface_texture(h, layout, offset);
+
+   if (!texture_desc(layout, &desc)) {
+      pvg_warn_once("a texture of type %u with %u samples is not written yet",
+                    layout->type, layout->sample_count_sa);
+      return NULL;
+   }
+   if (!texture_is_split(&desc))
+      return new_texture(h, &desc, util_format_get_blocksize(layout->format.pipe),
+                         offset);
+   split_desc(&desc, &depth, &stencil);
+   struct pvg_texture *texture = new_texture(h, &depth, 4, offset);
+   if (texture == NULL)
+      return NULL;
+   texture->stencil =
+      new_texture(h, &stencil, 1, offset + texture_room(&depth, 4));
+   if (texture->stencil == NULL) {
+      mtl_release(texture);
+      return NULL;
+   }
+   return texture;
+}
+
+mtl_texture *
 mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
                                        const struct kk_image_layout *layout,
                                        uint64_t offset)
 {
-   /* Operation 9 exists; whether kind 8 carries it was not tried. */
-   pvg_warn_once("a texture over a buffer has no counterpart yet");
-   return NULL;
+   /* Operation 9 as an object of kind 8, which names the heap's object of
+    * kind 1: held against the helper as a 2D texture and as a texture
+    * buffer (tools/pvg-wire's README, texture-buffer, texel-buffer). */
+   struct pvg_buffer *b = buffer;
+   struct pvg_heap *h = b->heap;
+   struct pvg_device *dev = h->dev;
+   if (h->id == 0 ||
+       (layout->type != MTL_TEXTURE_TYPE_2D &&
+        layout->type != MTL_TEXTURE_TYPE_TEXTURE_BUFFER) ||
+       layout->levels != 1 || layout->layers != 1 ||
+       layout->sample_count_sa != 1 ||
+       util_format_is_compressed(layout->format.pipe) ||
+       util_format_get_num_planes(layout->format.pipe) != 1) {
+      pvg_warn_once("a texture over a buffer of type %u is not written",
+                    layout->type);
+      return NULL;
+   }
+
+   struct pvg_texture *texture =
+      pvg_object_new(sizeof(*texture), PVG_TYPE_TEXTURE, NULL);
+   if (texture == NULL)
+      return NULL;
+   texture->dev = dev;
+   pvg_wire_texture_init(&texture->desc);
+   texture->desc.type = layout->type;
+   texture->desc.format = layout->format.mtl;
+   texture->desc.width = layout->width_px;
+   texture->desc.height = layout->height_px;
+   texture->desc.usage = layout->usage;
+   texture->desc.gpu_optimized = false;
+   texture->id = pvg_device_new_id(dev);
+   if (texture->id == 0) {
+      free(texture);
+      return NULL;
+   }
+   uint8_t operation[64];
+   size_t length = pvg_wire_texture_buffer(
+      operation, sizeof(operation), texture->id, h->id, b->offset + offset,
+      layout->linear_stride_B, &texture->desc);
+   struct drm_pvg_object_create create = {
+      .id = texture->id,
+      .kind = PVG_OBJECT_TEXTURE_VIEW,
+      .data = (uintptr_t)operation,
+      .data_size = length,
+   };
+   int ret = length ? pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create)
+                    : -EINVAL;
+   if (ret) {
+      pvg_log("object %u, a texture over a buffer: %s\n", texture->id,
+              strerror(-ret));
+      pvg_device_free_id(dev, texture->id);
+      free(texture);
+      return NULL;
+   }
+   /* Like a view it is no resource: the heap is listed. */
+   texture->heap = mtl_retain(h);
+   texture->linear = true;
+   texture->render_id = texture->id;
+   texture->base.destroy = texture_destroy;
+   uint64_t words[2] = {0};
+   if (pvg_device_place(dev, &h->id, 1, NULL, 0, &texture->id, 1, words) == 0)
+      texture->resource_id = words[1];
+   return texture;
 }
 
 void
@@ -566,6 +692,17 @@ mtl_new_texture_view_with(mtl_texture *texture,
    while (base->parent)
       base = base->parent;
    struct pvg_device *dev = base->dev;
+   uint32_t format = format;
+   /* Of a Depth32Float_Stencil8 made as two textures: the stencil's view is
+    * of the second, in Stencil8, the depth's of the first. */
+   if (base->stencil) {
+      if (format == MTL_PIXEL_FORMAT_X32_S8X24_UINT) {
+         base = base->stencil;
+         format = MTL_PIXEL_FORMAT_S8_UINT;
+      } else if (format == MTL_PIXEL_FORMAT_Z32_FLOAT_S8X24_UINT) {
+         format = MTL_PIXEL_FORMAT_Z32_FLOAT;
+      }
+   }
 
    bool identity = !swizzle || (layout->swizzle.red == PIPE_SWIZZLE_X &&
                                 layout->swizzle.green == PIPE_SWIZZLE_Y &&
@@ -576,7 +713,7 @@ mtl_new_texture_view_with(mtl_texture *texture,
       type = type == MTL_TEXTURE_TYPE_2D_ARRAY
                 ? MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE
                 : MTL_TEXTURE_TYPE_2D_MULTISAMPLE;
-   bool whole = layout->format.mtl == base->desc.format &&
+   bool whole = format == base->desc.format &&
                 layout->base_array_layer == 0 && layout->array_len == 1 &&
                 layout->base_level == 0 &&
                 layout->num_levels == base->desc.levels &&
@@ -584,13 +721,12 @@ mtl_new_texture_view_with(mtl_texture *texture,
                  type == MTL_TEXTURE_TYPE_2D_ARRAY) &&
                 identity;
    /* A view of a 3D or a multisample texture as all of it is that texture:
-    * no kind 8 of type 3D has been through the helper, and for the others
     * it spares an object. */
    bool whole_3d = (type == MTL_TEXTURE_TYPE_3D ||
                     type == MTL_TEXTURE_TYPE_2D_MULTISAMPLE ||
                     type == MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE) &&
                    type == base->desc.type &&
-                   layout->format.mtl == base->desc.format &&
+                   format == base->desc.format &&
                    layout->base_level == 0 &&
                    layout->num_levels == base->desc.levels &&
                    layout->base_array_layer == 0 &&
@@ -601,6 +737,7 @@ mtl_new_texture_view_with(mtl_texture *texture,
    if (view == NULL)
       return NULL;
    *view = *base;
+   view->stencil = NULL;
    view->base.refs = 1;
    view->base.destroy = texture_destroy;
    view->parent = mtl_retain(base);
@@ -612,10 +749,10 @@ mtl_new_texture_view_with(mtl_texture *texture,
       view->render_id = base->id;
       return view;
    }
-   if (type == MTL_TEXTURE_TYPE_3D || type == MTL_TEXTURE_TYPE_1D ||
-       type == MTL_TEXTURE_TYPE_1D_ARRAY) {
+   if (type == MTL_TEXTURE_TYPE_1D || type == MTL_TEXTURE_TYPE_1D_ARRAY) {
       /* Kind 8 was held against the helper with types 2D, 2D array, cube,
-       * cube array, 2D multisample and its array (tools/pvg-wire's README). */
+       * cube array, 3D, 2D multisample and its array (tools/pvg-wire's
+       * README); KosmicKrisp makes no 1D textures. */
       pvg_warn_once("a view of type %u is not written", type);
       mtl_release(view->parent);
       free(view);
@@ -647,12 +784,12 @@ mtl_new_texture_view_with(mtl_texture *texture,
        layout->base_level == 0 && layout->num_levels == base->desc.levels &&
        type == MTL_TEXTURE_TYPE_2D) {
       length = pvg_wire_texture_view(operation, sizeof(operation), view->id,
-                                     base->id, layout->format.mtl);
+                                     base->id, format);
    } else {
       for (unsigned i = 0; i < 4; i++)
          channels[i] = mtl_swizzle(layout->swizzle.channels[i]);
       length = pvg_wire_texture_view_range(
-         operation, sizeof(operation), view->id, base->id, layout->format.mtl,
+         operation, sizeof(operation), view->id, base->id, format,
          type, layout->base_level, layout->num_levels,
          layout->base_array_layer, layout->array_len,
          identity ? NULL : channels);
@@ -680,7 +817,7 @@ mtl_new_texture_view_with(mtl_texture *texture,
    }
    if (!whole)
       view->render_id = view->id;
-   view->desc.format = layout->format.mtl;
+   view->desc.format = format;
    view->desc.type = type;
    view->desc.levels = layout->num_levels;
    /* A view is no resource: its base is listed, and the view named. */
