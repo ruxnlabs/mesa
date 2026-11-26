@@ -87,6 +87,11 @@ struct pvg_command_buffer {
     * segments was seen done. */
    struct util_dynarray stamps; /* struct pvg_time_write */
 
+   /* Objects its commands name that the driver may release while they wait
+    * to run, such as a draw's dynamic depth and stencil state, which Metal's
+    * encoder would retain: held until it is begun again or destroyed. */
+   struct util_dynarray held; /* struct pvg_object * */
+
    /* Arguments of draws that the bridge writes as indirect ones, render 16:
     * a heap of its own, made when first needed. */
    struct pvg_heap *args;
@@ -137,6 +142,8 @@ struct pvg_encoder {
 
 void pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd);
 void pvg_command_buffer_written(struct pvg_command_buffer *cmd, uint32_t id);
+/* Releases what the command buffer held for its commands. */
+void pvg_command_buffer_release_held(struct pvg_command_buffer *cmd);
 
 /* useResource for every heap of the device, at the start of a segment. */
 void pvg_encoder_use_heaps(struct pvg_encoder *encoder);

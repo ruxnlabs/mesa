@@ -90,6 +90,14 @@ struct pvg_compute_encoder {
    uint32_t threadgroup_memory[4];
 };
 
+void
+pvg_command_buffer_release_held(struct pvg_command_buffer *cmd)
+{
+   util_dynarray_foreach(&cmd->held, struct pvg_object *, object)
+      mtl_release(*object);
+   util_dynarray_clear(&cmd->held);
+}
+
 static void
 add_op(struct pvg_render_encoder *encoder, struct render_op op)
 {
@@ -926,9 +934,15 @@ void
 mtl_set_depth_stencil_state(mtl_render_encoder *encoder,
                             mtl_depth_stencil_state *state)
 {
+   struct pvg_render_encoder *r = encoder;
    struct pvg_depth_stencil *s = state;
-   if (s)
+   if (s) {
+      /* The driver releases a dynamic state when the next one is set, and
+       * its object must still be there when the commands run. */
+      struct pvg_object *held = mtl_retain(s);
+      util_dynarray_append(&r->e.cmd->held, held);
       add_op(encoder, (struct render_op){.kind = OP_DEPTH_STENCIL, .id = s->id});
+   }
 }
 
 void

@@ -77,6 +77,8 @@ command_buffer_destroy(struct pvg_object *object)
    util_dynarray_fini(&cmd->uses);
    util_dynarray_fini(&cmd->stamps);
    util_dynarray_fini(&cmd->written);
+   pvg_command_buffer_release_held(cmd);
+   util_dynarray_fini(&cmd->held);
 }
 
 /* One more buffer object for a command buffer's segments. */
@@ -123,6 +125,7 @@ mtl_new_command_buffer(mtl_device *device)
    util_dynarray_init(&cmd->uses, NULL);
    util_dynarray_init(&cmd->stamps, NULL);
    util_dynarray_init(&cmd->written, NULL);
+   util_dynarray_init(&cmd->held, NULL);
    if (!add_chunk(cmd)) {
       mtl_release(cmd);
       return NULL;
@@ -150,6 +153,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cmd->args_used = 0;
    cmd->failed = false;
    util_dynarray_clear(&cmd->written);
+   pvg_command_buffer_release_held(cmd);
 }
 
 void
