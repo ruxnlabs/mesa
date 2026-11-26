@@ -121,6 +121,7 @@ enum {
    OP_DEPTH_STENCIL = 4,
    OP_TEXTURE_VIEW = 7,
    OP_TEXTURE_VIEW_RANGE = 8,
+   OP_TEXTURE_BUFFER = 9,
    OP_TEXTURE_VIEW_SWIZZLE = 27,
    OP_COMPUTE_PIPELINE = 11,
    OP_SURFACE_TEXTURE = 12,
@@ -161,18 +162,109 @@ pvg_wire_texture_init(struct pvg_wire_texture *texture)
    texture->gpu_optimized = true;
 }
 
-/* A plain 2D texture: all that the description of kind 2 was seen with. */
+/* Metal's MTLTextureType. */
+enum {
+   TYPE_1D = 0,
+   TYPE_1D_ARRAY = 1,
+   TYPE_2D = 2,
+   TYPE_2D_ARRAY = 3,
+   TYPE_2D_MULTISAMPLE = 4,
+   TYPE_CUBE = 5,
+   TYPE_CUBE_ARRAY = 6,
+   TYPE_3D = 7,
+   TYPE_2D_MULTISAMPLE_ARRAY = 8,
+};
+
 static bool
-texture_is_plain(const struct pvg_wire_texture *texture)
+texture_is_cube(const struct pvg_wire_texture *texture)
 {
-   return texture->type == 2 && texture->array_length == 1 && texture->samples == 1 && texture->depth == 1 &&
-          texture->levels >= 1 && texture->levels <= 15 && texture->width && texture->height;
+   return texture->type == TYPE_CUBE || texture->type == TYPE_CUBE_ARRAY;
+}
+
+/*
+ * Whether the description of kind 2 is written for this texture: the forms
+ * the helper has taken (README.md). A form the helper has not had is
+ * written only with PVG_WIRE_LEADS, for the tests that send it first.
+ */
+static bool
+texture_is_written(const struct pvg_wire_texture *texture)
+{
+   bool multisample = texture->type == TYPE_2D_MULTISAMPLE || texture->type == TYPE_2D_MULTISAMPLE_ARRAY;
+   bool held;
+
+   if (!texture->width || !texture->height || !texture->depth || !texture->array_length || texture->levels < 1 ||
+       texture->levels > 15 || (multisample ? texture->samples < 2 || texture->levels != 1 : texture->samples != 1))
+      return false;
+   switch (texture->type) {
+   case TYPE_1D:
+   case TYPE_1D_ARRAY:
+      /* Metal has no levels for these. */
+      if (texture->height != 1 || texture->depth != 1 || texture->levels != 1)
+         return false;
+      break;
+   case TYPE_CUBE:
+   case TYPE_CUBE_ARRAY:
+      if (texture->width != texture->height)
+         return false;
+      /* fallthrough */
+   case TYPE_2D:
+   case TYPE_2D_ARRAY:
+   case TYPE_2D_MULTISAMPLE:
+   case TYPE_2D_MULTISAMPLE_ARRAY:
+      if (texture->depth != 1)
+         return false;
+      break;
+   case TYPE_3D:
+      break;
+   default:
+      return false;
+   }
+   if ((texture->type == TYPE_1D || texture->type == TYPE_2D || texture->type == TYPE_2D_MULTISAMPLE ||
+        texture->type == TYPE_CUBE || texture->type == TYPE_3D) && texture->array_length != 1)
+      return false;
+   /*
+    * A cube array of kind 2 is loaded, written back and copied by slice as
+    * laid out here, but a shader that samples its second cube was seen to
+    * get the first. A view of type cube array over a 2D array samples right.
+    */
+   held = (!multisample || texture->samples == 4) && texture->type != TYPE_CUBE_ARRAY;
+#ifdef PVG_WIRE_LEADS
+   held = true;
+#endif
+   return held;
 }
 
 static uint32_t
 level_size(uint32_t size, uint32_t level)
 {
    return size >> level ? size >> level : 1;
+}
+
+/* A level's depth: a 3D texture's halves with each level, every other texture's is 1. */
+static uint32_t
+level_depth(const struct pvg_wire_texture *texture, uint32_t level)
+{
+   return texture->type == TYPE_3D ? level_size(texture->depth, level) : 1;
+}
+
+/* A row's bytes at a level: the samples of a pixel lie side by side. */
+static uint64_t
+level_row(const struct pvg_wire_texture *texture, uint32_t level, uint32_t bytes_per_pixel)
+{
+   return (uint64_t)level_size(texture->width, level) * bytes_per_pixel * (texture->samples ? texture->samples : 1);
+}
+
+static uint64_t
+level_bytes(const struct pvg_wire_texture *texture, uint32_t level, uint32_t bytes_per_pixel)
+{
+   return level_row(texture, level, bytes_per_pixel) * level_size(texture->height, level) * level_depth(texture, level);
+}
+
+/* How many slices: an array's length, six faces to a cube. */
+static uint64_t
+texture_slices(const struct pvg_wire_texture *texture)
+{
+   return (uint64_t)(texture->array_length ? texture->array_length : 1) * (texture_is_cube(texture) ? 6 : 1);
 }
 
 /* The serializer's texture descriptor, 32 bytes. */
@@ -193,12 +285,20 @@ texture_descriptor(uint8_t *at, const struct pvg_wire_texture *texture)
 }
 
 uint64_t
-pvg_wire_texture_bytes(const struct pvg_wire_texture *texture, uint32_t bytes_per_pixel)
+pvg_wire_texture_slice_bytes(const struct pvg_wire_texture *texture, uint32_t bytes_per_pixel)
 {
    uint64_t bytes = 0;
 
    for (uint32_t level = 0; level < texture->levels; ++level)
-      bytes += (uint64_t)level_size(texture->width, level) * bytes_per_pixel * level_size(texture->height, level);
+      bytes += level_bytes(texture, level, bytes_per_pixel);
+   return bytes;
+}
+
+uint64_t
+pvg_wire_texture_bytes(const struct pvg_wire_texture *texture, uint32_t bytes_per_pixel)
+{
+   uint64_t bytes = texture_slices(texture) * pvg_wire_texture_slice_bytes(texture, bytes_per_pixel);
+
    return (bytes + PVG_WIRE_PAGE - 1) & ~(uint64_t)(PVG_WIRE_PAGE - 1);
 }
 
@@ -210,7 +310,7 @@ pvg_wire_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_
    uint64_t offset = 0;
    uint8_t *at = out, *level_at;
 
-   if (!texture_is_plain(texture) || !bytes_per_pixel || bytes_per_pixel > 255)
+   if (!texture_is_written(texture) || !bytes_per_pixel || bytes_per_pixel > 255)
       return 0;
    length = 12 + 24 + 36 * (size_t)texture->levels + 44;
    if (size < length)
@@ -220,32 +320,58 @@ pvg_wire_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_
    put64(at, pvg_wire_texture_bytes(texture, bytes_per_pixel));
    put32(at + 8, page);
    /*
-    * The whole texture: the number of levels in 14 bits, the array length,
-    * where a slice starts, a slice's size, a block of one pixel, and a
-    * pixel's bytes.
+    * The whole texture: the number of levels in 14 bits and a bit for a
+    * cube, the array length as Metal counts it, where the first slice
+    * starts, a slice's size, a block of one pixel, and a pixel's bytes.
+    * The slices lie one after the other, a slice's size apart: an array's
+    * elements, a cube's six faces, a cube array's faces element by element.
     */
-   put16(at + 12, texture->levels);
-   put16(at + 14, 1);
+   put16(at + 12, texture->levels | (texture_is_cube(texture) ? 1u << 14 : 0));
+   put16(at + 14, texture->array_length);
    at[32] = at[33] = at[34] = 1;
    at[35] = (uint8_t)bytes_per_pixel;
-   /* Each level: its place in the slice, its size, a row's length, and its width, height and depth. */
+   /*
+    * Each level: its place in the slice, its size, a row's length, and its
+    * width, height and depth. A 3D texture's depth planes lie in its level
+    * one after the other.
+    */
    level_at = at + 36;
    for (uint32_t level = 0; level < texture->levels; ++level, level_at += 36) {
-      uint32_t width = level_size(texture->width, level), height = level_size(texture->height, level);
-      uint64_t row = (uint64_t)width * bytes_per_pixel;
+      uint64_t bytes = level_bytes(texture, level, bytes_per_pixel);
 
       put64(level_at, offset);
-      put64(level_at + 8, row * height);
-      put64(level_at + 16, row);
-      put32(level_at + 24, width);
-      put32(level_at + 28, height);
-      put32(level_at + 32, 1);
-      offset += row * height;
+      put64(level_at + 8, bytes);
+      put64(level_at + 16, level_row(texture, level, bytes_per_pixel));
+      put32(level_at + 24, level_size(texture->width, level));
+      put32(level_at + 28, level_size(texture->height, level));
+      put32(level_at + 32, level_depth(texture, level));
+      offset += bytes;
    }
    put64(at + 24, offset);
    operation(level_at, OP_TEXTURE, 44, number);
    texture_descriptor(level_at + 12, texture);
    return length;
+}
+
+size_t
+pvg_wire_texture_buffer(void *out, size_t size, uint32_t number, uint32_t buffer, uint64_t offset,
+                        uint64_t bytes_per_row, const struct pvg_wire_texture *texture)
+{
+   uint8_t *at = out;
+
+   if (size < 64)
+      return 0;
+#ifndef PVG_WIRE_LEADS
+   /* Not yet held against the helper. */
+   return 0;
+#endif
+   memset(at, 0, 64);
+   operation(at, OP_TEXTURE_BUFFER, 64, number);
+   put32(at + 12, buffer);
+   put64(at + 16, offset);
+   put64(at + 24, bytes_per_row);
+   texture_descriptor(at + 32, texture);
+   return 64;
 }
 
 size_t
@@ -430,9 +556,11 @@ list_element(struct pvg_wire *wire, size_t base, unsigned index)
 enum {
    /* A render pipeline's settings, in the order they are written. */
    RENDER_VERTEX_DESCRIPTOR = 3,
+   RENDER_SAMPLE_COUNT = 4,
    RENDER_COLOURS = 8,
    RENDER_DEPTH_FORMAT = 9,
    RENDER_STENCIL_FORMAT = 10,
+   RENDER_INPUT_TOPOLOGY = 11,
    RENDER_VERTEX_FUNCTION = 1,
    RENDER_FRAGMENT_FUNCTION = 2,
    /* A vertex descriptor's. */
@@ -605,17 +733,21 @@ pvg_wire_render_pipeline(void *out, size_t size, uint32_t number, const struct p
       colours += colour_is_set(&pipeline->colours[i]);
 
    settings_open(&settings, &wire,
-                 (attributes != 0) + (colours != 0) + (pipeline->depth_format != 0) +
-                    (pipeline->stencil_format != 0) + (pipeline->vertex_function != 0) +
+                 (attributes != 0) + (pipeline->samples > 1) + (colours != 0) + (pipeline->depth_format != 0) +
+                    (pipeline->stencil_format != 0) + (pipeline->topology != 0) + (pipeline->vertex_function != 0) +
                     (pipeline->fragment_function != 0));
    if (attributes)
       vertex_slot = settings_put(&settings, RENDER_VERTEX_DESCRIPTOR, 0);
+   if (pipeline->samples > 1)
+      settings_put(&settings, RENDER_SAMPLE_COUNT, pipeline->samples);
    if (colours)
       colour_slot = settings_put(&settings, RENDER_COLOURS, 0);
    if (pipeline->depth_format)
       settings_put(&settings, RENDER_DEPTH_FORMAT, pipeline->depth_format);
    if (pipeline->stencil_format)
       settings_put(&settings, RENDER_STENCIL_FORMAT, pipeline->stencil_format);
+   if (pipeline->topology)
+      settings_put(&settings, RENDER_INPUT_TOPOLOGY, pipeline->topology);
    if (pipeline->vertex_function)
       settings_put(&settings, RENDER_VERTEX_FUNCTION, pipeline->vertex_function);
    if (pipeline->fragment_function)
@@ -1159,6 +1291,32 @@ pvg_wire_set_scissor(struct pvg_wire *wire, uint64_t x, uint64_t y, uint64_t wid
 }
 
 void
+pvg_wire_set_viewports(struct pvg_wire *wire, const double (*viewports)[6], uint32_t count)
+{
+   uint8_t *at = command(wire, 131, 12 + 48 * count);
+
+   if (!at)
+      return;
+   put32(at + 8, count);
+   for (uint32_t v = 0; v < count; ++v)
+      for (unsigned i = 0; i < 6; ++i)
+         put_double(at + 12 + 48 * v + 8 * i, viewports[v][i]);
+}
+
+void
+pvg_wire_set_scissors(struct pvg_wire *wire, const uint64_t (*rects)[4], uint32_t count)
+{
+   uint8_t *at = command(wire, 118, 16 + 32 * count);
+
+   if (!at)
+      return;
+   put64(at + 8, count);
+   for (uint32_t r = 0; r < count; ++r)
+      for (unsigned i = 0; i < 4; ++i)
+         put64(at + 16 + 32 * r + 8 * i, rects[r][i]);
+}
+
+void
 pvg_wire_set_cull_mode(struct pvg_wire *wire, uint32_t mode)
 {
    command_u64(wire, 107, mode);
@@ -1255,6 +1413,30 @@ pvg_wire_set_blend_colour(struct pvg_wire *wire, float red, float green, float b
    put_float(at + 12, green);
    put_float(at + 16, blue);
    put_float(at + 20, alpha);
+}
+
+void
+pvg_wire_set_depth_bias(struct pvg_wire *wire, float bias, float slope_scale, float clamp)
+{
+   uint8_t *at = command(wire, 108, 20);
+
+   if (!at)
+      return;
+   put_float(at + 8, bias);
+   put_float(at + 12, slope_scale);
+   put_float(at + 16, clamp);
+}
+
+void
+pvg_wire_set_depth_clip_mode(struct pvg_wire *wire, uint32_t mode)
+{
+   command_u64(wire, 109, mode);
+}
+
+void
+pvg_wire_set_triangle_fill_mode(struct pvg_wire *wire, uint32_t mode)
+{
+   command_u64(wire, 124, mode);
 }
 
 void

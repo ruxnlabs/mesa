@@ -301,8 +301,11 @@ mtl_render_pipeline_descriptor_set_input_primitive_topology(
    mtl_render_pipeline_descriptor *descriptor,
    enum mtl_primitive_topology_class topology_class)
 {
-   /* Key 26 is in the notes and not in the library. Metal does without it
-    * for everything but layered rendering. */
+   /* Key 11 of the descriptor. Metal refuses a pipeline whose vertex
+    * function writes the render target's slice without it (N's finding,
+    * G10); held against the helper by tools/pvg-wire's scene topology. */
+   ((struct pvg_render_pipeline_descriptor *)descriptor)->wire.topology =
+      topology_class;
 }
 
 void
