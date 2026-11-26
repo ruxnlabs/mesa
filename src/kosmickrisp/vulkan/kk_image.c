@@ -78,13 +78,19 @@ kk_is_surface_form(VkFormat format, VkImageType type, uint32_t levels,
                      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
                      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
-                     VK_IMAGE_CREATE_DISJOINT_BIT |
-                     VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT));
+                     VK_IMAGE_CREATE_DISJOINT_BIT));
 }
 
-/* A surface's texture is made with ShaderRead and RenderTarget only. */
+/* A surface's texture is made with ShaderRead and RenderTarget only, in
+ * its own format; Zink asks for a mutable format with every image it
+ * shares, and a view of another format over a surface is refused by the
+ * bridge when it is made. Zink
+ * asks for an input attachment and a feedback loop with every render
+ * target; both are reads as a texture. */
 #define KK_SURFACE_USAGE                                                      \
    (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |         \
+    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |                                      \
+    VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT |                          \
     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
 
 #define KK_SURFACE_FEATURES                                                   \
