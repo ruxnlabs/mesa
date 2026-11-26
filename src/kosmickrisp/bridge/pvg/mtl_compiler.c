@@ -284,6 +284,28 @@ mtl_render_pipeline_descriptor_set_color_attachment_format(
       desc->wire.colours[index].format = format;
 }
 
+/* Keys 2 to 8 of a colour attachment in the library: blending on and its
+ * factors and operations, as the scene `blend` of tools/pvg-wire/test sent
+ * them to the helper. The write mask stays all four channels, its default. */
+void
+mtl_render_pipeline_descriptor_set_color_attachment_blend(
+   mtl_render_pipeline_descriptor *descriptor, uint8_t index,
+   uint32_t source_rgb, uint32_t destination_rgb, uint32_t rgb_operation,
+   uint32_t source_alpha, uint32_t destination_alpha, uint32_t alpha_operation)
+{
+   struct pvg_render_pipeline_descriptor *desc = descriptor;
+   if (index >= PVG_WIRE_MOST_COLOURS)
+      return;
+   struct pvg_wire_colour *colour = &desc->wire.colours[index];
+   colour->blending = true;
+   colour->source_rgb = source_rgb;
+   colour->destination_rgb = destination_rgb;
+   colour->rgb_operation = rgb_operation;
+   colour->source_alpha = source_alpha;
+   colour->destination_alpha = destination_alpha;
+   colour->alpha_operation = alpha_operation;
+}
+
 /* Keys of the descriptor in the library: what the pass attaches for depth
  * and stencil, as the cube's pipeline names its depth. */
 void
