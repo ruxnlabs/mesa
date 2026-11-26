@@ -306,7 +306,9 @@ void
 mtl_render_pipeline_descriptor_set_raster_sample_count(
    mtl_render_pipeline_descriptor *descriptor, uint32_t sample_count)
 {
-   /* One sample is all the device offers here. */
+   /* Key 4 of the descriptor; mtl_device_supports_sample_count says which. */
+   ((struct pvg_render_pipeline_descriptor *)descriptor)->wire.samples =
+      sample_count;
 }
 
 void

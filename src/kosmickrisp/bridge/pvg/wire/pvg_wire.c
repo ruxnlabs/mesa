@@ -226,7 +226,7 @@ texture_is_written(const struct pvg_wire_texture *texture)
     * laid out here, but a shader that samples its second cube was seen to
     * get the first. A view of type cube array over a 2D array samples right.
     */
-   held = !multisample && texture->type != TYPE_CUBE_ARRAY;
+   held = (!multisample || texture->samples == 4) && texture->type != TYPE_CUBE_ARRAY;
 #ifdef PVG_WIRE_LEADS
    held = true;
 #endif
@@ -534,6 +534,7 @@ list_element(struct pvg_wire *wire, size_t base, unsigned index)
 enum {
    /* A render pipeline's settings, in the order they are written. */
    RENDER_VERTEX_DESCRIPTOR = 3,
+   RENDER_SAMPLE_COUNT = 4,
    RENDER_COLOURS = 8,
    RENDER_DEPTH_FORMAT = 9,
    RENDER_STENCIL_FORMAT = 10,
@@ -709,11 +710,13 @@ pvg_wire_render_pipeline(void *out, size_t size, uint32_t number, const struct p
       colours += colour_is_set(&pipeline->colours[i]);
 
    settings_open(&settings, &wire,
-                 (attributes != 0) + (colours != 0) + (pipeline->depth_format != 0) +
+                 (attributes != 0) + (pipeline->samples > 1) + (colours != 0) + (pipeline->depth_format != 0) +
                     (pipeline->stencil_format != 0) + (pipeline->vertex_function != 0) +
                     (pipeline->fragment_function != 0));
    if (attributes)
       vertex_slot = settings_put(&settings, RENDER_VERTEX_DESCRIPTOR, 0);
+   if (pipeline->samples > 1)
+      settings_put(&settings, RENDER_SAMPLE_COUNT, pipeline->samples);
    if (colours)
       colour_slot = settings_put(&settings, RENDER_COLOURS, 0);
    if (pipeline->depth_format)

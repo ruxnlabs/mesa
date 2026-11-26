@@ -265,14 +265,22 @@ texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc
    desc->usage = layout->usage;
    desc->gpu_optimized = layout->optimized_layout;
    /* What tools/pvg-wire writes and the helper was seen to take: 2D
-    * textures, 2D arrays and 3D textures, with levels, of one sample. The
-    * types KosmicKrisp makes; its cubes are views of 2D arrays. */
+    * textures, 2D arrays and 3D textures, with levels, of one sample, and
+    * 2D textures and 2D arrays of four samples. The types KosmicKrisp
+    * makes; its cubes are views of 2D arrays. */
    bool type = (layout->type == MTL_TEXTURE_TYPE_2D && layout->layers == 1 &&
                 layout->depth_px == 1) ||
                (layout->type == MTL_TEXTURE_TYPE_2D_ARRAY &&
                 layout->depth_px == 1) ||
                (layout->type == MTL_TEXTURE_TYPE_3D && layout->layers == 1);
-   return type && layout->sample_count_sa == 1 &&
+   bool multisample =
+      (layout->type == MTL_TEXTURE_TYPE_2D_MULTISAMPLE &&
+       layout->layers == 1 && layout->depth_px == 1) ||
+      (layout->type == MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE &&
+       layout->depth_px == 1);
+   return ((type && layout->sample_count_sa == 1) ||
+           (multisample && layout->sample_count_sa == 4 &&
+            layout->levels == 1)) &&
           !util_format_is_compressed(layout->format.pipe) &&
           util_format_get_num_planes(layout->format.pipe) == 1;
 }
@@ -564,6 +572,10 @@ mtl_new_texture_view_with(mtl_texture *texture,
                                 layout->swizzle.blue == PIPE_SWIZZLE_Z &&
                                 layout->swizzle.alpha == PIPE_SWIZZLE_W);
    uint32_t type = view_type(layout->view_type);
+   if (layout->sample_count_sa > 1)
+      type = type == MTL_TEXTURE_TYPE_2D_ARRAY
+                ? MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE
+                : MTL_TEXTURE_TYPE_2D_MULTISAMPLE;
    bool whole = layout->format.mtl == base->desc.format &&
                 layout->base_array_layer == 0 && layout->array_len == 1 &&
                 layout->base_level == 0 &&
@@ -571,13 +583,18 @@ mtl_new_texture_view_with(mtl_texture *texture,
                 (type == MTL_TEXTURE_TYPE_2D ||
                  type == MTL_TEXTURE_TYPE_2D_ARRAY) &&
                 identity;
-   /* A view of a 3D texture as all of it is that texture: no kind 8 of type
-    * 3D has been through the helper. */
-   bool whole_3d = type == MTL_TEXTURE_TYPE_3D &&
-                   base->desc.type == MTL_TEXTURE_TYPE_3D &&
+   /* A view of a 3D or a multisample texture as all of it is that texture:
+    * no kind 8 of type 3D has been through the helper, and for the others
+    * it spares an object. */
+   bool whole_3d = (type == MTL_TEXTURE_TYPE_3D ||
+                    type == MTL_TEXTURE_TYPE_2D_MULTISAMPLE ||
+                    type == MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE) &&
+                   type == base->desc.type &&
                    layout->format.mtl == base->desc.format &&
                    layout->base_level == 0 &&
-                   layout->num_levels == base->desc.levels && identity;
+                   layout->num_levels == base->desc.levels &&
+                   layout->base_array_layer == 0 &&
+                   layout->array_len == base->desc.array_length && identity;
 
    struct pvg_texture *view =
       pvg_object_new(sizeof(*view), PVG_TYPE_TEXTURE, texture_destroy);
@@ -597,8 +614,8 @@ mtl_new_texture_view_with(mtl_texture *texture,
    }
    if (type == MTL_TEXTURE_TYPE_3D || type == MTL_TEXTURE_TYPE_1D ||
        type == MTL_TEXTURE_TYPE_1D_ARRAY) {
-      /* Kind 8 was held against the helper with types 2D, 2D array, cube and
-       * cube array (tools/pvg-wire's README). */
+      /* Kind 8 was held against the helper with types 2D, 2D array, cube,
+       * cube array, 2D multisample and its array (tools/pvg-wire's README). */
       pvg_warn_once("a view of type %u is not written", type);
       mtl_release(view->parent);
       free(view);

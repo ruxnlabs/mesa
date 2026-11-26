@@ -230,6 +230,7 @@ struct pvg_wire_render_pipeline {
    struct pvg_wire_layout layouts[PVG_WIRE_MOST_LAYOUTS];
    struct pvg_wire_colour colours[PVG_WIRE_MOST_COLOURS];
    uint32_t depth_format, stencil_format; /* MTLPixelFormat; 0 for none */
+   uint32_t samples; /* rasterSampleCount; 0 or 1 for one */
 };
 
 void pvg_wire_render_pipeline_init(struct pvg_wire_render_pipeline *pipeline);

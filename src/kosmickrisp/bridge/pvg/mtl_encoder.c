@@ -234,16 +234,27 @@ write_render(struct pvg_render_encoder *render)
          pvg_command_buffer_written(cmd, a->texture->parent
                                             ? a->texture->parent->id
                                             : a->texture->id);
+      if (a->resolve)
+         pvg_command_buffer_written(cmd, a->resolve->parent
+                                            ? a->resolve->parent->id
+                                            : a->resolve->id);
    }
    pass.depth = render->pass.attachments[PVG_PASS_DEPTH].wire;
    pass.depth.texture = texture_id(render->pass.attachments[PVG_PASS_DEPTH].texture);
+   pass.depth.resolve_texture =
+      texture_id(render->pass.attachments[PVG_PASS_DEPTH].resolve);
    pass.stencil = render->pass.attachments[PVG_PASS_STENCIL].wire;
    pass.stencil.texture =
       texture_id(render->pass.attachments[PVG_PASS_STENCIL].texture);
+   pass.stencil.resolve_texture =
+      texture_id(render->pass.attachments[PVG_PASS_STENCIL].resolve);
    for (unsigned i = PVG_PASS_DEPTH; i <= PVG_PASS_STENCIL; i++) {
       struct pvg_texture *t = render->pass.attachments[i].texture;
+      struct pvg_texture *r = render->pass.attachments[i].resolve;
       if (t)
          pvg_command_buffer_written(cmd, t->parent ? t->parent->id : t->id);
+      if (r)
+         pvg_command_buffer_written(cmd, r->parent ? r->parent->id : r->id);
    }
    pass.width = render->pass.width;
    pass.height = render->pass.height;

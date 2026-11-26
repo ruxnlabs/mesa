@@ -211,7 +211,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_primitive_topology_list_restart = true,
       .EXT_provoking_vertex = true,
       .EXT_robustness2 = true,
-      .EXT_sample_locations = true,
+      /* The pvg bridge writes no sample positions: no field of render 26
+       * or command of the wire is known for them. */
+      .EXT_sample_locations = !KK_PVG,
       .EXT_shader_atomic_float = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
@@ -481,7 +483,7 @@ kk_get_device_features(
       .extendedDynamicState3DepthClipNegativeOneToOne = true,
       .extendedDynamicState3LineRasterizationMode = true,
       .extendedDynamicState3ProvokingVertexMode = true,
-      .extendedDynamicState3SampleLocationsEnable = true,
+      .extendedDynamicState3SampleLocationsEnable = !KK_PVG,
       .extendedDynamicState3TessellationDomainOrigin = true,
 
       /* EXT_image_2d_view_of_3d */
@@ -655,7 +657,13 @@ kk_get_device_properties(
       .maxFramebufferLayers = 2048,
       .framebufferColorSampleCounts = sample_counts,
       .framebufferDepthSampleCounts = sample_counts,
+#if KK_PVG
+      /* A pass with no attachment has one sample: render 26 has no field
+       * known for its default sample count. */
+      .framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+#else
       .framebufferNoAttachmentsSampleCounts = sample_counts,
+#endif
       .framebufferStencilSampleCounts = sample_counts,
       .maxColorAttachments = KK_MAX_RTS,
       .sampledImageColorSampleCounts = sample_counts,
