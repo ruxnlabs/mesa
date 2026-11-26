@@ -22,6 +22,10 @@
 
 const nir_shader_compiler_options air_nir_options = {
    .lower_fdph = true,
+   /* SPIR-V's Fma is NIR's ffma_weak: kept, and written as air.fma, which
+    * is what Apple's compiler writes for Metal's fma(). */
+   .float_mul_add16 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_keep_weak_ffma,
+   .float_mul_add32 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_keep_weak_ffma,
    .has_fsub = true,
    .has_isub = true,
    .lower_extract_word = true,

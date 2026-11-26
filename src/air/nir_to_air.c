@@ -810,12 +810,17 @@ air_call(struct air_ctx *ctx, const char *name, struct air_type *returns,
 }
 
 /* A function whose name ends in its operands' type and that returns that
- * type: air.fast_sqrt.f32, air.mix.v3f32. */
+ * type: air.fast_sqrt.f32, air.mix.v3f32. The "fast_" twins are of 32-bit
+ * floats only: for half, Apple's public compiler writes air.pow.f16,
+ * air.sqrt.f16 and the like with fast math as without it
+ * (tools/pvg-shader/probes/c2.metal). */
 static struct air_value *
 air_math(struct air_ctx *ctx, const char *name, bool has_fast, bool exact,
          struct air_value **args, unsigned count)
 {
    char suffix[16], full[96];
+   if (air_type_scalar(args[0]->type)->kind != AIR_TYPE_FLOAT)
+      has_fast = false;
    type_suffix(suffix, sizeof(suffix), args[0]->type);
    snprintf(full, sizeof(full), "air.%s%s.%s",
             has_fast && !exact ? "fast_" : "", name, suffix);
@@ -991,6 +996,7 @@ static const struct {
    {nir_op_fsign, "sign", false},
    {nir_op_flrp, "mix", false},
    {nir_op_ffma, "fma", false},
+   {nir_op_ffma_weak, "fma", false},
 };
 
 /* Integer functions: air.NAME.s.TYPE and air.NAME.u.TYPE, or with no sign
