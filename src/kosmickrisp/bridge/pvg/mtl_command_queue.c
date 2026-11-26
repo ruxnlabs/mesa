@@ -61,6 +61,8 @@ command_buffer_destroy(struct pvg_object *object)
       cmd->dev->allocated -= cmd->size;
    }
    util_dynarray_fini(&cmd->written);
+   pvg_command_buffer_release_held(cmd);
+   util_dynarray_fini(&cmd->held);
 }
 
 mtl_command_buffer *
@@ -73,6 +75,7 @@ mtl_new_command_buffer(mtl_device *device)
       return NULL;
    cmd->dev = dev;
    util_dynarray_init(&cmd->written, NULL);
+   util_dynarray_init(&cmd->held, NULL);
 
    struct drm_pvg_bo_create bo = {.size = PVG_COMMAND_BYTES};
    if (pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo)) {
@@ -105,6 +108,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cmd->segment_count = 0;
    cmd->failed = false;
    util_dynarray_clear(&cmd->written);
+   pvg_command_buffer_release_held(cmd);
 }
 
 void
