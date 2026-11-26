@@ -116,10 +116,12 @@ pvg_device_new_id(struct pvg_device *dev)
          break;
       }
    }
-   if (pvg_debug) {
-      for (uint32_t w = 0; w < DIV_ROUND_UP(dev->max_objects, 32); w++)
-         in_use += util_bitcount(dev->ids[w]);
+   if (id) {
+      dev->ids_in_use++;
+      if (dev->ids_in_use > dev->most.ids)
+         dev->most.ids = dev->ids_in_use;
    }
+   in_use = dev->ids_in_use;
    simple_mtx_unlock(&dev->lock);
    pvg_log("object number %u taken, %u in use\n", id, in_use);
    if (id == 0)
@@ -133,6 +135,9 @@ pvg_device_free_id(struct pvg_device *dev, uint32_t id)
    if (id == 0)
       return;
    simple_mtx_lock(&dev->lock);
+   if (dev->ids[id / 32] & (1u << (id % 32)))
+      dev->ids_in_use--;
+   dev->id_gen[id]++;
    dev->ids[id / 32] &= ~(1u << (id % 32));
    simple_mtx_unlock(&dev->lock);
 }
@@ -166,8 +171,7 @@ pvg_device_destroy_object(struct pvg_device *dev, uint32_t id)
       return;
    struct drm_pvg_object_destroy destroy = {.id = id};
    int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_DESTROY, &destroy);
-   if (ret)
-      pvg_log("destroying object %u: %s\n", id, strerror(-ret));
+   pvg_log("object %u destroyed: %d\n", id, ret);
    pvg_device_free_id(dev, id);
 }
 
@@ -224,6 +228,15 @@ pvg_device_submit(struct pvg_device *dev,
       *stamp = number;
    pvg_log("submit %llu: %u resources, %u segments: %d\n",
            (unsigned long long)number, resource_count, segment_count, ret);
+   if (pvg_debug) {
+      char text[2048];
+      size_t at = 0;
+      for (uint32_t i = 0; i < resource_count && at + 16 < sizeof(text); i++)
+         at += snprintf(text + at, sizeof(text) - at, " %u%s", resources[i].id,
+                        resources[i].flags & PVG_RESOURCE_WRITTEN ? "w" : "");
+      text[at] = 0;
+      pvg_log("submit %llu lists%s\n", (unsigned long long)number, text);
+   }
    return ret;
 }
 
@@ -390,10 +403,57 @@ open_pvg(void)
    return -1;
 }
 
+/* KK_PVG_STATS=1: what a device used at most, said at its end, or at the
+ * program's end for a device that is still there then. */
+static struct pvg_device *stats_devices[8];
+
+static void
+say_stats(struct pvg_device *dev)
+{
+   fprintf(stderr,
+           "kk-pvg: stats: most object numbers %u of %u, most resources a "
+           "submit %u of %u, %u submits, %u not sent for their list, most "
+           "segments a command buffer %u in %u buffer objects, longest "
+           "segment %llu bytes\n",
+           dev->most.ids, dev->max_objects - 1, dev->most.resources,
+           dev->max_resources, dev->most.submits, dev->most.refused,
+           dev->most.segments, dev->most.chunks,
+           (unsigned long long)dev->most.segment_bytes);
+}
+
+static void
+say_stats_at_exit(void)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(stats_devices); i++) {
+      if (stats_devices[i])
+         say_stats(stats_devices[i]);
+   }
+}
+
+static void
+keep_for_stats(struct pvg_device *dev, bool keep)
+{
+   static bool registered;
+   if (!registered && keep) {
+      registered = true;
+      atexit(say_stats_at_exit);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(stats_devices); i++) {
+      if (keep ? stats_devices[i] == NULL : stats_devices[i] == dev) {
+         stats_devices[i] = keep ? dev : NULL;
+         return;
+      }
+   }
+}
+
 static void
 device_destroy(struct pvg_object *object)
 {
    struct pvg_device *dev = (struct pvg_device *)object;
+   if (dev->stats) {
+      say_stats(dev);
+      keep_for_stats(dev, false);
+   }
    mtl_release(dev->scratch);
    if (dev->own_cpu)
       munmap(dev->own_cpu, dev->own_size);
@@ -404,6 +464,7 @@ device_destroy(struct pvg_object *object)
    util_dynarray_fini(&dev->heaps);
    util_dynarray_fini(&dev->textures);
    free(dev->ids);
+   free(dev->id_gen);
    simple_mtx_destroy(&dev->lock);
    /* Closing the file deletes the task and all it held. */
    close(dev->fd);
@@ -427,6 +488,9 @@ mtl_device_create(void)
       return NULL;
    }
    dev->fd = fd;
+   dev->stats = getenv("KK_PVG_STATS") != NULL;
+   if (dev->stats)
+      keep_for_stats(dev, true);
    simple_mtx_init(&dev->lock, mtx_plain);
    util_dynarray_init(&dev->heaps, NULL);
    util_dynarray_init(&dev->textures, NULL);
@@ -450,7 +514,8 @@ mtl_device_create(void)
       goto fail;
 
    dev->ids = calloc(DIV_ROUND_UP(dev->max_objects, 32), sizeof(uint32_t));
-   if (dev->ids == NULL)
+   dev->id_gen = calloc(dev->max_objects, sizeof(uint32_t));
+   if (dev->ids == NULL || dev->id_gen == NULL)
       goto fail;
 
    /* The bridge's own memory, for the commands it sends of its own. */
@@ -590,23 +655,29 @@ mtl_device_supports_32_bit_float_filtering(mtl_device *dev)
    return true;
 }
 
-/* Timestamp query: no counterpart on the wire. */
+/* Timestamps: the wire has no command that writes one, so the bridge
+ * writes the guest's monotonic clock, in nanoseconds, when it sees the
+ * submit before a timestamp done (mtl_command_queue.c). They are as fine as
+ * submits are. */
 uint64_t
 mtl_device_get_gpu_timestamp(mtl_device *dev)
 {
-   return 0u;
+   return os_time_get_nano();
 }
 
 uint64_t
 mtl_device_timestamp_frequency(mtl_device *dev)
 {
-   return 1u;
+   return 1000000000ull;
 }
 
 mtl_counter_heap *
 mtl_new_timestamp_counter_heap(mtl_device *dev, uint32_t count)
 {
-   return NULL;
+   /* Nothing on the host: the values go straight to where they are
+    * resolved to. */
+   return pvg_object_new(sizeof(struct pvg_object), PVG_TYPE_COUNTER_HEAP,
+                         NULL);
 }
 
 /* Resource queries. The serializer's questions 22, 23 and 33 have no answer

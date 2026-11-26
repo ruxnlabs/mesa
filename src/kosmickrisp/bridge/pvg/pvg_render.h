@@ -39,25 +39,79 @@ struct pvg_argument_table {
 };
 
 /* A command buffer: segments laid out one after the other in memory of its
- * own, a buffer object of the kernel driver's. */
-#define PVG_MOST_SEGMENTS 64
+ * own, buffer objects of the kernel driver's of PVG_COMMAND_BYTES each, as
+ * many as it needs. A segment lies in one of them and is at most
+ * PVG_SEGMENT_BYTES long; a longer render pass is cut into several. A
+ * commit sends at most 16 segments a submit. */
+#define PVG_COMMAND_BYTES (256u * 1024u)
+
+struct pvg_command_chunk {
+   uint32_t handle;
+   void *cpu;
+   uint64_t size;
+};
+
+/* A resource a segment names, with the number's generation then. */
+struct pvg_use {
+   uint32_t id, flags, gen;
+};
+
+/* A segment, and the resources it names: uses[first_use] on, use_count of
+ * them. */
+struct pvg_command_segment {
+   struct pvg_segment segment;
+   uint32_t first_use, use_count;
+};
 
 struct pvg_command_buffer {
    struct pvg_object base;
    struct pvg_device *dev;
-   uint32_t handle;
-   void *cpu;
-   uint64_t size;
+   struct util_dynarray chunks; /* struct pvg_command_chunk */
+   uint32_t chunk;              /* the one the wire writes into */
    struct pvg_wire wire;
-   struct pvg_segment segments[PVG_MOST_SEGMENTS];
-   uint32_t segment_count;
+   struct util_dynarray segments; /* struct pvg_command_segment */
+   /* What the segments name, as a submit lists it: object numbers of heaps
+    * and textures with their flags. Each segment has a range of it; the
+    * open segment's starts at open_uses. */
+   struct util_dynarray uses; /* struct pvg_use */
+   uint32_t open_uses;
    bool failed; /* something was not written; the commit is refused */
    uint64_t last_stamp; /* the last submit of its segments */
 
    /* Textures written by its render passes and blits, to be listed as
-    * written. Everything else of the device is listed as read. */
+    * written. */
    struct util_dynarray written; /* uint32_t object numbers */
+
+   /* Timestamps, which the wire has no command for: each is written by the
+    * guest's processor, as the time the submit that ends after `segments`
+    * segments was seen done. */
+   struct util_dynarray stamps; /* struct pvg_time_write */
+
+   /* Arguments of draws that the bridge writes as indirect ones, render 16:
+    * a heap of its own, made when first needed. */
+   struct pvg_heap *args;
+   uint64_t args_used;
 };
+
+struct pvg_time_write {
+   uint32_t segments;
+   uint64_t *cpu;
+};
+
+/* Bytes the open segment may still take, or a new one if none is open. */
+size_t pvg_command_buffer_room(struct pvg_command_buffer *cmd);
+
+/* Bytes a segment at the start of a buffer object may take. */
+size_t pvg_command_buffer_fresh_room(void);
+
+/* With no segment open: makes sure the next one has `bytes` of room, in the
+ * next buffer object if this one has less. False if no memory was had; the
+ * command buffer is then failed. */
+bool pvg_command_buffer_make_room(struct pvg_command_buffer *cmd, size_t bytes);
+
+/* The open segment names a resource: a heap's or a texture's number. */
+void pvg_command_buffer_use(struct pvg_command_buffer *cmd, uint32_t id,
+                            bool written);
 
 enum pvg_encoder_kind {
    PVG_ENCODER_RENDER,
@@ -81,7 +135,6 @@ struct pvg_encoder {
    bool bound_valid[2][PVG_TABLE_BINDINGS];
 };
 
-void pvg_command_buffer_segment_begin(struct pvg_command_buffer *cmd);
 void pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd);
 void pvg_command_buffer_written(struct pvg_command_buffer *cmd, uint32_t id);
 
