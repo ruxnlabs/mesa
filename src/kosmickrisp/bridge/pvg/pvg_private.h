@@ -124,6 +124,9 @@ struct pvg_device {
     * own, version 2's QUEUE returns at once and WAIT waits for a number. */
    bool queued;
    uint64_t stamp, done;
+   /* A sync_file of the last queued submit, or -1: the fence a semaphore
+    * exported as a sync file hands out. */
+   int last_fence;
 };
 
 struct pvg_heap {

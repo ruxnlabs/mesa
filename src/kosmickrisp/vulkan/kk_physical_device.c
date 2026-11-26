@@ -1328,9 +1328,19 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
 
    pdev->sync_binary_type = vk_sync_binary_get_type(&kk_sync_type);
+#if KK_PVG
+   /* The emulated binary payloads wait on the CPU and say they export a
+    * sync file, as -1, and take none in. A payload shared as SYNC_FD is a
+    * sync_file of the kernel driver instead, of the type after them. */
+   pdev->sync_binary_type.sync.import_sync_file = NULL;
+   pdev->sync_binary_type.sync.export_sync_file = NULL;
+#endif
    unsigned st_idx = 0;
    pdev->sync_types[st_idx++] = &kk_sync_type;
    pdev->sync_types[st_idx++] = &pdev->sync_binary_type.sync;
+#if KK_PVG
+   pdev->sync_types[st_idx++] = &kk_sync_file_type;
+#endif
    pdev->sync_types[st_idx++] = NULL;
    assert(st_idx <= ARRAY_SIZE(pdev->sync_types));
    pdev->vk.supported_sync_types = pdev->sync_types;
