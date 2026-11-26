@@ -31,6 +31,11 @@
  *   --triangle-merge   a fragment function: KosmicKrisp's pass that keeps
  *                      Metal from merging triangles, run on the lowered NIR
  *                      as the driver runs it, for a test of the pass
+ *   --images-by-handle every storage image is reached by its handle in
+ *                      memory, as KosmicKrisp reaches it: the push constants
+ *                      are one 64-bit address of a table, and binding B's
+ *                      handle is at 8 * B in it. For a test of the
+ *                      translator's bindless_image_* on the Mac
  */
 
 #include <stdio.h>
@@ -40,6 +45,8 @@
 #include "air_spirv.h"
 #include "nir_to_air.h"
 #include "nir_to_msl.h"
+
+#include "nir_builder.h"
 
 static int
 write_file(const char *path, const void *data, size_t size)
@@ -81,6 +88,95 @@ debug_callback(void *priv, enum nir_spirv_debug_level level, size_t offset,
       fprintf(stderr, "airc: SPIR-V at %zu: %s\n", offset, message);
 }
 
+/*
+ * --images-by-handle: what KosmicKrisp's kk_nir_lower_descriptors and
+ * kk_nir_lower_textures make of a storage image, for 2D, 2D arrays and 3D:
+ * the handle loaded by load_texture_handle_kk from an address, with the
+ * variable's access as nir_to_msl's flags, bindless_image_* on it, a value
+ * written padded to four components, and a fence after a write or an
+ * atomic on an image that is also read. The address is the table's in the
+ * push constants, plus 8 bytes a binding.
+ */
+struct by_handle {
+   nir_variable *table;
+};
+
+static bool
+image_by_handle(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct by_handle *state = data;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_levels:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      break;
+   default:
+      return false;
+   }
+   nir_variable *var = nir_intrinsic_get_var(intr, 0);
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *table = nir_load_deref(
+      b, nir_build_deref_struct(b, nir_build_deref_var(b, state->table), 0));
+   nir_def *address = nir_iadd_imm(b, table, 8 * var->data.binding);
+
+   nir_alu_type type;
+   if (nir_intrinsic_has_atomic_op(intr))
+      type = nir_atomic_op_type(nir_intrinsic_atomic_op(intr)) |
+             intr->src[3].ssa->bit_size;
+   else if (nir_intrinsic_has_dest_type(intr))
+      type = nir_intrinsic_dest_type(intr);
+   else if (nir_intrinsic_has_src_type(intr))
+      type = nir_intrinsic_src_type(intr);
+   else
+      type = nir_type_uint32;
+   nir_def *handle = nir_load_texture_handle_kk(
+      b, 1, 64, address, .dest_type = type,
+      .image_dim = nir_intrinsic_image_dim(intr),
+      .image_array = nir_intrinsic_image_array(intr),
+      .access = nir_intrinsic_access(intr) | var->data.access,
+      .flags = msl_convert_access_flag(var->data.access));
+   nir_rewrite_image_intrinsic(intr, handle, nir_image_intrinsic_type_bindless);
+
+   if (intr->intrinsic == nir_intrinsic_bindless_image_store)
+      nir_src_rewrite(&intr->src[3], nir_pad_vec4(b, intr->src[3].ssa));
+   if ((intr->intrinsic == nir_intrinsic_bindless_image_store ||
+        intr->intrinsic == nir_intrinsic_bindless_image_atomic ||
+        intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap) &&
+       !((nir_intrinsic_access(intr) | var->data.access) & ACCESS_NON_READABLE)) {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_bindless_image_fence_kk(b, handle);
+   }
+   return true;
+}
+
+static bool
+images_by_handle(nir_shader *nir)
+{
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_push_const) {
+      fprintf(stderr, "airc: --images-by-handle wants a shader with no push "
+                      "constants\n");
+      return false;
+   }
+   struct glsl_struct_field field = {
+      .type = glsl_uint64_t_type(),
+      .name = "table",
+      .offset = 0,
+   };
+   struct by_handle state = {
+      .table = nir_variable_create(nir, nir_var_mem_push_const,
+                                   glsl_struct_type(&field, 1, "Table", false),
+                                   "images"),
+   };
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, image_by_handle,
+            nir_metadata_control_flow, &state);
+   NIR_PASS(_, nir, nir_remove_dead_derefs);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_image, NULL);
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -90,7 +186,7 @@ main(int argc, char **argv)
    struct air_options options = {0};
    struct air_slot slots[AIR_MAX_BINDINGS];
    struct air_shader_info wrapped = {0};
-   bool print_nir = false, triangle_merge = false;
+   bool print_nir = false, triangle_merge = false, by_handle = false;
 
    options.slots = slots;
    for (int i = 1; i < argc; i++) {
@@ -134,6 +230,8 @@ main(int argc, char **argv)
          slot->slot = atoi(argv[++i]);
       } else if (!strcmp(a, "--triangle-merge")) {
          triangle_merge = true;
+      } else if (!strcmp(a, "--images-by-handle")) {
+         by_handle = true;
       } else if (!strcmp(a, "--flip-y")) {
          options.flip_y = true;
       } else if (!strcmp(a, "--nir")) {
@@ -201,6 +299,8 @@ main(int argc, char **argv)
    size_t bitcode_size = 0;
    int status = 0;
 
+   if (by_handle && !images_by_handle(nir))
+      return 4;
    bool ok = air_lower_nir(nir, &options, &info, &error);
    if (ok && triangle_merge && nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, msl_disable_triangle_merge);

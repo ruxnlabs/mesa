@@ -229,6 +229,8 @@ struct air_ctx {
     * comparing exchange takes its expected value in. */
    struct air_value *scratch;
    struct air_value *expected;
+   /* The same for a comparing exchange on a texture: a vector of four. */
+   struct air_value *expected4;
 
    struct air_io_slot outputs[AIR_IO_SLOTS];
    struct air_result results[MAX_RESULTS];
@@ -1738,10 +1740,14 @@ shared_pointer(struct air_ctx *ctx, nir_src offset, unsigned base)
  *   air.simd_prefix_exclusive_OP.T(value)      exclusive_scan
  *
  * T is u.i32 or s.i32 for an integer, f32 for a float. The public compiler
- * declares them convergent, nounwind and willreturn, and so does this.
+ * declares them convergent, nounwind and willreturn, and so does this; and
+ * air.wg.barrier the same (emit_barrier). A barrier that is not convergent
+ * may be copied into the arms of a branch before it by Metal's compiler:
+ * then the threads of a SIMD-group that took the other arm pass it before
+ * the first thread is done with what comes before it.
  */
 static struct air_value *
-simd_call(struct air_ctx *ctx, const char *name, struct air_type *returns,
+convergent_call(struct air_ctx *ctx, const char *name, struct air_type *returns,
           struct air_value **args, unsigned count)
 {
    bool known = air_get_function(ctx->m, name) != NULL;
@@ -1768,14 +1774,14 @@ emit_subgroup(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_ballot: {
       struct air_value *condition = get_src(ctx, intr->src[0]);
       struct air_value *bits =
-         simd_call(ctx, "air.simd_ballot.i64", ctx->i64, &condition, 1);
+         convergent_call(ctx, "air.simd_ballot.i64", ctx->i64, &condition, 1);
       *def = resize_int(ctx, bits, 32, false);
       return;
    }
    case nir_intrinsic_vote_any:
    case nir_intrinsic_vote_all: {
       struct air_value *condition = get_src(ctx, intr->src[0]);
-      *def = simd_call(ctx,
+      *def = convergent_call(ctx,
                        intr->intrinsic == nir_intrinsic_vote_any
                           ? "air.simd_any"
                           : "air.simd_all",
@@ -1783,7 +1789,7 @@ emit_subgroup(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       return;
    }
    case nir_intrinsic_elect:
-      *def = simd_call(ctx, "air.simd_is_first", ctx->i1, NULL, 0);
+      *def = convergent_call(ctx, "air.simd_is_first", ctx->i1, NULL, 0);
       return;
    default:
       break;
@@ -1812,7 +1818,7 @@ emit_subgroup(struct air_ctx *ctx, nir_intrinsic_instr *intr)
          struct air_value *args[2] = {halves[i], lane};
          halves[i] = resize_int(
             ctx,
-            simd_call(ctx,
+            convergent_call(ctx,
                       first ? "air.simd_broadcast_first.u.i32"
                             : "air.simd_shuffle.u.i32",
                       ctx->i32, args, first ? 1 : 2),
@@ -1901,7 +1907,7 @@ emit_subgroup(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    default:
       UNREACHABLE("not a subgroup operation");
    }
-   *def = simd_call(ctx, name, value->type, args, count);
+   *def = convergent_call(ctx, name, value->type, args, count);
 }
 
 /* An alloca at the start of the entry block, where LLVM wants it, made from
@@ -1987,7 +1993,10 @@ emit_barrier(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       return;
    struct air_value *args[] = {const_i32(ctx, flags), const_i32(ctx, 5),
                                const_i32(ctx, 1)};
-   air_call(ctx, name, air_type_void(ctx->m), args, 3);
+   if (!strcmp(name, "air.wg.barrier"))
+      convergent_call(ctx, name, air_type_void(ctx->m), args, 3);
+   else
+      air_call(ctx, name, air_type_void(ctx->m), args, 3);
 }
 
 static void
@@ -2264,7 +2273,16 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_image_load:
    case nir_intrinsic_image_store:
    case nir_intrinsic_image_size:
+   case nir_intrinsic_image_levels:
    case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_bindless_image_size:
+   case nir_intrinsic_bindless_image_levels:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_bindless_image_fence_kk:
       emit_image(ctx, intr);
       break;
 
@@ -2842,28 +2860,133 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
 /*
  * Storage images: textures read and written in place.
  *
- *   air.read_texture_DIM.T(texture, air.get_read_sampler(), where, [face],
- *                          [layer], [offset], level, access)
- *   air.write_texture_DIM.T(texture, where, [face], [layer], value, level,
- *                           access)
+ *   air.read_texture_DIM[.device_coherent].T(texture, air.get_read_sampler(),
+ *                          where, [face], [layer], [offset], level, access)
+ *   air.write_texture_DIM[.device_coherent].T(texture, where, [face], [layer],
+ *                           value, level, access)
  *
- * with access 1 for a texture that is read, 2 written, 3 both. And for a
- * plain 2D texture (tools/pvg-shader/probes/t4.metal):
+ * with access 1 for a texture that is read, 2 written, 3 both. And
+ * (tools/pvg-shader/probes/t4.metal and c1.metal):
  *
- *   air.atomic_fetch_OP_explicit_texture_2d.T(texture, where, <2 x i32> 0,
- *                                             value, 0, access)
- *   air.atomic_exchange_explicit_texture_2d.T(the same)
+ *   air.atomic_fetch_OP_explicit_texture_DIM.T(texture, where, [layer],
+ *                                              <N x i32> 0, value, 0, access)
+ *   air.atomic_exchange_explicit_texture_DIM.T(the same)
+ *   air.atomic_compare_exchange_weak_explicit_texture_DIM.T(texture, where,
+ *       [layer], <N x i32> 0, <4 x i32> *expected, desired, 0, 0, access)
+ *   air.fence_texture_DIM(texture)
+ *   air.get_num_mip_levels_texture_DIM(texture)
  *
- * with OP add, min, max, and, or, xor, the value in every component of a
- * vector of four, and the old value in the first component of what it
- * returns. What the zeroes after the place say is not known; they are
- * written as the public compiler writes them.
+ * for DIM 2d, 2d_array and 3d, with OP add, min, max, and, or, xor, the
+ * value in every component of a vector of four, and the old value in the
+ * first component of what it returns; the comparing exchange leaves the old
+ * value where the expected one was. What the zeroes after the place say is
+ * not known; they are written as the public compiler writes them.
+ *
+ * A storage image is an argument of the function, image_*, or a texture
+ * whose handle the shader read from memory, bindless_image_* on what
+ * load_texture_handle_kk gave, as KosmicKrisp has them. That load's flags
+ * are nir_to_msl's access, MSL_ACCESS_READ 1, WRITE 2 and READ_WRITE 3, the
+ * numbers Metal's access takes; nir_to_msl declares a texture that is read
+ * and written memory_coherence_device, which names its reads and writes
+ * .device_coherent, and so does this.
  */
+
+struct image_ref {
+   struct air_value *texture;
+   const char *dim;
+   unsigned coords;
+   bool array, cube;
+   unsigned access;
+   bool coherent;
+   /* The texture's texels are signed integers. */
+   bool is_signed;
+};
+
+/* The load_texture_handle_kk a handle came from, or NULL. */
+static nir_intrinsic_instr *
+handle_load(nir_src src)
+{
+   nir_intrinsic_instr *load = nir_src_as_intrinsic(src);
+   if (load && load->intrinsic == nir_intrinsic_load_texture_handle_kk)
+      return load;
+   return NULL;
+}
+
+static bool
+image_ref(struct air_ctx *ctx, nir_intrinsic_instr *intr, struct image_ref *ref)
+{
+   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   bool array = nir_intrinsic_image_array(intr);
+   bool by_handle = intr->intrinsic != nir_intrinsic_image_load &&
+                    intr->intrinsic != nir_intrinsic_image_store &&
+                    intr->intrinsic != nir_intrinsic_image_size &&
+                    intr->intrinsic != nir_intrinsic_image_atomic &&
+                    intr->intrinsic != nir_intrinsic_image_atomic_swap &&
+                    intr->intrinsic != nir_intrinsic_image_levels;
+   *ref = (struct image_ref){0};
+
+   if (by_handle) {
+      nir_intrinsic_instr *load = handle_load(intr->src[0]);
+      ref->texture = get_src(ctx, intr->src[0]);
+      ref->access = 3;
+      if (load) {
+         /* The fence has no dimension of its own. */
+         dim = nir_intrinsic_image_dim(load);
+         array = nir_intrinsic_image_array(load);
+         if (nir_intrinsic_flags(load) >= 1 && nir_intrinsic_flags(load) <= 3)
+            ref->access = nir_intrinsic_flags(load);
+         ref->is_signed =
+            nir_alu_type_get_base_type(nir_intrinsic_dest_type(load)) ==
+            nir_type_int;
+      } else if (intr->intrinsic == nir_intrinsic_bindless_image_fence_kk) {
+         fail(ctx, "a fence on a texture that is not loaded by its handle");
+         return false;
+      }
+      ref->coherent = ref->access == 3;
+   } else {
+      if (!nir_src_is_const(intr->src[0])) {
+         fail(ctx, "a storage image chosen by a variable");
+         return false;
+      }
+      unsigned entry = nir_src_as_uint(intr->src[0]);
+      const struct air_binding *binding = &ctx->info->bindings[entry];
+      ref->texture = arg(ctx, ctx->binding_arg[entry]);
+      ref->access = strstr(binding->type_name, ", read>")    ? 1
+                    : strstr(binding->type_name, ", write>") ? 2
+                                                             : 3;
+      ref->is_signed = strstr(binding->type_name, "<int") != NULL;
+   }
+
+   ref->array = array;
+   switch (dim) {
+   case GLSL_SAMPLER_DIM_1D:
+      ref->dim = array ? "1d_array" : "1d";
+      ref->coords = 1;
+      break;
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_RECT:
+      ref->dim = array ? "2d_array" : "2d";
+      ref->coords = 2;
+      break;
+   case GLSL_SAMPLER_DIM_3D:
+      ref->dim = "3d";
+      ref->coords = 3;
+      break;
+   case GLSL_SAMPLER_DIM_CUBE:
+      ref->dim = array ? "cube_array" : "cube";
+      ref->coords = 2;
+      ref->cube = true;
+      break;
+   default:
+      fail(ctx, "a storage image of dimension %u", dim);
+      return false;
+   }
+   return true;
+}
 
 static void
 emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
-                  struct air_value *texture, struct air_value *access,
-                  const char *dim, bool is_signed)
+                  const struct image_ref *ref)
 {
    static const struct {
       nir_atomic_op op;
@@ -2874,87 +2997,107 @@ emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
       {nir_atomic_op_umax, "fetch_max"}, {nir_atomic_op_iand, "fetch_and"},
       {nir_atomic_op_ior, "fetch_or"},   {nir_atomic_op_ixor, "fetch_xor"},
       {nir_atomic_op_xchg, "exchange"},
+      {nir_atomic_op_cmpxchg, "compare_exchange_weak"},
    };
+   nir_atomic_op op = nir_intrinsic_atomic_op(intr);
    const char *op_name = NULL;
    for (unsigned i = 0; i < ARRAY_SIZE(ops); i++) {
-      if (ops[i].op == nir_intrinsic_atomic_op(intr))
+      if (ops[i].op == op)
          op_name = ops[i].name;
    }
-   if (!op_name || strcmp(dim, "2d") || intr->def.bit_size != 32) {
-      fail(ctx, "an atomic operation %u on a storage image of kind %s",
-           nir_intrinsic_atomic_op(intr), dim);
+   bool known_dim = !strcmp(ref->dim, "2d") || !strcmp(ref->dim, "2d_array") ||
+                    !strcmp(ref->dim, "3d");
+   if (!op_name || !known_dim || intr->def.bit_size != 32) {
+      fail(ctx, "an atomic operation %u on a storage image of kind %s", op,
+           ref->dim);
       return;
    }
-   static const uint8_t first[] = {0, 1};
+   /* A minimum or a maximum says how it compares; the others are the
+    * same either way, and take the texture's kind. */
+   bool is_signed = op == nir_atomic_op_imin || op == nir_atomic_op_imax ||
+                    ((op != nir_atomic_op_umin && op != nir_atomic_op_umax) &&
+                     ref->is_signed);
+
+   static const uint8_t first[] = {0, 1, 2};
    struct air_value *coord = to_int(ctx, get_src(ctx, intr->src[1]));
-   struct air_value *where = swizzle(ctx, coord, first, 2);
-   struct air_value *value = splat(ctx, to_int(ctx, get_src(ctx, intr->src[3])), 4);
-   struct air_value *args[] = {
-      texture, where, air_const_null(where->type), value, const_i32(ctx, 0),
-      access,
-   };
-   char name[96];
+   unsigned place = ref->array ? 2 : ref->coords;
+   struct call_args args = {0};
+   push(&args, ref->texture);
+   push(&args, swizzle(ctx, coord, first, place));
+   if (ref->array) {
+      uint8_t last = 2;
+      push(&args, swizzle(ctx, coord, &last, 1));
+   }
+   push(&args, air_const_null(air_type_vector(ctx->m, ctx->i32, place)));
+
+   struct air_type *v4i32 = air_type_vector(ctx->m, ctx->i32, 4);
+   char name[112];
    snprintf(name, sizeof(name), "air.atomic_%s_explicit_texture_%s.%c.v4i32",
-            op_name, dim, is_signed ? 's' : 'u');
-   struct air_value *old = air_call(
-      ctx, name, air_type_vector(ctx->m, ctx->i32, 4), args, ARRAY_SIZE(args));
+            op_name, ref->dim, is_signed ? 's' : 'u');
+   if (op == nir_atomic_op_cmpxchg) {
+      if (!ctx->expected4)
+         ctx->expected4 = entry_alloca(ctx, v4i32, 16);
+      struct air_value *expected =
+         air_build_cast(&ctx->b, AIR_OP_BITCAST, ctx->expected4,
+                        air_type_typed_pointer(ctx->m, v4i32, 0));
+      air_build_store(&ctx->b,
+                      splat(ctx, to_int(ctx, get_src(ctx, intr->src[3])), 4),
+                      expected, 16);
+      push(&args, expected);
+      push(&args, splat(ctx, to_int(ctx, get_src(ctx, intr->src[4])), 4));
+      push(&args, const_i32(ctx, 0));
+      push(&args, const_i32(ctx, 0));
+      push(&args, const_i32(ctx, ref->access));
+      air_call(ctx, name, ctx->i1, args.values, args.count);
+      struct air_value *old = air_build_load(&ctx->b, v4i32, expected, 16);
+      ctx->defs[intr->def.index] = build_extract_element(ctx, old, 0);
+      return;
+   }
+   push(&args, splat(ctx, to_int(ctx, get_src(ctx, intr->src[3])), 4));
+   push(&args, const_i32(ctx, 0));
+   push(&args, const_i32(ctx, ref->access));
+   struct air_value *old =
+      air_call(ctx, name, v4i32, args.values, args.count);
    ctx->defs[intr->def.index] = build_extract_element(ctx, old, 0);
 }
 
 static void
 emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 {
-   if (!nir_src_is_const(intr->src[0])) {
-      fail(ctx, "a storage image chosen by a variable");
+   struct image_ref ref;
+   if (!image_ref(ctx, intr, &ref))
       return;
-   }
-   unsigned entry = nir_src_as_uint(intr->src[0]);
-   const struct air_binding *binding = &ctx->info->bindings[entry];
-   struct air_value *texture = arg(ctx, ctx->binding_arg[entry]);
-   bool array = nir_intrinsic_image_array(intr);
-   bool cube = false;
-   unsigned coords;
-   const char *dim;
-
-   switch (nir_intrinsic_image_dim(intr)) {
-   case GLSL_SAMPLER_DIM_1D:
-      dim = array ? "1d_array" : "1d";
-      coords = 1;
-      break;
-   case GLSL_SAMPLER_DIM_2D:
-   case GLSL_SAMPLER_DIM_RECT:
-      dim = array ? "2d_array" : "2d";
-      coords = 2;
-      break;
-   case GLSL_SAMPLER_DIM_3D:
-      dim = "3d";
-      coords = 3;
-      break;
-   case GLSL_SAMPLER_DIM_CUBE:
-      dim = array ? "cube_array" : "cube";
-      coords = 2;
-      cube = true;
-      break;
-   default:
-      fail(ctx, "a storage image of dimension %u",
-           nir_intrinsic_image_dim(intr));
-      return;
-   }
-   struct air_value *access = const_i32(
-      ctx, strstr(binding->type_name, ", read>")    ? 1
-           : strstr(binding->type_name, ", write>") ? 2
-                                                    : 3);
+   struct air_value *texture = ref.texture;
+   struct air_value *access = const_i32(ctx, ref.access);
+   const char *dim = ref.dim;
+   unsigned coords = ref.coords;
+   bool array = ref.array, cube = ref.cube;
    static const uint8_t first[] = {0, 1, 2, 3};
    struct call_args args = {0};
-   char name[96];
+   char name[112];
 
-   if (intr->intrinsic == nir_intrinsic_image_atomic) {
-      emit_image_atomic(ctx, intr, texture, access, dim,
-                        strstr(binding->type_name, "<int") != NULL);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      emit_image_atomic(ctx, intr, &ref);
       return;
+   case nir_intrinsic_bindless_image_fence_kk:
+      snprintf(name, sizeof(name), "air.fence_texture_%s", dim);
+      air_call(ctx, name, air_type_void(ctx->m), &texture, 1);
+      return;
+   case nir_intrinsic_image_levels:
+   case nir_intrinsic_bindless_image_levels:
+      snprintf(name, sizeof(name), "air.get_num_mip_levels_texture_%s", dim);
+      ctx->defs[intr->def.index] = air_call(ctx, name, ctx->i32, &texture, 1);
+      return;
+   default:
+      break;
    }
 
-   if (intr->intrinsic == nir_intrinsic_image_size) {
+   if (intr->intrinsic == nir_intrinsic_image_size ||
+       intr->intrinsic == nir_intrinsic_bindless_image_size) {
       static const char *sizes[] = {"width", "height", "depth"};
       struct air_value *parts[4];
       unsigned count = 0;
@@ -2974,12 +3117,14 @@ emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    }
 
    struct air_value *coord = to_int(ctx, get_src(ctx, intr->src[1]));
-   bool store = intr->intrinsic == nir_intrinsic_image_store;
+   bool store = intr->intrinsic == nir_intrinsic_image_store ||
+                intr->intrinsic == nir_intrinsic_bindless_image_store;
    nir_alu_type base = nir_alu_type_get_base_type(
       store ? nir_intrinsic_src_type(intr) : nir_intrinsic_dest_type(intr));
    const char *returns_name = base == nir_type_int    ? "s.v4i32"
                               : base == nir_type_uint ? "u.v4i32"
                                                       : "v4f32";
+   const char *coherent = ref.coherent ? ".device_coherent" : "";
    struct air_type *value_type = air_type_vector(
       ctx->m, base == nir_type_float ? ctx->f32 : ctx->i32, 4);
 
@@ -3014,7 +3159,7 @@ emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       push(&args, value);
       push(&args, to_int(ctx, get_src(ctx, intr->src[4])));
       push(&args, access);
-      snprintf(name, sizeof(name), "air.write_texture_%s.%s", dim,
+      snprintf(name, sizeof(name), "air.write_texture_%s%s.%s", dim, coherent,
                returns_name);
       air_call(ctx, name, air_type_void(ctx->m), args.values, args.count);
       return;
@@ -3024,7 +3169,8 @@ emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       push(&args, air_const_null(air_type_vector(ctx->m, ctx->i32, coords)));
    push(&args, to_int(ctx, get_src(ctx, intr->src[3])));
    push(&args, access);
-   snprintf(name, sizeof(name), "air.read_texture_%s.%s", dim, returns_name);
+   snprintf(name, sizeof(name), "air.read_texture_%s%s.%s", dim, coherent,
+            returns_name);
    struct air_type *members[] = {value_type, ctx->i8};
    struct air_value *call =
       air_call(ctx, name, air_type_struct(ctx->m, members, 2, false),

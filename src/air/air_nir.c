@@ -414,7 +414,9 @@ gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_store:
    case nir_intrinsic_image_deref_size:
-   case nir_intrinsic_image_deref_atomic: {
+   case nir_intrinsic_image_deref_levels:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap: {
       /* A storage image is a texture that is read or written in place,
        * with no sampler. */
       nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
@@ -440,8 +442,7 @@ gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    }
    case nir_intrinsic_image_deref_samples:
-   case nir_intrinsic_image_deref_atomic_swap:
-      fail(state, "a comparing exchange on a storage image");
+      fail(state, "the samples of a storage image");
       return false;
    case nir_intrinsic_get_ssbo_size:
       fail(state, "a storage buffer whose length is asked for");
@@ -563,7 +564,9 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (intr->intrinsic == nir_intrinsic_image_deref_load ||
        intr->intrinsic == nir_intrinsic_image_deref_store ||
        intr->intrinsic == nir_intrinsic_image_deref_size ||
-       intr->intrinsic == nir_intrinsic_image_deref_atomic) {
+       intr->intrinsic == nir_intrinsic_image_deref_levels ||
+       intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+       intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
       nir_variable *var = nir_src_as_deref(intr->src[0])->var;
       int entry = find_binding(state->info, AIR_BINDING_TEXTURE,
                                var->data.descriptor_set, var->data.binding);
@@ -617,6 +620,76 @@ optimize(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_loop);
       NIR_PASS(progress, nir, nir_lower_pack);
    } while (progress);
+}
+
+/*
+ * A float's test for NaN or infinity as a test of its bits. Metal's compiler
+ * takes a module with fast math, and a value made by an operation with
+ * fast-math flags is one it may take as never NaN or infinite: then x != x
+ * and |x| == inf are false before the shader runs, even where NIR asks for
+ * them to be kept. Apple's public compiler writes isnan and isinf as tests
+ * of the bits, (bits & ~sign) > exponent and == exponent, and so does this,
+ * for each form NIR leaves the tests in: a != a, a == a, |a| == inf,
+ * |a| != inf and |a| < inf.
+ */
+static bool
+is_self_compare(nir_alu_instr *alu)
+{
+   return nir_alu_srcs_equal(alu, alu, 0, 1);
+}
+
+/* Whether source `i` is |a| and the other one infinity; *a is then a. */
+static bool
+is_abs_against_inf(nir_alu_instr *alu, unsigned i, nir_scalar *a)
+{
+   nir_scalar abs = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), i);
+   nir_scalar other =
+      nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1 - i);
+   if (!nir_scalar_is_alu(abs) || nir_scalar_alu_op(abs) != nir_op_fabs ||
+       !nir_scalar_is_const(other))
+      return false;
+   if (nir_scalar_as_float(other) != INFINITY)
+      return false;
+   *a = nir_scalar_chase_alu_src(abs, 0);
+   return true;
+}
+
+static bool
+lower_float_class(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->def.num_components != 1)
+      return false;
+   unsigned bits = nir_src_bit_size(alu->src[0].src);
+   if (bits != 16 && bits != 32)
+      return false;
+   uint32_t magnitude = bits == 16 ? 0x7fff : 0x7fffffff;
+   uint32_t exponent = bits == 16 ? 0x7c00 : 0x7f800000;
+   b->cursor = nir_before_instr(&alu->instr);
+
+   nir_def *top = nir_imm_intN_t(b, exponent, bits);
+   nir_scalar a;
+   nir_def *test = NULL;
+   if ((alu->op == nir_op_fneu || alu->op == nir_op_feq) &&
+       is_self_compare(alu)) {
+      nir_def *m = nir_iand_imm(b, nir_mov_alu(b, alu->src[0], 1), magnitude);
+      /* NaN: more than the exponent's bits all set. */
+      test = alu->op == nir_op_fneu ? nir_ult(b, top, m) : nir_uge(b, top, m);
+   } else if ((alu->op == nir_op_fneu || alu->op == nir_op_feq ||
+               alu->op == nir_op_flt) &&
+              is_abs_against_inf(alu, 0, &a)) {
+      nir_def *m = nir_iand_imm(b, nir_mov_scalar(b, a), magnitude);
+      test = alu->op == nir_op_feq    ? nir_ieq(b, m, top)
+             : alu->op == nir_op_fneu ? nir_ine(b, m, top)
+                                      : nir_ult(b, m, top);
+   } else if ((alu->op == nir_op_fneu || alu->op == nir_op_feq) &&
+              is_abs_against_inf(alu, 1, &a)) {
+      nir_def *m = nir_iand_imm(b, nir_mov_scalar(b, a), magnitude);
+      test = alu->op == nir_op_feq ? nir_ieq(b, m, top) : nir_ine(b, m, top);
+   }
+   if (!test)
+      return false;
+   nir_def_replace(&alu->def, test);
+   return true;
 }
 
 static void
@@ -919,6 +992,8 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
             type_size_vec4, (nir_lower_io_options)0);
 
    optimize(nir);
+   NIR_PASS(_, nir, nir_shader_alu_pass, lower_float_class,
+            nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_opt_dce);
 
    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
