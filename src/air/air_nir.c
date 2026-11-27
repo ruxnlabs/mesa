@@ -22,6 +22,10 @@
 
 const nir_shader_compiler_options air_nir_options = {
    .lower_fdph = true,
+   /* SPIR-V's Fma is NIR's ffma_weak: kept, and written as air.fma, which
+    * is what Apple's compiler writes for Metal's fma(). */
+   .float_mul_add16 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_keep_weak_ffma,
+   .float_mul_add32 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_keep_weak_ffma,
    .has_fsub = true,
    .has_isub = true,
    .lower_extract_word = true,
@@ -148,6 +152,8 @@ air_gather_io(nir_shader *nir, nir_variable_mode mode,
 struct lower_state {
    struct air_shader_info *info;
    char *error;
+   /* A storage buffer's length is asked for. */
+   bool wants_sizes;
 };
 
 static void
@@ -414,7 +420,9 @@ gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_store:
    case nir_intrinsic_image_deref_size:
-   case nir_intrinsic_image_deref_atomic: {
+   case nir_intrinsic_image_deref_levels:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap: {
       /* A storage image is a texture that is read or written in place,
        * with no sampler. */
       nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
@@ -440,11 +448,11 @@ gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    }
    case nir_intrinsic_image_deref_samples:
-   case nir_intrinsic_image_deref_atomic_swap:
-      fail(state, "a comparing exchange on a storage image");
+      fail(state, "the samples of a storage image");
       return false;
    case nir_intrinsic_get_ssbo_size:
-      fail(state, "a storage buffer whose length is asked for");
+   case nir_intrinsic_deref_buffer_array_length:
+      state->wants_sizes = true;
       return false;
    default:
       return false;
@@ -479,6 +487,11 @@ assign_slots(struct lower_state *state, const struct air_options *options)
    for (unsigned i = 0; i < info->num_bindings; i++) {
       struct air_binding *b = &info->bindings[i];
       b->slot = UINT32_MAX;
+      if (b->buffer_sizes) {
+         b->slot = AIR_BUFFER_SIZES_SLOT;
+         taken[b->kind][b->slot / 64] |= BITFIELD64_BIT(b->slot % 64);
+         continue;
+      }
       for (unsigned j = 0; j < options->num_slots; j++) {
          const struct air_slot *s = &options->slots[j];
          if (s->kind == b->kind && s->set == b->set &&
@@ -563,7 +576,9 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (intr->intrinsic == nir_intrinsic_image_deref_load ||
        intr->intrinsic == nir_intrinsic_image_deref_store ||
        intr->intrinsic == nir_intrinsic_image_deref_size ||
-       intr->intrinsic == nir_intrinsic_image_deref_atomic) {
+       intr->intrinsic == nir_intrinsic_image_deref_levels ||
+       intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+       intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
       nir_variable *var = nir_src_as_deref(intr->src[0])->var;
       int entry = find_binding(state->info, AIR_BINDING_TEXTURE,
                                var->data.descriptor_set, var->data.binding);
@@ -586,6 +601,36 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    b->cursor = nir_before_instr(&intr->instr);
    /* The address of a block: its entry, and an offset of nothing. */
    nir_def_replace(&intr->def, nir_imm_ivec2(b, entry, 0));
+   return true;
+}
+
+/* A storage buffer's length, get_ssbo_size, which nir_lower_explicit_io
+ * makes of SPIR-V's OpArrayLength: the buffer's entry is the first word
+ * of its address, which the descriptor's lowering made an immediate, and
+ * its length is word SLOT of the buffer of lengths. */
+static bool
+lower_buffer_length(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct lower_state *state = data;
+   if (intr->intrinsic != nir_intrinsic_get_ssbo_size)
+      return false;
+   int sizes = -1;
+   for (unsigned i = 0; i < state->info->num_bindings; i++) {
+      if (state->info->bindings[i].buffer_sizes)
+         sizes = i;
+   }
+   nir_scalar address = nir_scalar_resolved(intr->src[0].ssa, 0);
+   if (sizes < 0 || !nir_scalar_is_const(address)) {
+      fail(state, "a length of a storage buffer chosen by a variable");
+      return false;
+   }
+   unsigned slot = state->info->bindings[nir_scalar_as_uint(address)].slot;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *length =
+      nir_load_ubo(b, 1, 32, nir_imm_int(b, sizes), nir_imm_int(b, 4 * slot),
+                   .align_mul = 4, .align_offset = 0, .range_base = 0,
+                   .range = ~0);
+   nir_def_replace(&intr->def, length);
    return true;
 }
 
@@ -617,6 +662,76 @@ optimize(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_loop);
       NIR_PASS(progress, nir, nir_lower_pack);
    } while (progress);
+}
+
+/*
+ * A float's test for NaN or infinity as a test of its bits. Metal's compiler
+ * takes a module with fast math, and a value made by an operation with
+ * fast-math flags is one it may take as never NaN or infinite: then x != x
+ * and |x| == inf are false before the shader runs, even where NIR asks for
+ * them to be kept. Apple's public compiler writes isnan and isinf as tests
+ * of the bits, (bits & ~sign) > exponent and == exponent, and so does this,
+ * for each form NIR leaves the tests in: a != a, a == a, |a| == inf,
+ * |a| != inf and |a| < inf.
+ */
+static bool
+is_self_compare(nir_alu_instr *alu)
+{
+   return nir_alu_srcs_equal(alu, alu, 0, 1);
+}
+
+/* Whether source `i` is |a| and the other one infinity; *a is then a. */
+static bool
+is_abs_against_inf(nir_alu_instr *alu, unsigned i, nir_scalar *a)
+{
+   nir_scalar abs = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), i);
+   nir_scalar other =
+      nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1 - i);
+   if (!nir_scalar_is_alu(abs) || nir_scalar_alu_op(abs) != nir_op_fabs ||
+       !nir_scalar_is_const(other))
+      return false;
+   if (nir_scalar_as_float(other) != INFINITY)
+      return false;
+   *a = nir_scalar_chase_alu_src(abs, 0);
+   return true;
+}
+
+static bool
+lower_float_class(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->def.num_components != 1)
+      return false;
+   unsigned bits = nir_src_bit_size(alu->src[0].src);
+   if (bits != 16 && bits != 32)
+      return false;
+   uint32_t magnitude = bits == 16 ? 0x7fff : 0x7fffffff;
+   uint32_t exponent = bits == 16 ? 0x7c00 : 0x7f800000;
+   b->cursor = nir_before_instr(&alu->instr);
+
+   nir_def *top = nir_imm_intN_t(b, exponent, bits);
+   nir_scalar a;
+   nir_def *test = NULL;
+   if ((alu->op == nir_op_fneu || alu->op == nir_op_feq) &&
+       is_self_compare(alu)) {
+      nir_def *m = nir_iand_imm(b, nir_mov_alu(b, alu->src[0], 1), magnitude);
+      /* NaN: more than the exponent's bits all set. */
+      test = alu->op == nir_op_fneu ? nir_ult(b, top, m) : nir_uge(b, top, m);
+   } else if ((alu->op == nir_op_fneu || alu->op == nir_op_feq ||
+               alu->op == nir_op_flt) &&
+              is_abs_against_inf(alu, 0, &a)) {
+      nir_def *m = nir_iand_imm(b, nir_mov_scalar(b, a), magnitude);
+      test = alu->op == nir_op_feq    ? nir_ieq(b, m, top)
+             : alu->op == nir_op_fneu ? nir_ine(b, m, top)
+                                      : nir_ult(b, m, top);
+   } else if ((alu->op == nir_op_fneu || alu->op == nir_op_feq) &&
+              is_abs_against_inf(alu, 1, &a)) {
+      nir_def *m = nir_iand_imm(b, nir_mov_scalar(b, a), magnitude);
+      test = alu->op == nir_op_feq ? nir_ieq(b, m, top) : nir_ine(b, m, top);
+   }
+   if (!test)
+      return false;
+   nir_def_replace(&alu->def, test);
+   return true;
 }
 
 static void
@@ -778,6 +893,74 @@ function_temp_deref_bits(nir_shader *nir)
    return 32;
 }
 
+/*
+ * What a Vulkan driver lowers before its back end and airc has no driver
+ * for: a subpass input, read as a texture at the fragment's place, which
+ * is what SPIRV-Cross makes of one for a Mac (a texture2d read at
+ * gl_FragCoord.xy); and the view's index, 0 where there is no multiview.
+ * KosmicKrisp lowers both itself, so in the guest none is left.
+ */
+static bool
+is_subpass(const struct glsl_type *type)
+{
+   type = glsl_without_array(type);
+   return glsl_type_is_image(type) &&
+          glsl_get_sampler_dim(type) == GLSL_SAMPLER_DIM_SUBPASS;
+}
+
+static bool
+lower_driver_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   if (intr->intrinsic == nir_intrinsic_load_view_index) {
+      nir_def_replace(&intr->def, nir_imm_int(b, 0));
+      return true;
+   }
+   if (intr->intrinsic != nir_intrinsic_image_deref_load)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS)
+      return false;
+   nir_def *place = nir_f2i32(b, nir_trim_vector(b, nir_load_frag_coord(b), 2));
+   nir_def *coord = nir_iadd(b, place, nir_trim_vector(b, intr->src[1].ssa, 2));
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_intrinsic_dest_type(intr);
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   nir_def_replace(&intr->def,
+                   nir_trim_vector(b, &tex->def, intr->def.num_components));
+   return true;
+}
+
+static bool
+lower_driver_things(nir_shader *nir)
+{
+   bool progress = nir_shader_intrinsics_pass(nir, lower_driver_intrinsic,
+                                              nir_metadata_control_flow, NULL);
+   bool retyped = false;
+   nir_foreach_variable_with_modes(var, nir, nir_var_image) {
+      if (!is_subpass(var->type))
+         continue;
+      const struct glsl_type *texture = glsl_texture_type(
+         GLSL_SAMPLER_DIM_2D, false,
+         glsl_get_sampler_result_type(glsl_without_array(var->type)));
+      var->type = glsl_type_wrap_in_arrays(texture, var->type);
+      var->data.mode = nir_var_uniform;
+      retyped = true;
+   }
+   if (retyped) {
+      nir_fixup_deref_modes(nir);
+      nir_fixup_deref_types(nir);
+   }
+   return progress || retyped;
+}
+
 bool
 air_lower_nir(nir_shader *nir, const struct air_options *options,
               struct air_shader_info *info, char **error)
@@ -820,6 +1003,7 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    NIR_PASS(_, nir, nir_lower_frexp);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_lower_system_values);
+   NIR_PASS(_, nir, lower_driver_things);
    if (nir->info.stage == MESA_SHADER_COMPUTE) {
       /* A dispatch starts at 0: no base for a thread's or a group's place. */
       const nir_lower_compute_system_values_options options = {0};
@@ -875,6 +1059,20 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
       snprintf(entry->name, sizeof(entry->name), "%s",
                var->name ? var->name : "push_constants");
    }
+   if (state.wants_sizes) {
+      struct air_binding *entry =
+         add_binding(&state, AIR_BINDING_BUFFER, UINT32_MAX, UINT32_MAX - 1);
+      if (entry) {
+         entry->buffer_sizes = true;
+         entry->size = 4 * 31;
+         entry->members[0] = (struct air_member){
+            .base_type = nir_type_uint, .bit_size = 32, .columns = 1,
+            .rows = 1, .count = 31, .stride = 4};
+         entry->num_members = 1;
+         snprintf(entry->type_name, sizeof(entry->type_name), "uint");
+         snprintf(entry->name, sizeof(entry->name), "buffer_sizes");
+      }
+   }
    if (!state.error)
       assign_slots(&state, options);
    if (state.error) {
@@ -888,6 +1086,15 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
             nir_address_format_32bit_index_offset);
+   if (state.wants_sizes) {
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_buffer_length,
+               nir_metadata_control_flow, &state);
+      if (state.error) {
+         *error = state.error;
+         return false;
+      }
+   }
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
    /* Memory a thread group shares: one array of bytes, with offsets. */
@@ -919,6 +1126,8 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
             type_size_vec4, (nir_lower_io_options)0);
 
    optimize(nir);
+   NIR_PASS(_, nir, nir_shader_alu_pass, lower_float_class,
+            nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_opt_dce);
 
    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
@@ -966,7 +1175,7 @@ air_shader_info_json(const struct air_shader_info *info)
    for (unsigned i = 0; i < info->num_bindings; i++) {
       const struct air_binding *b = &info->bindings[i];
       fprintf(f, "%s\n  {\"kind\": \"%s\", ", i ? "," : "", kinds[b->kind]);
-      if (!b->push_constants)
+      if (!b->push_constants && !b->buffer_sizes)
          fprintf(f, "\"set\": %u, \"binding\": %u, ", b->set, b->binding);
       fprintf(f, "\"slot\": %u, \"name\": \"%s\", \"type\": \"%s\"", b->slot,
               b->name, b->type_name);
@@ -975,7 +1184,9 @@ air_shader_info_json(const struct air_shader_info *info)
       if (b->kind == AIR_BINDING_BUFFER) {
          fprintf(f, ", \"size\": %u, \"written\": %s%s", b->size,
                  b->written ? "true" : "false",
-                 b->push_constants ? ", \"push_constants\": true" : "");
+                 b->push_constants ? ", \"push_constants\": true"
+                 : b->buffer_sizes ? ", \"buffer_sizes\": true"
+                                   : "");
          fprintf(f, ",\n   \"members\": [");
          for (unsigned m = 0; m < b->num_members; m++) {
             const struct air_member *member = &b->members[m];
