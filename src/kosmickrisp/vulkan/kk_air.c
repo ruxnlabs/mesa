@@ -73,6 +73,19 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    b->cursor = nir_before_instr(&intr->instr);
 
    switch (intr->intrinsic) {
+   case nir_intrinsic_load_instance_id: {
+      /* kk_shader.c's msl_nir_lower_instance_id leaves load_instance_id
+       * meaning nir_to_msl's [[instance_id]], which has the base instance
+       * in it, and subtracts the base where NIR's number is wanted. src/air
+       * takes NIR's, without the base, and subtracts it itself: the base
+       * would be taken away twice. */
+      if (b->shader->info.stage != MESA_SHADER_VERTEX)
+         return false;
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *metal = nir_iadd(b, &intr->def, nir_load_base_instance(b));
+      nir_def_rewrite_uses_after(&intr->def, metal);
+      return true;
+   }
    case nir_intrinsic_load_global_constant_offset:
    case nir_intrinsic_load_global_constant_bounded: {
       /* The bound is robustness's; the address is the base plus the
