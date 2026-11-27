@@ -3484,11 +3484,6 @@ init_driver_workarounds(struct zink_screen *screen)
       if (screen->info.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
          screen->driver_workarounds.max_batch_rps = 32;
       break;
-   case VK_DRIVER_ID_MESA_KOSMICKRISP:
-      /* Temporary, for the pvg bridge: it refuses a command buffer of more
-       * than 64 segments until it chains them, and the device is lost. */
-      screen->driver_workarounds.max_batch_rps = 16;
-      break;
    default:
       break;
    }
