@@ -3166,6 +3166,14 @@ init_driver_workarounds(struct zink_screen *screen)
    default:
       break;
    }
+   /* KosmicKrisp: a lost device stays lost, and its fences never signal. A
+    * context that goes on drawing then starts a batch for each flush, none of
+    * which completes, until the device runs out of objects. So a lost device
+    * ends the program unless a context can be told of the loss
+    * (ZINK_HANG_ABORT=false keeps it going).
+    */
+   if (zink_driverid(screen) == VK_DRIVER_ID_MESA_KOSMICKRISP)
+      screen->abort_on_hang = debug_get_bool_option("ZINK_HANG_ABORT", true);
    /* TODO: maybe compile multiple variants for different set counts for compact mode? */
    if (screen->info.props.limits.maxBoundDescriptorSets < ZINK_DESCRIPTOR_ALL_TYPES ||
        zink_debug & (ZINK_DEBUG_COMPACT | ZINK_DEBUG_NOSHOBJ))
