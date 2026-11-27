@@ -9,6 +9,7 @@
 #include "kk_debug.h"
 #include "kk_device.h"
 #include "kk_format.h"
+#include "kk_image.h"
 #include "kk_physical_device.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -25,11 +26,13 @@ vk_image_to_mtl_texture_type(const struct vk_image *image,
    switch (image->image_type) {
    case VK_IMAGE_TYPE_1D:
    case VK_IMAGE_TYPE_2D:
-      /* We require input attachments to be arrays. The pvg bridge writes no
-       * 2D array yet, and offers no reads of attachments in a shader
-       * (VK_KHR_dynamic_rendering_local_read), so a layer is 2D there. */
+      /* We require input attachments to be arrays. On pvg a surface is
+       * one layer in 2D, and Zink asks for input attachments with every
+       * image it shares; it reads none, as no reads of attachments in a
+       * shader are offered (VK_KHR_dynamic_rendering_local_read). */
       if (array_layers > 1 ||
-          (!KK_PVG && (usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)))
+          ((usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
+           !(KK_PVG && container_of(image, struct kk_image, vk)->scanout)))
          return samples > 1u ? MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE
                              : MTL_TEXTURE_TYPE_2D_ARRAY;
       return samples > 1u ? MTL_TEXTURE_TYPE_2D_MULTISAMPLE
