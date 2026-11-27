@@ -255,6 +255,27 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
       }
    }
 
+#if KK_PVG
+   /* The pvg bridge makes no texture when the task has no object number
+    * left (1023 a task): the view is refused then, not made with holes. */
+   const VkImageUsageFlags attachment =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+   for (uint8_t plane = 0; plane < view->plane_count; plane++) {
+      if (((view->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+           !view->planes[plane].mtl_handle_sampled) ||
+          ((view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+           !view->planes[plane].mtl_handle_storage) ||
+          ((view->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
+           !view->planes[plane].mtl_handle_input) ||
+          ((view->vk.usage & attachment) &&
+           !view->planes[plane].mtl_handle_render)) {
+         kk_image_view_finish(dev, view);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+   }
+#endif
+
    return VK_SUCCESS;
 }
 

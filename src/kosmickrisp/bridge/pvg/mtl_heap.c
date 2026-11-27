@@ -816,6 +816,9 @@ uint64_t
 mtl_texture_get_gpu_resource_id(mtl_texture *texture)
 {
    struct pvg_texture *t = texture;
+   /* No texture, when no object number was left for it. */
+   if (t == NULL)
+      return 0;
    if (t->shadow)
       return t->shadow->resource_id;
    return t->resource_id;
