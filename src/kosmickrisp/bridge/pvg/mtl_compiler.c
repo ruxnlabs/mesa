@@ -16,25 +16,34 @@
 
 #include "pvg_private.h"
 
+#include "util/u_math.h"
+
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 struct pvg_compiler {
    struct pvg_object base;
    struct pvg_device *dev;
 };
 
-/* A library is its file's bytes in a heap of its own, a page or more. */
+/* A library is its file's bytes in a buffer object of its own, a page or
+ * more. An object of kind 6 names that memory by its place in the task, so
+ * the library has no object of kind 1, takes no object number and is in no
+ * submit's list or useResource: the helper reads the bytes when it makes
+ * the function and its pipelines, and no shader reaches them. */
 struct pvg_library {
    struct pvg_object base;
    struct pvg_device *dev;
-   struct pvg_heap *heap; /* NULL for a library of source text */
-   uint64_t size;
+   uint32_t handle; /* 0 for a library of source text */
+   void *cpu;
+   uint64_t size, bytes;
+   int dumped; /* its number under KK_PVG_DUMP, or -1 */
 };
 
 struct pvg_function_object {
    struct pvg_function f;
-   struct pvg_heap *heap;
+   struct pvg_library *library;
 };
 
 struct pvg_render_pipeline_descriptor {
@@ -79,7 +88,14 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
 static void
 library_destroy(struct pvg_object *object)
 {
-   mtl_release(((struct pvg_library *)object)->heap);
+   struct pvg_library *library = (struct pvg_library *)object;
+   if (library->cpu)
+      munmap(library->cpu, library->bytes);
+   if (library->handle) {
+      struct drm_gem_close close_bo = {.handle = library->handle};
+      pvg_ioctl(library->dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+      library->dev->allocated -= library->bytes;
+   }
 }
 
 mtl_library *
@@ -93,19 +109,34 @@ mtl_new_library_with_data(mtl_compiler *compiler, const void *data,
       return NULL;
    library->dev = dev;
    library->size = size;
-   library->heap = mtl_new_heap(dev, size, 0);
-   if (library->heap == NULL) {
-      free(library);
+   struct drm_pvg_bo_create bo = {.size = align64(size, PVG_WIRE_PAGE)};
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo);
+   if (ret) {
+      pvg_log("a library's buffer object of %zu bytes: %s\n", size,
+              strerror(-ret));
+      mtl_release(library);
       return NULL;
    }
-   memcpy(library->heap->cpu, data, size);
+   library->handle = bo.handle;
+   library->bytes = bo.size;
+   dev->allocated += bo.size;
+   library->cpu =
+      mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd, bo.offset);
+   if (library->cpu == MAP_FAILED) {
+      library->cpu = NULL;
+      mtl_release(library);
+      return NULL;
+   }
+   memcpy(library->cpu, data, size);
 
    /* KK_PVG_DUMP=FOLDER keeps each library as FOLDER/library-N.metallib,
     * for holding it against Metal on the Mac. */
    const char *dump = getenv("KK_PVG_DUMP");
+   library->dumped = -1;
    if (dump) {
       static unsigned count;
       char path[512];
+      library->dumped = count;
       snprintf(path, sizeof(path), "%s/library-%u.metallib", dump, count++);
       FILE *file = fopen(path, "wb");
       if (file) {
@@ -122,7 +153,7 @@ function_destroy(struct pvg_object *object)
 {
    struct pvg_function_object *function = (struct pvg_function_object *)object;
    pvg_device_destroy_object(function->f.dev, function->f.id);
-   mtl_release(function->heap);
+   mtl_release(function->library);
 }
 
 /* An object of kind 6: the library's memory, and the serializer's operation
@@ -139,7 +170,7 @@ mtl_new_library_function_descriptor(mtl_library *library,
    if (function == NULL)
       return NULL;
    function->f.dev = dev;
-   if (l->heap == NULL)
+   if (l->handle == 0)
       return function; /* id 0: no code */
 
    uint8_t description[64];
@@ -154,7 +185,7 @@ mtl_new_library_function_descriptor(mtl_library *library,
    struct drm_pvg_object_create create = {
       .id = id,
       .kind = PVG_OBJECT_FUNCTION,
-      .handle = l->heap->handle,
+      .handle = l->handle,
       .offset = 0,
       .size = l->size,
       .data = (uintptr_t)(description + PVG_WIRE_HEAD_FUNCTION),
@@ -167,10 +198,10 @@ mtl_new_library_function_descriptor(mtl_library *library,
       return function;
    }
    function->f.id = id;
-   function->heap = mtl_retain(l->heap);
+   function->library = mtl_retain(l);
    function->f.base.destroy = function_destroy;
-   pvg_log("function %u: a library of %llu bytes\n", id,
-           (unsigned long long)l->size);
+   pvg_log("function %u: a library of %llu bytes, library-%d\n", id,
+           (unsigned long long)l->size, l->dumped);
    return function;
 }
 
@@ -270,8 +301,11 @@ mtl_render_pipeline_descriptor_set_input_primitive_topology(
    mtl_render_pipeline_descriptor *descriptor,
    enum mtl_primitive_topology_class topology_class)
 {
-   /* Key 26 is in the notes and not in the library. Metal does without it
-    * for everything but layered rendering. */
+   /* Key 11 of the descriptor. Metal refuses a pipeline whose vertex
+    * function writes the render target's slice without it (N's finding,
+    * G10); held against the helper by tools/pvg-wire's scene topology. */
+   ((struct pvg_render_pipeline_descriptor *)descriptor)->wire.topology =
+      topology_class;
 }
 
 void
@@ -343,6 +377,18 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
       if (id)
          length = pvg_wire_render_pipeline(operation, sizeof(operation), id,
                                            &desc->wire);
+      if (pvg_debug) {
+         pvg_log("render pipeline %u: functions %u and %u, depth %u, stencil "
+                 "%u, colours",
+                 id, desc->wire.vertex_function, desc->wire.fragment_function,
+                 desc->wire.depth_format, desc->wire.stencil_format);
+         for (unsigned i = 0; i < PVG_WIRE_MOST_COLOURS; i++) {
+            const struct pvg_wire_colour *c = &desc->wire.colours[i];
+            if (c->format)
+               fprintf(stderr, " %u:%u/%u", i, c->format, c->write_mask);
+         }
+         fprintf(stderr, "\n");
+      }
    }
    return new_pipeline(dev, id, operation, length, desc->vertex,
                        desc->fragment);

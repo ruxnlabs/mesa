@@ -23,6 +23,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Memory for the arguments of 4096 draws with a base instance. */
+#define PVG_ARGS_BYTES (64u * 1024u)
+
+/* The most resources one useResource names: a submit's list. */
+#define PVG_MOST_USED 256
+
 /* What a render encoder keeps until its end. */
 enum render_op_kind {
    OP_PIPELINE,
@@ -84,6 +90,14 @@ struct pvg_compute_encoder {
    uint32_t threadgroup_memory[4];
 };
 
+void
+pvg_command_buffer_release_held(struct pvg_command_buffer *cmd)
+{
+   util_dynarray_foreach(&cmd->held, struct pvg_object *, object)
+      mtl_release(*object);
+   util_dynarray_clear(&cmd->held);
+}
+
 static void
 add_op(struct pvg_render_encoder *encoder, struct render_op op)
 {
@@ -135,51 +149,70 @@ sync_table(struct pvg_encoder *encoder, struct pvg_render_encoder *render)
    }
 }
 
-/* useResource for what a shader reaches by number: every heap and every
- * texture of the device, but a surface's. */
+/* What a shader may reach by number: every heap and every texture of the
+ * device, but the scratch page and a surface's texture. Each is named by
+ * the segment and so in its submit's list; a surface's texture is listed
+ * too, as before, but stays out of useResource. False when there are more
+ * than a submit can name: the command buffer is then failed. */
+static bool
+reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
+          uint32_t *count)
+{
+   struct pvg_device *dev = cmd->dev;
+   uint32_t n = 0;
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
+      if (*heap == dev->scratch)
+         continue;
+      if (n < most)
+         ids[n] = (*heap)->id;
+      n++;
+      pvg_command_buffer_use(cmd, (*heap)->id, true);
+   }
+   util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
+      pvg_command_buffer_use(cmd, (*texture)->id, false);
+      /* A surface's texture is an attachment and no shader's. */
+      if ((*texture)->surface)
+         continue;
+      if (n < most)
+         ids[n] = (*texture)->id;
+      n++;
+   }
+   simple_mtx_unlock(&dev->lock);
+   *count = MIN2(n, most);
+   /* The submit's list, with the surfaces, is held to the device's number
+    * at the commit. */
+   if (n > most) {
+      pvg_warn_once("a segment would name %u resources, and a submit takes %u",
+                    n, most);
+      cmd->failed = true;
+      return false;
+   }
+   return true;
+}
+
+/* useResource, render 137, for what a shader reaches by number.
+ * MTLResourceUsageRead | Write, MTLRenderStageVertex | Fragment. */
 static void
 use_everything(struct pvg_command_buffer *cmd)
 {
-   struct pvg_device *dev = cmd->dev;
-   uint32_t ids[256];
-   uint32_t count = 0;
-   simple_mtx_lock(&dev->lock);
-   util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
-      if (count < ARRAY_SIZE(ids) && *heap != dev->scratch)
-         ids[count++] = (*heap)->id;
-   }
-   util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
-      /* A surface's texture is an attachment and no shader's. */
-      if (count < ARRAY_SIZE(ids) && !(*texture)->surface)
-         ids[count++] = (*texture)->id;
-   }
-   simple_mtx_unlock(&dev->lock);
-   /* MTLResourceUsageRead | Write, MTLRenderStageVertex | Fragment. A list
-    * this long is not seen yet: one and two resources are. */
-   if (count)
+   uint32_t ids[PVG_MOST_USED];
+   uint32_t count;
+   if (reachable(cmd, ids, MIN2(cmd->dev->max_resources, PVG_MOST_USED),
+                 &count) &&
+       count)
       pvg_wire_use_resources(&cmd->wire, ids, count, 3, 3);
 }
 
-/* The same for a compute segment, compute 135, read and write. Held
- * against the serializer; the helper has not had the library's bytes. */
+/* The same for a compute segment, compute 135, read and write. */
 static void
 use_everything_compute(struct pvg_command_buffer *cmd)
 {
-   struct pvg_device *dev = cmd->dev;
-   uint32_t ids[256];
-   uint32_t count = 0;
-   simple_mtx_lock(&dev->lock);
-   util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
-      if (count < ARRAY_SIZE(ids) && *heap != dev->scratch)
-         ids[count++] = (*heap)->id;
-   }
-   util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
-      /* A surface's texture is an attachment and no shader's. */
-      if (count < ARRAY_SIZE(ids) && !(*texture)->surface)
-         ids[count++] = (*texture)->id;
-   }
-   simple_mtx_unlock(&dev->lock);
-   if (count)
+   uint32_t ids[PVG_MOST_USED];
+   uint32_t count;
+   if (reachable(cmd, ids, MIN2(cmd->dev->max_resources, PVG_MOST_USED),
+                 &count) &&
+       count)
       pvg_wire_use_compute_resources(&cmd->wire, ids, count, 3);
 }
 
@@ -212,7 +245,173 @@ texture_id(struct pvg_texture *texture)
    return texture ? texture->render_id : 0;
 }
 
-/* Writes a render encoder's segment, whole. */
+/* What a texture is listed as: the texture a view is of. */
+static uint32_t
+resource_of(struct pvg_texture *texture)
+{
+   while (texture->parent)
+      texture = texture->parent;
+   return texture->id;
+}
+
+/* What a render segment's start takes before its commands: the segment's
+ * head, command 26 of 592 bytes and useResource of up to 256 numbers. The
+ * state set again comes on top. */
+#define PVG_RENDER_START (8 + 592 + 16 + 4 * PVG_MOST_USED)
+
+/* The state an encoder has set before a given command, to set again at the
+ * start of a segment that goes on with a pass. */
+struct render_state {
+   const struct render_op *pipeline, *depth_stencil, *viewport, *scissor,
+      *cull, *winding, *stencil, *visibility;
+   const struct render_op *vertex[PVG_TABLE_BINDINGS],
+      *fragment[PVG_TABLE_BINDINGS];
+};
+
+static void
+keep_state(struct render_state *state, const struct render_op *op)
+{
+   switch (op->kind) {
+   case OP_PIPELINE: state->pipeline = op; break;
+   case OP_DEPTH_STENCIL: state->depth_stencil = op; break;
+   case OP_VIEWPORT: state->viewport = op; break;
+   case OP_SCISSOR: state->scissor = op; break;
+   case OP_CULL: state->cull = op; break;
+   case OP_WINDING: state->winding = op; break;
+   case OP_STENCIL_REFERENCE: state->stencil = op; break;
+   case OP_VISIBILITY: state->visibility = op; break;
+   case OP_VERTEX_BUFFER:
+      if (op->bind.index < PVG_TABLE_BINDINGS)
+         state->vertex[op->bind.index] = op;
+      break;
+   case OP_FRAGMENT_BUFFER:
+      if (op->bind.index < PVG_TABLE_BINDINGS)
+         state->fragment[op->bind.index] = op;
+      break;
+   default:
+      break;
+   }
+}
+
+static void
+write_op(struct pvg_wire *wire, const struct render_op *op)
+{
+   switch (op->kind) {
+   case OP_PIPELINE:
+      pvg_wire_set_render_pipeline(wire, op->id);
+      break;
+   case OP_DEPTH_STENCIL:
+      pvg_wire_set_depth_stencil(wire, op->id);
+      break;
+   case OP_VERTEX_BUFFER:
+      pvg_wire_set_vertex_buffer(wire, op->bind.index, op->bind.buffer,
+                                 op->bind.offset);
+      break;
+   case OP_FRAGMENT_BUFFER:
+      pvg_wire_set_fragment_buffer(wire, op->bind.index, op->bind.buffer,
+                                   op->bind.offset);
+      break;
+   case OP_VIEWPORT:
+      pvg_wire_set_viewport(wire, op->viewport[0], op->viewport[1],
+                            op->viewport[2], op->viewport[3], op->viewport[4],
+                            op->viewport[5]);
+      break;
+   case OP_SCISSOR:
+      pvg_wire_set_scissor(wire, op->scissor[0], op->scissor[1],
+                           op->scissor[2], op->scissor[3]);
+      break;
+   case OP_CULL:
+      pvg_wire_set_cull_mode(wire, op->value[0]);
+      break;
+   case OP_WINDING:
+      pvg_wire_set_front_facing(wire, op->value[0]);
+      break;
+   case OP_STENCIL_REFERENCE:
+      pvg_wire_set_stencil_reference(wire, op->value[0], op->value[1]);
+      break;
+   case OP_DRAW:
+      if (op->draw.instances == 1)
+         pvg_wire_draw(wire, op->draw.primitive, op->draw.start,
+                       op->draw.count);
+      else
+         pvg_wire_draw_instanced(wire, op->draw.primitive, op->draw.start,
+                                 op->draw.count, op->draw.instances);
+      break;
+   case OP_DRAW_INDEXED:
+      pvg_wire_draw_indexed_base(wire, op->indexed.primitive, op->indexed.count,
+                                 op->indexed.index_type, op->indexed.buffer,
+                                 op->indexed.offset, op->indexed.instances,
+                                 op->indexed.base_vertex,
+                                 op->indexed.base_instance);
+      break;
+   case OP_DRAW_INDIRECT:
+      pvg_wire_draw_indirect(wire, op->indirect.primitive, op->indirect.buffer,
+                             op->indirect.offset);
+      break;
+   case OP_DRAW_INDEXED_INDIRECT:
+      pvg_wire_draw_indexed_indirect(
+         wire, op->indirect.primitive, op->indirect.index_type,
+         op->indirect.index_buffer, op->indirect.index_offset,
+         op->indirect.buffer, op->indirect.offset);
+      break;
+   case OP_VISIBILITY:
+      pvg_wire_set_visibility_result_mode(wire, op->visibility.mode,
+                                          op->visibility.offset);
+      break;
+   }
+}
+
+/* How many bytes a command takes: written once into memory of its own. */
+static size_t
+op_size(const struct render_op *op)
+{
+   uint8_t bytes[128];
+   struct pvg_wire scratch;
+   pvg_wire_init(&scratch, bytes, sizeof(bytes));
+   scratch.open = true;
+   write_op(&scratch, op);
+   return scratch.failed ? sizeof(bytes) : scratch.used;
+}
+
+static size_t
+state_size(const struct render_state *state)
+{
+   size_t size = 0;
+   const struct render_op *ops[] = {
+      state->pipeline, state->depth_stencil, state->viewport, state->scissor,
+      state->cull,     state->winding,       state->stencil,  state->visibility,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(ops); i++)
+      size += ops[i] ? op_size(ops[i]) : 0;
+   for (unsigned b = 0; b < PVG_TABLE_BINDINGS; b++) {
+      size += state->vertex[b] ? op_size(state->vertex[b]) : 0;
+      size += state->fragment[b] ? op_size(state->fragment[b]) : 0;
+   }
+   return size;
+}
+
+static void
+write_state(struct pvg_wire *wire, const struct render_state *state)
+{
+   const struct render_op *ops[] = {
+      state->pipeline, state->depth_stencil, state->viewport, state->scissor,
+      state->cull,     state->winding,       state->stencil,  state->visibility,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(ops); i++) {
+      if (ops[i])
+         write_op(wire, ops[i]);
+   }
+   for (unsigned b = 0; b < PVG_TABLE_BINDINGS; b++) {
+      if (state->vertex[b])
+         write_op(wire, state->vertex[b]);
+      if (state->fragment[b])
+         write_op(wire, state->fragment[b]);
+   }
+}
+
+/* Writes a render encoder's commands, as one segment or, when they are more
+ * than one segment holds, as several: each after the first loads what the
+ * one before it stored, and each but the last stores. */
 static void
 write_render(struct pvg_render_encoder *render)
 {
@@ -228,9 +427,9 @@ write_render(struct pvg_render_encoder *render)
       pass.colours[i].texture = texture_id(a->texture);
       pass.colours[i].resolve_texture = texture_id(a->resolve);
       if (a->texture)
-         pvg_command_buffer_written(cmd, a->texture->parent
-                                            ? a->texture->parent->id
-                                            : a->texture->id);
+         pvg_command_buffer_written(cmd, resource_of(a->texture));
+      if (a->resolve)
+         pvg_command_buffer_written(cmd, resource_of(a->resolve));
    }
    pass.depth = render->pass.attachments[PVG_PASS_DEPTH].wire;
    pass.depth.texture = texture_id(render->pass.attachments[PVG_PASS_DEPTH].texture);
@@ -240,7 +439,7 @@ write_render(struct pvg_render_encoder *render)
    for (unsigned i = PVG_PASS_DEPTH; i <= PVG_PASS_STENCIL; i++) {
       struct pvg_texture *t = render->pass.attachments[i].texture;
       if (t)
-         pvg_command_buffer_written(cmd, t->parent ? t->parent->id : t->id);
+         pvg_command_buffer_written(cmd, resource_of(t));
    }
    pass.width = render->pass.width;
    pass.height = render->pass.height;
@@ -250,75 +449,83 @@ write_render(struct pvg_render_encoder *render)
    if (render->pass.visibility)
       pass.visibility_buffer = render->pass.visibility->heap->id;
 
-   pvg_wire_begin_render(wire, &pass);
-   use_everything(cmd);
-   util_dynarray_foreach(&render->ops, struct render_op, op) {
-      switch (op->kind) {
-      case OP_PIPELINE:
-         pvg_wire_set_render_pipeline(wire, op->id);
-         break;
-      case OP_DEPTH_STENCIL:
-         pvg_wire_set_depth_stencil(wire, op->id);
-         break;
-      case OP_VERTEX_BUFFER:
-         pvg_wire_set_vertex_buffer(wire, op->bind.index, op->bind.buffer,
-                                    op->bind.offset);
-         break;
-      case OP_FRAGMENT_BUFFER:
-         pvg_wire_set_fragment_buffer(wire, op->bind.index, op->bind.buffer,
-                                      op->bind.offset);
-         break;
-      case OP_VIEWPORT:
-         pvg_wire_set_viewport(wire, op->viewport[0], op->viewport[1],
-                               op->viewport[2], op->viewport[3],
-                               op->viewport[4], op->viewport[5]);
-         break;
-      case OP_SCISSOR:
-         pvg_wire_set_scissor(wire, op->scissor[0], op->scissor[1],
-                              op->scissor[2], op->scissor[3]);
-         break;
-      case OP_CULL:
-         pvg_wire_set_cull_mode(wire, op->value[0]);
-         break;
-      case OP_WINDING:
-         pvg_wire_set_front_facing(wire, op->value[0]);
-         break;
-      case OP_STENCIL_REFERENCE:
-         pvg_wire_set_stencil_reference(wire, op->value[0], op->value[1]);
-         break;
-      case OP_DRAW:
-         if (op->draw.instances == 1)
-            pvg_wire_draw(wire, op->draw.primitive, op->draw.start,
-                          op->draw.count);
-         else
-            pvg_wire_draw_instanced(wire, op->draw.primitive, op->draw.start,
-                                    op->draw.count, op->draw.instances);
-         break;
-      case OP_DRAW_INDEXED:
-         pvg_wire_draw_indexed_base(wire, op->indexed.primitive,
-                                    op->indexed.count, op->indexed.index_type,
-                                    op->indexed.buffer, op->indexed.offset,
-                                    op->indexed.instances,
-                                    op->indexed.base_vertex,
-                                    op->indexed.base_instance);
-         break;
-      case OP_DRAW_INDIRECT:
-         pvg_wire_draw_indirect(wire, op->indirect.primitive,
-                                op->indirect.buffer, op->indirect.offset);
-         break;
-      case OP_DRAW_INDEXED_INDIRECT:
-         pvg_wire_draw_indexed_indirect(
-            wire, op->indirect.primitive, op->indirect.index_type,
-            op->indirect.index_buffer, op->indirect.index_offset,
-            op->indirect.buffer, op->indirect.offset);
-         break;
-      case OP_VISIBILITY:
-         pvg_wire_set_visibility_result_mode(wire, op->visibility.mode,
-                                             op->visibility.offset);
-         break;
+   const struct render_op *ops = render->ops.data;
+   uint32_t op_count =
+      util_dynarray_num_elements(&render->ops, struct render_op);
+   struct render_state state = {0};
+   uint32_t next = 0;
+   bool first = true;
+   do {
+      /* What fits: the commands from `next` on that the room here takes, or
+       * a fresh buffer object's when not all of them fit here. */
+      size_t start = PVG_RENDER_START + (first ? 0 : state_size(&state));
+      uint32_t n = 0;
+      for (int tries = 0; tries < 2; tries++) {
+         if (!pvg_command_buffer_make_room(cmd, start + 128))
+            return;
+         size_t room = pvg_command_buffer_room(cmd) - start;
+         size_t used = 0;
+         for (n = 0; next + n < op_count; n++) {
+            size_t size = op_size(&ops[next + n]);
+            if (used + size > room)
+               break;
+            used += size;
+         }
+         /* All of them, or as many as a fresh buffer object would take. */
+         if (next + n == op_count ||
+             room + start >= pvg_command_buffer_fresh_room())
+            break;
+         /* Not all of them here: in the next buffer object. */
+         if (!pvg_command_buffer_make_room(cmd, SIZE_MAX))
+            return;
       }
-   }
-   pvg_command_buffer_segment_end(cmd);
+      /* A pass with no commands, that only clears, is one segment. */
+      if (n == 0 && next < op_count) {
+         pvg_warn_once("a render command does not fit a segment");
+         cmd->failed = true;
+         return;
+      }
+      bool last = next + n == op_count;
+      struct pvg_wire_pass part = pass;
+      struct pvg_wire_attachment *all[2 + PVG_WIRE_MOST_COLOURS];
+      all[0] = &part.depth;
+      all[1] = &part.stencil;
+      for (unsigned i = 0; i < PVG_WIRE_MOST_COLOURS; i++)
+         all[2 + i] = &part.colours[i];
+      for (unsigned i = 0; i < ARRAY_SIZE(all); i++) {
+         if (all[i]->texture == 0)
+            continue;
+         if (!first)
+            all[i]->load = MTL_LOAD_ACTION_LOAD;
+         if (!last)
+            all[i]->store = MTL_STORE_ACTION_STORE;
+      }
+      if (!first || !last)
+         pvg_log("a render pass in parts: commands %u to %u of %u\n", next,
+                 next + n, op_count);
+
+      pvg_wire_begin_render(wire, &part);
+      use_everything(cmd);
+      for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
+         struct pvg_texture *t = render->pass.attachments[i].texture;
+         if (t)
+            pvg_command_buffer_use(cmd, resource_of(t), true);
+         t = render->pass.attachments[i].resolve;
+         if (t)
+            pvg_command_buffer_use(cmd, resource_of(t), true);
+      }
+      if (render->pass.visibility)
+         pvg_command_buffer_use(cmd, render->pass.visibility->heap->id, true);
+      if (!first)
+         write_state(wire, &state);
+      for (uint32_t i = next; i < next + n; i++) {
+         write_op(wire, &ops[i]);
+         keep_state(&state, &ops[i]);
+      }
+      pvg_command_buffer_segment_end(cmd);
+      next += n;
+      first = false;
+   } while (next < op_count && !cmd->failed);
 }
 
 /* Common encoder utils */
@@ -396,14 +603,25 @@ mtl_encoder_pop_debug_group(void *encoder)
 
 /* MTLComputeEncoder */
 
+/* A compute or blit segment's commands are written as they come. When the
+ * open one has less room than this, it ends, and the next command opens
+ * another in the room that is left, or in the next buffer object. The most
+ * a command takes is 96 bytes, compute 135 with 256 numbers 1040. */
+#define PVG_COMPUTE_ROOM 2048
+#define PVG_COMPUTE_START 4096
+
 static void
 open_compute(struct pvg_compute_encoder *c)
 {
    struct pvg_encoder *e = &c->e;
-   if (e->open == PVG_OPEN_COMPUTE)
+   if (e->open == PVG_OPEN_COMPUTE &&
+       pvg_command_buffer_room(e->cmd) >= PVG_COMPUTE_ROOM)
       return;
-   if (e->open == PVG_OPEN_BLIT)
+   if (e->open != PVG_OPEN_NONE)
       pvg_command_buffer_segment_end(e->cmd);
+   e->open = PVG_OPEN_NONE;
+   if (!pvg_command_buffer_make_room(e->cmd, PVG_COMPUTE_START))
+      return;
    pvg_wire_begin_compute(&e->cmd->wire);
    e->open = PVG_OPEN_COMPUTE;
    memset(e->bound_valid, 0, sizeof(e->bound_valid));
@@ -422,10 +640,14 @@ static void
 open_blit(struct pvg_compute_encoder *c)
 {
    struct pvg_encoder *e = &c->e;
-   if (e->open == PVG_OPEN_BLIT)
+   if (e->open == PVG_OPEN_BLIT &&
+       pvg_command_buffer_room(e->cmd) >= PVG_COMPUTE_ROOM)
       return;
-   if (e->open == PVG_OPEN_COMPUTE)
+   if (e->open != PVG_OPEN_NONE)
       pvg_command_buffer_segment_end(e->cmd);
+   e->open = PVG_OPEN_NONE;
+   if (!pvg_command_buffer_make_room(e->cmd, PVG_COMPUTE_START))
+      return;
    pvg_wire_begin_blit(&e->cmd->wire);
    e->open = PVG_OPEN_BLIT;
 }
@@ -467,6 +689,8 @@ mtl_copy_from_buffer_to_buffer(mtl_compute_encoder *encoder,
       return;
    open_blit(c);
    pvg_wire_copy_buffer(&c->e.cmd->wire, src, so, dst, d, size);
+   pvg_command_buffer_use(c->e.cmd, src, false);
+   pvg_command_buffer_use(c->e.cmd, dst, true);
 }
 
 static uint32_t
@@ -495,7 +719,9 @@ mtl_copy_from_buffer_to_texture(mtl_compute_encoder *encoder,
                                    data->buffer_2d_image_size_B, size,
                                    base_id(texture), data->image_slice,
                                    data->image_level, origin);
-   pvg_command_buffer_written(c->e.cmd, base_id(texture));
+   pvg_command_buffer_use(c->e.cmd, buffer, false);
+   pvg_command_buffer_use(c->e.cmd, resource_of(texture), true);
+   pvg_command_buffer_written(c->e.cmd, resource_of(texture));
 }
 
 void
@@ -517,6 +743,8 @@ mtl_copy_from_texture_to_buffer(mtl_compute_encoder *encoder,
                                    data->image_slice, data->image_level, origin,
                                    size, buffer, offset, data->buffer_stride_B,
                                    data->buffer_2d_image_size_B);
+   pvg_command_buffer_use(c->e.cmd, resource_of(texture), false);
+   pvg_command_buffer_use(c->e.cmd, buffer, true);
 }
 
 void
@@ -534,7 +762,9 @@ mtl_copy_from_texture_to_texture(
    pvg_wire_copy_texture(&c->e.cmd->wire, base_id(src_tex_handle), src_slice,
                          src_level, so, size, base_id(dst_tex_handle),
                          dst_slice, dst_level, d);
-   pvg_command_buffer_written(c->e.cmd, base_id(dst_tex_handle));
+   pvg_command_buffer_use(c->e.cmd, resource_of(src_tex_handle), false);
+   pvg_command_buffer_use(c->e.cmd, resource_of(dst_tex_handle), true);
+   pvg_command_buffer_written(c->e.cmd, resource_of(dst_tex_handle));
 }
 
 void
@@ -696,6 +926,7 @@ mtl_render_set_pipeline_state(mtl_render_encoder *encoder,
       r->e.cmd->failed = true;
       return;
    }
+   pvg_log("render pipeline %u set\n", p->id);
    add_op(r, (struct render_op){.kind = OP_PIPELINE, .id = p->id});
 }
 
@@ -703,9 +934,15 @@ void
 mtl_set_depth_stencil_state(mtl_render_encoder *encoder,
                             mtl_depth_stencil_state *state)
 {
+   struct pvg_render_encoder *r = encoder;
    struct pvg_depth_stencil *s = state;
-   if (s)
+   if (s) {
+      /* The driver releases a dynamic state when the next one is set, and
+       * its object must still be there when the commands run. */
+      struct pvg_object *held = mtl_retain(s);
+      util_dynarray_append(&r->e.cmd->held, held);
       add_op(encoder, (struct render_op){.kind = OP_DEPTH_STENCIL, .id = s->id});
+   }
 }
 
 void
@@ -796,10 +1033,32 @@ mtl_draw_primitives(mtl_render_encoder *encoder,
                     uint32_t baseInstance)
 {
    struct pvg_render_encoder *r = encoder;
+   struct pvg_command_buffer *cmd = r->e.cmd;
    sync_table(&r->e, r);
    if (baseInstance != 0) {
-      pvg_warn_once("a draw with a base instance is not written yet");
-      r->e.cmd->failed = true;
+      /* The wire's draws with a base instance, render 4 and 5, have not been
+       * through the helper; the indirect draw, render 16, has. Its four
+       * words, MTLDrawPrimitivesIndirectArguments, go into memory of the
+       * command buffer's, which is written again only after its submits. */
+      if (cmd->args == NULL)
+         cmd->args = mtl_new_heap(cmd->dev, PVG_ARGS_BYTES, 0);
+      if (cmd->args == NULL || cmd->args_used + 16 > cmd->args->size) {
+         pvg_warn_once("no room for a draw's arguments");
+         cmd->failed = true;
+         return;
+      }
+      uint32_t *words = (uint32_t *)((uint8_t *)cmd->args->cpu + cmd->args_used);
+      words[0] = vertexCount;
+      words[1] = instanceCount;
+      words[2] = vertexStart;
+      words[3] = baseInstance;
+      add_op(r, (struct render_op){
+                   .kind = OP_DRAW_INDIRECT,
+                   .indirect = {.primitive = primitve_type,
+                                .buffer = cmd->args->id,
+                                .offset = cmd->args_used},
+                });
+      cmd->args_used += 16;
       return;
    }
    add_op(r, (struct render_op){

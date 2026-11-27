@@ -60,6 +60,7 @@ enum pvg_type {
    PVG_TYPE_COMMIT_OPTIONS,
    PVG_TYPE_EVENT,
    PVG_TYPE_FENCE,
+   PVG_TYPE_COUNTER_HEAP,
 };
 
 /* Every handle the bridge hands out starts with this. */
@@ -102,6 +103,9 @@ struct pvg_device {
 
    simple_mtx_t lock;
    uint32_t *ids;    /* a bit for each object number in use */
+   /* For each object number, how often it was let go: a command buffer
+    * that named it before knows it is another object's now. */
+   uint32_t *id_gen;
    uint32_t next_id; /* where the search for a free number starts */
 
    /* Every heap, for finding a heap from an address, and every texture of
@@ -124,7 +128,48 @@ struct pvg_device {
     * own, version 2's QUEUE returns at once and WAIT waits for a number. */
    bool queued;
    uint64_t stamp, done;
+   uint64_t last_time; /* the last timestamp written */
+
+   /* What the device used at most, said at its end with KK_PVG_STATS=1. */
+   bool stats;
+   uint32_t ids_in_use;
+   struct {
+      uint32_t ids, resources, segments, chunks, submits, refused;
+      uint64_t segment_bytes;
+   } most;
 };
+
+/* The longest segment the bridge writes, unless KK_PVG_SEGMENT_BYTES says
+ * another. */
+#define PVG_SEGMENT_BYTES (64u * 1024u)
+
+/* Counts for KK_PVG_STATS. */
+static inline void
+pvg_stats_segment(struct pvg_device *dev, uint64_t bytes)
+{
+   if (bytes > dev->most.segment_bytes)
+      dev->most.segment_bytes = bytes;
+}
+
+static inline void
+pvg_stats_command_buffer(struct pvg_device *dev, uint32_t segments,
+                         uint32_t chunks)
+{
+   if (segments > dev->most.segments)
+      dev->most.segments = segments;
+   if (chunks > dev->most.chunks)
+      dev->most.chunks = chunks;
+}
+
+static inline void
+pvg_stats_submit(struct pvg_device *dev, uint32_t resources)
+{
+   dev->most.submits++;
+   if (resources > dev->most.resources)
+      dev->most.resources = resources;
+   if (resources > dev->max_resources)
+      dev->most.refused++;
+}
 
 struct pvg_heap {
    struct pvg_object base;

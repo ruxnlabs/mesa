@@ -6,9 +6,9 @@
  * mtl_argument_table.h and mtl_sync.h.
  *
  * The queue is the task's ring. A command buffer is a list of segments in
- * one buffer object; its commit is ring command 67 with every heap and
- * texture of the device in the resource list, at most 16 segments a submit,
- * so a longer one goes as several submits in order. On version 1 of the
+ * buffer objects of its own; its commit is ring command 67 with what its
+ * segments name in the resource list, at most 16 segments a submit, so a
+ * longer one goes as several submits in order. On version 1 of the
  * interface a submit returns when the GPU is done, and the feedback handlers
  * are called then. The events a queue signals and waits for are a timeline
  * in the guest, since the host has no shared events to offer.
@@ -27,14 +27,26 @@
 #include "c11/threads.h"
 #include "util/list.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
-/* Memory of each command buffer for its segments. */
-#define PVG_COMMAND_BYTES (256u * 1024u)
+/* The longest segment the bridge writes. KK_PVG_SEGMENT_BYTES=N sets
+ * another, for a probe of what the helper takes. */
+static size_t
+segment_most(void)
+{
+   static size_t most;
+   if (most == 0) {
+      const char *value = getenv("KK_PVG_SEGMENT_BYTES");
+      size_t n = value ? strtoull(value, NULL, 0) : 0;
+      most = n >= 4096 && n <= PVG_COMMAND_BYTES ? n : PVG_SEGMENT_BYTES;
+   }
+   return most;
+}
 
 /* The allocator is the command buffer's own memory. */
 mtl_command_allocator *
@@ -53,14 +65,50 @@ static void
 command_buffer_destroy(struct pvg_object *object)
 {
    struct pvg_command_buffer *cmd = (struct pvg_command_buffer *)object;
-   if (cmd->cpu)
-      munmap(cmd->cpu, cmd->size);
-   if (cmd->handle) {
-      struct drm_gem_close close_bo = {.handle = cmd->handle};
+   util_dynarray_foreach(&cmd->chunks, struct pvg_command_chunk, chunk) {
+      munmap(chunk->cpu, chunk->size);
+      struct drm_gem_close close_bo = {.handle = chunk->handle};
       pvg_ioctl(cmd->dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
-      cmd->dev->allocated -= cmd->size;
+      cmd->dev->allocated -= chunk->size;
    }
+   util_dynarray_fini(&cmd->chunks);
+   mtl_release(cmd->args);
+   util_dynarray_fini(&cmd->segments);
+   util_dynarray_fini(&cmd->uses);
+   util_dynarray_fini(&cmd->stamps);
    util_dynarray_fini(&cmd->written);
+   pvg_command_buffer_release_held(cmd);
+   util_dynarray_fini(&cmd->held);
+}
+
+/* One more buffer object for a command buffer's segments. */
+static bool
+add_chunk(struct pvg_command_buffer *cmd)
+{
+   struct pvg_device *dev = cmd->dev;
+   struct drm_pvg_bo_create bo = {.size = PVG_COMMAND_BYTES};
+   if (pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo))
+      return false;
+   void *cpu =
+      mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd, bo.offset);
+   if (cpu == MAP_FAILED) {
+      struct drm_gem_close close_bo = {.handle = bo.handle};
+      pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+      return false;
+   }
+   util_dynarray_append(&cmd->chunks, ((struct pvg_command_chunk){
+                                         .handle = bo.handle,
+                                         .cpu = cpu,
+                                         .size = bo.size,
+                                      }));
+   dev->allocated += bo.size;
+   return true;
+}
+
+static struct pvg_command_chunk *
+chunk_at(struct pvg_command_buffer *cmd, uint32_t i)
+{
+   return util_dynarray_element(&cmd->chunks, struct pvg_command_chunk, i);
 }
 
 mtl_command_buffer *
@@ -72,24 +120,18 @@ mtl_new_command_buffer(mtl_device *device)
    if (cmd == NULL)
       return NULL;
    cmd->dev = dev;
+   util_dynarray_init(&cmd->chunks, NULL);
+   util_dynarray_init(&cmd->segments, NULL);
+   util_dynarray_init(&cmd->uses, NULL);
+   util_dynarray_init(&cmd->stamps, NULL);
    util_dynarray_init(&cmd->written, NULL);
-
-   struct drm_pvg_bo_create bo = {.size = PVG_COMMAND_BYTES};
-   if (pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo)) {
+   util_dynarray_init(&cmd->held, NULL);
+   if (!add_chunk(cmd)) {
       mtl_release(cmd);
       return NULL;
    }
-   cmd->handle = bo.handle;
-   cmd->size = bo.size;
-   dev->allocated += bo.size;
-   cmd->cpu =
-      mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd, bo.offset);
-   if (cmd->cpu == MAP_FAILED) {
-      cmd->cpu = NULL;
-      mtl_release(cmd);
-      return NULL;
-   }
-   pvg_wire_init(&cmd->wire, cmd->cpu, cmd->size);
+   struct pvg_command_chunk *chunk = chunk_at(cmd, 0);
+   pvg_wire_init(&cmd->wire, chunk->cpu, chunk->size);
    return cmd;
 }
 
@@ -101,10 +143,17 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    /* The host reads the segments when it runs them: they are written again
     * only once the last submit of them is done. */
    pvg_device_wait(cmd->dev, cmd->last_stamp);
-   pvg_wire_init(&cmd->wire, cmd->cpu, cmd->size);
-   cmd->segment_count = 0;
+   cmd->chunk = 0;
+   struct pvg_command_chunk *chunk = chunk_at(cmd, 0);
+   pvg_wire_init(&cmd->wire, chunk->cpu, chunk->size);
+   util_dynarray_clear(&cmd->segments);
+   util_dynarray_clear(&cmd->uses);
+   util_dynarray_clear(&cmd->stamps);
+   cmd->open_uses = 0;
+   cmd->args_used = 0;
    cmd->failed = false;
    util_dynarray_clear(&cmd->written);
+   pvg_command_buffer_release_held(cmd);
 }
 
 void
@@ -112,33 +161,86 @@ mtl_end_command_buffer(mtl_command_buffer *command_buffer)
 {
 }
 
-/* An encoder opens a segment with one of the library's begin calls and then
- * says so here; its end is recorded as a command buffer of the submit. */
-void
-pvg_command_buffer_segment_begin(struct pvg_command_buffer *cmd)
+size_t
+pvg_command_buffer_room(struct pvg_command_buffer *cmd)
 {
+   struct pvg_wire *wire = &cmd->wire;
+   size_t start = wire->open ? wire->segment : wire->used;
+   size_t end = MIN2(wire->size, start + segment_most());
+   return wire->failed || end <= wire->used ? 0 : end - wire->used;
 }
 
+size_t
+pvg_command_buffer_fresh_room(void)
+{
+   return MIN2(PVG_COMMAND_BYTES, segment_most());
+}
+
+bool
+pvg_command_buffer_make_room(struct pvg_command_buffer *cmd, size_t bytes)
+{
+   if (cmd->wire.open || cmd->failed)
+      return !cmd->failed;
+   if (pvg_command_buffer_room(cmd) >= bytes)
+      return true;
+   /* The next buffer object, which is empty. */
+   if (cmd->chunk + 1 ==
+          util_dynarray_num_elements(&cmd->chunks, struct pvg_command_chunk) &&
+       !add_chunk(cmd)) {
+      pvg_warn_once("no memory for a command buffer's next segments");
+      cmd->failed = true;
+      return false;
+   }
+   cmd->chunk++;
+   struct pvg_command_chunk *chunk = chunk_at(cmd, cmd->chunk);
+   pvg_wire_init(&cmd->wire, chunk->cpu, chunk->size);
+   pvg_log("a command buffer goes on in buffer object %u, its %u.\n",
+           chunk->handle, cmd->chunk + 1);
+   return true;
+}
+
+void
+pvg_command_buffer_use(struct pvg_command_buffer *cmd, uint32_t id,
+                       bool written)
+{
+   if (id == 0)
+      return;
+   struct pvg_device *dev = cmd->dev;
+   if (id >= dev->max_objects)
+      return;
+   util_dynarray_append(&cmd->uses, ((struct pvg_use){
+                                       .id = id,
+                                       .flags = written ? PVG_RESOURCE_WRITTEN : 0,
+                                       .gen = p_atomic_read(&dev->id_gen[id]),
+                                    }));
+}
+
+/* An encoder opens a segment with one of the library's begin calls; its
+ * end is recorded as a command buffer of the submit, with what it named. */
 void
 pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd)
 {
    size_t length = pvg_wire_end(&cmd->wire);
+   uint32_t uses = util_dynarray_num_elements(&cmd->uses, struct pvg_use);
+   uint32_t first = cmd->open_uses;
+   cmd->open_uses = uses;
    if (length == 0 || cmd->wire.failed) {
-      pvg_warn_once("a command buffer is longer than its memory");
+      pvg_warn_once("a segment is longer than the memory it was given");
       cmd->failed = true;
       return;
    }
-   if (cmd->segment_count == PVG_MOST_SEGMENTS) {
-      pvg_warn_once("a command buffer has more than %u segments",
-                    PVG_MOST_SEGMENTS);
-      cmd->failed = true;
-      return;
-   }
-   cmd->segments[cmd->segment_count++] = (struct pvg_segment){
-      .handle = cmd->handle,
-      .offset = cmd->wire.segment,
-      .size = length,
-   };
+   struct pvg_command_chunk *chunk = chunk_at(cmd, cmd->chunk);
+   util_dynarray_append(&cmd->segments, ((struct pvg_command_segment){
+                                           .segment =
+                                              {
+                                                 .handle = chunk->handle,
+                                                 .offset = cmd->wire.segment,
+                                                 .size = length,
+                                              },
+                                           .first_use = first,
+                                           .use_count = uses - first,
+                                        }));
+   pvg_stats_segment(cmd->dev, length);
 }
 
 void
@@ -151,12 +253,32 @@ pvg_command_buffer_written(struct pvg_command_buffer *cmd, uint32_t id)
    util_dynarray_append(&cmd->written, id);
 }
 
+/* A timestamp is the time the guest sees the submit with the segments so
+ * far done: the commit ends a submit there. Each of `count` entries is a
+ * 64-bit value at dst_addr on, in a heap that the guest's processor maps. */
 void
 mtl_command_resolve_counter_heap(mtl_command_buffer *command_buffer,
                                  mtl_counter_heap *heap, uint32_t first_index,
                                  uint32_t count, uint64_t dst_addr)
 {
-   /* No counterpart: timestamps. */
+   struct pvg_command_buffer *cmd = command_buffer;
+   uint32_t segments =
+      util_dynarray_num_elements(&cmd->segments, struct pvg_command_segment);
+   for (uint32_t i = 0; i < count; i++) {
+      uint64_t offset = 0;
+      struct pvg_heap *h =
+         pvg_device_heap_at(cmd->dev, dst_addr + 8 * i, &offset);
+      if (h == NULL || h->cpu == NULL || offset + 8 > h->size) {
+         pvg_warn_once("a timestamp's address lies in no heap");
+         cmd->failed = true;
+         return;
+      }
+      util_dynarray_append(&cmd->stamps,
+                           ((struct pvg_time_write){
+                              .segments = segments,
+                              .cpu = (uint64_t *)((uint8_t *)h->cpu + offset),
+                           }));
+   }
 }
 
 void
@@ -213,12 +335,16 @@ mtl_commit_options_add_feedback_handler(mtl_commit_options *options,
 struct pvg_event;
 static void event_signal(struct pvg_event *event, uint64_t value);
 
-#define PVG_MOST_STAMPS 16
+/* A timestamp to write when a submit is done. */
+struct pvg_pending_time {
+   uint64_t stamp;
+   uint64_t *cpu;
+};
 
 struct pvg_pending {
    struct list_head link;
-   uint64_t stamps[PVG_MOST_STAMPS];
-   uint32_t stamp_count;
+   struct util_dynarray stamps; /* uint64_t, in their order */
+   struct util_dynarray times;  /* struct pvg_pending_time */
    bool failed; /* refused before it was queued */
    const char *message;
    struct pvg_commit_options *options; /* or NULL */
@@ -232,9 +358,24 @@ struct pvg_queue {
    mtx_t lock;
    cnd_t changed;
    struct list_head pending;
+   uint32_t timed; /* entries on the list with timestamps to write */
    thrd_t thread;
    bool has_thread, stop;
 };
+
+/* The time a timestamp gets: the guest's monotonic clock, never less than
+ * the one before. */
+static uint64_t
+next_time(struct pvg_device *dev)
+{
+   uint64_t now = os_time_get_nano();
+   simple_mtx_lock(&dev->lock);
+   if (now <= dev->last_time)
+      now = dev->last_time + 1;
+   dev->last_time = now;
+   simple_mtx_unlock(&dev->lock);
+   return now;
+}
 
 static void
 finish(struct pvg_pending *p, enum mtl_command_queue_error error,
@@ -256,6 +397,8 @@ finish(struct pvg_pending *p, enum mtl_command_queue_error error,
       event_signal(p->event, p->value);
       mtl_release(p->event);
    }
+   util_dynarray_fini(&p->stamps);
+   util_dynarray_fini(&p->times);
    free(p);
 }
 
@@ -266,13 +409,21 @@ complete(struct pvg_queue *queue, struct pvg_pending *p)
    enum mtl_command_queue_error error =
       p->failed ? MTL_COMMAND_QUEUE_ERROR_INTERNAL : MTL_COMMAND_QUEUE_ERROR_NONE;
    const char *message = p->message;
-   for (uint32_t i = 0; i < p->stamp_count; i++) {
-      int ret = pvg_device_wait(queue->dev, p->stamps[i]);
-      pvg_log("submit %llu done: %d\n", (unsigned long long)p->stamps[i], ret);
+   util_dynarray_foreach(&p->stamps, uint64_t, stamp) {
+      int ret = pvg_device_wait(queue->dev, *stamp);
+      pvg_log("submit %llu done: %d\n", (unsigned long long)*stamp, ret);
       if (ret) {
          error = MTL_COMMAND_QUEUE_ERROR_INTERNAL;
          message = ret == -EIO ? "the device refused a command buffer"
                                : "waiting for a submit failed";
+      }
+      uint64_t time = 0;
+      util_dynarray_foreach(&p->times, struct pvg_pending_time, t) {
+         if (t->stamp != *stamp)
+            continue;
+         if (time == 0)
+            time = next_time(queue->dev);
+         *t->cpu = time;
       }
    }
    finish(p, error, message);
@@ -292,9 +443,13 @@ queue_thread(void *data)
          list_first_entry(&queue->pending, struct pvg_pending, link);
       /* complete() frees the entry, so it leaves the list first. */
       list_del(&p->link);
+      bool timed = util_dynarray_num_elements(&p->times,
+                                              struct pvg_pending_time) > 0;
       mtx_unlock(&queue->lock);
       complete(queue, p);
       mtx_lock(&queue->lock);
+      if (timed)
+         queue->timed--;
       cnd_broadcast(&queue->changed);
    }
    mtx_unlock(&queue->lock);
@@ -312,7 +467,22 @@ add_pending(struct pvg_queue *queue, struct pvg_pending *p)
    }
    mtx_lock(&queue->lock);
    list_addtail(&p->link, &queue->pending);
+   if (util_dynarray_num_elements(&p->times, struct pvg_pending_time))
+      queue->timed++;
    cnd_broadcast(&queue->changed);
+   mtx_unlock(&queue->lock);
+}
+
+/* Waits until the queue's thread has written the timestamps it has: a
+ * submit after them may read them on the GPU. */
+static void
+wait_for_times(struct pvg_queue *queue)
+{
+   if (!queue->has_thread)
+      return;
+   mtx_lock(&queue->lock);
+   while (queue->timed)
+      cnd_wait(&queue->changed, &queue->lock);
    mtx_unlock(&queue->lock);
 }
 
@@ -363,40 +533,54 @@ mtl_command_queue_remove_residency_set(mtl_command_queue *cmd_queue,
 {
 }
 
-/* The resources of a submit: every heap of the device, as written, since a
- * shader reaches them by address, and every texture, as written where the
- * command buffer writes it. Views and states stay out. */
+/* The resources of a submit: what its segments name, each once, written
+ * where one of them writes it. Views and states are never named. Returns
+ * how many there are, which may be more than `most`: then the list is not
+ * whole and is not to be sent. */
 static uint32_t
 list_resources(struct pvg_device *dev, struct pvg_command_buffer *cmd,
-               struct drm_pvg_resource *list, uint32_t most)
+               uint32_t first, uint32_t count, struct drm_pvg_resource *list,
+               uint32_t most, uint32_t *seen)
 {
-   uint32_t count = 0;
+   uint32_t n = 0;
+   uint32_t words = DIV_ROUND_UP(dev->max_objects, 32);
+   memset(seen, 0, words * sizeof(uint32_t));
    simple_mtx_lock(&dev->lock);
-   util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
-      if (count < most)
-         list[count++] = (struct drm_pvg_resource){
-            .id = (*heap)->id,
-            .flags = PVG_RESOURCE_WRITTEN,
-         };
+   for (uint32_t s = first; s < first + count; s++) {
+      struct pvg_command_segment *segment = util_dynarray_element(
+         &cmd->segments, struct pvg_command_segment, s);
+      for (uint32_t u = 0; u < segment->use_count; u++) {
+         struct pvg_use *use = util_dynarray_element(
+            &cmd->uses, struct pvg_use, segment->first_use + u);
+         /* Let go of since the segment was written: another command
+          * buffer's, which this one may not use. */
+         if (dev->id_gen[use->id] != use->gen)
+            continue;
+         uint32_t bit = 1u << (use->id % 32);
+         if (seen[use->id / 32] & bit) {
+            /* Written by one segment is written for the submit. */
+            for (uint32_t i = 0; i < MIN2(n, most); i++) {
+               if (list[i].id == use->id)
+                  list[i].flags |= use->flags;
+            }
+            continue;
+         }
+         seen[use->id / 32] |= bit;
+         if (n < most)
+            list[n] = (struct drm_pvg_resource){.id = use->id,
+                                                .flags = use->flags};
+         n++;
+      }
    }
-   util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
-      bool written = false;
-      util_dynarray_foreach(&cmd->written, uint32_t, w)
-         written |= *w == (*texture)->id;
-      if (count < most)
-         list[count++] = (struct drm_pvg_resource){
-            .id = (*texture)->id,
-            .flags = written ? PVG_RESOURCE_WRITTEN : 0,
-         };
-   }
-   uint32_t wanted = util_dynarray_num_elements(&dev->heaps, struct pvg_heap *) +
-                     util_dynarray_num_elements(&dev->textures,
-                                                struct pvg_texture *);
    simple_mtx_unlock(&dev->lock);
-   if (wanted > most)
-      pvg_warn_once("a submit can name %u resources, and the device has %u",
-                    most, wanted);
-   return count;
+   /* A texture a pass or a blit of the command buffer writes. */
+   for (uint32_t i = 0; i < MIN2(n, most); i++) {
+      util_dynarray_foreach(&cmd->written, uint32_t, w) {
+         if (*w == list[i].id)
+            list[i].flags |= PVG_RESOURCE_WRITTEN;
+      }
+   }
+   return n;
 }
 
 void
@@ -409,9 +593,11 @@ mtl_command_queue_commit(mtl_command_queue *queue,
    struct pvg_pending *p = calloc(1, sizeof(*p));
    struct drm_pvg_resource *list =
       malloc(sizeof(*list) * MAX2(dev->max_resources, 1));
+   uint32_t *seen = malloc(DIV_ROUND_UP(dev->max_objects, 32) * sizeof(uint32_t));
 
-   if (p == NULL || list == NULL) {
+   if (p == NULL || list == NULL || seen == NULL) {
       free(list);
+      free(seen);
       if (p == NULL)
          return;
       p->failed = true;
@@ -421,23 +607,63 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       return;
    }
    p->options = mtl_retain(options);
+   /* What is sent now may read timestamps the queue's thread has yet to
+    * write. */
+   wait_for_times(q);
 
    for (uint32_t c = 0; c < count; c++) {
       struct pvg_command_buffer *cmd = command_buffers[c];
-      pvg_log("commit: a command buffer of %u segments%s\n", cmd->segment_count,
-              cmd->failed ? ", failed" : "");
+      uint32_t segment_count =
+         util_dynarray_num_elements(&cmd->segments, struct pvg_command_segment);
+      pvg_log("commit: a command buffer of %u segments in %u buffer objects%s\n",
+              segment_count, cmd->chunk + 1, cmd->failed ? ", failed" : "");
+      pvg_stats_command_buffer(dev, segment_count, cmd->chunk + 1);
       if (cmd->failed) {
          p->failed = true;
          p->message = "the bridge could not write a command";
          continue;
       }
-      uint32_t resources = list_resources(dev, cmd, list, dev->max_resources);
       uint32_t per_submit = MIN2(dev->max_buffers, 16);
-      for (uint32_t s = 0; s < cmd->segment_count; s += per_submit) {
-         uint32_t n = MIN2(per_submit, cmd->segment_count - s);
+      /* Timestamps before any segment: now. */
+      util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
+         if (t->segments == 0)
+            *t->cpu = next_time(dev);
+      }
+      bool stopped = false;
+      for (uint32_t s = 0; s < segment_count && !stopped;) {
+         uint32_t n = MIN2(per_submit, segment_count - s);
+         /* A submit ends where a timestamp is. */
+         bool timed = false;
+         util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
+            if (t->segments > s && t->segments <= s + n) {
+               n = t->segments - s;
+               timed = true;
+            }
+         }
+         uint32_t resources =
+            list_resources(dev, cmd, s, n, list, dev->max_resources, seen);
+         pvg_stats_submit(dev, resources);
+         if (resources > dev->max_resources) {
+            /* A short list would leave out what a segment names: the rest
+             * of the command buffer is not sent. */
+            pvg_warn_once("a submit names %u resources, and the device takes "
+                          "%u: it is not sent",
+                          resources, dev->max_resources);
+            p->failed = true;
+            p->message = "a submit names more resources than the device takes";
+            stopped = true;
+            break;
+         }
+         struct pvg_segment segments[16];
+         for (uint32_t i = 0; i < n; i++)
+            segments[i] = util_dynarray_element(&cmd->segments,
+                                                struct pvg_command_segment,
+                                                s + i)
+                             ->segment;
          uint64_t stamp = 0;
-         int ret = pvg_device_submit(dev, list, resources, &cmd->segments[s], n,
-                                     &stamp);
+         int ret =
+            pvg_device_submit(dev, list, resources, segments, n, &stamp);
+         s += n;
          if (ret) {
             p->failed = true;
             p->message = ret == -EIO ? "the device refused a command buffer"
@@ -445,12 +671,35 @@ mtl_command_queue_commit(mtl_command_queue *queue,
             continue;
          }
          cmd->last_stamp = stamp;
-         if (p->stamp_count < PVG_MOST_STAMPS)
-            p->stamps[p->stamp_count++] = stamp;
-         else
-            p->stamps[PVG_MOST_STAMPS - 1] = stamp;
+         util_dynarray_append(&p->stamps, stamp);
+         if (!timed)
+            continue;
+         if (s < segment_count || c + 1 < count) {
+            /* More follows that may read the times on the GPU: they are
+             * written first, here. */
+            ret = pvg_device_wait(dev, stamp);
+            if (ret) {
+               p->failed = true;
+               p->message = "a submit with a timestamp failed";
+            }
+            uint64_t time = next_time(dev);
+            util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
+               if (t->segments == s)
+                  *t->cpu = time;
+            }
+         } else {
+            util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
+               if (t->segments == s)
+                  util_dynarray_append(&p->times,
+                                       ((struct pvg_pending_time){
+                                          .stamp = stamp,
+                                          .cpu = t->cpu,
+                                       }));
+            }
+         }
       }
    }
+   free(seen);
    free(list);
    add_pending(q, p);
 }

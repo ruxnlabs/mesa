@@ -104,6 +104,31 @@ kk_physical_device_instance(struct kk_physical_device *pdev)
 VkResult kk_enumerate_physical_devices(struct vk_instance *_instance);
 void kk_physical_device_destroy(struct vk_physical_device *vk_device);
 
+/* What the pvg bridge writes on the wire, and so what the driver offers on
+ * it: one switch for each thing the bridge leaves out, all in this place. A
+ * track that writes one turns its switch to 1 here. Off, the feature, the
+ * extension or the formats are not offered, where kk_physical_device.c and
+ * kk_buffer_view.c read these. Host image copy, compressed and multi-plane
+ * formats are off on pvg by track Z's change, and depth bias, depth clamp
+ * are written by track X's. */
+#if KK_PVG
+/* Texel buffers: a texture over a buffer, operation 9, not written. */
+#define KK_PVG_TEXEL_BUFFERS 0
+/* More than one viewport and scissor: the bridge writes the first. */
+#define KK_PVG_VIEWPORTS 0
+/* A sampler's bias on the level of detail and its reduction mode. */
+#define KK_PVG_SAMPLER_LOD_BIAS 0
+#define KK_PVG_SAMPLER_REDUCTION 0
+/* Depth bounds: no command of the wire. */
+#define KK_PVG_DEPTH_BOUNDS 0
+#else
+#define KK_PVG_TEXEL_BUFFERS 1
+#define KK_PVG_VIEWPORTS 1
+#define KK_PVG_SAMPLER_LOD_BIAS 1
+#define KK_PVG_SAMPLER_REDUCTION 1
+#define KK_PVG_DEPTH_BOUNDS 1
+#endif
+
 static inline bool
 kk_gpu_supports_depth_bounds(const struct kk_device_info *info)
 {

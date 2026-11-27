@@ -99,10 +99,12 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_buffer_device_address = true,
       .EXT_descriptor_indexing = true,
       .EXT_host_query_reset = true,
-      .EXT_sampler_filter_minmax = pdev->info.gpu_apple_family >= 10,
+      .EXT_sampler_filter_minmax =
+         KK_PVG_SAMPLER_REDUCTION && pdev->info.gpu_apple_family >= 10,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
-      .EXT_shader_viewport_index_layer = true,
+      /* A viewport index needs several viewports: kk_physical_device.h. */
+      .EXT_shader_viewport_index_layer = KK_PVG_VIEWPORTS,
 
       /* Vulkan 1.3 */
       .KHR_copy_commands2 = true,
@@ -209,7 +211,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_primitive_topology_list_restart = true,
       .EXT_provoking_vertex = true,
       .EXT_robustness2 = true,
-      .EXT_sample_locations = true,
+      /* The pvg bridge writes no sample positions: no field of render 26
+       * or command of the wire is known for them. */
+      .EXT_sample_locations = !KK_PVG,
       .EXT_shader_atomic_float = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
@@ -240,8 +244,9 @@ kk_get_device_features(
       /* Vulkan 1.0 */
       .alphaToOne = true,
       .depthBiasClamp = true,
-      .depthBounds = kk_gpu_supports_depth_bounds(info) ||
-                     instance->drirc.misc.fake_depth_bounds,
+      .depthBounds = KK_PVG_DEPTH_BOUNDS &&
+                     (kk_gpu_supports_depth_bounds(info) ||
+                      instance->drirc.misc.fake_depth_bounds),
       .depthClamp = true,
       .drawIndirectFirstInstance = true,
       .dualSrcBlend = true,
@@ -253,7 +258,7 @@ kk_get_device_features(
       .inheritedQueries = true,
       .largePoints = true,
       .logicOp = true,
-      .multiViewport = true,
+      .multiViewport = KK_PVG_VIEWPORTS,
       .occlusionQueryPrecise = true,
       .robustBufferAccess = true,
       .samplerAnisotropy = true,
@@ -315,7 +320,7 @@ kk_get_device_features(
       .shaderInputAttachmentArrayNonUniformIndexing = true,
       .shaderInt8 = true,
       .shaderOutputLayer = true,
-      .shaderOutputViewportIndex = true,
+      .shaderOutputViewportIndex = KK_PVG_VIEWPORTS,
       .shaderSampledImageArrayNonUniformIndexing = true,
       .shaderStorageBufferArrayNonUniformIndexing = true,
       .shaderStorageImageArrayNonUniformIndexing = true,
@@ -479,7 +484,7 @@ kk_get_device_features(
       .extendedDynamicState3DepthClipNegativeOneToOne = true,
       .extendedDynamicState3LineRasterizationMode = true,
       .extendedDynamicState3ProvokingVertexMode = true,
-      .extendedDynamicState3SampleLocationsEnable = true,
+      .extendedDynamicState3SampleLocationsEnable = !KK_PVG,
       .extendedDynamicState3TessellationDomainOrigin = true,
 
       /* EXT_image_2d_view_of_3d */
@@ -631,9 +636,9 @@ kk_get_device_properties(
       .mipmapPrecisionBits = 8,
       .maxDrawIndexedIndexValue = UINT32_MAX,
       .maxDrawIndirectCount = UINT16_MAX,
-      .maxSamplerLodBias = 15,
+      .maxSamplerLodBias = KK_PVG_SAMPLER_LOD_BIAS ? 15 : 0,
       .maxSamplerAnisotropy = 16,
-      .maxViewports = KK_MAX_VIEWPORTS,
+      .maxViewports = KK_PVG_VIEWPORTS ? KK_MAX_VIEWPORTS : 1,
       .maxViewportDimensions = {32768, 32768},
       .viewportBoundsRange = {-65536, 65536},
       .viewportSubPixelBits = 8,
@@ -662,13 +667,9 @@ kk_get_device_properties(
       .sampledImageStencilSampleCounts = sample_counts,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxSampleMaskWords = 1,
-#if KK_PVG
-      /* No command of the wire writes a timestamp, so the pvg bridge makes
-       * no timestamp pool. */
-      .timestampComputeAndGraphics = false,
-#else
+      /* On the pvg bridge the guest writes them, as fine as submits are:
+       * bridge/pvg/mtl_command_queue.c. */
       .timestampComputeAndGraphics = true,
-#endif
       .timestampPeriod = timestamp_period,
       .maxClipDistances = 8,
       .maxCullDistances = 8,
@@ -1427,8 +1428,8 @@ kk_GetPhysicalDeviceQueueFamilyProperties2(
       {
          p->queueFamilyProperties.queueFlags = queue_family->queue_flags;
          p->queueFamilyProperties.queueCount = queue_family->queue_count;
-         /* None on the pvg bridge: see timestampComputeAndGraphics. */
-         p->queueFamilyProperties.timestampValidBits = KK_PVG ? 0 : 64;
+         /* The pvg bridge's are the guest's clock in nanoseconds. */
+         p->queueFamilyProperties.timestampValidBits = 64;
          p->queueFamilyProperties.minImageTransferGranularity =
             (VkExtent3D){1, 1, 1};
 
