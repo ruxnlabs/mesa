@@ -222,6 +222,24 @@ texture_id(struct pvg_texture *texture)
    return texture ? texture->render_id : 0;
 }
 
+/* An attachment of a 3D texture names a depth plane where KosmicKrisp says
+ * a slice (a 2D view of a 3D image, kk_image.c). */
+static void
+plane_of_3d(struct pvg_wire_attachment *attachment, struct pvg_texture *texture,
+            struct pvg_texture *resolve)
+{
+   struct pvg_texture *base = texture && texture->parent ? texture->parent : texture;
+   if (base && base->desc.type == MTL_TEXTURE_TYPE_3D) {
+      attachment->depth_plane = attachment->slice;
+      attachment->slice = 0;
+   }
+   base = resolve && resolve->parent ? resolve->parent : resolve;
+   if (base && base->desc.type == MTL_TEXTURE_TYPE_3D) {
+      attachment->resolve_depth_plane = attachment->resolve_slice;
+      attachment->resolve_slice = 0;
+   }
+}
+
 /* The texture that holds a Depth32Float_Stencil8's stencil (mtl_heap.c), or
  * the texture itself. */
 static struct pvg_texture *
@@ -248,6 +266,7 @@ write_render(struct pvg_render_encoder *render)
       pass.colours[i] = a->wire;
       pass.colours[i].texture = texture_id(a->texture);
       pass.colours[i].resolve_texture = texture_id(a->resolve);
+      plane_of_3d(&pass.colours[i], a->texture, a->resolve);
       if (a->texture)
          pvg_command_buffer_written(cmd, a->texture->parent
                                             ? a->texture->parent->id

@@ -522,13 +522,13 @@ kk_GetPhysicalDeviceImageFormatProperties2(
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
 #if KK_PVG
-   /* A 2D view of a 3D image is made over a second texture on the same
-    * memory (kk_image_plane_bind). With the pvg bridge a texture's content
-    * is the host's, and two textures over the same pages are two contents. */
+   /* A 2D view of a 3D image for a shader would be a second texture on the
+    * same memory (kk_image_plane_bind), and with the pvg bridge two textures
+    * over the same pages are two contents. 2D_ARRAY_COMPATIBLE stays: such
+    * views are then only attachments, which name a depth plane of the 3D
+    * texture. */
    if (pImageFormatInfo->type == VK_IMAGE_TYPE_3D &&
-       (pImageFormatInfo->flags &
-        (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
-         VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT)))
+       (pImageFormatInfo->flags & VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 #endif
 
@@ -950,8 +950,11 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
    plane->addr = mem->bo->gpu + *offset_B;
 
    /* Create auxiliary 2D array texture for 3D images so we can use 2D views of
-    * it */
-   if (plane->layout.type == MTL_TEXTURE_TYPE_3D &&
+    * it. Not with the pvg bridge: a texture's content is the host's, so a
+    * second texture over the memory would be a second content. There a 2D
+    * view of a 3D image is the 3D texture, and an attachment of it names
+    * the depth plane (bridge/pvg/mtl_encoder.c). */
+   if (!KK_PVG && plane->layout.type == MTL_TEXTURE_TYPE_3D &&
        (image->vk.create_flags &
         (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
          VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT))) {

@@ -744,7 +744,12 @@ mtl_new_texture_view_with(mtl_texture *texture,
    view->heap = NULL;
    view->render_id = whole ? base->id : 0;
 
-   if (whole_3d) {
+   /* A 2D or 2D array view of a 3D texture (2D_ARRAY_COMPATIBLE) is only an
+    * attachment, which names the depth plane (mtl_encoder.c): the texture. */
+   bool planes_of_3d = base->desc.type == MTL_TEXTURE_TYPE_3D &&
+                       (type == MTL_TEXTURE_TYPE_2D ||
+                        type == MTL_TEXTURE_TYPE_2D_ARRAY);
+   if (whole_3d || planes_of_3d) {
       view->id = base->id;
       view->render_id = base->id;
       return view;
