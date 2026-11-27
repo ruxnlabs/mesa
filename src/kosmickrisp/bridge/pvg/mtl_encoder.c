@@ -161,7 +161,8 @@ sync_table(struct pvg_encoder *encoder, struct pvg_render_encoder *render)
 /* What a shader may reach by number: every heap and every texture of the
  * device, but the scratch page and a surface's texture. Each is named by
  * the segment and so in its submit's list; a surface's texture is listed
- * too, as before, but stays out of useResource. False when there are more
+ * too, as before, but stays out of useResource unless KK_PVG_SURFACE_SAMPLE
+ * says use. False when there are more
  * than a submit can name: the command buffer is then failed. */
 static bool
 reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
@@ -180,8 +181,9 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
    }
    util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
       pvg_command_buffer_use(cmd, (*texture)->id, false);
-      /* A surface's texture is an attachment and no shader's. */
-      if ((*texture)->surface)
+      /* A surface's texture is an attachment, and a shader's only when
+       * that is on (pvg_surface_sampling). */
+      if ((*texture)->surface && pvg_surface_sampling() < PVG_SURFACE_USED)
          continue;
       if (n < most)
          ids[n] = (*texture)->id;

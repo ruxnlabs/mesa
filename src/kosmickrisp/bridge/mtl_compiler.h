@@ -53,6 +53,15 @@ void mtl_render_pipeline_descriptor_set_input_primitive_topology(
 void mtl_render_pipeline_descriptor_set_color_attachment_format(
    mtl_render_pipeline_descriptor *descriptor, uint8_t index,
    enum mtl_pixel_format format);
+/* Blending done by the pipeline, with Metal's MTLBlendFactor and
+ * MTLBlendOperation values, for an attachment whose write mask is all four
+ * channels. Only the bridge of the Linux guest; KosmicKrisp elsewhere blends
+ * in the fragment shader. */
+void mtl_render_pipeline_descriptor_set_color_attachment_blend(
+   mtl_render_pipeline_descriptor *descriptor, uint8_t index,
+   uint32_t source_rgb, uint32_t destination_rgb, uint32_t rgb_operation,
+   uint32_t source_alpha, uint32_t destination_alpha,
+   uint32_t alpha_operation);
 
 /* The formats of the pass's depth and stencil attachments. Metal 4's
  * descriptor has none; the wire's has them. */

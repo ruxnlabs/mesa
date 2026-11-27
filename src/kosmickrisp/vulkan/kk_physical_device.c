@@ -29,8 +29,10 @@
 #include "vk_drm_syncobj.h"
 #include "vk_shader_module.h"
 
-#if KK_PVG && defined(VK_USE_PLATFORM_DISPLAY_KHR)
+#if KK_PVG
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #endif
@@ -64,6 +66,13 @@ kk_get_device_extensions(const struct kk_instance *instance,
       /* Swapchain images go to the display as dma-bufs. */
       .KHR_external_memory_fd = true,
       .EXT_external_memory_dma_buf = true,
+      /* Zink finds the device of a DRM file by its numbers, and offers
+       * dma-bufs only with the foreign queue family; barriers here do not
+       * look at queue families. */
+      .EXT_physical_device_drm = true,
+      .EXT_queue_family_foreign = true,
+      /* One modifier, LINEAR, which is a surface of the kernel driver. */
+      .EXT_image_drm_format_modifier = true,
 #endif
       .KHR_external_semaphore = true,
       .KHR_get_memory_requirements2 = true,
@@ -128,12 +137,16 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_shader_stencil_export = true,
       .EXT_subgroup_size_control = true,
       .EXT_texel_buffer_alignment = true,
-      .EXT_texture_compression_astc_hdr = true,
+      /* The pvg bridge writes no compressed texture. */
+      .EXT_texture_compression_astc_hdr = !KK_PVG,
       .EXT_tooling_info = true,
-      .EXT_ycbcr_2plane_444_formats = true,
+      /* Nor one of several planes. */
+      .EXT_ycbcr_2plane_444_formats = !KK_PVG,
 
       /* Vulkan 1.4 */
-      .KHR_dynamic_rendering_local_read = true,
+      /* Reads of attachments in a shader are reads of 2D arrays, which the
+       * pvg bridge does not write yet. */
+      .KHR_dynamic_rendering_local_read = !KK_PVG,
       .KHR_global_priority = true,
       .KHR_line_rasterization = true,
       .KHR_index_type_uint8 = true,
@@ -148,7 +161,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .KHR_vertex_attribute_divisor = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
-      .EXT_host_image_copy = true,
+      /* The pvg bridge does not write a texture from the host. */
+      .EXT_host_image_copy = !KK_PVG,
       .EXT_index_type_uint8 = true,
       .EXT_line_rasterization = true,
       .EXT_pipeline_robustness = true,
@@ -280,14 +294,14 @@ kk_get_device_features(
       .shaderTessellationAndGeometryPointSize = true,
       .shaderUniformBufferArrayDynamicIndexing = true,
       .tessellationShader = true,
-      .textureCompressionASTC_LDR = true,
-      .textureCompressionBC = info->supports_bc_texture_compression,
-      .textureCompressionETC2 = true,
+      .textureCompressionASTC_LDR = !KK_PVG,
+      .textureCompressionBC = !KK_PVG && info->supports_bc_texture_compression,
+      .textureCompressionETC2 = !KK_PVG,
       .vertexPipelineStoresAndAtomics = true,
 
       /* Vulkan 1.1 */
       .multiview = true,
-      .samplerYcbcrConversion = true,
+      .samplerYcbcrConversion = !KK_PVG,
       .shaderDrawParameters = true,
       .storageBuffer16BitAccess = true,
       .storageInputOutput16 = true,
@@ -359,15 +373,15 @@ kk_get_device_features(
       .subgroupSizeControl = true,
       .synchronization2 = true,
       .texelBufferAlignment = true,
-      .textureCompressionASTC_HDR = true,
+      .textureCompressionASTC_HDR = !KK_PVG,
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
 
       /* Vulkan 1.4 */
       .bresenhamLines = true,
-      .dynamicRenderingLocalRead = true,
+      .dynamicRenderingLocalRead = !KK_PVG,
       .globalPriorityQuery = true,
-      .hostImageCopy = true,
+      .hostImageCopy = !KK_PVG,
       .indexTypeUint8 = true,
       .maintenance5 = true,
       .maintenance6 = true,
@@ -1213,6 +1227,34 @@ kk_open_pvg_card(void)
 }
 #endif
 
+#if KK_PVG
+/* VK_EXT_physical_device_drm: the numbers of the render node the bridge
+ * draws through, and of the card node of the same device. */
+static void
+kk_get_drm_properties(struct kk_physical_device *pdev,
+                      struct vk_properties *properties)
+{
+   int fd = mtl_device_get_drm_fd(pdev->mtl_dev_handle);
+   struct stat st;
+   if (fd < 0 || fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode))
+      return;
+   properties->drmHasRender = true;
+   properties->drmRenderMajor = major(st.st_rdev);
+   properties->drmRenderMinor = minor(st.st_rdev);
+
+   drmDevicePtr device = NULL;
+   if (drmGetDevice2(fd, 0, &device) != 0)
+      return;
+   if ((device->available_nodes & (1 << DRM_NODE_PRIMARY)) &&
+       stat(device->nodes[DRM_NODE_PRIMARY], &st) == 0 && S_ISCHR(st.st_mode)) {
+      properties->drmHasPrimary = true;
+      properties->drmPrimaryMajor = major(st.st_rdev);
+      properties->drmPrimaryMinor = minor(st.st_rdev);
+   }
+   drmFreeDevice(&device);
+}
+#endif
+
 VkResult
 kk_enumerate_physical_devices(struct vk_instance *_instance)
 {
@@ -1253,6 +1295,9 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    kk_get_device_properties(pdev, instance, &supported_extensions, &properties);
 
    properties.drmHasRender = false;
+#if KK_PVG
+   kk_get_drm_properties(pdev, &properties);
+#endif
 
    result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                     &supported_extensions, &supported_features,
@@ -1296,9 +1341,19 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
 
    pdev->sync_binary_type = vk_sync_binary_get_type(&kk_sync_type);
+#if KK_PVG
+   /* The emulated binary payloads wait on the CPU and say they export a
+    * sync file, as -1, and take none in. A payload shared as SYNC_FD is a
+    * sync_file of the kernel driver instead, of the type after them. */
+   pdev->sync_binary_type.sync.import_sync_file = NULL;
+   pdev->sync_binary_type.sync.export_sync_file = NULL;
+#endif
    unsigned st_idx = 0;
    pdev->sync_types[st_idx++] = &kk_sync_type;
    pdev->sync_types[st_idx++] = &pdev->sync_binary_type.sync;
+#if KK_PVG
+   pdev->sync_types[st_idx++] = &kk_sync_file_type;
+#endif
    pdev->sync_types[st_idx++] = NULL;
    assert(st_idx <= ARRAY_SIZE(pdev->sync_types));
    pdev->vk.supported_sync_types = pdev->sync_types;

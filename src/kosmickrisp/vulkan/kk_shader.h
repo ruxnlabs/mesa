@@ -86,6 +86,13 @@ struct kk_shader_info {
             uint8_t write_mask;
          } stencil_front, stencil_back;
          uint8_t color_attachment_count;
+         /* The bridge of the Linux guest: blending the pipeline does, in
+          * Metal's factors and operations, where the shader does not. */
+         struct {
+            bool enable;
+            uint8_t source_rgb, destination_rgb, rgb_operation;
+            uint8_t source_alpha, destination_alpha, alpha_operation;
+         } blend[MAX_DRAW_BUFFERS];
          bool has_ms;
          bool has_ds;
          bool has_depth_write;

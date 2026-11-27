@@ -430,6 +430,80 @@ kk_get_logical_color_att_index(const struct vk_graphics_pipeline_state *state,
    return (state->cal) ? state->cal->color_map[i] : i;
 }
 
+#if KK_PVG
+/* MTLBlendFactor for a VkBlendFactor, or -1 for one the pipeline is not
+ * given here: the constant colour and the second source. */
+static int
+kk_mtl_blend_factor(VkBlendFactor factor)
+{
+   switch (factor) {
+   case VK_BLEND_FACTOR_ZERO: return 0;
+   case VK_BLEND_FACTOR_ONE: return 1;
+   case VK_BLEND_FACTOR_SRC_COLOR: return 2;
+   case VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR: return 3;
+   case VK_BLEND_FACTOR_SRC_ALPHA: return 4;
+   case VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: return 5;
+   case VK_BLEND_FACTOR_DST_COLOR: return 6;
+   case VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR: return 7;
+   case VK_BLEND_FACTOR_DST_ALPHA: return 8;
+   case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return 9;
+   case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return 10;
+   default: return -1;
+   }
+}
+
+/* MTLBlendOperation for a VkBlendOp, or -1. */
+static int
+kk_mtl_blend_operation(VkBlendOp op)
+{
+   switch (op) {
+   case VK_BLEND_OP_ADD: return 0;
+   case VK_BLEND_OP_SUBTRACT: return 1;
+   case VK_BLEND_OP_REVERSE_SUBTRACT: return 2;
+   case VK_BLEND_OP_MIN: return 3;
+   case VK_BLEND_OP_MAX: return 4;
+   default: return -1;
+   }
+}
+#endif
+
+/* Whether the pipeline blends attachment i in place of the fragment shader:
+ * on the bridge of the Linux guest, for blending on, all four channels
+ * written, no logic operation, and factors and operations Metal's pipeline
+ * has. src/air does not read an attachment in a shader yet. */
+static bool
+kk_pipeline_blends(const struct vk_graphics_pipeline_state *state, uint32_t i,
+                   uint8_t mtl[6])
+{
+#if KK_PVG
+   if (!state->cb || state->cb->logic_op_enable ||
+       i >= state->cb->attachment_count)
+      return false;
+   const struct vk_color_blend_attachment_state *att =
+      &state->cb->attachments[i];
+   if (!att->blend_enable || att->write_mask != 0xf ||
+       att->color_blend_op >= VK_BLEND_OP_ZERO_EXT)
+      return false;
+   int v[6] = {
+      kk_mtl_blend_factor(att->src_color_blend_factor),
+      kk_mtl_blend_factor(att->dst_color_blend_factor),
+      kk_mtl_blend_operation(att->color_blend_op),
+      kk_mtl_blend_factor(att->src_alpha_blend_factor),
+      kk_mtl_blend_factor(att->dst_alpha_blend_factor),
+      kk_mtl_blend_operation(att->alpha_blend_op),
+   };
+   for (unsigned k = 0; k < 6; k++) {
+      if (v[k] < 0)
+         return false;
+      if (mtl)
+         mtl[k] = v[k];
+   }
+   return true;
+#else
+   return false;
+#endif
+}
+
 static void
 kk_lower_fs_blend(nir_shader *nir,
                   const struct vk_graphics_pipeline_state *state)
@@ -452,6 +526,10 @@ kk_lower_fs_blend(nir_shader *nir,
       }
 
       nir_lower_blend_rt *rt = &opts.rt[logical_index];
+
+      /* Left to the pipeline: no lowering for this attachment. */
+      if (kk_pipeline_blends(state, i, NULL))
+         continue;
 
       const struct vk_color_blend_attachment_state *att =
          &state->cb->attachments[i];
@@ -1482,6 +1560,7 @@ gather_graphics_pipeline_create_info(
       info->vs.color_attachment_count = rp->color_attachment_count;
       for (uint8_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
          info->vs.rt_formats[i] = MTL_PIXEL_FORMAT_INVALID;
+         info->vs.blend[i].enable = false;
       }
       for (uint8_t i = 0u; i < state->rp->color_attachment_count; ++i) {
          uint8_t logical_index = kk_get_logical_color_att_index(state, i);
@@ -1493,6 +1572,17 @@ gather_graphics_pipeline_create_info(
             format == VK_FORMAT_UNDEFINED
                ? MTL_PIXEL_FORMAT_INVALID
                : vk_format_to_mtl_pixel_format(format);
+         uint8_t mtl[6];
+         info->vs.blend[logical_index].enable =
+            format != VK_FORMAT_UNDEFINED && kk_pipeline_blends(state, i, mtl);
+         if (info->vs.blend[logical_index].enable) {
+            info->vs.blend[logical_index].source_rgb = mtl[0];
+            info->vs.blend[logical_index].destination_rgb = mtl[1];
+            info->vs.blend[logical_index].rgb_operation = mtl[2];
+            info->vs.blend[logical_index].source_alpha = mtl[3];
+            info->vs.blend[logical_index].destination_alpha = mtl[4];
+            info->vs.blend[logical_index].alpha_operation = mtl[5];
+         }
       }
       info->vs.d_format =
          has_depth ? vk_format_to_mtl_pixel_format(rp->depth_attachment_format)
@@ -1644,6 +1734,17 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
       if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
          mtl_render_pipeline_descriptor_set_color_attachment_format(
             pipeline_descriptor, i, vs->info.vs.rt_formats[i]);
+#if KK_PVG
+      if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID &&
+          vs->info.vs.blend[i].enable)
+         mtl_render_pipeline_descriptor_set_color_attachment_blend(
+            pipeline_descriptor, i, vs->info.vs.blend[i].source_rgb,
+            vs->info.vs.blend[i].destination_rgb,
+            vs->info.vs.blend[i].rgb_operation,
+            vs->info.vs.blend[i].source_alpha,
+            vs->info.vs.blend[i].destination_alpha,
+            vs->info.vs.blend[i].alpha_operation);
+#endif
    }
 
    if (vs->info.vs.d_format != MTL_PIXEL_FORMAT_INVALID)

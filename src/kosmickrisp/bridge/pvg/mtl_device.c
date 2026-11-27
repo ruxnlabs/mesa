@@ -14,6 +14,7 @@
 
 #include "pvg_private.h"
 
+#include "util/os_file.h"
 #include "util/os_time.h"
 #include "util/bitscan.h"
 #include "util/u_math.h"
@@ -202,12 +203,21 @@ pvg_device_submit(struct pvg_device *dev,
          .buffers = (uintptr_t)buffers,
          .resource_count = resource_count,
          .buffer_count = segment_count,
+         .flags = PVG_QUEUE_FENCE_OUT,
          .fence_fd = -1,
       };
       ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_QUEUE, &queue);
       simple_mtx_lock(&dev->lock);
-      if (ret == 0)
+      if (ret == 0) {
          dev->stamp = queue.stamp;
+         /* Submits are done in their order, so the last one's fence is
+          * the fence of all before it. */
+         if (queue.fence_fd >= 0) {
+            if (dev->last_fence >= 0)
+               close(dev->last_fence);
+            dev->last_fence = queue.fence_fd;
+         }
+      }
       number = dev->stamp;
       simple_mtx_unlock(&dev->lock);
    } else {
@@ -366,6 +376,23 @@ pvg_device_heap_at(struct pvg_device *dev, uint64_t address, uint64_t *offset)
    return found;
 }
 
+int
+mtl_device_get_last_fence(mtl_device *device)
+{
+   struct pvg_device *dev = device;
+   simple_mtx_lock(&dev->lock);
+   int fd = dev->last_fence >= 0 ? os_dupfd_cloexec(dev->last_fence) : -1;
+   simple_mtx_unlock(&dev->lock);
+   return fd;
+}
+
+int
+mtl_device_get_drm_fd(mtl_device *device)
+{
+   struct pvg_device *dev = device;
+   return dev ? dev->fd : -1;
+}
+
 /* Device creation */
 
 static uint64_t
@@ -461,10 +488,15 @@ device_destroy(struct pvg_object *object)
       struct drm_gem_close close_bo = {.handle = dev->own_handle};
       pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
    }
+   util_dynarray_foreach(&dev->depth_stencils, struct pvg_depth_stencil *, s)
+      mtl_release(*s);
+   util_dynarray_fini(&dev->depth_stencils);
    util_dynarray_fini(&dev->heaps);
    util_dynarray_fini(&dev->textures);
    free(dev->ids);
    free(dev->id_gen);
+   if (dev->last_fence >= 0)
+      close(dev->last_fence);
    simple_mtx_destroy(&dev->lock);
    /* Closing the file deletes the task and all it held. */
    close(dev->fd);
@@ -491,9 +523,11 @@ mtl_device_create(void)
    dev->stats = getenv("KK_PVG_STATS") != NULL;
    if (dev->stats)
       keep_for_stats(dev, true);
+   dev->last_fence = -1;
    simple_mtx_init(&dev->lock, mtx_plain);
    util_dynarray_init(&dev->heaps, NULL);
    util_dynarray_init(&dev->textures, NULL);
+   util_dynarray_init(&dev->depth_stencils, NULL);
    dev->uapi_version = get_param(fd, PVG_PARAM_UAPI_VERSION);
    dev->max_objects = get_param(fd, PVG_PARAM_MAX_OBJECTS);
    dev->max_resources = get_param(fd, PVG_PARAM_MAX_RESOURCES);

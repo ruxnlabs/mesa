@@ -22,6 +22,7 @@
 
 #include <inttypes.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 /* Supports mtlheap only */
 const VkExternalMemoryProperties kk_mtlheap_mem_props = {
@@ -32,11 +33,14 @@ const VkExternalMemoryProperties kk_mtlheap_mem_props = {
    .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT,
 };
 
-/* Memory goes out as a dma-buf of the kernel driver's buffer object; none is
- * taken in yet. */
+/* Memory goes out as a dma-buf of the kernel driver's buffer object, and
+ * one comes in from it (version 3 of the interface, BO_INFO). */
 const VkExternalMemoryProperties kk_dma_buf_mem_props = {
-   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT,
-   .exportFromImportedHandleTypes = 0,
+   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+   .exportFromImportedHandleTypes =
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
    .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
 };
@@ -97,6 +101,58 @@ kk_GetMemoryHostPointerPropertiesEXT(
 }
 
 #if KK_PVG
+/* Memory taken in from a dma-buf: a surface of the kernel driver, which a
+ * dedicated image of a surface's form lies over, or a plain buffer object.
+ * The file descriptor is the driver's on success. */
+static VkResult
+kk_import_dma_buf(struct kk_device *dev, int fd, struct kk_image *image,
+                  struct kk_bo **bo_out)
+{
+   bool surface = false;
+   uint32_t width = 0, height = 0;
+   mtl_heap *heap =
+      mtl_new_heap_from_dma_buf(dev->mtl_handle, fd, &surface, &width, &height);
+   if (heap == NULL)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "the dma-buf is not one of this device");
+   /* The surface may be wider than the image, to the pitch the image says. */
+   if (surface && image && (!image->scanout ||
+                            image->vk.extent.width > width ||
+                            kk_surface_pitch(image->vk.extent.width) !=
+                               width * 4 ||
+                            image->vk.extent.height != height)) {
+      mtl_release(heap);
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "a surface of %ux%u for an image of %ux%u, or not of "
+                       "a surface's form",
+                       width, height, image->vk.extent.width,
+                       image->vk.extent.height);
+   }
+
+   uint64_t size_B = mtl_heap_get_size(heap);
+   mtl_buffer *map = mtl_new_buffer_with_length(heap, size_B, 0u);
+   struct kk_bo *bo = CALLOC_STRUCT(kk_bo);
+   if (map == NULL || bo == NULL) {
+      if (map)
+         mtl_release(map);
+      FREE(bo);
+      mtl_release(heap);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   bo->mtl_handle = heap;
+   bo->size_B = size_B;
+   bo->map = map;
+   /* A surface does not lie in the task. */
+   bo->gpu = surface ? 0 : mtl_buffer_get_gpu_address(map);
+   bo->cpu = mtl_get_contents(map);
+   kk_device_add_heap_to_residency_set(dev, heap);
+   if (surface && image)
+      image->scanout_pitch_B = width * 4;
+   close(fd);
+   *bo_out = bo;
+   return VK_SUCCESS;
+}
+
 /* A swapchain image the display shows: its memory is a surface of the kernel
  * driver, which the window system exports and the display flips to. */
 static VkResult
@@ -111,7 +167,10 @@ kk_alloc_surface_bo(struct kk_device *dev, struct kk_image *image,
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "a scanout image is one plane, level and layer");
 
-   mtl_heap *heap = mtl_new_heap_surface(dev->mtl_handle, width, height,
+   /* As wide as kk_surface_pitch says; the texture over it is the whole
+    * surface, and the image uses its left part. */
+   mtl_heap *heap = mtl_new_heap_surface(dev->mtl_handle,
+                                         kk_surface_pitch(width) / 4, height,
                                          &pitch_B);
    if (heap == NULL)
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -174,9 +233,14 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const VkImportMemoryFdInfoKHR *fd_info =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
    if (fd_info && fd_info->handleType) {
-      result = vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                         "memory is not taken in from a file yet");
-      goto fail_alloc;
+      struct kk_image *image = NULL;
+      if (dedicated && dedicated->image != VK_NULL_HANDLE)
+         image = kk_image_from_handle(dedicated->image);
+      result = kk_import_dma_buf(dev, fd_info->fd, image, &mem->bo);
+      if (result != VK_SUCCESS)
+         goto fail_alloc;
+      *pMem = kk_device_memory_to_handle(mem);
+      return VK_SUCCESS;
    }
    if (dedicated && dedicated->image != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(kk_image, image, dedicated->image);
@@ -423,9 +487,19 @@ kk_GetMemoryFdPropertiesKHR(VkDevice device,
                             VkMemoryFdPropertiesKHR *pMemoryFdProperties)
 {
    VK_FROM_HANDLE(kk_device, dev, device);
+   struct kk_physical_device *pdev = kk_device_physical(dev);
 
-   /* Nothing is taken in from a file yet. */
-   return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   switch (handleType) {
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+      break;
+   default:
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
+   /* The one memory type is host-visible device memory, as every buffer
+    * object of the kernel driver is. */
+   pMemoryFdProperties->memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count);
+   return VK_SUCCESS;
 }
 #endif
 

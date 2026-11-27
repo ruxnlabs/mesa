@@ -137,6 +137,15 @@ struct pvg_device {
       uint32_t ids, resources, segments, chunks, submits, refused;
       uint64_t segment_bytes;
    } most;
+   /* A sync_file of the last queued submit, or -1: the fence a semaphore
+    * exported as a sync file hands out. */
+   int last_fence;
+
+   /* Every depth and stencil state made, each kept for the device's life
+    * and given again for the same description: KosmicKrisp makes one for
+    * each draw whose dynamic state changed, and each is an object number
+    * of the task's 1024. */
+   struct util_dynarray depth_stencils; /* struct pvg_depth_stencil * */
 };
 
 /* The longest segment the bridge writes, unless KK_PVG_SEGMENT_BYTES says
@@ -184,6 +193,8 @@ struct pvg_heap {
     * address. A texture over it is an object of kind 11. */
    bool surface;
    uint32_t width, height, pitch;
+   /* Taken in from a dma-buf of another file. */
+   bool imported;
 };
 
 struct pvg_buffer {
@@ -204,8 +215,9 @@ struct pvg_texture {
    uint32_t render_id;
    uint64_t resource_id;
    struct pvg_wire_texture desc;
-   /* An object of kind 11 over a surface: listed in each submit, but kept
-    * out of useResource, and sampled by no shader. */
+   /* An object of kind 11 over a surface: listed in each submit. Placed,
+    * and so given a resource id, and named in useResource, only with
+    * pvg_surface_sampling() of PVG_SURFACE_PLACED or PVG_SURFACE_USED. */
    bool surface;
    /* Depth32Float_Stencil8 is made as two textures (mtl_heap.c): this one
     * the depth in Depth32Float, and its stencil in Stencil8 here. */
@@ -213,7 +225,23 @@ struct pvg_texture {
    /* Operation 9 over a heap's buffer (mtl_new_texture_with_descriptor_linear):
     * no resource of its own, the heap is. */
    bool linear;
+   /* For a kind 11 over a surface taken in from another file: a texture of
+    * kind 2 of the same picture, which shaders read by its resource id, and
+    * which the GPU copies the surface into before each submit
+    * (mtl_device_copy_surface_shadows). A kind 11 has no resource id. */
+   struct pvg_texture *shadow;
 };
+
+/* How far a surface's texture is a texture for shaders, while that goes
+ * through the helper a step at a time: KK_PVG_SURFACE_SAMPLE=place has its
+ * object placed for a resource id, =use also names it in each segment's
+ * useResource, so that a shader can sample it. Unset, neither. */
+enum pvg_surface_sampling {
+   PVG_SURFACE_ATTACHMENT,
+   PVG_SURFACE_PLACED,
+   PVG_SURFACE_USED,
+};
+enum pvg_surface_sampling pvg_surface_sampling(void);
 
 struct pvg_sampler {
    struct pvg_object base;
@@ -242,6 +270,7 @@ struct pvg_depth_stencil {
    struct pvg_object base;
    struct pvg_device *dev;
    uint32_t id;
+   struct pvg_wire_depth_stencil wire; /* what it was made from */
 };
 
 /* The device's calls, pvg_device.c. */

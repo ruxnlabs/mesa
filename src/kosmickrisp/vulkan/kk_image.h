@@ -26,6 +26,16 @@ kk_get_image_format_features(struct kk_physical_device *pdevice,
                              VkFormat format, VkImageTiling tiling,
                              uint64_t drm_format_mod);
 
+/* The bridge of the Linux guest: the bytes from row to row of a surface for
+ * an image this wide. */
+uint32_t kk_surface_pitch(uint32_t width);
+
+/* The bridge of the Linux guest: the features of the LINEAR modifier, which
+ * is a surface of the kernel driver. */
+VkFormatFeatureFlags2
+kk_get_linear_modifier_features(struct kk_physical_device *pdev,
+                                VkFormat vk_format);
+
 uint32_t kk_image_max_dimension(const struct kk_physical_device *pdev,
                                 VkImageType image_type);
 

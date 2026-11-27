@@ -18,6 +18,10 @@
 
 #include "vk_cmd_queue.h"
 
+#include "util/os_time.h"
+
+#include <unistd.h>
+
 struct kk_commit_data {
    struct kk_queue *queue;
    struct kk_cmd_buffer *cmd;
@@ -184,6 +188,17 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    for (struct vk_sync_wait *wait = submit->waits,
                             *end = submit->waits + submit->wait_count;
         wait != end; ++wait) {
+#if KK_PVG
+      /* A sync_file, such as one of a dma-buf's fences: the submit is sent
+       * when it is signalled. */
+      if (wait->sync->type == &kk_sync_file_type) {
+         VkResult result = vk_sync_wait(&dev->vk, wait->sync, 0, 0,
+                                        OS_TIMEOUT_INFINITE);
+         if (result != VK_SUCCESS)
+            return vk_queue_set_lost(&queue->vk, "a sync_file wait failed");
+         continue;
+      }
+#endif
       struct kk_sync_timeline *sync =
          container_of(wait->sync, struct kk_sync_timeline, base);
       mtl_wait_for_event(queue->mtl_handle, sync->mtl_handle, wait->wait_value);
@@ -193,6 +208,28 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * work. All resources should have been allocated before submission.
     * Otherwise, users are playing with fire. */
    kk_device_make_resources_resident(dev);
+
+#if KK_PVG
+   /* A shader reads another file's surface through a copy, made here, after
+    * the waits, which include the dma-buf's fences. */
+   if (submit->command_buffer_count) {
+      if (queue->shadow_cmd == NULL)
+         queue->shadow_cmd = mtl_new_command_buffer(dev->mtl_handle);
+      if (queue->shadow_cmd) {
+         mtl_begin_command_buffer(queue->shadow_cmd, NULL);
+         if (mtl_device_copy_surface_shadows(dev->mtl_handle,
+                                             queue->shadow_cmd)) {
+            mtl_end_command_buffer(queue->shadow_cmd);
+            mtl_commit_options *options = mtl_new_commit_options();
+            mtl_commit_options_add_feedback_handler(options, commit_callback,
+                                                    dev);
+            mtl_command_queue_commit(queue->mtl_handle, &queue->shadow_cmd, 1,
+                                     options);
+            mtl_release(options);
+         }
+      }
+   }
+#endif
 
    for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
       struct kk_cmd_buffer *cmd_buffer =
@@ -225,6 +262,20 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    for (uint32_t i = 0u; i < submit->signal_count; ++i) {
       struct vk_sync_signal *signal = &submit->signals[i];
+#if KK_PVG
+      /* A sync_file: the fence of the last submit, which is done after all
+       * before it, or signalled when none is queued. */
+      if (signal->sync->type == &kk_sync_file_type) {
+         struct kk_sync_file *file =
+            container_of(signal->sync, struct kk_sync_file, base);
+         int fd = mtl_device_get_last_fence(dev->mtl_handle);
+         if (file->fd >= 0)
+            close(file->fd);
+         file->fd = fd;
+         file->signalled = fd < 0;
+         continue;
+      }
+#endif
       struct kk_sync_timeline *sync =
          container_of(signal->sync, struct kk_sync_timeline, base);
       mtl_signal_event(queue->mtl_handle, sync->mtl_handle,
@@ -303,6 +354,8 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
 
    mtl_command_queue_remove_residency_set(queue->mtl_handle,
                                           dev->residency_set.handle);
+   if (queue->shadow_cmd)
+      mtl_release(queue->shadow_cmd);
    mtl_release(queue->mtl_handle);
 
    kk_DestroyCommandPool(kk_device_to_handle(dev),
