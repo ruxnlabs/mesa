@@ -16,6 +16,8 @@
 #include "pvg_private.h"
 #include "pvg_render.h"
 
+#include "util/u_atomic.h"
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -369,6 +371,8 @@ mtl_new_depth_stencil_state(mtl_device *device,
    struct pvg_depth_stencil_descriptor *desc = descriptor;
    uint8_t operation[128];
 
+   struct pvg_depth_stencil *unused[PVG_KEPT_DEPTH_STENCILS];
+   uint32_t unused_count = 0;
    simple_mtx_lock(&dev->lock);
    util_dynarray_foreach(&dev->depth_stencils, struct pvg_depth_stencil *, s) {
       if (!memcmp(&(*s)->wire, &desc->wire, sizeof(desc->wire))) {
@@ -377,7 +381,28 @@ mtl_new_depth_stencil_state(mtl_device *device,
          return found;
       }
    }
+   /* A device that lives long, as the conformance tests' does, makes more
+    * states than a task has object numbers: past PVG_KEPT_DEPTH_STENCILS
+    * the states no one else holds are let go. Only this function hands
+    * out a kept state, under the lock, so one held by the list alone stays
+    * so. */
+   uint32_t kept =
+      util_dynarray_num_elements(&dev->depth_stencils, struct pvg_depth_stencil *);
+   if (kept >= PVG_KEPT_DEPTH_STENCILS) {
+      struct pvg_depth_stencil **all = dev->depth_stencils.data;
+      uint32_t n = 0;
+      for (uint32_t i = 0; i < kept; i++) {
+         if (p_atomic_read(&all[i]->base.refs) == 1 &&
+             unused_count < ARRAY_SIZE(unused))
+            unused[unused_count++] = all[i];
+         else
+            all[n++] = all[i];
+      }
+      dev->depth_stencils.size = n * sizeof(*all);
+   }
    simple_mtx_unlock(&dev->lock);
+   for (uint32_t i = 0; i < unused_count; i++)
+      mtl_release(unused[i]);
 
    struct pvg_depth_stencil *state =
       pvg_object_new(sizeof(*state), PVG_TYPE_DEPTH_STENCIL, NULL);

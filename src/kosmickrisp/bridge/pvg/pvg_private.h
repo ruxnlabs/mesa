@@ -141,12 +141,14 @@ struct pvg_device {
     * exported as a sync file hands out. */
    int last_fence;
 
-   /* Every depth and stencil state made, each kept for the device's life
-    * and given again for the same description: KosmicKrisp makes one for
-    * each draw whose dynamic state changed, and each is an object number
-    * of the task's 1024. */
+   /* Depth and stencil states made, each kept and given again for the same
+    * description: KosmicKrisp makes one for each draw whose dynamic state
+    * changed, and each is an object number of the task's 1024. Past
+    * PVG_KEPT_DEPTH_STENCILS those no one else holds are let go. */
    struct util_dynarray depth_stencils; /* struct pvg_depth_stencil * */
 };
+
+#define PVG_KEPT_DEPTH_STENCILS 64
 
 /* The longest segment the bridge writes, unless KK_PVG_SEGMENT_BYTES says
  * another. */
