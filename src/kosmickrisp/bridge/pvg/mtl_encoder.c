@@ -257,12 +257,17 @@ texture_id(struct pvg_texture *texture)
    return texture ? texture->render_id : 0;
 }
 
-/* What a texture is listed as: the texture a view is of. */
+/* What a texture is listed as: the texture a view is of, or for a texture
+ * over a buffer (operation 9, mtl_heap.c) the buffer's heap, since such a
+ * texture is no resource of its own and the kernel driver refuses it in a
+ * list. */
 static uint32_t
 resource_of(struct pvg_texture *texture)
 {
    while (texture->parent)
       texture = texture->parent;
+   if (texture->linear)
+      return texture->heap->id;
    return texture->id;
 }
 
