@@ -39,11 +39,12 @@
  *   --scalar           every operation made one of single values, as
  *                      KosmicKrisp's msl_optimize_nir leaves them, for a
  *                      test of what that costs on the GPU
- *   --images-by-handle every storage image is reached by its handle in
- *                      memory, as KosmicKrisp reaches it: the push constants
- *                      are one 64-bit address of a table, and binding B's
- *                      handle is at 8 * B in it. For a test of the
- *                      translator's bindless_image_* on the Mac
+ *   --images-by-handle every storage image and every texel buffer is
+ *                      reached by its handle in memory, as KosmicKrisp
+ *                      reaches it: the push constants are one 64-bit
+ *                      address of a table, and binding B's handle is at
+ *                      8 * B in it. For a test of the translator's
+ *                      bindless_image_* and texel buffers on the Mac
  */
 
 #include <stdio.h>
@@ -104,11 +105,44 @@ debug_callback(void *priv, enum nir_spirv_debug_level level, size_t offset,
  * variable's access as nir_to_msl's flags, bindless_image_* on it, a value
  * written padded to four components, and a fence after a write or an
  * atomic on an image that is also read. The address is the table's in the
- * push constants, plus 8 bytes a binding.
+ * push constants, plus 8 bytes a binding. A uniform texel buffer's fetch
+ * and size are texture instructions on such a handle, with no level, as
+ * kk_nir_lower_descriptors and kk_nir_lower_textures leave them.
  */
 struct by_handle {
    nir_variable *table;
 };
+
+static nir_def *
+handle_address(nir_builder *b, struct by_handle *state, nir_variable *var)
+{
+   nir_def *table = nir_load_deref(
+      b, nir_build_deref_struct(b, nir_build_deref_var(b, state->table), 0));
+   return nir_iadd_imm(b, table, 8 * var->data.binding);
+}
+
+static bool
+texel_buffer_by_handle(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
+      return false;
+   int index = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (index < 0)
+      return false;
+   nir_variable *var =
+      nir_deref_instr_get_variable(nir_src_as_deref(tex->src[index].src));
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *handle = nir_load_texture_handle_kk(
+      b, 1, 64, handle_address(b, data, var), .dest_type = tex->dest_type,
+      .image_dim = GLSL_SAMPLER_DIM_BUF, .image_array = false);
+   nir_tex_instr_remove_src(tex, index);
+   index = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (index >= 0)
+      nir_tex_instr_remove_src(tex, index);
+   nir_steal_tex_src(tex, nir_tex_src_lod);
+   nir_tex_instr_add_src(tex, nir_tex_src_texture_handle, handle);
+   return true;
+}
 
 static bool
 image_by_handle(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -127,9 +161,7 @@ image_by_handle(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
    nir_variable *var = nir_intrinsic_get_var(intr, 0);
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *table = nir_load_deref(
-      b, nir_build_deref_struct(b, nir_build_deref_var(b, state->table), 0));
-   nir_def *address = nir_iadd_imm(b, table, 8 * var->data.binding);
+   nir_def *address = handle_address(b, state, var);
 
    nir_alu_type type;
    if (nir_intrinsic_has_atomic_op(intr))
@@ -181,8 +213,11 @@ images_by_handle(nir_shader *nir)
    };
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, image_by_handle,
             nir_metadata_control_flow, &state);
+   NIR_PASS(_, nir, nir_shader_tex_pass, texel_buffer_by_handle,
+            nir_metadata_control_flow, &state);
    NIR_PASS(_, nir, nir_remove_dead_derefs);
-   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_image, NULL);
+   NIR_PASS(_, nir, nir_remove_dead_variables,
+            nir_var_image | nir_var_uniform, NULL);
    return true;
 }
 
