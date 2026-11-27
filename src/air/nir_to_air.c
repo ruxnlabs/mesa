@@ -2229,14 +2229,15 @@ buffer_address(struct air_ctx *ctx, unsigned slot)
 /* load_texture_handle_kk and load_depth_texture_kk: the texture whose
  * handle lies at an address, *(constant texture2d<...> *)address, which
  * the public compiler writes as a load of the 64-bit handle and an
- * inttoptr of it to the texture's typed pointer. */
+ * inttoptr of it to the texture's typed pointer. A texel buffer is Metal's
+ * texture_buffer, %struct._texture_buffer_1d_t. */
 static struct air_value *
 texture_from_memory(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 {
    static const char *const dims[] = {
       [GLSL_SAMPLER_DIM_1D] = "1d",     [GLSL_SAMPLER_DIM_2D] = "2d",
       [GLSL_SAMPLER_DIM_3D] = "3d",     [GLSL_SAMPLER_DIM_CUBE] = "cube",
-      [GLSL_SAMPLER_DIM_MS] = "2d_ms",  [GLSL_SAMPLER_DIM_BUF] = "buffer",
+      [GLSL_SAMPLER_DIM_MS] = "2d_ms",  [GLSL_SAMPLER_DIM_BUF] = "_buffer_1d",
       [GLSL_SAMPLER_DIM_RECT] = "2d",   [GLSL_SAMPLER_DIM_EXTERNAL] = "2d",
       [GLSL_SAMPLER_DIM_SUBPASS] = "2d", [GLSL_SAMPLER_DIM_SUBPASS_MS] = "2d_ms",
    };
@@ -2504,6 +2505,14 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
  * says so, with the value to compare against behind the place and the
  * layer. T is v4f32, s.v4i32 or u.v4i32. Access is 0 for a texture that is
  * sampled and 1 for one that is only read, which a multisampled one is.
+ *
+ * A uniform texel buffer is a texture_buffer, which is only read, by its
+ * handle (the build's own probe of texture_buffer, 2026-11-27):
+ *
+ *   air.read_texture_buffer_1d.T(texture, air.get_read_sampler(), where, 1)
+ *   air.get_width_texture_buffer_1d(texture)
+ *
+ * with the place one i32, and no level.
  */
 
 struct tex_kind {
@@ -2515,6 +2524,7 @@ struct tex_kind {
    bool cube;
    bool multisample;
    bool depth;
+   bool buffer;
 };
 
 /* A texture read from memory by its handle is no binding: whether it is a
@@ -2561,6 +2571,15 @@ get_tex_kind(struct air_ctx *ctx, nir_tex_instr *tex, bool handle,
       kind->dim = kind->array ? "2d_ms_array" : "2d_ms";
       kind->coords = 2;
       kind->multisample = true;
+      break;
+   case GLSL_SAMPLER_DIM_BUF:
+      if (!handle || kind->array || kind->depth) {
+         fail(ctx, "a texel buffer that is not reached by its handle");
+         return false;
+      }
+      kind->dim = "buffer_1d";
+      kind->coords = 1;
+      kind->buffer = true;
       break;
    default:
       fail(ctx, "a texture of dimension %u", tex->sampler_dim);
@@ -2626,6 +2645,47 @@ gather_parts(struct air_ctx *ctx, struct air_value **parts, unsigned count,
    return value;
 }
 
+/* A uniform texel buffer: its texels read by number, and its width. */
+static void
+emit_tex_buffer(struct air_ctx *ctx, nir_tex_instr *tex,
+                struct air_value *texture, struct air_value *coord)
+{
+   if (tex->op == nir_texop_txs) {
+      struct air_value *width = air_call(
+         ctx, "air.get_width_texture_buffer_1d", ctx->i32, &texture, 1);
+      ctx->defs[tex->def.index] =
+         gather_parts(ctx, &width, 1, tex->def.num_components);
+      return;
+   }
+   if (tex->op != nir_texop_txf || !coord) {
+      fail(ctx, "the texture operation %u on a texel buffer", tex->op);
+      return;
+   }
+   static const uint8_t first[] = {0, 1, 2, 3};
+   nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
+   const char *returns_name = base == nir_type_int    ? "s.v4i32"
+                              : base == nir_type_uint ? "u.v4i32"
+                                                      : "v4f32";
+   struct air_type *members[] = {
+      air_type_vector(ctx->m, base == nir_type_float ? ctx->f32 : ctx->i32, 4),
+      ctx->i8,
+   };
+   struct air_value *args[] = {
+      texture,
+      read_sampler(ctx),
+      swizzle(ctx, to_int(ctx, coord), first, 1),
+      const_i32(ctx, 1),
+   };
+   char name[64];
+   snprintf(name, sizeof(name), "air.read_texture_buffer_1d.%s", returns_name);
+   struct air_value *call = air_call(
+      ctx, name, air_type_struct(ctx->m, members, 2, false), args, 4);
+   struct air_value *value = air_build_extract_value(&ctx->b, call, 0);
+   if (tex->def.num_components < 4)
+      value = swizzle(ctx, value, first, tex->def.num_components);
+   ctx->defs[tex->def.index] = value;
+}
+
 static void
 emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
 {
@@ -2686,6 +2746,10 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
    }
    if (!get_tex_kind(ctx, tex, texture_handle != NULL, &kind))
       return;
+   if (kind.buffer) {
+      emit_tex_buffer(ctx, tex, texture_handle, coord);
+      return;
+   }
 
    struct air_value *texture =
       texture_handle ? texture_handle
@@ -2921,6 +2985,12 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
  * value where the expected one was. What the zeroes after the place say is
  * not known; they are written as the public compiler writes them.
  *
+ * A storage texel buffer is a texture_buffer, DIM buffer_1d, by its handle
+ * (the build's own probe of texture_buffer, 2026-11-27): the place is one
+ * i32, there is no level, its read takes the read sampler, its atomics have
+ * no vector of zeroes after the place, and its size is get_width with no
+ * level.
+ *
  * A storage image is an argument of the function, image_*, or a texture
  * whose handle the shader read from memory, bindless_image_* on what
  * load_texture_handle_kk gave, as KosmicKrisp has them. That load's flags
@@ -2939,6 +3009,8 @@ struct image_ref {
    bool coherent;
    /* The texture's texels are signed integers. */
    bool is_signed;
+   /* A texel buffer: no level, and one i32 for the place. */
+   bool buffer;
 };
 
 /* The load_texture_handle_kk a handle came from, or NULL. */
@@ -3016,6 +3088,15 @@ image_ref(struct air_ctx *ctx, nir_intrinsic_instr *intr, struct image_ref *ref)
       ref->coords = 2;
       ref->cube = true;
       break;
+   case GLSL_SAMPLER_DIM_BUF:
+      if (!by_handle || array) {
+         fail(ctx, "a storage texel buffer that is not reached by its handle");
+         return false;
+      }
+      ref->dim = "buffer_1d";
+      ref->coords = 1;
+      ref->buffer = true;
+      break;
    default:
       fail(ctx, "a storage image of dimension %u", dim);
       return false;
@@ -3045,7 +3126,7 @@ emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
          op_name = ops[i].name;
    }
    bool known_dim = !strcmp(ref->dim, "2d") || !strcmp(ref->dim, "2d_array") ||
-                    !strcmp(ref->dim, "3d");
+                    !strcmp(ref->dim, "3d") || ref->buffer;
    if (!op_name || !known_dim || intr->def.bit_size != 32) {
       fail(ctx, "an atomic operation %u on a storage image of kind %s", op,
            ref->dim);
@@ -3067,7 +3148,8 @@ emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
       uint8_t last = 2;
       push(&args, swizzle(ctx, coord, &last, 1));
    }
-   push(&args, air_const_null(air_type_vector(ctx->m, ctx->i32, place)));
+   if (!ref->buffer)
+      push(&args, air_const_null(air_type_vector(ctx->m, ctx->i32, place)));
 
    struct air_type *v4i32 = air_type_vector(ctx->m, ctx->i32, 4);
    char name[112];
@@ -3128,6 +3210,10 @@ emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       return;
    case nir_intrinsic_image_levels:
    case nir_intrinsic_bindless_image_levels:
+      if (ref.buffer) {
+         ctx->defs[intr->def.index] = const_i32(ctx, 1);
+         return;
+      }
       snprintf(name, sizeof(name), "air.get_num_mip_levels_texture_%s", dim);
       ctx->defs[intr->def.index] = air_call(ctx, name, ctx->i32, &texture, 1);
       return;
@@ -3144,7 +3230,8 @@ emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
                                         to_int(ctx, get_src(ctx, intr->src[1]))};
       for (unsigned i = 0; i < coords; i++) {
          snprintf(name, sizeof(name), "air.get_%s_texture_%s", sizes[i], dim);
-         parts[count++] = air_call(ctx, name, ctx->i32, with_level, 2);
+         parts[count++] =
+            air_call(ctx, name, ctx->i32, with_level, ref.buffer ? 1 : 2);
       }
       if (array) {
          snprintf(name, sizeof(name), "air.get_array_size_texture_%s", dim);
@@ -3196,7 +3283,8 @@ emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
          return;
       }
       push(&args, value);
-      push(&args, to_int(ctx, get_src(ctx, intr->src[4])));
+      if (!ref.buffer)
+         push(&args, to_int(ctx, get_src(ctx, intr->src[4])));
       push(&args, access);
       snprintf(name, sizeof(name), "air.write_texture_%s%s.%s", dim, coherent,
                returns_name);
@@ -3206,7 +3294,8 @@ emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 
    if (!cube && coords > 1)
       push(&args, air_const_null(air_type_vector(ctx->m, ctx->i32, coords)));
-   push(&args, to_int(ctx, get_src(ctx, intr->src[3])));
+   if (!ref.buffer)
+      push(&args, to_int(ctx, get_src(ctx, intr->src[3])));
    push(&args, access);
    snprintf(name, sizeof(name), "air.read_texture_%s%s.%s", dim, coherent,
             returns_name);

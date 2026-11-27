@@ -125,6 +125,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, void *data)
             b, nir_load_global_constant(b, 1, 16, nir_iadd_imm(b, addr, 4))));
    }
 
+   /* A texel buffer has no level: kk_nir_lower_textures takes it away. */
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+      nir_steal_tex_src(tex, nir_tex_src_lod);
+
    if (tex->op == nir_texop_lod) {
       nir_tex_instr_add_src(tex, nir_tex_src_min_lod, nir_imm_float(b, 0.0));
       nir_tex_instr_add_src(tex, nir_tex_src_max_lod_kk,
@@ -211,6 +215,20 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          .flags = msl_convert_access_flag(var->data.access));
       nir_rewrite_image_intrinsic(intr, handle,
                                   nir_image_intrinsic_type_bindless);
+      if (intr->intrinsic == nir_intrinsic_bindless_image_size &&
+          nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF) {
+         /* nir_to_msl takes a texel buffer's size as a texture's, as
+          * kk_nir_lower_textures leaves it. */
+         nir_tex_instr *tex = nir_tex_instr_create(b->shader, 1);
+         tex->op = nir_texop_txs;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+         tex->dest_type = nir_type_uint32;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+         nir_def_init(&tex->instr, &tex->def, intr->def.num_components,
+                      intr->def.bit_size);
+         nir_builder_instr_insert(b, &tex->instr);
+         nir_def_replace(&intr->def, &tex->def);
+      }
       return true;
    }
    default:

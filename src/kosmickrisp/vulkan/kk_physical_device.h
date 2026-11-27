@@ -112,8 +112,9 @@ void kk_physical_device_destroy(struct vk_physical_device *vk_device);
  * formats are off on pvg by track Z's change, and depth bias, depth clamp
  * and several viewports are written by track X's. */
 #if KK_PVG
-/* Texel buffers: a texture over a buffer, operation 9, not written. */
-#define KK_PVG_TEXEL_BUFFERS 0
+/* Texel buffers: a texture over a buffer, operation 9 (kernel driver
+ * 67b69a0 and later), and Metal's texture_buffer in src/air. */
+#define KK_PVG_TEXEL_BUFFERS 1
 /* More than one viewport and scissor: render 131 and 118, track X's. */
 #define KK_PVG_VIEWPORTS 1
 /* A sampler's bias on the level of detail and its reduction mode. */
