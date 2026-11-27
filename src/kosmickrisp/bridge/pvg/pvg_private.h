@@ -127,6 +127,12 @@ struct pvg_device {
    /* A sync_file of the last queued submit, or -1: the fence a semaphore
     * exported as a sync file hands out. */
    int last_fence;
+
+   /* Every depth and stencil state made, each kept for the device's life
+    * and given again for the same description: KosmicKrisp makes one for
+    * each draw whose dynamic state changed, and each is an object number
+    * of the task's 1024. */
+   struct util_dynarray depth_stencils; /* struct pvg_depth_stencil * */
 };
 
 struct pvg_heap {
@@ -213,6 +219,7 @@ struct pvg_depth_stencil {
    struct pvg_object base;
    struct pvg_device *dev;
    uint32_t id;
+   struct pvg_wire_depth_stencil wire; /* what it was made from */
 };
 
 /* The device's calls, pvg_device.c. */

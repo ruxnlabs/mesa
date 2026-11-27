@@ -428,6 +428,9 @@ device_destroy(struct pvg_object *object)
       struct drm_gem_close close_bo = {.handle = dev->own_handle};
       pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
    }
+   util_dynarray_foreach(&dev->depth_stencils, struct pvg_depth_stencil *, s)
+      mtl_release(*s);
+   util_dynarray_fini(&dev->depth_stencils);
    util_dynarray_fini(&dev->heaps);
    util_dynarray_fini(&dev->textures);
    free(dev->ids);
@@ -460,6 +463,7 @@ mtl_device_create(void)
    simple_mtx_init(&dev->lock, mtx_plain);
    util_dynarray_init(&dev->heaps, NULL);
    util_dynarray_init(&dev->textures, NULL);
+   util_dynarray_init(&dev->depth_stencils, NULL);
    dev->uapi_version = get_param(fd, PVG_PARAM_UAPI_VERSION);
    dev->max_objects = get_param(fd, PVG_PARAM_MAX_OBJECTS);
    dev->max_resources = get_param(fd, PVG_PARAM_MAX_RESOURCES);

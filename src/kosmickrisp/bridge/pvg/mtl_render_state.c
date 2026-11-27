@@ -17,6 +17,7 @@
 #include "pvg_render.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 static void
 pass_destroy(struct pvg_object *object)
@@ -368,6 +369,16 @@ mtl_new_depth_stencil_state(mtl_device *device,
    struct pvg_depth_stencil_descriptor *desc = descriptor;
    uint8_t operation[128];
 
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_foreach(&dev->depth_stencils, struct pvg_depth_stencil *, s) {
+      if (!memcmp(&(*s)->wire, &desc->wire, sizeof(desc->wire))) {
+         struct pvg_depth_stencil *found = mtl_retain(*s);
+         simple_mtx_unlock(&dev->lock);
+         return found;
+      }
+   }
+   simple_mtx_unlock(&dev->lock);
+
    struct pvg_depth_stencil *state =
       pvg_object_new(sizeof(*state), PVG_TYPE_DEPTH_STENCIL, NULL);
    if (state == NULL)
@@ -383,6 +394,11 @@ mtl_new_depth_stencil_state(mtl_device *device,
       return NULL;
    }
    state->id = id;
+   state->wire = desc->wire;
    state->base.destroy = depth_stencil_destroy;
+   /* The device keeps one reference. */
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_append(&dev->depth_stencils, mtl_retain(state));
+   simple_mtx_unlock(&dev->lock);
    return state;
 }
