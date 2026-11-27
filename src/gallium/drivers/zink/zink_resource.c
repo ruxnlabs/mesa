@@ -2035,9 +2035,12 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
 
    bool success = false;
    VkImageFormatListCreateInfo *fmtlist = (formats[0] && formats[1]) ? &format_list : NULL;
+   /* negotiate_image_config leaves the last tiling it tried in ici */
+   VkImageTiling tiling = ici.tiling;
    uint64_t mod = negotiate_image_config(screen, &ici, templ, templ->bind, ici_modifier_count, ici_modifiers, fmtlist, pnext, &success);
    if (ici.format == VK_FORMAT_A8_UNORM_KHR && !success) {
       ici.format = zink_get_format(screen, zink_format_get_emulated_alpha(templ->format));
+      ici.tiling = tiling;
       mod = negotiate_image_config(screen, &ici, templ, templ->bind, ici_modifier_count, ici_modifiers, fmtlist, pnext, &success);
    }
    /* images with modifiers MUST have a format list if they are mutable */
