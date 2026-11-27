@@ -824,23 +824,43 @@ mtl_texture_get_gpu_resource_id(mtl_texture *texture)
    return t->resource_id;
 }
 
-uint32_t
+/* Every shadow, used or not: a shader reaches every texture by its resource
+ * id, so the bridge does not know which of them a submit reads. None is left
+ * out, since a surface left out would be shown as it was. */
+int
 mtl_device_copy_surface_shadows(mtl_device *device,
                                 mtl_command_buffer *command_buffer)
 {
    struct pvg_device *dev = device;
-   struct pvg_texture *copies[64];
+   struct pvg_texture **copies = NULL;
    uint32_t count = 0;
    simple_mtx_lock(&dev->lock);
    util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
-      if ((*texture)->shadow && count < ARRAY_SIZE(copies))
-         copies[count++] = mtl_retain(*texture);
+      if ((*texture)->shadow)
+         count++;
+   }
+   if (count)
+      copies = malloc(count * sizeof(*copies));
+   if (copies) {
+      uint32_t n = 0;
+      util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
+         if ((*texture)->shadow)
+            copies[n++] = mtl_retain(*texture);
+      }
    }
    simple_mtx_unlock(&dev->lock);
    if (count == 0)
       return 0;
    mtl_compute_encoder *encoder =
-      mtl_new_compute_command_encoder(command_buffer);
+      copies ? mtl_new_compute_command_encoder(command_buffer) : NULL;
+   if (encoder == NULL) {
+      pvg_warn_once("no memory to copy %u surfaces for shaders: the submit "
+                    "is refused", count);
+      for (uint32_t i = 0; copies && i < count; i++)
+         mtl_release(copies[i]);
+      free(copies);
+      return -1;
+   }
    for (uint32_t i = 0; i < count; i++) {
       struct pvg_texture *t = copies[i];
       /* The copy is the image's size, which may be narrower. */
@@ -854,6 +874,7 @@ mtl_device_copy_surface_shadows(mtl_device *device,
    mtl_release(encoder);
    for (uint32_t i = 0; i < count; i++)
       mtl_release(copies[i]);
+   free(copies);
    return count;
 }
 

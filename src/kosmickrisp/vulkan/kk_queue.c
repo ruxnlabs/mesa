@@ -222,18 +222,23 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (submit->command_buffer_count) {
       if (queue->shadow_cmd == NULL)
          queue->shadow_cmd = mtl_new_command_buffer(dev->mtl_handle);
-      if (queue->shadow_cmd) {
-         mtl_begin_command_buffer(queue->shadow_cmd, NULL);
-         if (mtl_device_copy_surface_shadows(dev->mtl_handle,
-                                             queue->shadow_cmd)) {
-            mtl_end_command_buffer(queue->shadow_cmd);
-            mtl_commit_options *options = mtl_new_commit_options();
-            mtl_commit_options_add_feedback_handler(options, commit_callback,
-                                                    dev);
-            mtl_command_queue_commit(queue->mtl_handle, &queue->shadow_cmd, 1,
-                                     options);
-            mtl_release(options);
-         }
+      if (queue->shadow_cmd == NULL)
+         return vk_queue_set_lost(&queue->vk,
+                                  "no command buffer to copy surfaces in");
+      mtl_begin_command_buffer(queue->shadow_cmd, NULL);
+      int copies =
+         mtl_device_copy_surface_shadows(dev->mtl_handle, queue->shadow_cmd);
+      if (copies < 0)
+         return vk_queue_set_lost(&queue->vk,
+                                  "the surfaces shaders read were not copied");
+      if (copies) {
+         mtl_end_command_buffer(queue->shadow_cmd);
+         mtl_commit_options *options = mtl_new_commit_options();
+         mtl_commit_options_add_feedback_handler(options, commit_callback,
+                                                 dev);
+         mtl_command_queue_commit(queue->mtl_handle, &queue->shadow_cmd, 1,
+                                  options);
+         mtl_release(options);
       }
    }
 #endif
