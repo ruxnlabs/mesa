@@ -402,6 +402,23 @@ finish(struct pvg_pending *p, enum mtl_command_queue_error error,
    free(p);
 }
 
+/* KK_PVG_LOSE_AT=N: the Nth submit to be done, and every one after it, is
+ * reported as refused though the device took it, as a lost device reports
+ * them. A test of what a loss does above the bridge, with no word sent that
+ * the device has not had. */
+static bool
+lost_by_test(void)
+{
+   static uint64_t at;
+   static uint64_t done;
+   if (at == 0) {
+      const char *value = getenv("KK_PVG_LOSE_AT");
+      uint64_t n = value ? strtoull(value, NULL, 0) : 0;
+      at = n ? n : UINT64_MAX;
+   }
+   return at != UINT64_MAX && p_atomic_inc_return(&done) >= at;
+}
+
 /* Waits for each number of a pending entry and finishes it. */
 static void
 complete(struct pvg_queue *queue, struct pvg_pending *p)
@@ -416,6 +433,9 @@ complete(struct pvg_queue *queue, struct pvg_pending *p)
          error = MTL_COMMAND_QUEUE_ERROR_INTERNAL;
          message = ret == -EIO ? "the device refused a command buffer"
                                : "waiting for a submit failed";
+      } else if (lost_by_test()) {
+         error = MTL_COMMAND_QUEUE_ERROR_INTERNAL;
+         message = "a loss made by KK_PVG_LOSE_AT";
       }
       uint64_t time = 0;
       util_dynarray_foreach(&p->times, struct pvg_pending_time, t) {
