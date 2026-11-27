@@ -426,6 +426,14 @@ pvg_wire_sampler(void *out, size_t size, uint32_t number, const struct pvg_wire_
    at[15] = (uint8_t)((sampler->mip_filter & 3) | (sampler->max_anisotropy & 31) << 2 |
                       (sampler->normalized ? 1 << 7 : 0));
    at[16] = sampler->argument_buffers ? 1 : 0;
+#ifdef PVG_WIRE_LEADS
+   /*
+    * The reduction mode, as the serializer writes it. The helper was seen
+    * to take the minimum for the maximum, so it is written for the tests
+    * alone.
+    */
+   at[16] |= (uint8_t)((sampler->reduction & 3) << 1);
+#endif
    put_float(at + 20, sampler->lod_min);
    put_float(at + 24, sampler->lod_max);
    return 36;

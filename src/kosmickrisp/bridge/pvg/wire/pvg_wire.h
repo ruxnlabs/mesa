@@ -180,6 +180,7 @@ struct pvg_wire_sampler {
    bool normalized;
    bool lod_average;
    bool argument_buffers;           /* supportArgumentBuffers */
+   uint32_t reduction;              /* MTLSamplerReductionMode; written only with PVG_WIRE_LEADS (README.md) */
    float lod_min, lod_max;
 };
 
