@@ -182,8 +182,9 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
          view_layout.num_levels = subres_layout.levels;
          view_layout.base_array_layer = 0u;
          view_layout.array_len = subres_layout.layers;
-      } else if (image->vk.image_type == VK_IMAGE_TYPE_3D &&
+      } else if (!KK_PVG && image->vk.image_type == VK_IMAGE_TYPE_3D &&
                  view->vk.view_type != VK_IMAGE_VIEW_TYPE_3D) {
+         /* With the pvg bridge there is no second texture: the 3D one. */
          mtl_handle = image->planes[image_plane].mtl_handle_array;
       }
 

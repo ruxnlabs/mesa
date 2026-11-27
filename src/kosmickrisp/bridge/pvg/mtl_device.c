@@ -595,9 +595,10 @@ mtl_device_get_registry_id(mtl_device *dev)
 bool
 mtl_device_supports_sample_count(mtl_device *dev, uint32_t sample_count)
 {
-   /* The library writes no texture of several samples yet, nor the
-    * pipeline's sample count. */
-   return sample_count == 1;
+   /* Four samples were held against the helper and draw what Metal draws
+    * on the Mac (tools/pvg-wire's README, ms-draw); two and eight were not
+    * sent. */
+   return sample_count == 1 || sample_count == 4;
 }
 
 struct mtl_size

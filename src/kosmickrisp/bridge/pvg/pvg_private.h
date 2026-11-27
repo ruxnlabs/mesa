@@ -207,6 +207,12 @@ struct pvg_texture {
    /* An object of kind 11 over a surface: listed in each submit, but kept
     * out of useResource, and sampled by no shader. */
    bool surface;
+   /* Depth32Float_Stencil8 is made as two textures (mtl_heap.c): this one
+    * the depth in Depth32Float, and its stencil in Stencil8 here. */
+   struct pvg_texture *stencil;
+   /* Operation 9 over a heap's buffer (mtl_new_texture_with_descriptor_linear):
+    * no resource of its own, the heap is. */
+   bool linear;
 };
 
 struct pvg_sampler {

@@ -324,6 +324,9 @@ void
 mtl_render_pipeline_descriptor_set_depth_attachment_format(
    mtl_render_pipeline_descriptor *descriptor, enum mtl_pixel_format format)
 {
+   /* Depth32Float_Stencil8 is two textures here (mtl_heap.c). */
+   if (format == MTL_PIXEL_FORMAT_Z32_FLOAT_S8X24_UINT)
+      format = MTL_PIXEL_FORMAT_Z32_FLOAT;
    ((struct pvg_render_pipeline_descriptor *)descriptor)->wire.depth_format =
       format;
 }
@@ -332,6 +335,9 @@ void
 mtl_render_pipeline_descriptor_set_stencil_attachment_format(
    mtl_render_pipeline_descriptor *descriptor, enum mtl_pixel_format format)
 {
+   /* Depth32Float_Stencil8 is two textures here (mtl_heap.c). */
+   if (format == MTL_PIXEL_FORMAT_Z32_FLOAT_S8X24_UINT)
+      format = MTL_PIXEL_FORMAT_S8_UINT;
    ((struct pvg_render_pipeline_descriptor *)descriptor)->wire.stencil_format =
       format;
 }
@@ -340,7 +346,9 @@ void
 mtl_render_pipeline_descriptor_set_raster_sample_count(
    mtl_render_pipeline_descriptor *descriptor, uint32_t sample_count)
 {
-   /* One sample is all the device offers here. */
+   /* Key 4 of the descriptor; mtl_device_supports_sample_count says which. */
+   ((struct pvg_render_pipeline_descriptor *)descriptor)->wire.samples =
+      sample_count;
 }
 
 void

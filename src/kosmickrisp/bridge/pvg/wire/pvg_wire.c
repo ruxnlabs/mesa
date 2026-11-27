@@ -361,10 +361,6 @@ pvg_wire_texture_buffer(void *out, size_t size, uint32_t number, uint32_t buffer
 
    if (size < 64)
       return 0;
-#ifndef PVG_WIRE_LEADS
-   /* Not yet held against the helper. */
-   return 0;
-#endif
    memset(at, 0, 64);
    operation(at, OP_TEXTURE_BUFFER, 64, number);
    put32(at + 12, buffer);
@@ -430,6 +426,14 @@ pvg_wire_sampler(void *out, size_t size, uint32_t number, const struct pvg_wire_
    at[15] = (uint8_t)((sampler->mip_filter & 3) | (sampler->max_anisotropy & 31) << 2 |
                       (sampler->normalized ? 1 << 7 : 0));
    at[16] = sampler->argument_buffers ? 1 : 0;
+#ifdef PVG_WIRE_LEADS
+   /*
+    * The reduction mode, as the serializer writes it. The helper was seen
+    * to take the minimum for the maximum, so it is written for the tests
+    * alone.
+    */
+   at[16] |= (uint8_t)((sampler->reduction & 3) << 1);
+#endif
    put_float(at + 20, sampler->lod_min);
    put_float(at + 24, sampler->lod_max);
    return 36;

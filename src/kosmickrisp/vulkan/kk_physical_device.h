@@ -110,12 +110,12 @@ void kk_physical_device_destroy(struct vk_physical_device *vk_device);
  * extension or the formats are not offered, where kk_physical_device.c and
  * kk_buffer_view.c read these. Host image copy, compressed and multi-plane
  * formats are off on pvg by track Z's change, and depth bias, depth clamp
- * are written by track X's. */
+ * and several viewports are written by track X's. */
 #if KK_PVG
 /* Texel buffers: a texture over a buffer, operation 9, not written. */
 #define KK_PVG_TEXEL_BUFFERS 0
-/* More than one viewport and scissor: the bridge writes the first. */
-#define KK_PVG_VIEWPORTS 0
+/* More than one viewport and scissor: render 131 and 118, track X's. */
+#define KK_PVG_VIEWPORTS 1
 /* A sampler's bias on the level of detail and its reduction mode. */
 #define KK_PVG_SAMPLER_LOD_BIAS 0
 #define KK_PVG_SAMPLER_REDUCTION 0

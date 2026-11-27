@@ -45,6 +45,10 @@ enum render_op_kind {
    OP_DRAW_INDIRECT,
    OP_DRAW_INDEXED_INDIRECT,
    OP_VISIBILITY,
+   OP_DEPTH_BIAS,
+   OP_DEPTH_CLIP_MODE,
+   OP_VIEWPORTS,
+   OP_SCISSORS,
 };
 
 struct render_op {
@@ -58,6 +62,10 @@ struct render_op {
       double viewport[6];
       uint64_t scissor[4];
       uint32_t value[2];
+      float bias[3];
+      struct {
+         uint32_t offset, count; /* into the encoder's lists */
+      } list;
       struct {
          uint32_t primitive;
          uint64_t start, count, instances;
@@ -82,6 +90,7 @@ struct pvg_render_encoder {
    struct pvg_encoder e;
    struct pvg_render_pass pass; /* a copy, with its textures retained */
    struct util_dynarray ops;    /* struct render_op */
+   struct util_dynarray lists;  /* several viewports' or scissors' numbers */
 };
 
 struct pvg_compute_encoder {
@@ -234,6 +243,7 @@ encoder_destroy(struct pvg_object *object)
       }
       mtl_release(render->pass.visibility);
       util_dynarray_fini(&render->ops);
+      util_dynarray_fini(&render->lists);
    }
    mtl_release(encoder->table);
    mtl_release(encoder->cmd);
@@ -254,6 +264,35 @@ resource_of(struct pvg_texture *texture)
    return texture->id;
 }
 
+/* An attachment of a 3D texture names a depth plane where KosmicKrisp says
+ * a slice (a 2D view of a 3D image, kk_image.c). */
+static void
+plane_of_3d(struct pvg_wire_attachment *attachment, struct pvg_texture *texture,
+            struct pvg_texture *resolve)
+{
+   struct pvg_texture *base = texture && texture->parent ? texture->parent : texture;
+   if (base && base->desc.type == MTL_TEXTURE_TYPE_3D) {
+      attachment->depth_plane = attachment->slice;
+      attachment->slice = 0;
+   }
+   base = resolve && resolve->parent ? resolve->parent : resolve;
+   if (base && base->desc.type == MTL_TEXTURE_TYPE_3D) {
+      attachment->resolve_depth_plane = attachment->resolve_slice;
+      attachment->resolve_slice = 0;
+   }
+}
+
+/* The texture that holds a Depth32Float_Stencil8's stencil (mtl_heap.c), or
+ * the texture itself. */
+static struct pvg_texture *
+stencil_plane(struct pvg_texture *texture)
+{
+   if (texture == NULL)
+      return NULL;
+   struct pvg_texture *base = texture->parent ? texture->parent : texture;
+   return base->stencil ? base->stencil : texture;
+}
+
 /* What a render segment's start takes before its commands: the segment's
  * head, command 26 of 592 bytes and useResource of up to 256 numbers. The
  * state set again comes on top. */
@@ -263,7 +302,7 @@ resource_of(struct pvg_texture *texture)
  * start of a segment that goes on with a pass. */
 struct render_state {
    const struct render_op *pipeline, *depth_stencil, *viewport, *scissor,
-      *cull, *winding, *stencil, *visibility;
+      *cull, *winding, *stencil, *visibility, *depth_bias, *clip_mode;
    const struct render_op *vertex[PVG_TABLE_BINDINGS],
       *fragment[PVG_TABLE_BINDINGS];
 };
@@ -274,8 +313,13 @@ keep_state(struct render_state *state, const struct render_op *op)
    switch (op->kind) {
    case OP_PIPELINE: state->pipeline = op; break;
    case OP_DEPTH_STENCIL: state->depth_stencil = op; break;
-   case OP_VIEWPORT: state->viewport = op; break;
-   case OP_SCISSOR: state->scissor = op; break;
+   /* One viewport or several, and one scissor or several: the last set. */
+   case OP_VIEWPORT:
+   case OP_VIEWPORTS: state->viewport = op; break;
+   case OP_SCISSOR:
+   case OP_SCISSORS: state->scissor = op; break;
+   case OP_DEPTH_BIAS: state->depth_bias = op; break;
+   case OP_DEPTH_CLIP_MODE: state->clip_mode = op; break;
    case OP_CULL: state->cull = op; break;
    case OP_WINDING: state->winding = op; break;
    case OP_STENCIL_REFERENCE: state->stencil = op; break;
@@ -294,7 +338,8 @@ keep_state(struct render_state *state, const struct render_op *op)
 }
 
 static void
-write_op(struct pvg_wire *wire, const struct render_op *op)
+write_op(struct pvg_wire *wire, const struct pvg_render_encoder *render,
+         const struct render_op *op)
 {
    switch (op->kind) {
    case OP_PIPELINE:
@@ -358,54 +403,81 @@ write_op(struct pvg_wire *wire, const struct render_op *op)
       pvg_wire_set_visibility_result_mode(wire, op->visibility.mode,
                                           op->visibility.offset);
       break;
+   case OP_DEPTH_BIAS:
+      pvg_wire_set_depth_bias(wire, op->bias[0], op->bias[1], op->bias[2]);
+      break;
+   case OP_DEPTH_CLIP_MODE:
+      pvg_wire_set_depth_clip_mode(wire, op->value[0]);
+      break;
+   case OP_VIEWPORTS:
+      pvg_wire_set_viewports(
+         wire,
+         (const double(*)[6])((const uint8_t *)render->lists.data +
+                              op->list.offset),
+         op->list.count);
+      break;
+   case OP_SCISSORS:
+      pvg_wire_set_scissors(
+         wire,
+         (const uint64_t(*)[4])((const uint8_t *)render->lists.data +
+                                op->list.offset),
+         op->list.count);
+      break;
    }
 }
 
-/* How many bytes a command takes: written once into memory of its own. */
+/* How many bytes a command takes: written once into memory of its own. The
+ * longest is render 131 with 16 viewports, 788 bytes. */
 static size_t
-op_size(const struct render_op *op)
+op_size(const struct pvg_render_encoder *render, const struct render_op *op)
 {
-   uint8_t bytes[128];
+   uint8_t bytes[1024];
    struct pvg_wire scratch;
    pvg_wire_init(&scratch, bytes, sizeof(bytes));
    scratch.open = true;
-   write_op(&scratch, op);
+   write_op(&scratch, render, op);
    return scratch.failed ? sizeof(bytes) : scratch.used;
 }
 
 static size_t
-state_size(const struct render_state *state)
+state_size(const struct pvg_render_encoder *render,
+           const struct render_state *state)
 {
    size_t size = 0;
    const struct render_op *ops[] = {
-      state->pipeline, state->depth_stencil, state->viewport, state->scissor,
-      state->cull,     state->winding,       state->stencil,  state->visibility,
+      state->pipeline,   state->depth_stencil, state->viewport,
+      state->scissor,    state->cull,          state->winding,
+      state->stencil,    state->visibility,    state->depth_bias,
+      state->clip_mode,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(ops); i++)
-      size += ops[i] ? op_size(ops[i]) : 0;
+      size += ops[i] ? op_size(render, ops[i]) : 0;
    for (unsigned b = 0; b < PVG_TABLE_BINDINGS; b++) {
-      size += state->vertex[b] ? op_size(state->vertex[b]) : 0;
-      size += state->fragment[b] ? op_size(state->fragment[b]) : 0;
+      size += state->vertex[b] ? op_size(render, state->vertex[b]) : 0;
+      size += state->fragment[b] ? op_size(render, state->fragment[b]) : 0;
    }
    return size;
 }
 
 static void
-write_state(struct pvg_wire *wire, const struct render_state *state)
+write_state(struct pvg_wire *wire, const struct pvg_render_encoder *render,
+            const struct render_state *state)
 {
    const struct render_op *ops[] = {
-      state->pipeline, state->depth_stencil, state->viewport, state->scissor,
-      state->cull,     state->winding,       state->stencil,  state->visibility,
+      state->pipeline,   state->depth_stencil, state->viewport,
+      state->scissor,    state->cull,          state->winding,
+      state->stencil,    state->visibility,    state->depth_bias,
+      state->clip_mode,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(ops); i++) {
       if (ops[i])
-         write_op(wire, ops[i]);
+         write_op(wire, render, ops[i]);
    }
    for (unsigned b = 0; b < PVG_TABLE_BINDINGS; b++) {
       if (state->vertex[b])
-         write_op(wire, state->vertex[b]);
+         write_op(wire, render, state->vertex[b]);
       if (state->fragment[b])
-         write_op(wire, state->fragment[b]);
+         write_op(wire, render, state->fragment[b]);
    }
 }
 
@@ -426,6 +498,7 @@ write_render(struct pvg_render_encoder *render)
       pass.colours[i] = a->wire;
       pass.colours[i].texture = texture_id(a->texture);
       pass.colours[i].resolve_texture = texture_id(a->resolve);
+      plane_of_3d(&pass.colours[i], a->texture, a->resolve);
       if (a->texture)
          pvg_command_buffer_written(cmd, resource_of(a->texture));
       if (a->resolve)
@@ -433,13 +506,24 @@ write_render(struct pvg_render_encoder *render)
    }
    pass.depth = render->pass.attachments[PVG_PASS_DEPTH].wire;
    pass.depth.texture = texture_id(render->pass.attachments[PVG_PASS_DEPTH].texture);
+   pass.depth.resolve_texture =
+      texture_id(render->pass.attachments[PVG_PASS_DEPTH].resolve);
    pass.stencil = render->pass.attachments[PVG_PASS_STENCIL].wire;
-   pass.stencil.texture =
-      texture_id(render->pass.attachments[PVG_PASS_STENCIL].texture);
+   pass.stencil.texture = texture_id(
+      stencil_plane(render->pass.attachments[PVG_PASS_STENCIL].texture));
+   pass.stencil.resolve_texture = texture_id(
+      stencil_plane(render->pass.attachments[PVG_PASS_STENCIL].resolve));
    for (unsigned i = PVG_PASS_DEPTH; i <= PVG_PASS_STENCIL; i++) {
       struct pvg_texture *t = render->pass.attachments[i].texture;
+      struct pvg_texture *r = render->pass.attachments[i].resolve;
+      if (i == PVG_PASS_STENCIL) {
+         t = stencil_plane(t);
+         r = stencil_plane(r);
+      }
       if (t)
          pvg_command_buffer_written(cmd, resource_of(t));
+      if (r)
+         pvg_command_buffer_written(cmd, resource_of(r));
    }
    pass.width = render->pass.width;
    pass.height = render->pass.height;
@@ -458,7 +542,7 @@ write_render(struct pvg_render_encoder *render)
    do {
       /* What fits: the commands from `next` on that the room here takes, or
        * a fresh buffer object's when not all of them fit here. */
-      size_t start = PVG_RENDER_START + (first ? 0 : state_size(&state));
+      size_t start = PVG_RENDER_START + (first ? 0 : state_size(render, &state));
       uint32_t n = 0;
       for (int tries = 0; tries < 2; tries++) {
          if (!pvg_command_buffer_make_room(cmd, start + 128))
@@ -466,7 +550,7 @@ write_render(struct pvg_render_encoder *render)
          size_t room = pvg_command_buffer_room(cmd) - start;
          size_t used = 0;
          for (n = 0; next + n < op_count; n++) {
-            size_t size = op_size(&ops[next + n]);
+            size_t size = op_size(render, &ops[next + n]);
             if (used + size > room)
                break;
             used += size;
@@ -508,18 +592,22 @@ write_render(struct pvg_render_encoder *render)
       use_everything(cmd);
       for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
          struct pvg_texture *t = render->pass.attachments[i].texture;
+         struct pvg_texture *r = render->pass.attachments[i].resolve;
+         if (i == PVG_PASS_STENCIL) {
+            t = stencil_plane(t);
+            r = stencil_plane(r);
+         }
          if (t)
             pvg_command_buffer_use(cmd, resource_of(t), true);
-         t = render->pass.attachments[i].resolve;
-         if (t)
-            pvg_command_buffer_use(cmd, resource_of(t), true);
+         if (r)
+            pvg_command_buffer_use(cmd, resource_of(r), true);
       }
       if (render->pass.visibility)
          pvg_command_buffer_use(cmd, render->pass.visibility->heap->id, true);
       if (!first)
-         write_state(wire, &state);
+         write_state(wire, render, &state);
       for (uint32_t i = next; i < next + n; i++) {
-         write_op(wire, &ops[i]);
+         write_op(wire, render, &ops[i]);
          keep_state(&state, &ops[i]);
       }
       pvg_command_buffer_segment_end(cmd);
@@ -699,6 +787,15 @@ base_id(struct pvg_texture *texture)
    return texture->render_id;
 }
 
+/* The plane of a Depth32Float_Stencil8 a blit's options name. */
+static struct pvg_texture *
+blit_plane(struct pvg_texture *texture, enum mtl_blit_options options)
+{
+   if (options & MTL_BLIT_OPTION_STENCIL_FROM_DEPTH_STENCIL)
+      return stencil_plane(texture);
+   return texture;
+}
+
 void
 mtl_copy_from_buffer_to_texture(mtl_compute_encoder *encoder,
                                 struct mtl_buffer_image_copy *data)
@@ -709,6 +806,7 @@ mtl_copy_from_buffer_to_texture(mtl_compute_encoder *encoder,
    uint64_t offset = data->buffer_offset_B;
    if (!buffer_at(&c->e, data->buffer, &buffer, &offset) || texture == NULL)
       return;
+   texture = blit_plane(texture, data->options);
    uint64_t size[3] = {data->image_size.x, data->image_size.y,
                        data->image_size.z};
    uint64_t origin[3] = {data->image_origin.x, data->image_origin.y,
@@ -734,6 +832,7 @@ mtl_copy_from_texture_to_buffer(mtl_compute_encoder *encoder,
    uint64_t offset = data->buffer_offset_B;
    if (!buffer_at(&c->e, data->buffer, &buffer, &offset) || texture == NULL)
       return;
+   texture = blit_plane(texture, data->options);
    uint64_t size[3] = {data->image_size.x, data->image_size.y,
                        data->image_size.z};
    uint64_t origin[3] = {data->image_origin.x, data->image_origin.y,
@@ -765,6 +864,18 @@ mtl_copy_from_texture_to_texture(
    pvg_command_buffer_use(c->e.cmd, resource_of(src_tex_handle), false);
    pvg_command_buffer_use(c->e.cmd, resource_of(dst_tex_handle), true);
    pvg_command_buffer_written(c->e.cmd, resource_of(dst_tex_handle));
+   /* A Depth32Float_Stencil8's stencil is a texture of its own. */
+   struct pvg_texture *src_stencil = stencil_plane(src_tex_handle);
+   struct pvg_texture *dst_stencil = stencil_plane(dst_tex_handle);
+   if (src_stencil != (struct pvg_texture *)src_tex_handle &&
+       dst_stencil != (struct pvg_texture *)dst_tex_handle) {
+      pvg_wire_copy_texture(&c->e.cmd->wire, base_id(src_stencil), src_slice,
+                            src_level, so, size, base_id(dst_stencil),
+                            dst_slice, dst_level, d);
+      pvg_command_buffer_use(c->e.cmd, resource_of(src_stencil), false);
+      pvg_command_buffer_use(c->e.cmd, resource_of(dst_stencil), true);
+      pvg_command_buffer_written(c->e.cmd, resource_of(dst_stencil));
+   }
 }
 
 void
@@ -878,6 +989,7 @@ mtl_new_render_command_encoder_with_descriptor(
    }
    mtl_retain(r->pass.visibility);
    util_dynarray_init(&r->ops, NULL);
+   util_dynarray_init(&r->lists, NULL);
    return r;
 }
 
@@ -887,8 +999,22 @@ mtl_set_viewports(mtl_render_encoder *encoder, struct mtl_viewport *viewports,
 {
    if (count == 0)
       return;
-   if (count > 1)
-      pvg_warn_once("only the first of several viewports is written");
+   if (count > 1) {
+      /* Render 131, held against the helper and Metal's picture
+       * (tools/pvg-wire's README, viewports). */
+      struct pvg_render_encoder *r = encoder;
+      struct render_op op = {.kind = OP_VIEWPORTS};
+      op.list.offset = r->lists.size;
+      op.list.count = count;
+      for (uint32_t i = 0; i < count; i++) {
+         const double v[6] = {viewports[i].originX, viewports[i].originY,
+                              viewports[i].width,   viewports[i].height,
+                              viewports[i].znear,   viewports[i].zfar};
+         util_dynarray_append_array(&r->lists, double, v, 6);
+      }
+      add_op(r, op);
+      return;
+   }
    struct render_op op = {.kind = OP_VIEWPORT};
    op.viewport[0] = viewports[0].originX;
    op.viewport[1] = viewports[0].originY;
@@ -905,8 +1031,21 @@ mtl_set_scissor_rects(mtl_render_encoder *encoder,
 {
    if (count == 0)
       return;
-   if (count > 1)
-      pvg_warn_once("only the first of several scissors is written");
+   if (count > 1) {
+      /* Render 118, as render 131 above. */
+      struct pvg_render_encoder *r = encoder;
+      struct render_op op = {.kind = OP_SCISSORS};
+      op.list.offset = r->lists.size;
+      op.list.count = count;
+      for (uint32_t i = 0; i < count; i++) {
+         const uint64_t rect[4] = {scissor_rects[i].x, scissor_rects[i].y,
+                                   scissor_rects[i].width,
+                                   scissor_rects[i].height};
+         util_dynarray_append_array(&r->lists, uint64_t, rect, 4);
+      }
+      add_op(r, op);
+      return;
+   }
    add_op(encoder, (struct render_op){
                       .kind = OP_SCISSOR,
                       .scissor = {scissor_rects[0].x, scissor_rects[0].y,
@@ -984,20 +1123,24 @@ mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
              });
 }
 
+/* Render 108 and 109, as tools/pvg-wire writes them; the helper draws with
+ * them what Metal draws (captures/pvg-desktop/X, "render 108, 109 and 124"). */
 void
 mtl_set_depth_bias(mtl_render_encoder *encoder, float depth_bias,
                    float slope_scale, float clamp)
 {
-   if (depth_bias != 0.0f || slope_scale != 0.0f)
-      pvg_warn_once("a depth bias is not written yet");
+   add_op(encoder, (struct render_op){
+                      .kind = OP_DEPTH_BIAS,
+                      .bias = {depth_bias, slope_scale, clamp},
+                   });
 }
 
 void
 mtl_set_depth_clip_mode(mtl_render_encoder *encoder,
                         enum mtl_depth_clip_mode mode)
 {
-   if (mode != MTL_DEPTH_CLIP_MODE_CLIP)
-      pvg_warn_once("depth clamping is not written yet");
+   add_op(encoder,
+          (struct render_op){.kind = OP_DEPTH_CLIP_MODE, .value = {mode}});
 }
 
 void
