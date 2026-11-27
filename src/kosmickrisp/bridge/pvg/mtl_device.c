@@ -14,6 +14,13 @@
 
 #include "pvg_private.h"
 
+/* Version 3 of the interface: QUEUE waits in the kernel for the sync_file
+ * in fence_fd (tools/pvg-linux/uapi/pvg_drm.h). */
+#ifndef PVG_QUEUE_FENCE_IN
+#define PVG_QUEUE_FENCE_IN (1 << 1)
+#endif
+
+#include "util/libsync.h"
 #include "util/os_file.h"
 #include "util/os_time.h"
 #include "util/bitscan.h"
@@ -197,16 +204,25 @@ pvg_device_submit(struct pvg_device *dev,
    uint64_t number;
    if (dev->queued) {
       /* Version 2 on a ring of the task's own: QUEUE returns at once with
-       * the submit's number, the file's own. */
+       * the submit's number, the file's own. Version 3 holds it back in
+       * the kernel until the fence going in has signalled. */
+      simple_mtx_lock(&dev->lock);
+      int in = dev->fence_in;
+      dev->fence_in = -1;
+      simple_mtx_unlock(&dev->lock);
       struct drm_pvg_queue queue = {
          .resources = (uintptr_t)resources,
          .buffers = (uintptr_t)buffers,
          .resource_count = resource_count,
          .buffer_count = segment_count,
-         .flags = PVG_QUEUE_FENCE_OUT,
-         .fence_fd = -1,
+         .flags = PVG_QUEUE_FENCE_OUT | (in >= 0 ? PVG_QUEUE_FENCE_IN : 0),
+         .fence_fd = in,
       };
       ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_QUEUE, &queue);
+      if (in >= 0) {
+         pvg_log("submit with a fence going in: %d\n", ret);
+         close(in);
+      }
       simple_mtx_lock(&dev->lock);
       if (ret == 0) {
          dev->stamp = queue.stamp;
@@ -386,6 +402,18 @@ mtl_device_get_last_fence(mtl_device *device)
    return fd;
 }
 
+bool
+mtl_device_add_fence_in(mtl_device *device, int fd)
+{
+   struct pvg_device *dev = device;
+   if (!dev->fence_in_ok)
+      return false;
+   simple_mtx_lock(&dev->lock);
+   bool ok = sync_accumulate("kk-pvg", &dev->fence_in, fd) == 0;
+   simple_mtx_unlock(&dev->lock);
+   return ok;
+}
+
 int
 mtl_device_get_drm_fd(mtl_device *device)
 {
@@ -497,6 +525,8 @@ device_destroy(struct pvg_object *object)
    free(dev->id_gen);
    if (dev->last_fence >= 0)
       close(dev->last_fence);
+   if (dev->fence_in >= 0)
+      close(dev->fence_in);
    simple_mtx_destroy(&dev->lock);
    /* Closing the file deletes the task and all it held. */
    close(dev->fd);
@@ -524,6 +554,7 @@ mtl_device_create(void)
    if (dev->stats)
       keep_for_stats(dev, true);
    dev->last_fence = -1;
+   dev->fence_in = -1;
    simple_mtx_init(&dev->lock, mtx_plain);
    util_dynarray_init(&dev->heaps, NULL);
    util_dynarray_init(&dev->textures, NULL);
@@ -538,6 +569,11 @@ mtl_device_create(void)
     * keeps version 1's submit. */
    dev->queued = dev->uapi_version >= 2 && !getenv("KK_PVG_SUBMIT") &&
                  get_param(fd, PVG_PARAM_OWN_RING) == 1;
+   /* Version 3 takes a sync_file going in; KK_PVG_FENCE_IN=0 keeps the
+    * wait on the CPU before the submit. */
+   const char *fence_in = getenv("KK_PVG_FENCE_IN");
+   dev->fence_in_ok = dev->queued && dev->uapi_version >= 3 &&
+                      !(fence_in && strcmp(fence_in, "0") == 0);
    pvg_log("interface %u, %u objects, %u resources, %u buffers a submit, "
            "%llu bytes, %s\n",
            dev->uapi_version, dev->max_objects, dev->max_resources,

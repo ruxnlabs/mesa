@@ -189,9 +189,16 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                             *end = submit->waits + submit->wait_count;
         wait != end; ++wait) {
 #if KK_PVG
-      /* A sync_file, such as one of a dma-buf's fences: the submit is sent
-       * when it is signalled. */
+      /* A sync_file, such as one of a dma-buf's fences: the next submit
+       * waits for it in the kernel, or the submit is sent when it is
+       * signalled. A submit with no command buffers waits here, as its
+       * semaphores take the last submit's fence. */
       if (wait->sync->type == &kk_sync_file_type) {
+         struct kk_sync_file *file =
+            container_of(wait->sync, struct kk_sync_file, base);
+         if (file->fd >= 0 && submit->command_buffer_count &&
+             mtl_device_add_fence_in(dev->mtl_handle, file->fd))
+            continue;
          VkResult result = vk_sync_wait(&dev->vk, wait->sync, 0, 0,
                                         OS_TIMEOUT_INFINITE);
          if (result != VK_SUCCESS)

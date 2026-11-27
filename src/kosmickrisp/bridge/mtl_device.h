@@ -44,6 +44,10 @@ int mtl_device_get_drm_fd(mtl_device *dev);
 /* A sync_file of the last submit, which the caller owns, or -1 when none
  * was queued. Only the bridge of the Linux guest. */
 int mtl_device_get_last_fence(mtl_device *dev);
+/* The next submit waits in the kernel for the sync_file fd, which stays the
+ * caller's; false where the kernel driver cannot, and the caller waits.
+ * Only the bridge of the Linux guest. */
+bool mtl_device_add_fence_in(mtl_device *dev, int fd);
 
 /* Timestamp query */
 uint64_t mtl_device_get_gpu_timestamp(mtl_device *dev);

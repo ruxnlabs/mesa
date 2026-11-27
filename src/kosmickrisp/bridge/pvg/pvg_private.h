@@ -140,6 +140,10 @@ struct pvg_device {
    /* A sync_file of the last queued submit, or -1: the fence a semaphore
     * exported as a sync file hands out. */
    int last_fence;
+   /* A sync_file the next queued submit waits for in the kernel, or -1
+    * (mtl_device_add_fence_in). */
+   int fence_in;
+   bool fence_in_ok; /* version 3, a ring of the task's own, not switched off */
 
    /* Depth and stencil states made, each kept and given again for the same
     * description: KosmicKrisp makes one for each draw whose dynamic state
