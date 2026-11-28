@@ -1049,7 +1049,7 @@ mtl_new_texture_view_with(mtl_texture *texture,
       goto fail;
    if (identity && layout->base_array_layer == 0 && layout->array_len == 1 &&
        layout->base_level == 0 && layout->num_levels == base->desc.levels &&
-       type == MTL_TEXTURE_TYPE_2D) {
+       type == MTL_TEXTURE_TYPE_2D && base->desc.type == MTL_TEXTURE_TYPE_2D) {
       length = pvg_wire_texture_view(operation, sizeof(operation), view->id,
                                      base->id, format);
    } else {
