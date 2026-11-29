@@ -340,7 +340,8 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
       pvg_wire_begin_compute(&wire);
       for (uint32_t i = 0; i < sampler_count; i++)
          pvg_wire_set_sampler(&wire, i, samplers[i]);
-      /* Not seen yet: a view named in a compute segment. */
+      /* A view has its pair once a command has named it, a view over a
+       * surface's texture too. */
       for (uint32_t i = 0; i < view_count; i++)
          pvg_wire_set_texture(&wire, i, views[i]);
       length = pvg_wire_end(&wire);
@@ -525,6 +526,7 @@ device_destroy(struct pvg_object *object)
    util_dynarray_fini(&dev->depth_stencils);
    util_dynarray_fini(&dev->heaps);
    util_dynarray_fini(&dev->textures);
+   util_dynarray_fini(&dev->surface_views);
    free(dev->ids);
    free(dev->id_gen);
    if (dev->last_fence >= 0)
@@ -564,6 +566,7 @@ mtl_device_create(void)
    simple_mtx_init(&dev->submit_lock, mtx_plain);
    util_dynarray_init(&dev->heaps, NULL);
    util_dynarray_init(&dev->textures, NULL);
+   util_dynarray_init(&dev->surface_views, NULL);
    util_dynarray_init(&dev->depth_stencils, NULL);
    dev->uapi_version = get_param(fd, PVG_PARAM_UAPI_VERSION);
    dev->max_objects = get_param(fd, PVG_PARAM_MAX_OBJECTS);

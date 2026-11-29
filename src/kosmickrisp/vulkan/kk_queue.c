@@ -216,33 +216,6 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * Otherwise, users are playing with fire. */
    kk_device_make_resources_resident(dev);
 
-#if KK_PVG
-   /* A shader reads another file's surface through a copy, made here, after
-    * the waits, which include the dma-buf's fences. */
-   if (submit->command_buffer_count) {
-      if (queue->shadow_cmd == NULL)
-         queue->shadow_cmd = mtl_new_command_buffer(dev->mtl_handle);
-      if (queue->shadow_cmd == NULL)
-         return vk_queue_set_lost(&queue->vk,
-                                  "no command buffer to copy surfaces in");
-      mtl_begin_command_buffer(queue->shadow_cmd, NULL);
-      int copies =
-         mtl_device_copy_surface_shadows(dev->mtl_handle, queue->shadow_cmd);
-      if (copies < 0)
-         return vk_queue_set_lost(&queue->vk,
-                                  "the surfaces shaders read were not copied");
-      if (copies) {
-         mtl_end_command_buffer(queue->shadow_cmd);
-         mtl_commit_options *options = mtl_new_commit_options();
-         mtl_commit_options_add_feedback_handler(options, commit_callback,
-                                                 dev);
-         mtl_command_queue_commit(queue->mtl_handle, &queue->shadow_cmd, 1,
-                                  options);
-         mtl_release(options);
-      }
-   }
-#endif
-
    for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
       struct kk_cmd_buffer *cmd_buffer =
          container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
@@ -366,8 +339,6 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
 
    mtl_command_queue_remove_residency_set(queue->mtl_handle,
                                           dev->residency_set.handle);
-   if (queue->shadow_cmd)
-      mtl_release(queue->shadow_cmd);
    mtl_release(queue->mtl_handle);
 
    kk_DestroyCommandPool(kk_device_to_handle(dev),

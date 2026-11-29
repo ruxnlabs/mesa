@@ -161,8 +161,8 @@ sync_table(struct pvg_encoder *encoder, struct pvg_render_encoder *render)
 /* What a shader may reach by number: every heap and every texture of the
  * device, but the scratch page and a surface's texture. Each is named by
  * the segment and so in its submit's list; a surface's texture is listed
- * too, as before, but stays out of useResource unless KK_PVG_SURFACE_SAMPLE
- * says use. False when there are more
+ * too, but stays out of useResource: it has no resource id, and a shader
+ * reads it through a view (use_surface_views). False when there are more
  * than a submit can name: the command buffer is then failed. */
 static bool
 reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
@@ -181,9 +181,8 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
    }
    util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
       pvg_command_buffer_use(cmd, (*texture)->id, false);
-      /* A surface's texture is an attachment, and a shader's only when
-       * that is on (pvg_surface_sampling). */
-      if ((*texture)->surface && pvg_surface_sampling() < PVG_SURFACE_USED)
+      /* A surface's texture is an attachment, or a blit's. */
+      if ((*texture)->surface)
          continue;
       if (n < most)
          ids[n] = (*texture)->id;
@@ -213,6 +212,66 @@ use_everything(struct pvg_command_buffer *cmd)
                  &count) &&
        count)
       pvg_wire_use_resources(&cmd->wire, ids, count, 3, 3);
+}
+
+/* The most views over surfaces a render segment names, as many numbers as
+ * one useResource was seen to take. A compositor has one or two for each
+ * buffer of each client that draws with the GPU, and for each buffer of a
+ * screen it reads back. */
+#define PVG_MOST_SURFACE_VIEWS PVG_MOST_USED
+
+/* The surface a texture or a view lies over, or NULL. */
+static struct pvg_heap *
+surface_of(struct pvg_texture *texture)
+{
+   while (texture && texture->parent)
+      texture = texture->parent;
+   return texture && texture->surface ? texture->heap : NULL;
+}
+
+/* useResource for the views over surfaces' textures, which a fragment
+ * shader reaches by number: MTLResourceUsageRead, MTLRenderStageFragment, as
+ * tools/pvg-wire's surface-view-handle names one. A view of a surface the
+ * pass draws into is left out: the pass may not read what it writes. A
+ * kernel of a compute segment reaches none, as none was held against the
+ * helper there.
+ *
+ * The command buffer holds the object of each view it names until it is
+ * begun again: a segment names every such view of the device, also those
+ * their maker lets go of before the segment has run (pvg_surface_view). */
+static void
+use_surface_views(struct pvg_command_buffer *cmd,
+                  const struct pvg_render_pass *pass)
+{
+   struct pvg_device *dev = cmd->dev;
+   uint32_t ids[PVG_MOST_SURFACE_VIEWS];
+   uint32_t n = 0, left_out = 0;
+
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_foreach(&dev->surface_views, struct pvg_surface_view *,
+                         view) {
+      struct pvg_heap *surface = surface_of((*view)->texture);
+      bool drawn = false;
+      for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS && !drawn; i++)
+         drawn = surface_of(pass->attachments[i].texture) == surface ||
+                 surface_of(pass->attachments[i].resolve) == surface;
+      if (drawn)
+         continue;
+      if (n == ARRAY_SIZE(ids)) {
+         left_out++;
+         continue;
+      }
+      struct pvg_object *held = mtl_retain(*view);
+      util_dynarray_append(&cmd->held, held);
+      ids[n++] = (*view)->id;
+   }
+   simple_mtx_unlock(&dev->lock);
+   if (left_out)
+      pvg_warn_once("a segment names %u views over surfaces, and %u more are "
+                    "not read by its shaders",
+                    n, left_out);
+   if (n)
+      pvg_wire_use_resources(&cmd->wire, ids, n, 1, 2);
 }
 
 /* The same for a compute segment, compute 135, read and write. */
@@ -301,9 +360,10 @@ stencil_plane(struct pvg_texture *texture)
 }
 
 /* What a render segment's start takes before its commands: the segment's
- * head, command 26 of 592 bytes and useResource of up to 256 numbers. The
- * state set again comes on top. */
-#define PVG_RENDER_START (8 + 592 + 16 + 4 * PVG_MOST_USED)
+ * head, command 26 of 592 bytes, useResource of up to 256 numbers and
+ * another of the views over surfaces. The state set again comes on top. */
+#define PVG_RENDER_START                                                       \
+   (8 + 592 + 16 + 4 * PVG_MOST_USED + 16 + 4 * PVG_MOST_SURFACE_VIEWS)
 
 /* The state an encoder has set before a given command, to set again at the
  * start of a segment that goes on with a pass. */
@@ -597,6 +657,7 @@ write_render(struct pvg_render_encoder *render)
 
       pvg_wire_begin_render(wire, &part);
       use_everything(cmd);
+      use_surface_views(cmd, &render->pass);
       for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
          struct pvg_texture *t = render->pass.attachments[i].texture;
          struct pvg_texture *r = render->pass.attachments[i].resolve;

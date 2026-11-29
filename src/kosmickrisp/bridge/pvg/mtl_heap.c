@@ -252,7 +252,6 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
    heap->dev = dev;
    heap->handle = prime.handle;
    heap->size = info.size;
-   heap->imported = true;
    heap->cpu = mmap(NULL, info.size, PROT_READ | PROT_WRITE, MAP_SHARED,
                     dev->fd, info.offset);
    if (heap->cpu == MAP_FAILED) {
@@ -391,20 +390,6 @@ mtl_get_contents(mtl_buffer *buffer)
 
 /* Textures */
 
-enum pvg_surface_sampling
-pvg_surface_sampling(void)
-{
-   static int sampling = -1;
-   if (sampling < 0) {
-      const char *how = getenv("KK_PVG_SURFACE_SAMPLE");
-      sampling = !how                   ? PVG_SURFACE_ATTACHMENT
-                 : !strcmp(how, "use")   ? PVG_SURFACE_USED
-                 : !strcmp(how, "place") ? PVG_SURFACE_PLACED
-                                         : PVG_SURFACE_ATTACHMENT;
-   }
-   return sampling;
-}
-
 static bool
 texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc)
 {
@@ -501,6 +486,14 @@ mtl_heap_texture_size_and_align_with_descriptor(mtl_device *device,
 }
 
 static void
+surface_view_destroy(struct pvg_object *object)
+{
+   struct pvg_surface_view *view = (struct pvg_surface_view *)object;
+   pvg_device_destroy_object(view->dev, view->id);
+   mtl_release(view->texture);
+}
+
+static void
 texture_destroy(struct pvg_object *object)
 {
    struct pvg_texture *texture = (struct pvg_texture *)object;
@@ -510,8 +503,18 @@ texture_destroy(struct pvg_object *object)
       mtl_release(texture->heap);
       return;
    }
-   if (texture->shadow && !texture->parent)
-      mtl_release(texture->shadow);
+   if (texture->surface_view) {
+      /* A view over a surface's texture: no later segment names it, and
+       * its object goes when the segments that do have run. */
+      simple_mtx_lock(&texture->dev->lock);
+      util_dynarray_delete_unordered(&texture->dev->surface_views,
+                                     struct pvg_surface_view *,
+                                     texture->surface_view);
+      simple_mtx_unlock(&texture->dev->lock);
+      mtl_release(texture->surface_view);
+      mtl_release(texture->parent);
+      return;
+   }
    if (texture->parent) {
       /* A view: of kind 8, or the texture itself. */
       if (texture->id != texture->parent->id)
@@ -600,35 +603,12 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
    texture->render_id = texture->id;
    texture->base.destroy = texture_destroy;
 
-   /* Another file's picture is for shaders to read: they read a copy. */
-   if (h->imported) {
-      struct kk_image_layout copy = *layout;
-      copy.linear = false;
-      copy.usage &= PVG_SURFACE_USAGE;
-      uint64_t bytes = 0;
-      mtl_heap_texture_size_and_align_with_descriptor(dev, &copy, &bytes, NULL);
-      struct pvg_heap *shadow_heap = mtl_new_heap(dev, bytes, 0);
-      if (shadow_heap) {
-         texture->shadow =
-            mtl_new_texture_with_descriptor(shadow_heap, &copy, 0);
-         mtl_release(shadow_heap);
-      }
-      if (texture->shadow == NULL)
-         pvg_log("no copy for surface texture %u to be read\n", texture->id);
-   }
-
    simple_mtx_lock(&dev->lock);
    util_dynarray_append(&dev->textures, texture);
    simple_mtx_unlock(&dev->lock);
-   /* Its resource id is only for a shader that samples it. */
-   if (pvg_surface_sampling() >= PVG_SURFACE_PLACED) {
-      uint64_t word = 0;
-      if (pvg_device_place(dev, &texture->id, 1, NULL, 0, NULL, 0, &word) == 0)
-         texture->resource_id = word;
-   }
-   pvg_log("surface texture %u: %ux%u over handle %u, resource id %#llx\n",
-           texture->id, h->width, h->height, h->handle,
-           (unsigned long long)texture->resource_id);
+   /* It has no resource id: a shader reads it through a view. */
+   pvg_log("surface texture %u: %ux%u over handle %u\n", texture->id, h->width,
+           h->height, h->handle);
    return texture;
 
 fail:
@@ -819,63 +799,7 @@ mtl_texture_get_gpu_resource_id(mtl_texture *texture)
    /* No texture, when no object number was left for it. */
    if (t == NULL)
       return 0;
-   if (t->shadow)
-      return t->shadow->resource_id;
    return t->resource_id;
-}
-
-/* Every shadow, used or not: a shader reaches every texture by its resource
- * id, so the bridge does not know which of them a submit reads. None is left
- * out, since a surface left out would be shown as it was. */
-int
-mtl_device_copy_surface_shadows(mtl_device *device,
-                                mtl_command_buffer *command_buffer)
-{
-   struct pvg_device *dev = device;
-   struct pvg_texture **copies = NULL;
-   uint32_t count = 0;
-   simple_mtx_lock(&dev->lock);
-   util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
-      if ((*texture)->shadow)
-         count++;
-   }
-   if (count)
-      copies = malloc(count * sizeof(*copies));
-   if (copies) {
-      uint32_t n = 0;
-      util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
-         if ((*texture)->shadow)
-            copies[n++] = mtl_retain(*texture);
-      }
-   }
-   simple_mtx_unlock(&dev->lock);
-   if (count == 0)
-      return 0;
-   mtl_compute_encoder *encoder =
-      copies ? mtl_new_compute_command_encoder(command_buffer) : NULL;
-   if (encoder == NULL) {
-      pvg_warn_once("no memory to copy %u surfaces for shaders: the submit "
-                    "is refused", count);
-      for (uint32_t i = 0; copies && i < count; i++)
-         mtl_release(copies[i]);
-      free(copies);
-      return -1;
-   }
-   for (uint32_t i = 0; i < count; i++) {
-      struct pvg_texture *t = copies[i];
-      /* The copy is the image's size, which may be narrower. */
-      mtl_copy_from_texture_to_texture(
-         encoder, t, 0, 0, (struct mtl_origin){0, 0, 0},
-         (struct mtl_size){MIN2(t->desc.width, t->shadow->desc.width),
-                           MIN2(t->desc.height, t->shadow->desc.height), 1},
-         t->shadow, 0, 0, (struct mtl_origin){0, 0, 0});
-   }
-   mtl_end_encoding(encoder);
-   mtl_release(encoder);
-   for (uint32_t i = 0; i < count; i++)
-      mtl_release(copies[i]);
-   free(copies);
-   return count;
 }
 
 uint32_t
@@ -1007,49 +931,25 @@ mtl_new_texture_view_with(mtl_texture *texture,
       return NULL;
    }
 
-   if (base->surface) {
-      /* A view of kind 8 over kind 11 has not been through the helper. A
-       * view that is the surface's texture whole is that texture. */
-      if (whole) {
-         /* A placement asked for again, once a submit has named it. */
-         if (pvg_surface_sampling() >= PVG_SURFACE_PLACED &&
-             base->resource_id == 0) {
-            struct drm_pvg_object_placement placement = {.id = base->id};
-            if (pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_PLACEMENT,
-                          &placement) == 0)
-               base->resource_id = placement.words[0];
-            pvg_log("surface texture %u placed at %#llx\n", base->id,
-                    (unsigned long long)base->resource_id);
-         }
-         view->id = base->id;
-         view->resource_id = base->resource_id;
-         return view;
-      }
-      /* Another file's surface is read through its copy, and a view of
-       * kind 8 over a kind 2 is written: Zink makes one with alpha one for
-       * a client's XRGB buffer. */
-      if (base->shadow) {
-         mtl_release(view->parent);
-         free(view);
-         return mtl_new_texture_view_with(base->shadow, layout, swizzle);
-      }
-      pvg_warn_once("a view of part of a surface's texture is not written");
-      mtl_release(view->parent);
-      free(view);
-      return NULL;
-   }
-
    /* An object of kind 8: operation 7, or 8 and 27 for ranges and swizzles,
-    * as tools/pvg-wire writes them. Version 2 of the interface makes it. */
+    * as tools/pvg-wire writes them. Version 2 of the interface makes it.
+    * Over a surface's texture it is how a shader reads the surface, with no
+    * copy (tools/pvg-wire's surface-view-sample and surface-view-handle): a
+    * client's buffer, and a compositor's own screen, which it reads back to
+    * blur what lies behind a panel. Zink makes one with alpha one for a
+    * buffer in XRGB. */
    uint8_t operation[64];
    uint8_t channels[4];
    size_t length;
    view->id = pvg_device_new_id(dev);
    if (view->id == 0)
       goto fail;
-   if (identity && layout->base_array_layer == 0 && layout->array_len == 1 &&
-       layout->base_level == 0 && layout->num_levels == base->desc.levels &&
-       type == MTL_TEXTURE_TYPE_2D && base->desc.type == MTL_TEXTURE_TYPE_2D) {
+   bool plain = identity && layout->base_array_layer == 0 &&
+                layout->array_len == 1 && layout->base_level == 0 &&
+                layout->num_levels == base->desc.levels &&
+                type == MTL_TEXTURE_TYPE_2D &&
+                base->desc.type == MTL_TEXTURE_TYPE_2D;
+   if (plain) {
       length = pvg_wire_texture_view(operation, sizeof(operation), view->id,
                                      base->id, format);
    } else {
@@ -1091,6 +991,26 @@ mtl_new_texture_view_with(mtl_texture *texture,
    uint64_t words[2] = {0};
    if (pvg_device_place(dev, &base->id, 1, NULL, 0, &view->id, 1, words) == 0)
       view->resource_id = words[1];
+   if (base->surface) {
+      pvg_log("view %u of surface texture %u, %s, format %u: resource id "
+              "%#llx\n",
+              view->id, base->id,
+              plain ? "operation 7" : identity ? "a range" : "swizzled", format,
+              (unsigned long long)view->resource_id);
+      /* Without it no segment names the view, and its shader reads
+       * nothing; the view is the view's own to destroy then. */
+      struct pvg_surface_view *named = pvg_object_new(
+         sizeof(*named), PVG_TYPE_SURFACE_VIEW, surface_view_destroy);
+      if (named) {
+         named->dev = dev;
+         named->id = view->id;
+         named->texture = mtl_retain(base);
+         view->surface_view = named;
+         simple_mtx_lock(&dev->lock);
+         util_dynarray_append(&dev->surface_views, named);
+         simple_mtx_unlock(&dev->lock);
+      }
+   }
    return view;
 
 fail_id:

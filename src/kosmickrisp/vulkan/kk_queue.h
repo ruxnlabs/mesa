@@ -31,10 +31,6 @@ struct kk_queue {
    uint32_t commits_in_flight;
    mtx_t mutex;
    cnd_t cond;
-
-   /* The bridge of the Linux guest: a command buffer of its own for the
-    * copies of surfaces taken in from other files, before each submit. */
-   void *shadow_cmd; /* mtl_command_buffer */
 };
 
 static inline struct kk_device *

@@ -33,14 +33,6 @@ mtl_heap *mtl_new_heap_surface(mtl_device *device, uint32_t width,
 mtl_heap *mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
                                     uint32_t *width, uint32_t *height);
 
-/* Before each submit: has the GPU copy every surface taken in from another
- * file into the texture shaders read for it, in a segment of
- * command_buffer. Returns how many it copies; 0 writes nothing. -1 when it
- * cannot copy them all: it then writes nothing, and the submit is not to be
- * sent. Only the bridge of the Linux guest. */
-int mtl_device_copy_surface_shadows(mtl_device *device,
-                                    mtl_command_buffer *command_buffer);
-
 /* Utils */
 uint64_t mtl_heap_get_size(mtl_heap *heap);
 

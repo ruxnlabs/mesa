@@ -61,6 +61,7 @@ enum pvg_type {
    PVG_TYPE_EVENT,
    PVG_TYPE_FENCE,
    PVG_TYPE_COUNTER_HEAP,
+   PVG_TYPE_SURFACE_VIEW,
 };
 
 /* Every handle the bridge hands out starts with this. */
@@ -118,6 +119,10 @@ struct pvg_device {
     * kind 2: each submit lists them all. */
    struct util_dynarray heaps;
    struct util_dynarray textures;
+   /* Every view of kind 8 over a surface's texture that its maker still
+    * has: a render segment names them, for a shader to read the surface
+    * (mtl_encoder.c). */
+   struct util_dynarray surface_views; /* struct pvg_surface_view * */
 
    /* One page with an object of kind 1, which a submit that only names
     * new objects writes into, as the fill of tools/pvg-wire's scenes. */
@@ -205,8 +210,6 @@ struct pvg_heap {
     * address. A texture over it is an object of kind 11. */
    bool surface;
    uint32_t width, height, pitch;
-   /* Taken in from a dma-buf of another file. */
-   bool imported;
 };
 
 struct pvg_buffer {
@@ -227,33 +230,35 @@ struct pvg_texture {
    uint32_t render_id;
    uint64_t resource_id;
    struct pvg_wire_texture desc;
-   /* An object of kind 11 over a surface: listed in each submit. Placed,
-    * and so given a resource id, and named in useResource, only with
-    * pvg_surface_sampling() of PVG_SURFACE_PLACED or PVG_SURFACE_USED. */
+   /* An object of kind 11 over a surface: listed in each submit. The device
+    * gives it no resource id, placed or named in useResource (seen
+    * 2026-11-26), so a shader reads it through a view of kind 8, which has
+    * one once a command has named it (tools/pvg-wire's surface-view-handle):
+    * the surface's own pixels as they are when the command runs, whichever
+    * file drew them. */
    bool surface;
+   /* For a view of kind 8 over a surface's texture: what has its object. */
+   struct pvg_surface_view *surface_view;
    /* Depth32Float_Stencil8 is made as two textures (mtl_heap.c): this one
     * the depth in Depth32Float, and its stencil in Stencil8 here. */
    struct pvg_texture *stencil;
    /* Operation 9 over a heap's buffer (mtl_new_texture_with_descriptor_linear):
     * no resource of its own, the heap is. */
    bool linear;
-   /* For a kind 11 over a surface taken in from another file: a texture of
-    * kind 2 of the same picture, which shaders read by its resource id, and
-    * which the GPU copies the surface into before each submit
-    * (mtl_device_copy_surface_shadows). A kind 11 has no resource id. */
-   struct pvg_texture *shadow;
 };
 
-/* How far a surface's texture is a texture for shaders, while that goes
- * through the helper a step at a time: KK_PVG_SURFACE_SAMPLE=place has its
- * object placed for a resource id, =use also names it in each segment's
- * useResource, so that a shader can sample it. Unset, neither. */
-enum pvg_surface_sampling {
-   PVG_SURFACE_ATTACHMENT,
-   PVG_SURFACE_PLACED,
-   PVG_SURFACE_USED,
+/* The object of a view of kind 8 over a surface's texture. Every render
+ * segment names every such view of the device, so a segment may wait to run
+ * when the view's maker lets go of it: the object is the view's and each
+ * such command buffer's, and is destroyed when the last of them lets go.
+ * The view leaves the device's surface_views when its maker lets go, so no
+ * later segment names it. */
+struct pvg_surface_view {
+   struct pvg_object base;
+   struct pvg_device *dev;
+   uint32_t id;
+   struct pvg_texture *texture; /* the surface's texture, kept */
 };
-enum pvg_surface_sampling pvg_surface_sampling(void);
 
 struct pvg_sampler {
    struct pvg_object base;
