@@ -24,6 +24,7 @@
 #include "util/os_file.h"
 #include "util/os_time.h"
 #include "util/bitscan.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 
 #include <errno.h>
@@ -509,12 +510,34 @@ say_stats(struct pvg_device *dev)
            (unsigned long long)dev->slab.used);
 }
 
+/* The shaders' line. A shader here is one of Vulkan's, a stage of a
+ * pipeline: compiled is from SPIR-V to a Metal library, taken from the cache
+ * is a library read back, from the application's pipeline cache or from the
+ * physical device's on disk. One found in memory is neither. */
+void
+mtl_device_count_shader(mtl_device *device, bool from_cache)
+{
+   struct pvg_device *dev = device;
+   p_atomic_inc(from_cache ? &dev->shaders_cached : &dev->shaders_compiled);
+}
+
+static void
+say_stats_shaders(struct pvg_device *dev)
+{
+   fprintf(stderr,
+           "kk-pvg: stats: shaders: %u compiled, %u taken from the cache\n",
+           p_atomic_read(&dev->shaders_compiled),
+           p_atomic_read(&dev->shaders_cached));
+}
+
 static void
 say_stats_at_exit(void)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(stats_devices); i++) {
-      if (stats_devices[i])
+      if (stats_devices[i]) {
          say_stats(stats_devices[i]);
+         say_stats_shaders(stats_devices[i]);
+      }
    }
 }
 
@@ -540,6 +563,7 @@ device_destroy(struct pvg_object *object)
    struct pvg_device *dev = (struct pvg_device *)object;
    if (dev->stats) {
       say_stats(dev);
+      say_stats_shaders(dev);
       keep_for_stats(dev, false);
    }
    mtl_release(dev->scratch);

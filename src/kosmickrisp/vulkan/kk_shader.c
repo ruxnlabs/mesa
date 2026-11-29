@@ -1967,6 +1967,10 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
       memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
    } else {
       memcpy(shaders_out, shaders, shader_count * sizeof(*shaders_out));
+#if KK_PVG
+      for (uint32_t i = 0; i < shader_count; i++)
+         mtl_device_count_shader(dev->mtl_handle, false);
+#endif
    }
 
    return result;
@@ -2088,6 +2092,10 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
 
    if (result != VK_SUCCESS)
       goto fail;
+
+#if KK_PVG
+   mtl_device_count_shader(dev->mtl_handle, true);
+#endif
 
    *shader_out = &shader->vk;
 

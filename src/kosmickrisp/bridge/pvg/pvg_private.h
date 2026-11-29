@@ -193,6 +193,10 @@ struct pvg_device {
     * changed, and each is an object number of the task's 1024. Past
     * PVG_KEPT_DEPTH_STENCILS those no one else holds are let go. */
    struct util_dynarray depth_stencils; /* struct pvg_depth_stencil * */
+
+   /* Shaders the Vulkan part compiled and shaders it took from a cache
+    * (mtl_device_count_shader), said with the stats in a line of their own. */
+   uint32_t shaders_compiled, shaders_cached;
 };
 
 #define PVG_KEPT_DEPTH_STENCILS 64
