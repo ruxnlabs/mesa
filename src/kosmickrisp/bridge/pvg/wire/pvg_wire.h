@@ -129,10 +129,24 @@ uint64_t pvg_wire_texture_slice_bytes(const struct pvg_wire_texture *texture, ui
  * command 53 when a command buffer marked it as written; it has to be
  * pvg_wire_texture_bytes long. `number` is the object's number. Written for
  * the types of texture README.md names as taken by the helper, not for
- * compressed formats or two planes; 0 for others.
+ * compressed formats (pvg_wire_compressed_texture) or two planes; 0 for
+ * others.
  */
 size_t pvg_wire_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_texture *texture,
                         uint32_t page, uint32_t bytes_per_pixel);
+
+/*
+ * A texture of a compressed format, kind 2, laid out in blocks of
+ * `block_width` by `block_height` pixels of `block_bytes` each: 4, 4 and 8
+ * for BC1, 4, 4 and 16 for BC3 and BC7. A level's rows are rows of blocks,
+ * its width and height those of its pixels. The rest as pvg_wire_texture.
+ */
+size_t pvg_wire_compressed_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_texture *texture,
+                                   uint32_t page, uint32_t block_width, uint32_t block_height, uint32_t block_bytes);
+uint64_t pvg_wire_compressed_texture_bytes(const struct pvg_wire_texture *texture, uint32_t block_width,
+                                           uint32_t block_height, uint32_t block_bytes);
+uint64_t pvg_wire_compressed_texture_slice_bytes(const struct pvg_wire_texture *texture, uint32_t block_width,
+                                                 uint32_t block_height, uint32_t block_bytes);
 
 /*
  * A view of another texture with a pixel format of its own, kind 8
