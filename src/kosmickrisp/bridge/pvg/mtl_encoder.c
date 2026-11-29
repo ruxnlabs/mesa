@@ -10,8 +10,8 @@
  *
  * The argument table's addresses become a buffer and an offset at an index
  * (render 125 and 110, compute 203) when a draw or a dispatch is encoded.
- * Everything of the device that a shader reaches by number is named by
- * useResource (render 137) at the start of a render segment.
+ * What the command buffer's shaders reach by number (pvg_render.h, reach) is
+ * named by useResource (render 137) at the start of a render segment.
  */
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -97,7 +97,11 @@ struct pvg_compute_encoder {
    struct pvg_encoder e;
    uint32_t pipeline; /* to set again after a blit segment */
    uint32_t threadgroup_memory[4];
+   /* The command buffer's reach_serial when the open compute segment named
+    * what it reaches. */
+   uint32_t named_serial;
 };
+
 
 void
 pvg_command_buffer_release_held(struct pvg_command_buffer *cmd)
@@ -133,6 +137,7 @@ sync_table(struct pvg_encoder *encoder, struct pvg_render_encoder *render)
          encoder->cmd->failed = true;
          continue;
       }
+      pvg_command_buffer_reach_id(encoder->cmd, heap->id);
       for (unsigned stage = 0; stage < 2; stage++) {
          if (render == NULL && stage == 1)
             break;
@@ -158,21 +163,55 @@ sync_table(struct pvg_encoder *encoder, struct pvg_render_encoder *render)
    }
 }
 
-/* What a shader may reach by number: every heap and every texture of the
- * device, but the scratch page and a surface's texture. Each is named by
- * the segment and so in its submit's list; a surface's texture is listed
- * too, but stays out of useResource: it has no resource id, and a shader
- * reads it through a view (use_surface_views). False when there are more
- * than a submit can name: the command buffer is then failed. */
+/* The heaps of the addresses in an encoder's argument table are reached. */
+static void
+reach_table(struct pvg_encoder *encoder)
+{
+   struct pvg_argument_table *table = encoder->table;
+   if (table == NULL || encoder->cmd->dev->reach_all)
+      return;
+   for (uint32_t b = 0; b < table->count; b++) {
+      uint64_t offset = 0;
+      struct pvg_heap *heap = table->addresses[b]
+         ? pvg_device_heap_at(encoder->cmd->dev, table->addresses[b], &offset)
+         : NULL;
+      if (heap)
+         pvg_command_buffer_reach_id(encoder->cmd, heap->id);
+   }
+}
+
+static bool
+reached(const struct pvg_command_buffer *cmd, uint32_t id)
+{
+   return id < 32 * MTL_REACH_WORDS &&
+          (cmd->reach[id / 32] & (1u << (id % 32)));
+}
+
+/* What a shader of the command buffer may reach by number: the heaps and
+ * textures its reach has a bit for, and the heaps an address was handed out
+ * of; or, for a command buffer that used a way to memory the driver does
+ * not follow, and with KK_PVG_REACH=all, every heap and every texture of
+ * the device. Never the scratch page. Only what the device's lists have is
+ * named, so a bit left from an object that is gone names nothing, and one
+ * whose number another object took names that one, which does no harm.
+ *
+ * Each is named by the segment and so in its submit's list. Every surface's
+ * texture is listed too, since every render segment names every view of
+ * one (use_surface_views), but stays out of useResource: it has no resource
+ * id. False when there are more than a submit can name: the command buffer
+ * is then failed. */
 static bool
 reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
           uint32_t *count)
 {
    struct pvg_device *dev = cmd->dev;
+   bool all = dev->reach_all || cmd->reach_whole;
    uint32_t n = 0;
    simple_mtx_lock(&dev->lock);
    util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
       if (*heap == dev->scratch)
+         continue;
+      if (!all && !(*heap)->always && !reached(cmd, (*heap)->id))
          continue;
       if (n < most)
          ids[n] = (*heap)->id;
@@ -180,10 +219,15 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
       pvg_command_buffer_use(cmd, (*heap)->id, true);
    }
    util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
-      pvg_command_buffer_use(cmd, (*texture)->id, false);
-      /* A surface's texture is an attachment, or a blit's. */
-      if ((*texture)->surface)
+      /* A surface's texture is an attachment, or a blit's, or read through
+       * a view. */
+      if ((*texture)->surface) {
+         pvg_command_buffer_use(cmd, (*texture)->id, false);
          continue;
+      }
+      if (!all && !reached(cmd, (*texture)->id))
+         continue;
+      pvg_command_buffer_use(cmd, (*texture)->id, false);
       if (n < most)
          ids[n] = (*texture)->id;
       n++;
@@ -201,7 +245,7 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
    return true;
 }
 
-/* useResource, render 137, for what a shader reaches by number.
+/* useResource, render 137, for what a shader reaches by number (reachable).
  * MTLResourceUsageRead | Write, MTLRenderStageVertex | Fragment. */
 static void
 use_everything(struct pvg_command_buffer *cmd)
@@ -790,6 +834,24 @@ open_compute(struct pvg_compute_encoder *c)
    }
    /* Compute 135: what a kernel reaches by number. */
    use_everything_compute(e->cmd);
+   c->named_serial = e->cmd->reach_serial;
+}
+
+/* Before a dispatch: what its argument table and its indirect buffer point
+ * at is reached, and an open compute segment that named less than the
+ * command buffer reaches now ends, so that the dispatch goes into one that
+ * names it all. */
+static void
+reach_for_dispatch(struct pvg_compute_encoder *c, struct pvg_heap *indirect)
+{
+   struct pvg_encoder *e = &c->e;
+   reach_table(e);
+   if (indirect)
+      pvg_command_buffer_reach_id(e->cmd, indirect->id);
+   if (e->open == PVG_OPEN_COMPUTE && c->named_serial != e->cmd->reach_serial) {
+      pvg_command_buffer_segment_end(e->cmd);
+      e->open = PVG_OPEN_NONE;
+   }
 }
 
 static void
@@ -988,6 +1050,7 @@ mtl_dispatch_threads(mtl_compute_encoder *encoder, struct mtl_size grid_size,
                      struct mtl_size local_size)
 {
    struct pvg_compute_encoder *c = encoder;
+   reach_for_dispatch(c, NULL);
    open_compute(c);
    sync_table(&c->e, NULL);
    if (local_size.x == 0 || local_size.y == 0 || local_size.z == 0) {
@@ -1015,10 +1078,11 @@ mtl_dispatch_threadgroups_with_indirect_buffer(mtl_compute_encoder *encoder,
                                                struct mtl_size local_size)
 {
    struct pvg_compute_encoder *c = encoder;
-   open_compute(c);
-   sync_table(&c->e, NULL);
    uint64_t offset = 0;
    struct pvg_heap *heap = pvg_device_heap_at(c->e.cmd->dev, addr, &offset);
+   reach_for_dispatch(c, heap);
+   open_compute(c);
+   sync_table(&c->e, NULL);
    if (heap == NULL) {
       pvg_warn_once("an indirect dispatch's address lies in no heap");
       c->e.cmd->failed = true;
@@ -1258,6 +1322,7 @@ mtl_draw_primitives(mtl_render_encoder *encoder,
          cmd->failed = true;
          return;
       }
+      pvg_command_buffer_reach_id(cmd, cmd->args->id);
       uint32_t *words = (uint32_t *)((uint8_t *)cmd->args->cpu + cmd->args_used);
       words[0] = vertexCount;
       words[1] = instanceCount;
@@ -1296,6 +1361,7 @@ mtl_draw_indexed_primitives(mtl_render_encoder *encoder,
       r->e.cmd->failed = true;
       return;
    }
+   pvg_command_buffer_reach_id(r->e.cmd, heap->id);
    add_op(r, (struct render_op){
                 .kind = OP_DRAW_INDEXED,
                 .indexed = {primitve_type, index_type, heap->id, index_count,
@@ -1317,6 +1383,7 @@ mtl_draw_primitives_indirect(mtl_render_encoder *encoder,
       r->e.cmd->failed = true;
       return;
    }
+   pvg_command_buffer_reach_id(r->e.cmd, heap->id);
    add_op(r, (struct render_op){
                 .kind = OP_DRAW_INDIRECT,
                 .indirect = {.primitive = primitve_type,
@@ -1345,6 +1412,8 @@ mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
       r->e.cmd->failed = true;
       return;
    }
+   pvg_command_buffer_reach_id(r->e.cmd, heap->id);
+   pvg_command_buffer_reach_id(r->e.cmd, indices->id);
    add_op(r, (struct render_op){
                 .kind = OP_DRAW_INDEXED_INDIRECT,
                 .indirect = {primitve_type, index_type, indices->id, heap->id,
@@ -1392,4 +1461,109 @@ mtl_render_set_stencil_store_action(mtl_render_encoder *encoder,
    ((struct pvg_render_encoder *)encoder)
       ->pass.attachments[PVG_PASS_STENCIL]
       .wire.store = action;
+}
+
+/* What a command buffer reaches (mtl_command_buffer.h). */
+
+static void
+reach_word(uint32_t *words, uint32_t id)
+{
+   if (id && id < 32 * MTL_REACH_WORDS)
+      words[id / 32] |= 1u << (id % 32);
+}
+
+void
+mtl_reach_buffer(uint32_t *words, mtl_buffer *buffer)
+{
+   struct pvg_buffer *b = buffer;
+   if (b && b->heap)
+      reach_word(words, b->heap->id);
+}
+
+/* A view is listed as the texture it is of, a texture over a buffer as the
+ * buffer's heap (resource_of), and a Depth32Float_Stencil8 is two textures. */
+void
+mtl_reach_texture(uint32_t *words, mtl_texture *texture)
+{
+   struct pvg_texture *t = texture;
+   if (t == NULL)
+      return;
+   while (t->parent)
+      t = t->parent;
+   if (t->linear) {
+      if (t->heap)
+         reach_word(words, t->heap->id);
+      return;
+   }
+   reach_word(words, t->id);
+   if (t->stencil)
+      reach_word(words, t->stencil->id);
+}
+
+void
+mtl_command_buffer_reach(mtl_command_buffer *command_buffer,
+                         const uint32_t *words)
+{
+   struct pvg_command_buffer *cmd = command_buffer;
+   if (cmd == NULL || cmd->dev->reach_all)
+      return;
+   uint32_t fresh = 0;
+   for (unsigned i = 0; i < MTL_REACH_WORDS; i++) {
+      fresh |= words[i] & ~cmd->reach[i];
+      cmd->reach[i] |= words[i];
+   }
+   if (fresh)
+      cmd->reach_serial++;
+}
+
+void
+mtl_command_buffer_reach_buffer(mtl_command_buffer *command_buffer,
+                                mtl_buffer *buffer)
+{
+   struct pvg_command_buffer *cmd = command_buffer;
+   struct pvg_buffer *b = buffer;
+   if (cmd && b && b->heap)
+      pvg_command_buffer_reach_id(cmd, b->heap->id);
+}
+
+void
+mtl_command_buffer_reach_all(mtl_command_buffer *command_buffer,
+                             enum mtl_reach_kind kind)
+{
+   struct pvg_command_buffer *cmd = command_buffer;
+   if (cmd == NULL || cmd->dev->reach_all)
+      return;
+   if (cmd->reach_whole == 0)
+      cmd->reach_serial++;
+   cmd->reach_whole |= 1u << kind;
+}
+
+void
+mtl_command_buffer_reach_address(mtl_command_buffer *command_buffer,
+                                 uint64_t address)
+{
+   struct pvg_command_buffer *cmd = command_buffer;
+   if (cmd == NULL || cmd->dev->reach_all || address == 0)
+      return;
+   uint64_t offset = 0;
+   struct pvg_heap *heap = pvg_device_heap_at(cmd->dev, address, &offset);
+   if (heap)
+      pvg_command_buffer_reach_id(cmd, heap->id);
+   else
+      mtl_command_buffer_reach_all(cmd, MTL_REACH_ADDRESS);
+}
+
+void
+mtl_buffer_reached_always(mtl_buffer *buffer)
+{
+   struct pvg_buffer *b = buffer;
+   if (b == NULL || b->heap == NULL)
+      return;
+   struct pvg_device *dev = b->heap->dev;
+   simple_mtx_lock(&dev->lock);
+   if (!b->heap->always) {
+      b->heap->always = true;
+      dev->reach.always++;
+   }
+   simple_mtx_unlock(&dev->lock);
 }

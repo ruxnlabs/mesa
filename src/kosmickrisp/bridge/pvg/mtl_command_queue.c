@@ -152,6 +152,9 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cmd->open_uses = 0;
    cmd->args_used = 0;
    cmd->failed = false;
+   memset(cmd->reach, 0, sizeof(cmd->reach));
+   cmd->reach_whole = 0;
+   cmd->reach_serial++;
    util_dynarray_clear(&cmd->written);
    pvg_command_buffer_release_held(cmd);
 }
@@ -544,7 +547,7 @@ void
 mtl_command_queue_add_residency_set(mtl_command_queue *cmd_queue,
                                     mtl_residency_set *set)
 {
-   /* Every heap and texture of the device is listed in each submit. */
+   /* A command buffer names what it reaches (mtl_command_buffer.h). */
 }
 
 void
@@ -638,6 +641,14 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       pvg_log("commit: a command buffer of %u segments in %u buffer objects%s\n",
               segment_count, cmd->chunk + 1, cmd->failed ? ", failed" : "");
       pvg_stats_command_buffer(dev, segment_count, cmd->chunk + 1);
+      dev->reach.command_buffers++;
+      if (cmd->reach_whole) {
+         dev->reach.whole++;
+         for (unsigned k = 0; k < MTL_REACH_KINDS; k++) {
+            if (cmd->reach_whole & (1u << k))
+               dev->reach.kinds[k]++;
+         }
+      }
       if (cmd->failed) {
          p->failed = true;
          p->message = "the bridge could not write a command";

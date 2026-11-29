@@ -22,6 +22,7 @@
 #ifndef PVG_PRIVATE_H
 #define PVG_PRIVATE_H 1
 
+#include "kosmickrisp/bridge/mtl_command_buffer.h"
 #include "kosmickrisp/bridge/mtl_types.h"
 
 #include "util/simple_mtx.h"
@@ -148,6 +149,18 @@ struct pvg_device {
       uint32_t ids, resources, segments, chunks, submits, refused;
       uint64_t segment_bytes;
    } most;
+
+   /* KK_PVG_REACH=all, or more object numbers than a command buffer's set
+    * has bits: every segment names every heap and texture, as before a
+    * command buffer knew what it reaches (mtl_command_buffer.h). */
+   bool reach_all;
+   /* For KK_PVG_STATS: command buffers committed, those given everything
+    * and why, the most heaps and textures there were at once, and the heaps
+    * named always for an address handed out. */
+   struct {
+      uint32_t command_buffers, whole, kinds[MTL_REACH_KINDS];
+      uint32_t heaps, textures, always;
+   } reach;
    /* A sync_file of the last queued submit, or -1: the fence a semaphore
     * exported as a sync file hands out. */
    int last_fence;
@@ -187,6 +200,18 @@ pvg_stats_command_buffer(struct pvg_device *dev, uint32_t segments,
       dev->most.chunks = chunks;
 }
 
+/* With the device's lock held, after a heap or a texture joined its list. */
+static inline void
+pvg_stats_lists(struct pvg_device *dev)
+{
+   uint32_t heaps = util_dynarray_num_elements(&dev->heaps, void *);
+   uint32_t textures = util_dynarray_num_elements(&dev->textures, void *);
+   if (heaps > dev->reach.heaps)
+      dev->reach.heaps = heaps;
+   if (textures > dev->reach.textures)
+      dev->reach.textures = textures;
+}
+
 static inline void
 pvg_stats_submit(struct pvg_device *dev, uint32_t resources)
 {
@@ -205,6 +230,8 @@ struct pvg_heap {
    void *cpu;
    uint32_t id; /* the object of kind 1 over all of it; 0 for a surface */
    uint64_t gpu; /* 0 until a submit named it */
+   /* The program was told an address in it: named by every segment. */
+   bool always;
    /* A surface of the kernel driver, a picture the display can show: it
     * does not lie in the task, so it has no object of kind 1 and no GPU
     * address. A texture over it is an object of kind 11. */

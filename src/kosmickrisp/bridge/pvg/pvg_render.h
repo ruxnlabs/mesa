@@ -76,6 +76,16 @@ struct pvg_command_buffer {
    struct util_dynarray uses; /* struct pvg_use */
    uint32_t open_uses;
    bool failed; /* something was not written; the commit is refused */
+
+   /* What its shaders reach by address or by resource id: a bit for each
+    * object number of a heap or a texture, gathered until it is begun
+    * again. A segment names those of them the device has when the segment
+    * is written. reach_serial counts the changes, so that an open compute
+    * segment knows it has named too little. reach_whole has a bit for each
+    * mtl_reach_kind that made it name everything. */
+   uint32_t reach[MTL_REACH_WORDS];
+   uint32_t reach_serial;
+   uint32_t reach_whole;
    uint64_t last_stamp; /* the last submit of its segments */
 
    /* Textures written by its render passes and blits, to be listed as
@@ -147,5 +157,18 @@ void pvg_command_buffer_release_held(struct pvg_command_buffer *cmd);
 
 /* useResource for every heap of the device, at the start of a segment. */
 void pvg_encoder_use_heaps(struct pvg_encoder *encoder);
+
+/* The command buffer reaches the heap or texture of this number. */
+static inline void
+pvg_command_buffer_reach_id(struct pvg_command_buffer *cmd, uint32_t id)
+{
+   if (cmd->dev->reach_all || id == 0 || id >= 32 * MTL_REACH_WORDS)
+      return;
+   uint32_t bit = 1u << (id % 32);
+   if (!(cmd->reach[id / 32] & bit)) {
+      cmd->reach[id / 32] |= bit;
+      cmd->reach_serial++;
+   }
+}
 
 #endif /* PVG_RENDER_H */

@@ -479,6 +479,21 @@ say_stats(struct pvg_device *dev)
            dev->max_resources, dev->most.submits, dev->most.refused,
            dev->most.segments, dev->most.chunks,
            (unsigned long long)dev->most.segment_bytes);
+   /* What the command buffers reached (mtl_command_buffer.h), and what a
+    * submit would name if it named everything: the heaps and textures. */
+   fprintf(stderr,
+           "kk-pvg: stats: reach: %s, %u of %u command buffers given the "
+           "whole list (kernel %u, stages %u, predicate %u, update after "
+           "bind %u, memory %u, address %u), most heaps %u, most textures "
+           "%u, %u heaps named always for an address\n",
+           dev->reach_all ? "all" : "followed", dev->reach.whole,
+           dev->reach.command_buffers, dev->reach.kinds[MTL_REACH_KERNEL],
+           dev->reach.kinds[MTL_REACH_STAGES],
+           dev->reach.kinds[MTL_REACH_PREDICATE],
+           dev->reach.kinds[MTL_REACH_UPDATE_AFTER_BIND],
+           dev->reach.kinds[MTL_REACH_MEMORY],
+           dev->reach.kinds[MTL_REACH_ADDRESS], dev->reach.heaps,
+           dev->reach.textures, dev->reach.always);
 }
 
 static void
@@ -591,6 +606,10 @@ mtl_device_create(void)
    if (dev->uapi_version < 1 || dev->max_objects < 2 ||
        dev->max_buffers < 2 || dev->task_bytes == 0)
       goto fail;
+
+   /* Until the driver says what its command buffers reach, every segment
+    * names all the device has. */
+   dev->reach_all = true;
 
    dev->ids = calloc(DIV_ROUND_UP(dev->max_objects, 32), sizeof(uint32_t));
    dev->id_gen = calloc(dev->max_objects, sizeof(uint32_t));

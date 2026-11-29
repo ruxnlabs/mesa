@@ -106,6 +106,7 @@ mtl_new_heap(mtl_device *device, uint64_t size,
    heap->base.destroy = heap_destroy;
    simple_mtx_lock(&dev->lock);
    util_dynarray_append(&dev->heaps, heap);
+   pvg_stats_lists(dev);
    dev->allocated += heap->size;
    simple_mtx_unlock(&dev->lock);
    pvg_log("heap %u: %llu bytes, handle %u\n", heap->id,
@@ -285,6 +286,7 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
       }
       simple_mtx_lock(&dev->lock);
       util_dynarray_append(&dev->heaps, heap);
+   pvg_stats_lists(dev);
       dev->allocated += heap->size;
       simple_mtx_unlock(&dev->lock);
    }
@@ -605,6 +607,7 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
 
    simple_mtx_lock(&dev->lock);
    util_dynarray_append(&dev->textures, texture);
+   pvg_stats_lists(dev);
    simple_mtx_unlock(&dev->lock);
    /* It has no resource id: a shader reads it through a view. */
    pvg_log("surface texture %u: %ux%u over handle %u\n", texture->id, h->width,
@@ -664,6 +667,7 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
    texture->base.destroy = texture_destroy;
    simple_mtx_lock(&dev->lock);
    util_dynarray_append(&dev->textures, texture);
+   pvg_stats_lists(dev);
    simple_mtx_unlock(&dev->lock);
 
    uint64_t word = 0;
