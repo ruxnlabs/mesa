@@ -184,7 +184,23 @@ static bool
 reached(const struct pvg_command_buffer *cmd, uint32_t id)
 {
    return id < 32 * MTL_REACH_WORDS &&
-          (cmd->reach[id / 32] & (1u << (id % 32)));
+          ((cmd->reach[id / 32] | cmd->reach_pass[id / 32]) &
+           (1u << (id % 32)));
+}
+
+/* Whether what a draw's sets reach is named by its own render pass alone,
+ * and not by every segment of the command buffer after it. An X server
+ * draws from some hundreds of pixmaps in one command buffer, a few in each
+ * pass. KK_PVG_PASS_REACH=0 keeps it for the whole command buffer. */
+static bool
+pass_reach(void)
+{
+   static int pass = -1;
+   if (pass < 0) {
+      const char *value = getenv("KK_PVG_PASS_REACH");
+      pass = !(value && value[0] == '0');
+   }
+   return pass;
 }
 
 /* Whether a segment names every surface's texture and every view of one,
@@ -771,6 +787,10 @@ write_render(struct pvg_render_encoder *render)
       next += n;
       first = false;
    } while (next < op_count && !cmd->failed);
+   /* The pass's draws are written: what their sets reached is the next
+    * pass's to say again, at its own draws. */
+   if (pass_reach())
+      memset(cmd->reach_pass, 0, sizeof(cmd->reach_pass));
 }
 
 /* Common encoder utils */
@@ -1554,8 +1574,8 @@ mtl_command_buffer_reach(mtl_command_buffer *command_buffer,
       return;
    uint32_t fresh = 0;
    for (unsigned i = 0; i < MTL_REACH_WORDS; i++) {
-      fresh |= words[i] & ~cmd->reach[i];
-      cmd->reach[i] |= words[i];
+      fresh |= words[i] & ~(cmd->reach[i] | cmd->reach_pass[i]);
+      cmd->reach_pass[i] |= words[i];
    }
    if (fresh)
       cmd->reach_serial++;

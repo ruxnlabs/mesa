@@ -153,6 +153,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cmd->args_used = 0;
    cmd->failed = false;
    memset(cmd->reach, 0, sizeof(cmd->reach));
+   memset(cmd->reach_pass, 0, sizeof(cmd->reach_pass));
    cmd->reach_whole = 0;
    cmd->reach_serial++;
    util_dynarray_clear(&cmd->written);

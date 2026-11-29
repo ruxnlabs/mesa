@@ -84,6 +84,10 @@ struct pvg_command_buffer {
     * segment knows it has named too little. reach_whole has a bit for each
     * mtl_reach_kind that made it name everything. */
    uint32_t reach[MTL_REACH_WORDS];
+   /* The same for what the sets of a draw or a dispatch reach, gathered
+    * until a render pass's segments are written: the next pass names what
+    * its own draws reach, not all the command buffer has drawn with. */
+   uint32_t reach_pass[MTL_REACH_WORDS];
    uint32_t reach_serial;
    uint32_t reach_whole;
    uint64_t last_stamp; /* the last submit of its segments */
