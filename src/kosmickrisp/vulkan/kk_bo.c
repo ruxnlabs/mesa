@@ -18,9 +18,9 @@
 #include <mach/mach_vm.h>
 #endif /* DETECT_OS_APPLE */
 
-VkResult
-kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
-            uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out)
+static VkResult
+alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+         uint64_t size_B, uint64_t align_B, bool alone, struct kk_bo **bo_out)
 {
    VkResult result = VK_SUCCESS;
    struct kk_physical_device *pdev = kk_device_physical(dev);
@@ -54,7 +54,9 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
    }
 
    mtl_heap *handle =
-      mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS);
+      alone
+         ? mtl_new_heap_alone(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS)
+         : mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS);
    if (handle == NULL) {
       result = vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
       goto fail_heap;
@@ -90,6 +92,20 @@ fail_map:
    mtl_release(handle);
 fail_heap:
    return result;
+}
+
+VkResult
+kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+            uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out)
+{
+   return alloc_bo(dev, log_obj, size_B, align_B, false, bo_out);
+}
+
+VkResult
+kk_alloc_bo_alone(struct kk_device *dev, struct vk_object_base *log_obj,
+                  uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out)
+{
+   return alloc_bo(dev, log_obj, size_B, align_B, true, bo_out);
 }
 
 void

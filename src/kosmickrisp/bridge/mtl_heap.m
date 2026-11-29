@@ -29,6 +29,13 @@ mtl_new_heap(mtl_device *device, uint64_t size,
 }
 
 mtl_heap *
+mtl_new_heap_alone(mtl_device *device, uint64_t size,
+                   enum mtl_resource_options resource_options)
+{
+   return mtl_new_heap(device, size, resource_options);
+}
+
+mtl_heap *
 mtl_new_heap_surface(mtl_device *device, uint32_t width, uint32_t height,
                      uint32_t *pitch_B)
 {

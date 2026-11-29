@@ -37,6 +37,12 @@ struct kk_ptr {
 VkResult kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
                      uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out);
 
+/* Memory whose heap is its own and no other's (mtl_new_heap_alone): what
+ * leaves the device as a dma-buf, which is all of a buffer object. */
+VkResult kk_alloc_bo_alone(struct kk_device *dev,
+                           struct vk_object_base *log_obj, uint64_t size_B,
+                           uint64_t align_B, struct kk_bo **bo_out);
+
 void kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo);
 
 VkResult kk_bo_map_placed(struct kk_device *dev, struct kk_bo *bo, void **addr);

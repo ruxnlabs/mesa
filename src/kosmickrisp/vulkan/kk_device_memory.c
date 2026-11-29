@@ -284,8 +284,13 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       mem->bo->gpu = mtl_buffer_get_gpu_address(mem->bo->map);
       mem->bo->cpu = mtl_get_contents(mem->bo->map);
    } else {
-      result =
-         kk_alloc_bo(dev, &dev->vk.base, aligned_size, alignment, &mem->bo);
+      /* Memory that may be exported is not shared with other memory. */
+      if (mem->vk.export_handle_types)
+         result = kk_alloc_bo_alone(dev, &dev->vk.base, aligned_size,
+                                    alignment, &mem->bo);
+      else
+         result = kk_alloc_bo(dev, &dev->vk.base, aligned_size, alignment,
+                              &mem->bo);
       if (result != VK_SUCCESS)
          goto fail_alloc;
    }

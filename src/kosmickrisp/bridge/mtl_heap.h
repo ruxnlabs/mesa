@@ -19,6 +19,13 @@ struct kk_image_layout;
 mtl_heap *mtl_new_heap(mtl_device *device, uint64_t size,
                        enum mtl_resource_options resource_options);
 
+/* A heap whose memory is its own and no other heap's, for memory that leaves
+ * the device as a dma-buf. The bridge of the Linux guest may make the heaps
+ * of mtl_new_heap as pieces of one buffer object of the kernel driver;
+ * elsewhere this is mtl_new_heap. */
+mtl_heap *mtl_new_heap_alone(mtl_device *device, uint64_t size,
+                             enum mtl_resource_options resource_options);
+
 /* A heap that is a picture the display can show: width by height pixels of
  * four bytes, blue, green, red and alpha. pitch_B gets the bytes from one row
  * to the next. A texture made in it is that picture. Only the bridge of the
