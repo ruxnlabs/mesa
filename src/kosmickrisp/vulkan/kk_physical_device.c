@@ -1029,12 +1029,40 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
                        &instance->drirc.misc.position_always_invariant,
                        sizeof(instance->drirc.misc.position_always_invariant));
 
+   /* What else a shader's code depends on that no shader's key holds. It
+    * did not matter while a cache lived as long as the process; a cache on
+    * disk outlives the environment and the Mac it was filled on. */
+   const uint64_t compiler_flags[] = {
+      pdev->info.gpu_apple_family,
+      pdev->settings.disabled_workarounds,
+      KK_DEBUG(FORCE_ROBUSTNESS) ? 1 : 0,
+   };
+   _mesa_blake3_update(&blake3_ctx, compiler_flags, sizeof(compiler_flags));
+
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 
    STATIC_ASSERT(BLAKE3_KEY_LEN >= VK_UUID_SIZE);
    memcpy(pdev->vk.properties.pipelineCacheUUID, blake3, VK_UUID_SIZE);
    memcpy(pdev->vk.properties.shaderBinaryUUID, blake3, VK_UUID_SIZE);
+
+#ifdef ENABLE_SHADER_CACHE
+   /* Shaders kept on disk, as nvk_physical_device.c keeps them: the common
+    * pipeline cache puts what kk_shader.c serializes there and looks there
+    * for what it does not hold. The driver's build id is in the key, and
+    * with it the compiler's, which is linked in. MESA_SHADER_CACHE_DISABLE=1
+    * is the switch: disk_cache_create() then makes none.
+    *
+    * A shader found there is not compiled, so MESA_KK_DEBUG=nir or msl would
+    * have nothing to print for it: with either there is no cache. */
+   if (KK_DEBUG(NIR) || KK_DEBUG(MSL))
+      return;
+
+   char driver_id[BLAKE3_HEX_LEN];
+   _mesa_blake3_format(driver_id, blake3);
+
+   pdev->vk.disk_cache = disk_cache_create("kosmickrisp", driver_id, 0);
+#endif
 }
 
 static void
