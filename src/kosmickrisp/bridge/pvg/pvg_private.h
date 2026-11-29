@@ -14,7 +14,9 @@
  *   host. Objects are named by numbers the bridge hands out.
  * - A heap is one buffer object of the kernel driver and one object of kind
  *   1 over all of it. Buffers are ranges of it. Its GPU address is what the
- *   host writes into the placement list once a submit has named it.
+ *   host writes into the placement list once a submit has named it. A small
+ *   heap is a piece of a slab, a heap of the bridge's own that several
+ *   share: its number is the slab's, and what it holds lies at its offset.
  * - A command buffer is a list of segments, each one wire command buffer,
  *   in memory of the bridge's own; a commit sends them in one submit.
  */
@@ -27,6 +29,7 @@
 
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
+#include "util/vma.h"
 
 #include "wire/pvg_drm.h"
 #include "wire/pvg_wire.h"
@@ -169,6 +172,22 @@ struct pvg_device {
    int fence_in;
    bool fence_in_ok; /* version 3, a ring of the task's own, not switched off */
 
+   /* Small heaps are pieces of slabs (mtl_heap.c); KK_PVG_SLAB=0 gives each
+    * a buffer object and an object number of its own, as before. */
+   bool slabs_on;
+   /* For the slabs and their counts. `lock` may be taken inside it; no
+    * object is destroyed while it is held. */
+   simple_mtx_t slab_lock;
+   struct util_dynarray slabs; /* struct pvg_slab * */
+   /* For KK_PVG_STATS: slabs made, there now and at most, their bytes and
+    * the bytes of the pieces in them, now and at most, pieces made, and the
+    * heaps that got a buffer object of their own: too large for a piece, or
+    * asked for alone (memory that leaves as a dma-buf). */
+   struct {
+      uint32_t made, now, most, pieces, large, asked;
+      uint64_t held, most_held, used, most_used;
+   } slab;
+
    /* Depth and stencil states made, each kept and given again for the same
     * description: KosmicKrisp makes one for each draw whose dynamic state
     * changed, and each is an object number of the task's 1024. Past
@@ -237,11 +256,36 @@ struct pvg_heap {
     * address. A texture over it is an object of kind 11. */
    bool surface;
    uint32_t width, height, pitch;
+   /* A piece of a slab, or NULL. `handle` and `id` are then the slab's,
+    * `cpu` and `size` the piece's own, and `offset` is where the piece
+    * starts in the slab's buffer object: whoever names the handle or the
+    * number with an offset adds it. `gpu` and `always` are the slab's only
+    * (pvg_heap_gpu, and a buffer's `heap`). */
+   struct pvg_slab *slab;
+   uint64_t offset;
 };
+
+/* A slab: a heap of the bridge's own whose memory small heaps share, each a
+ * piece on whole pages. It is in the device's list of heaps, so a submit
+ * names it and an address is found in it; its pieces are not. It is given
+ * back when its last piece is. */
+struct pvg_slab {
+   struct pvg_heap *heap;
+   struct util_vma_heap free; /* offsets from PVG_SLAB_BASE */
+   uint64_t used;             /* bytes of its pieces */
+};
+
+/* A slab's size, and the largest heap that is a piece of one. */
+#define PVG_SLAB_BYTES (32ull * 1024 * 1024)
+#define PVG_SLAB_PIECE_MOST (4ull * 1024 * 1024)
 
 struct pvg_buffer {
    struct pvg_object base;
+   /* What has the buffer object and the object of kind 1: the heap the
+    * buffer was made in, or that heap's slab. `offset` is from its start. */
    struct pvg_heap *heap;
+   /* The heap the buffer was made in, kept: `heap` itself, or a piece. */
+   struct pvg_heap *owner;
    uint64_t offset, length;
 };
 
@@ -359,5 +403,9 @@ struct pvg_heap *pvg_device_heap_at(struct pvg_device *dev, uint64_t address,
 
 /* The heap's address, placed on first use. */
 uint64_t pvg_heap_gpu(struct pvg_heap *heap);
+
+/* A heap with a buffer object and an object number of its own, never a
+ * piece of a slab: for the bridge's own memory, which names its number. */
+struct pvg_heap *pvg_heap_new_alone(struct pvg_device *dev, uint64_t size);
 
 #endif /* PVG_PRIVATE_H */

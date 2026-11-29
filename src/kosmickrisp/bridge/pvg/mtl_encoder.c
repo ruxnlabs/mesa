@@ -1316,7 +1316,7 @@ mtl_draw_primitives(mtl_render_encoder *encoder,
        * words, MTLDrawPrimitivesIndirectArguments, go into memory of the
        * command buffer's, which is written again only after its submits. */
       if (cmd->args == NULL)
-         cmd->args = mtl_new_heap(cmd->dev, PVG_ARGS_BYTES, 0);
+         cmd->args = pvg_heap_new_alone(cmd->dev, PVG_ARGS_BYTES);
       if (cmd->args == NULL || cmd->args_used + 16 > cmd->args->size) {
          pvg_warn_once("no room for a draw's arguments");
          cmd->failed = true;

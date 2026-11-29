@@ -22,17 +22,57 @@
 #include "util/format/u_format.h"
 #include "util/u_math.h"
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
+/* A slab's free ranges are kept from here on: util_vma_heap has no address
+ * 0. */
+#define PVG_SLAB_BASE PVG_SLAB_BYTES
+
+static void
+piece_destroy(struct pvg_heap *piece)
+{
+   struct pvg_device *dev = piece->dev;
+   struct pvg_slab *slab = piece->slab;
+   bool empty;
+
+   simple_mtx_lock(&dev->slab_lock);
+   util_vma_heap_free(&slab->free, PVG_SLAB_BASE + piece->offset, piece->size);
+   slab->used -= piece->size;
+   dev->slab.used -= piece->size;
+   empty = slab->used == 0;
+   if (empty) {
+      util_dynarray_delete_unordered(&dev->slabs, struct pvg_slab *, slab);
+      dev->slab.now--;
+      dev->slab.held -= slab->heap->size;
+   }
+   simple_mtx_unlock(&dev->slab_lock);
+   pvg_log("piece of heap %u let go: %llu bytes at %#llx\n", piece->id,
+           (unsigned long long)piece->size, (unsigned long long)piece->offset);
+
+   /* An empty slab is given back, outside the lock: its object is
+    * destroyed under the submit's. */
+   if (empty) {
+      util_vma_heap_finish(&slab->free);
+      mtl_release(slab->heap);
+      free(slab);
+   }
+}
+
 static void
 heap_destroy(struct pvg_object *object)
 {
    struct pvg_heap *heap = (struct pvg_heap *)object;
    struct pvg_device *dev = heap->dev;
+
+   if (heap->slab) {
+      piece_destroy(heap);
+      return;
+   }
 
    if (heap->surface) {
       if (heap->cpu)
@@ -56,12 +96,9 @@ heap_destroy(struct pvg_object *object)
    pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
 }
 
-/* Creation */
-mtl_heap *
-mtl_new_heap(mtl_device *device, uint64_t size,
-             enum mtl_resource_options resource_options)
+struct pvg_heap *
+pvg_heap_new_alone(struct pvg_device *dev, uint64_t size)
 {
-   struct pvg_device *dev = device;
    struct pvg_heap *heap =
       pvg_object_new(sizeof(*heap), PVG_TYPE_HEAP, NULL);
    if (heap == NULL)
@@ -122,12 +159,118 @@ fail:
    return NULL;
 }
 
+/* With the slabs' lock held: a new slab, in the device's list. */
+static struct pvg_slab *
+slab_new(struct pvg_device *dev)
+{
+   struct pvg_slab *slab = calloc(1, sizeof(*slab));
+   if (slab == NULL)
+      return NULL;
+   slab->heap = pvg_heap_new_alone(dev, PVG_SLAB_BYTES);
+   if (slab->heap == NULL) {
+      free(slab);
+      return NULL;
+   }
+   util_vma_heap_init(&slab->free, PVG_SLAB_BASE, slab->heap->size);
+   util_dynarray_append(&dev->slabs, slab);
+   dev->slab.made++;
+   dev->slab.now++;
+   dev->slab.most = MAX2(dev->slab.most, dev->slab.now);
+   dev->slab.held += slab->heap->size;
+   dev->slab.most_held = MAX2(dev->slab.most_held, dev->slab.held);
+   pvg_log("heap %u is a slab\n", slab->heap->id);
+   return slab;
+}
+
+/*
+ * A heap that is a piece of a slab: the first slab with room, the oldest
+ * first, or a new one. It costs no buffer object, no object number and no
+ * entry in a submit's list of its own. Pieces start on the device's pages,
+ * as a texture's memory must. What the piece holds is whatever the range
+ * held before: Vulkan promises nothing of new memory.
+ */
+static struct pvg_heap *
+piece_new(struct pvg_device *dev, uint64_t size)
+{
+   struct pvg_heap *piece =
+      pvg_object_new(sizeof(*piece), PVG_TYPE_HEAP, NULL);
+   if (piece == NULL)
+      return NULL;
+   size = align64(MAX2(size, 1), PVG_WIRE_PAGE);
+
+   struct pvg_slab *slab = NULL;
+   uint64_t at = 0;
+   simple_mtx_lock(&dev->slab_lock);
+   util_dynarray_foreach(&dev->slabs, struct pvg_slab *, s) {
+      at = util_vma_heap_alloc(&(*s)->free, size, PVG_WIRE_PAGE);
+      if (at) {
+         slab = *s;
+         break;
+      }
+   }
+   if (slab == NULL) {
+      slab = slab_new(dev);
+      if (slab) {
+         at = util_vma_heap_alloc(&slab->free, size, PVG_WIRE_PAGE);
+         assert(at);
+      }
+   }
+   if (slab == NULL || at == 0) {
+      simple_mtx_unlock(&dev->slab_lock);
+      free(piece);
+      return NULL;
+   }
+   slab->used += size;
+   dev->slab.pieces++;
+   dev->slab.used += size;
+   dev->slab.most_used = MAX2(dev->slab.most_used, dev->slab.used);
+   simple_mtx_unlock(&dev->slab_lock);
+
+   piece->dev = dev;
+   piece->slab = slab;
+   piece->offset = at - PVG_SLAB_BASE;
+   piece->size = size;
+   piece->handle = slab->heap->handle;
+   piece->id = slab->heap->id;
+   piece->cpu = (uint8_t *)slab->heap->cpu + piece->offset;
+   piece->base.destroy = heap_destroy;
+   pvg_log("piece of heap %u: %llu bytes at %#llx\n", piece->id,
+           (unsigned long long)size, (unsigned long long)piece->offset);
+   return piece;
+}
+
+/* Creation */
+mtl_heap *
+mtl_new_heap(mtl_device *device, uint64_t size,
+             enum mtl_resource_options resource_options)
+{
+   struct pvg_device *dev = device;
+   if (dev->slabs_on && size <= PVG_SLAB_PIECE_MOST) {
+      struct pvg_heap *piece = piece_new(dev, size);
+      if (piece)
+         return piece;
+   }
+   struct pvg_heap *heap = pvg_heap_new_alone(dev, size);
+   if (heap) {
+      simple_mtx_lock(&dev->slab_lock);
+      dev->slab.large++;
+      simple_mtx_unlock(&dev->slab_lock);
+   }
+   return heap;
+}
+
 mtl_heap *
 mtl_new_heap_alone(mtl_device *device, uint64_t size,
                    enum mtl_resource_options resource_options)
 {
-   /* Every heap has a buffer object of its own. */
-   return mtl_new_heap(device, size, resource_options);
+   struct pvg_device *dev = device;
+   struct pvg_heap *heap = pvg_heap_new_alone(dev, size);
+   if (heap) {
+      simple_mtx_lock(&dev->slab_lock);
+      dev->slab.asked++;
+      simple_mtx_unlock(&dev->slab_lock);
+   }
+   return heap;
 }
 
 mtl_heap *
@@ -319,6 +462,13 @@ int
 mtl_heap_export_dma_buf(mtl_heap *heap)
 {
    struct pvg_heap *h = heap;
+   if (h->slab) {
+      /* The handle is the slab's, with other heaps' memory in it. Memory
+       * that is to leave is made with mtl_new_heap_alone. */
+      pvg_warn_once("a dma-buf of a heap that is a piece of a slab is not "
+                    "given");
+      return -1;
+   }
    struct drm_prime_handle prime = {
       .handle = h->handle,
       .flags = DRM_CLOEXEC | DRM_RDWR,
@@ -338,6 +488,11 @@ pvg_heap_gpu(struct pvg_heap *heap)
    /* A surface does not lie in the task. */
    if (heap->surface)
       return 0;
+   /* A piece lies in its slab, which is placed once for all of them. */
+   if (heap->slab) {
+      uint64_t gpu = pvg_heap_gpu(heap->slab->heap);
+      return gpu ? gpu + heap->offset : 0;
+   }
    if (heap->gpu == 0) {
       uint64_t word = 0;
       if (pvg_device_place(heap->dev, &heap->id, 1, NULL, 0, NULL, 0, &word) == 0)
@@ -357,10 +512,13 @@ static void
 buffer_destroy(struct pvg_object *object)
 {
    struct pvg_buffer *buffer = (struct pvg_buffer *)object;
-   mtl_release(buffer->heap);
+   mtl_release(buffer->owner);
 }
 
-/* Allocation from heap: a range of the heap's one buffer. */
+/* Allocation from heap: a range of the heap's one buffer, or for a piece of
+ * a slab a range of the slab's, so that all that reads a buffer's heap,
+ * offset, address and mapping reads the slab's with the piece's offset
+ * added here, once. */
 mtl_buffer *
 mtl_new_buffer_with_length(mtl_heap *heap, uint64_t size_B, uint64_t offset_B)
 {
@@ -371,8 +529,9 @@ mtl_new_buffer_with_length(mtl_heap *heap, uint64_t size_B, uint64_t offset_B)
       pvg_object_new(sizeof(*buffer), PVG_TYPE_BUFFER, buffer_destroy);
    if (buffer == NULL)
       return NULL;
-   buffer->heap = mtl_retain(h);
-   buffer->offset = offset_B;
+   buffer->owner = mtl_retain(h);
+   buffer->heap = h->slab ? h->slab->heap : h;
+   buffer->offset = h->offset + offset_B;
    buffer->length = size_B;
    return buffer;
 }
@@ -660,7 +819,8 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
       .id = texture->id,
       .kind = PVG_OBJECT_TEXTURE,
       .handle = h->handle,
-      .offset = offset,
+      /* In the buffer object: a piece's own offset in its slab too. */
+      .offset = h->offset + offset,
       .size = bytes,
       .data = (uintptr_t)(description + PVG_WIRE_HEAD_TEXTURE),
       .data_size = length - PVG_WIRE_HEAD_TEXTURE,
@@ -783,8 +943,9 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
       free(texture);
       return NULL;
    }
-   /* Like a view it is no resource: the heap is listed. */
-   texture->heap = mtl_retain(h);
+   /* Like a view it is no resource: the heap is listed. The heap kept is
+    * the one the buffer was made in, whose number is `h`'s. */
+   texture->heap = mtl_retain(b->owner);
    texture->linear = true;
    texture->render_id = texture->id;
    texture->base.destroy = texture_destroy;

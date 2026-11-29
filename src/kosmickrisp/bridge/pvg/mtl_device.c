@@ -494,6 +494,19 @@ say_stats(struct pvg_device *dev)
            dev->reach.kinds[MTL_REACH_MEMORY],
            dev->reach.kinds[MTL_REACH_ADDRESS], dev->reach.heaps,
            dev->reach.textures, dev->reach.always);
+   /* The slabs (mtl_heap.c): what small heaps cost together, and the heaps
+    * that have a buffer object of their own. */
+   fprintf(stderr,
+           "kk-pvg: stats: slabs: %s, %u made of %llu bytes, most %u at "
+           "once, most %llu bytes held, most %llu bytes in use, %u pieces, "
+           "alone %u too large and %u asked, now %u slabs with %llu bytes "
+           "in use\n",
+           dev->slabs_on ? "on" : "off", dev->slab.made,
+           (unsigned long long)PVG_SLAB_BYTES, dev->slab.most,
+           (unsigned long long)dev->slab.most_held,
+           (unsigned long long)dev->slab.most_used, dev->slab.pieces,
+           dev->slab.large, dev->slab.asked, dev->slab.now,
+           (unsigned long long)dev->slab.used);
 }
 
 static void
@@ -539,6 +552,7 @@ device_destroy(struct pvg_object *object)
    util_dynarray_foreach(&dev->depth_stencils, struct pvg_depth_stencil *, s)
       mtl_release(*s);
    util_dynarray_fini(&dev->depth_stencils);
+   util_dynarray_fini(&dev->slabs);
    util_dynarray_fini(&dev->heaps);
    util_dynarray_fini(&dev->textures);
    util_dynarray_fini(&dev->surface_views);
@@ -548,6 +562,7 @@ device_destroy(struct pvg_object *object)
       close(dev->last_fence);
    if (dev->fence_in >= 0)
       close(dev->fence_in);
+   simple_mtx_destroy(&dev->slab_lock);
    simple_mtx_destroy(&dev->submit_lock);
    simple_mtx_destroy(&dev->lock);
    /* Closing the file deletes the task and all it held. */
@@ -579,6 +594,8 @@ mtl_device_create(void)
    dev->fence_in = -1;
    simple_mtx_init(&dev->lock, mtx_plain);
    simple_mtx_init(&dev->submit_lock, mtx_plain);
+   simple_mtx_init(&dev->slab_lock, mtx_plain);
+   util_dynarray_init(&dev->slabs, NULL);
    util_dynarray_init(&dev->heaps, NULL);
    util_dynarray_init(&dev->textures, NULL);
    util_dynarray_init(&dev->surface_views, NULL);
@@ -609,6 +626,10 @@ mtl_device_create(void)
 
    /* KK_PVG_REACH=all: every segment names all the device has. So it does
     * when the task has more object numbers than a command buffer has bits. */
+   /* KK_PVG_SLAB=0: no heap is a piece of a slab. */
+   const char *slab = getenv("KK_PVG_SLAB");
+   dev->slabs_on = !(slab && strcmp(slab, "0") == 0);
+
    const char *reach = getenv("KK_PVG_REACH");
    dev->reach_all = (reach && strcmp(reach, "all") == 0) ||
                     dev->max_objects > 32 * MTL_REACH_WORDS;
@@ -633,7 +654,7 @@ mtl_device_create(void)
    dev->allocated += bo.size;
 
    /* The page that placing submits write. */
-   dev->scratch = mtl_new_heap(dev, PVG_WIRE_PAGE, 0);
+   dev->scratch = pvg_heap_new_alone(dev, PVG_WIRE_PAGE);
    if (dev->scratch == NULL)
       goto fail;
    uint64_t word;
