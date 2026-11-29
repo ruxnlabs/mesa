@@ -367,8 +367,7 @@ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
 
 #if KK_PVG
       /* What is copied points at something the source reaches. */
-      for (unsigned i = 0; i < MTL_REACH_WORDS; i++)
-         dst->reach[i] |= src->reach[i];
+      mtl_reach_add(dst->reach, src->reach);
 #endif
 
       if (dst_binding_layout->stride > 0 && src_binding_layout->stride > 0) {
@@ -463,8 +462,7 @@ kk_push_descriptor_set_update(struct kk_push_descriptor_set *push_set,
    }
 
 #if KK_PVG
-   for (unsigned i = 0; i < MTL_REACH_WORDS; i++)
-      push_set->reach[i] |= set.reach[i];
+   mtl_reach_add(push_set->reach, set.reach);
 #endif
 }
 
@@ -890,7 +888,6 @@ kk_push_descriptor_set_update_template(
    kk_descriptor_set_write_template(&tmp_set, template, data);
 
 #if KK_PVG
-   for (unsigned i = 0; i < MTL_REACH_WORDS; i++)
-      push_set->reach[i] |= tmp_set.reach[i];
+   mtl_reach_add(push_set->reach, tmp_set.reach);
 #endif
 }

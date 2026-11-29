@@ -55,7 +55,7 @@ struct kk_descriptor_set {
     * each heap's or texture's number (mtl_command_buffer.h). Bits are added
     * as it is written and never taken away while the set lives, so it may
     * say more than the set holds. */
-   uint32_t reach[MTL_REACH_WORDS];
+   uint32_t reach[MTL_REACH_SIZE];
    /* A binding of it may be written after the set is bound: a command
     * buffer that draws with it names everything. */
    bool reach_whole;
@@ -81,7 +81,7 @@ struct kk_push_descriptor_set {
    struct kk_descriptor_set_layout *layout;
 #if KK_PVG
    /* As kk_descriptor_set's: all that was pushed since it was made. */
-   uint32_t reach[MTL_REACH_WORDS];
+   uint32_t reach[MTL_REACH_SIZE];
 #endif
 };
 

@@ -33,14 +33,17 @@ void mtl_command_buffer_pop_debug_group(mtl_command_buffer *command_buffer);
  *
  * A shader reaches a buffer by its address and a texture by its resource id,
  * and the device runs a submit only with what it names. So the driver says
- * what each command buffer can reach: a set of object numbers, 1024 bits,
- * that a descriptor set gathers as it is written (mtl_reach_buffer,
- * mtl_reach_texture) and a draw or a dispatch hands on, and single buffers
- * and addresses beside it. A command buffer that uses a way to memory the
+ * what each command buffer can reach: a set of object numbers, a bit for
+ * each of the 16384 a task has, that a descriptor set gathers as it is
+ * written (mtl_reach_buffer, mtl_reach_texture) and a draw or a dispatch
+ * hands on, and single buffers and addresses beside it. A set's bits are
+ * few, so behind its MTL_REACH_WORDS words it keeps a bit for each word
+ * that is not zero, and a draw looks at those words only. A command buffer that uses a way to memory the
  * driver does not follow is given all the device has, as every command
  * buffer was before, and is counted by kind for KK_PVG_STATS.
  * KK_PVG_REACH=all gives every command buffer everything. */
-#define MTL_REACH_WORDS 32
+#define MTL_REACH_WORDS 512
+#define MTL_REACH_SIZE  (MTL_REACH_WORDS + MTL_REACH_WORDS / 32)
 
 enum mtl_reach_kind {
    MTL_REACH_KERNEL,   /* one of libkk's kernels, given addresses */
@@ -56,6 +59,22 @@ enum mtl_reach_kind {
 void mtl_reach_buffer(uint32_t *words, mtl_buffer *buffer);
 void mtl_reach_texture(uint32_t *words, mtl_texture *texture);
 
+/* Adds what one set reaches to another: MTL_REACH_SIZE words each. */
+static inline void
+mtl_reach_add(uint32_t *words, const uint32_t *more)
+{
+   for (unsigned s = 0; s < MTL_REACH_WORDS / 32; s++) {
+      uint32_t summary = more[MTL_REACH_WORDS + s];
+      words[MTL_REACH_WORDS + s] |= summary;
+      while (summary) {
+         unsigned i = s * 32 + (unsigned)__builtin_ctz(summary);
+         summary &= summary - 1;
+         words[i] |= more[i];
+      }
+   }
+}
+
+/* The command buffer reaches what a set does: MTL_REACH_SIZE words. */
 void mtl_command_buffer_reach(mtl_command_buffer *command_buffer,
                               const uint32_t *words);
 void mtl_command_buffer_reach_buffer(mtl_command_buffer *command_buffer,

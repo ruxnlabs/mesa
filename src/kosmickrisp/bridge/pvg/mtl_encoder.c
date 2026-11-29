@@ -1549,8 +1549,10 @@ mtl_render_set_stencil_store_action(mtl_render_encoder *encoder,
 static void
 reach_word(uint32_t *words, uint32_t id)
 {
-   if (id && id < 32 * MTL_REACH_WORDS)
+   if (id && id < 32 * MTL_REACH_WORDS) {
       words[id / 32] |= 1u << (id % 32);
+      words[MTL_REACH_WORDS + id / 1024] |= 1u << (id / 32 % 32);
+   }
 }
 
 void
@@ -1589,9 +1591,14 @@ mtl_command_buffer_reach(mtl_command_buffer *command_buffer,
    if (cmd == NULL || cmd->dev->reach_all)
       return;
    uint32_t fresh = 0;
-   for (unsigned i = 0; i < MTL_REACH_WORDS; i++) {
-      fresh |= words[i] & ~(cmd->reach[i] | cmd->reach_pass[i]);
-      cmd->reach_pass[i] |= words[i];
+   for (unsigned s = 0; s < MTL_REACH_WORDS / 32; s++) {
+      uint32_t summary = words[MTL_REACH_WORDS + s];
+      while (summary) {
+         unsigned i = s * 32 + (unsigned)__builtin_ctz(summary);
+         summary &= summary - 1;
+         fresh |= words[i] & ~(cmd->reach[i] | cmd->reach_pass[i]);
+         cmd->reach_pass[i] |= words[i];
+      }
    }
    if (fresh)
       cmd->reach_serial++;
