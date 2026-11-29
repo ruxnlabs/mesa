@@ -220,11 +220,26 @@ every_surface(void)
 /* Whether a shader of the command buffer reads the surface's texture: a
  * descriptor of a view of it was reached (mtl_reach_texture, which says a
  * linear texture by its heap). */
+/* Whether the command buffer names every texture: one that used a set whose
+ * descriptors may change after it is bound, which says nothing of what it
+ * holds. The other ways the driver does not follow (a kernel's addresses, a
+ * geometry or tessellation stage run as kernels, a predicate, a fill of
+ * memory) reach memory by its address, which is a heap's and never a
+ * texture's: they name every heap, and the textures their sets say. An X
+ * server draws its rectangles through a geometry stage, in every command
+ * buffer. KK_PVG_REACH=all names every texture as before. */
+static bool
+every_texture(const struct pvg_command_buffer *cmd)
+{
+   return cmd->dev->reach_all ||
+          (cmd->reach_whole & (1u << MTL_REACH_UPDATE_AFTER_BIND));
+}
+
 static bool
 surface_reached(const struct pvg_command_buffer *cmd,
                 const struct pvg_texture *texture)
 {
-   return cmd->dev->reach_all || cmd->reach_whole || every_surface() ||
+   return every_texture(cmd) || every_surface() ||
           reached(cmd, texture->id) ||
           (texture->heap && reached(cmd, texture->heap->id));
 }
@@ -273,7 +288,7 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
          }
          continue;
       }
-      if (!all && !reached(cmd, (*texture)->id))
+      if (!every_texture(cmd) && !reached(cmd, (*texture)->id))
          continue;
       pvg_command_buffer_use(cmd, (*texture)->id, false);
       if (n < most)
@@ -285,8 +300,9 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
    /* What a list near the device's number is made of, said once. */
    if (n + surfaces > dev->max_resources * 3 / 4)
       pvg_warn_once("a segment names %u heaps, %u textures and %u surfaces' "
-                    "textures, of %u heaps and %u textures the device has",
-                    heaps, n - heaps, surfaces,
+                    "textures (everything for kinds %#x), of %u heaps and %u "
+                    "textures the device has",
+                    heaps, n - heaps, surfaces, cmd->reach_whole,
                     (uint32_t)util_dynarray_num_elements(&dev->heaps,
                                                          struct pvg_heap *),
                     (uint32_t)util_dynarray_num_elements(
