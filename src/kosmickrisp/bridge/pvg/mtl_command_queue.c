@@ -660,10 +660,15 @@ mtl_command_queue_commit(mtl_command_queue *queue,
                timed = true;
             }
          }
+         /* The list is made and handed to the kernel with no object
+          * destroyed in between: list_resources leaves out what was let go
+          * before, and what is let go after is the kernel's to hold. */
+         simple_mtx_lock(&dev->submit_lock);
          uint32_t resources =
             list_resources(dev, cmd, s, n, list, dev->max_resources, seen);
          pvg_stats_submit(dev, resources);
          if (resources > dev->max_resources) {
+            simple_mtx_unlock(&dev->submit_lock);
             /* A short list would leave out what a segment names: the rest
              * of the command buffer is not sent. */
             pvg_warn_once("a submit names %u resources, and the device takes "
@@ -683,8 +688,11 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          uint64_t stamp = 0;
          int ret =
             pvg_device_submit(dev, list, resources, segments, n, &stamp);
+         simple_mtx_unlock(&dev->submit_lock);
          s += n;
          if (ret) {
+            pvg_warn_once("a submit of %u resources was refused: %s",
+                          resources, strerror(-ret));
             p->failed = true;
             p->message = ret == -EIO ? "the device refused a command buffer"
                                      : "the submit was refused";

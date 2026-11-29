@@ -102,6 +102,12 @@ struct pvg_device {
    uint64_t allocated; /* bytes of buffer objects made */
 
    simple_mtx_t lock;
+   /* Held from the making of a submit's list until the kernel has taken the
+    * submit, and while an object is destroyed. Without it another thread
+    * may destroy an object between the two, and the kernel refuses a list
+    * that names a number with no object: the device is lost. Taken before
+    * `lock`, never inside it. */
+   simple_mtx_t submit_lock;
    uint32_t *ids;    /* a bit for each object number in use */
    /* For each object number, how often it was let go: a command buffer
     * that named it before knows it is another object's now. */

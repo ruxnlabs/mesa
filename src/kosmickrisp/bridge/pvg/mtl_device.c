@@ -178,9 +178,13 @@ pvg_device_destroy_object(struct pvg_device *dev, uint32_t id)
    if (id == 0)
       return;
    struct drm_pvg_object_destroy destroy = {.id = id};
+   /* Not while a submit's list is on its way to the kernel: the list was
+    * made when the number still had its object. */
+   simple_mtx_lock(&dev->submit_lock);
    int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_DESTROY, &destroy);
    pvg_log("object %u destroyed: %d\n", id, ret);
    pvg_device_free_id(dev, id);
+   simple_mtx_unlock(&dev->submit_lock);
 }
 
 int
@@ -527,6 +531,7 @@ device_destroy(struct pvg_object *object)
       close(dev->last_fence);
    if (dev->fence_in >= 0)
       close(dev->fence_in);
+   simple_mtx_destroy(&dev->submit_lock);
    simple_mtx_destroy(&dev->lock);
    /* Closing the file deletes the task and all it held. */
    close(dev->fd);
@@ -556,6 +561,7 @@ mtl_device_create(void)
    dev->last_fence = -1;
    dev->fence_in = -1;
    simple_mtx_init(&dev->lock, mtx_plain);
+   simple_mtx_init(&dev->submit_lock, mtx_plain);
    util_dynarray_init(&dev->heaps, NULL);
    util_dynarray_init(&dev->textures, NULL);
    util_dynarray_init(&dev->depth_stencils, NULL);
