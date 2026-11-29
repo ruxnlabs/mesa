@@ -556,6 +556,19 @@ mtl_command_queue_remove_residency_set(mtl_command_queue *cmd_queue,
 {
 }
 
+/* Whether a submit that names more resources than the device takes is sent
+ * as several of fewer segments. KK_PVG_SPLIT=0 says no. */
+static bool
+split_submits(void)
+{
+   static int split = -1;
+   if (split < 0) {
+      const char *value = getenv("KK_PVG_SPLIT");
+      split = !(value && value[0] == '0');
+   }
+   return split;
+}
+
 /* The resources of a submit: what its segments name, each once, written
  * where one of them writes it. Views and states are never named. Returns
  * how many there are, which may be more than `most`: then the list is not
@@ -677,14 +690,28 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          simple_mtx_lock(&dev->submit_lock);
          uint32_t resources =
             list_resources(dev, cmd, s, n, list, dev->max_resources, seen);
+         /* More than the device takes in one submit: fewer segments name
+          * fewer, and what is left goes in the submits after. A desktop's X
+          * server names some hundreds in a frame of many windows.
+          * KK_PVG_SPLIT=0 leaves the submit whole, to be refused. */
+         while (resources > dev->max_resources && n > 1 && split_submits()) {
+            n /= 2;
+            resources =
+               list_resources(dev, cmd, s, n, list, dev->max_resources, seen);
+            timed = false;
+            util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
+               if (t->segments == s + n)
+                  timed = true;
+            }
+         }
          pvg_stats_submit(dev, resources);
          if (resources > dev->max_resources) {
             simple_mtx_unlock(&dev->submit_lock);
             /* A short list would leave out what a segment names: the rest
              * of the command buffer is not sent. */
-            pvg_warn_once("a submit names %u resources, and the device takes "
-                          "%u: it is not sent",
-                          resources, dev->max_resources);
+            pvg_warn_once("%u segments of a submit name %u resources, and "
+                          "the device takes %u: it is not sent",
+                          n, resources, dev->max_resources);
             p->failed = true;
             p->message = "a submit names more resources than the device takes";
             stopped = true;
