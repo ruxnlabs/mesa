@@ -149,6 +149,20 @@ write_sampled_image_view_desc(struct kk_descriptor_set *set,
    get_sampled_image_view_desc(
       descriptor_type, &info, dst, dst_size,
       descriptor_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
+
+#if KK_PVG
+   if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+       info.imageView != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(kk_image_view, view, info.imageView);
+      for (uint8_t plane = 0; plane < view->plane_count; plane++) {
+         mtl_reach_texture(
+            set->reach,
+            descriptor_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+               ? view->planes[plane].mtl_handle_input
+               : view->planes[plane].mtl_handle_sampled);
+      }
+   }
+#endif
 }
 
 static void
@@ -183,6 +197,13 @@ write_storage_image_view_desc(struct kk_descriptor_set *set,
    struct kk_descriptor_set_binding_layout *binding_layout =
       &set->layout->binding[binding];
    get_storage_image_view_desc(binding_layout, info, dst, dst_size);
+
+#if KK_PVG
+   if (info && info->imageView != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(kk_image_view, view, info->imageView);
+      mtl_reach_texture(set->reach, view->planes[0].mtl_handle_storage);
+   }
+#endif
 }
 
 static void
@@ -201,6 +222,11 @@ write_buffer_desc(struct kk_descriptor_set *set,
       .size = addr_range.range,
    };
    write_desc(set, binding, elem, &desc, sizeof(desc));
+
+#if KK_PVG
+   if (buffer != NULL)
+      mtl_reach_buffer(set->reach, buffer->metal.handle);
+#endif
 }
 
 static void
@@ -222,6 +248,11 @@ write_dynamic_buffer_desc(struct kk_descriptor_set *set,
       .base_addr = addr_range.addr,
       .size = addr_range.range,
    };
+
+#if KK_PVG
+   if (buffer != NULL)
+      mtl_reach_buffer(set->reach, buffer->metal.handle);
+#endif
 }
 
 static void
@@ -237,6 +268,9 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
       assert(view->texel_buffer_gpu_id);
 
       desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
+#if KK_PVG
+      mtl_reach_texture(set->reach, view->mtl_texel_buffer_handle);
+#endif
    }
    write_desc(set, binding, elem, &desc, sizeof(desc));
 }
@@ -331,6 +365,12 @@ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
       const struct kk_descriptor_set_binding_layout *dst_binding_layout =
          &dst->layout->binding[copy->dstBinding];
 
+#if KK_PVG
+      /* What is copied points at something the source reaches. */
+      for (unsigned i = 0; i < MTL_REACH_WORDS; i++)
+         dst->reach[i] |= src->reach[i];
+#endif
+
       if (dst_binding_layout->stride > 0 && src_binding_layout->stride > 0) {
          for (uint32_t j = 0; j < copy->descriptorCount; j++) {
             ASSERTED uint32_t dst_max_size, src_max_size;
@@ -421,6 +461,11 @@ kk_push_descriptor_set_update(struct kk_push_descriptor_set *push_set,
          break;
       }
    }
+
+#if KK_PVG
+   for (unsigned i = 0; i < MTL_REACH_WORDS; i++)
+      push_set->reach[i] |= set.reach[i];
+#endif
 }
 
 static void kk_descriptor_pool_free(struct kk_descriptor_pool *pool,
@@ -614,6 +659,16 @@ kk_descriptor_set_create(struct kk_device *dev, struct kk_descriptor_pool *pool,
 
    vk_descriptor_set_layout_ref(&layout->vk);
    set->layout = layout;
+
+#if KK_PVG
+   /* A shader reads the set itself by its address, in the pool's memory. */
+   if (set->size > 0)
+      mtl_reach_buffer(set->reach, pool->bo->map);
+   for (uint32_t b = 0; b < layout->binding_count; b++) {
+      if (layout->binding[b].flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT)
+         set->reach_whole = true;
+   }
+#endif
 
    for (uint32_t b = 0; b < layout->binding_count; b++) {
       if (layout->binding[b].type != VK_DESCRIPTOR_TYPE_SAMPLER &&
@@ -833,4 +888,9 @@ kk_push_descriptor_set_update_template(
       .mapped_ptr = push_set->data,
    };
    kk_descriptor_set_write_template(&tmp_set, template, data);
+
+#if KK_PVG
+   for (unsigned i = 0; i < MTL_REACH_WORDS; i++)
+      push_set->reach[i] |= tmp_set.reach[i];
+#endif
 }

@@ -13,6 +13,8 @@
 #include "kk_descriptor_types.h"
 #include "kk_device.h"
 
+#include "kosmickrisp/bridge/mtl_command_buffer.h"
+
 #include "vk_descriptor_update_template.h"
 #include "vk_object.h"
 
@@ -48,6 +50,17 @@ struct kk_descriptor_set {
    uint64_t addr;
    uint32_t size;
 
+#if KK_PVG
+   /* What its descriptors, and the set's own memory, point at: a bit for
+    * each heap's or texture's number (mtl_command_buffer.h). Bits are added
+    * as it is written and never taken away while the set lives, so it may
+    * say more than the set holds. */
+   uint32_t reach[MTL_REACH_WORDS];
+   /* A binding of it may be written after the set is bound: a command
+    * buffer that draws with it names everything. */
+   bool reach_whole;
+#endif
+
    struct kk_buffer_address dynamic_buffers[];
 };
 
@@ -66,6 +79,10 @@ kk_descriptor_set_addr(const struct kk_descriptor_set *set)
 struct kk_push_descriptor_set {
    uint8_t data[KK_PUSH_DESCRIPTOR_SET_SIZE];
    struct kk_descriptor_set_layout *layout;
+#if KK_PVG
+   /* As kk_descriptor_set's: all that was pushed since it was made. */
+   uint32_t reach[MTL_REACH_WORDS];
+#endif
 };
 
 void kk_push_descriptor_set_update(struct kk_push_descriptor_set *push_set,

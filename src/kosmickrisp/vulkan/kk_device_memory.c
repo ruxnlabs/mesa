@@ -509,6 +509,10 @@ kk_GetDeviceMemoryOpaqueCaptureAddress(
 {
    VK_FROM_HANDLE(kk_device_memory, mem, pInfo->memory);
 
+#if KK_PVG
+   mtl_buffer_reached_always(mem->bo->map);
+#endif
+
    return mem->bo->gpu;
 }
 

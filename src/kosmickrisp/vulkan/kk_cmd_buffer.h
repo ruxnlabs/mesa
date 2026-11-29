@@ -15,6 +15,7 @@
 #include "kk_nir_lower_vbo.h"
 #include "kk_shader.h"
 
+#include "kosmickrisp/bridge/mtl_command_buffer.h"
 #include "kosmickrisp/bridge/mtl_types.h"
 
 #include "kosmickrisp/libkk/kk_query.h"
@@ -273,6 +274,9 @@ struct kk_cmd_buffer {
 
    /* Does the command buffer use the geometry heap? */
    bool uses_heap;
+   /* The next of libkk's kernels reaches only what was said to be reached
+    * (kk_cmd_reach_write); any other names all the device has. */
+   bool reach_kernel_covered;
    /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
     * enqueueing in the trampolines since they can never be replayed. */
    bool one_time_submit;
@@ -430,5 +434,62 @@ void kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
 void kk_cmd_write(struct kk_cmd_buffer *cmd, struct libkk_imm_write write);
 
 void kk_cmd_buffer_set_label(struct kk_cmd_buffer *cb, const char *label);
+
+/* What the command buffer's shaders reach, for the pvg bridge
+ * (mtl_command_buffer.h). Other bridges keep a residency set of the whole
+ * device and need none of it. */
+static inline void
+kk_cmd_reach_buffer(struct kk_cmd_buffer *cmd, mtl_buffer *buffer)
+{
+#if KK_PVG
+   mtl_command_buffer_reach_buffer(cmd->metal.cmd_buf, buffer);
+#endif
+}
+
+static inline void
+kk_cmd_reach_address(struct kk_cmd_buffer *cmd, uint64_t address)
+{
+#if KK_PVG
+   mtl_command_buffer_reach_address(cmd->metal.cmd_buf, address);
+#endif
+}
+
+static inline void
+kk_cmd_reach_all(struct kk_cmd_buffer *cmd, enum mtl_reach_kind kind)
+{
+#if KK_PVG
+   mtl_command_buffer_reach_all(cmd->metal.cmd_buf, kind);
+#endif
+}
+
+/* What the sets bound and pushed for a draw or a dispatch point at. */
+static inline void
+kk_cmd_reach_descriptors(struct kk_cmd_buffer *cmd,
+                         const struct kk_descriptor_state *desc)
+{
+#if KK_PVG
+   for (unsigned s = 0; s < KK_MAX_SETS; s++) {
+      if (desc->sets[s] != NULL) {
+         mtl_command_buffer_reach(cmd->metal.cmd_buf, desc->sets[s]->reach);
+         if (desc->sets[s]->reach_whole)
+            kk_cmd_reach_all(cmd, MTL_REACH_UPDATE_AFTER_BIND);
+      } else if (desc->push[s] != NULL) {
+         mtl_command_buffer_reach(cmd->metal.cmd_buf, desc->push[s]->reach);
+      }
+   }
+#endif
+}
+
+/* A write of one word by libkk's kernel, the one kernel whose way to memory
+ * is followed: the word's heap is reached, and kk_dispatch_precomp is told
+ * that the next kernel is covered. */
+static inline void
+kk_cmd_reach_write(struct kk_cmd_buffer *cmd, uint64_t address)
+{
+#if KK_PVG
+   kk_cmd_reach_address(cmd, address);
+   cmd->reach_kernel_covered = true;
+#endif
+}
 
 #endif

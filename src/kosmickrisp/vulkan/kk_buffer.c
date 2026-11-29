@@ -12,6 +12,7 @@
 #include "kk_physical_device.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#include "kosmickrisp/bridge/mtl_command_buffer.h"
 
 static uint64_t
 kk_get_buffer_alignment(const struct kk_physical_device *pdev, uint64_t size,
@@ -213,6 +214,11 @@ kk_GetBufferDeviceAddress(UNUSED VkDevice device,
 {
    VK_FROM_HANDLE(kk_buffer, buffer, pInfo->buffer);
 
+#if KK_PVG
+   /* The program may hand the address to a shader with no descriptor. */
+   mtl_buffer_reached_always(buffer->metal.handle);
+#endif
+
    return vk_buffer_address(&buffer->vk, 0);
 }
 
@@ -221,6 +227,11 @@ kk_GetBufferOpaqueCaptureAddress(UNUSED VkDevice device,
                                  const VkBufferDeviceAddressInfo *pInfo)
 {
    VK_FROM_HANDLE(kk_buffer, buffer, pInfo->buffer);
+
+#if KK_PVG
+   /* The program may hand the address to a shader with no descriptor. */
+   mtl_buffer_reached_always(buffer->metal.handle);
+#endif
 
    return vk_buffer_address(&buffer->vk, 0);
 }

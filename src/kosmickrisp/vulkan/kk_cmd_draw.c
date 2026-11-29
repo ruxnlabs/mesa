@@ -738,6 +738,8 @@ kk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
       vb_range->addr = range.address;
       vb_range->range = range.size;
       cmd->state.gfx.dirty |= KK_DIRTY_VB;
+      /* A vertex shader reads its attributes by address. */
+      kk_cmd_reach_address(cmd, range.address);
    }
 }
 
@@ -2364,6 +2366,20 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
    kk_flush_gfx_state(cmd);
+
+   /* What the draw's shaders reach: the sets, and with the stages that run
+    * as kernels over the geometry heap, or with a predicate, everything.
+    * The root table, what is pushed and the draw's own data lie in the
+    * command buffer's memory (kk_pool_alloc); the vertex buffers were
+    * reached when they were bound, and the index and the indirect buffer
+    * are the bridge's to follow. */
+   kk_cmd_reach_descriptors(cmd, &cmd->state.gfx.descriptors);
+   if (cmd->state.shaders[MESA_SHADER_TESS_CTRL] ||
+       cmd->state.shaders[MESA_SHADER_TESS_EVAL] ||
+       cmd->state.shaders[MESA_SHADER_GEOMETRY])
+      kk_cmd_reach_all(cmd, MTL_REACH_STAGES);
+   if (data->predicate_count > 0)
+      kk_cmd_reach_all(cmd, MTL_REACH_PREDICATE);
 
    data->restart = dyn->ia.primitive_restart_enable;
    data->restart_index = dyn->ia.primitive_restart_index;

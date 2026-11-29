@@ -359,6 +359,7 @@ flush_post_render_writes(struct kk_cmd_buffer *cmd)
       return;
 
    util_dynarray_foreach(&cmd->post_render_writes, struct libkk_imm_write, w) {
+      kk_cmd_reach_write(cmd, (uint64_t)w->address);
       libkk_write_u32(cmd, kk_grid_1d(1), true, (uint64_t)w->address, w->value);
    }
 
@@ -696,6 +697,7 @@ kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B, uint32_t alignment_B)
          return (struct kk_ptr){0};
       }
       util_dynarray_append(&cmd->large_bos, buffer);
+      kk_cmd_reach_buffer(cmd, buffer->map);
 
       return (struct kk_ptr){
          .gpu = buffer->gpu,
@@ -714,6 +716,7 @@ kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B, uint32_t alignment_B)
    assert(offset <= KK_CMD_BO_SIZE);
    if (uploader->bo != NULL && size_B <= KK_CMD_BO_SIZE - offset) {
       uploader->offset = offset + size_B;
+      kk_cmd_reach_buffer(cmd, uploader->bo->map);
 
       return (struct kk_ptr){
          .gpu = uploader->bo->gpu + offset,
@@ -741,6 +744,7 @@ kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B, uint32_t alignment_B)
       uploader->bo = bo->bo;
       uploader->offset = size_B;
    }
+   kk_cmd_reach_buffer(cmd, bo->bo->map);
 
    return (struct kk_ptr){
       .gpu = bo->bo->gpu,
@@ -824,6 +828,12 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
    mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
                                     MTL_STAGE_DISPATCH);
 
+   /* A kernel is given addresses in its data, of memory that no descriptor
+    * names. */
+   if (!cmd->reach_kernel_covered)
+      kk_cmd_reach_all(cmd, MTL_REACH_KERNEL);
+   cmd->reach_kernel_covered = false;
+
    struct kk_ptr data_gpu = kk_pool_upload(cmd, data, data_size, 8u);
    if (unlikely(!data_gpu.gpu))
       return;
@@ -853,10 +863,12 @@ void
 kk_cmd_write(struct kk_cmd_buffer *cmd, struct libkk_imm_write write)
 {
    /* If we are mid render, queue the write for when we are done */
-   if (cmd->metal.render)
+   if (cmd->metal.render) {
       util_dynarray_append(&cmd->post_render_writes, write);
-   else
+   } else {
+      kk_cmd_reach_write(cmd, (uint64_t)write.address);
       libkk_write_u32(cmd, kk_grid_1d(1), true, write.address, write.value);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -896,6 +908,8 @@ kk_CmdBeginConditionalRendering2EXT(
    cmd->state.cond_render.inverted = pConditionalRenderingBegin->flags &
                                      VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
    cmd->state.cond_render.enabled = true;
+   /* The word at the address is read by kernels and by draws. */
+   kk_cmd_reach_all(cmd, MTL_REACH_PREDICATE);
 }
 
 VKAPI_ATTR void VKAPI_CALL

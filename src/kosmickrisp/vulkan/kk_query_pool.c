@@ -370,6 +370,7 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
 
    if (pdev->settings.gpu_capture_enabled) {
       /* There is no counter heap because we are capturing. */
+      kk_cmd_reach_write(cmd, kk_query_report_addr(dev, pool, query));
       libkk_write_u32(cmd, kk_grid_1d(1), true,
                       kk_query_report_addr(dev, pool, query),
                       0u);
@@ -413,6 +414,7 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
        * in the encoder to trigger it.  Rewrite the low half of the sentinel the
        * report already holds, which leaves the query unavailable until the
        * resolve lands. */
+      kk_cmd_reach_write(cmd, kk_query_report_addr(dev, pool, query));
       libkk_write_u32(cmd, kk_grid_1d(1), true,
                       kk_query_report_addr(dev, pool, query),
                       (uint32_t)LIBKK_QUERY_UNAVAILABLE);

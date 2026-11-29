@@ -209,6 +209,8 @@ kk_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    struct kk_meta_save save;
+   /* The kernel is given the address with no descriptor. */
+   kk_cmd_reach_all(cmd, MTL_REACH_MEMORY);
    kk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE,
                  "meta:vkCmdFillMemoryKHR");
    vk_meta_fill_memory(&cmd->vk, &dev->meta, dstRange, dstFlags, data);
@@ -225,6 +227,7 @@ kk_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer,
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    struct kk_meta_save save;
+   kk_cmd_reach_all(cmd, MTL_REACH_MEMORY);
    kk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE,
                  "meta:vkCmdUpdateMemoryKHR");
    vk_meta_update_memory(&cmd->vk, &dev->meta, pDstRange, dstFlags, dataSize,

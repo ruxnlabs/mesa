@@ -607,9 +607,11 @@ mtl_device_create(void)
        dev->max_buffers < 2 || dev->task_bytes == 0)
       goto fail;
 
-   /* Until the driver says what its command buffers reach, every segment
-    * names all the device has. */
-   dev->reach_all = true;
+   /* KK_PVG_REACH=all: every segment names all the device has. So it does
+    * when the task has more object numbers than a command buffer has bits. */
+   const char *reach = getenv("KK_PVG_REACH");
+   dev->reach_all = (reach && strcmp(reach, "all") == 0) ||
+                    dev->max_objects > 32 * MTL_REACH_WORDS;
 
    dev->ids = calloc(DIV_ROUND_UP(dev->max_objects, 32), sizeof(uint32_t));
    dev->id_gen = calloc(dev->max_objects, sizeof(uint32_t));
