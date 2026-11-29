@@ -187,6 +187,32 @@ reached(const struct pvg_command_buffer *cmd, uint32_t id)
           (cmd->reach[id / 32] & (1u << (id % 32)));
 }
 
+/* Whether a segment names every surface's texture and every view of one,
+ * as it did before a shader's reach was kept for them too:
+ * KK_PVG_SURFACES=all. */
+static bool
+every_surface(void)
+{
+   static int every = -1;
+   if (every < 0) {
+      const char *value = getenv("KK_PVG_SURFACES");
+      every = value && strcmp(value, "all") == 0;
+   }
+   return every;
+}
+
+/* Whether a shader of the command buffer reads the surface's texture: a
+ * descriptor of a view of it was reached (mtl_reach_texture, which says a
+ * linear texture by its heap). */
+static bool
+surface_reached(const struct pvg_command_buffer *cmd,
+                const struct pvg_texture *texture)
+{
+   return cmd->dev->reach_all || cmd->reach_whole || every_surface() ||
+          reached(cmd, texture->id) ||
+          (texture->heap && reached(cmd, texture->heap->id));
+}
+
 /* What a shader of the command buffer may reach by number: the heaps and
  * textures its reach has a bit for, and the heaps an address was handed out
  * of; or, for a command buffer that used a way to memory the driver does
@@ -195,18 +221,20 @@ reached(const struct pvg_command_buffer *cmd, uint32_t id)
  * named, so a bit left from an object that is gone names nothing, and one
  * whose number another object took names that one, which does no harm.
  *
- * Each is named by the segment and so in its submit's list. Every surface's
- * texture is listed too, since every render segment names every view of
- * one (use_surface_views), but stays out of useResource: it has no resource
- * id. False when there are more than a submit can name: the command buffer
- * is then failed. */
+ * Each is named by the segment and so in its submit's list. A surface's
+ * texture that a shader reads is listed too, since the segment names the
+ * views of it (use_surface_views), but stays out of useResource: it has no
+ * resource id. One that is drawn into or copied is named by its pass or
+ * blit. An X server makes every pixmap a surface, some hundreds under a
+ * desktop, which is more than a submit takes. False when there are more
+ * than a submit can name: the command buffer is then failed. */
 static bool
 reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
           uint32_t *count)
 {
    struct pvg_device *dev = cmd->dev;
    bool all = dev->reach_all || cmd->reach_whole;
-   uint32_t n = 0;
+   uint32_t n = 0, heaps = 0, surfaces = 0;
    simple_mtx_lock(&dev->lock);
    util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
       if (*heap == dev->scratch)
@@ -216,13 +244,17 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
       if (n < most)
          ids[n] = (*heap)->id;
       n++;
+      heaps++;
       pvg_command_buffer_use(cmd, (*heap)->id, true);
    }
    util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
       /* A surface's texture is an attachment, or a blit's, or read through
        * a view. */
       if ((*texture)->surface) {
-         pvg_command_buffer_use(cmd, (*texture)->id, false);
+         if (surface_reached(cmd, *texture)) {
+            pvg_command_buffer_use(cmd, (*texture)->id, false);
+            surfaces++;
+         }
          continue;
       }
       if (!all && !reached(cmd, (*texture)->id))
@@ -234,6 +266,15 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
    }
    simple_mtx_unlock(&dev->lock);
    *count = MIN2(n, most);
+   /* What a list near the device's number is made of, said once. */
+   if (n + surfaces > dev->max_resources * 3 / 4)
+      pvg_warn_once("a segment names %u heaps, %u textures and %u surfaces' "
+                    "textures, of %u heaps and %u textures the device has",
+                    heaps, n - heaps, surfaces,
+                    (uint32_t)util_dynarray_num_elements(&dev->heaps,
+                                                         struct pvg_heap *),
+                    (uint32_t)util_dynarray_num_elements(
+                       &dev->textures, struct pvg_texture *));
    /* The submit's list, with the surfaces, is held to the device's number
     * at the commit. */
    if (n > most) {
@@ -296,6 +337,10 @@ use_surface_views(struct pvg_command_buffer *cmd,
                          view) {
       struct pvg_heap *surface = surface_of((*view)->texture);
       bool drawn = false;
+      /* A view no shader of the command buffer reads has no texture in the
+       * submit's list. */
+      if (!surface_reached(cmd, (*view)->texture))
+         continue;
       for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS && !drawn; i++)
          drawn = surface_of(pass->attachments[i].texture) == surface ||
                  surface_of(pass->attachments[i].resolve) == surface;
