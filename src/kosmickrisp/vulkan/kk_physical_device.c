@@ -296,7 +296,7 @@ kk_get_device_features(
       .shaderUniformBufferArrayDynamicIndexing = true,
       .tessellationShader = true,
       .textureCompressionASTC_LDR = !KK_PVG,
-      .textureCompressionBC = !KK_PVG && info->supports_bc_texture_compression,
+      .textureCompressionBC = info->supports_bc_texture_compression,
       .textureCompressionETC2 = !KK_PVG,
       .vertexPipelineStoresAndAtomics = true,
 

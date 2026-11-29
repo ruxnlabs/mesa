@@ -654,6 +654,10 @@ mtl_device_create(void)
    const char *slab = getenv("KK_PVG_SLAB");
    dev->slabs_on = !(slab && strcmp(slab, "0") == 0);
 
+   /* KK_PVG_BC=0: no BC format, as before. */
+   const char *bc = getenv("KK_PVG_BC");
+   dev->bc_on = !(bc && strcmp(bc, "0") == 0);
+
    const char *reach = getenv("KK_PVG_REACH");
    dev->reach_all = (reach && strcmp(reach, "all") == 0) ||
                     dev->max_objects > 32 * MTL_REACH_WORDS;
@@ -791,8 +795,11 @@ mtl_device_max_argument_buffer_sampler_count(mtl_device *dev)
 bool
 mtl_device_supports_bc_texture_compression(mtl_device *dev)
 {
-   /* The library writes no compressed texture yet. */
-   return false;
+   /* Metal on a Mac has every BC format, and the wire carries a compressed
+    * texture as kind 2 with its block in the description (mtl_heap.c).
+    * KK_PVG_BC=0: none is offered. */
+   struct pvg_device *pdev = dev;
+   return pdev->bc_on;
 }
 
 bool

@@ -125,9 +125,11 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
     * does not make yet. Programs then take the staging path. */
    if (tiling == VK_IMAGE_TILING_LINEAR)
       return 0;
-   /* Nor does it write a compressed texture. Mesa's state tracker then
-    * decompresses on the CPU. */
-   if (vk_format_is_compressed(vk_format))
+   /* Of the compressed formats it writes the BC ones (KK_PVG_BC=0: none).
+    * For the others Mesa's state tracker decompresses on the CPU. */
+   if (vk_format_is_compressed(vk_format) &&
+       !(vk_format_is_bc(vk_format) &&
+         pdev->info.supports_bc_texture_compression))
       return 0;
 #endif
 
@@ -382,6 +384,18 @@ kk_GetPhysicalDeviceImageFormatProperties2(
           (all_usage & ~(VkImageUsageFlags2KHR)KK_SURFACE_USAGE))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
+#endif
+
+#if KK_PVG
+   /* A view of a compressed image in another format is a second texture
+    * over the same memory (kk_image_view.c). The device keeps a texture's
+    * content on the host, so the two would not be one picture. And a
+    * compressed 3D texture was never sent. */
+   if (vk_format_is_compressed(pImageFormatInfo->format) &&
+       ((pImageFormatInfo->flags &
+         VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) ||
+        pImageFormatInfo->type == VK_IMAGE_TYPE_3D))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
 #endif
 
    /* Metal does not support depth/stencil textures that are not 2D (we make 1D

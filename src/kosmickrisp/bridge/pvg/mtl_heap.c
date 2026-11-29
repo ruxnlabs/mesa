@@ -559,6 +559,58 @@ mtl_get_contents(mtl_buffer *buffer)
 
 /* Textures */
 
+/*
+ * What a texture's memory is counted in: a pixel, or for a compressed
+ * format its block, 4 by 4 pixels in 8 or 16 bytes for every BC format.
+ */
+struct pvg_texel {
+   uint32_t width, height, bytes;
+};
+
+static struct pvg_texel
+texel_of(enum pipe_format format)
+{
+   return (struct pvg_texel){
+      .width = util_format_get_blockwidth(format),
+      .height = util_format_get_blockheight(format),
+      .bytes = util_format_get_blocksize(format),
+   };
+}
+
+static bool
+texel_is_block(struct pvg_texel texel)
+{
+   return texel.width != 1 || texel.height != 1;
+}
+
+/* The BC formats: S3TC (BC1 to BC3), RGTC (BC4, BC5) and BPTC (BC6H, BC7). */
+static bool
+format_is_bc(enum pipe_format format)
+{
+   enum util_format_layout layout = util_format_description(format)->layout;
+   return layout == UTIL_FORMAT_LAYOUT_S3TC ||
+          layout == UTIL_FORMAT_LAYOUT_RGTC ||
+          layout == UTIL_FORMAT_LAYOUT_BPTC;
+}
+
+static uint64_t
+texture_bytes(const struct pvg_wire_texture *desc, struct pvg_texel texel)
+{
+   if (texel_is_block(texel))
+      return pvg_wire_compressed_texture_bytes(desc, texel.width, texel.height,
+                                               texel.bytes);
+   return pvg_wire_texture_bytes(desc, texel.bytes);
+}
+
+static uint64_t
+texture_slice_bytes(const struct pvg_wire_texture *desc, struct pvg_texel texel)
+{
+   if (texel_is_block(texel))
+      return pvg_wire_compressed_texture_slice_bytes(desc, texel.width,
+                                                     texel.height, texel.bytes);
+   return pvg_wire_texture_slice_bytes(desc, texel.bytes);
+}
+
 static bool
 texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc)
 {
@@ -587,10 +639,17 @@ texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc
        layout->layers == 1 && layout->depth_px == 1) ||
       (layout->type == MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE &&
        layout->depth_px == 1);
+   /* A compressed texture is one of BC, in 2D or a 2D array: its
+    * description says its block, and its rows are rows of blocks. A 3D one
+    * was never sent, and the Vulkan side offers none. */
+   bool compressed = util_format_is_compressed(layout->format.pipe);
+   bool bc = format_is_bc(layout->format.pipe) && type &&
+             layout->type != MTL_TEXTURE_TYPE_3D &&
+             layout->sample_count_sa == 1;
    return ((type && layout->sample_count_sa == 1) ||
            (multisample && layout->sample_count_sa == 4 &&
             layout->levels == 1)) &&
-          !util_format_is_compressed(layout->format.pipe) &&
+          (!compressed || bc) &&
           util_format_get_num_planes(layout->format.pipe) == 1;
 }
 
@@ -601,14 +660,18 @@ texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc
  * though the texture's slices lie a slice apart.
  */
 static uint64_t
-texture_room(const struct pvg_wire_texture *desc, uint32_t bpp)
+texture_room(const struct pvg_wire_texture *desc, struct pvg_texel texel)
 {
-   uint64_t bytes = pvg_wire_texture_bytes(desc, bpp);
+   uint64_t bytes = texture_bytes(desc, texel);
    if (desc->array_length > 1)
       bytes = desc->array_length *
-              align64(pvg_wire_texture_slice_bytes(desc, bpp), PVG_WIRE_PAGE);
+              align64(texture_slice_bytes(desc, texel), PVG_WIRE_PAGE);
    return align64(MAX2(bytes, 1), PVG_WIRE_PAGE);
 }
+
+/* The planes of a Depth32Float_Stencil8: four bytes a pixel, and one. */
+static const struct pvg_texel depth_texel = {1, 1, 4};
+static const struct pvg_texel stencil_texel = {1, 1, 1};
 
 /*
  * Depth32Float_Stencil8 is a texture of two planes to the helper, which
@@ -644,9 +707,10 @@ mtl_heap_texture_size_and_align_with_descriptor(mtl_device *device,
    uint64_t bytes;
    if (texture_is_split(&desc)) {
       split_desc(&desc, &depth, &stencil);
-      bytes = texture_room(&depth, 4) + texture_room(&stencil, 1);
+      bytes = texture_room(&depth, depth_texel) +
+              texture_room(&stencil, stencil_texel);
    } else {
-      bytes = texture_room(&desc, util_format_get_blocksize(layout->format.pipe));
+      bytes = texture_room(&desc, texel_of(layout->format.pipe));
    }
    if (size_B)
       *size_B = bytes;
@@ -790,12 +854,12 @@ fail:
 /* A texture of kind 2 over the heap's memory from `offset` on. */
 static struct pvg_texture *
 new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
-            uint32_t bpp, uint64_t offset)
+            struct pvg_texel texel, uint64_t offset)
 {
    struct pvg_device *dev = h->dev;
    struct pvg_wire_texture desc = *wire_desc;
    uint8_t description[PVG_WIRE_MOST_DESCRIPTION];
-   uint64_t bytes = align64(pvg_wire_texture_bytes(&desc, bpp), PVG_WIRE_PAGE);
+   uint64_t bytes = align64(texture_bytes(&desc, texel), PVG_WIRE_PAGE);
    if (offset % PVG_WIRE_PAGE || offset + bytes > h->size)
       return NULL;
 
@@ -811,8 +875,13 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
       return NULL;
    }
    /* The kernel writes the head, the length and the page. */
-   size_t length = pvg_wire_texture(description, sizeof(description),
-                                    texture->id, &desc, 0, bpp);
+   size_t length =
+      texel_is_block(texel)
+         ? pvg_wire_compressed_texture(description, sizeof(description),
+                                       texture->id, &desc, 0, texel.width,
+                                       texel.height, texel.bytes)
+         : pvg_wire_texture(description, sizeof(description), texture->id,
+                            &desc, 0, texel.bytes);
    if (length <= PVG_WIRE_HEAD_TEXTURE)
       goto fail;
    struct drm_pvg_object_create create = {
@@ -869,14 +938,13 @@ mtl_new_texture_with_descriptor(mtl_heap *heap,
       return NULL;
    }
    if (!texture_is_split(&desc))
-      return new_texture(h, &desc, util_format_get_blocksize(layout->format.pipe),
-                         offset);
+      return new_texture(h, &desc, texel_of(layout->format.pipe), offset);
    split_desc(&desc, &depth, &stencil);
-   struct pvg_texture *texture = new_texture(h, &depth, 4, offset);
+   struct pvg_texture *texture = new_texture(h, &depth, depth_texel, offset);
    if (texture == NULL)
       return NULL;
-   texture->stencil =
-      new_texture(h, &stencil, 1, offset + texture_room(&depth, 4));
+   texture->stencil = new_texture(h, &stencil, stencil_texel,
+                                  offset + texture_room(&depth, depth_texel));
    if (texture->stencil == NULL) {
       mtl_release(texture);
       return NULL;
