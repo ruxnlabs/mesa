@@ -5,8 +5,8 @@
  * The scope: what the bridge says of itself, always, with no switch to set
  * and no program to start anew.
  *
- * Each device has a file, /dev/shm/kk-pvg-UID/PID.NAME (a further device of
- * one process PID.NAME.2 and so on), which it maps and writes in place:
+ * Each device has a file, /dev/shm/kk-pvg-UID/PID.NAME (a process's second
+ * device PID.NAME.2 and so on), which it maps and writes in place:
  * - a head: who and what build this is, and the device's limits;
  * - counters: how much of everything there is now, was at most, was ever;
  * - a count for each event's code;

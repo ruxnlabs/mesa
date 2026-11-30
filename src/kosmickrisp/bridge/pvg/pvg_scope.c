@@ -258,18 +258,23 @@ program_name(char name[32])
    name[n] = 0;
 }
 
-/* Makes and locks the device's file: PID.NAME, or PID.NAME.2 and so on when
- * that one is another device's that is there. One whose writer is gone, a
- * process of the same number before this one, is written anew. */
+/* Makes and locks the device's file: PID.NAME for the process's first
+ * device, PID.NAME.2 for its second and so on. A process never writes a
+ * name twice: a program that lost its device and made another keeps the
+ * file that says how. A file of that name whose writer is gone, a process
+ * of the same number before this one, is written anew; one whose writer is
+ * there, a process of the same number in another namespace, is left alone
+ * and the next name taken. */
 static int
-open_file(int folder, const char *name)
+open_file(int folder, const char *name, char file[80])
 {
-   for (unsigned n = 1; n <= 8; n++) {
-      char file[80];
+   static unsigned made;
+   for (unsigned tries = 0; tries < 8; tries++) {
+      unsigned n = p_atomic_inc_return(&made);
       if (n == 1)
-         snprintf(file, sizeof(file), "%u.%s", (unsigned)getpid(), name);
+         snprintf(file, 80, "%u.%s", (unsigned)getpid(), name);
       else
-         snprintf(file, sizeof(file), "%u.%s.%u", (unsigned)getpid(), name, n);
+         snprintf(file, 80, "%u.%s.%u", (unsigned)getpid(), name, n);
       int fd = openat(folder, file,
                       O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
                       0600);
@@ -306,12 +311,13 @@ make_file(struct pvg_device *dev)
       return false;
    clean_folder(folder);
 
-   char name[32];
+   char name[32], file_name[80];
    program_name(name);
-   int fd = open_file(folder, name);
-   close(folder);
-   if (fd < 0)
+   int fd = open_file(folder, name, file_name);
+   if (fd < 0) {
+      close(folder);
       return false;
+   }
 
    size_t dict_bytes = write_dictionary(NULL, 0) + 1;
    uint32_t rings_offset = sizeof(struct pvg_scope_head);
@@ -327,17 +333,17 @@ make_file(struct pvg_device *dev)
 
    /* All of the file's memory is taken now: a page of /dev/shm that is not
     * to be had when it is first written would end the program. */
-   if (ftruncate(fd, 0) || ftruncate(fd, bytes) ||
-       posix_fallocate(fd, 0, bytes)) {
-      close(fd);
-      return false;
-   }
-   uint8_t *file =
-      mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   uint8_t *file = MAP_FAILED;
+   if (ftruncate(fd, 0) == 0 && ftruncate(fd, bytes) == 0 &&
+       posix_fallocate(fd, 0, bytes) == 0)
+      file = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
    if (file == MAP_FAILED) {
+      unlinkat(folder, file_name, 0);
+      close(folder);
       close(fd);
       return false;
    }
+   close(folder);
 
    struct pvg_scope_head *head = (struct pvg_scope_head *)file;
    head->version = PVG_SCOPE_VERSION;
