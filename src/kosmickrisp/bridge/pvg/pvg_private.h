@@ -140,6 +140,10 @@ pvg_fair_unlock(struct pvg_fair_lock *fair)
    mtx_unlock(&fair->lock);
 }
 
+/* The most segments of one submit the bridge has room for, whatever the
+ * kernel driver takes. */
+#define PVG_MOST_SEGMENTS 128
+
 struct pvg_device {
    struct pvg_object base;
    int fd;

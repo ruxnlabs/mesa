@@ -391,7 +391,7 @@ pvg_device_submit(struct pvg_device *dev,
                   uint32_t resource_count, const struct pvg_segment *segments,
                   uint32_t segment_count, uint64_t *stamp)
 {
-   struct drm_pvg_command_buffer buffers[16];
+   struct drm_pvg_command_buffer buffers[PVG_MOST_SEGMENTS];
    if (segment_count > ARRAY_SIZE(buffers) || segment_count > dev->max_buffers ||
        resource_count > dev->max_resources)
       return -E2BIG;

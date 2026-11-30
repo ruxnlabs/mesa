@@ -8,8 +8,9 @@
  * The queue is the task's ring. A command buffer is a list of segments in
  * memory of its own, which a commit copies into buffer objects of the
  * device's pool (pvg_render.h); the commit is ring command 67 with what the
- * segments name in the resource list, at most 16 segments a submit, so a
- * longer one goes as several submits in order. On version 1 of the
+ * segments name in the resource list, as many segments a submit as the
+ * kernel driver takes (segments_per_submit), so a longer one goes as
+ * several submits in order. On version 1 of the
  * interface a submit returns when the GPU is done, and the feedback handlers
  * are called then. The events a queue signals and waits for are a timeline
  * in the guest, since the host has no shared events to offer.
@@ -488,11 +489,22 @@ pvg_name_once(void)
    return once;
 }
 
-/* The most segments a submit has. */
+/* The most segments a submit has: what the kernel driver says it takes,
+ * 16 for long and 90 since it counts the ring's room, and no more than the
+ * bridge's own arrays hold. Each submit carries the whole list and is
+ * waited for by the next, and a segment that names every texture names
+ * them again in each submit, so a command buffer of some hundred segments
+ * is better off in few. KK_PVG_SEGMENTS=N holds it to N, 16 as before. */
 static uint32_t
 segments_per_submit(const struct pvg_device *dev)
 {
-   return MAX2(MIN2(dev->max_buffers, 16), 1);
+   static int asked = -1;
+   if (asked < 0) {
+      const char *value = getenv("KK_PVG_SEGMENTS");
+      long n = value ? strtol(value, NULL, 10) : 0;
+      asked = n >= 1 && n <= PVG_MOST_SEGMENTS ? n : PVG_MOST_SEGMENTS;
+   }
+   return MAX2(MIN2(dev->max_buffers, (uint32_t)asked), 1);
 }
 
 /* The segments of the submit that begins at segment `s`, of at most
@@ -1357,7 +1369,7 @@ commit_now(struct pvg_queue *q, mtl_command_buffer **command_buffers,
          }
          /* The segments as they lie in buffer objects: the command
           * buffer's own, or the pool's, into which they are copied here. */
-         struct pvg_segment segments[16];
+         struct pvg_segment segments[PVG_MOST_SEGMENTS];
          bool copied = true;
          for (uint32_t i = 0; i < n && copied; i++) {
             struct pvg_command_segment *segment = util_dynarray_element(

@@ -41,7 +41,8 @@ struct pvg_argument_table {
 /* A command buffer: segments laid out one after the other in memory of its
  * own, chunks of PVG_COMMAND_BYTES each, as many as it needs. A segment lies
  * in one of them and is at most PVG_SEGMENT_BYTES long; a longer render pass
- * is cut into several. A commit sends at most 16 segments a submit.
+ * is cut into several. A commit sends at most PVG_MOST_SEGMENTS segments a
+ * submit, and no more than the kernel driver takes.
  *
  * A chunk is the process's own memory, mapped when the first segment is
  * written, and the device reads none of it: a commit copies the segments of
@@ -220,8 +221,9 @@ bool pvg_command_buffer_make_room(struct pvg_command_buffer *cmd, size_t bytes);
 int pvg_name_once(void);
 
 /* Where the submit begins in which a commit will send the segment of this
- * index, the next to be written or a later one: a commit sends at most 16
- * segments a submit and ends one where a timestamp is. A submit that is
+ * index, the next to be written or a later one: a commit sends so many
+ * segments a submit (pvg_command_buffer_per_submit) and ends one where a
+ * timestamp is. A submit that is
  * halved for its long list is cut elsewhere, which the commit sees. */
 uint32_t pvg_command_buffer_cut(struct pvg_command_buffer *cmd,
                                 uint32_t segment);
