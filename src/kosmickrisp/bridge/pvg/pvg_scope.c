@@ -21,6 +21,7 @@
 #include "git_sha1.h"
 
 #include "util/build_id.h"
+#include "util/detect_arch.h"
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "util/u_process.h"
@@ -38,6 +39,16 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Which build of the driver a process has: under an emulator it is not the
+ * machine's, and a report wants to tell the two apart. */
+#if DETECT_ARCH_X86_64
+#define PVG_SCOPE_ARCH "x86_64"
+#elif DETECT_ARCH_AARCH64
+#define PVG_SCOPE_ARCH "aarch64"
+#else
+#define PVG_SCOPE_ARCH "other"
+#endif
+
 #define PVG_SCOPE_MAGIC   "KKPVGSCO"
 #define PVG_SCOPE_VERSION 1u
 
@@ -54,7 +65,7 @@ struct pvg_scope_head {
                           *      process fell */
    char name[32];        /*  48: the program */
    char build[64];       /*  80: Mesa's version and git sha, as the build
-                          *      has them */
+                          *      has them, and what processor it is for */
    char build_id[48];    /* 144: the library's ELF build id, as readelf -n
                           *      and file(1) say it */
    uint32_t uapi_version;   /* 192: the kernel driver's interface */
@@ -353,8 +364,8 @@ make_file(struct pvg_device *dev)
    head->uid = geteuid();
    head->start_ns = realtime_ns();
    memcpy(head->name, name, sizeof(head->name));
-   snprintf(head->build, sizeof(head->build), "Mesa " PACKAGE_VERSION "%s",
-            MESA_GIT_SHA1);
+   snprintf(head->build, sizeof(head->build),
+            "Mesa " PACKAGE_VERSION "%s " PVG_SCOPE_ARCH, MESA_GIT_SHA1);
    build_id_text(head->build_id);
    head->uapi_version = dev->uapi_version;
    head->max_objects = dev->max_objects;
