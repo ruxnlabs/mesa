@@ -58,10 +58,13 @@ static const struct vk_instance_extension_table instance_extensions = {
    .EXT_display_surface_counter = true,
    .EXT_acquire_drm_display = true,
 #endif
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+   .KHR_win32_surface = true,
+#endif
 #ifdef VK_USE_PLATFORM_METAL_EXT
    .EXT_metal_surface = true,
 #endif
-#ifndef VK_USE_PLATFORM_METAL_EXT
+#if !defined(VK_USE_PLATFORM_METAL_EXT) && !defined(VK_USE_PLATFORM_WIN32_KHR)
    .EXT_headless_surface = true,
 #endif
    .KHR_device_group_creation = true,
@@ -131,6 +134,7 @@ kk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    instance->vk.physical_devices.enumerate = kk_enumerate_physical_devices;
    instance->vk.physical_devices.destroy = kk_physical_device_destroy;
 
+#ifndef _WIN32
    const struct build_id_note *note =
       build_id_find_nhdr_for_addr(kk_CreateInstance);
    if (!note) {
@@ -152,14 +156,28 @@ kk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    static_assert(sizeof(instance->driver_build_sha) == VK_UUID_SIZE,
                  "UUID size mismatch");
    memcpy(instance->driver_build_sha, build_id_data(note), VK_UUID_SIZE);
+#else
+   static_assert(sizeof(instance->driver_build_sha) == VK_UUID_SIZE,
+                 "UUID size mismatch");
+   blake3_hasher ctx;
+   _mesa_blake3_init(&ctx);
+   static const char build_tag[] =
+      "kk-pvg-win-" PACKAGE_VERSION "-" __DATE__ "-" __TIME__;
+   _mesa_blake3_update(&ctx, build_tag, sizeof(build_tag));
+   unsigned char sha[BLAKE3_KEY_LEN];
+   _mesa_blake3_final(&ctx, sha);
+   memcpy(instance->driver_build_sha, sha, VK_UUID_SIZE);
+#endif
 
    kk_process_debug_variable();
 
    *pInstance = kk_instance_to_handle(instance);
    return VK_SUCCESS;
 
+#ifndef _WIN32
 fail_init:
    vk_instance_finish(&instance->vk);
+#endif
 fail_alloc:
    vk_free(pAllocator, instance);
 
@@ -197,9 +215,17 @@ kk_instance_get_proc_addr(const struct vk_instance *instance,
    if (name == NULL)
       return NULL;
 
+#if defined(_MSC_VER) || defined(_M_ARM64EC)
+#define LOOKUP_VK_ENTRYPOINT(entrypoint)                                       \
+   if (strcmp(name, "vk" #entrypoint) == 0) {                                  \
+      PFN_vkVoidFunction ep = (PFN_vkVoidFunction)entrypoints->entrypoint;     \
+      return (ep && ep != (PFN_vkVoidFunction)vk_entrypoint_stub) ? ep : NULL; \
+   }
+#else
 #define LOOKUP_VK_ENTRYPOINT(entrypoint)                                       \
    if (strcmp(name, "vk" #entrypoint) == 0)                                    \
    return (PFN_vkVoidFunction)entrypoints->entrypoint
+#endif
 
    LOOKUP_VK_ENTRYPOINT(EnumerateInstanceExtensionProperties);
    LOOKUP_VK_ENTRYPOINT(EnumerateInstanceLayerProperties);

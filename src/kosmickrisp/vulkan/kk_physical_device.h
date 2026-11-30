@@ -138,7 +138,8 @@ kk_gpu_supports_depth_bounds(const struct kk_device_info *info)
 
 #if defined(VK_USE_PLATFORM_WAYLAND_KHR) ||                                    \
    defined(VK_USE_PLATFORM_XCB_KHR) || defined(VK_USE_PLATFORM_XLIB_KHR) ||    \
-   defined(VK_USE_PLATFORM_DISPLAY_KHR) || defined(VK_USE_PLATFORM_METAL_EXT)
+   defined(VK_USE_PLATFORM_DISPLAY_KHR) || defined(VK_USE_PLATFORM_METAL_EXT) || \
+   defined(VK_USE_PLATFORM_WIN32_KHR)
 #define KK_USE_WSI_PLATFORM
 #endif
 

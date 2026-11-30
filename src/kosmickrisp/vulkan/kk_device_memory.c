@@ -21,8 +21,10 @@
 #include "util/u_memory.h"
 
 #include <inttypes.h>
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 /* Supports mtlheap only */
 const VkExternalMemoryProperties kk_mtlheap_mem_props = {
@@ -101,6 +103,39 @@ kk_GetMemoryHostPointerPropertiesEXT(
 }
 
 #if KK_PVG
+static VkResult
+kk_bo_from_surface_heap(struct kk_device *dev, mtl_heap *heap,
+                        struct kk_image *image, uint32_t pitch_B,
+                        bool gpu_mapped, struct kk_bo **bo_out)
+{
+   uint64_t size_B = mtl_heap_get_size(heap);
+   mtl_buffer *map = mtl_new_buffer_with_length(heap, size_B, 0u);
+   struct kk_bo *bo = CALLOC_STRUCT(kk_bo);
+   if (map == NULL || bo == NULL) {
+      if (map)
+         mtl_release(map);
+      FREE(bo);
+      mtl_release(heap);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   bo->mtl_handle = heap;
+   bo->size_B = size_B;
+   bo->map = map;
+   bo->gpu = gpu_mapped ? mtl_buffer_get_gpu_address(map) : 0;
+   bo->cpu = mtl_get_contents(map);
+   kk_device_add_heap_to_residency_set(dev, heap);
+   if (image) {
+      image->scanout_pitch_B = pitch_B;
+      image->planes[0].layout.linear_stride_B = pitch_B;
+      image->planes[0].layout.layer_stride_B =
+         (uint64_t)pitch_B * image->vk.extent.height;
+      image->planes[0].layout.size_B = image->planes[0].layout.layer_stride_B;
+   }
+   *bo_out = bo;
+   return VK_SUCCESS;
+}
+
+#ifndef _WIN32
 /* Memory taken in from a dma-buf: a surface of the kernel driver, which a
  * dedicated image of a surface's form lies over, or a plain buffer object.
  * The file descriptor is the driver's on success. */
@@ -129,29 +164,64 @@ kk_import_dma_buf(struct kk_device *dev, int fd, struct kk_image *image,
                        image->vk.extent.height);
    }
 
-   uint64_t size_B = mtl_heap_get_size(heap);
-   mtl_buffer *map = mtl_new_buffer_with_length(heap, size_B, 0u);
-   struct kk_bo *bo = CALLOC_STRUCT(kk_bo);
-   if (map == NULL || bo == NULL) {
-      if (map)
-         mtl_release(map);
-      FREE(bo);
+   VkResult result = kk_bo_from_surface_heap(
+      dev, heap, surface ? image : NULL, width * 4, !surface, bo_out);
+   if (result != VK_SUCCESS)
+      return result;
+   close(fd);
+   return VK_SUCCESS;
+}
+#else
+VkResult
+kk_device_memory_import_surface_token(struct kk_device *dev, uint64_t token,
+                                      struct kk_image *image,
+                                      const VkAllocationCallbacks *alloc,
+                                      VkDeviceMemory *memory_out)
+{
+   uint32_t width = 0, height = 0, pitch_B = 0;
+   mtl_heap *heap = mtl_new_heap_from_surface_token(dev->mtl_handle, token,
+                                                    &width, &height, &pitch_B);
+   if (heap == NULL)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "surface token %#llx import failed",
+                       (unsigned long long)token);
+   if (image && (!image->scanout || image->vk.extent.width > width ||
+                 pitch_B < image->vk.extent.width * 4 ||
+                 image->vk.extent.height != height)) {
+      mtl_release(heap);
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "surface %ux%u (pitch %u) incompatible with image %ux%u",
+                       width, height, pitch_B, image->vk.extent.width,
+                       image->vk.extent.height);
+   }
+
+   VkMemoryDedicatedAllocateInfo dedicated = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .image = kk_image_to_handle(image),
+   };
+   VkMemoryAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &dedicated,
+      .allocationSize = mtl_heap_get_size(heap),
+      .memoryTypeIndex = 0,
+   };
+   struct kk_device_memory *mem =
+      vk_device_memory_create(&dev->vk, &alloc_info, alloc, sizeof(*mem));
+   if (!mem) {
       mtl_release(heap);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
-   bo->mtl_handle = heap;
-   bo->size_B = size_B;
-   bo->map = map;
-   /* A surface does not lie in the task. */
-   bo->gpu = surface ? 0 : mtl_buffer_get_gpu_address(map);
-   bo->cpu = mtl_get_contents(map);
-   kk_device_add_heap_to_residency_set(dev, heap);
-   if (surface && image)
-      image->scanout_pitch_B = width * 4;
-   close(fd);
-   *bo_out = bo;
+
+   VkResult result =
+      kk_bo_from_surface_heap(dev, heap, image, pitch_B, false, &mem->bo);
+   if (result != VK_SUCCESS) {
+      vk_device_memory_destroy(&dev->vk, alloc, &mem->vk);
+      return result;
+   }
+   *memory_out = kk_device_memory_to_handle(mem);
    return VK_SUCCESS;
 }
+#endif
 
 /* A swapchain image the display shows: its memory is a surface of the kernel
  * driver, which the window system exports and the display flips to. */
@@ -176,28 +246,7 @@ kk_alloc_surface_bo(struct kk_device *dev, struct kk_image *image,
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "no surface of %ux%u", width, height);
 
-   uint64_t size_B = mtl_heap_get_size(heap);
-   mtl_buffer *map = mtl_new_buffer_with_length(heap, size_B, 0u);
-   struct kk_bo *bo = CALLOC_STRUCT(kk_bo);
-   if (map == NULL || bo == NULL) {
-      if (map)
-         mtl_release(map);
-      FREE(bo);
-      mtl_release(heap);
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   bo->mtl_handle = heap;
-   bo->size_B = size_B;
-   bo->map = map;
-   /* A surface does not lie in the task: no shader reaches it by address. */
-   bo->gpu = 0;
-   bo->cpu = mtl_get_contents(map);
-   kk_device_add_heap_to_residency_set(dev, heap);
-
-   image->scanout_pitch_B = pitch_B;
-   *bo_out = bo;
-   return VK_SUCCESS;
+   return kk_bo_from_surface_heap(dev, heap, image, pitch_B, false, bo_out);
 }
 #endif
 
@@ -230,6 +279,7 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 #if KK_PVG
    const VkMemoryDedicatedAllocateInfo *dedicated = vk_find_struct_const(
       pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+#ifndef _WIN32
    const VkImportMemoryFdInfoKHR *fd_info =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
    if (fd_info && fd_info->handleType) {
@@ -242,6 +292,7 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       *pMem = kk_device_memory_to_handle(mem);
       return VK_SUCCESS;
    }
+#endif
    if (dedicated && dedicated->image != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(kk_image, image, dedicated->image);
       if (image->scanout) {
@@ -452,7 +503,7 @@ kk_GetMemoryMetalHandleEXT(
 }
 #endif /* VK_USE_PLATFORM_METAL_EXT */
 
-#if KK_PVG
+#if KK_PVG && !defined(_WIN32)
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_GetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo,
                   int *pFD)

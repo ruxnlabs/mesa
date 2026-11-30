@@ -27,9 +27,13 @@ if with_platform_wayland
   files_vulkan_wsi += wp_files['color-management-v1']
 endif
 
+platform_c_args = []
 if with_platform_windows
   files_vulkan_wsi += files('wsi_common_win32.cpp')
-  platform_deps += dep_dxheaders
+  if dep_dxheaders.found()
+    platform_deps += dep_dxheaders
+    platform_c_args += '-DHAVE_DXHEADERS'
+  endif
 else
   files_vulkan_wsi += files('wsi_common_headless.c')
 endif
@@ -64,6 +68,7 @@ libvulkan_wsi = static_library(
     idep_blake3
   ],
   link_with: links_vulkan_wsi,
+  cpp_args : platform_c_args,
   gnu_symbol_visibility : 'hidden',
   build_by_default : false,
 )

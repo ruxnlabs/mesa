@@ -8,6 +8,7 @@
 #include "kk_wsi.h"
 #include "kk_cmd_buffer.h"
 #include "kk_device.h"
+#include "kk_device_memory.h"
 #include "kk_dispatch_trampolines.h"
 #include "kk_entrypoints.h"
 #include "kk_image.h"
@@ -15,6 +16,18 @@
 #include "wsi_common.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+
+#if KK_PVG && defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#define COBJMACROS
+#include <windows.h>
+#include <initguid.h>
+#include <d3d11.h>
+#include <dxgi1_4.h>
+#include "kosmickrisp/bridge/pvg/pvg_platform.h"
+#endif
 
 static PFN_vkVoidFunction
 kk_instance_get_proc_addr_unchecked(const struct vk_instance *instance,
@@ -129,6 +142,187 @@ kk_wsi_format_properties(VkPhysicalDevice physicalDevice, VkFormat format,
 }
 #endif
 
+#if KK_PVG && defined(_WIN32)
+typedef HRESULT(WINAPI *PFN_CREATE_DXGI_FACTORY1)(REFIID, void **);
+typedef HRESULT(WINAPI *PFN_D3D11_CREATE_DEVICE)(
+   IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *,
+   UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+
+static void *
+kk_wsi_get_d3d11_device(VkDevice _device)
+{
+   VK_FROM_HANDLE(kk_device, dev, _device);
+   simple_mtx_lock(&dev->d3d11_lock);
+   if (dev->d3d11_device) {
+      void *existing = dev->d3d11_device;
+      simple_mtx_unlock(&dev->d3d11_lock);
+      return existing;
+   }
+
+   uint8_t luid_bytes[8] = {0};
+   if (!mtl_device_get_luid(dev->mtl_handle, luid_bytes)) {
+      simple_mtx_unlock(&dev->d3d11_lock);
+      return NULL;
+   }
+   LUID target_luid;
+   memcpy(&target_luid, luid_bytes, sizeof(target_luid));
+
+   HMODULE dxgi_mod = LoadLibraryA("dxgi.dll");
+   HMODULE d3d11_mod = LoadLibraryA("d3d11.dll");
+   PFN_CREATE_DXGI_FACTORY1 create_factory =
+      dxgi_mod ? (PFN_CREATE_DXGI_FACTORY1)(void *)GetProcAddress(
+                    dxgi_mod, "CreateDXGIFactory1")
+               : NULL;
+   PFN_D3D11_CREATE_DEVICE create_d3d11 =
+      d3d11_mod ? (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(
+                     d3d11_mod, "D3D11CreateDevice")
+                : NULL;
+   if (!create_factory || !create_d3d11) {
+      simple_mtx_unlock(&dev->d3d11_lock);
+      return NULL;
+   }
+
+   IDXGIFactory1 *factory = NULL;
+   if (FAILED(create_factory(&IID_IDXGIFactory1, (void **)&factory)) ||
+       !factory) {
+      simple_mtx_unlock(&dev->d3d11_lock);
+      return NULL;
+   }
+
+   IDXGIAdapter1 *chosen = NULL;
+   IDXGIAdapter1 *adapter = NULL;
+   for (UINT i = 0; IDXGIFactory1_EnumAdapters1(factory, i, &adapter) !=
+                    DXGI_ERROR_NOT_FOUND;
+        i++) {
+      DXGI_ADAPTER_DESC1 desc;
+      if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) &&
+          memcmp(&desc.AdapterLuid, &target_luid, sizeof(LUID)) == 0) {
+         chosen = adapter;
+         break;
+      }
+      IDXGIAdapter1_Release(adapter);
+      adapter = NULL;
+   }
+   IDXGIFactory1_Release(factory);
+
+   if (!chosen) {
+      simple_mtx_unlock(&dev->d3d11_lock);
+      return NULL;
+   }
+
+   D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
+   D3D_FEATURE_LEVEL actual_fl = D3D_FEATURE_LEVEL_11_0;
+   ID3D11Device *d3d11_dev = NULL;
+   ID3D11DeviceContext *ctx = NULL;
+   HRESULT hr = create_d3d11((IDXGIAdapter *)chosen, D3D_DRIVER_TYPE_UNKNOWN,
+                             NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 1,
+                             D3D11_SDK_VERSION, &d3d11_dev, &actual_fl, &ctx);
+   IDXGIAdapter1_Release(chosen);
+   if (ctx)
+      ID3D11DeviceContext_Release(ctx);
+   if (FAILED(hr) || !d3d11_dev) {
+      simple_mtx_unlock(&dev->d3d11_lock);
+      return NULL;
+   }
+
+   dev->d3d11_device = d3d11_dev;
+   simple_mtx_unlock(&dev->d3d11_lock);
+   return d3d11_dev;
+}
+
+static bool
+token_in_list(uint64_t token, const struct pvg_my_surface_entry *list,
+              int count)
+{
+   for (int i = 0; i < count; i++) {
+      if (list[i].surface_token == token)
+         return true;
+   }
+   return false;
+}
+
+static VkResult
+kk_wsi_create_d3d11_swapchain_tokens(VkDevice _device, void *factory_ptr,
+                                     void *d3d11_ptr, const void *desc1_ptr,
+                                     void **swapchain3_out,
+                                     uint32_t image_count, uint64_t *tokens_out)
+{
+   VK_FROM_HANDLE(kk_device, dev, _device);
+   IDXGIFactory2 *factory = (IDXGIFactory2 *)factory_ptr;
+   const DXGI_SWAP_CHAIN_DESC1 *desc = (const DXGI_SWAP_CHAIN_DESC1 *)desc1_ptr;
+
+   *swapchain3_out = NULL;
+   simple_mtx_lock(&dev->d3d11_lock);
+
+   struct pvg_my_surface_entry before[64];
+   struct pvg_my_surface_entry after[64];
+   int n_before = mtl_device_query_my_surfaces(dev->mtl_handle, before, 64,
+                                               NULL);
+   if (n_before < 0) {
+      simple_mtx_unlock(&dev->d3d11_lock);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+
+   IDXGISwapChain1 *sc1 = NULL;
+   HRESULT hr = IDXGIFactory2_CreateSwapChainForComposition(
+      factory, (IUnknown *)d3d11_ptr, desc, NULL, &sc1);
+   if (FAILED(hr) || !sc1) {
+      simple_mtx_unlock(&dev->d3d11_lock);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+
+   IDXGISwapChain3 *sc3 = NULL;
+   hr = IDXGISwapChain1_QueryInterface(sc1, &IID_IDXGISwapChain3, (void **)&sc3);
+   IDXGISwapChain1_Release(sc1);
+   if (FAILED(hr) || !sc3) {
+      simple_mtx_unlock(&dev->d3d11_lock);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+
+   int n_after = mtl_device_query_my_surfaces(dev->mtl_handle, after, 64, NULL);
+   uint32_t found = 0;
+   for (int i = 0; i < n_after && found < image_count; i++) {
+      if (!token_in_list(after[i].surface_token, before, n_before) &&
+          after[i].width == desc->Width && after[i].height == desc->Height) {
+         tokens_out[found++] = after[i].surface_token;
+      }
+   }
+   simple_mtx_unlock(&dev->d3d11_lock);
+
+   if (found != image_count) {
+      IDXGISwapChain3_Release(sc3);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+   *swapchain3_out = sc3;
+   return VK_SUCCESS;
+}
+
+static VkResult
+kk_wsi_create_image_memory_from_token(VkDevice _device, uint64_t surface_token,
+                                      VkImage vk_image,
+                                      const VkAllocationCallbacks *alloc,
+                                      VkDeviceMemory *memory_out)
+{
+   VK_FROM_HANDLE(kk_device, dev, _device);
+   VK_FROM_HANDLE(kk_image, image, vk_image);
+   return kk_device_memory_import_surface_token(dev, surface_token, image,
+                                                alloc, memory_out);
+}
+#endif
+
+void
+kk_wsi_device_finish(struct kk_device *dev)
+{
+#if KK_PVG && defined(_WIN32)
+   if (dev->d3d11_device) {
+      ID3D11Device_Release((ID3D11Device *)dev->d3d11_device);
+      dev->d3d11_device = NULL;
+   }
+#else
+   (void)dev;
+#endif
+}
+
 VkResult
 kk_init_wsi(struct kk_physical_device *pdev)
 {
@@ -137,8 +331,8 @@ kk_init_wsi(struct kk_physical_device *pdev)
    VkResult result =
       wsi_device_init(wsi, kk_physical_device_to_handle(pdev), kk_wsi_proc_addr,
                       &pdev->vk.instance->alloc,
-#if DETECT_OS_APPLE
-                      0u,   // Not relevant for metal wsi
+#if DETECT_OS_APPLE || defined(_WIN32)
+                      0u,   // Not relevant for metal or win32 wsi
 #else
                       /* The card node, or -1: 0 would be read as a DRM file
                        * and VK_KHR_display's calls fail on it. */
@@ -152,11 +346,20 @@ kk_init_wsi(struct kk_physical_device *pdev)
 #if KK_PVG
    kk_wsi_format_properties_next = wsi->GetPhysicalDeviceFormatProperties;
    wsi->GetPhysicalDeviceFormatProperties = kk_wsi_format_properties;
+   wsi->force_bgra8_unorm_first = true;
+#ifndef _WIN32
    /* Swapchain images of the LINEAR modifier, which are surfaces, and which
     * a compositor takes in as LINEAR; with no modifier they went out as
     * DRM_FORMAT_MOD_INVALID, which Zink in weston takes in as linear tiling,
     * which there is none of. */
    wsi->supports_modifiers = true;
+#else
+   wsi->win32.get_d3d11_device = kk_wsi_get_d3d11_device;
+   wsi->win32.create_d3d11_swapchain_tokens =
+      kk_wsi_create_d3d11_swapchain_tokens;
+   wsi->win32.create_image_memory_from_token =
+      kk_wsi_create_image_memory_from_token;
+#endif
 #endif
 
    /* With the bridge of the Linux guest, a semaphore exported as SYNC_FD

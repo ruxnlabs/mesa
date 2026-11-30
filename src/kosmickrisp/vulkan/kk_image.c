@@ -713,7 +713,7 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
    image->scanout = wsi_info && wsi_info->scanout;
 
-#if KK_PVG
+#if KK_PVG && !defined(_WIN32)
    /* An image of the LINEAR modifier, or one that goes out as a dma-buf,
     * has a surface as its memory when it has a surface's form. */
    bool surface_form = kk_is_surface_form(

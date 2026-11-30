@@ -33,6 +33,11 @@ mtl_heap *mtl_new_heap_surface(mtl_device *device, uint32_t width,
 mtl_heap *mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
                                     uint32_t *width, uint32_t *height);
 
+/* Surface imported by 64-bit token from ruxnwddm on Windows; NULL elsewhere. */
+mtl_heap *mtl_new_heap_from_surface_token(mtl_device *device, uint64_t token,
+                                          uint32_t *width, uint32_t *height,
+                                          uint32_t *pitch_B);
+
 /* Utils */
 uint64_t mtl_heap_get_size(mtl_heap *heap);
 

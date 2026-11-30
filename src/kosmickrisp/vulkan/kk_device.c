@@ -16,6 +16,7 @@
 #include "kk_instance.h"
 #include "kk_physical_device.h"
 #include "kk_shader.h"
+#include "kk_wsi.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/mtl_device.h"
@@ -291,6 +292,9 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    dev->vk.shader_ops = &kk_device_shader_ops;
    dev->mtl_handle = pdev->mtl_dev_handle;
+#if KK_PVG && defined(_WIN32)
+   simple_mtx_init(&dev->d3d11_lock, mtx_plain);
+#endif
    dev->vk.command_buffer_ops = &kk_cmd_buffer_ops;
    dev->vk.command_dispatch_table = &dev->vk.dispatch_table;
    dev->vk.get_timestamp = kk_get_timestamp;
@@ -397,6 +401,11 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->residency_set.mutex);
 
    kk_release_compiler(dev);
+
+#if KK_PVG && defined(_WIN32)
+   kk_wsi_device_finish(dev);
+   simple_mtx_destroy(&dev->d3d11_lock);
+#endif
 
    vk_device_finish(&dev->vk);
 

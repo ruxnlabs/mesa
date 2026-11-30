@@ -33,4 +33,11 @@ extern const VkExternalMemoryProperties kk_dma_buf_mem_props;
 void kk_device_memory_set_label(struct kk_device_memory *dev_mem,
                                 const char *label);
 
+#if KK_PVG && defined(_WIN32)
+struct kk_image;
+VkResult kk_device_memory_import_surface_token(
+   struct kk_device *dev, uint64_t token, struct kk_image *image,
+   const VkAllocationCallbacks *alloc, VkDeviceMemory *memory_out);
+#endif
+
 #endif // KK_MEMORY_H

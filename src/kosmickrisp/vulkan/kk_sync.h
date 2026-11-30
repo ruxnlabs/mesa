@@ -20,7 +20,7 @@ struct kk_sync_timeline {
 
 extern const struct vk_sync_type kk_sync_type;
 
-#if KK_PVG
+#if KK_PVG && !defined(_WIN32)
 /* A binary payload that is a sync_file of the kernel driver, for semaphores
  * and fences shared as SYNC_FD: Zink's implicit sync on dma-bufs and Mesa's
  * window system. A signal by the queue takes the fence of the last submit;

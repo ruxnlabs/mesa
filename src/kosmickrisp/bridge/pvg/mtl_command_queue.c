@@ -32,7 +32,6 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
 /* The longest segment the bridge writes. KK_PVG_SEGMENT_BYTES=N sets
  * another, for a probe of what the helper takes. */
@@ -66,9 +65,8 @@ command_buffer_destroy(struct pvg_object *object)
 {
    struct pvg_command_buffer *cmd = (struct pvg_command_buffer *)object;
    util_dynarray_foreach(&cmd->chunks, struct pvg_command_chunk, chunk) {
-      munmap(chunk->cpu, chunk->size);
-      struct drm_gem_close close_bo = {.handle = chunk->handle};
-      pvg_ioctl(cmd->dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+      pvg_platform_bo_destroy(cmd->dev->plat, chunk->handle, chunk->cpu,
+                              chunk->size, false);
       cmd->dev->allocated -= chunk->size;
    }
    util_dynarray_fini(&cmd->chunks);
@@ -86,19 +84,16 @@ static bool
 add_chunk(struct pvg_command_buffer *cmd)
 {
    struct pvg_device *dev = cmd->dev;
-   struct drm_pvg_bo_create bo = {.size = PVG_COMMAND_BYTES};
-   if (pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo))
-      return false;
-   void *cpu =
-      mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd, bo.offset);
-   if (cpu == MAP_FAILED) {
-      struct drm_gem_close close_bo = {.handle = bo.handle};
-      pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+   struct pvg_bo_info bo = {0};
+   if (pvg_platform_bo_create(dev->plat, PVG_COMMAND_BYTES, &bo) ||
+       bo.cpu == NULL) {
+      if (bo.handle)
+         pvg_platform_bo_destroy(dev->plat, bo.handle, bo.cpu, bo.size, false);
       return false;
    }
    util_dynarray_append(&cmd->chunks, ((struct pvg_command_chunk){
                                          .handle = bo.handle,
-                                         .cpu = cpu,
+                                         .cpu = bo.cpu,
                                          .size = bo.size,
                                       }));
    dev->allocated += bo.size;
@@ -559,7 +554,7 @@ mtl_command_queue_remove_residency_set(mtl_command_queue *cmd_queue,
  * whole and is not to be sent. */
 static uint32_t
 list_resources(struct pvg_device *dev, struct pvg_command_buffer *cmd,
-               uint32_t first, uint32_t count, struct drm_pvg_resource *list,
+               uint32_t first, uint32_t count, struct pvg_resource *list,
                uint32_t most, uint32_t *seen)
 {
    uint32_t n = 0;
@@ -587,8 +582,7 @@ list_resources(struct pvg_device *dev, struct pvg_command_buffer *cmd,
          }
          seen[use->id / 32] |= bit;
          if (n < most)
-            list[n] = (struct drm_pvg_resource){.id = use->id,
-                                                .flags = use->flags};
+            list[n] = (struct pvg_resource){.id = use->id, .flags = use->flags};
          n++;
       }
    }
@@ -611,7 +605,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
    struct pvg_queue *q = queue;
    struct pvg_device *dev = q->dev;
    struct pvg_pending *p = calloc(1, sizeof(*p));
-   struct drm_pvg_resource *list =
+   struct pvg_resource *list =
       malloc(sizeof(*list) * MAX2(dev->max_resources, 1));
    uint32_t *seen = malloc(DIV_ROUND_UP(dev->max_objects, 32) * sizeof(uint32_t));
 
@@ -662,10 +656,21 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          }
          /* The list is made and handed to the kernel with no object
           * destroyed in between: list_resources leaves out what was let go
-          * before, and what is let go after is the kernel's to hold. */
+          * before, and what is let go after is the kernel's to hold.
+          * Shrink the segment batch if combined resources exceed the cap. */
          simple_mtx_lock(&dev->submit_lock);
          uint32_t resources =
             list_resources(dev, cmd, s, n, list, dev->max_resources, seen);
+         while (resources > dev->max_resources && n > 1) {
+            n = MAX2(n / 2, 1u);
+            timed = false;
+            util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
+               if (t->segments == s + n)
+                  timed = true;
+            }
+            resources =
+               list_resources(dev, cmd, s, n, list, dev->max_resources, seen);
+         }
          pvg_stats_submit(dev, resources);
          if (resources > dev->max_resources) {
             simple_mtx_unlock(&dev->submit_lock);

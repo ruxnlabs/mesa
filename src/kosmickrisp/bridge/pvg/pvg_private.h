@@ -27,7 +27,7 @@
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
 
-#include "wire/pvg_drm.h"
+#include "pvg_platform.h"
 #include "wire/pvg_wire.h"
 
 #include <stdbool.h>
@@ -96,7 +96,7 @@ struct pvg_heap;
 
 struct pvg_device {
    struct pvg_object base;
-   int fd;
+   struct pvg_platform *plat;
    uint32_t uapi_version;
    uint32_t max_objects, max_resources, max_buffers;
    uint64_t task_bytes;
@@ -290,10 +290,9 @@ struct pvg_depth_stencil {
    struct pvg_wire_depth_stencil wire; /* what it was made from */
 };
 
-/* The device's calls, pvg_device.c. */
+/* The device's calls, mtl_device.c. */
 uint32_t pvg_device_new_id(struct pvg_device *dev);
 void pvg_device_free_id(struct pvg_device *dev, uint32_t id);
-int pvg_ioctl(int fd, unsigned long request, void *arg);
 
 /* Makes an object of a kind whose description has no head, kind 7. */
 uint32_t pvg_device_new_state(struct pvg_device *dev, const void *operation,
@@ -317,7 +316,7 @@ struct pvg_segment {
 /* A submit: the resources with their flags and the segments. Returns 0 or a
  * negative errno; on version 1 it returns when the GPU is done. */
 int pvg_device_submit(struct pvg_device *dev,
-                      const struct drm_pvg_resource *resources,
+                      const struct pvg_resource *resources,
                       uint32_t resource_count,
                       const struct pvg_segment *segments,
                       uint32_t segment_count, uint64_t *stamp);

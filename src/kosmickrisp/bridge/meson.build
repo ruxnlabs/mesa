@@ -44,6 +44,7 @@ elif kk_bridge == 'pvg'
     'pvg/mtl_render_state.c',
     'pvg/mtl_sampler.c',
     'pvg/wire/pvg_wire.c',
+    host_machine.system() == 'windows' ? 'pvg/pvg_platform_win.c' : 'pvg/pvg_platform_linux.c',
   )
 else
   mtl_bridge_files += files(
@@ -71,7 +72,10 @@ mtl_bridge_dependencies = [
 ]
 
 if kk_bridge == 'pvg'
-  mtl_bridge_dependencies += [idep_mesautil, dep_libdrm]
+  mtl_bridge_dependencies += [idep_mesautil]
+  if host_machine.system() != 'windows'
+    mtl_bridge_dependencies += [dep_libdrm]
+  endif
 endif
 
 if kk_bridge == 'metal'

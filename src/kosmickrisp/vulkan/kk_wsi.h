@@ -10,7 +10,10 @@
 
 #include "kk_physical_device.h"
 
+struct kk_device;
+
 VkResult kk_init_wsi(struct kk_physical_device *pdev);
 void kk_finish_wsi(struct kk_physical_device *pdev);
+void kk_wsi_device_finish(struct kk_device *dev);
 
 #endif /* KK_WSI_H */

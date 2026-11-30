@@ -167,7 +167,17 @@ kk_deps = [
   idep_libkk_shaders_h,
 ]
 if kk_air
-  kk_deps += [idep_air, dep_libdrm]
+  kk_deps += [idep_air]
+  if host_machine.system() != 'windows'
+    kk_deps += [dep_libdrm]
+  endif
+endif
+
+if host_machine.system() == 'windows'
+  kk_deps += [
+    cc.find_library('gdi32'),
+    cc.find_library('uuid'),
+  ]
 endif
 
 libkk = static_library(
@@ -192,8 +202,10 @@ libkk = static_library(
 libvulkan_kosmickrisp = shared_library(
   'vulkan_kosmickrisp',
   link_whole: [libkk],
-  link_args: [ld_args_build_id, kk_link_args_undefined],
+  vs_module_defs : host_machine.system() == 'windows' ? vulkan_api_def : [],
+  link_args: host_machine.system() == 'windows' ? [] : [ld_args_build_id, kk_link_args_undefined],
   gnu_symbol_visibility : 'hidden',
+  name_prefix : host_machine.system() == 'windows' ? '' : [],
   install : true,
 )
 

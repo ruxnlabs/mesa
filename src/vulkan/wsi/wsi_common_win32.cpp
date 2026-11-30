@@ -37,8 +37,12 @@
 #include "wsi_common_private.h"
 
 #include <dxgi1_4.h>
+#ifdef HAVE_DXHEADERS
 #include <directx/d3d12.h>
 #include <dxguids/dxguids.h>
+#else
+#include <d3d12.h>
+#endif
 
 #include <dcomp.h>
 
@@ -73,6 +77,7 @@ struct wsi_win32_image {
    struct wsi_win32_swapchain *chain;
    struct {
       ID3D12Resource *swapchain_res;
+      uint64_t surface_token;
    } dxgi;
    struct {
       HDC dc;
@@ -109,8 +114,18 @@ struct wsi_win32_swapchain {
    VkExtent2D                 extent;
    HWND wnd;
    HDC chain_dc;
+   bool is_d3d11;
+   uint32_t acquire_cursor;
    struct wsi_win32_image     images[0];
 };
+
+static bool
+wsi_win32_has_dxgi(const struct wsi_device *wsi_device)
+{
+   return !wsi_device->sw &&
+          (wsi_device->win32.get_d3d12_command_queue ||
+           wsi_device->win32.get_d3d11_device);
+}
 
 VKAPI_ATTR VkBool32 VKAPI_CALL
 wsi_GetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice physicalDevice,
@@ -185,7 +200,7 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
 
    caps->surfaceCapabilities.minImageCount = 1;
 
-   if (!wsi_device->sw && wsi_device->win32.get_d3d12_command_queue) {
+   if (wsi_win32_has_dxgi(wsi_device)) {
       /* DXGI doesn't support random presenting order (images need to
        * be presented in the order they were acquired), so we can't
        * expose more than two image per swapchain.
@@ -417,7 +432,7 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
 {
    const VkPresentModeKHR *array;
    size_t array_size;
-   if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
+   if (!wsi_win32_has_dxgi(wsi_device)) {
       array = present_modes_gdi;
       array_size = ARRAY_SIZE(present_modes_gdi);
    } else {
@@ -470,19 +485,26 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
 
    struct wsi_win32_image *win32_image =
       container_of(image, struct wsi_win32_image, base);
-   uint32_t image_idx =
-      ((uintptr_t)win32_image - (uintptr_t)chain->images) /
-      sizeof(*win32_image);
-   if (FAILED(chain->dxgi->GetBuffer(image_idx,
-                                     IID_PPV_ARGS(&win32_image->dxgi.swapchain_res))))
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   VkDeviceMemory *mem_out = chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT ?
+      &image->memory : &image->blit.memory;
+   VkResult result;
+   if (chain->is_d3d11) {
+      result = wsi->win32.create_image_memory_from_token(
+         chain->base.device, win32_image->dxgi.surface_token, image->image,
+         &chain->base.alloc, mem_out);
+   } else {
+      uint32_t image_idx =
+         ((uintptr_t)win32_image - (uintptr_t)chain->images) /
+         sizeof(*win32_image);
+      if (FAILED(chain->dxgi->GetBuffer(image_idx,
+                                        IID_PPV_ARGS(&win32_image->dxgi.swapchain_res))))
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   VkResult result =
-      wsi->win32.create_image_memory(chain->base.device,
-                                     win32_image->dxgi.swapchain_res,
-                                     &chain->base.alloc,
-                                     chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT ?
-                                     &image->memory : &image->blit.memory);
+      result =
+         wsi->win32.create_image_memory(chain->base.device,
+                                        win32_image->dxgi.swapchain_res,
+                                        &chain->base.alloc, mem_out);
+   }
    if (result != VK_SUCCESS)
       return result;
 
@@ -570,6 +592,9 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
       return result;
 
    info->create_mem = wsi_create_dxgi_image_mem;
+
+   if (chain->wsi->win32.get_d3d11_device)
+      info->wsi.scanout = true;
 
    if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
       wsi_configure_image_blit_image(chain, info);
@@ -780,6 +805,23 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
    if (!chain->dxgi)
       return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);
 
+   if (chain->is_d3d11) {
+      uint32_t index = chain->acquire_cursor;
+      if (chain->images[index].state == WSI_IMAGE_QUEUED &&
+          chain->base.fences[index] != VK_NULL_HANDLE) {
+         if (chain->wsi->wsi->WaitForFences(chain->base.device, 1,
+                                            &chain->base.fences[index],
+                                            false, info->timeout) != VK_SUCCESS)
+            return VK_TIMEOUT;
+      } else if (chain->images[index].state == WSI_IMAGE_DRAWING) {
+         return VK_NOT_READY;
+      }
+      chain->acquire_cursor = (index + 1) % chain->base.image_count;
+      *image_index = index;
+      chain->images[index].state = WSI_IMAGE_DRAWING;
+      return VK_SUCCESS;
+   }
+
    if (wsi_win32_find_idle_image(chain, image_index))
       return VK_SUCCESS;
 
@@ -820,6 +862,14 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
    };
 
    image->state = WSI_IMAGE_QUEUED;
+   if (chain->is_d3d11) {
+      uint32_t image_idx =
+         ((uintptr_t)image - (uintptr_t)chain->images) / sizeof(*image);
+      if (chain->base.fences[image_idx] != VK_NULL_HANDLE)
+         chain->wsi->wsi->WaitForFences(chain->base.device, 1,
+                                        &chain->base.fences[image_idx],
+                                        false, UINT64_MAX);
+   }
    UINT sync_interval = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1 : 0;
    UINT present_flags = chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ?
       DXGI_PRESENT_ALLOW_TEARING : 0;
@@ -885,8 +935,6 @@ wsi_win32_surface_create_swapchain_dxgi(
    struct wsi_win32_swapchain *chain)
 {
    IDXGIFactory4 *factory = wsi->dxgi.factory;
-   ID3D12CommandQueue *queue =
-      (ID3D12CommandQueue *)wsi->wsi->win32.get_d3d12_command_queue(device);
 
    DXGI_ALPHA_MODE alpha_mode;
    switch (create_info->compositeAlpha) {
@@ -927,12 +975,32 @@ wsi_win32_surface_create_swapchain_dxgi(
    if (image_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
       desc.BufferUsage |= DXGI_USAGE_RENDER_TARGET_OUTPUT;
 
-   IDXGISwapChain1 *swapchain1;
-   if (FAILED(factory->CreateSwapChainForComposition(queue, &desc, NULL, &swapchain1)) ||
-       FAILED(swapchain1->QueryInterface(&chain->dxgi)))
-      return VK_ERROR_INITIALIZATION_FAILED;
+   if (wsi->wsi->win32.get_d3d11_device) {
+      void *d3d11_dev = wsi->wsi->win32.get_d3d11_device(device);
+      if (!d3d11_dev)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      STACK_ARRAY(uint64_t, tokens, create_info->minImageCount);
+      void *swapchain3 = NULL;
+      VkResult res = wsi->wsi->win32.create_d3d11_swapchain_tokens(
+         device, factory, d3d11_dev, &desc, &swapchain3,
+         create_info->minImageCount, tokens);
+      if (res != VK_SUCCESS || !swapchain3)
+         return res != VK_SUCCESS ? res : VK_ERROR_INITIALIZATION_FAILED;
+      chain->dxgi = (IDXGISwapChain3 *)swapchain3;
+      chain->is_d3d11 = true;
+      chain->acquire_cursor = 0;
+      for (uint32_t i = 0; i < create_info->minImageCount; i++)
+         chain->images[i].dxgi.surface_token = tokens[i];
+   } else {
+      ID3D12CommandQueue *queue =
+         (ID3D12CommandQueue *)wsi->wsi->win32.get_d3d12_command_queue(device);
+      IDXGISwapChain1 *swapchain1;
+      if (FAILED(factory->CreateSwapChainForComposition(queue, &desc, NULL, &swapchain1)) ||
+          FAILED(swapchain1->QueryInterface(&chain->dxgi)))
+         return VK_ERROR_INITIALIZATION_FAILED;
 
-   swapchain1->Release();
+      swapchain1->Release();
+   }
 
    if (!surface->target &&
        FAILED(wsi->dxgi.dcomp->CreateTargetForHwnd(surface->base.hwnd, false, &surface->target)))
@@ -1001,7 +1069,8 @@ wsi_win32_surface_create_swapchain(
 
    bool supports_dxgi = wsi->dxgi.factory &&
                         wsi->dxgi.dcomp &&
-                        wsi->wsi->win32.get_d3d12_command_queue;
+                        (wsi->wsi->win32.get_d3d12_command_queue ||
+                         wsi->wsi->win32.get_d3d11_device);
    struct wsi_base_image_params *image_params = supports_dxgi ?
       &dxgi_image_params.base : &cpu_image_params.base;
 
