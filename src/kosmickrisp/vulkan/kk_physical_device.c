@@ -14,6 +14,9 @@
 #include "kk_nir_lower_vbo.h"
 #include "kk_sync.h"
 #include "kk_wsi.h"
+#if KK_AIR
+#include "kk_air.h"
+#endif
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/ns_process_info.h"
@@ -1037,6 +1040,11 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
       pdev->info.gpu_apple_family,
       pdev->settings.disabled_workarounds,
       KK_DEBUG(FORCE_ROBUSTNESS) ? 1 : 0,
+#if KK_AIR
+      /* KK_AIR_CONSTANTS=0 writes other code for the same shader, and has
+       * to get it from a cache that was filled without the switch too. */
+      kk_air_constants_as_array() ? 0 : 1,
+#endif
    };
    _mesa_blake3_update(&blake3_ctx, compiler_flags, sizeof(compiler_flags));
 
