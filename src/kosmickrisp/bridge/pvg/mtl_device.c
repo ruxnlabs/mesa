@@ -554,16 +554,21 @@ say_stats(struct pvg_device *dev)
            (unsigned)pvg_read(dev, heaps_large),
            (unsigned)pvg_read(dev, heaps_asked), (unsigned)pvg_read(dev, slabs),
            (unsigned long long)pvg_read(dev, slab_used));
-   /* What the commands take of the task (pvg_render.h). */
+   /* What the commands take of the task (pvg_render.h), and the views that
+    * took no object number (mtl_heap.c). */
    fprintf(stderr,
            "kk-pvg: stats: commands: pool %s, most %llu bytes of buffer "
            "objects for commands at once, now %llu with %llu of them in the "
-           "pool, %llu bytes mapped to write in\n",
+           "pool, %llu bytes mapped to write in; whole views: %s, now %u "
+           "by their texture's number and %u with their own\n",
            dev->command_pool_on ? "on" : "off",
            (unsigned long long)pvg_read(dev, command_bytes_most),
            (unsigned long long)pvg_read(dev, command_bytes),
            (unsigned long long)pvg_read(dev, command_pool_bytes),
-           (unsigned long long)pvg_read(dev, command_memory));
+           (unsigned long long)pvg_read(dev, command_memory),
+           dev->view_whole_on ? "on" : "off",
+           (unsigned)pvg_read(dev, views_spared),
+           (unsigned)pvg_read(dev, views_whole));
 }
 
 /* The shaders' line. A shader here is one of Vulkan's, a stage of a
@@ -773,6 +778,8 @@ mtl_device_create(void)
    /* KK_PVG_BC=0: no BC format, as before. */
    const char *command_pool = getenv("KK_PVG_COMMAND_POOL");
    dev->command_pool_on = !(command_pool && strcmp(command_pool, "0") == 0);
+   const char *view_whole = getenv("KK_PVG_VIEW_WHOLE");
+   dev->view_whole_on = !(view_whole && strcmp(view_whole, "0") == 0);
    const char *bc = getenv("KK_PVG_BC");
    dev->bc_on = !(bc && strcmp(bc, "0") == 0);
    /* KK_PVG_BC3D=0: no BC texture in 3D, as before. */

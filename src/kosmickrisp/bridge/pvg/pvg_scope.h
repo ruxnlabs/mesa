@@ -68,6 +68,7 @@ struct pvg_device;
    X(texture_bytes, gauge, bytes, "bytes of buffer objects textures lie over") \
    X(texture_bytes_most, most, bytes, "the most such bytes at once")           \
    X(views_whole, gauge, -, "views with a number that are their 2D texture whole")\
+   X(views_spared, gauge, -, "such views that stand by their texture's number")\
    X(surface_textures, gauge, -, "textures over surfaces")                     \
    X(slabs_made, count, -, "slabs made")                                       \
    X(slabs, gauge, -, "slabs there are")                                       \

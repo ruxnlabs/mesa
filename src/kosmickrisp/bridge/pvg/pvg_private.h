@@ -169,6 +169,9 @@ struct pvg_device {
    simple_mtx_t command_pool_lock;
    struct pvg_pool_chunk *command_fill;
    struct util_dynarray command_pool; /* struct pvg_pool_chunk * */
+   /* A view that is its 2D texture whole stands by the texture's number
+    * (mtl_heap.c); KK_PVG_VIEW_WHOLE=0 gives it an object of its own. */
+   bool view_whole_on;
    /* Small heaps are pieces of slabs (mtl_heap.c); KK_PVG_SLAB=0 gives each
     * a buffer object and an object number of its own, as before. */
    bool slabs_on;
@@ -296,6 +299,9 @@ struct pvg_texture {
    /* A view of kind 8 that is its 2D texture whole, in its format: counted
     * as views_whole, the numbers that a view being its texture would spare. */
    bool whole_view;
+   /* Such a view that took no object: it has its texture's number and
+    * resource id, counted as views_spared. */
+   bool spared_view;
 };
 
 /* The object of a view of kind 8 over a surface's texture. Every render

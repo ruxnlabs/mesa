@@ -763,6 +763,8 @@ texture_destroy(struct pvg_object *object)
       /* A view: of kind 8, or the texture itself. */
       if (texture->whole_view)
          pvg_move(texture->dev, views_whole, -1);
+      if (texture->spared_view)
+         pvg_move(texture->dev, views_spared, -1);
       if (texture->id != texture->parent->id)
          pvg_device_destroy_object(texture->dev, texture->id);
       mtl_release(texture->parent);
@@ -1196,6 +1198,7 @@ mtl_new_texture_view_with(mtl_texture *texture,
    view->heap = NULL;
    view->bytes = 0;
    view->whole_view = false;
+   view->spared_view = false;
    view->render_id = whole ? base->id : 0;
 
    /* A 2D or 2D array view of a 3D texture (2D_ARRAY_COMPATIBLE) is only an
@@ -1206,6 +1209,33 @@ mtl_new_texture_view_with(mtl_texture *texture,
    if (whole_3d || planes_of_3d) {
       view->id = base->id;
       view->render_id = base->id;
+      return view;
+   }
+   /* A 2D view of a 2D texture as all of it, in its format: operation 7,
+    * which says a texture and a format and nothing more. */
+   bool plain = identity && layout->base_array_layer == 0 &&
+                layout->array_len == 1 && layout->base_level == 0 &&
+                layout->num_levels == base->desc.levels &&
+                type == MTL_TEXTURE_TYPE_2D &&
+                base->desc.type == MTL_TEXTURE_TYPE_2D;
+   /* Such a view in the texture's own format says nothing the texture does
+    * not: it is the texture, as a whole view of a 3D one is above, and a
+    * shader reads it by the texture's own resource id, which the texture
+    * has from its place (mtl_new_texture_with_descriptor). A game's
+    * thousands of them take no object number so. Not over a surface, whose
+    * texture has no resource id and is read through its view; not over a
+    * texture that lies over a buffer, which no shader was seen to read by
+    * its own; and not where the texture got none. KK_PVG_VIEW_WHOLE=0: an
+    * object of its own, as before. */
+   if (plain && format == base->desc.format && !base->surface &&
+       !base->linear && base->resource_id != 0 && dev->view_whole_on) {
+      view->id = base->id;
+      view->render_id = base->id;
+      view->spared_view = true;
+      pvg_move(dev, views_spared, 1);
+      pvg_log("a whole view of texture %u is the texture: resource id "
+              "%#llx\n",
+              base->id, (unsigned long long)view->resource_id);
       return view;
    }
    if (type == MTL_TEXTURE_TYPE_1D || type == MTL_TEXTURE_TYPE_1D_ARRAY) {
@@ -1232,11 +1262,6 @@ mtl_new_texture_view_with(mtl_texture *texture,
    view->id = pvg_device_new_id(dev, PVG_ID_VIEW);
    if (view->id == 0)
       goto fail;
-   bool plain = identity && layout->base_array_layer == 0 &&
-                layout->array_len == 1 && layout->base_level == 0 &&
-                layout->num_levels == base->desc.levels &&
-                type == MTL_TEXTURE_TYPE_2D &&
-                base->desc.type == MTL_TEXTURE_TYPE_2D;
    if (plain) {
       length = pvg_wire_texture_view(operation, sizeof(operation), view->id,
                                      base->id, format);
