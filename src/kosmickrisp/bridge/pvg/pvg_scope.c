@@ -404,14 +404,17 @@ make_file(struct pvg_device *dev)
 
 /* A program that ends by exit seldom gives its device back first. Its file
  * says so, and a file with neither this nor an end is one of a process that
- * fell or was killed. */
+ * fell or was killed. A child the program forked has the mapping too, and
+ * its exit is not the program's: it says nothing. */
 static void
 say_exit(void)
 {
    simple_mtx_lock(&scope_lock);
    for (unsigned i = 0; i < ARRAY_SIZE(scope_devices); i++) {
-      if (scope_devices[i])
-         pvg_scope_event(scope_devices[i], PVG_E_process_exit, PVG_NUMS(0));
+      struct pvg_device *dev = scope_devices[i];
+      struct pvg_scope_head *head = dev ? dev->scope.file : NULL;
+      if (head && head->pid == (uint32_t)getpid())
+         pvg_scope_event(dev, PVG_E_process_exit, PVG_NUMS(0));
    }
    simple_mtx_unlock(&scope_lock);
 }
