@@ -823,8 +823,11 @@ list_resources(struct pvg_device *dev, struct pvg_command_buffer *cmd,
             continue;
          uint32_t bit = 1u << (use->id % 32);
          if (seen[use->id / 32] & bit) {
-            /* Written by one segment is written for the submit. */
-            for (uint32_t i = 0; i < MIN2(n, most); i++) {
+            /* Written by one segment is written for the submit. One that
+             * only reads adds nothing, and is not looked for: every
+             * segment of a command buffer that names all the device has
+             * says the same some thousand again. */
+            for (uint32_t i = 0; use->flags && i < MIN2(n, most); i++) {
                if (list[i].id == use->id)
                   list[i].flags |= use->flags;
             }
