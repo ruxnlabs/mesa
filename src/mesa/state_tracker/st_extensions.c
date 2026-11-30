@@ -1146,6 +1146,7 @@ void st_init_extensions(struct pipe_screen *screen,
    EXT_CAP(EXT_texture_shadow_lod,           texture_shadow_lod);
    EXT_CAP(EXT_texture_swizzle,              texture_swizzle);
    EXT_CAP(EXT_transform_feedback,           max_stream_output_buffers);
+   consts->AllowGLWithoutXfb = screen->caps.allow_gl_without_xfb;
    EXT_CAP(EXT_window_rectangles,            max_window_rectangles);
 
    EXT_CAP(KHR_shader_subgroup,              shader_subgroup_size);
@@ -1299,7 +1300,7 @@ void st_init_extensions(struct pipe_screen *screen,
       if (!screen->caps.buffer_sampler_view_rgba_only)
          extensions->EXT_texture_buffer_object = GL_TRUE;
 
-      if (consts->MaxTransformFeedbackBuffers &&
+      if ((consts->MaxTransformFeedbackBuffers || consts->AllowGLWithoutXfb) &&
           screen->caps.shader_array_components)
          extensions->ARB_enhanced_layouts = GL_TRUE;
    }

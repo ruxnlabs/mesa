@@ -18,6 +18,7 @@
 #include "air_private.h"
 
 #include "nir_builder.h"
+#include "util/memstream.h"
 #include "util/u_string.h"
 
 const nir_shader_compiler_options air_nir_options = {
@@ -1164,7 +1165,10 @@ air_shader_info_json(const struct air_shader_info *info)
    static const char *kinds[] = {"buffer", "texture", "sampler"};
    char *out = NULL;
    size_t size = 0;
-   FILE *f = open_memstream(&out, &size);
+   struct u_memstream mem;
+   if (!u_memstream_open(&mem, &out, &size))
+      return NULL;
+   FILE *f = u_memstream_get(&mem);
 
    fprintf(f, "{\n \"stage\": \"%s\",\n \"function\": \"%s\",\n",
            info->stage == MESA_SHADER_VERTEX     ? "vertex"
@@ -1237,6 +1241,6 @@ air_shader_info_json(const struct air_shader_info *info)
            info->reads_vertex_id ? "true" : "false",
            info->reads_instance_id ? "true" : "false",
            info->uses_addresses ? "true" : "false");
-   fclose(f);
+   u_memstream_close(&mem);
    return out;
 }

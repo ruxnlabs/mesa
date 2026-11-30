@@ -23,10 +23,8 @@
 #include "util/u_math.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
 static void
 heap_destroy(struct pvg_object *object)
@@ -35,10 +33,8 @@ heap_destroy(struct pvg_object *object)
    struct pvg_device *dev = heap->dev;
 
    if (heap->surface) {
-      if (heap->cpu)
-         munmap(heap->cpu, heap->size);
-      struct drm_gem_close close_bo = {.handle = heap->handle};
-      pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+      pvg_platform_bo_destroy(dev->plat, heap->handle, heap->cpu, heap->size,
+                              true);
       return;
    }
 
@@ -50,10 +46,8 @@ heap_destroy(struct pvg_object *object)
    /* Command 37 for the buffer; the kernel keeps the memory until the host
     * has let go of it. */
    pvg_device_destroy_object(dev, heap->id);
-   if (heap->cpu)
-      munmap(heap->cpu, heap->size);
-   struct drm_gem_close close_bo = {.handle = heap->handle};
-   pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+   pvg_platform_bo_destroy(dev->plat, heap->handle, heap->cpu, heap->size,
+                           false);
 }
 
 /* Creation */
@@ -68,34 +62,26 @@ mtl_new_heap(mtl_device *device, uint64_t size,
       return NULL;
    heap->dev = dev;
 
-   struct drm_pvg_bo_create bo = {.size = align64(size, PVG_WIRE_PAGE)};
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo);
-   if (ret) {
+   struct pvg_bo_info bo = {0};
+   int ret =
+      pvg_platform_bo_create(dev->plat, align64(size, PVG_WIRE_PAGE), &bo);
+   if (ret || bo.cpu == NULL) {
       pvg_log("a buffer object of %llu bytes: %s\n", (unsigned long long)size,
-              strerror(-ret));
+              strerror(ret ? -ret : ENOMEM));
+      if (bo.handle)
+         pvg_platform_bo_destroy(dev->plat, bo.handle, bo.cpu, bo.size, false);
       free(heap);
       return NULL;
    }
    heap->handle = bo.handle;
    heap->size = bo.size;
-   heap->cpu = mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
-                    bo.offset);
-   if (heap->cpu == MAP_FAILED) {
-      heap->cpu = NULL;
-      goto fail;
-   }
+   heap->cpu = bo.cpu;
 
    heap->id = pvg_device_new_id(dev);
    if (heap->id == 0)
       goto fail;
-   struct drm_pvg_object_create create = {
-      .id = heap->id,
-      .kind = PVG_OBJECT_BUFFER,
-      .handle = heap->handle,
-      .offset = 0,
-      .size = heap->size,
-   };
-   ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   ret = pvg_platform_object_create(dev->plat, heap->id, PVG_OBJECT_BUFFER,
+                                    heap->handle, 0, 0, heap->size, NULL, 0);
    if (ret) {
       pvg_log("object %u of kind 1: %s\n", heap->id, strerror(-ret));
       pvg_device_free_id(dev, heap->id);
@@ -113,10 +99,8 @@ mtl_new_heap(mtl_device *device, uint64_t size,
    return heap;
 
 fail:
-   if (heap->cpu)
-      munmap(heap->cpu, heap->size);
-   struct drm_gem_close close_bo = {.handle = heap->handle};
-   pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+   pvg_platform_bo_destroy(dev->plat, heap->handle, heap->cpu, heap->size,
+                           false);
    free(heap);
    return NULL;
 }
@@ -132,14 +116,13 @@ mtl_new_heap_surface(mtl_device *device, uint32_t width, uint32_t height,
       return NULL;
    heap->dev = dev;
 
-   struct drm_pvg_bo_create bo = {
-      .flags = PVG_BO_SURFACE,
-      .width = width,
-      .height = height,
-   };
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo);
-   if (ret) {
-      pvg_log("a surface of %ux%u: %s\n", width, height, strerror(-ret));
+   struct pvg_bo_info bo = {0};
+   int ret = pvg_platform_surface_create(dev->plat, width, height, true, &bo);
+   if (ret || bo.cpu == NULL) {
+      pvg_log("a surface of %ux%u: %s\n", width, height,
+              strerror(ret ? -ret : ENOMEM));
+      if (bo.handle)
+         pvg_platform_bo_destroy(dev->plat, bo.handle, bo.cpu, bo.size, true);
       free(heap);
       return NULL;
    }
@@ -149,15 +132,7 @@ mtl_new_heap_surface(mtl_device *device, uint32_t width, uint32_t height,
    heap->width = width;
    heap->height = height;
    heap->pitch = bo.pitch;
-   heap->cpu = mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
-                    bo.offset);
-   if (heap->cpu == MAP_FAILED) {
-      heap->cpu = NULL;
-      struct drm_gem_close close_bo = {.handle = heap->handle};
-      pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
-      free(heap);
-      return NULL;
-   }
+   heap->cpu = bo.cpu;
    heap->base.destroy = heap_destroy;
    if (pitch_B)
       *pitch_B = bo.pitch;
@@ -166,25 +141,43 @@ mtl_new_heap_surface(mtl_device *device, uint32_t width, uint32_t height,
    return heap;
 }
 
-#ifndef DRM_IOCTL_PVG_BO_INFO
-/* BO_INFO of version 3 of the interface, from tools/pvg-linux/uapi/pvg_drm.h
- * at 6ac8562, until the bridge's copy of that header is of version 3. */
-#define DRM_PVG_BO_INFO 0x09
-#define PVG_BO_INFO_OTHER_DEVICE (1u << 31)
-struct drm_pvg_bo_info {
-   __u32 handle;
-   __u32 flags;
-   __u32 width;
-   __u32 height;
-   __u32 pitch;
-   __u32 pad;
-   __u64 size;
-   __u64 offset;
-   __u64 address;
-};
-#define DRM_IOCTL_PVG_BO_INFO                                                  \
-   DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_BO_INFO, struct drm_pvg_bo_info)
-#endif
+mtl_heap *
+mtl_new_heap_from_surface_token(mtl_device *device, uint64_t token,
+                                uint32_t *width, uint32_t *height,
+                                uint32_t *pitch_B)
+{
+   struct pvg_device *dev = device;
+   struct pvg_bo_info bo = {0};
+   int ret = pvg_platform_surface_import_token(dev->plat, token, &bo);
+   if (ret) {
+      pvg_log("surface token %#llx import failed: %s\n",
+              (unsigned long long)token, strerror(-ret));
+      return NULL;
+   }
+   struct pvg_heap *heap = pvg_object_new(sizeof(*heap), PVG_TYPE_HEAP, NULL);
+   if (heap == NULL) {
+      pvg_platform_bo_destroy(dev->plat, bo.handle, NULL, 0, true);
+      return NULL;
+   }
+   heap->dev = dev;
+   heap->handle = bo.handle;
+   heap->size = bo.size;
+   heap->surface = true;
+   heap->width = bo.width;
+   heap->height = bo.height;
+   heap->pitch = bo.pitch;
+   heap->cpu = NULL;
+   heap->base.destroy = heap_destroy;
+   if (width)
+      *width = bo.width;
+   if (height)
+      *height = bo.height;
+   if (pitch_B)
+      *pitch_B = bo.pitch;
+   pvg_log("imported surface token %#llx: %ux%u pitch %u, handle %u\n",
+           (unsigned long long)token, bo.width, bo.height, bo.pitch, bo.handle);
+   return heap;
+}
 
 /* A heap of this file over the handle, when it has one: PRIME gives a
  * buffer object of the same file back as the handle it already has, which
@@ -214,35 +207,27 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
                           uint32_t *width, uint32_t *height)
 {
    struct pvg_device *dev = device;
-   struct drm_prime_handle prime = {.fd = fd};
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime);
+   struct pvg_bo_info info = {0};
+   bool is_surface = false;
+   int ret = pvg_platform_prime_import(dev->plat, fd, &is_surface, &info);
    if (ret) {
-      pvg_log("taking in dma-buf %d: %s\n", fd, strerror(-ret));
-      return NULL;
-   }
-   struct drm_pvg_bo_info info = {.handle = prime.handle};
-   ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_INFO, &info);
-   if (ret || (info.flags & PVG_BO_INFO_OTHER_DEVICE)) {
-      pvg_warn_once("taking in a dma-buf needs BO_INFO of the interface's "
-                    "version 3, and one of this device: %s, flags %#x",
-                    strerror(-ret), info.flags);
-      struct pvg_heap *own = heap_with_handle(dev, prime.handle);
-      if (own) {
-         /* This file's own handle stays open. */
-         mtl_release(own);
-      } else {
-         struct drm_gem_close close_bo = {.handle = prime.handle};
-         pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+      pvg_warn_once("taking in a dma-buf failed: %s", strerror(-ret));
+      if (info.handle) {
+         struct pvg_heap *own = heap_with_handle(dev, info.handle);
+         if (own)
+            mtl_release(own);
+         else
+            pvg_platform_bo_destroy(dev->plat, info.handle, NULL, 0, false);
       }
       return NULL;
    }
-   *surface = info.flags & PVG_BO_SURFACE;
+   *surface = is_surface;
    *width = info.width;
    *height = info.height;
 
-   struct pvg_heap *own = heap_with_handle(dev, prime.handle);
+   struct pvg_heap *own = heap_with_handle(dev, info.handle);
    if (own) {
-      pvg_log("dma-buf %d is this file's handle %u\n", fd, prime.handle);
+      pvg_log("dma-buf %d is this file's handle %u\n", fd, info.handle);
       return own;
    }
 
@@ -250,15 +235,10 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
    if (heap == NULL)
       goto fail_close;
    heap->dev = dev;
-   heap->handle = prime.handle;
+   heap->handle = info.handle;
    heap->size = info.size;
-   heap->cpu = mmap(NULL, info.size, PROT_READ | PROT_WRITE, MAP_SHARED,
-                    dev->fd, info.offset);
-   if (heap->cpu == MAP_FAILED) {
-      heap->cpu = NULL;
-      goto fail_free;
-   }
-   if (*surface) {
+   heap->cpu = info.cpu;
+   if (is_surface) {
       heap->surface = true;
       heap->width = info.width;
       heap->height = info.height;
@@ -268,20 +248,14 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
        * of its own: an object of kind 1 over it, as mtl_new_heap makes. */
       heap->id = pvg_device_new_id(dev);
       if (heap->id == 0)
-         goto fail_unmap;
-      struct drm_pvg_object_create create = {
-         .id = heap->id,
-         .kind = PVG_OBJECT_BUFFER,
-         .handle = heap->handle,
-         .offset = 0,
-         .size = heap->size,
-      };
-      ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+         goto fail_free;
+      ret = pvg_platform_object_create(dev->plat, heap->id, PVG_OBJECT_BUFFER,
+                                       heap->handle, 0, 0, heap->size, NULL, 0);
       if (ret) {
          pvg_log("object %u of kind 1 over a dma-buf: %s\n", heap->id,
                  strerror(-ret));
          pvg_device_free_id(dev, heap->id);
-         goto fail_unmap;
+         goto fail_free;
       }
       simple_mtx_lock(&dev->lock);
       util_dynarray_append(&dev->heaps, heap);
@@ -294,14 +268,10 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
            info.height, info.pitch, (unsigned long long)info.size);
    return heap;
 
-fail_unmap:
-   munmap(heap->cpu, heap->size);
 fail_free:
    free(heap);
-fail_close: {
-   struct drm_gem_close close_bo = {.handle = prime.handle};
-   pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
-   }
+fail_close:
+   pvg_platform_bo_destroy(dev->plat, info.handle, info.cpu, info.size, false);
    return NULL;
 }
 
@@ -309,17 +279,12 @@ int
 mtl_heap_export_dma_buf(mtl_heap *heap)
 {
    struct pvg_heap *h = heap;
-   struct drm_prime_handle prime = {
-      .handle = h->handle,
-      .flags = DRM_CLOEXEC | DRM_RDWR,
-      .fd = -1,
-   };
-   int ret = pvg_ioctl(h->dev->fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime);
-   if (ret) {
-      pvg_log("a dma-buf of handle %u: %s\n", h->handle, strerror(-ret));
+   int fd = pvg_platform_prime_export(h->dev->plat, h->handle);
+   if (fd < 0) {
+      pvg_log("a dma-buf of handle %u: %s\n", h->handle, strerror(-fd));
       return -1;
    }
-   return prime.fd;
+   return fd;
 }
 
 uint64_t
@@ -587,14 +552,10 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
                                             texture->id, &texture->desc, 0, 0);
    if (length <= PVG_WIRE_HEAD_SURFACE_TEXTURE)
       goto fail;
-   struct drm_pvg_object_create create = {
-      .id = texture->id,
-      .kind = PVG_OBJECT_SURFACE_TEXTURE,
-      .handle = h->handle,
-      .data = (uintptr_t)(description + PVG_WIRE_HEAD_SURFACE_TEXTURE),
-      .data_size = length - PVG_WIRE_HEAD_SURFACE_TEXTURE,
-   };
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   int ret = pvg_platform_object_create(
+      dev->plat, texture->id, PVG_OBJECT_SURFACE_TEXTURE, h->handle, 0, 0, 0,
+      description + PVG_WIRE_HEAD_SURFACE_TEXTURE,
+      (uint32_t)(length - PVG_WIRE_HEAD_SURFACE_TEXTURE));
    if (ret) {
       pvg_log("object %u of kind 11: %s\n", texture->id, strerror(-ret));
       goto fail;
@@ -645,16 +606,10 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
                                     texture->id, &desc, 0, bpp);
    if (length <= PVG_WIRE_HEAD_TEXTURE)
       goto fail;
-   struct drm_pvg_object_create create = {
-      .id = texture->id,
-      .kind = PVG_OBJECT_TEXTURE,
-      .handle = h->handle,
-      .offset = offset,
-      .size = bytes,
-      .data = (uintptr_t)(description + PVG_WIRE_HEAD_TEXTURE),
-      .data_size = length - PVG_WIRE_HEAD_TEXTURE,
-   };
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   int ret = pvg_platform_object_create(
+      dev->plat, texture->id, PVG_OBJECT_TEXTURE, h->handle, 0, offset, bytes,
+      description + PVG_WIRE_HEAD_TEXTURE,
+      (uint32_t)(length - PVG_WIRE_HEAD_TEXTURE));
    if (ret) {
       pvg_log("object %u of kind 2: %s\n", texture->id, strerror(-ret));
       goto fail;
@@ -756,13 +711,10 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
    size_t length = pvg_wire_texture_buffer(
       operation, sizeof(operation), texture->id, h->id, b->offset + offset,
       layout->linear_stride_B, &texture->desc);
-   struct drm_pvg_object_create create = {
-      .id = texture->id,
-      .kind = PVG_OBJECT_TEXTURE_VIEW,
-      .data = (uintptr_t)operation,
-      .data_size = length,
-   };
-   int ret = length ? pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create)
+   int ret = length ? pvg_platform_object_create(dev->plat, texture->id,
+                                                 PVG_OBJECT_TEXTURE_VIEW, 0, 0,
+                                                 0, 0, operation,
+                                                 (uint32_t)length)
                     : -EINVAL;
    if (ret) {
       pvg_log("object %u, a texture over a buffer: %s\n", texture->id,
@@ -963,13 +915,9 @@ mtl_new_texture_view_with(mtl_texture *texture,
    }
    if (length == 0)
       goto fail_id;
-   struct drm_pvg_object_create create = {
-      .id = view->id,
-      .kind = PVG_OBJECT_TEXTURE_VIEW,
-      .data = (uintptr_t)operation,
-      .data_size = length,
-   };
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   int ret = pvg_platform_object_create(dev->plat, view->id,
+                                        PVG_OBJECT_TEXTURE_VIEW, 0, 0, 0, 0,
+                                        operation, (uint32_t)length);
    if (ret) {
       pvg_device_free_id(dev, view->id);
       view->id = base->id;

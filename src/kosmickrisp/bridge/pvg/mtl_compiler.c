@@ -18,9 +18,9 @@
 
 #include "util/u_math.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
 struct pvg_compiler {
    struct pvg_object base;
@@ -89,11 +89,9 @@ static void
 library_destroy(struct pvg_object *object)
 {
    struct pvg_library *library = (struct pvg_library *)object;
-   if (library->cpu)
-      munmap(library->cpu, library->bytes);
    if (library->handle) {
-      struct drm_gem_close close_bo = {.handle = library->handle};
-      pvg_ioctl(library->dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+      pvg_platform_bo_destroy(library->dev->plat, library->handle,
+                              library->cpu, library->bytes, false);
       library->dev->allocated -= library->bytes;
    }
 }
@@ -109,24 +107,21 @@ mtl_new_library_with_data(mtl_compiler *compiler, const void *data,
       return NULL;
    library->dev = dev;
    library->size = size;
-   struct drm_pvg_bo_create bo = {.size = align64(size, PVG_WIRE_PAGE)};
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo);
-   if (ret) {
+   struct pvg_bo_info bo = {0};
+   int ret =
+      pvg_platform_bo_create(dev->plat, align64(size, PVG_WIRE_PAGE), &bo);
+   if (ret || bo.cpu == NULL) {
       pvg_log("a library's buffer object of %zu bytes: %s\n", size,
-              strerror(-ret));
+              strerror(ret ? -ret : ENOMEM));
+      if (bo.handle)
+         pvg_platform_bo_destroy(dev->plat, bo.handle, bo.cpu, bo.size, false);
       mtl_release(library);
       return NULL;
    }
    library->handle = bo.handle;
    library->bytes = bo.size;
    dev->allocated += bo.size;
-   library->cpu =
-      mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd, bo.offset);
-   if (library->cpu == MAP_FAILED) {
-      library->cpu = NULL;
-      mtl_release(library);
-      return NULL;
-   }
+   library->cpu = bo.cpu;
    memcpy(library->cpu, data, size);
 
    /* KK_PVG_DUMP=FOLDER keeps each library as FOLDER/library-N.metallib,
@@ -182,16 +177,10 @@ mtl_new_library_function_descriptor(mtl_library *library,
       pvg_device_free_id(dev, id);
       return function;
    }
-   struct drm_pvg_object_create create = {
-      .id = id,
-      .kind = PVG_OBJECT_FUNCTION,
-      .handle = l->handle,
-      .offset = 0,
-      .size = l->size,
-      .data = (uintptr_t)(description + PVG_WIRE_HEAD_FUNCTION),
-      .data_size = length - PVG_WIRE_HEAD_FUNCTION,
-   };
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   int ret = pvg_platform_object_create(
+      dev->plat, id, PVG_OBJECT_FUNCTION, l->handle, 0, 0, l->size,
+      description + PVG_WIRE_HEAD_FUNCTION,
+      (uint32_t)(length - PVG_WIRE_HEAD_FUNCTION));
    if (ret) {
       pvg_log("object %u of kind 6: %s\n", id, strerror(-ret));
       pvg_device_free_id(dev, id);

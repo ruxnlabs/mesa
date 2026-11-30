@@ -22,8 +22,8 @@
 struct kk_cmd_buffer;
 
 struct kk_tess_info {
-   enum tess_primitive_mode mode : 8;
-   enum gl_tess_spacing spacing  : 8;
+   uint8_t mode;
+   uint8_t spacing;
    bool points;
    bool ccw;
 };

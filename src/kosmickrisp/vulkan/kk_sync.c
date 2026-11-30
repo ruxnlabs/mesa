@@ -10,10 +10,11 @@
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
-#if KK_PVG
+#include "util/os_time.h"
+
+#if KK_PVG && !defined(_WIN32)
 #include "util/libsync.h"
 #include "util/os_file.h"
-#include "util/os_time.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -115,7 +116,7 @@ const struct vk_sync_type kk_sync_type = {
    .set_win32_export_params = NULL,
 };
 
-#if KK_PVG
+#if KK_PVG && !defined(_WIN32)
 static struct kk_sync_file *
 to_sync_file(struct vk_sync *sync)
 {

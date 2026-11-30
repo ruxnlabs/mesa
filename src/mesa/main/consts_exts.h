@@ -968,6 +968,7 @@ struct gl_constants
     * MESA_DEBUG=api-tiling-linear.
     */
    bool AllowGLTextureLinearTiling;
+   bool AllowGLWithoutXfb;
 };
 
 #endif

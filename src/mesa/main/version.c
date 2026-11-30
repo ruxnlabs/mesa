@@ -270,6 +270,7 @@ compute_version(const struct gl_extensions *extensions,
     * hardware may only support 4 render targets. Advertise non-conformant
     * OpenGL 3.0 anyway. Affects freedreno on a3xx
     */
+   const bool allow_no_xfb = consts->AllowGLWithoutXfb;
    const bool ver_3_0 = (ver_2_1 &&
                          consts->GLSLVersion >= 130 &&
                          consts->MaxColorAttachments >= 4 &&
@@ -290,7 +291,7 @@ compute_version(const struct gl_extensions *extensions,
                          extensions->EXT_texture_array &&
                          extensions->EXT_texture_integer &&
                          extensions->EXT_texture_shared_exponent &&
-                         extensions->EXT_transform_feedback &&
+                         (extensions->EXT_transform_feedback || allow_no_xfb) &&
                          extensions->NV_conditional_render);
    const bool ver_3_1 = (ver_3_0 &&
                          consts->GLSLVersion >= 140 &&
@@ -330,11 +331,11 @@ compute_version(const struct gl_extensions *extensions,
                          extensions->ARB_gpu_shader_fp64 &&
                          extensions->ARB_sample_shading &&
                          extensions->ARB_tessellation_shader &&
-                         extensions->ARB_texture_buffer_object_rgb32 &&
+                         (extensions->ARB_texture_buffer_object_rgb32 || allow_no_xfb) &&
                          extensions->ARB_texture_cube_map_array &&
                          extensions->ARB_texture_query_lod &&
-                         extensions->ARB_transform_feedback2 &&
-                         extensions->ARB_transform_feedback3);
+                         (extensions->ARB_transform_feedback2 || allow_no_xfb) &&
+                         (extensions->ARB_transform_feedback3 || allow_no_xfb));
    const bool ver_4_1 = (ver_4_0 &&
                          consts->GLSLVersion >= 410 &&
                          consts->MaxTextureSize >= 16384 &&
@@ -356,7 +357,7 @@ compute_version(const struct gl_extensions *extensions,
                          extensions->ARB_shading_language_420pack &&
                          extensions->ARB_shading_language_packing &&
                          extensions->ARB_texture_compression_bptc &&
-                         extensions->ARB_transform_feedback_instanced);
+                         (extensions->ARB_transform_feedback_instanced || allow_no_xfb));
    const bool ver_4_3 = (ver_4_2 &&
                          consts->GLSLVersion >= 430 &&
                          consts->Program[MESA_SHADER_VERTEX].MaxUniformBlocks >= 14 &&
@@ -403,7 +404,7 @@ compute_version(const struct gl_extensions *extensions,
                          extensions->ARB_shader_draw_parameters &&
                          extensions->ARB_shader_group_vote &&
                          extensions->ARB_texture_filter_anisotropic &&
-                         extensions->ARB_transform_feedback_overflow_query);
+                         (extensions->ARB_transform_feedback_overflow_query || allow_no_xfb));
 
    if (ver_4_6) {
       major = 4;
@@ -503,7 +504,7 @@ compute_version_es2(const struct gl_extensions *extensions,
                          extensions->EXT_texture_array &&
                          extensions->EXT_texture_shared_exponent &&
                          extensions->EXT_texture_sRGB &&
-                         extensions->EXT_transform_feedback &&
+                         (extensions->EXT_transform_feedback || consts->AllowGLWithoutXfb) &&
                          extensions->ARB_draw_instanced &&
                          extensions->ARB_instanced_arrays &&
                          extensions->ARB_uniform_buffer_object &&

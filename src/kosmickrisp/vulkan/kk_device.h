@@ -108,6 +108,11 @@ struct kk_device {
    struct kk_bo *heap;
    util_once_flag heap_init_once;
 
+#if KK_PVG && defined(_WIN32)
+   void *d3d11_device;
+   simple_mtx_t d3d11_lock;
+#endif
+
    bool gpu_capture_active;
 };
 

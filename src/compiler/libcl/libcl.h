@@ -17,6 +17,10 @@
 
 #ifndef __OPENCL_VERSION__
 
+#ifdef _WIN32
+typedef unsigned int uint;
+#endif
+
 /* Structures defined in common host/device headers that include device pointers
  * need to resolve to a real pointer in OpenCL but an opaque 64-bit address on
  * the host. The DEVICE macro facilitates that.

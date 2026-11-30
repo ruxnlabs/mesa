@@ -832,7 +832,7 @@ zink_init_screen_caps(struct zink_screen *screen)
    caps->clip_halfz = true;
    caps->texture_query_samples = true;
    caps->texture_barrier = true;
-   caps->query_so_overflow = true;
+   caps->query_so_overflow = screen->info.have_EXT_transform_feedback;
    caps->gl_spirv = true;
    caps->clear_scissored = true;
    caps->invalidate_buffer = true;
@@ -990,6 +990,8 @@ zink_init_screen_caps(struct zink_screen *screen)
       screen->info.tf_props.maxTransformFeedbackBuffers : 0;
    caps->stream_output_pause_resume =
    caps->stream_output_interleave_buffers = screen->info.have_EXT_transform_feedback;
+   caps->allow_gl_without_xfb = !screen->info.have_EXT_transform_feedback &&
+                                zink_driverid(screen) == VK_DRIVER_ID_MESA_KOSMICKRISP;
 
    caps->max_texture_array_layers = screen->info.props.limits.maxImageArrayLayers;
 
@@ -3000,6 +3002,9 @@ check_base_requirements(struct zink_screen *screen)
       screen->info.feats12.scalarBlockLayout = true;
       screen->info.have_EXT_scalar_block_layout = true;
    }
+   bool saved_custom_border = screen->info.have_EXT_custom_border_color;
+   if (zink_driverid(screen) == VK_DRIVER_ID_MESA_KOSMICKRISP)
+      screen->info.have_EXT_custom_border_color = true;
    if (!screen->info.feats.features.logicOp ||
        !(screen->info.feats12.scalarBlockLayout ||
          screen->info.have_EXT_scalar_block_layout) ||
@@ -3020,6 +3025,7 @@ check_base_requirements(struct zink_screen *screen)
       CHECK_OR_PRINT(have_EXT_line_rasterization);
       fprintf(stderr, "\n");
    }
+   screen->info.have_EXT_custom_border_color = saved_custom_border;
    if (zink_driverid(screen) == VK_DRIVER_ID_MESA_V3DV) {
       screen->info.feats12.scalarBlockLayout = false;
       screen->info.have_EXT_scalar_block_layout = false;

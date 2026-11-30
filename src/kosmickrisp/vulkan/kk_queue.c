@@ -20,7 +20,9 @@
 
 #include "util/os_time.h"
 
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 struct kk_commit_data {
    struct kk_queue *queue;
@@ -188,7 +190,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    for (struct vk_sync_wait *wait = submit->waits,
                             *end = submit->waits + submit->wait_count;
         wait != end; ++wait) {
-#if KK_PVG
+#if KK_PVG && !defined(_WIN32)
       /* A sync_file, such as one of a dma-buf's fences: the next submit
        * waits for it in the kernel, or the submit is sent when it is
        * signalled. A submit with no command buffers waits here, as its
@@ -247,7 +249,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    for (uint32_t i = 0u; i < submit->signal_count; ++i) {
       struct vk_sync_signal *signal = &submit->signals[i];
-#if KK_PVG
+#if KK_PVG && !defined(_WIN32)
       /* A sync_file: the fence of the last submit, which is done after all
        * before it, or signalled when none is queued. */
       if (signal->sync->type == &kk_sync_file_type) {

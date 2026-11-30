@@ -29,7 +29,7 @@
 #include "vk_drm_syncobj.h"
 #include "vk_shader_module.h"
 
-#if KK_PVG
+#if KK_PVG && !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -62,7 +62,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .KHR_device_group = true,
       .KHR_external_fence = true,
       .KHR_external_memory = true,
-#if KK_PVG
+#if KK_PVG && !defined(_WIN32)
       /* Swapchain images go to the display as dma-bufs. */
       .KHR_external_memory_fd = true,
       .EXT_external_memory_dma_buf = true,
@@ -1228,7 +1228,7 @@ kk_open_pvg_card(void)
 }
 #endif
 
-#if KK_PVG
+#if KK_PVG && !defined(_WIN32)
 /* VK_EXT_physical_device_drm: the numbers of the render node the bridge
  * draws through, and of the card node of the same device. */
 static void
@@ -1296,8 +1296,15 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    kk_get_device_properties(pdev, instance, &supported_extensions, &properties);
 
    properties.drmHasRender = false;
-#if KK_PVG
+#if KK_PVG && !defined(_WIN32)
    kk_get_drm_properties(pdev, &properties);
+#elif KK_PVG && defined(_WIN32)
+   uint8_t luid[VK_LUID_SIZE] = {0};
+   if (mtl_device_get_luid(pdev->mtl_dev_handle, luid)) {
+      memcpy(properties.deviceLUID, luid, VK_LUID_SIZE);
+      properties.deviceLUIDValid = true;
+      properties.deviceNodeMask = 1;
+   }
 #endif
 
    result = vk_physical_device_init(&pdev->vk, &instance->vk,
@@ -1342,7 +1349,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
 
    pdev->sync_binary_type = vk_sync_binary_get_type(&kk_sync_type);
-#if KK_PVG
+#if KK_PVG && !defined(_WIN32)
    /* The emulated binary payloads wait on the CPU and say they export a
     * sync file, as -1, and take none in. A payload shared as SYNC_FD is a
     * sync_file of the kernel driver instead, of the type after them. */
@@ -1352,7 +1359,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    unsigned st_idx = 0;
    pdev->sync_types[st_idx++] = &kk_sync_type;
    pdev->sync_types[st_idx++] = &pdev->sync_binary_type.sync;
-#if KK_PVG
+#if KK_PVG && !defined(_WIN32)
    pdev->sync_types[st_idx++] = &kk_sync_file_type;
 #endif
    pdev->sync_types[st_idx++] = NULL;
@@ -1373,8 +1380,10 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    return VK_SUCCESS;
 
 fail_disk_cache:
+#ifndef _WIN32
    if (pdev->master_fd >= 0)
       close(pdev->master_fd);
+#endif
    vk_physical_device_finish(&pdev->vk);
 fail_mtl_dev:
    mtl_release(pdev->mtl_dev_handle);
@@ -1390,8 +1399,10 @@ kk_physical_device_destroy(struct vk_physical_device *vk_pdev)
       container_of(vk_pdev, struct kk_physical_device, vk);
 
    kk_finish_wsi(pdev);
+#ifndef _WIN32
    if (pdev->master_fd >= 0)
       close(pdev->master_fd);
+#endif
    kk_physical_device_free_disk_cache(pdev);
    vk_physical_device_finish(&pdev->vk);
    mtl_release(pdev->mtl_dev_handle);

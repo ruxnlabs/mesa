@@ -14,25 +14,18 @@
 
 #include "pvg_private.h"
 
-/* Version 3 of the interface: QUEUE waits in the kernel for the sync_file
- * in fence_fd (tools/pvg-linux/uapi/pvg_drm.h). */
-#ifndef PVG_QUEUE_FENCE_IN
-#define PVG_QUEUE_FENCE_IN (1 << 1)
-#endif
-
+#ifndef _WIN32
 #include "util/libsync.h"
 #include "util/os_file.h"
+#include <unistd.h>
+#endif
 #include "util/os_time.h"
 #include "util/bitscan.h"
 #include "util/u_math.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <unistd.h>
 
 bool pvg_debug;
 
@@ -56,16 +49,6 @@ bool
 ns_is_os_version_at_least(uint32_t major, uint32_t minor, uint32_t patch)
 {
    return major < 27 || (major == 27 && minor <= 2);
-}
-
-int
-pvg_ioctl(int fd, unsigned long request, void *arg)
-{
-   int ret;
-   do {
-      ret = ioctl(fd, request, arg);
-   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
-   return ret == -1 ? -errno : ret;
 }
 
 void *
@@ -158,13 +141,8 @@ pvg_device_new_state(struct pvg_device *dev, const void *operation,
    /* The operation names its object's number in its third word, which the
     * caller wrote. */
    memcpy(&id, (const uint8_t *)operation + 8, sizeof(id));
-   struct drm_pvg_object_create create = {
-      .id = id,
-      .kind = PVG_OBJECT_STATE,
-      .data = (uintptr_t)operation,
-      .data_size = length,
-   };
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   int ret = pvg_platform_object_create(dev->plat, id, PVG_OBJECT_STATE, 0, 0,
+                                        0, 0, operation, (uint32_t)length);
    if (ret) {
       pvg_log("a state object %u: %s\n", id, strerror(-ret));
       return 0;
@@ -177,11 +155,10 @@ pvg_device_destroy_object(struct pvg_device *dev, uint32_t id)
 {
    if (id == 0)
       return;
-   struct drm_pvg_object_destroy destroy = {.id = id};
    /* Not while a submit's list is on its way to the kernel: the list was
     * made when the number still had its object. */
    simple_mtx_lock(&dev->submit_lock);
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_DESTROY, &destroy);
+   int ret = pvg_platform_object_destroy(dev->plat, id);
    pvg_log("object %u destroyed: %d\n", id, ret);
    pvg_device_free_id(dev, id);
    simple_mtx_unlock(&dev->submit_lock);
@@ -189,16 +166,16 @@ pvg_device_destroy_object(struct pvg_device *dev, uint32_t id)
 
 int
 pvg_device_submit(struct pvg_device *dev,
-                  const struct drm_pvg_resource *resources,
+                  const struct pvg_resource *resources,
                   uint32_t resource_count, const struct pvg_segment *segments,
                   uint32_t segment_count, uint64_t *stamp)
 {
-   struct drm_pvg_command_buffer buffers[16];
+   struct pvg_cmd_buf buffers[16];
    if (segment_count > ARRAY_SIZE(buffers) || segment_count > dev->max_buffers ||
        resource_count > dev->max_resources)
       return -E2BIG;
    for (uint32_t i = 0; i < segment_count; i++) {
-      buffers[i] = (struct drm_pvg_command_buffer){
+      buffers[i] = (struct pvg_cmd_buf){
          .handle = segments[i].handle,
          .offset = segments[i].offset,
          .size = segments[i].size,
@@ -214,41 +191,35 @@ pvg_device_submit(struct pvg_device *dev,
       int in = dev->fence_in;
       dev->fence_in = -1;
       simple_mtx_unlock(&dev->lock);
-      struct drm_pvg_queue queue = {
-         .resources = (uintptr_t)resources,
-         .buffers = (uintptr_t)buffers,
-         .resource_count = resource_count,
-         .buffer_count = segment_count,
-         .flags = PVG_QUEUE_FENCE_OUT | (in >= 0 ? PVG_QUEUE_FENCE_IN : 0),
-         .fence_fd = in,
-      };
-      ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_QUEUE, &queue);
+      uint64_t q_stamp = 0;
+      int out_fence = -1;
+      ret = pvg_platform_submit(dev->plat, resources, resource_count, buffers,
+                                segment_count, true, in, &q_stamp, &out_fence);
+#ifndef _WIN32
       if (in >= 0) {
          pvg_log("submit with a fence going in: %d\n", ret);
          close(in);
       }
+#endif
       simple_mtx_lock(&dev->lock);
       if (ret == 0) {
-         dev->stamp = queue.stamp;
+         dev->stamp = q_stamp;
          /* Submits are done in their order, so the last one's fence is
           * the fence of all before it. */
-         if (queue.fence_fd >= 0) {
+#ifndef _WIN32
+         if (out_fence >= 0) {
             if (dev->last_fence >= 0)
                close(dev->last_fence);
-            dev->last_fence = queue.fence_fd;
+            dev->last_fence = out_fence;
          }
+#endif
       }
       number = dev->stamp;
       simple_mtx_unlock(&dev->lock);
    } else {
       /* Version 1's submit, which returns when the GPU is done. */
-      struct drm_pvg_submit submit = {
-         .resources = (uintptr_t)resources,
-         .buffers = (uintptr_t)buffers,
-         .resource_count = resource_count,
-         .buffer_count = segment_count,
-      };
-      ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_SUBMIT, &submit);
+      ret = pvg_platform_submit(dev->plat, resources, resource_count, buffers,
+                                segment_count, false, -1, NULL, NULL);
       simple_mtx_lock(&dev->lock);
       number = ++dev->stamp;
       dev->done = number;
@@ -282,11 +253,8 @@ pvg_device_wait(struct pvg_device *dev, uint64_t stamp)
    int ret;
    do {
       /* A second at a time, so that a wait that never ends says so. */
-      struct drm_pvg_wait wait = {
-         .stamp = stamp,
-         .timeout_ns = os_time_get_nano() + 1000000000ll,
-      };
-      ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_WAIT, &wait);
+      ret = pvg_platform_wait(dev->plat, stamp,
+                              (int64_t)os_time_get_nano() + 1000000000ll);
       if (ret == -ETIMEDOUT)
          pvg_log("still waiting for submit %llu\n", (unsigned long long)stamp);
    } while (ret == -ETIMEDOUT);
@@ -306,7 +274,7 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
                  uint32_t sampler_count, const uint32_t *views,
                  uint32_t view_count, uint64_t *words)
 {
-   struct drm_pvg_resource list[64];
+   struct pvg_resource list[64];
    struct pvg_segment segments[2];
    struct pvg_wire wire;
    uint32_t count = 0, segment_count = 0;
@@ -319,12 +287,12 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
 
    /* The scratch page is written; the others are only listed. A buffer is
     * made when it is listed, and a texture has its pair then. */
-   list[count++] = (struct drm_pvg_resource){
+   list[count++] = (struct pvg_resource){
       .id = dev->scratch->id,
       .flags = PVG_RESOURCE_WRITTEN,
    };
    for (uint32_t i = 0; i < resource_count; i++)
-      list[count++] = (struct drm_pvg_resource){.id = resources[i]};
+      list[count++] = (struct pvg_resource){.id = resources[i]};
 
    pvg_wire_init(&wire, dev->own_cpu, dev->own_size);
    pvg_wire_begin_blit(&wire);
@@ -369,13 +337,13 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
                     : i < resource_count + sampler_count
                        ? samplers[i - resource_count]
                        : views[i - resource_count - sampler_count];
-      struct drm_pvg_object_placement placement = {.id = id};
-      ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_PLACEMENT, &placement);
+      uint64_t p_words[2] = {0};
+      ret = pvg_platform_object_placement(dev->plat, id, p_words);
       if (ret)
          return ret;
-      words[i] = placement.words[0];
-      pvg_log("object %u placed at %#llx\n", placement.id,
-              (unsigned long long)placement.words[0]);
+      words[i] = p_words[0];
+      pvg_log("object %u placed at %#llx\n", id,
+              (unsigned long long)p_words[0]);
    }
    return 0;
 }
@@ -400,16 +368,26 @@ pvg_device_heap_at(struct pvg_device *dev, uint64_t address, uint64_t *offset)
 int
 mtl_device_get_last_fence(mtl_device *device)
 {
+#ifdef _WIN32
+   (void)device;
+   return -1;
+#else
    struct pvg_device *dev = device;
    simple_mtx_lock(&dev->lock);
    int fd = dev->last_fence >= 0 ? os_dupfd_cloexec(dev->last_fence) : -1;
    simple_mtx_unlock(&dev->lock);
    return fd;
+#endif
 }
 
 bool
 mtl_device_add_fence_in(mtl_device *device, int fd)
 {
+#ifdef _WIN32
+   (void)device;
+   (void)fd;
+   return false;
+#else
    struct pvg_device *dev = device;
    if (!dev->fence_in_ok)
       return false;
@@ -417,54 +395,37 @@ mtl_device_add_fence_in(mtl_device *device, int fd)
    bool ok = sync_accumulate("kk-pvg", &dev->fence_in, fd) == 0;
    simple_mtx_unlock(&dev->lock);
    return ok;
+#endif
+}
+
+bool
+mtl_device_get_luid(mtl_device *device, uint8_t luid[8])
+{
+   struct pvg_device *dev = device;
+   return dev ? pvg_platform_get_luid(dev->plat, luid) : false;
+}
+
+int
+mtl_device_query_my_surfaces(mtl_device *device, void *entries,
+                             uint32_t max_entries, uint32_t *total_out)
+{
+   struct pvg_device *dev = device;
+   if (!dev)
+      return -EINVAL;
+   return pvg_platform_query_my_surfaces(
+      dev->plat, (struct pvg_my_surface_entry *)entries, max_entries,
+      total_out);
 }
 
 int
 mtl_device_get_drm_fd(mtl_device *device)
 {
    struct pvg_device *dev = device;
-   return dev ? dev->fd : -1;
+   return dev ? pvg_platform_get_drm_fd(dev->plat) : -1;
 }
 
 /* Device creation */
 
-static uint64_t
-get_param(int fd, uint32_t param)
-{
-   struct drm_pvg_get_param get = {.param = param};
-   if (pvg_ioctl(fd, DRM_IOCTL_PVG_GET_PARAM, &get))
-      return 0;
-   return get.value;
-}
-
-static int
-open_pvg(void)
-{
-   const char *path = getenv("KK_PVG_DEVICE");
-   if (path)
-      return open(path, O_RDWR | O_CLOEXEC);
-
-   for (int minor = 128; minor < 192; minor++) {
-      char name[64];
-      snprintf(name, sizeof(name), "/dev/dri/renderD%d", minor);
-      int fd = open(name, O_RDWR | O_CLOEXEC);
-      if (fd < 0)
-         continue;
-      char driver[16] = {0};
-      struct drm_version version = {
-         .name = driver,
-         .name_len = sizeof(driver) - 1,
-      };
-      if (pvg_ioctl(fd, DRM_IOCTL_VERSION, &version) == 0 &&
-          strcmp(driver, "pvg") == 0)
-         return fd;
-      close(fd);
-   }
-   return -1;
-}
-
-/* KK_PVG_STATS=1: what a device used at most, said at its end, or at the
- * program's end for a device that is still there then. */
 static struct pvg_device *stats_devices[8];
 
 static void
@@ -515,12 +476,9 @@ device_destroy(struct pvg_object *object)
       keep_for_stats(dev, false);
    }
    mtl_release(dev->scratch);
-   if (dev->own_cpu)
-      munmap(dev->own_cpu, dev->own_size);
-   if (dev->own_handle) {
-      struct drm_gem_close close_bo = {.handle = dev->own_handle};
-      pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
-   }
+   if (dev->own_handle)
+      pvg_platform_bo_destroy(dev->plat, dev->own_handle, dev->own_cpu,
+                              dev->own_size, false);
    util_dynarray_foreach(&dev->depth_stencils, struct pvg_depth_stencil *, s)
       mtl_release(*s);
    util_dynarray_fini(&dev->depth_stencils);
@@ -529,14 +487,15 @@ device_destroy(struct pvg_object *object)
    util_dynarray_fini(&dev->surface_views);
    free(dev->ids);
    free(dev->id_gen);
+#ifndef _WIN32
    if (dev->last_fence >= 0)
       close(dev->last_fence);
    if (dev->fence_in >= 0)
       close(dev->fence_in);
+#endif
    simple_mtx_destroy(&dev->submit_lock);
    simple_mtx_destroy(&dev->lock);
-   /* Closing the file deletes the task and all it held. */
-   close(dev->fd);
+   pvg_platform_close(dev->plat);
 }
 
 mtl_device *
@@ -544,19 +503,19 @@ mtl_device_create(void)
 {
    pvg_debug = getenv("KK_PVG_DEBUG") != NULL;
 
-   int fd = open_pvg();
-   if (fd < 0) {
-      pvg_log("no pvg render node\n");
+   struct pvg_platform *plat = pvg_platform_open();
+   if (plat == NULL) {
+      pvg_log("no pvg device\n");
       return NULL;
    }
 
    struct pvg_device *dev =
       pvg_object_new(sizeof(*dev), PVG_TYPE_DEVICE, device_destroy);
    if (dev == NULL) {
-      close(fd);
+      pvg_platform_close(plat);
       return NULL;
    }
-   dev->fd = fd;
+   dev->plat = plat;
    dev->stats = getenv("KK_PVG_STATS") != NULL;
    if (dev->stats)
       keep_for_stats(dev, true);
@@ -568,16 +527,16 @@ mtl_device_create(void)
    util_dynarray_init(&dev->textures, NULL);
    util_dynarray_init(&dev->surface_views, NULL);
    util_dynarray_init(&dev->depth_stencils, NULL);
-   dev->uapi_version = get_param(fd, PVG_PARAM_UAPI_VERSION);
-   dev->max_objects = get_param(fd, PVG_PARAM_MAX_OBJECTS);
-   dev->max_resources = get_param(fd, PVG_PARAM_MAX_RESOURCES);
-   dev->max_buffers = get_param(fd, PVG_PARAM_MAX_BUFFERS);
-   dev->task_bytes = get_param(fd, PVG_PARAM_TASK_BYTES);
+   dev->uapi_version = pvg_platform_get_param(plat, PVG_PARAM_UAPI_VERSION);
+   dev->max_objects = pvg_platform_get_param(plat, PVG_PARAM_MAX_OBJECTS);
+   dev->max_resources = pvg_platform_get_param(plat, PVG_PARAM_MAX_RESOURCES);
+   dev->max_buffers = pvg_platform_get_param(plat, PVG_PARAM_MAX_BUFFERS);
+   dev->task_bytes = pvg_platform_get_param(plat, PVG_PARAM_TASK_BYTES);
    /* A submit that does not wait needs version 2 and a ring of the task's
     * own; on the first ring QUEUE waits as SUBMIT does. KK_PVG_SUBMIT=1
     * keeps version 1's submit. */
    dev->queued = dev->uapi_version >= 2 && !getenv("KK_PVG_SUBMIT") &&
-                 get_param(fd, PVG_PARAM_OWN_RING) == 1;
+                 pvg_platform_get_param(plat, PVG_PARAM_OWN_RING) == 1;
    /* Version 3 takes a sync_file going in; KK_PVG_FENCE_IN=0 keeps the
     * wait on the CPU before the submit. */
    const char *fence_in = getenv("KK_PVG_FENCE_IN");
@@ -598,17 +557,12 @@ mtl_device_create(void)
       goto fail;
 
    /* The bridge's own memory, for the commands it sends of its own. */
-   struct drm_pvg_bo_create bo = {.size = PVG_WIRE_PAGE};
-   if (pvg_ioctl(fd, DRM_IOCTL_PVG_BO_CREATE, &bo))
+   struct pvg_bo_info bo = {0};
+   if (pvg_platform_bo_create(plat, PVG_WIRE_PAGE, &bo) || bo.cpu == NULL)
       goto fail;
    dev->own_handle = bo.handle;
    dev->own_size = bo.size;
-   dev->own_cpu =
-      mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, bo.offset);
-   if (dev->own_cpu == MAP_FAILED) {
-      dev->own_cpu = NULL;
-      goto fail;
-   }
+   dev->own_cpu = bo.cpu;
    dev->allocated += bo.size;
 
    /* The page that placing submits write. */
@@ -619,9 +573,9 @@ mtl_device_create(void)
    if (pvg_device_place(dev, NULL, 0, NULL, 0, NULL, 0, &word))
       goto fail;
    /* The scratch page is listed in that submit too. */
-   struct drm_pvg_object_placement placement = {.id = dev->scratch->id};
-   if (pvg_ioctl(fd, DRM_IOCTL_PVG_OBJECT_PLACEMENT, &placement) == 0)
-      dev->scratch->gpu = placement.words[0];
+   uint64_t p_words[2] = {0};
+   if (pvg_platform_object_placement(plat, dev->scratch->id, p_words) == 0)
+      dev->scratch->gpu = p_words[0];
    pvg_log("the scratch page is at %#llx\n",
            (unsigned long long)dev->scratch->gpu);
 

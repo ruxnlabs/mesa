@@ -38,6 +38,11 @@ uint64_t mtl_device_current_allocated_size(mtl_device *dev);
 uint32_t mtl_device_max_argument_buffer_sampler_count(mtl_device *dev);
 bool mtl_device_supports_bc_texture_compression(mtl_device *dev);
 bool mtl_device_supports_32_bit_float_filtering(mtl_device *dev);
+/* The adapter's LUID on Windows; false elsewhere. */
+bool mtl_device_get_luid(mtl_device *dev, uint8_t luid[8]);
+/* Live surface tokens created by the calling process on Windows; -ENOSYS elsewhere. */
+int mtl_device_query_my_surfaces(mtl_device *dev, void *entries,
+                                 uint32_t max_entries, uint32_t *total_out);
 /* The render node the bridge of the Linux guest draws through, which the
  * device keeps; -1 where there is none. Only that bridge has it. */
 int mtl_device_get_drm_fd(mtl_device *dev);

@@ -144,6 +144,15 @@ struct wsi_device {
 
    struct {
       void *(*get_d3d12_command_queue)(VkDevice device);
+      /* Zero-copy D3D11 DXGI flip-model composition swapchain + surface tokens */
+      void *(*get_d3d11_device)(VkDevice device);
+      VkResult (*create_d3d11_swapchain_tokens)(
+         VkDevice device, void *dxgi_factory, void *d3d11_device,
+         const void *dxgi_desc1, void **swapchain3_out, uint32_t image_count,
+         uint64_t *tokens_out);
+      VkResult (*create_image_memory_from_token)(
+         VkDevice device, uint64_t surface_token, VkImage image,
+         const VkAllocationCallbacks *alloc, VkDeviceMemory *out);
       /* Needs to be per VkDevice, not VkPhysicalDevice, depends on queue config */
       bool (*requires_blits)(VkDevice device);
       VkResult (*create_image_memory)(VkDevice device, void *resource,
