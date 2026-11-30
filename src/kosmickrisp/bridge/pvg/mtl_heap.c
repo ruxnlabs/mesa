@@ -957,9 +957,14 @@ mtl_new_texture_with_descriptor(mtl_heap *heap,
 
    if (!texture_desc(layout, &desc)) {
       pvg_fault(h->dev, PVG_E_texture_type,
-                PVG_NUMS(layout->type, layout->sample_count_sa),
-                "a texture of type %u with %u samples is not written yet",
-                layout->type, layout->sample_count_sa);
+                PVG_NUMS(layout->type, layout->sample_count_sa,
+                         layout->format.mtl, layout->levels, layout->layers),
+                "a texture of type %u with %u samples is not written yet: "
+                "%ux%ux%u in format %u (%s), %u levels, %u layers",
+                layout->type, layout->sample_count_sa, layout->width_px,
+                layout->height_px, layout->depth_px, layout->format.mtl,
+                util_format_short_name(layout->format.pipe), layout->levels,
+                layout->layers);
       return NULL;
    }
    if (!texture_is_split(&desc))

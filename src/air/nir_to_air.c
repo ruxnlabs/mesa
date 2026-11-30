@@ -2474,6 +2474,12 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_store_scratch:
       emit_store_ssbo(ctx, intr);
       break;
+   case nir_intrinsic_store_clip_distance_kk:
+      /* KosmicKrisp's lowering for its Metal source says a clip distance
+       * a second time, beside the store to the output, which it leaves:
+       * that store has written the element of the clip distances' array
+       * (emit_store_output). */
+      break;
 
    default:
       fail(ctx, "the intrinsic %s", nir_intrinsic_infos[intr->intrinsic].name);

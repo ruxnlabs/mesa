@@ -240,7 +240,8 @@ enum pvg_scope_ring_id {
      "a surface's texture is one level of {0}x{1} in BGRA8 unorm, and this "   \
      "is {2}x{3} format {4}")                                                  \
    X(73, texture_type, E, FAULTS,                                              \
-     "a texture of type {0} with {1} samples is not written yet")              \
+     "a texture of type {0} with {1} samples is not written yet: format "     \
+     "{2}, {3} levels, {4} layers")                                            \
    X(74, linear_texture_type, E, FAULTS,                                       \
      "a texture over a buffer of type {0} is not written")                     \
    X(75, view_type, E, FAULTS, "a view of type {0} is not written")            \
