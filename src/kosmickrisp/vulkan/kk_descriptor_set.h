@@ -17,6 +17,8 @@
 #include "vk_object.h"
 
 #include "util/list.h"
+#include "util/simple_mtx.h"
+#include "util/u_dynarray.h"
 #include "util/vma.h"
 
 struct kk_descriptor_set_layout;
@@ -48,6 +50,18 @@ struct kk_descriptor_set {
    uint64_t addr;
    uint32_t size;
 
+#if KK_PVG
+   simple_mtx_t pvg_lock;
+   bool pvg_use_all;
+   bool pvg_tex_dirty;
+   uint32_t pvg_gen;
+   uint32_t pvg_tex_slot_count;
+   uint32_t pvg_tex_max_used;
+   uint32_t *pvg_tex_slots;
+   struct util_dynarray pvg_unique_ids; /* deduplicated uint32_t PVG ids */
+   struct util_dynarray pvg_rw_unique_ids; /* deduplicated writable PVG ids */
+#endif
+
    struct kk_buffer_address dynamic_buffers[];
 };
 
@@ -63,10 +77,24 @@ kk_descriptor_set_addr(const struct kk_descriptor_set *set)
    };
 }
 
+#define KK_PUSH_MAX_PVG_IDS 64u
+
 struct kk_push_descriptor_set {
    uint8_t data[KK_PUSH_DESCRIPTOR_SET_SIZE];
    struct kk_descriptor_set_layout *layout;
+#if KK_PVG
+   uint32_t pvg_ids[KK_PUSH_MAX_PVG_IDS];
+   uint32_t pvg_id_count;
+   uint32_t pvg_rw_ids[KK_PUSH_MAX_PVG_IDS];
+   uint32_t pvg_rw_id_count;
+   bool pvg_use_all;
+#endif
 };
+
+#if KK_PVG
+void kk_descriptor_set_emit_pvg_uses(struct kk_descriptor_set *set,
+                                     void *encoder, uint8_t stages);
+#endif
 
 void kk_push_descriptor_set_update(struct kk_push_descriptor_set *push_set,
                                    uint32_t write_count,

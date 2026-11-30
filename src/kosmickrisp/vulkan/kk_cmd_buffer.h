@@ -73,6 +73,40 @@ struct kk_descriptor_state {
    struct kk_push_descriptor_set *push[KK_MAX_SETS];
 };
 
+#if KK_PVG
+#include "kosmickrisp/bridge/pvg/pvg_render.h"
+
+static inline void
+kk_pvg_flush_descriptor_uses(struct kk_descriptor_state *desc, void *encoder,
+                             uint32_t vs_sets_mask, uint32_t fs_sets_mask)
+{
+   pvg_encoder_set_bound_tracking(encoder);
+   uint32_t used_sets_mask = vs_sets_mask | fs_sets_mask;
+   u_foreach_bit(s, used_sets_mask) {
+      uint8_t stages = ((vs_sets_mask & BITFIELD_BIT(s)) ? 1u : 0u) |
+                       ((fs_sets_mask & BITFIELD_BIT(s)) ? 2u : 0u);
+      if (desc->sets[s]) {
+         kk_descriptor_set_emit_pvg_uses(desc->sets[s], encoder, stages);
+      } else if (desc->push[s]) {
+         struct kk_push_descriptor_set *push = desc->push[s];
+         if (push->pvg_use_all) {
+            pvg_encoder_set_use_all(encoder);
+            return;
+         }
+         if (push->pvg_rw_id_count)
+            pvg_encoder_use_rw_resource_ids(encoder, push->pvg_rw_ids,
+                                            push->pvg_rw_id_count);
+         if (stages & 1u)
+            pvg_encoder_use_vs_resource_ids(encoder, push->pvg_ids,
+                                            push->pvg_id_count);
+         else
+            pvg_encoder_use_resource_ids(encoder, push->pvg_ids,
+                                         push->pvg_id_count);
+      }
+   }
+}
+#endif
+
 struct kk_per_draw_data {
    uint32_t draw_id;
    uint32_t index_size;
@@ -273,6 +307,8 @@ struct kk_cmd_buffer {
 
    /* Does the command buffer use the geometry heap? */
    bool uses_heap;
+   /* True while inside kk_meta_begin .. kk_meta_end. */
+   bool in_meta;
    /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
     * enqueueing in the trampolines since they can never be replayed. */
    bool one_time_submit;

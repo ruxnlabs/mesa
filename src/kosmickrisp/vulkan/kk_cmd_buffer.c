@@ -173,6 +173,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
 
    memset(&cmd->state, 0, sizeof(cmd->state));
    cmd->uses_heap = false;
+   cmd->in_meta = false;
 }
 
 static void
@@ -593,6 +594,12 @@ kk_cmd_push_descriptors(struct kk_cmd_buffer *cmd,
    }
 
    /* Pushing descriptors replaces whatever sets are bound */
+#if KK_PVG
+   if (desc->push[set]->layout != set_layout || desc->sets[set] != NULL) {
+      desc->push[set]->pvg_id_count = 0;
+      desc->push[set]->pvg_use_all = false;
+   }
+#endif
    desc->push[set]->layout = set_layout;
    desc->sets[set] = NULL;
    desc->push_dirty |= BITFIELD_BIT(set);
@@ -828,6 +835,10 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
    struct kk_ptr data_gpu = kk_pool_upload(cmd, data, data_size, 8u);
    if (unlikely(!data_gpu.gpu))
       return;
+
+#if KK_PVG
+   pvg_encoder_set_bound_tracking(encoder);
+#endif
 
    mtl_set_address(cmd->argument_table, data_gpu.gpu, 0u);
    mtl_compute_set_pipeline_state(encoder, pipeline);

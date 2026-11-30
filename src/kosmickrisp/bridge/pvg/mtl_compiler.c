@@ -16,6 +16,7 @@
 
 #include "pvg_private.h"
 
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 
 #include <errno.h>
@@ -32,14 +33,40 @@ struct pvg_compiler {
  * the library has no object of kind 1, takes no object number and is in no
  * submit's list or useResource: the helper reads the bytes when it makes
  * the function and its pipelines, and no shader reaches them. */
+#define PVG_LIB_CHUNK_BYTES (4u << 20)
+#define PVG_LIB_ALIGN       256u
+
+struct pvg_lib_chunk {
+   uint32_t handle;
+   void *cpu;
+   uint64_t size;
+   uint64_t used;
+};
+
 struct pvg_library {
    struct pvg_object base;
    struct pvg_device *dev;
    uint32_t handle; /* 0 for a library of source text */
    void *cpu;
+   uint64_t offset;
    uint64_t size, bytes;
+   bool pooled;
    int dumped; /* its number under KK_PVG_DUMP, or -1 */
 };
+
+void
+pvg_compiler_destroy_pools(struct pvg_device *dev)
+{
+   simple_mtx_lock(&dev->lib_lock);
+   util_dynarray_foreach(&dev->lib_chunks, struct pvg_lib_chunk, c) {
+      if (c->handle) {
+         pvg_platform_bo_destroy(dev->plat, c->handle, c->cpu, c->size, false);
+         p_atomic_add(&dev->allocated, -(int64_t)c->size);
+      }
+   }
+   util_dynarray_fini(&dev->lib_chunks);
+   simple_mtx_unlock(&dev->lib_lock);
+}
 
 struct pvg_function_object {
    struct pvg_function f;
@@ -89,10 +116,10 @@ static void
 library_destroy(struct pvg_object *object)
 {
    struct pvg_library *library = (struct pvg_library *)object;
-   if (library->handle) {
+   if (library->handle && !library->pooled) {
       pvg_platform_bo_destroy(library->dev->plat, library->handle,
                               library->cpu, library->bytes, false);
-      library->dev->allocated -= library->bytes;
+      p_atomic_add(&library->dev->allocated, -(int64_t)library->bytes);
    }
 }
 
@@ -107,22 +134,70 @@ mtl_new_library_with_data(mtl_compiler *compiler, const void *data,
       return NULL;
    library->dev = dev;
    library->size = size;
-   struct pvg_bo_info bo = {0};
-   int ret =
-      pvg_platform_bo_create(dev->plat, align64(size, PVG_WIRE_PAGE), &bo);
-   if (ret || bo.cpu == NULL) {
-      pvg_log("a library's buffer object of %zu bytes: %s\n", size,
-              strerror(ret ? -ret : ENOMEM));
-      if (bo.handle)
-         pvg_platform_bo_destroy(dev->plat, bo.handle, bo.cpu, bo.size, false);
-      mtl_release(library);
-      return NULL;
+
+   uint64_t aligned = align64(MAX2(size, 1), PVG_LIB_ALIGN);
+   if (aligned <= PVG_LIB_CHUNK_BYTES / 2) {
+      simple_mtx_lock(&dev->lib_lock);
+      struct pvg_lib_chunk *chunk = NULL;
+      util_dynarray_foreach(&dev->lib_chunks, struct pvg_lib_chunk, c) {
+         if (c->used + aligned <= c->size) {
+            chunk = c;
+            break;
+         }
+      }
+      if (chunk == NULL) {
+         struct pvg_bo_info bo = {0};
+         int ret = pvg_platform_bo_create(dev->plat, PVG_LIB_CHUNK_BYTES, &bo);
+         if (ret || bo.cpu == NULL) {
+            simple_mtx_unlock(&dev->lib_lock);
+            pvg_log("a library pool of %u bytes: %s\n", PVG_LIB_CHUNK_BYTES,
+                    strerror(ret ? -ret : ENOMEM));
+            if (bo.handle)
+               pvg_platform_bo_destroy(dev->plat, bo.handle, bo.cpu, bo.size,
+                                       false);
+            mtl_release(library);
+            return NULL;
+         }
+         p_atomic_add(&dev->allocated, bo.size);
+         util_dynarray_append(&dev->lib_chunks, ((struct pvg_lib_chunk){
+                                                   .handle = bo.handle,
+                                                   .cpu = bo.cpu,
+                                                   .size = bo.size,
+                                                   .used = 0,
+                                                }));
+         chunk = util_dynarray_element(
+            &dev->lib_chunks, struct pvg_lib_chunk,
+            util_dynarray_num_elements(&dev->lib_chunks,
+                                       struct pvg_lib_chunk) -
+               1);
+      }
+      library->handle = chunk->handle;
+      library->offset = chunk->used;
+      library->bytes = aligned;
+      library->cpu = (uint8_t *)chunk->cpu + chunk->used;
+      library->pooled = true;
+      chunk->used += aligned;
+      simple_mtx_unlock(&dev->lib_lock);
+   } else {
+      struct pvg_bo_info bo = {0};
+      int ret =
+         pvg_platform_bo_create(dev->plat, align64(size, PVG_WIRE_PAGE), &bo);
+      if (ret || bo.cpu == NULL) {
+         pvg_log("a library's buffer object of %zu bytes: %s\n", size,
+                 strerror(ret ? -ret : ENOMEM));
+         if (bo.handle)
+            pvg_platform_bo_destroy(dev->plat, bo.handle, bo.cpu, bo.size,
+                                    false);
+         mtl_release(library);
+         return NULL;
+      }
+      library->handle = bo.handle;
+      library->bytes = bo.size;
+      p_atomic_add(&dev->allocated, bo.size);
+      library->cpu = bo.cpu;
    }
-   library->handle = bo.handle;
-   library->bytes = bo.size;
-   dev->allocated += bo.size;
-   library->cpu = bo.cpu;
-   memcpy(library->cpu, data, size);
+   if (size)
+      memcpy(library->cpu, data, size);
 
    /* KK_PVG_DUMP=FOLDER keeps each library as FOLDER/library-N.metallib,
     * for holding it against Metal on the Mac. */
@@ -178,7 +253,7 @@ mtl_new_library_function_descriptor(mtl_library *library,
       return function;
    }
    int ret = pvg_platform_object_create(
-      dev->plat, id, PVG_OBJECT_FUNCTION, l->handle, 0, 0, l->size,
+      dev->plat, id, PVG_OBJECT_FUNCTION, l->handle, 0, l->offset, l->size,
       description + PVG_WIRE_HEAD_FUNCTION,
       (uint32_t)(length - PVG_WIRE_HEAD_FUNCTION));
    if (ret) {

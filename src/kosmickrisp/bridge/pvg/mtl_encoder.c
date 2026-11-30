@@ -20,6 +20,8 @@
 #include "pvg_private.h"
 #include "pvg_render.h"
 
+#include "util/u_atomic.h"
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -27,7 +29,7 @@
 #define PVG_ARGS_BYTES (64u * 1024u)
 
 /* The most resources a submit lists, emitted in batches of PVG_USE_BATCH. */
-#define PVG_USE_BATCH 256
+#define PVG_USE_BATCH 4096
 #define PVG_MOST_USED 7168
 #define PVG_USE_BATCHES (((PVG_MOST_USED) + (PVG_USE_BATCH) - 1) / (PVG_USE_BATCH))
 
@@ -99,6 +101,9 @@ struct pvg_compute_encoder {
    struct pvg_encoder e;
    uint32_t pipeline; /* to set again after a blit segment */
    uint32_t threadgroup_memory[4];
+   uint32_t emitted_bound;
+   uint32_t emitted_bound_rw;
+   bool emitted_all;
 };
 
 void
@@ -167,6 +172,229 @@ sync_table(struct pvg_encoder *encoder, struct pvg_render_encoder *render)
  * reads it through a view (use_surface_views). False when there are more
  * than a submit can name: the command buffer is then failed. */
 static bool
+pvg_use_all_env(void)
+{
+   static int force_use_all = -1;
+   if (force_use_all < 0) {
+      const char *v = getenv("KK_PVG_USE_ALL");
+      force_use_all = (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+   }
+   return force_use_all != 0;
+}
+
+void
+pvg_encoder_set_bound_tracking(void *encoder)
+{
+   struct pvg_encoder *e = encoder;
+   if (e)
+      e->has_bound_tracking = true;
+}
+
+void
+pvg_encoder_set_use_all(void *encoder)
+{
+   struct pvg_encoder *e = encoder;
+   if (e)
+      e->use_all = true;
+}
+
+static inline bool
+encoder_has_id(const struct util_dynarray *arr, const uint64_t *bits,
+               uint32_t words, uint32_t id)
+{
+   if (id == 0)
+      return false;
+   if (bits == NULL) {
+      const uint32_t *cur = arr->data;
+      uint32_t n = util_dynarray_num_elements(arr, uint32_t);
+      for (uint32_t i = 0; i < n; i++) {
+         if (cur[i] == id)
+            return true;
+      }
+      return false;
+   }
+   uint32_t word = id >> 6;
+   return word < words && (bits[word] & (1ull << (id & 63u))) != 0;
+}
+
+static inline void
+encoder_add_id_to(struct pvg_encoder *e, struct util_dynarray *arr,
+                  uint64_t **bits_ptr, uint32_t *words_ptr, uint32_t id)
+{
+   if (id == 0 || e->use_all)
+      return;
+   if (*bits_ptr == NULL) {
+      uint32_t *cur = arr->data;
+      uint32_t n = util_dynarray_num_elements(arr, uint32_t);
+      for (uint32_t i = 0; i < n; i++) {
+         if (cur[i] == id)
+            return;
+      }
+      if (n < 16u) {
+         util_dynarray_append(arr, id);
+         return;
+      }
+      uint32_t max_id = id;
+      for (uint32_t i = 0; i < n; i++) {
+         if (cur[i] > max_id)
+            max_id = cur[i];
+      }
+      uint32_t min_words = MAX2(e->cmd->dev->max_objects, 1024u) / 64u + 1u;
+      uint32_t new_words = MAX2(min_words, (max_id >> 6) + 64u);
+      uint64_t *bits = calloc(new_words, sizeof(uint64_t));
+      if (bits == NULL) {
+         e->use_all = true;
+         return;
+      }
+      for (uint32_t i = 0; i < n; i++)
+         bits[cur[i] >> 6] |= 1ull << (cur[i] & 63u);
+      *bits_ptr = bits;
+      *words_ptr = new_words;
+   }
+   uint32_t word = id >> 6;
+   if (word >= *words_ptr) {
+      uint32_t min_words = MAX2(e->cmd->dev->max_objects, 1024u) / 64u + 1u;
+      uint32_t new_words = MAX2(min_words, word + 64u);
+      uint64_t *new_bits = realloc(*bits_ptr, new_words * sizeof(uint64_t));
+      if (new_bits == NULL) {
+         e->use_all = true;
+         return;
+      }
+      memset(new_bits + *words_ptr, 0,
+             (new_words - *words_ptr) * sizeof(uint64_t));
+      *bits_ptr = new_bits;
+      *words_ptr = new_words;
+   }
+   uint64_t bit = 1ull << (id & 63u);
+   if ((*bits_ptr)[word] & bit)
+      return;
+   (*bits_ptr)[word] |= bit;
+   util_dynarray_append(arr, id);
+}
+
+void
+pvg_encoder_use_resource_id(void *encoder, uint32_t id)
+{
+   struct pvg_encoder *e = encoder;
+   if (e == NULL || e->use_all)
+      return;
+   encoder_add_id_to(e, &e->bound_ids, &e->bound_bits, &e->bound_bits_words,
+                     id);
+}
+
+void
+pvg_encoder_use_resource_ids(void *encoder, const uint32_t *ids,
+                             uint32_t count)
+{
+   struct pvg_encoder *e = encoder;
+   if (e == NULL || e->use_all)
+      return;
+   if (count > 0 &&
+       !util_dynarray_ensure_cap(&e->bound_ids,
+                                 e->bound_ids.size + count * sizeof(uint32_t))) {
+      e->use_all = true;
+      return;
+   }
+   for (uint32_t i = 0; i < count; i++) {
+      encoder_add_id_to(e, &e->bound_ids, &e->bound_bits, &e->bound_bits_words,
+                        ids[i]);
+      if (e->use_all)
+         return;
+   }
+}
+
+void
+pvg_encoder_use_vs_resource_ids(void *encoder, const uint32_t *ids,
+                                uint32_t count)
+{
+   struct pvg_encoder *e = encoder;
+   if (e == NULL || e->use_all)
+      return;
+   if (count > 0 &&
+       !util_dynarray_ensure_cap(&e->bound_vs_ids,
+                                 e->bound_vs_ids.size +
+                                    count * sizeof(uint32_t))) {
+      e->use_all = true;
+      return;
+   }
+   for (uint32_t i = 0; i < count; i++) {
+      encoder_add_id_to(e, &e->bound_vs_ids, &e->bound_vs_bits,
+                        &e->bound_vs_bits_words, ids[i]);
+      if (e->use_all)
+         return;
+   }
+}
+
+void
+pvg_encoder_use_rw_resource_ids(void *encoder, const uint32_t *ids,
+                                uint32_t count)
+{
+   struct pvg_encoder *e = encoder;
+   if (e == NULL || e->use_all)
+      return;
+   if (count > 0 &&
+       !util_dynarray_ensure_cap(&e->bound_rw_ids,
+                                 e->bound_rw_ids.size +
+                                    count * sizeof(uint32_t))) {
+      e->use_all = true;
+      return;
+   }
+   for (uint32_t i = 0; i < count; i++) {
+      encoder_add_id_to(e, &e->bound_rw_ids, &e->bound_rw_bits,
+                        &e->bound_rw_bits_words, ids[i]);
+      if (e->use_all)
+         return;
+   }
+}
+
+bool
+pvg_encoder_has_cached_set(void *encoder, const void *set, uint32_t gen,
+                           uint8_t stages)
+{
+   struct pvg_encoder *e = encoder;
+   if (e == NULL || set == NULL)
+      return false;
+   for (uint32_t i = 0; i < e->cached_set_count; i++) {
+      if (e->cached_sets[i] == set && e->cached_gens[i] == gen &&
+          (e->cached_stages[i] & stages) == stages)
+         return true;
+   }
+   return false;
+}
+
+void
+pvg_encoder_cache_set(void *encoder, const void *set, uint32_t gen,
+                      uint8_t stages)
+{
+   struct pvg_encoder *e = encoder;
+   if (e == NULL || set == NULL)
+      return;
+   for (uint32_t i = 0; i < e->cached_set_count; i++) {
+      if (e->cached_sets[i] == set) {
+         if (e->cached_gens[i] == gen) {
+            e->cached_stages[i] |= stages;
+         } else {
+            e->cached_gens[i] = gen;
+            e->cached_stages[i] = stages;
+         }
+         return;
+      }
+   }
+   if (e->cached_set_count < PVG_ENCODER_SET_CACHE) {
+      uint32_t idx = e->cached_set_count++;
+      e->cached_sets[idx] = set;
+      e->cached_gens[idx] = gen;
+      e->cached_stages[idx] = stages;
+      return;
+   }
+   uint32_t idx = e->cached_set_next;
+   e->cached_set_next = (e->cached_set_next + 1u) % PVG_ENCODER_SET_CACHE;
+   e->cached_sets[idx] = set;
+   e->cached_gens[idx] = gen;
+   e->cached_stages[idx] = stages;
+}
+
+static bool
 reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
           uint32_t *count)
 {
@@ -183,6 +411,8 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
       pvg_command_buffer_use(cmd, (*heap)->id, true);
    }
    util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
+      if (!(*texture)->surface && p_atomic_read(&(*texture)->resource_id) == 0)
+         continue;
       pvg_command_buffer_use(cmd, (*texture)->id, false);
       total++;
       /* A surface's texture is an attachment, or a blit's. */
@@ -286,26 +516,6 @@ use_surface_views(struct pvg_command_buffer *cmd,
       pvg_wire_use_resources(&cmd->wire, ids, n, 1, 2);
 }
 
-/* The same for a compute segment, compute 135, read and write. */
-static void
-use_everything_compute(struct pvg_command_buffer *cmd)
-{
-   uint32_t limit = MIN2(cmd->dev->max_resources, PVG_MOST_USED);
-   uint32_t *ids = limit ? malloc(limit * sizeof(*ids)) : NULL;
-   uint32_t count = 0;
-   if (ids == NULL) {
-      cmd->failed = true;
-      return;
-   }
-   if (reachable(cmd, ids, limit, &count)) {
-      for (uint32_t off = 0; off < count; off += PVG_USE_BATCH) {
-         uint32_t batch = MIN2(PVG_USE_BATCH, count - off);
-         pvg_wire_use_compute_resources(&cmd->wire, ids + off, batch, 3);
-      }
-   }
-   free(ids);
-}
-
 void
 pvg_encoder_use_heaps(struct pvg_encoder *encoder)
 {
@@ -326,6 +536,12 @@ encoder_destroy(struct pvg_object *object)
       util_dynarray_fini(&render->ops);
       util_dynarray_fini(&render->lists);
    }
+   util_dynarray_fini(&encoder->bound_ids);
+   free(encoder->bound_bits);
+   util_dynarray_fini(&encoder->bound_vs_ids);
+   free(encoder->bound_vs_bits);
+   util_dynarray_fini(&encoder->bound_rw_ids);
+   free(encoder->bound_rw_bits);
    mtl_release(encoder->table);
    mtl_release(encoder->cmd);
 }
@@ -569,6 +785,150 @@ write_state(struct pvg_wire *wire, const struct pvg_render_encoder *render,
    }
 }
 
+static bool
+render_has_draw(const struct pvg_render_encoder *render)
+{
+   util_dynarray_foreach(&render->ops, struct render_op, op) {
+      switch (op->kind) {
+      case OP_DRAW:
+      case OP_DRAW_INDEXED:
+      case OP_DRAW_INDIRECT:
+      case OP_DRAW_INDEXED_INDIRECT:
+         return true;
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+static bool
+collect_render_ids(struct pvg_render_encoder *render, uint32_t **ids_out,
+                   uint32_t *id_count_out, uint32_t *rw_count_out,
+                   uint32_t *wire_rw_count_out, uint32_t *wire_vs_count_out,
+                   uint32_t **surf_out, uint32_t *surf_count_out)
+{
+   struct pvg_command_buffer *cmd = render->e.cmd;
+   struct pvg_device *dev = cmd->dev;
+   if (!render_has_draw(render)) {
+      *ids_out = NULL;
+      *id_count_out = 0;
+      *rw_count_out = 0;
+      *wire_rw_count_out = 0;
+      *wire_vs_count_out = 0;
+      *surf_out = NULL;
+      *surf_count_out = 0;
+      return true;
+   }
+   uint32_t limit = MIN2(dev->max_resources, PVG_MOST_USED);
+   bool use_all =
+      render->e.use_all || !render->e.has_bound_tracking || pvg_use_all_env();
+
+   if (limit > cmd->scratch_ids_cap) {
+      uint32_t *tmp = realloc(cmd->scratch_ids, limit * sizeof(*tmp));
+      if (tmp == NULL) {
+         cmd->failed = true;
+         return false;
+      }
+      cmd->scratch_ids = tmp;
+      cmd->scratch_ids_cap = limit;
+   }
+   uint32_t *ids = cmd->scratch_ids;
+   if (ids == NULL) {
+      cmd->failed = true;
+      return false;
+   }
+   uint32_t *surf_ids = NULL;
+   uint32_t surf_n = 0, surf_cap = 0;
+   uint32_t n = 0, total = 0;
+
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
+      if (*heap == dev->scratch)
+         continue;
+      if (n < limit)
+         ids[n] = (*heap)->id;
+      n++;
+      total++;
+   }
+   uint32_t heap_count = MIN2(n, limit);
+   if (use_all) {
+      util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
+         if (!(*texture)->surface &&
+             p_atomic_read(&(*texture)->resource_id) == 0)
+            continue;
+         total++;
+         if ((*texture)->surface) {
+            if (surf_n == surf_cap) {
+               uint32_t new_cap = surf_cap ? surf_cap * 2 : 32;
+               uint32_t *tmp = realloc(surf_ids, new_cap * sizeof(*tmp));
+               if (tmp) {
+                  surf_ids = tmp;
+                  surf_cap = new_cap;
+               }
+            }
+            if (surf_n < surf_cap)
+               surf_ids[surf_n++] = (*texture)->id;
+            continue;
+         }
+         if (n < limit)
+            ids[n] = (*texture)->id;
+         n++;
+      }
+   }
+   simple_mtx_unlock(&dev->lock);
+
+   uint32_t rw_count = heap_count;
+   uint32_t vs_count = 0;
+   if (!use_all) {
+      util_dynarray_foreach(&render->e.bound_rw_ids, uint32_t, bid) {
+         if (n < limit)
+            ids[n] = *bid;
+         n++;
+         total++;
+      }
+      rw_count = MIN2(n, limit);
+      util_dynarray_foreach(&render->e.bound_vs_ids, uint32_t, bid) {
+         if (encoder_has_id(&render->e.bound_rw_ids, render->e.bound_rw_bits,
+                            render->e.bound_rw_bits_words, *bid))
+            continue;
+         if (n < limit)
+            ids[n] = *bid;
+         n++;
+         total++;
+      }
+      vs_count = MIN2(n, limit) - rw_count;
+      util_dynarray_foreach(&render->e.bound_ids, uint32_t, bid) {
+         if (encoder_has_id(&render->e.bound_rw_ids, render->e.bound_rw_bits,
+                            render->e.bound_rw_bits_words, *bid) ||
+             encoder_has_id(&render->e.bound_vs_ids, render->e.bound_vs_bits,
+                            render->e.bound_vs_bits_words, *bid))
+            continue;
+         if (n < limit)
+            ids[n] = *bid;
+         n++;
+         total++;
+      }
+   }
+
+   if (total > limit) {
+      pvg_warn_once("a segment would name %u resources, and a submit takes %u",
+                    total, limit);
+      free(surf_ids);
+      cmd->failed = true;
+      return false;
+   }
+
+   *ids_out = ids;
+   *id_count_out = MIN2(n, limit);
+   *rw_count_out = rw_count;
+   *wire_rw_count_out = use_all ? *id_count_out : rw_count;
+   *wire_vs_count_out = use_all ? 0 : vs_count;
+   *surf_out = surf_ids;
+   *surf_count_out = surf_n;
+   return true;
+}
+
 /* Writes a render encoder's commands, as one segment or, when they are more
  * than one segment holds, as several: each after the first loads what the
  * one before it stored, and each but the last stores. */
@@ -624,24 +984,45 @@ write_render(struct pvg_render_encoder *render)
    const struct render_op *ops = render->ops.data;
    uint32_t op_count =
       util_dynarray_num_elements(&render->ops, struct render_op);
+   uint32_t *ids = NULL, *surf_ids = NULL;
+   uint32_t id_count = 0, rw_count = 0, wire_rw_count = 0, wire_vs_count = 0,
+            surf_count = 0;
+   if (!collect_render_ids(render, &ids, &id_count, &rw_count, &wire_rw_count,
+                           &wire_vs_count, &surf_ids, &surf_count))
+      return;
+   uint32_t wire_fs_count = id_count - wire_rw_count - wire_vs_count;
+   uint32_t rw_batches =
+      wire_rw_count ? (wire_rw_count + PVG_USE_BATCH - 1) / PVG_USE_BATCH : 0;
+   uint32_t vs_batches =
+      wire_vs_count ? (wire_vs_count + PVG_USE_BATCH - 1) / PVG_USE_BATCH : 0;
+   uint32_t fs_batches =
+      wire_fs_count ? (wire_fs_count + PVG_USE_BATCH - 1) / PVG_USE_BATCH : 0;
+   uint32_t batches = rw_batches + vs_batches + fs_batches;
+   size_t start_base =
+      8 + 592 + batches * 16 + 4 * id_count + 16 + 4 * PVG_MOST_SURFACE_VIEWS;
    struct render_state state = {0};
    uint32_t next = 0;
    bool first = true;
    do {
       /* What fits: the commands from `next` on that the room here takes, or
        * a fresh buffer object's when not all of them fit here. */
-      size_t start = PVG_RENDER_START + (first ? 0 : state_size(render, &state));
+      size_t start = start_base + (first ? 0 : state_size(render, &state));
       uint32_t n = 0;
       for (int tries = 0; tries < 2; tries++) {
          if (!pvg_command_buffer_make_room(cmd, start + 128))
-            return;
+            break;
          size_t room = pvg_command_buffer_room(cmd) - start;
-         size_t used = 0;
-         for (n = 0; next + n < op_count; n++) {
-            size_t size = op_size(render, &ops[next + n]);
-            if (used + size > room)
-               break;
-            used += size;
+         if (next == 0 &&
+             (uint64_t)op_count * 96ull + render->lists.size <= room) {
+            n = op_count;
+         } else {
+            size_t used = 0;
+            for (n = 0; next + n < op_count; n++) {
+               size_t size = op_size(render, &ops[next + n]);
+               if (used + size > room)
+                  break;
+               used += size;
+            }
          }
          /* All of them, or as many as a fresh buffer object would take. */
          if (next + n == op_count ||
@@ -649,13 +1030,15 @@ write_render(struct pvg_render_encoder *render)
             break;
          /* Not all of them here: in the next buffer object. */
          if (!pvg_command_buffer_make_room(cmd, SIZE_MAX))
-            return;
+            break;
       }
+      if (cmd->failed)
+         break;
       /* A pass with no commands, that only clears, is one segment. */
       if (n == 0 && next < op_count) {
          pvg_warn_once("a render command does not fit a segment");
          cmd->failed = true;
-         return;
+         break;
       }
       bool last = next + n == op_count;
       struct pvg_wire_pass part = pass;
@@ -677,7 +1060,25 @@ write_render(struct pvg_render_encoder *render)
                  next + n, op_count);
 
       pvg_wire_begin_render(wire, &part);
-      use_everything(cmd);
+      pvg_command_buffer_use_batch(cmd, ids, rw_count, true);
+      if (id_count > rw_count)
+         pvg_command_buffer_use_batch(cmd, ids + rw_count,
+                                      id_count - rw_count, false);
+      pvg_command_buffer_use_batch(cmd, surf_ids, surf_count, false);
+      for (uint32_t off = 0; off < wire_rw_count; off += PVG_USE_BATCH) {
+         uint32_t batch = MIN2(PVG_USE_BATCH, wire_rw_count - off);
+         pvg_wire_use_resources(&cmd->wire, ids + off, batch, 3, 3);
+      }
+      for (uint32_t off = 0; off < wire_vs_count; off += PVG_USE_BATCH) {
+         uint32_t batch = MIN2(PVG_USE_BATCH, wire_vs_count - off);
+         pvg_wire_use_resources(&cmd->wire, ids + wire_rw_count + off, batch,
+                                1, 3);
+      }
+      for (uint32_t off = 0; off < wire_fs_count; off += PVG_USE_BATCH) {
+         uint32_t batch = MIN2(PVG_USE_BATCH, wire_fs_count - off);
+         pvg_wire_use_resources(
+            &cmd->wire, ids + wire_rw_count + wire_vs_count + off, batch, 1, 2);
+      }
       use_surface_views(cmd, &render->pass);
       for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
          struct pvg_texture *t = render->pass.attachments[i].texture;
@@ -703,6 +1104,143 @@ write_render(struct pvg_render_encoder *render)
       next += n;
       first = false;
    } while (next < op_count && !cmd->failed);
+   free(surf_ids);
+}
+
+static bool
+render_is_noop(const struct pvg_render_encoder *render)
+{
+   if (render_has_draw(render))
+      return false;
+   for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
+      const struct pvg_pass_attachment *a = &render->pass.attachments[i];
+      if (a->resolve != NULL)
+         return false;
+      if (a->texture != NULL && a->wire.load == MTL_LOAD_ACTION_CLEAR)
+         return false;
+   }
+   return true;
+}
+
+static bool
+can_coalesce_render(const struct pvg_render_encoder *prev,
+                    const struct pvg_render_encoder *cur)
+{
+   if (prev->pass.array_length != cur->pass.array_length)
+      return false;
+   uint32_t prev_vis = prev->pass.visibility ? prev->pass.visibility->heap->id : 0;
+   uint32_t cur_vis = cur->pass.visibility ? cur->pass.visibility->heap->id : 0;
+   if (prev_vis != cur_vis)
+      return false;
+   uint32_t prev_ops = util_dynarray_num_elements(&prev->ops, struct render_op);
+   uint32_t cur_ops = util_dynarray_num_elements(&cur->ops, struct render_op);
+   if (prev_ops + cur_ops > 2048u)
+      return false;
+   bool prev_clears = false;
+   for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
+      if (prev->pass.attachments[i].texture != NULL &&
+          prev->pass.attachments[i].wire.load == MTL_LOAD_ACTION_CLEAR) {
+         prev_clears = true;
+         break;
+      }
+   }
+   if (prev_clears &&
+       (cur->pass.width > prev->pass.width || cur->pass.height > prev->pass.height))
+      return false;
+   for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
+      const struct pvg_pass_attachment *pa = &prev->pass.attachments[i];
+      const struct pvg_pass_attachment *ca = &cur->pass.attachments[i];
+      struct pvg_texture *pt =
+         (i == PVG_PASS_STENCIL) ? stencil_plane(pa->texture) : pa->texture;
+      struct pvg_texture *ct =
+         (i == PVG_PASS_STENCIL) ? stencil_plane(ca->texture) : ca->texture;
+      struct pvg_texture *pr =
+         (i == PVG_PASS_STENCIL) ? stencil_plane(pa->resolve) : pa->resolve;
+      if (texture_id(pt) != texture_id(ct) || texture_id(pr) != 0)
+         return false;
+      if (texture_id(ct) != 0) {
+         if (pa->wire.level != ca->wire.level ||
+             pa->wire.slice != ca->wire.slice ||
+             pa->wire.depth_plane != ca->wire.depth_plane)
+            return false;
+         if (ca->wire.load == MTL_LOAD_ACTION_CLEAR)
+            return false;
+         if (pa->wire.store != MTL_STORE_ACTION_STORE &&
+             ca->wire.load != MTL_LOAD_ACTION_DONT_CARE)
+            return false;
+      }
+   }
+   return true;
+}
+
+static void
+merge_render_into(struct pvg_render_encoder *prev,
+                  struct pvg_render_encoder *cur)
+{
+   bool prev_has_draw = render_has_draw(prev);
+   bool cur_has_draw = render_has_draw(cur);
+   prev->pass.width = MAX2(prev->pass.width, cur->pass.width);
+   prev->pass.height = MAX2(prev->pass.height, cur->pass.height);
+   for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
+      struct pvg_pass_attachment *pa = &prev->pass.attachments[i];
+      const struct pvg_pass_attachment *ca = &cur->pass.attachments[i];
+      pa->wire.store = ca->wire.store;
+      pa->wire.store_options = ca->wire.store_options;
+      if (ca->resolve != NULL) {
+         pa->resolve = mtl_retain(ca->resolve);
+         pa->wire.resolve_level = ca->wire.resolve_level;
+         pa->wire.resolve_slice = ca->wire.resolve_slice;
+         pa->wire.resolve_depth_plane = ca->wire.resolve_depth_plane;
+         pa->wire.resolve_filter = ca->wire.resolve_filter;
+      }
+   }
+   if (cur_has_draw) {
+      if (!prev_has_draw) {
+         prev->e.has_bound_tracking = cur->e.has_bound_tracking;
+         prev->e.use_all = cur->e.use_all;
+      } else {
+         prev->e.has_bound_tracking =
+            prev->e.has_bound_tracking && cur->e.has_bound_tracking;
+         prev->e.use_all = prev->e.use_all || cur->e.use_all;
+      }
+      if (!prev->e.use_all) {
+         uint32_t n_rw =
+            util_dynarray_num_elements(&cur->e.bound_rw_ids, uint32_t);
+         if (n_rw)
+            pvg_encoder_use_rw_resource_ids(
+               prev, util_dynarray_begin(&cur->e.bound_rw_ids), n_rw);
+         uint32_t n_vs =
+            util_dynarray_num_elements(&cur->e.bound_vs_ids, uint32_t);
+         if (n_vs)
+            pvg_encoder_use_vs_resource_ids(
+               prev, util_dynarray_begin(&cur->e.bound_vs_ids), n_vs);
+         uint32_t n_fs =
+            util_dynarray_num_elements(&cur->e.bound_ids, uint32_t);
+         if (n_fs)
+            pvg_encoder_use_resource_ids(
+               prev, util_dynarray_begin(&cur->e.bound_ids), n_fs);
+      }
+   }
+   uint32_t list_base = prev->lists.size;
+   if (cur->lists.size)
+      util_dynarray_append_dynarray(&prev->lists, &cur->lists);
+   util_dynarray_foreach(&cur->ops, struct render_op, op) {
+      struct render_op copy = *op;
+      if (copy.kind == OP_VIEWPORTS || copy.kind == OP_SCISSORS)
+         copy.list.offset += list_base;
+      util_dynarray_append(&prev->ops, copy);
+   }
+}
+
+void
+pvg_command_buffer_flush_pending_render(struct pvg_command_buffer *cmd)
+{
+   if (cmd == NULL || cmd->pending_render == NULL)
+      return;
+   struct pvg_render_encoder *r = cmd->pending_render;
+   cmd->pending_render = NULL;
+   write_render(r);
+   mtl_release(r);
 }
 
 /* Common encoder utils */
@@ -711,8 +1249,21 @@ mtl_end_encoding(void *encoder)
 {
    struct pvg_encoder *e = encoder;
    if (e->kind == PVG_ENCODER_RENDER) {
-      write_render((struct pvg_render_encoder *)e);
+      struct pvg_render_encoder *render = (struct pvg_render_encoder *)e;
+      struct pvg_command_buffer *cmd = e->cmd;
+      if (render_is_noop(render)) {
+         e->open = PVG_OPEN_NONE;
+         return;
+      }
+      if (cmd->pending_render != NULL &&
+          can_coalesce_render(cmd->pending_render, render)) {
+         merge_render_into(cmd->pending_render, render);
+      } else {
+         pvg_command_buffer_flush_pending_render(cmd);
+         cmd->pending_render = mtl_retain(render);
+      }
    } else if (e->open != PVG_OPEN_NONE) {
+      pvg_command_buffer_flush_pending_render(e->cmd);
       pvg_command_buffer_segment_end(e->cmd);
    }
    e->open = PVG_OPEN_NONE;
@@ -787,21 +1338,67 @@ mtl_encoder_pop_debug_group(void *encoder)
 #define PVG_COMPUTE_ROOM 2048
 #define PVG_COMPUTE_START (4096 + PVG_USE_BATCHES * 16 + 4 * PVG_MOST_USED)
 
+static uint32_t
+collect_device_heaps(struct pvg_device *dev, uint32_t **heaps_out,
+                     uint32_t *stack_buf, uint32_t stack_cap)
+{
+   uint32_t count = 0;
+   uint32_t cap = stack_cap;
+   uint32_t *heaps = stack_buf;
+   simple_mtx_lock(&dev->lock);
+   util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
+      if (*heap == dev->scratch)
+         continue;
+      if (count == cap) {
+         uint32_t new_cap = cap * 2;
+         uint32_t *tmp = heaps == stack_buf
+                            ? malloc(new_cap * sizeof(*tmp))
+                            : realloc(heaps, new_cap * sizeof(*tmp));
+         if (!tmp)
+            break;
+         if (heaps == stack_buf)
+            memcpy(tmp, stack_buf, count * sizeof(*tmp));
+         heaps = tmp;
+         cap = new_cap;
+      }
+      heaps[count++] = (*heap)->id;
+   }
+   simple_mtx_unlock(&dev->lock);
+   *heaps_out = heaps;
+   return count;
+}
+
 static void
-open_compute(struct pvg_compute_encoder *c)
+open_compute_with_extra(struct pvg_compute_encoder *c, size_t extra_room)
 {
    struct pvg_encoder *e = &c->e;
+   pvg_command_buffer_flush_pending_render(e->cmd);
    if (e->open == PVG_OPEN_COMPUTE &&
-       pvg_command_buffer_room(e->cmd) >= PVG_COMPUTE_ROOM)
+       pvg_command_buffer_room(e->cmd) >= MAX2((size_t)PVG_COMPUTE_ROOM, extra_room))
       return;
    if (e->open != PVG_OPEN_NONE)
       pvg_command_buffer_segment_end(e->cmd);
    e->open = PVG_OPEN_NONE;
-   if (!pvg_command_buffer_make_room(e->cmd, PVG_COMPUTE_START))
+
+   uint32_t stack_heaps[256];
+   uint32_t *heaps = stack_heaps;
+   uint32_t heap_count =
+      collect_device_heaps(e->cmd->dev, &heaps, stack_heaps,
+                           ARRAY_SIZE(stack_heaps));
+   uint32_t heap_batches =
+      heap_count ? (heap_count + PVG_USE_BATCH - 1) / PVG_USE_BATCH : 0;
+   size_t need = 4096 + heap_batches * 16 + 4 * heap_count + extra_room;
+   if (!pvg_command_buffer_make_room(e->cmd, need)) {
+      if (heaps != stack_heaps)
+         free(heaps);
       return;
+   }
    pvg_wire_begin_compute(&e->cmd->wire);
    e->open = PVG_OPEN_COMPUTE;
    memset(e->bound_valid, 0, sizeof(e->bound_valid));
+   c->emitted_bound = 0;
+   c->emitted_bound_rw = 0;
+   c->emitted_all = false;
    if (c->pipeline)
       pvg_wire_set_compute_pipeline(&e->cmd->wire, c->pipeline);
    for (unsigned i = 0; i < ARRAY_SIZE(c->threadgroup_memory); i++) {
@@ -809,21 +1406,141 @@ open_compute(struct pvg_compute_encoder *c)
          pvg_wire_set_threadgroup_memory_length(&e->cmd->wire, i,
                                                 c->threadgroup_memory[i]);
    }
-   /* Compute 135: what a kernel reaches by number. */
-   use_everything_compute(e->cmd);
+   for (uint32_t i = 0; i < heap_count; i++)
+      pvg_command_buffer_use(e->cmd, heaps[i], true);
+   for (uint32_t off = 0; off < heap_count; off += PVG_USE_BATCH) {
+      uint32_t batch = MIN2(PVG_USE_BATCH, heap_count - off);
+      pvg_wire_use_compute_resources(&e->cmd->wire, heaps + off, batch, 3);
+   }
+   if (heaps != stack_heaps)
+      free(heaps);
+}
+
+static void
+open_compute(struct pvg_compute_encoder *c)
+{
+   open_compute_with_extra(c, 0);
+}
+
+static void
+flush_compute_uses(struct pvg_compute_encoder *c)
+{
+   struct pvg_encoder *e = &c->e;
+   struct pvg_command_buffer *cmd = e->cmd;
+   if (cmd->failed || e->open != PVG_OPEN_COMPUTE)
+      return;
+
+   bool use_all = e->use_all || !e->has_bound_tracking || pvg_use_all_env();
+   if (use_all) {
+      if (c->emitted_all)
+         return;
+      struct pvg_device *dev = cmd->dev;
+      uint32_t limit = MIN2(dev->max_resources, PVG_MOST_USED);
+      uint32_t *ids = limit ? malloc(limit * sizeof(*ids)) : NULL;
+      if (ids == NULL) {
+         cmd->failed = true;
+         return;
+      }
+      uint32_t count = 0;
+      simple_mtx_lock(&dev->lock);
+      util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
+         if (!(*texture)->surface &&
+             p_atomic_read(&(*texture)->resource_id) == 0)
+            continue;
+         pvg_command_buffer_use(cmd, (*texture)->id, false);
+         if ((*texture)->surface)
+            continue;
+         if (count < limit)
+            ids[count] = (*texture)->id;
+         count++;
+      }
+      simple_mtx_unlock(&dev->lock);
+      uint32_t emit_n = MIN2(count, limit);
+      uint32_t batches =
+         emit_n ? (emit_n + PVG_USE_BATCH - 1) / PVG_USE_BATCH : 0;
+      size_t need = batches * 16 + 4 * emit_n + PVG_COMPUTE_ROOM;
+      if (emit_n && pvg_command_buffer_room(cmd) < need) {
+         pvg_command_buffer_segment_end(cmd);
+         e->open = PVG_OPEN_NONE;
+         open_compute_with_extra(c, batches * 16 + 4 * emit_n);
+         if (cmd->failed || e->open != PVG_OPEN_COMPUTE) {
+            free(ids);
+            return;
+         }
+         for (uint32_t i = 0; i < emit_n; i++)
+            pvg_command_buffer_use(cmd, ids[i], false);
+      }
+      for (uint32_t off = 0; off < emit_n; off += PVG_USE_BATCH) {
+         uint32_t batch = MIN2(PVG_USE_BATCH, emit_n - off);
+         pvg_wire_use_compute_resources(&cmd->wire, ids + off, batch, 3);
+      }
+      free(ids);
+      c->emitted_all = true;
+      return;
+   }
+
+   uint32_t total = util_dynarray_num_elements(&e->bound_ids, uint32_t);
+   uint32_t rw_total = util_dynarray_num_elements(&e->bound_rw_ids, uint32_t);
+   if (c->emitted_bound >= total && c->emitted_bound_rw >= rw_total)
+      return;
+   uint32_t *all_ids = util_dynarray_begin(&e->bound_ids);
+   uint32_t *all_rw_ids = util_dynarray_begin(&e->bound_rw_ids);
+   uint32_t remaining = total - c->emitted_bound;
+   uint32_t rw_remaining = rw_total - c->emitted_bound_rw;
+   uint32_t ro_batches =
+      remaining ? (remaining + PVG_USE_BATCH - 1) / PVG_USE_BATCH : 0;
+   uint32_t rw_batches =
+      rw_remaining ? (rw_remaining + PVG_USE_BATCH - 1) / PVG_USE_BATCH : 0;
+   size_t need = (ro_batches + rw_batches) * 16 +
+                 4 * (remaining + rw_remaining) + PVG_COMPUTE_ROOM;
+   if (pvg_command_buffer_room(cmd) < need) {
+      uint32_t all_ro_b =
+         total ? (total + PVG_USE_BATCH - 1) / PVG_USE_BATCH : 0;
+      uint32_t all_rw_b =
+         rw_total ? (rw_total + PVG_USE_BATCH - 1) / PVG_USE_BATCH : 0;
+      pvg_command_buffer_segment_end(cmd);
+      e->open = PVG_OPEN_NONE;
+      open_compute_with_extra(c, (all_ro_b + all_rw_b) * 16 +
+                                    4 * (total + rw_total));
+      if (cmd->failed || e->open != PVG_OPEN_COMPUTE)
+         return;
+   }
+   for (uint32_t off = c->emitted_bound; off < total; ) {
+      uint32_t batch_buf[PVG_USE_BATCH];
+      uint32_t bn = 0;
+      while (off < total && bn < PVG_USE_BATCH) {
+         uint32_t id = all_ids[off++];
+         if (!encoder_has_id(&e->bound_rw_ids, e->bound_rw_bits,
+                             e->bound_rw_bits_words, id))
+            batch_buf[bn++] = id;
+      }
+      if (bn) {
+         pvg_command_buffer_use_batch(cmd, batch_buf, bn, false);
+         pvg_wire_use_compute_resources(&cmd->wire, batch_buf, bn, 1);
+      }
+   }
+   for (uint32_t off = c->emitted_bound_rw; off < rw_total;
+        off += PVG_USE_BATCH) {
+      uint32_t batch = MIN2(PVG_USE_BATCH, rw_total - off);
+      pvg_command_buffer_use_batch(cmd, all_rw_ids + off, batch, true);
+      pvg_wire_use_compute_resources(&cmd->wire, all_rw_ids + off, batch, 3);
+   }
+   c->emitted_bound = total;
+   c->emitted_bound_rw = rw_total;
 }
 
 static void
 open_blit(struct pvg_compute_encoder *c)
 {
    struct pvg_encoder *e = &c->e;
+   pvg_command_buffer_flush_pending_render(e->cmd);
    if (e->open == PVG_OPEN_BLIT &&
        pvg_command_buffer_room(e->cmd) >= PVG_COMPUTE_ROOM)
       return;
    if (e->open != PVG_OPEN_NONE)
       pvg_command_buffer_segment_end(e->cmd);
    e->open = PVG_OPEN_NONE;
-   if (!pvg_command_buffer_make_room(e->cmd, PVG_COMPUTE_START))
+   if (!pvg_command_buffer_make_room(e->cmd, PVG_COMPUTE_ROOM))
       return;
    pvg_wire_begin_blit(&e->cmd->wire);
    e->open = PVG_OPEN_BLIT;
@@ -838,6 +1555,9 @@ mtl_new_compute_command_encoder(mtl_command_buffer *cmd_buffer)
       return NULL;
    c->e.kind = PVG_ENCODER_COMPUTE;
    c->e.cmd = mtl_retain(cmd_buffer);
+   util_dynarray_init(&c->e.bound_ids, NULL);
+   util_dynarray_init(&c->e.bound_vs_ids, NULL);
+   util_dynarray_init(&c->e.bound_rw_ids, NULL);
    return c;
 }
 
@@ -848,7 +1568,7 @@ buffer_at(struct pvg_encoder *e, struct pvg_buffer *buffer, uint32_t *id,
    if (buffer == NULL)
       return false;
    *id = buffer->heap->id;
-   *offset += buffer->offset;
+   *offset += buffer->heap->parent_offset + buffer->offset;
    return true;
 }
 
@@ -1044,6 +1764,7 @@ mtl_dispatch_threads(mtl_compute_encoder *encoder, struct mtl_size grid_size,
 {
    struct pvg_compute_encoder *c = encoder;
    open_compute(c);
+   flush_compute_uses(c);
    sync_table(&c->e, NULL);
    if (local_size.x == 0 || local_size.y == 0 || local_size.z == 0) {
       pvg_warn_once("a dispatch with an empty group");
@@ -1071,6 +1792,7 @@ mtl_dispatch_threadgroups_with_indirect_buffer(mtl_compute_encoder *encoder,
 {
    struct pvg_compute_encoder *c = encoder;
    open_compute(c);
+   flush_compute_uses(c);
    sync_table(&c->e, NULL);
    uint64_t offset = 0;
    struct pvg_heap *heap = pvg_device_heap_at(c->e.cmd->dev, addr, &offset);
@@ -1105,6 +1827,9 @@ mtl_new_render_command_encoder_with_descriptor(
    r->e.kind = PVG_ENCODER_RENDER;
    r->e.cmd = mtl_retain(command_buffer);
    r->e.open = PVG_OPEN_RENDER;
+   util_dynarray_init(&r->e.bound_ids, NULL);
+   util_dynarray_init(&r->e.bound_vs_ids, NULL);
+   util_dynarray_init(&r->e.bound_rw_ids, NULL);
    r->pass = *(struct pvg_render_pass *)descriptor;
    for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
       mtl_retain(r->pass.attachments[i].texture);
@@ -1242,7 +1967,8 @@ mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
    }
    add_op(r, (struct render_op){
                 .kind = OP_VISIBILITY,
-                .visibility = {mode, visibility->offset + offset},
+                .visibility = {mode, visibility->heap->parent_offset +
+                                        visibility->offset + offset},
              });
 }
 
@@ -1322,7 +2048,8 @@ mtl_draw_primitives(mtl_render_encoder *encoder,
                    .kind = OP_DRAW_INDIRECT,
                    .indirect = {.primitive = primitve_type,
                                 .buffer = cmd->args->id,
-                                .offset = cmd->args_used},
+                                .offset = cmd->args->parent_offset +
+                                          cmd->args_used},
                 });
       cmd->args_used += 16;
       return;

@@ -96,17 +96,26 @@ kk_cmd_buffer_has_work(struct kk_cmd_buffer *cmd)
 }
 
 static void
-kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
-                mtl_feedback_handler_callback callback, void *user_data)
+kk_queue_commit_batch(struct kk_queue *queue, mtl_command_buffer **cmds,
+                      uint32_t count, mtl_feedback_handler_callback callback,
+                      void *user_data)
 {
-   assert(kk_cmd_buffer_has_work(cmd));
+   if (count == 0u)
+      return;
 
    mtl_commit_options *options = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(options, callback, user_data);
 
-   mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
-                            options);
+   mtl_command_queue_commit(queue->mtl_handle, cmds, count, options);
    mtl_release(options);
+}
+
+static void
+kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+                mtl_feedback_handler_callback callback, void *user_data)
+{
+   assert(kk_cmd_buffer_has_work(cmd));
+   kk_queue_commit_batch(queue, &cmd->metal.cmd_buf, 1u, callback, user_data);
 }
 
 static VkResult
@@ -218,34 +227,60 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * Otherwise, users are playing with fire. */
    kk_device_make_resources_resident(dev);
 
+   mtl_command_buffer *batch[128];
+   uint32_t batch_count = 0u;
+
    for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
       struct kk_cmd_buffer *cmd_buffer =
          container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
 
-      if (cmd_buffer->drawable) {
-         mtl_command_queue_wait_for_drawable(queue->mtl_handle,
-                                             cmd_buffer->drawable);
+      if (cmd_buffer->drawable || cmd_buffer->submitted) {
+         if (batch_count > 0u) {
+            kk_queue_commit_batch(queue, batch, batch_count, commit_callback,
+                                  dev);
+            batch_count = 0u;
+         }
+
+         if (cmd_buffer->drawable) {
+            mtl_command_queue_wait_for_drawable(queue->mtl_handle,
+                                                cmd_buffer->drawable);
+         }
+
+         /* Metal's command buffers are one time use, re-record multiple
+          * submissions. */
+         if (cmd_buffer->submitted) {
+            VkResult result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
+            if (result != VK_SUCCESS)
+               return result;
+         } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
+            kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
+         }
+
+         cmd_buffer->submitted = true;
+
+         if (cmd_buffer->drawable) {
+            mtl_command_queue_signal_drawable(queue->mtl_handle,
+                                              cmd_buffer->drawable);
+            mtl_release(cmd_buffer->drawable);
+            cmd_buffer->drawable = NULL;
+         }
+         continue;
       }
 
-      /* Metal's command buffers are one time use, re-record multiple
-       * submissions. */
-      if (cmd_buffer->submitted) {
-         VkResult result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
-         if (result != VK_SUCCESS)
-            return result;
-      } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
-         kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
+      if (kk_cmd_buffer_has_work(cmd_buffer)) {
+         batch[batch_count++] = cmd_buffer->metal.cmd_buf;
+         if (batch_count == ARRAY_SIZE(batch)) {
+            kk_queue_commit_batch(queue, batch, batch_count, commit_callback,
+                                  dev);
+            batch_count = 0u;
+         }
       }
 
       cmd_buffer->submitted = true;
-
-      if (cmd_buffer->drawable) {
-         mtl_command_queue_signal_drawable(queue->mtl_handle,
-                                           cmd_buffer->drawable);
-         mtl_release(cmd_buffer->drawable);
-         cmd_buffer->drawable = NULL;
-      }
    }
+
+   if (batch_count > 0u)
+      kk_queue_commit_batch(queue, batch, batch_count, commit_callback, dev);
 
    for (uint32_t i = 0u; i < submit->signal_count; ++i) {
       struct vk_sync_signal *signal = &submit->signals[i];

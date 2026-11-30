@@ -36,6 +36,10 @@
 #include "util/disk_cache.h"
 #include "util/hash_table.h"
 #include "util/set.h"
+#if !defined(ENABLE_SHADER_CACHE) && defined(_WIN32)
+#include "util/mesa-blake3.h"
+#include <windows.h>
+#endif
 
 #define vk_pipeline_cache_log(cache, ...)                                      \
    if (cache->base.client_visible)                                             \
@@ -49,6 +53,199 @@ get_disk_cache(const struct vk_pipeline_cache *cache)
 
    return cache->base.device->physical->disk_cache;
 }
+
+#if !defined(ENABLE_SHADER_CACHE) && defined(_WIN32)
+#define VK_WIN32_CACHE_MAGIC 0x5258564Bu
+#define VK_WIN32_CACHE_VERSION 2u
+
+struct vk_win32_cache_hdr {
+   uint32_t magic;
+   uint32_t version;
+   uint32_t key_size;
+   uint32_t data_size;
+};
+
+static INIT_ONCE vk_win32_cache_once = INIT_ONCE_STATIC_INIT;
+static bool vk_win32_cache_enabled = false;
+static WCHAR vk_win32_cache_dir[MAX_PATH];
+
+static BOOL CALLBACK
+vk_win32_cache_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+   const char *env = getenv("RUXN_VK_SHADER_CACHE");
+   if (env && env[0] == '0' && env[1] == '\0')
+      return TRUE;
+
+   WCHAR base[MAX_PATH];
+   DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", base, ARRAY_SIZE(base));
+   if (len == 0 || len >= ARRAY_SIZE(base)) {
+      len = GetEnvironmentVariableW(L"TEMP", base, ARRAY_SIZE(base));
+      if (len == 0 || len >= ARRAY_SIZE(base))
+         return TRUE;
+   }
+
+   WCHAR ruxn_dir[MAX_PATH];
+   if (_snwprintf(ruxn_dir, ARRAY_SIZE(ruxn_dir), L"%ls\\ruxn", base) < 0)
+      return TRUE;
+   if (!CreateDirectoryW(ruxn_dir, NULL) &&
+       GetLastError() != ERROR_ALREADY_EXISTS)
+      return TRUE;
+
+   if (_snwprintf(vk_win32_cache_dir, ARRAY_SIZE(vk_win32_cache_dir),
+                  L"%ls\\vk-shader-cache", ruxn_dir) < 0)
+      return TRUE;
+   if (!CreateDirectoryW(vk_win32_cache_dir, NULL) &&
+       GetLastError() != ERROR_ALREADY_EXISTS)
+      return TRUE;
+
+   vk_win32_cache_enabled = true;
+   return TRUE;
+}
+
+static bool
+vk_win32_cache_path(const struct vk_pipeline_cache *cache, const void *key_data,
+                    size_t key_size, WCHAR *out_path, size_t out_cap)
+{
+   if (cache == NULL || cache->skip_disk_cache || cache->object_cache == NULL)
+      return false;
+
+   InitOnceExecuteOnce(&vk_win32_cache_once, vk_win32_cache_init_cb, NULL,
+                       NULL);
+   if (!vk_win32_cache_enabled)
+      return false;
+
+   struct mesa_blake3 ctx;
+   blake3_hash digest;
+   char hex[BLAKE3_HEX_LEN];
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, cache->header.uuid, sizeof(cache->header.uuid));
+   _mesa_blake3_update(&ctx, key_data, key_size);
+   _mesa_blake3_final(&ctx, digest);
+   _mesa_blake3_format(hex, digest);
+
+   WCHAR whex[BLAKE3_HEX_LEN];
+   for (size_t i = 0; i < sizeof(hex); i++)
+      whex[i] = (WCHAR)hex[i];
+
+   int n = _snwprintf(out_path, out_cap, L"%ls\\%ls.rxvk",
+                      vk_win32_cache_dir, whex);
+   return n > 0 && (size_t)n < out_cap;
+}
+
+static uint8_t *
+vk_win32_cache_read(const struct vk_pipeline_cache *cache, const void *key_data,
+                    size_t key_size, size_t *data_size_out)
+{
+   WCHAR path[MAX_PATH];
+   if (!vk_win32_cache_path(cache, key_data, key_size, path, ARRAY_SIZE(path)))
+      return NULL;
+
+   HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+   if (f == INVALID_HANDLE_VALUE)
+      return NULL;
+
+   LARGE_INTEGER fsize;
+   if (!GetFileSizeEx(f, &fsize) ||
+       fsize.QuadPart < (LONGLONG)sizeof(struct vk_win32_cache_hdr) ||
+       fsize.QuadPart > (LONGLONG)(64u * 1024u * 1024u)) {
+      CloseHandle(f);
+      return NULL;
+   }
+
+   struct vk_win32_cache_hdr hdr;
+   DWORD got = 0;
+   if (!ReadFile(f, &hdr, sizeof(hdr), &got, NULL) || got != sizeof(hdr) ||
+       hdr.magic != VK_WIN32_CACHE_MAGIC ||
+       hdr.version != VK_WIN32_CACHE_VERSION || hdr.key_size != key_size ||
+       hdr.data_size == 0 ||
+       (LONGLONG)(sizeof(hdr) + (size_t)hdr.data_size) != fsize.QuadPart) {
+      CloseHandle(f);
+      return NULL;
+   }
+
+   uint8_t *buf = malloc(hdr.data_size);
+   if (!buf) {
+      CloseHandle(f);
+      return NULL;
+   }
+
+   DWORD total = 0;
+   while (total < hdr.data_size) {
+      DWORD chunk = 0;
+      if (!ReadFile(f, buf + total, hdr.data_size - total, &chunk, NULL) ||
+          chunk == 0) {
+         free(buf);
+         CloseHandle(f);
+         return NULL;
+      }
+      total += chunk;
+   }
+   CloseHandle(f);
+
+   *data_size_out = hdr.data_size;
+   return buf;
+}
+
+static void
+vk_win32_cache_remove(const struct vk_pipeline_cache *cache,
+                      const void *key_data, size_t key_size)
+{
+   WCHAR path[MAX_PATH];
+   if (vk_win32_cache_path(cache, key_data, key_size, path, ARRAY_SIZE(path)))
+      DeleteFileW(path);
+}
+
+static void
+vk_win32_cache_write(const struct vk_pipeline_cache *cache,
+                     const void *key_data, size_t key_size, const void *data,
+                     size_t data_size)
+{
+   if (data == NULL || data_size == 0 || data_size > UINT32_MAX)
+      return;
+
+   WCHAR path[MAX_PATH];
+   if (!vk_win32_cache_path(cache, key_data, key_size, path, ARRAY_SIZE(path)))
+      return;
+
+   if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+      return;
+
+   WCHAR tmp[MAX_PATH];
+   int n = _snwprintf(tmp, ARRAY_SIZE(tmp), L"%ls.tmp.%lu.%lu", path,
+                      (unsigned long)GetCurrentProcessId(),
+                      (unsigned long)GetCurrentThreadId());
+   if (n < 0 || (size_t)n >= ARRAY_SIZE(tmp))
+      return;
+
+   HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL, NULL);
+   if (f == INVALID_HANDLE_VALUE)
+      return;
+
+   struct vk_win32_cache_hdr hdr = {
+      .magic = VK_WIN32_CACHE_MAGIC,
+      .version = VK_WIN32_CACHE_VERSION,
+      .key_size = (uint32_t)key_size,
+      .data_size = (uint32_t)data_size,
+   };
+   DWORD written = 0;
+   bool ok = WriteFile(f, &hdr, sizeof(hdr), &written, NULL) &&
+             written == sizeof(hdr);
+   size_t off = 0;
+   while (ok && off < data_size) {
+      DWORD chunk = (DWORD)MIN2(data_size - off, (size_t)0x40000000u);
+      DWORD w = 0;
+      ok = WriteFile(f, (const uint8_t *)data + off, chunk, &w, NULL) &&
+           w == chunk;
+      off += w;
+   }
+   CloseHandle(f);
+
+   if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING))
+      DeleteFileW(tmp);
+}
+#endif
 
 static bool
 vk_raw_data_cache_object_serialize(struct vk_pipeline_cache_object *object,
@@ -388,6 +585,18 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
             disk_cache_remove(disk_cache, cache_key);
          }
       }
+#if !defined(ENABLE_SHADER_CACHE) && defined(_WIN32)
+      size_t wdata_size = 0;
+      uint8_t *wdata = vk_win32_cache_read(cache, key_data, key_size, &wdata_size);
+      if (wdata) {
+         object = vk_pipeline_cache_object_deserialize(cache, key_data, key_size,
+                                                       wdata, wdata_size, ops);
+         free(wdata);
+         if (object != NULL)
+            return vk_pipeline_cache_insert_object(cache, object);
+         vk_win32_cache_remove(cache, key_data, key_size);
+      }
+#endif
 
       /* No disk cache or not found in the disk cache */
       return NULL;
@@ -454,6 +663,20 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
 
          blob_finish(&blob);
       }
+#if !defined(ENABLE_SHADER_CACHE) && defined(_WIN32)
+      else if (cache != NULL && !cache->skip_disk_cache &&
+               object->ops->serialize) {
+         struct blob blob;
+         blob_init(&blob);
+
+         if (object->ops->serialize(object, &blob) && !blob.out_of_memory) {
+            vk_win32_cache_write(cache, object->key_data, object->key_size,
+                                 blob.data, blob.size);
+         }
+
+         blob_finish(&blob);
+      }
+#endif
    }
 
    return inserted;
@@ -471,6 +694,11 @@ vk_pipeline_cache_create_and_insert_object(struct vk_pipeline_cache *cache,
       disk_cache_compute_key(disk_cache, key_data, key_size, cache_key);
       disk_cache_put(disk_cache, cache_key, data, data_size, NULL);
    }
+#if !defined(ENABLE_SHADER_CACHE) && defined(_WIN32)
+   else if (cache != NULL && !cache->skip_disk_cache) {
+      vk_win32_cache_write(cache, key_data, key_size, data, data_size);
+   }
+#endif
 
    struct vk_pipeline_cache_object *object =
        vk_pipeline_cache_object_deserialize(cache, key_data, key_size, data,
@@ -637,7 +865,7 @@ vk_pipeline_cache_create(struct vk_device *device,
 
    cache->flags = pCreateInfo->flags;
    cache->weak_ref = info->weak_ref;
-#ifndef ENABLE_SHADER_CACHE
+#if !defined(ENABLE_SHADER_CACHE) && !defined(_WIN32)
    cache->skip_disk_cache = true;
 #else
    cache->skip_disk_cache = info->skip_disk_cache;

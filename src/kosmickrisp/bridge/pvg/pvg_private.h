@@ -93,6 +93,7 @@ extern bool pvg_debug;
    } while (0)
 
 struct pvg_heap;
+struct pvg_heap_chunk;
 
 struct pvg_device {
    struct pvg_object base;
@@ -109,6 +110,7 @@ struct pvg_device {
     * that names a number with no object: the device is lost. Taken before
     * `lock`, never inside it. */
    simple_mtx_t submit_lock;
+   simple_mtx_t place_lock;
    uint32_t *ids;    /* a bit for each object number in use */
    /* For each object number, how often it was let go: a command buffer
     * that named it before knows it is another object's now. */
@@ -156,6 +158,23 @@ struct pvg_device {
    int fence_in;
    bool fence_in_ok; /* version 3, a ring of the task's own, not switched off */
 
+   /* Library suballocation chunks (mtl_compiler.c). */
+   struct util_dynarray lib_chunks;
+   simple_mtx_t lib_lock;
+
+   /* Heap suballocation chunks (mtl_heap.c). */
+   struct util_dynarray heap_chunks; /* struct pvg_heap_chunk * */
+   simple_mtx_t heap_pool_lock;
+
+   /* Recycled command-buffer BO chunks (mtl_command_queue.c). */
+   struct util_dynarray free_cmd_chunks;
+   simple_mtx_t cmd_chunk_lock;
+
+   /* Scratch arrays reused during mtl_command_queue_commit (under submit_lock). */
+   struct pvg_resource *commit_list;
+   uint32_t *commit_seen;
+   uint32_t *commit_written_seen;
+
    /* Depth and stencil states made, each kept and given again for the same
     * description: KosmicKrisp makes one for each draw whose dynamic state
     * changed, and each is an object number of the task's 1024. Past
@@ -163,11 +182,12 @@ struct pvg_device {
    struct util_dynarray depth_stencils; /* struct pvg_depth_stencil * */
 };
 
-#define PVG_KEPT_DEPTH_STENCILS 64
+#define PVG_KEPT_DEPTH_STENCILS 512
+#define PVG_MOST_BUFFERS 128u
 
 /* The longest segment the bridge writes, unless KK_PVG_SEGMENT_BYTES says
  * another. */
-#define PVG_SEGMENT_BYTES (64u * 1024u)
+#define PVG_SEGMENT_BYTES (128u * 1024u)
 
 /* Counts for KK_PVG_STATS. */
 static inline void
@@ -200,6 +220,9 @@ pvg_stats_submit(struct pvg_device *dev, uint32_t resources)
 struct pvg_heap {
    struct pvg_object base;
    struct pvg_device *dev;
+   struct pvg_heap *parent;
+   struct pvg_heap_chunk *chunk;
+   uint64_t parent_offset;
    uint32_t handle; /* the kernel driver's buffer object */
    uint64_t size;
    void *cpu;
@@ -245,6 +268,9 @@ struct pvg_texture {
    /* Operation 9 over a heap's buffer (mtl_new_texture_with_descriptor_linear):
     * no resource of its own, the heap is. */
    bool linear;
+   /* True when the texture may be sampled/read/written by a shader (needs
+    * placement/useResource; false for pure attachment-only targets). */
+   bool shader_usable;
 };
 
 /* The object of a view of kind 8 over a surface's texture. Every render
@@ -331,5 +357,18 @@ struct pvg_heap *pvg_device_heap_at(struct pvg_device *dev, uint64_t address,
 
 /* The heap's address, placed on first use. */
 uint64_t pvg_heap_gpu(struct pvg_heap *heap);
+
+/* Frees library BO pools held by the device. */
+void pvg_compiler_destroy_pools(struct pvg_device *dev);
+
+/* Frees heap suballocation pools held by the device. */
+void pvg_heap_destroy_pools(struct pvg_device *dev);
+
+/* Frees pooled command-buffer BO chunks held by the device. */
+void pvg_cmd_chunk_destroy_pool(struct pvg_device *dev);
+
+/* Batch-places unplaced textures/views in one submit when possible. */
+void pvg_place_textures_batch(mtl_texture **textures, uint32_t count);
+uint32_t pvg_texture_resource_id(mtl_texture *tex, bool *is_surface);
 
 #endif /* PVG_PRIVATE_H */

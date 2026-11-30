@@ -1402,6 +1402,31 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
          splat(ctx, air_const_float(element, 0.0), components));
       break;
    }
+   case nir_op_b2b1:
+      if (bit_size_of(src[0]) == 1) {
+         result = src[0];
+      } else {
+         struct air_value *val = to_int(ctx, src[0]);
+         struct air_value *zero =
+            splat(ctx, air_const_int(int_type(ctx, bit_size_of(val)), 0),
+                  components);
+         result = emit_compare(ctx, nir_op_ine, val, zero);
+      }
+      break;
+   case nir_op_b2b32: {
+      struct air_value *b1 = src[0];
+      if (bit_size_of(b1) != 1) {
+         struct air_value *val = to_int(ctx, b1);
+         struct air_value *zero =
+            splat(ctx, air_const_int(int_type(ctx, bit_size_of(val)), 0),
+                  components);
+         b1 = emit_compare(ctx, nir_op_ine, val, zero);
+      }
+      result = build_resize(ctx, AIR_OP_SEXT, b1,
+                            vec_type(ctx, int_type(ctx, bit_size), components));
+      break;
+   }
+
    case nir_op_b2i8:
    case nir_op_b2i16:
    case nir_op_b2i32:

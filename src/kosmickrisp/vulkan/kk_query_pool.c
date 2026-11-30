@@ -20,15 +20,20 @@
 #include "kk_query_table.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#include "c11/threads.h"
+#include "util/os_time.h"
+#if KK_PVG
+#include "kosmickrisp/bridge/pvg/pvg_render.h"
+#endif
 
 struct kk_query_report {
    uint64_t value;
 };
 
-uint16_t *
+uint32_t *
 kk_pool_index_ptr(const struct kk_query_pool *pool)
 {
-   return (uint16_t *)((uint8_t *)pool->bo->cpu + pool->index_start);
+   return (uint32_t *)((uint8_t *)pool->bo->cpu + pool->index_start);
 }
 
 static uint32_t
@@ -153,7 +158,7 @@ kk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    uint32_t index_size = 0;
    if (!kk_pool_is_ts(pool)) {
       availability_size = pool->vk.query_count * sizeof(uint32_t);
-      index_size = sizeof(uint16_t) * pool->vk.query_count;
+      index_size = sizeof(uint32_t) * pool->vk.query_count;
    }
 
    pool->index_start = align(availability_size, sizeof(struct kk_query_report));
@@ -178,7 +183,7 @@ kk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    }
 
    if (kk_pool_is_oq(pool)) {
-      uint16_t *remap_index = kk_pool_index_ptr(pool);
+      uint32_t *remap_index = kk_pool_index_ptr(pool);
 
       for (unsigned i = 0; i < pool->vk.query_count; ++i) {
          uint64_t zero = 0;
@@ -232,7 +237,7 @@ kk_DestroyQueryPool(VkDevice device, VkQueryPool queryPool,
       return;
 
    if (kk_pool_is_oq(pool)) {
-      uint16_t *remap_index = kk_pool_index_ptr(pool);
+      uint32_t *remap_index = kk_pool_index_ptr(pool);
       for (unsigned i = 0; i < pool->oq.queries; ++i) {
          kk_query_table_remove(dev, &dev->occlusion_queries, remap_index[i]);
       }
@@ -241,7 +246,8 @@ kk_DestroyQueryPool(VkDevice device, VkQueryPool queryPool,
          mtl_release(pool->ts.heap);
    }
 
-   kk_destroy_bo(dev, pool->bo);
+   if (pool->bo)
+      kk_destroy_bo(dev, pool->bo);
 
    vk_query_pool_destroy(&dev->vk, pAllocator, &pool->vk);
 }
@@ -298,6 +304,13 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
     * the reset and leave the query spuriously available. */
    if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
       cs_end(cmd);
+#if KK_PVG
+   if (kk_pool_is_ts(pool) && queryCount > 0) {
+      const struct kk_query_report *lo =
+         kk_query_report_map(kk_cmd_buffer_device(cmd), pool, firstQuery);
+      pvg_command_buffer_note_query_range(cmd->metal.cmd_buf, lo, lo + queryCount);
+   }
+#endif
 
    emit_zero_queries(cmd, pool, firstQuery, queryCount, false);
 }
@@ -442,7 +455,7 @@ kk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                                       ? MTL_VISIBILITY_RESULT_MODE_COUNTING
                                       : MTL_VISIBILITY_RESULT_MODE_BOOLEAN;
    cmd->state.gfx.dirty |= KK_DIRTY_OCCLUSION;
-   uint16_t *remap_index = kk_pool_index_ptr(pool);
+   uint32_t *remap_index = kk_pool_index_ptr(pool);
    cmd->state.gfx.occlusion.index = remap_index[query];
 }
 
@@ -490,13 +503,14 @@ kk_query_is_available(struct kk_device *dev, struct kk_query_pool *pool,
    return p_atomic_read(available) != 0;
 }
 
-#define KK_QUERY_TIMEOUT 2000000000ull
+#define KK_QUERY_TIMEOUT 20000000000ull
 
 static VkResult
 kk_query_wait_for_available(struct kk_device *dev, struct kk_query_pool *pool,
                             uint32_t query)
 {
    uint64_t abs_timeout_ns = os_time_get_absolute_timeout(KK_QUERY_TIMEOUT);
+   uint32_t spins = 0;
 
    while (os_time_get_nano() < abs_timeout_ns) {
       if (kk_query_is_available(dev, pool, query))
@@ -505,6 +519,11 @@ kk_query_wait_for_available(struct kk_device *dev, struct kk_query_pool *pool,
       VkResult status = vk_device_check_status(&dev->vk);
       if (status != VK_SUCCESS)
          return status;
+
+      if (++spins < 64u)
+         thrd_yield();
+      else
+         os_time_sleep(100);
    }
 
    return vk_device_set_lost(&dev->vk, "query timeout");
@@ -587,6 +606,13 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
     * This also gives VK_QUERY_RESULT_WAIT_BIT its meaning for timestamps. */
    if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
       cs_end(cmd);
+#if KK_PVG
+   if (kk_pool_is_ts(pool) && queryCount > 0) {
+      const struct kk_query_report *lo =
+         kk_query_report_map(kk_cmd_buffer_device(cmd), pool, firstQuery);
+      pvg_command_buffer_note_query_range(cmd->metal.cmd_buf, lo, lo + queryCount);
+   }
+#endif
 
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
    /* The resolveCounterHeap runs on the blit stage and it needs to be available
