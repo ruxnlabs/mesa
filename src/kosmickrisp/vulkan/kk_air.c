@@ -66,6 +66,18 @@ constant_at(nir_builder *b, nir_shader *nir, unsigned offset,
    return nir_build_imm(b, components, bit_size, values);
 }
 
+/* KK_AIR_CONSTANTS=0: the switch back, read once. */
+bool
+kk_air_constants_as_array(void)
+{
+   static int array = -1;
+   if (array < 0) {
+      const char *env = getenv("KK_AIR_CONSTANTS");
+      array = !(env && !strcmp(env, "0"));
+   }
+   return array;
+}
+
 static bool
 lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -107,8 +119,14 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
    }
    case nir_intrinsic_load_constant: {
-      /* The shader's constant data, which src/air does not place: each place
-       * the load may name, as a choice among immediates. */
+      /* The shader's constant data. A load at a place known here is the
+       * value itself. One at a place the shader computes is left to src/air,
+       * which puts the data in the module as an array and reads it there
+       * (constant_pointer in nir_to_air.c). KK_AIR_CONSTANTS=0 gives the way
+       * of before that: each place the load may name, as a choice among
+       * immediates, and a refusal past 256 places. */
+      if (!nir_src_is_const(intr->src[0]) && kk_air_constants_as_array())
+         return false;
       unsigned bytes = intr->def.num_components * intr->def.bit_size / 8;
       unsigned align = MAX2(nir_intrinsic_align_mul(intr), 1);
       unsigned base = nir_intrinsic_base(intr);
