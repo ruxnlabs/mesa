@@ -11,6 +11,7 @@
 #include "kk_device_memory.h"
 #include "kk_entrypoints.h"
 #include "kk_format.h"
+#include "kk_image_view.h"
 #include "kk_physical_device.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -737,7 +738,6 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
 {
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
    list_inithead(&image->block_views);
-   simple_mtx_init(&image->block_views_lock, mtx_plain);
 
    const struct wsi_image_create_info *wsi_info =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
@@ -867,7 +867,14 @@ kk_image_finish(struct kk_device *dev, struct kk_image *image,
                             pAllocator);
    }
 
-   simple_mtx_destroy(&image->block_views_lock);
+   /* A program may destroy an image before its views: take them out of the
+    * list here, so that their finish does not touch the image's memory. */
+   simple_mtx_lock(&dev->block_views_lock);
+   list_for_each_entry_safe(struct kk_image_view, view, &image->block_views,
+                            block_link)
+      list_delinit(&view->block_link);
+   simple_mtx_unlock(&dev->block_views_lock);
+
    vk_image_finish(&image->vk);
 }
 

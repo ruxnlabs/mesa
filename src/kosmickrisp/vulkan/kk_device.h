@@ -105,6 +105,11 @@ struct kk_device {
       struct list_head chunks; /* struct kk_buffer_chunk */
    } buffer_pages;
 
+   /* Guards every image's list of block views (kk_image::block_views). The
+    * device's and not the image's: a program may destroy an image before
+    * its views, and the view's finish must not reach into the image then. */
+   simple_mtx_t block_views_lock;
+
    struct kk_precompiled_cache precompiled_cache;
 
    bool has_queue;

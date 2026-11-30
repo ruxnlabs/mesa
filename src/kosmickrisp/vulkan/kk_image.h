@@ -81,9 +81,10 @@ struct kk_image {
     * in an uncompressed format that a program may store through
     * (kk_image_view::block_link). Each is a texture with a content of its
     * own there, copied into the image at the image's next barrier
-    * (kk_cmd_copy_block_views). */
+    * (kk_cmd_copy_block_views). Under kk_device::block_views_lock; the
+    * image's finish empties it, so a view that outlives its image is in no
+    * list. */
    struct list_head block_views;
-   simple_mtx_t block_views_lock;
 
    uint8_t plane_count;
    struct kk_image_plane planes[3];

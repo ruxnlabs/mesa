@@ -411,6 +411,7 @@ void
 kk_cmd_copy_block_views(struct kk_cmd_buffer *cmd, struct kk_image *image,
                         const VkImageSubresourceRange *range)
 {
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_image_plane *plane = &image->planes[0];
    const enum pipe_format image_format = plane->layout.format.pipe;
    const uint32_t bw_px = util_format_get_blockwidth(image_format);
@@ -421,7 +422,7 @@ kk_cmd_copy_block_views(struct kk_cmd_buffer *cmd, struct kk_image *image,
    const uint32_t range_layers =
       vk_image_subresource_layer_count(&image->vk, range);
 
-   simple_mtx_lock(&image->block_views_lock);
+   simple_mtx_lock(&dev->block_views_lock);
    list_for_each_entry(struct kk_image_view, view, &image->block_views,
                        block_link) {
       mtl_texture *texture = view->planes[0].mtl_handle_subres;
@@ -477,5 +478,5 @@ kk_cmd_copy_block_views(struct kk_cmd_buffer *cmd, struct kk_image *image,
          }
       }
    }
-   simple_mtx_unlock(&image->block_views_lock);
+   simple_mtx_unlock(&dev->block_views_lock);
 }

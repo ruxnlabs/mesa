@@ -192,9 +192,9 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
          if (KK_PVG && (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
              image->vk.image_type == VK_IMAGE_TYPE_2D && view_plane == 0 &&
              list_is_empty(&view->block_link)) {
-            simple_mtx_lock(&image->block_views_lock);
+            simple_mtx_lock(&dev->block_views_lock);
             list_addtail(&view->block_link, &image->block_views);
-            simple_mtx_unlock(&image->block_views_lock);
+            simple_mtx_unlock(&dev->block_views_lock);
          }
 
          /* Adjust for new base texture pointing to subresource */
@@ -307,13 +307,11 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
 void
 kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view)
 {
-   if (!list_is_empty(&view->block_link)) {
-      struct kk_image *image =
-         container_of(view->vk.image, struct kk_image, vk);
-      simple_mtx_lock(&image->block_views_lock);
-      list_delinit(&view->block_link);
-      simple_mtx_unlock(&image->block_views_lock);
-   }
+   /* The image may be gone already (its finish took the view out of its
+    * list): nothing of the image is touched here. */
+   simple_mtx_lock(&dev->block_views_lock);
+   list_delinit(&view->block_link);
+   simple_mtx_unlock(&dev->block_views_lock);
 
    for (uint8_t plane = 0; plane < view->plane_count; plane++) {
       if (view->planes[plane].mtl_handle_sampled)
