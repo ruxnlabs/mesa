@@ -632,9 +632,15 @@ static void
 say_stats_shaders(struct pvg_device *dev)
 {
    fprintf(stderr,
-           "kk-pvg: stats: shaders: %u compiled, %u taken from the cache\n",
+           "kk-pvg: stats: shaders: %u compiled, %u taken from the cache, "
+           "in %llu ms; %u functions handed to the device, %u pipelines "
+           "made with code in %llu ms\n",
            (unsigned)pvg_read(dev, shaders_compiled),
-           (unsigned)pvg_read(dev, shaders_cached));
+           (unsigned)pvg_read(dev, shaders_cached),
+           (unsigned long long)(pvg_read(dev, shader_ns) / 1000000),
+           (unsigned)pvg_read(dev, functions),
+           (unsigned)pvg_read(dev, pipelines),
+           (unsigned long long)(pvg_read(dev, pipeline_ns) / 1000000));
 }
 
 static void
