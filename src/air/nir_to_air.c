@@ -2698,7 +2698,7 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
    struct air_value *coord = NULL, *bias = NULL, *lod = NULL, *comparator = NULL;
    struct air_value *offset = NULL, *ddx = NULL, *ddy = NULL, *sample = NULL;
    struct air_value *min_lod = NULL, *texture_element = NULL;
-   struct air_value *sampler_element = NULL;
+   struct air_value *max_lod = NULL, *sampler_element = NULL;
    struct air_value *texture_handle = NULL, *sampler_handle = NULL;
    struct tex_kind kind;
 
@@ -2731,6 +2731,11 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
          break;
       case nir_tex_src_min_lod:
          min_lod = to_float(ctx, value);
+         break;
+      case nir_tex_src_max_lod_kk:
+         /* The sampler's maxLod, which kk_nir_lower_descriptors gives a
+          * level query (nir_texop_lod) beside its minLod. */
+         max_lod = to_float(ctx, value);
          break;
       case nir_tex_src_texture_offset:
          texture_element = value;
@@ -2932,6 +2937,17 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
                   i ? "unclamped" : "clamped", prefix, kind.dim);
          both[i] = air_call(ctx, name, ctx->f32, args.values, args.count);
       }
+      /* As KosmicKrisp's MSL writer: Metal holds the level to the
+       * texture's levels, then the bias is added and the level held to the
+       * sampler's minLod and maxLod again (nir_to_msl.c, nir_texop_lod). */
+      if (bias)
+         both[0] = fbinop(ctx, AIR_OP_FADD, both[0], bias);
+      if (min_lod)
+         both[0] = air_math(ctx, "fmax", true, false,
+                            (struct air_value *[]){both[0], min_lod}, 2);
+      if (max_lod)
+         both[0] = air_math(ctx, "fmin", true, false,
+                            (struct air_value *[]){both[0], max_lod}, 2);
       struct air_value *value =
          air_const_poison(air_type_vector(ctx->m, ctx->f32, 2));
       for (unsigned i = 0; i < 2; i++)
