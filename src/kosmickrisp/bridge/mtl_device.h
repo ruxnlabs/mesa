@@ -96,6 +96,32 @@ void mtl_device_note_query_wait_given_up(mtl_device *dev, uint32_t pool,
                                          uint32_t query, uint32_t type,
                                          uint32_t count, uint64_t ns);
 void mtl_device_note_query_reset(mtl_device *dev, uint32_t queries);
+/* A Vulkan call a thread can sleep in, entered and left: the scope's file
+ * has a place for each thread that is in one, with the call, a number and
+ * since when, so that a program with every thread asleep is read with no
+ * debugger (pvg/pvg_scope.h, PVG_WAITS, whose kinds these are). The answer
+ * of the begin goes to the end; NULL is fine. Only the bridge of the Linux
+ * guest. */
+enum mtl_device_wait {
+   MTL_DEVICE_WAIT_SYNC_FILE = 4,
+   MTL_DEVICE_WAIT_FENCES = 10,
+   MTL_DEVICE_WAIT_SEMAPHORES = 11,
+   MTL_DEVICE_WAIT_ACQUIRE = 12,
+   MTL_DEVICE_WAIT_PRESENT = 13,
+   MTL_DEVICE_WAIT_SUBMIT = 14,
+   MTL_DEVICE_WAIT_QUEUE_IDLE = 15,
+   MTL_DEVICE_WAIT_DEVICE_IDLE = 16,
+   MTL_DEVICE_WAIT_QUERY_RESULTS = 17,
+};
+/* The Vulkan part takes the device for lost, or turns a submit away for a
+ * loss before: it says so nowhere in a build without debugging, and a
+ * program that goes on then waits for fences nothing signals. `what`: 1 a
+ * submit after the loss, 2 a wait for a sync file failed. Only the bridge of
+ * the Linux guest. */
+void mtl_device_note_vulkan_lost(mtl_device *dev, uint32_t what, int error);
+void *mtl_device_wait_begin(mtl_device *dev, enum mtl_device_wait kind,
+                            uint64_t number);
+void mtl_device_wait_end(mtl_device *dev, void *wait);
 /* The two other things a program can ask for ever with no system call: an
  * event's status, and a timeline semaphore's value. */
 void mtl_device_note_event_status(mtl_device *dev, bool set);

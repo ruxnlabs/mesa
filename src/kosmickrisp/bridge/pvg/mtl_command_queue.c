@@ -910,8 +910,11 @@ wait_for_times(struct pvg_queue *queue)
    if (!queue->has_thread)
       return;
    mtx_lock(&queue->lock);
+   struct pvg_scope_wait *in =
+      queue->timed ? pvg_wait_begin(queue->dev, PVG_W_timestamps, 0) : NULL;
    while (queue->timed)
       cnd_wait(&queue->changed, &queue->lock);
+   pvg_wait_end(queue->dev, in);
    mtx_unlock(&queue->lock);
 }
 
@@ -1334,6 +1337,9 @@ event_wait(struct pvg_event *event, uint64_t value, uint64_t timeout_ms)
    }
    bool reached = true;
    mtx_lock(&event->lock);
+   /* An event has no device: the wait is said in the file of one there is. */
+   struct pvg_scope_wait *in =
+      event->value < value ? pvg_wait_begin(NULL, PVG_W_event, value) : NULL;
    while (event->value < value) {
       if (timeout_ms == UINT64_MAX) {
          cnd_wait(&event->changed, &event->lock);
@@ -1344,6 +1350,7 @@ event_wait(struct pvg_event *event, uint64_t value, uint64_t timeout_ms)
       }
    }
    mtx_unlock(&event->lock);
+   pvg_wait_end(NULL, in);
    return reached;
 }
 

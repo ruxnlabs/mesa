@@ -310,6 +310,7 @@ pvg_device_wait_result(struct pvg_device *dev, uint64_t stamp)
 
    int ret;
    uint64_t start = os_time_get_nano();
+   struct pvg_scope_wait *in = pvg_wait_begin(dev, PVG_W_submit_done, stamp);
    do {
       /* A second at a time, so that a wait that never ends says so. */
       struct drm_pvg_wait wait = {
@@ -320,6 +321,7 @@ pvg_device_wait_result(struct pvg_device *dev, uint64_t stamp)
       if (ret == -ETIMEDOUT)
          pvg_log("still waiting for submit %llu\n", (unsigned long long)stamp);
    } while (ret == -ETIMEDOUT);
+   pvg_wait_end(dev, in);
    uint64_t waited = os_time_get_nano() - start;
    pvg_count(dev, waits, 1);
    pvg_count(dev, wait_ns, waited);
@@ -660,6 +662,41 @@ mtl_device_note_present(mtl_device *device, uint32_t images, int result)
       pvg_count(dev, frames, images);
    else
       pvg_scope_event(dev, PVG_E_swapchain_gone, PVG_NUMS(-(int64_t)result));
+}
+
+static_assert((int)MTL_DEVICE_WAIT_SYNC_FILE == PVG_W_sync_file &&
+              (int)MTL_DEVICE_WAIT_FENCES == PVG_W_wait_for_fences &&
+              (int)MTL_DEVICE_WAIT_SEMAPHORES == PVG_W_wait_semaphores &&
+              (int)MTL_DEVICE_WAIT_ACQUIRE == PVG_W_acquire_image &&
+              (int)MTL_DEVICE_WAIT_PRESENT == PVG_W_present &&
+              (int)MTL_DEVICE_WAIT_SUBMIT == PVG_W_queue_submit &&
+              (int)MTL_DEVICE_WAIT_QUEUE_IDLE == PVG_W_queue_wait_idle &&
+              (int)MTL_DEVICE_WAIT_DEVICE_IDLE == PVG_W_device_wait_idle &&
+              (int)MTL_DEVICE_WAIT_QUERY_RESULTS == PVG_W_query_results,
+              "the Vulkan part's waits are the scope's kinds");
+
+void
+mtl_device_note_vulkan_lost(mtl_device *device, uint32_t what, int error)
+{
+   struct pvg_device *dev = device;
+   pvg_fault(dev, PVG_E_vulkan_lost, PVG_NUMS(what, error),
+             "the Vulkan part takes the device for lost: %s",
+             what == 1 ? "a submit came after the loss, it is turned away "
+                         "and what it would signal is never signalled"
+                       : "a wait for a sync file failed");
+}
+
+void *
+mtl_device_wait_begin(mtl_device *device, enum mtl_device_wait kind,
+                      uint64_t number)
+{
+   return pvg_wait_begin(device, (enum pvg_wait)kind, number);
+}
+
+void
+mtl_device_wait_end(mtl_device *device, void *wait)
+{
+   pvg_wait_end(device, wait);
 }
 
 void

@@ -11,6 +11,10 @@
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
 #if KK_PVG
+#include "kk_entrypoints.h"
+#include "vk_common_entrypoints.h"
+#include "vk_queue.h"
+
 #include "util/libsync.h"
 #include "util/os_file.h"
 #include "util/os_time.h"
@@ -197,9 +201,16 @@ kk_sync_file_wait(struct vk_device *device, struct vk_sync *sync,
       uint64_t rel = abs_timeout_ns > now ? abs_timeout_ns - now : 0;
       timeout_ms = MIN2(rel / 1000000 + (rel % 1000000 ? 1 : 0), INT32_MAX);
    }
-   if (sync_wait(s->fd, timeout_ms) == 0)
+   struct kk_device *dev = container_of(device, struct kk_device, vk);
+   void *in = timeout_ms ? mtl_device_wait_begin(dev->mtl_handle,
+                                                 MTL_DEVICE_WAIT_SYNC_FILE, 0)
+                         : NULL;
+   int ret = sync_wait(s->fd, timeout_ms);
+   int error = errno;
+   mtl_device_wait_end(dev->mtl_handle, in);
+   if (ret == 0)
       return VK_SUCCESS;
-   return errno == ETIME ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
+   return error == ETIME ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
 }
 
 static VkResult
@@ -242,4 +253,81 @@ const struct vk_sync_type kk_sync_file_type = {
    .import_sync_file = kk_sync_file_import,
    .export_sync_file = kk_sync_file_export,
 };
+
+/* The calls a thread can sleep in, taken here only to tell the bridge's
+ * scope that a thread is in one and since when (bridge/pvg/pvg_scope.h,
+ * the waits): a program with every thread asleep is read from that. The
+ * common code does the work. */
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_WaitForFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences,
+                 VkBool32 waitAll, uint64_t timeout)
+{
+   VK_FROM_HANDLE(kk_device, dev, device);
+   void *in = timeout ? mtl_device_wait_begin(dev->mtl_handle,
+                                              MTL_DEVICE_WAIT_FENCES,
+                                              fenceCount)
+                      : NULL;
+   VkResult result =
+      vk_common_WaitForFences(device, fenceCount, pFences, waitAll, timeout);
+   mtl_device_wait_end(dev->mtl_handle, in);
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_WaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo *pWaitInfo,
+                  uint64_t timeout)
+{
+   VK_FROM_HANDLE(kk_device, dev, device);
+   void *in = timeout ? mtl_device_wait_begin(dev->mtl_handle,
+                                              MTL_DEVICE_WAIT_SEMAPHORES,
+                                              pWaitInfo->semaphoreCount)
+                      : NULL;
+   VkResult result = vk_common_WaitSemaphores(device, pWaitInfo, timeout);
+   mtl_device_wait_end(dev->mtl_handle, in);
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
+                const VkSubmitInfo2 *pSubmits, VkFence fence)
+{
+   VK_FROM_HANDLE(vk_queue, queue, _queue);
+   struct kk_device *dev =
+      container_of(queue->base.device, struct kk_device, vk);
+   /* The common code turns the submit away, and its fences and semaphores
+    * are never signalled: a program that does not look at the result waits
+    * for them for ever, and nothing else says why. */
+   if (p_atomic_read(&dev->vk._lost.lost) > 0)
+      mtl_device_note_vulkan_lost(dev->mtl_handle, 1, 0);
+   void *in = mtl_device_wait_begin(dev->mtl_handle, MTL_DEVICE_WAIT_SUBMIT,
+                                    submitCount);
+   VkResult result =
+      vk_common_QueueSubmit2(_queue, submitCount, pSubmits, fence);
+   mtl_device_wait_end(dev->mtl_handle, in);
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_QueueWaitIdle(VkQueue _queue)
+{
+   VK_FROM_HANDLE(vk_queue, queue, _queue);
+   struct kk_device *dev =
+      container_of(queue->base.device, struct kk_device, vk);
+   void *in =
+      mtl_device_wait_begin(dev->mtl_handle, MTL_DEVICE_WAIT_QUEUE_IDLE, 0);
+   VkResult result = vk_common_QueueWaitIdle(_queue);
+   mtl_device_wait_end(dev->mtl_handle, in);
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_DeviceWaitIdle(VkDevice device)
+{
+   VK_FROM_HANDLE(kk_device, dev, device);
+   void *in =
+      mtl_device_wait_begin(dev->mtl_handle, MTL_DEVICE_WAIT_DEVICE_IDLE, 0);
+   VkResult result = vk_common_DeviceWaitIdle(device);
+   mtl_device_wait_end(dev->mtl_handle, in);
+   return result;
+}
 #endif

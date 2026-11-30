@@ -10,6 +10,7 @@
  *   the counters, 64 bits each
  *   the events' counts, 64 bits for each code
  *   the rings' records, struct pvg_scope_record
+ *   the waits, struct pvg_scope_wait (the dictionary says where)
  *   the dictionary, text
  *
  * A reader takes every offset and size from the head and every name from the
@@ -105,6 +106,7 @@ struct pvg_scope_record {
 static_assert(sizeof(struct pvg_scope_head) == 256, "the scope's head");
 static_assert(sizeof(struct pvg_scope_ring) == 32, "a ring's head");
 static_assert(sizeof(struct pvg_scope_record) == 64, "a record");
+static_assert(sizeof(struct pvg_scope_wait) == 32, "a wait");
 
 static const char *const ring_names[PVG_RING_COUNT] = {
    [PVG_RING_FAULTS] = "faults",
@@ -145,7 +147,7 @@ realtime_ns(void)
 
 /* The dictionary, as snprintf writes: returns its length, whatever fits. */
 static size_t
-write_dictionary(char *out, size_t size)
+write_dictionary(char *out, size_t size, uint32_t waits_offset)
 {
    size_t at = 0;
 #define SAY(...)                                                               \
@@ -162,6 +164,15 @@ write_dictionary(char *out, size_t size)
    SAY("event %u %s %s %s %s\n", code, #name, #class,                          \
        ring_names[PVG_RING_##ring], format);
    PVG_EVENTS(X)
+#undef X
+   /* A reader of before takes neither line for anything. */
+   SAY("# waits OFFSET PLACES BYTES: each place is tid u32, kind u32, since "
+       "(realtime ns) u64, number u64, spare u64; kind 0 is no wait\n");
+   SAY("waits %u %u %u\n", waits_offset, PVG_SCOPE_WAITS,
+       (unsigned)sizeof(struct pvg_scope_wait));
+   SAY("# wait KIND NAME TEXT\n");
+#define X(kind, name, text) SAY("wait %u %s %s\n", kind, #name, text);
+   PVG_WAITS(X)
 #undef X
 #undef SAY
    return at;
@@ -330,16 +341,19 @@ make_file(struct pvg_device *dev)
       return false;
    }
 
-   size_t dict_bytes = write_dictionary(NULL, 0) + 1;
+   /* The longest the dictionary gets, whatever the waits' offset is. */
+   size_t dict_bytes = write_dictionary(NULL, 0, UINT32_MAX) + 1;
    uint32_t rings_offset = sizeof(struct pvg_scope_head);
    uint32_t counters_offset =
       rings_offset + PVG_RING_COUNT * sizeof(struct pvg_scope_ring);
    uint32_t events_offset = counters_offset + PVG_N_COUNT * sizeof(uint64_t);
    uint32_t records_offset =
       align(events_offset + PVG_EVENT_CODES * sizeof(uint64_t), 64);
-   uint32_t dict_offset = records_offset;
+   uint32_t waits_offset = records_offset;
    for (unsigned r = 0; r < PVG_RING_COUNT; r++)
-      dict_offset += ring_records[r] * sizeof(struct pvg_scope_record);
+      waits_offset += ring_records[r] * sizeof(struct pvg_scope_record);
+   uint32_t dict_offset =
+      waits_offset + PVG_SCOPE_WAITS * sizeof(struct pvg_scope_wait);
    uint64_t bytes = align64(dict_offset + dict_bytes, 4096);
 
    /* All of the file's memory is taken now: a page of /dev/shm that is not
@@ -377,7 +391,8 @@ make_file(struct pvg_device *dev)
    head->events_offset = events_offset;
    head->event_codes = PVG_EVENT_CODES;
    head->dict_offset = dict_offset;
-   head->dict_bytes = dict_bytes - 1;
+   head->dict_bytes =
+      write_dictionary((char *)file + dict_offset, dict_bytes, waits_offset);
    head->rings_offset = rings_offset;
    head->ring_count = PVG_RING_COUNT;
    head->ring_head_bytes = sizeof(struct pvg_scope_ring);
@@ -391,7 +406,6 @@ make_file(struct pvg_device *dev)
       snprintf(rings[r].name, sizeof(rings[r].name), "%s", ring_names[r]);
       records_offset += ring_records[r] * sizeof(struct pvg_scope_record);
    }
-   write_dictionary((char *)file + dict_offset, dict_bytes);
    memcpy(head->magic, PVG_SCOPE_MAGIC, sizeof(head->magic));
 
    scope->file = file;
@@ -399,6 +413,9 @@ make_file(struct pvg_device *dev)
    scope->fd = fd;
    scope->counts = (uint64_t *)(file + counters_offset);
    scope->event_counts = (uint64_t *)(file + events_offset);
+   scope->waits = (struct pvg_scope_wait *)(file + waits_offset);
+   snprintf(scope->path, sizeof(scope->path), "/dev/shm/kk-pvg-%u/%s",
+            (unsigned)geteuid(), file_name);
    return true;
 }
 
@@ -493,6 +510,65 @@ thread_id(void)
    if (tid == 0)
       tid = syscall(SYS_gettid);
    return tid;
+}
+
+static struct pvg_scope_wait *
+wait_take(struct pvg_scope *scope, enum pvg_wait kind, uint64_t number)
+{
+   struct pvg_scope_wait *waits = scope->waits;
+   if (waits == NULL)
+      return NULL;
+   uint32_t tid = thread_id();
+   /* A thread mostly finds the place it had: few threads wait at once. */
+   for (unsigned i = 0; i < PVG_SCOPE_WAITS; i++) {
+      struct pvg_scope_wait *wait = &waits[(tid + i) % PVG_SCOPE_WAITS];
+      if (p_atomic_read(&wait->tid) != 0 ||
+          p_atomic_cmpxchg(&wait->tid, 0, tid) != 0)
+         continue;
+      wait->number = number;
+      wait->since_ns = realtime_ns();
+      p_atomic_set(&wait->kind, kind);
+      return wait;
+   }
+   return NULL;
+}
+
+struct pvg_scope_wait *
+pvg_wait_begin(struct pvg_device *dev, enum pvg_wait kind, uint64_t number)
+{
+   if (dev)
+      return wait_take(&dev->scope, kind, number);
+   struct pvg_scope_wait *wait = NULL;
+   simple_mtx_lock(&scope_lock);
+   for (unsigned i = 0; i < ARRAY_SIZE(scope_devices) && wait == NULL; i++) {
+      if (scope_devices[i])
+         wait = wait_take(&scope_devices[i]->scope, kind, number);
+   }
+   simple_mtx_unlock(&scope_lock);
+   return wait;
+}
+
+void
+pvg_wait_end(struct pvg_device *dev, struct pvg_scope_wait *wait)
+{
+   if (wait == NULL)
+      return;
+   if (dev) {
+      p_atomic_set(&wait->kind, 0);
+      p_atomic_set(&wait->tid, 0);
+      return;
+   }
+   /* The device the place was taken of may be gone, and its file with it. */
+   simple_mtx_lock(&scope_lock);
+   for (unsigned i = 0; i < ARRAY_SIZE(scope_devices); i++) {
+      struct pvg_scope_wait *waits =
+         scope_devices[i] ? scope_devices[i]->scope.waits : NULL;
+      if (waits && wait >= waits && wait < waits + PVG_SCOPE_WAITS) {
+         p_atomic_set(&wait->kind, 0);
+         p_atomic_set(&wait->tid, 0);
+      }
+   }
+   simple_mtx_unlock(&scope_lock);
 }
 
 /* The record itself. Threads take places one after another with one atomic

@@ -511,15 +511,25 @@ kk_query_wait_for_available(struct kk_device *dev, struct kk_query_pool *pool,
                             uint32_t query)
 {
    uint64_t abs_timeout_ns = os_time_get_absolute_timeout(KK_QUERY_TIMEOUT);
+#if KK_PVG
+   /* It spins, two seconds at most: the scope says who and for what. */
+   void *in = mtl_device_wait_begin(dev->mtl_handle,
+                                    MTL_DEVICE_WAIT_QUERY_RESULTS, query);
+#endif
 
-   while (os_time_get_nano() < abs_timeout_ns) {
-      if (kk_query_is_available(dev, pool, query))
-         return VK_SUCCESS;
-
-      VkResult status = vk_device_check_status(&dev->vk);
-      if (status != VK_SUCCESS)
-         return status;
+   VkResult status = VK_SUCCESS;
+   bool available = false;
+   while (!available && status == VK_SUCCESS &&
+          os_time_get_nano() < abs_timeout_ns) {
+      available = kk_query_is_available(dev, pool, query);
+      if (!available)
+         status = vk_device_check_status(&dev->vk);
    }
+#if KK_PVG
+   mtl_device_wait_end(dev->mtl_handle, in);
+#endif
+   if (available || status != VK_SUCCESS)
+      return status;
 
 #if KK_PVG
    /* The loss is the Vulkan part's alone, and a build without debugging

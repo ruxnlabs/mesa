@@ -6,7 +6,7 @@
 Reads the files KosmicKrisp's bridge for Apple's paravirtualized graphics
 device keeps of itself, one for each device of each process, in
 /dev/shm/kk-pvg-UID/ (pvg_scope.h beside this file says what they are): the
-head, the counters, and the last events. In the guest, or anywhere on a copy
+head, the counters, the threads that are in a wait now, and the last events. In the guest, or anywhere on a copy
 of a file: it is whole after its process fell too.
 
 With no FILE, every file of the user's folder in /dev/shm. Every name comes
@@ -94,10 +94,14 @@ def read(path, live_asked=True):
      dict_offset, dict_bytes, rings_offset, ring_count, ring_head_bytes,
      record_bytes) = HEAD.unpack_from(data)
 
-    counters, events = {}, {}
+    counters, events, wait_kinds, waits_at = {}, {}, {}, None
     for line in data[dict_offset:dict_offset + dict_bytes].decode(
             "utf-8", "replace").splitlines():
         part = line.split(" ", 5)
+        if part[0] == "waits" and len(part) == 4:
+            waits_at = [int(x) for x in part[1:]]
+        elif part[0] == "wait" and len(part) >= 4:
+            wait_kinds[int(part[1])] = (part[2], line.split(" ", 3)[3])
         if part[0] == "counter" and len(part) == 6:
             counters[int(part[1])] = {"name": part[2], "kind": part[3],
                                       "unit": part[4], "text": part[5]}
@@ -123,7 +127,25 @@ def read(path, live_asked=True):
         "counters": {},
         "events_seen": {},
         "events": [],
+        "waits": [],
     }
+    # The threads that are in a wait now: a place each, kind 0 for none.
+    if waits_at and waits_at[2] >= 24:
+        for i in range(waits_at[1]):
+            at = waits_at[0] + i * waits_at[2]
+            if at + 24 > len(data):
+                break
+            tid, kind, since, number = struct.unpack_from("<IIQQ", data, at)
+            if kind and tid:
+                wait_name, wait_text = wait_kinds.get(
+                    kind, ("wait_%d" % kind, ""))
+                out["waits"].append({
+                    "tid": tid, "kind": kind, "name": wait_name,
+                    "number": number, "since_ns": since,
+                    "since": when(since),
+                    "for_s": round(max(0, time.time() - since / 1e9), 1),
+                    "text": wait_text.replace("{0}", str(number))})
+        out["waits"].sort(key=lambda x: x["since_ns"])
     for i in range(counter_count):
         value, = struct.unpack_from("<Q", data, counters_offset + 8 * i)
         c = counters.get(i, {"name": "counter_%d" % i, "kind": "?",
@@ -206,6 +228,9 @@ def show(one, count, everything, out=sys.stdout):
     if "lost" in one:
         w("  THE DEVICE IS LOST since %s for E%d %s\n" % (
             one["lost"]["since"], one["lost"]["code"], one["lost"]["name"]))
+    for x in one["waits"]:
+        w("  thread %d is in %s since %s (%.1f s to now): %s\n" % (
+            x["tid"], x["name"], x["since"][11:], x["for_s"], x["text"]))
     w("  counters:\n")
     for name, c in one["counters"].items():
         if c["value"] or everything:
@@ -234,8 +259,11 @@ def main():
     parser.add_argument("--watch", type=float, metavar="SECONDS")
     args = parser.parse_args()
 
+    # Beside a scope file may lie what its process answered an ask for its
+    # threads' stacks with (pvg_stacks.c).
     files = args.files or sorted(
-        glob.glob("/dev/shm/kk-pvg-%d/*" % os.getuid()))
+        f for f in glob.glob("/dev/shm/kk-pvg-%d/*" % os.getuid())
+        if ".stacks" not in os.path.basename(f))
     if not files:
         sys.exit("kk-pvg-scope: no file given and none in /dev/shm/kk-pvg-%d"
                  % os.getuid())

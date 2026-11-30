@@ -177,9 +177,30 @@ kk_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    VK_FROM_HANDLE(vk_queue, queue, _queue);
    struct kk_device *dev =
       container_of(queue->base.device, struct kk_device, vk);
+   void *in = mtl_device_wait_begin(dev->mtl_handle, MTL_DEVICE_WAIT_PRESENT,
+                                    pPresentInfo->swapchainCount);
    VkResult result = wsi_QueuePresentKHR(_queue, pPresentInfo);
+   mtl_device_wait_end(dev->mtl_handle, in);
    mtl_device_note_present(dev->mtl_handle, pPresentInfo->swapchainCount,
                            result);
+   return result;
+}
+
+/* And the one a thread can sleep in for an image, said to the scope as a
+ * wait (kk_sync.c has the others); vkAcquireNextImageKHR comes here through
+ * the common code. */
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_AcquireNextImage2KHR(VkDevice device,
+                        const VkAcquireNextImageInfoKHR *pAcquireInfo,
+                        uint32_t *pImageIndex)
+{
+   VK_FROM_HANDLE(kk_device, dev, device);
+   void *in = pAcquireInfo->timeout
+                 ? mtl_device_wait_begin(dev->mtl_handle,
+                                         MTL_DEVICE_WAIT_ACQUIRE, 0)
+                 : NULL;
+   VkResult result = wsi_AcquireNextImage2KHR(device, pAcquireInfo, pImageIndex);
+   mtl_device_wait_end(dev->mtl_handle, in);
    return result;
 }
 #endif

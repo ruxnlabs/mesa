@@ -12,8 +12,11 @@
  * - a count for each event's code;
  * - rings of the last events, each a record of a time, a thread, a code
  *   and five numbers;
- * - a dictionary: the counters' names and the events' names and formats as
- *   text, so that a reader needs no table of its own.
+ * - the waits: a place for each thread that is now in a wait of ours that
+ *   can last, with what it waits for and since when;
+ * - a dictionary: the counters' names, the events' names and formats and the
+ *   waits' as text, and where the waits lie, so that a reader needs no table
+ *   of its own.
  * The mapping is the file's, so what was written is still there after the
  * process aborted or was killed, with no signal handler: a flight recorder.
  * bridge/pvg/kk-pvg-scope reads it, in the guest or on a copy elsewhere.
@@ -361,7 +364,12 @@ enum pvg_scope_ring_id {
    X(82, sampler_lod_bias, E, FAULTS,                                          \
      "a sampler's bias on the level of detail is not written")                 \
    X(83, sampler_reduction, E, FAULTS,                                         \
-     "a sampler's reduction mode is not written")
+     "a sampler's reduction mode is not written")                               \
+   /* What the Vulkan part does with no word of its own. */                    \
+   X(84, vulkan_lost, E, FAULTS,                                               \
+     "the Vulkan part takes the device for lost (1 a submit came after the "   \
+     "loss: it is turned away and what it would signal is never signalled, "   \
+     "2 a wait for a sync file failed: {0}), errno {1}")
 
 enum pvg_scope_code {
 #define X(code, name, class, ring, format) PVG_E_##name = code,
@@ -372,6 +380,49 @@ enum pvg_scope_code {
 /* A count for each code up to here; the head says how many, so the number
  * may grow. */
 #define PVG_EVENT_CODES 128u
+
+/* The waits: every place of ours where a thread sleeps for what another
+ * thread, the kernel driver or the window system brings, and the Vulkan
+ * calls a program sleeps in. A thread that enters one takes a place in the
+ * file's table and gives it back when it leaves, so a reader sees who is in
+ * what, for what number and since when, with no signal and no debugger: a
+ * hang with every thread asleep is read from it. A kind, a name and a text
+ * with {0} for the wait's number. A kind is never given another meaning. */
+#define PVG_WAITS(X)                                                           \
+   X(1, submit_done, "the kernel driver's WAIT for submit {0}")                \
+   X(2, event, "value {0} of a fence's or a semaphore's event, which the "     \
+               "queue's thread signals after the submits before it, or the "   \
+               "program")                                                      \
+   X(3, timestamps, "the queue's thread, which writes the timestamps of the "  \
+                    "submits before")                                          \
+   X(4, sync_file, "a sync file of another device's or the kernel driver's")   \
+   X(10, wait_for_fences, "vkWaitForFences on {0} fences")                     \
+   X(11, wait_semaphores, "vkWaitSemaphores on {0} semaphores")                \
+   X(12, acquire_image, "vkAcquireNextImageKHR")                               \
+   X(13, present, "vkQueuePresentKHR of {0} swapchains")                       \
+   X(14, queue_submit, "vkQueueSubmit of {0} batches")                         \
+   X(15, queue_wait_idle, "vkQueueWaitIdle")                                   \
+   X(16, device_wait_idle, "vkDeviceWaitIdle")                                 \
+   X(17, query_results, "vkGetQueryPoolResults with the wait flag, from "      \
+                        "query {0} on")
+
+enum pvg_wait {
+#define X(kind, name, text) PVG_W_##name = kind,
+   PVG_WAITS(X)
+#undef X
+};
+
+/* A place in the table. `tid` is taken first and given back last; a reader
+ * takes a place for a wait while `kind` is not 0. */
+struct pvg_scope_wait {
+   uint32_t tid;
+   uint32_t kind;
+   uint64_t since_ns; /* realtime */
+   uint64_t number;
+   uint64_t spare;
+};
+
+#define PVG_SCOPE_WAITS 128u
 
 /* What a device has of the scope. `counts` and `event_counts` are in the
  * file, or in memory of the device's own when there is no file: who counts
@@ -384,6 +435,8 @@ struct pvg_scope {
    int fd;
    void *own; /* the counts' memory when there is no file */
    uint64_t touched; /* when the file's time was last set */
+   struct pvg_scope_wait *waits; /* in the file, or NULL */
+   char path[128]; /* the file's, for what is written beside it */
 };
 
 /* The counters. A count is added to by any thread; a gauge is set or moved
@@ -446,5 +499,14 @@ void pvg_scope_fault(struct pvg_device *dev, enum pvg_scope_code code,
  * `stamp` is the submit it came out at, or 0. */
 void pvg_scope_lost(struct pvg_device *dev, enum pvg_scope_code cause,
                     uint64_t stamp, const char *message);
+
+/* A thread enters a wait and leaves it. `dev` may be NULL where the place
+ * has none (an event): the wait then goes to a device there is. The answer
+ * is NULL when there is no file or no place free, and pvg_wait_end takes
+ * that. Two atomic writes each; a wait inside a wait takes a place of its
+ * own. */
+struct pvg_scope_wait *pvg_wait_begin(struct pvg_device *dev,
+                                      enum pvg_wait kind, uint64_t number);
+void pvg_wait_end(struct pvg_device *dev, struct pvg_scope_wait *wait);
 
 #endif /* PVG_SCOPE_H */

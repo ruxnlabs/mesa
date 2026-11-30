@@ -20,6 +20,7 @@
 
 #include "util/os_time.h"
 
+#include <errno.h>
 #include <unistd.h>
 
 struct kk_commit_data {
@@ -201,8 +202,10 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
             continue;
          VkResult result = vk_sync_wait(&dev->vk, wait->sync, 0, 0,
                                         OS_TIMEOUT_INFINITE);
-         if (result != VK_SUCCESS)
+         if (result != VK_SUCCESS) {
+            mtl_device_note_vulkan_lost(dev->mtl_handle, 2, errno);
             return vk_queue_set_lost(&queue->vk, "a sync_file wait failed");
+         }
          continue;
       }
 #endif
