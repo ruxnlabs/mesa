@@ -1440,6 +1440,12 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
       result = build_resize(ctx, AIR_OP_ZEXT, src[0],
                             vec_type(ctx, int_type(ctx, bit_size), components));
       break;
+   case nir_op_b2b32:
+      /* A bool of 32 bits, as a bool in memory is kept: all its bits are
+       * the one bit, 0 or ~0. */
+      result = build_resize(ctx, AIR_OP_SEXT, src[0],
+                            vec_type(ctx, int_type(ctx, bit_size), components));
+      break;
 
    case nir_op_f2i8:
    case nir_op_f2i16:
