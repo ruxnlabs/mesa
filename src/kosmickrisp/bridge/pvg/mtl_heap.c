@@ -844,6 +844,19 @@ mtl_heap_texture_size_and_align_with_descriptor(mtl_device *device,
       *align_B = PVG_WIRE_PAGE;
 }
 
+uint64_t
+mtl_device_texture_level_bytes(mtl_device *device,
+                               struct kk_image_layout *layout)
+{
+   struct pvg_wire_texture desc;
+   struct pvg_device *dev = device;
+   texture_desc(layout, &desc, dev->bc_3d_on, dev->msaa2_on);
+   /* Asked of one plane of a 3D level, as a 2D one. */
+   desc.array_length = 1;
+   desc.levels = 1;
+   return texture_slice_bytes(&desc, texel_of(layout->format.pipe));
+}
+
 static void
 surface_view_destroy(struct pvg_object *object)
 {

@@ -192,6 +192,26 @@ kk_image_layout_calc_offsets(const struct kk_device *dev,
       calc_layout.depth_px = 1u;
    }
 
+#if KK_PVG
+   /* The device of the Linux guest has no sparse tiles (the bridge says a
+    * tile of nothing), and no padding: a slice's levels lie one after the
+    * other, each as many bytes as its rows of texels or blocks take. The
+    * device's own numbers, then, not whole pages a level. */
+   layout->level_offsets_B[0] = 0;
+   assert(layout->levels < ARRAY_SIZE(layout->level_offsets_B));
+   for (uint8_t level = 0; level < layout->levels; ++level) {
+      calc_layout.width_px = u_minify(layout->width_px, level);
+      calc_layout.height_px = u_minify(layout->height_px, level);
+      layout->level_offsets_B[level + 1] =
+         layout->level_offsets_B[level] +
+         mtl_device_texture_level_bytes(dev->mtl_handle, &calc_layout);
+   }
+   /* (A 3D image's stride is a mean over its planes: not held against.) */
+   assert(layout->type == MTL_TEXTURE_TYPE_3D ||
+          layout->level_offsets_B[layout->levels] <= layout->layer_stride_B);
+   return;
+#endif
+
    /* Default sparse tile size follows regular tile size */
    uint32_t tile_size_B = mtl_sparse_tile_size_in_bytes(dev->mtl_handle);
    struct mtl_size tile_size_el =

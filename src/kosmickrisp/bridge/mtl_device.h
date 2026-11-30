@@ -55,6 +55,13 @@ uint64_t mtl_device_pageless_allocated_size(mtl_device *dev);
 /* Whether a BC texture may be of type 3D (KK_PVG_BC3D=0: not). Only the
  * bridge of the Linux guest. */
 bool mtl_device_supports_bc_3d(mtl_device *dev);
+/* The bytes one level of one slice takes in a texture's memory as the
+ * device lays it out, not rounded to pages: `layout` describes that level
+ * alone (one layer, one level). A slice's levels lie one after the other,
+ * so the sum of the levels before one is where it begins in its slice. Only
+ * the bridge of the Linux guest. */
+uint64_t mtl_device_texture_level_bytes(mtl_device *dev,
+                                        struct kk_image_layout *layout);
 /* One more shader compiled, or one more taken from a cache instead, for the
  * line KK_PVG_STATS says of them. Only the bridge of the Linux guest. */
 void mtl_device_count_shader(mtl_device *dev, bool from_cache);
