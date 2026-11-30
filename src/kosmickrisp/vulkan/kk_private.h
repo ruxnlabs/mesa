@@ -35,6 +35,13 @@
 #define KK_MAX_MULTIVIEW_VIEW_COUNT    32
 #define KK_TEXTURE_BUFFER_WIDTH        (1u << 14)
 #define KK_MAX_OCCLUSION_QUERIES       (32768)
+/* That many are what a pass's visibility buffer holds: 256 KiB of results,
+ * as far as Metal lets a visibility offset reach. With the bridge of the
+ * Linux guest the device has several such buffers, pages of its table of
+ * occlusion queries, and a pass is cut where its queries go on in another
+ * (kk_query_table.h, kk_device.c for KK_PVG_QUERIES). */
+#define KK_PVG_OCCLUSION_PAGES         (16)
+#define KK_MAX_OCCLUSION_PAGES         (128)
 #define KK_MIN_SAMPLE_LOCATION         (0.0f)
 #define KK_MAX_SAMPLE_LOCATION         (0.9375f)
 

@@ -1528,8 +1528,15 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
    }
 
    if (gfx->dirty & KK_DIRTY_OCCLUSION) {
-      mtl_set_visibility_result_mode(enc, gfx->occlusion.mode,
-                                     gfx->occlusion.index * sizeof(uint64_t));
+      const struct kk_query_table *table = &dev->occlusion_queries;
+#if KK_PVG
+      /* The query's page of the table, which may not be the pass's own. */
+      mtl_set_visibility_result_buffer(
+         enc, kk_query_table_page(table, gfx->occlusion.index)->map);
+#endif
+      mtl_set_visibility_result_mode(
+         enc, gfx->occlusion.mode,
+         kk_query_table_place(table, gfx->occlusion.index) * sizeof(uint64_t));
    }
 }
 

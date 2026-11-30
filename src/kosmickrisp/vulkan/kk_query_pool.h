@@ -29,6 +29,9 @@ struct kk_query_pool {
    struct kk_bo *bo;
 
    uint32_t index_start;
+   /* An occlusion pool's queries' addresses in the device's table, 64 bits
+    * each, for the kernels that reset and copy. */
+   uint32_t addr_start;
    uint32_t query_start;
    uint32_t query_stride;
 
@@ -41,6 +44,8 @@ struct kk_query_pool {
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_query_pool, vk.base, VkQueryPool,
                                VK_OBJECT_TYPE_QUERY_POOL)
 
-uint16_t *kk_pool_index_ptr(const struct kk_query_pool *pool);
+/* An occlusion pool's places in the device's table, one of 32 bits for
+ * each query: the table may hold more than 65536. */
+uint32_t *kk_pool_index_ptr(const struct kk_query_pool *pool);
 
 #endif /* KK_QUERY_POOL_H */

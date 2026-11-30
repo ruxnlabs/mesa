@@ -128,7 +128,8 @@ kk_init_sampler_heap(struct kk_device *dev, struct kk_sampler_heap *h)
    /* We optimistically size the table to fit the maximum number of samplers we
     * advertise. If this exceeds the hardware sampler limit, it is handled by
     * additional checks in `kk_sampler_heap_add_locked` */
-   VkResult result = kk_query_table_init(dev, &h->table, MSL_MAX_SAMPLERS);
+   VkResult result =
+      kk_query_table_init(dev, &h->table, MSL_MAX_SAMPLERS, 1, false);
 
    if (result != VK_SUCCESS) {
       ralloc_free(h->ht);
@@ -253,6 +254,40 @@ kk_get_timestamp(struct vk_device *device, uint64_t *timestamp)
    return VK_SUCCESS;
 }
 
+/* The pages of the device's table of occlusion queries, each of the 32768
+ * results a pass's visibility buffer holds, and whether each is a heap alone.
+ *
+ * With the bridge of the Linux guest the host writes a pass's visibility
+ * results only below 256 KiB from the heap's start: a table that is a piece
+ * of a slab reads 0 for every query, so there a page is a heap alone. And a
+ * game in a match asked for more than 32768 queries: there are up to 16
+ * pages, made as the table fills, and a pass is cut where its queries go on
+ * in another page. KK_PVG_QUERIES=0 gives back one page that is a piece of a
+ * slab; a number gives pages for that many queries. Read once. */
+static uint32_t
+kk_occlusion_pages(bool *alone)
+{
+#if KK_PVG
+   static uint32_t pages;
+   static bool pages_alone;
+   if (pages == 0) {
+      const char *value = getenv("KK_PVG_QUERIES");
+      unsigned long long asked =
+         (unsigned long long)KK_PVG_OCCLUSION_PAGES * KK_MAX_OCCLUSION_QUERIES;
+      if (value && value[0])
+         asked = strtoull(value, NULL, 0);
+      pages_alone = asked != 0;
+      pages = CLAMP(DIV_ROUND_UP(asked, KK_MAX_OCCLUSION_QUERIES), 1,
+                    KK_MAX_OCCLUSION_PAGES);
+   }
+   *alone = pages_alone;
+   return pages;
+#else
+   *alone = false;
+   return 1;
+#endif
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_CreateDevice(VkPhysicalDevice physicalDevice,
                 const VkDeviceCreateInfo *pCreateInfo,
@@ -331,8 +366,10 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (result != VK_SUCCESS)
       goto fail_mem_cache;
 
+   bool pages_alone;
+   uint32_t pages = kk_occlusion_pages(&pages_alone);
    result = kk_query_table_init(dev, &dev->occlusion_queries,
-                                KK_MAX_OCCLUSION_QUERIES);
+                                KK_MAX_OCCLUSION_QUERIES, pages, pages_alone);
    if (result != VK_SUCCESS)
       goto fail_meta;
 
