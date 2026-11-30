@@ -219,8 +219,6 @@ struct pvg_device;
      "the most such one after another")                                        \
    X(swapchains, count, -, "swapchains made")                                  \
    X(frames, count, -, "images presented")                                     \
-   X(present_ns, count, ns, "time spent in vkQueuePresentKHR")                 \
-   X(present_ns_most, most, ns, "the longest vkQueuePresentKHR")               \
    X(presents_with_id, count, -, "images presented with a present id")         \
    X(present_waits, count, -, "waits for a present's id")                      \
    X(present_waits_out, count, -, "of them those whose time ran out")          \

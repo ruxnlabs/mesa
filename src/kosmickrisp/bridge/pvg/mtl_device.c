@@ -876,8 +876,8 @@ void
 mtl_device_note_present_time(mtl_device *device, uint64_t ns, uint32_t with_id)
 {
    struct pvg_device *dev = device;
-   pvg_count(dev, present_ns, ns);
-   pvg_most(dev, present_ns_most, ns);
+   /* The time itself is counted with the call (mtl_device_note_call). */
+   (void)ns;
    if (with_id)
       pvg_count(dev, presents_with_id, with_id);
 }
