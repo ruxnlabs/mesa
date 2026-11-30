@@ -163,6 +163,9 @@ enum pvg_scope_ring_id {
      "object {0} of the wire's kind {1} was refused: errno {2}")               \
    X(12, process_exit, I, NOTABLE,                                             \
      "the process ends by exit, the device still there")                       \
+   X(13, swapchain_asked, I, NOTABLE,                                          \
+     "a swapchain is asked for: VkFormat {0}, colour space {1}, usage "        \
+     "{2:x}, flags {3:x}, present mode {4}")                                   \
    X(11, device_lost, E, FAULTS,                                               \
      "the device is lost for {0:code}, at submit {1}")                         \
    /* The device and its numbers. */                                           \

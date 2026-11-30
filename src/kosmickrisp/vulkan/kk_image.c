@@ -62,8 +62,20 @@ format_is_32bit_float(enum pipe_format p_format)
 /* DRM_FORMAT_MOD_LINEAR, from drm_fourcc.h. */
 #define KK_DRM_FORMAT_MOD_LINEAR 0ull
 
+/* The formats of a surface: BGRA8, read as it lies or as sRGB. The bytes
+ * are the same, so whoever takes the surface in reads it as unorm whatever
+ * the one who drew it called it. X11's swapchain offers both whatever the
+ * driver says, and a game that took sRGB (Counter-Strike 2) got no swapchain:
+ * the common code found no modifier for it and said out of host memory. */
+bool
+kk_is_surface_format(VkFormat format)
+{
+   return format == VK_FORMAT_B8G8R8A8_UNORM ||
+          format == VK_FORMAT_B8G8R8A8_SRGB;
+}
+
 /* What the bridge of the Linux guest makes a surface of the kernel driver:
- * one plane, level, layer and sample of BGRA8 unorm in 2D, four bytes a
+ * one plane, level, layer and sample of BGRA8 in 2D, four bytes a
  * pixel from one row to the next. A surface's texture is of kind 11. It is
  * the one picture the display and other files take, so it is what an
  * exported image and the LINEAR modifier are. */
@@ -72,7 +84,7 @@ kk_is_surface_form(VkFormat format, VkImageType type, uint32_t levels,
                    uint32_t layers, VkSampleCountFlagBits samples,
                    VkImageCreateFlags flags)
 {
-   return format == VK_FORMAT_B8G8R8A8_UNORM && type == VK_IMAGE_TYPE_2D &&
+   return kk_is_surface_format(format) && type == VK_IMAGE_TYPE_2D &&
           levels == 1 && layers == 1 && samples == VK_SAMPLE_COUNT_1_BIT &&
           !(flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
@@ -294,7 +306,7 @@ VkFormatFeatureFlags2
 kk_get_linear_modifier_features(struct kk_physical_device *pdev,
                                 VkFormat vk_format)
 {
-   if (vk_format != VK_FORMAT_B8G8R8A8_UNORM)
+   if (!kk_is_surface_format(vk_format))
       return 0;
    return kk_get_image_plane_format_features(pdev, vk_format,
                                              VK_IMAGE_TILING_OPTIMAL, 0) &

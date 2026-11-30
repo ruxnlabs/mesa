@@ -56,6 +56,9 @@ void mtl_device_count_shader(mtl_device *dev, bool from_cache);
  * VkResult, and a present of so many images with its. Only the bridge of the
  * Linux guest. */
 void mtl_device_note_compile(mtl_device *dev, uint32_t shaders, uint64_t ns);
+void mtl_device_note_swapchain_asked(mtl_device *dev, uint32_t format,
+                                     uint32_t color_space, uint32_t usage,
+                                     uint32_t flags, uint32_t present_mode);
 void mtl_device_note_swapchain(mtl_device *dev, uint32_t width,
                                uint32_t height, uint32_t images, int result);
 void mtl_device_note_present(mtl_device *dev, uint32_t images, int result);

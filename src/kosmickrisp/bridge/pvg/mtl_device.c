@@ -579,6 +579,16 @@ mtl_device_note_compile(mtl_device *device, uint32_t shaders, uint64_t ns)
 }
 
 void
+mtl_device_note_swapchain_asked(mtl_device *device, uint32_t format,
+                                uint32_t color_space, uint32_t usage,
+                                uint32_t flags, uint32_t present_mode)
+{
+   struct pvg_device *dev = device;
+   pvg_scope_event(dev, PVG_E_swapchain_asked,
+                   PVG_NUMS(format, color_space, usage, flags, present_mode));
+}
+
+void
 mtl_device_note_swapchain(mtl_device *device, uint32_t width, uint32_t height,
                           uint32_t images, int result)
 {

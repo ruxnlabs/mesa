@@ -29,6 +29,7 @@ kk_get_image_format_features(struct kk_physical_device *pdevice,
 /* The bridge of the Linux guest: the bytes from row to row of a surface for
  * an image this wide. */
 uint32_t kk_surface_pitch(uint32_t width);
+bool kk_is_surface_format(VkFormat format);
 
 /* The bridge of the Linux guest: the features of the LINEAR modifier, which
  * is a surface of the kernel driver. */

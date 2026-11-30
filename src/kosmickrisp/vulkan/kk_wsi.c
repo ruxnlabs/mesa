@@ -120,7 +120,7 @@ kk_get_blit_queue(VkDevice device)
 static PFN_vkGetPhysicalDeviceFormatProperties kk_wsi_format_properties_next;
 
 /* What the window system may make a swapchain image of: a surface, which is
- * BGRA8 unorm alone. Wayland's lists every format the compositor takes that
+ * BGRA8 alone, as unorm or as sRGB. Wayland's lists every format the compositor takes that
  * can be rendered to, and vkcube took the first, RGBA16F, which the bridge
  * cannot give the compositor. */
 static VKAPI_ATTR void VKAPI_CALL
@@ -128,7 +128,7 @@ kk_wsi_format_properties(VkPhysicalDevice physicalDevice, VkFormat format,
                          VkFormatProperties *props)
 {
    kk_wsi_format_properties_next(physicalDevice, format, props);
-   if (format != VK_FORMAT_B8G8R8A8_UNORM)
+   if (!kk_is_surface_format(format))
       props->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
 }
 
@@ -159,6 +159,10 @@ kk_CreateSwapchainKHR(VkDevice device,
                       VkSwapchainKHR *pSwapchain)
 {
    VK_FROM_HANDLE(kk_device, dev, device);
+   mtl_device_note_swapchain_asked(dev->mtl_handle, pCreateInfo->imageFormat,
+                                   pCreateInfo->imageColorSpace,
+                                   pCreateInfo->imageUsage, pCreateInfo->flags,
+                                   pCreateInfo->presentMode);
    VkResult result =
       wsi_CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
    mtl_device_note_swapchain(dev->mtl_handle, pCreateInfo->imageExtent.width,
