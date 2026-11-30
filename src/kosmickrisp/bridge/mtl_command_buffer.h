@@ -34,7 +34,9 @@ void mtl_command_buffer_pop_debug_group(mtl_command_buffer *command_buffer);
  * A shader reaches a buffer by its address and a texture by its resource id,
  * and the device runs a submit only with what it names. So the driver says
  * what each command buffer can reach: a set of object numbers, a bit for
- * each of the 16384 a task has, that a descriptor set gathers as it is
+ * each of the 32768 a task has (a kernel driver may say fewer, and one that
+ * says more has every command buffer name everything), that a descriptor
+ * set gathers as it is
  * written (mtl_reach_buffer, mtl_reach_texture) and a draw or a dispatch
  * hands on, and single buffers and addresses beside it. A set's bits are
  * few, so behind its MTL_REACH_WORDS words it keeps a bit for each word
@@ -42,7 +44,7 @@ void mtl_command_buffer_pop_debug_group(mtl_command_buffer *command_buffer);
  * driver does not follow is given all the device has, as every command
  * buffer was before, and is counted by kind for KK_PVG_STATS.
  * KK_PVG_REACH=all gives every command buffer everything. */
-#define MTL_REACH_WORDS 512
+#define MTL_REACH_WORDS 1024
 #define MTL_REACH_SIZE  (MTL_REACH_WORDS + MTL_REACH_WORDS / 32)
 
 enum mtl_reach_kind {
