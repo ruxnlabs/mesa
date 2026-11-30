@@ -295,19 +295,50 @@ surface_reached(const struct pvg_command_buffer *cmd,
  * A command buffer that reaches everything by number (a set that may change
  * after it is bound) names every texture, some thousand under a game. None
  * when there are more than a submit can name: the command buffer is then
- * failed. */
+ * failed.
+ *
+ * Every texture, once a submit (pvg_name_once): the host was seen to give a
+ * shader what an earlier render segment of the same submit named by
+ * useResource, and naming some thousand costs it milliseconds a segment. So
+ * a render segment that would name every texture leaves them to the last
+ * one that did, if the commit will send both in one submit
+ * (pvg_command_buffer_cut) and no texture was made since; it names its
+ * heaps, and its surfaces' views, itself. cmd->listed_by says so to the
+ * segment's writer. A compute segment names what it reads itself and is
+ * leant on by none: only render segments were tried. With
+ * KK_PVG_NAME_ONCE=2 the one that named them may be in an earlier submit of
+ * the command buffer; the first such segment of a submit then puts every
+ * texture into the submit's list, and names none. */
 static uint32_t
-reachable(struct pvg_command_buffer *cmd)
+reachable(struct pvg_command_buffer *cmd, bool render)
 {
    struct pvg_device *dev = cmd->dev;
    uint32_t whole = cmd->reach_whole | cmd->reach_whole_pass;
    bool all = dev->reach_all || whole;
    uint32_t most = dev->max_resources;
    uint32_t n = 0, heaps = 0, surfaces = 0;
+   uint32_t index =
+      util_dynarray_num_elements(&cmd->segments, struct pvg_command_segment);
+   bool once = render && pvg_name_once() && !dev->reach_all &&
+               every_texture(cmd);
+   /* Whether the textures' names are left to an earlier segment, and
+    * whether this one lists them all the same. */
+   bool lean = false, list = false;
    util_dynarray_clear(&cmd->names);
+   cmd->listed_by = 0;
    if (cmd->failed)
       return 0;
    simple_mtx_lock(&dev->lock);
+   if (once && cmd->once_segment != UINT32_MAX &&
+       cmd->once_textures == dev->textures_made) {
+      uint32_t cut = pvg_command_buffer_cut(cmd, index);
+      if (pvg_name_once() == 2) {
+         lean = true;
+         list = cmd->once_listed < cut;
+      } else {
+         lean = cmd->once_segment >= cut;
+      }
+   }
    util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
       if (*heap == dev->scratch)
          continue;
@@ -331,11 +362,30 @@ reachable(struct pvg_command_buffer *cmd)
       }
       if (!every_texture(cmd) && !reached(cmd, (*texture)->id))
          continue;
+      /* Named by the segment this one leans on, and listed by it, or
+       * here when that one is in another submit. */
+      if (lean) {
+         if (list)
+            pvg_command_buffer_use(cmd, (*texture)->id, false);
+         continue;
+      }
       pvg_command_buffer_use(cmd, (*texture)->id, false);
       if (n < most)
          util_dynarray_append(&cmd->names, (*texture)->id);
       n++;
    }
+   if (lean) {
+      if (list)
+         cmd->once_listed = index;
+      cmd->listed_by = cmd->once_listed + 1;
+      pvg_count(dev, segments_named_by, 1);
+   } else if (once && n <= most) {
+      cmd->once_segment = index;
+      cmd->once_listed = index;
+      cmd->once_textures = dev->textures_made;
+   }
+   if (!lean && every_texture(cmd))
+      pvg_count(dev, segments_whole, 1);
    simple_mtx_unlock(&dev->lock);
    /* What a list near the device's number is made of, said once. */
    if (n + surfaces > dev->max_resources * 3 / 4)
@@ -775,7 +825,7 @@ write_render(struct pvg_render_encoder *render)
    do {
       /* What fits: the commands from `next` on that the room here takes, or
        * a fresh buffer object's when not all of them fit here. */
-      size_t start = render_start(reachable(cmd)) +
+      size_t start = render_start(reachable(cmd, true)) +
                      (first ? 0 : state_size(render, &state));
       uint32_t n = 0;
       for (int tries = 0; tries < 2; tries++) {
@@ -847,6 +897,9 @@ write_render(struct pvg_render_encoder *render)
          keep_state(&state, &ops[i]);
       }
       pvg_command_buffer_segment_end(cmd, PVG_SEGMENT_RENDER);
+      if (cmd->listed_by && !cmd->failed)
+         util_dynarray_top_ptr(&cmd->segments, struct pvg_command_segment)
+            ->listed_by = cmd->listed_by;
       next += n;
       first = false;
    } while (next < op_count && !cmd->failed);
@@ -959,7 +1012,7 @@ open_compute(struct pvg_compute_encoder *c)
    end_open(e);
    /* Compute 135 for what a kernel reaches by number has its room too. */
    if (!pvg_command_buffer_make_room(
-          e->cmd, PVG_COMPUTE_START + names_size(reachable(e->cmd))))
+          e->cmd, PVG_COMPUTE_START + names_size(reachable(e->cmd, false))))
       return;
    pvg_wire_begin_compute(&e->cmd->wire);
    e->open = PVG_OPEN_COMPUTE;

@@ -102,6 +102,9 @@ struct pvg_device;
    X(submits_long, count, -, "submits that named more than 256 resources")     \
    X(name_bytes, count, bytes,                                                 \
      "bytes segments spent on naming what their shaders reach")                \
+   X(segments_whole, count, -, "segments that named every texture")            \
+   X(segments_named_by, count, -,                                              \
+     "segments that left every texture's name to an earlier segment")          \
    X(submits_not_sent, count, -, "submits not sent for their long list")       \
    X(submits_refused, count, -, "submits the kernel driver refused")           \
    X(waits, count, -, "waits for a submit that was not done yet")              \
@@ -204,6 +207,10 @@ enum pvg_scope_ring_id {
      "a command buffer the bridge could not write was committed")              \
    X(37, timed_submit_failed, I, FAULTS,                                       \
      "submit {0}, which ends at a timestamp, failed: errno {1}")               \
+   X(38, names_in_other_submit, E, FAULTS,                                     \
+     "segment {0} leaves its textures to a segment before its submit, "        \
+     "which begins at {1} and has {2} segments and {3} resources: it is "      \
+     "not sent")                                                               \
    /* A command buffer's memory. */                                            \
    X(40, segments_no_memory, E, FAULTS,                                        \
      "no memory for a command buffer's next segments")                         \

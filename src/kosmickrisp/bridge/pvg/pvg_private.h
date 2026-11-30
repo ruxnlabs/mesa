@@ -122,6 +122,10 @@ struct pvg_device {
     * kind 2: each submit lists them all. */
    struct util_dynarray heaps;
    struct util_dynarray textures;
+   /* Counts the textures of kind 2 that joined the list, under the lock: a
+    * segment that leaves the naming of every texture to an earlier one of
+    * its submit sees by it that none came since (mtl_encoder.c). */
+   uint32_t textures_made;
    /* Every view of kind 8 over a surface's texture that its maker still
     * has: a render segment names them, for a shader to read the surface
     * (mtl_encoder.c). */

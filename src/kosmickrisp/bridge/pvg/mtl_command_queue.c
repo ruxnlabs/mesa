@@ -306,6 +306,10 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cmd->reach_whole = 0;
    cmd->reach_whole_pass = 0;
    cmd->reach_whole_ever = 0;
+   cmd->once_segment = UINT32_MAX;
+   cmd->once_listed = UINT32_MAX;
+   cmd->listed_by = 0;
+   cmd->cut = 0;
    cmd->reach_serial++;
    util_dynarray_clear(&cmd->written);
    pvg_command_buffer_release_held(cmd);
@@ -355,6 +359,57 @@ pvg_command_buffer_make_room(struct pvg_command_buffer *cmd, size_t bytes)
       pvg_log("a command buffer goes on in buffer object %u, its %u.\n",
               chunk->handle, cmd->chunk + 1);
    return true;
+}
+
+int
+pvg_name_once(void)
+{
+   static int once = -1;
+   if (once < 0) {
+      const char *value = getenv("KK_PVG_NAME_ONCE");
+      once = value && value[0] >= '0' && value[0] <= '2' ? value[0] - '0'
+                                                         : PVG_NAME_ONCE;
+   }
+   return once;
+}
+
+/* The most segments a submit has. */
+static uint32_t
+segments_per_submit(const struct pvg_device *dev)
+{
+   return MAX2(MIN2(dev->max_buffers, 16), 1);
+}
+
+/* The segments of the submit that begins at segment `s`, of at most
+ * `most`: a submit ends where a timestamp is. */
+static uint32_t
+segments_to_stamp(struct pvg_command_buffer *cmd, uint32_t s, uint32_t most,
+                  bool *timed)
+{
+   uint32_t n = most;
+   util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
+      if (t->segments > s && t->segments <= s + n) {
+         n = t->segments - s;
+         *timed = true;
+      }
+   }
+   return n;
+}
+
+uint32_t
+pvg_command_buffer_cut(struct pvg_command_buffer *cmd, uint32_t segment)
+{
+   /* Timestamps come in the order of the segments, so a submit that began
+    * before `segment` ends where it did when its own segments were asked
+    * for. */
+   for (;;) {
+      bool timed = false;
+      uint32_t n = segments_to_stamp(cmd, cmd->cut,
+                                     segments_per_submit(cmd->dev), &timed);
+      if (segment < cmd->cut + n)
+         return cmd->cut;
+      cmd->cut += n;
+   }
 }
 
 void
@@ -913,7 +968,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          pvg_scope_event(dev, p->cause, PVG_NUMS(0));
          continue;
       }
-      uint32_t per_submit = MIN2(dev->max_buffers, 16);
+      uint32_t per_submit = segments_per_submit(dev);
       /* Timestamps before any segment: now. */
       util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
          if (t->segments == 0)
@@ -921,15 +976,10 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       }
       bool stopped = false;
       for (uint32_t s = 0; s < segment_count && !stopped;) {
-         uint32_t n = MIN2(per_submit, segment_count - s);
          /* A submit ends where a timestamp is. */
          bool timed = false;
-         util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
-            if (t->segments > s && t->segments <= s + n) {
-               n = t->segments - s;
-               timed = true;
-            }
-         }
+         uint32_t n = segments_to_stamp(
+            cmd, s, MIN2(per_submit, segment_count - s), &timed);
          /* The list is made and handed to the kernel with no object
           * destroyed in between: list_resources leaves out what was let go
           * before, and what is let go after is the kernel's to hold. */
@@ -979,6 +1029,33 @@ mtl_command_queue_commit(mtl_command_queue *queue,
             p->cause = PVG_E_submit_not_sent;
             p->failed = true;
             p->message = "a submit names more resources than the device takes";
+            stopped = true;
+            break;
+         }
+         /* A segment that left every texture to an earlier one has to be
+          * in the submit of the one that lists them, and is, as the
+          * submits are cut where the segment's writer saw them cut; not
+          * after a submit was halved. Its shaders would read zeroes. */
+         uint32_t orphan = UINT32_MAX;
+         for (uint32_t i = 0; i < n; i++) {
+            const struct pvg_command_segment *segment = util_dynarray_element(
+               &cmd->segments, struct pvg_command_segment, s + i);
+            if (segment->listed_by && segment->listed_by - 1 < s) {
+               orphan = s + i;
+               break;
+            }
+         }
+         if (orphan != UINT32_MAX) {
+            simple_mtx_unlock(&dev->submit_lock);
+            pvg_count(dev, submits_not_sent, 1);
+            pvg_fault(dev, PVG_E_names_in_other_submit,
+                      PVG_NUMS(orphan, s, n, resources),
+                      "segment %u leaves its textures to a segment before "
+                      "its submit, which begins at %u: it is not sent",
+                      orphan, s);
+            p->cause = PVG_E_names_in_other_submit;
+            p->failed = true;
+            p->message = "a segment's names lie in another submit";
             stopped = true;
             break;
          }

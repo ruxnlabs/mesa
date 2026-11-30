@@ -86,6 +86,10 @@ struct pvg_command_segment {
    uint32_t chunk; /* which of the command buffer's it lies in */
    uint32_t first_use, use_count;
    uint32_t kind; /* enum pvg_segment_kind */
+   /* One more than the segment that lists every texture for this one too,
+    * which has to be in the same submit; 0 for a segment that names what
+    * it reads itself. */
+   uint32_t listed_by;
 };
 
 struct pvg_command_buffer {
@@ -127,6 +131,19 @@ struct pvg_command_buffer {
     * is every kind the command buffer had, for the commit's counters. */
    uint32_t reach_whole_pass;
    uint32_t reach_whole_ever;
+   /* Every texture is named once a submit (pvg_name_once; mtl_encoder.c,
+    * reachable): the render segment that named them last by useResource,
+    * or UINT32_MAX, and the device's textures_made then; the segment that
+    * last put them into its list, which is the same one unless a name is
+    * taken from another submit; listed_by is what reachable found for the
+    * segment to be written (pvg_command_segment's); cut is where the
+    * submit begins that the commit will put that segment in
+    * (pvg_command_buffer_cut). */
+   uint32_t once_segment;
+   uint32_t once_textures;
+   uint32_t once_listed;
+   uint32_t listed_by;
+   uint32_t cut;
    uint64_t last_stamp; /* the last submit of its segments */
 
    /* Textures written by its render passes and blits, to be listed as
@@ -164,6 +181,26 @@ size_t pvg_command_buffer_fresh_room(void);
  * next buffer object if this one has less. False if no memory was had; the
  * command buffer is then failed. */
 bool pvg_command_buffer_make_room(struct pvg_command_buffer *cmd, size_t bytes);
+
+/* Whether a render segment leaves the naming of every texture to an
+ * earlier render segment that named them (mtl_encoder.c, reachable), by
+ * KK_PVG_NAME_ONCE:
+ * 1, to one that the commit sends in the same submit, which is what is
+ *    done unless the switch says otherwise;
+ * 0, never: each names what it reads itself, as before;
+ * 2, to one of the same command buffer, in whatever submit, with the
+ *    textures in each submit's list all the same. The host was seen to
+ *    serve that too, in one scene; what makes it hold is not known, so it
+ *    is done only when asked for. */
+#define PVG_NAME_ONCE 1
+int pvg_name_once(void);
+
+/* Where the submit begins in which a commit will send the segment of this
+ * index, the next to be written or a later one: a commit sends at most 16
+ * segments a submit and ends one where a timestamp is. A submit that is
+ * halved for its long list is cut elsewhere, which the commit sees. */
+uint32_t pvg_command_buffer_cut(struct pvg_command_buffer *cmd,
+                                uint32_t segment);
 
 /* The open segment names a resource: a heap's or a texture's number. */
 void pvg_command_buffer_use(struct pvg_command_buffer *cmd, uint32_t id,

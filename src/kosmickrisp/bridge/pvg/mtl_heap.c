@@ -937,6 +937,7 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
    texture->base.destroy = texture_destroy;
    simple_mtx_lock(&dev->lock);
    util_dynarray_append(&dev->textures, texture);
+   dev->textures_made++;
    pvg_stats_lists(dev);
    pvg_move(dev, texture_bytes, bytes);
    pvg_most(dev, texture_bytes_most, pvg_read(dev, texture_bytes));
