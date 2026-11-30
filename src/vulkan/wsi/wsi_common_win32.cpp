@@ -116,6 +116,22 @@ struct wsi_win32_swapchain {
    HDC chain_dc;
    bool is_d3d11;
    uint32_t acquire_cursor;
+   mtx_t                      present_mutex;
+   cnd_t                      present_cond;
+   thrd_t                     present_thread;
+   bool                       present_mtx_init;
+   bool                       present_cond_init;
+   bool                       present_thread_running;
+   bool                       present_stop;
+   uint32_t                   present_head;
+   uint32_t                   present_tail;
+   uint32_t                   present_count;
+   struct {
+      uint32_t image_index;
+      uint32_t rect_count;
+      RECT *rects;
+   } present_queue[8];
+   VkResult                   present_status;
    struct wsi_win32_image     images[0];
 };
 
@@ -706,6 +722,25 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
    struct wsi_win32_swapchain *chain =
       (struct wsi_win32_swapchain *) drv_chain;
 
+   if (chain->present_thread_running) {
+      mtx_lock(&chain->present_mutex);
+      chain->present_stop = true;
+      cnd_broadcast(&chain->present_cond);
+      mtx_unlock(&chain->present_mutex);
+      thrd_join(chain->present_thread, NULL);
+      chain->present_thread_running = false;
+   }
+   while (chain->present_count > 0) {
+      free(chain->present_queue[chain->present_head].rects);
+      chain->present_head =
+         (chain->present_head + 1) % ARRAY_SIZE(chain->present_queue);
+      chain->present_count--;
+   }
+   if (chain->present_cond_init)
+      cnd_destroy(&chain->present_cond);
+   if (chain->present_mtx_init)
+      mtx_destroy(&chain->present_mutex);
+
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
 
@@ -914,39 +949,27 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
 }
 
 static VkResult
-wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
-                             struct wsi_win32_image *image,
-                             const VkPresentRegionKHR *damage)
+wsi_win32_dxgi_present_one(struct wsi_win32_swapchain *chain,
+                           struct wsi_win32_image *image, uint32_t image_idx,
+                           UINT rect_count, RECT *rects)
 {
-   uint32_t rect_count = damage ? damage->rectangleCount : 0;
-   STACK_ARRAY(RECT, rects, rect_count);
-
-   for (uint32_t r = 0; r < rect_count; r++) {
-      rects[r].left = damage->pRectangles[r].offset.x;
-      rects[r].top = damage->pRectangles[r].offset.y;
-      rects[r].right = damage->pRectangles[r].offset.x + damage->pRectangles[r].extent.width;
-      rects[r].bottom = damage->pRectangles[r].offset.y + damage->pRectangles[r].extent.height;
+   if (chain->is_d3d11 && chain->base.fences[image_idx] != VK_NULL_HANDLE) {
+      chain->wsi->wsi->WaitForFences(chain->base.device, 1,
+                                     &chain->base.fences[image_idx], false,
+                                     UINT64_MAX);
    }
 
    DXGI_PRESENT_PARAMETERS params = {
       rect_count,
       rects,
    };
-
-   if (!chain->is_d3d11)
-      image->state = WSI_IMAGE_QUEUED;
-   if (chain->is_d3d11) {
-      uint32_t image_idx =
-         ((uintptr_t)image - (uintptr_t)chain->images) / sizeof(*image);
-      if (chain->base.fences[image_idx] != VK_NULL_HANDLE)
-         chain->wsi->wsi->WaitForFences(chain->base.device, 1,
-                                        &chain->base.fences[image_idx],
-                                        false, UINT64_MAX);
-   }
-   UINT sync_interval = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1 : 0;
+   UINT sync_interval =
+      chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1 : 0;
    UINT present_flags =
-      (!chain->is_d3d11 && chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) ?
-      DXGI_PRESENT_ALLOW_TEARING : 0;
+      (!chain->is_d3d11 &&
+       chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR)
+         ? DXGI_PRESENT_ALLOW_TEARING
+         : 0;
 
    HRESULT hres = chain->dxgi->Present1(sync_interval, present_flags, &params);
    if (chain->is_d3d11) {
@@ -969,6 +992,106 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
       chain->wsi->dxgi.dcomp->Commit();
       chain->surface->current_swapchain = chain;
    }
+
+   return VK_SUCCESS;
+}
+
+static int
+wsi_win32_present_thread(void *arg)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)arg;
+   for (;;) {
+      mtx_lock(&chain->present_mutex);
+      while (chain->present_count == 0 && !chain->present_stop)
+         cnd_wait(&chain->present_cond, &chain->present_mutex);
+      if (chain->present_count == 0 && chain->present_stop) {
+         mtx_unlock(&chain->present_mutex);
+         break;
+      }
+      uint32_t image_idx = chain->present_queue[chain->present_head].image_index;
+      uint32_t rect_count = chain->present_queue[chain->present_head].rect_count;
+      RECT *rects = chain->present_queue[chain->present_head].rects;
+      chain->present_head =
+         (chain->present_head + 1) % ARRAY_SIZE(chain->present_queue);
+      chain->present_count--;
+      cnd_broadcast(&chain->present_cond);
+      mtx_unlock(&chain->present_mutex);
+
+      VkResult res = wsi_win32_dxgi_present_one(chain, &chain->images[image_idx],
+                                                image_idx, rect_count, rects);
+      free(rects);
+      if (res != VK_SUCCESS) {
+         mtx_lock(&chain->present_mutex);
+         if (chain->present_status == VK_SUCCESS)
+            chain->present_status = res;
+         mtx_unlock(&chain->present_mutex);
+      }
+   }
+   return 0;
+}
+
+static VkResult
+wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+                             struct wsi_win32_image *image,
+                             const VkPresentRegionKHR *damage)
+{
+   uint32_t image_idx =
+      ((uintptr_t)image - (uintptr_t)chain->images) / sizeof(*image);
+   uint32_t rect_count = damage ? damage->rectangleCount : 0;
+
+   if (chain->is_d3d11 && chain->present_thread_running) {
+      RECT *rects = NULL;
+      if (rect_count > 0) {
+         rects = (RECT *)malloc(rect_count * sizeof(RECT));
+         if (!rects)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         for (uint32_t r = 0; r < rect_count; r++) {
+            rects[r].left = damage->pRectangles[r].offset.x;
+            rects[r].top = damage->pRectangles[r].offset.y;
+            rects[r].right =
+               damage->pRectangles[r].offset.x + damage->pRectangles[r].extent.width;
+            rects[r].bottom =
+               damage->pRectangles[r].offset.y + damage->pRectangles[r].extent.height;
+         }
+      }
+
+      mtx_lock(&chain->present_mutex);
+      while (chain->present_count == ARRAY_SIZE(chain->present_queue) &&
+             !chain->present_stop)
+         cnd_wait(&chain->present_cond, &chain->present_mutex);
+      VkResult res = chain->present_status;
+      if (res == VK_SUCCESS && !chain->present_stop) {
+         chain->present_queue[chain->present_tail].image_index = image_idx;
+         chain->present_queue[chain->present_tail].rect_count = rect_count;
+         chain->present_queue[chain->present_tail].rects = rects;
+         chain->present_tail =
+            (chain->present_tail + 1) % ARRAY_SIZE(chain->present_queue);
+         chain->present_count++;
+         cnd_signal(&chain->present_cond);
+         rects = NULL;
+      }
+      mtx_unlock(&chain->present_mutex);
+      free(rects);
+      if (res == VK_SUCCESS)
+         chain->status = VK_SUCCESS;
+      return res;
+   }
+
+   STACK_ARRAY(RECT, rects, rect_count);
+
+   for (uint32_t r = 0; r < rect_count; r++) {
+      rects[r].left = damage->pRectangles[r].offset.x;
+      rects[r].top = damage->pRectangles[r].offset.y;
+      rects[r].right = damage->pRectangles[r].offset.x + damage->pRectangles[r].extent.width;
+      rects[r].bottom = damage->pRectangles[r].offset.y + damage->pRectangles[r].extent.height;
+   }
+
+   if (!chain->is_d3d11)
+      image->state = WSI_IMAGE_QUEUED;
+   VkResult res =
+      wsi_win32_dxgi_present_one(chain, image, image_idx, rect_count, rects);
+   if (res != VK_SUCCESS)
+      return res;
 
    /* Mark the other image idle */
    chain->status = VK_SUCCESS;
@@ -1192,6 +1315,26 @@ wsi_win32_surface_create_swapchain(
          goto fail;
 
       chain->base.image_count++;
+   }
+
+   if (chain->dxgi && chain->is_d3d11) {
+      chain->present_status = VK_SUCCESS;
+      if (mtx_init(&chain->present_mutex, mtx_plain) != thrd_success) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail;
+      }
+      chain->present_mtx_init = true;
+      if (cnd_init(&chain->present_cond) != thrd_success) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail;
+      }
+      chain->present_cond_init = true;
+      if (thrd_create(&chain->present_thread, wsi_win32_present_thread, chain) !=
+          thrd_success) {
+         result = VK_ERROR_INITIALIZATION_FAILED;
+         goto fail;
+      }
+      chain->present_thread_running = true;
    }
 
    *swapchain_out = &chain->base;

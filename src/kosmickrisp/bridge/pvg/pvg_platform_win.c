@@ -202,7 +202,7 @@ static int
 pvg_control(struct pvg_platform *p, DWORD code, const void *in, DWORD in_size,
             void *out, DWORD out_size)
 {
-   return pvg_control_ex(p, code, in, in_size, out, out_size, true);
+   return pvg_control_ex(p, code, in, in_size, out, out_size, false);
 }
 
 struct pvg_platform *
@@ -451,7 +451,7 @@ pvg_platform_submit(struct pvg_platform *p,
    (void)fence_in;
    if (fence_out)
       *fence_out = -1;
-   if (resource_count > 7168 || buffer_count > 16 || buffer_count == 0)
+   if (resource_count > 7168 || buffer_count > 128 || buffer_count == 0)
       return -EINVAL;
 
    size_t hdr_bytes = queued ? sizeof(struct ruxnpvg_queue)
@@ -461,7 +461,7 @@ pvg_platform_submit(struct pvg_platform *p,
    size_t total = hdr_bytes + res_bytes + buf_bytes;
    uint8_t stack_payload[sizeof(struct ruxnpvg_queue) +
                          256 * sizeof(struct ruxnpvg_resource) +
-                         16 * sizeof(struct ruxnpvg_command_buffer)];
+                         128 * sizeof(struct ruxnpvg_command_buffer)];
    uint8_t *payload = total <= sizeof(stack_payload) ? stack_payload : malloc(total);
    if (!payload)
       return -ENOMEM;
@@ -570,9 +570,7 @@ pvg_platform_query_my_surfaces(struct pvg_platform *p,
    memset(&q, 0, sizeof(q));
    fill_header(&q.header, RUXNWDDM_ESCAPE_MY_SURFACES);
 
-   EnterCriticalSection(&p->lock);
    NTSTATUS kmt = send_escape_raw(p->escape, p->adapter, 0, &q, sizeof(q));
-   LeaveCriticalSection(&p->lock);
 
    if (kmt < 0)
       return ntstatus_to_errno(kmt);

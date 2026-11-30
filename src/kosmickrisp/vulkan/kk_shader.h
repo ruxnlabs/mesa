@@ -54,6 +54,9 @@ struct kk_shader_info {
    /* Required for fragment shader cull distance discards. */
    uint8_t num_cull_distances;
 
+   /* Bitmask of descriptor sets accessed by texture/image/texel ops. */
+   uint32_t used_tex_sets_mask;
+
    /* Outputs a VS, or a TES followed by a GS, writes for the next stage */
    uint64_t outputs_written;
 
@@ -181,7 +184,8 @@ bool
 kk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          uint32_t set_layout_count,
-                         struct vk_descriptor_set_layout *const *set_layouts);
+                         struct vk_descriptor_set_layout *const *set_layouts,
+                         uint32_t *used_tex_sets_mask_out);
 
 /* KK_WORKAROUND_18 */
 bool kk_nir_add_device_barrier_workaround(nir_shader *nir);

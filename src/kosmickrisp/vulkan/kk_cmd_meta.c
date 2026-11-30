@@ -86,6 +86,7 @@ struct kk_meta_save {
    struct kk_addr_range vb0;
    struct kk_buffer_address desc0_set_addr;
    bool has_push_desc0;
+   bool in_meta;
    uint8_t push[KK_MAX_PUSH_SIZE];
 };
 
@@ -128,6 +129,9 @@ kk_meta_begin(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
    save->has_push_desc0 = desc->push[0];
    if (save->has_push_desc0)
       save->push_desc0 = desc->push[0];
+
+   save->in_meta = cmd->in_meta;
+   cmd->in_meta = true;
 
    static_assert(sizeof(save->push) == sizeof(desc->root.push),
                  "Size mismatch for push in meta_save");
@@ -196,6 +200,7 @@ kk_meta_end(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
    }
 
    cmd->state.cond_render = save->cond_render;
+   cmd->in_meta = save->in_meta;
 
    memcpy(desc->root.push, save->push, sizeof(save->push));
 }

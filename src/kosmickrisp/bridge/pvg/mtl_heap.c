@@ -20,17 +20,87 @@
 #include "pvg_private.h"
 
 #include "util/format/u_format.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
+#include "util/vma.h"
 
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define PVG_HEAP_CHUNK_BYTES      (16u << 20)
+#define PVG_HEAP_POOL_MAX         (4u << 20)
+#define PVG_HEAP_MAX_EMPTY_CHUNKS 2u
+
+struct pvg_heap_chunk {
+   struct pvg_heap *backing;
+   struct util_vma_heap vma;
+   uint32_t alloc_count;
+};
+
+static bool
+pvg_no_pool_env(void)
+{
+   static int no_pool = -1;
+   if (no_pool < 0) {
+      const char *v = getenv("KK_PVG_NO_POOL");
+      no_pool = (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+   }
+   return no_pool != 0;
+}
+
+void
+pvg_heap_destroy_pools(struct pvg_device *dev)
+{
+   struct util_dynarray tmp;
+   util_dynarray_init(&tmp, NULL);
+   simple_mtx_lock(&dev->heap_pool_lock);
+   util_dynarray_append_dynarray(&tmp, &dev->heap_chunks);
+   util_dynarray_clear(&dev->heap_chunks);
+   simple_mtx_unlock(&dev->heap_pool_lock);
+
+   util_dynarray_foreach(&tmp, struct pvg_heap_chunk *, c) {
+      util_vma_heap_finish(&(*c)->vma);
+      mtl_release((*c)->backing);
+      free(*c);
+   }
+   util_dynarray_fini(&tmp);
+   util_dynarray_fini(&dev->heap_chunks);
+}
 
 static void
 heap_destroy(struct pvg_object *object)
 {
    struct pvg_heap *heap = (struct pvg_heap *)object;
    struct pvg_device *dev = heap->dev;
+
+   if (heap->parent != NULL) {
+      struct pvg_heap_chunk *dead_chunk = NULL;
+      simple_mtx_lock(&dev->heap_pool_lock);
+      util_vma_heap_free(&heap->chunk->vma, heap->parent_offset + PVG_WIRE_PAGE,
+                         heap->size);
+      heap->chunk->alloc_count--;
+      if (heap->chunk->alloc_count == 0) {
+         uint32_t empty = 0;
+         util_dynarray_foreach(&dev->heap_chunks, struct pvg_heap_chunk *, c) {
+            if ((*c)->alloc_count == 0)
+               empty++;
+         }
+         if (empty > PVG_HEAP_MAX_EMPTY_CHUNKS) {
+            dead_chunk = heap->chunk;
+            util_dynarray_delete_unordered(&dev->heap_chunks,
+                                           struct pvg_heap_chunk *, dead_chunk);
+         }
+      }
+      simple_mtx_unlock(&dev->heap_pool_lock);
+      if (dead_chunk) {
+         util_vma_heap_finish(&dead_chunk->vma);
+         mtl_release(dead_chunk->backing);
+         free(dead_chunk);
+      }
+      mtl_release(heap->parent);
+      return;
+   }
 
    if (heap->surface) {
       pvg_platform_bo_destroy(dev->plat, heap->handle, heap->cpu, heap->size,
@@ -40,8 +110,8 @@ heap_destroy(struct pvg_object *object)
 
    simple_mtx_lock(&dev->lock);
    util_dynarray_delete_unordered(&dev->heaps, struct pvg_heap *, heap);
-   dev->allocated -= heap->size;
    simple_mtx_unlock(&dev->lock);
+   p_atomic_add(&dev->allocated, -(int64_t)heap->size);
 
    /* Command 37 for the buffer; the kernel keeps the memory until the host
     * has let go of it. */
@@ -50,12 +120,9 @@ heap_destroy(struct pvg_object *object)
                            false);
 }
 
-/* Creation */
-mtl_heap *
-mtl_new_heap(mtl_device *device, uint64_t size,
-             enum mtl_resource_options resource_options)
+static struct pvg_heap *
+new_backing_heap(struct pvg_device *dev, uint64_t size)
 {
-   struct pvg_device *dev = device;
    struct pvg_heap *heap =
       pvg_object_new(sizeof(*heap), PVG_TYPE_HEAP, NULL);
    if (heap == NULL)
@@ -92,8 +159,8 @@ mtl_new_heap(mtl_device *device, uint64_t size,
    heap->base.destroy = heap_destroy;
    simple_mtx_lock(&dev->lock);
    util_dynarray_append(&dev->heaps, heap);
-   dev->allocated += heap->size;
    simple_mtx_unlock(&dev->lock);
+   p_atomic_add(&dev->allocated, heap->size);
    pvg_log("heap %u: %llu bytes, handle %u\n", heap->id,
            (unsigned long long)heap->size, heap->handle);
    return heap;
@@ -103,6 +170,113 @@ fail:
                            false);
    free(heap);
    return NULL;
+}
+
+/* Creation */
+mtl_heap *
+mtl_new_heap(mtl_device *device, uint64_t size,
+             enum mtl_resource_options resource_options)
+{
+   struct pvg_device *dev = device;
+   uint64_t aligned = align64(MAX2(size, 1), PVG_WIRE_PAGE);
+
+#ifdef _WIN32
+   if (dev->scratch != NULL && aligned <= PVG_HEAP_POOL_MAX &&
+       !pvg_no_pool_env()) {
+      struct pvg_heap_chunk *chunk = NULL;
+      struct pvg_heap *parent = NULL;
+      uint64_t parent_offset = 0;
+
+      simple_mtx_lock(&dev->heap_pool_lock);
+      util_dynarray_foreach(&dev->heap_chunks, struct pvg_heap_chunk *, c) {
+         uint64_t addr = util_vma_heap_alloc(&(*c)->vma, aligned, PVG_WIRE_PAGE);
+         if (addr != 0) {
+            chunk = *c;
+            chunk->alloc_count++;
+            parent_offset = addr - PVG_WIRE_PAGE;
+            parent = mtl_retain(chunk->backing);
+            break;
+         }
+      }
+      simple_mtx_unlock(&dev->heap_pool_lock);
+
+      if (chunk == NULL) {
+         struct pvg_heap *backing =
+            new_backing_heap(dev, PVG_HEAP_CHUNK_BYTES);
+         if (backing == NULL)
+            return new_backing_heap(dev, aligned);
+         if (pvg_heap_gpu(backing) == 0) {
+            mtl_release(backing);
+            return NULL;
+         }
+         chunk = calloc(1, sizeof(*chunk));
+         if (chunk == NULL) {
+            mtl_release(backing);
+            return NULL;
+         }
+         chunk->backing = backing;
+         util_vma_heap_init(&chunk->vma, PVG_WIRE_PAGE, backing->size);
+         uint64_t addr =
+            util_vma_heap_alloc(&chunk->vma, aligned, PVG_WIRE_PAGE);
+         if (addr == 0) {
+            util_vma_heap_finish(&chunk->vma);
+            mtl_release(backing);
+            free(chunk);
+            return new_backing_heap(dev, aligned);
+         }
+         chunk->alloc_count = 1;
+         parent_offset = addr - PVG_WIRE_PAGE;
+         parent = mtl_retain(backing);
+         simple_mtx_lock(&dev->heap_pool_lock);
+         util_dynarray_append(&dev->heap_chunks, chunk);
+         simple_mtx_unlock(&dev->heap_pool_lock);
+      }
+
+      struct pvg_heap *heap =
+         pvg_object_new(sizeof(*heap), PVG_TYPE_HEAP, heap_destroy);
+      if (heap == NULL) {
+         struct pvg_heap_chunk *dead_chunk = NULL;
+         simple_mtx_lock(&dev->heap_pool_lock);
+         util_vma_heap_free(&chunk->vma, parent_offset + PVG_WIRE_PAGE,
+                            aligned);
+         chunk->alloc_count--;
+         if (chunk->alloc_count == 0) {
+            uint32_t empty = 0;
+            util_dynarray_foreach(&dev->heap_chunks, struct pvg_heap_chunk *, c) {
+               if ((*c)->alloc_count == 0)
+                  empty++;
+            }
+            if (empty > PVG_HEAP_MAX_EMPTY_CHUNKS) {
+               dead_chunk = chunk;
+               util_dynarray_delete_unordered(&dev->heap_chunks,
+                                              struct pvg_heap_chunk *, dead_chunk);
+            }
+         }
+         simple_mtx_unlock(&dev->heap_pool_lock);
+         if (dead_chunk) {
+            util_vma_heap_finish(&dead_chunk->vma);
+            mtl_release(dead_chunk->backing);
+            free(dead_chunk);
+         }
+         mtl_release(parent);
+         return NULL;
+      }
+
+      heap->dev = dev;
+      heap->parent = parent;
+      heap->chunk = chunk;
+      heap->parent_offset = parent_offset;
+      heap->handle = parent->handle;
+      heap->id = parent->id;
+      heap->size = aligned;
+      heap->cpu = (uint8_t *)parent->cpu + parent_offset;
+      heap->gpu = p_atomic_read(&parent->gpu) + parent_offset;
+      memset(heap->cpu, 0, aligned);
+      return heap;
+   }
+#endif
+
+   return new_backing_heap(dev, aligned);
 }
 
 mtl_heap *
@@ -259,8 +433,8 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
       }
       simple_mtx_lock(&dev->lock);
       util_dynarray_append(&dev->heaps, heap);
-      dev->allocated += heap->size;
       simple_mtx_unlock(&dev->lock);
+      p_atomic_add(&dev->allocated, heap->size);
    }
    heap->base.destroy = heap_destroy;
    pvg_log("dma-buf %d taken in: handle %u, %s %ux%u pitch %u, %llu bytes\n",
@@ -293,12 +467,16 @@ pvg_heap_gpu(struct pvg_heap *heap)
    /* A surface does not lie in the task. */
    if (heap->surface)
       return 0;
-   if (heap->gpu == 0) {
+   uint64_t gpu = p_atomic_read(&heap->gpu);
+   if (gpu == 0) {
       uint64_t word = 0;
-      if (pvg_device_place(heap->dev, &heap->id, 1, NULL, 0, NULL, 0, &word) == 0)
-         heap->gpu = word;
+      if (pvg_device_place(heap->dev, &heap->id, 1, NULL, 0, NULL, 0, &word) == 0 &&
+          word != 0) {
+         p_atomic_set(&heap->gpu, word);
+         gpu = word;
+      }
    }
-   return heap->gpu;
+   return gpu;
 }
 
 /* Utils */
@@ -662,8 +840,8 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
    if (length <= PVG_WIRE_HEAD_TEXTURE)
       goto fail;
    int ret = pvg_platform_object_create(
-      dev->plat, texture->id, PVG_OBJECT_TEXTURE, h->handle, 0, offset, bytes,
-      description + PVG_WIRE_HEAD_TEXTURE,
+      dev->plat, texture->id, PVG_OBJECT_TEXTURE, h->handle, 0,
+      h->parent_offset + offset, bytes, description + PVG_WIRE_HEAD_TEXTURE,
       (uint32_t)(length - PVG_WIRE_HEAD_TEXTURE));
    if (ret) {
       pvg_log("object %u of kind 2: %s\n", texture->id, strerror(-ret));
@@ -671,17 +849,17 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
    }
    texture->heap = mtl_retain(h);
    texture->render_id = texture->id;
+   texture->shader_usable =
+      (desc.usage & (MTL_TEXTURE_USAGE_SHADER_READ |
+                     MTL_TEXTURE_USAGE_SHADER_WRITE |
+                     MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW)) != 0;
    texture->base.destroy = texture_destroy;
    simple_mtx_lock(&dev->lock);
    util_dynarray_append(&dev->textures, texture);
    simple_mtx_unlock(&dev->lock);
 
-   uint64_t word = 0;
-   if (pvg_device_place(dev, &texture->id, 1, NULL, 0, NULL, 0, &word) == 0)
-      texture->resource_id = word;
-   pvg_log("texture %u: %ux%u format %u, resource id %#llx\n", texture->id,
-           desc.width, desc.height, desc.format,
-           (unsigned long long)texture->resource_id);
+   pvg_log("texture %u: %ux%u format %u (lazy place)\n", texture->id,
+           desc.width, desc.height, desc.format);
    return texture;
 
 fail:
@@ -767,8 +945,9 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
    }
    uint8_t operation[64];
    size_t length = pvg_wire_texture_buffer(
-      operation, sizeof(operation), texture->id, h->id, b->offset + offset,
-      layout->linear_stride_B, &texture->desc);
+      operation, sizeof(operation), texture->id, h->id,
+      h->parent_offset + b->offset + offset, layout->linear_stride_B,
+      &texture->desc);
    int ret = length ? pvg_platform_object_create(dev->plat, texture->id,
                                                  PVG_OBJECT_TEXTURE_VIEW, 0, 0,
                                                  0, 0, operation,
@@ -784,11 +963,9 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
    /* Like a view it is no resource: the heap is listed. */
    texture->heap = mtl_retain(h);
    texture->linear = true;
+   texture->shader_usable = true;
    texture->render_id = texture->id;
    texture->base.destroy = texture_destroy;
-   uint64_t words[2] = {0};
-   if (pvg_device_place(dev, &h->id, 1, NULL, 0, &texture->id, 1, words) == 0)
-      texture->resource_id = words[1];
    return texture;
 }
 
@@ -802,6 +979,151 @@ mtl_resource_set_label(mtl_resource *resource, const char *label)
 {
 }
 
+uint32_t
+pvg_texture_resource_id(mtl_texture *tex, bool *is_surface)
+{
+   struct pvg_texture *t = tex;
+   if (t == NULL)
+      return 0;
+   while (t->parent)
+      t = t->parent;
+   if (is_surface)
+      *is_surface = t->surface;
+   return t->linear ? t->heap->id : t->id;
+}
+
+static struct pvg_texture *
+root_texture_of(struct pvg_texture *t)
+{
+   while (t->parent && t->id == t->parent->id)
+      t = t->parent;
+   return t;
+}
+
+void
+pvg_place_textures_batch(mtl_texture **textures, uint32_t count)
+{
+   if (count == 0)
+      return;
+
+   uint32_t i = 0;
+   while (i < count) {
+      struct pvg_device *dev = NULL;
+      struct pvg_texture *res_objs[63];
+      uint32_t res_ids[63];
+      uint32_t res_n = 0;
+      struct pvg_texture *view_objs[240];
+      uint32_t view_ids[240];
+      uint32_t view_n = 0;
+      struct pvg_texture *alias_src[256];
+      struct pvg_texture *alias_dst[256];
+      uint32_t alias_n = 0;
+
+      for (; i < count; i++) {
+         struct pvg_texture *t = textures[i];
+         if (t == NULL)
+            continue;
+         struct pvg_texture *root = root_texture_of(t);
+         if (p_atomic_read(&root->resource_id) != 0) {
+            if (t != root && p_atomic_read(&t->resource_id) == 0)
+               p_atomic_set(&t->resource_id, p_atomic_read(&root->resource_id));
+            continue;
+         }
+         if (dev == NULL)
+            dev = root->dev;
+         else if (root->dev != dev)
+            break;
+
+         if (root->parent == NULL && !root->linear && !root->surface) {
+            bool dup = false;
+            for (uint32_t k = 0; k < res_n; k++) {
+               if (res_ids[k] == root->id) {
+                  dup = true;
+                  break;
+               }
+            }
+            if (!dup) {
+               if (res_n == ARRAY_SIZE(res_ids))
+                  break;
+               res_objs[res_n] = root;
+               res_ids[res_n++] = root->id;
+            }
+            if (t != root && alias_n < ARRAY_SIZE(alias_dst)) {
+               alias_src[alias_n] = root;
+               alias_dst[alias_n++] = t;
+            }
+         } else if (root->parent != NULL || root->linear) {
+            struct pvg_texture *base = root;
+            while (base->parent)
+               base = base->parent;
+            uint32_t base_id = root->linear ? root->heap->id : base->id;
+            if (base_id == 0)
+               continue;
+
+            bool dup_v = false;
+            for (uint32_t k = 0; k < view_n; k++) {
+               if (view_ids[k] == root->id) {
+                  dup_v = true;
+                  break;
+               }
+            }
+            if (!dup_v) {
+               bool dup_r = false;
+               for (uint32_t k = 0; k < res_n; k++) {
+                  if (res_ids[k] == base_id) {
+                     dup_r = true;
+                     break;
+                  }
+               }
+               if (!dup_r && res_n == ARRAY_SIZE(res_ids))
+                  break;
+               if (view_n == ARRAY_SIZE(view_ids))
+                  break;
+               if (!dup_r) {
+                  res_objs[res_n] =
+                     (!root->linear && !base->surface) ? base : NULL;
+                  res_ids[res_n++] = base_id;
+               }
+               view_objs[view_n] = root;
+               view_ids[view_n++] = root->id;
+            }
+            if (t != root && alias_n < ARRAY_SIZE(alias_dst)) {
+               alias_src[alias_n] = root;
+               alias_dst[alias_n++] = t;
+            }
+         }
+      }
+
+      if (res_n == 0 && view_n == 0)
+         continue;
+
+      uint64_t words[63 + 240] = {0};
+      if (pvg_device_place(dev, res_ids, res_n, NULL, 0, view_ids, view_n,
+                           words) == 0) {
+         for (uint32_t k = 0; k < res_n; k++) {
+            if (res_objs[k] && words[k]) {
+               p_atomic_set(&res_objs[k]->resource_id, words[k]);
+               res_objs[k]->shader_usable = true;
+            }
+         }
+         for (uint32_t k = 0; k < view_n; k++) {
+            uint64_t w = words[res_n + k];
+            if (w) {
+               p_atomic_set(&view_objs[k]->resource_id, w);
+               view_objs[k]->shader_usable = true;
+            }
+         }
+         for (uint32_t k = 0; k < alias_n; k++) {
+            uint64_t w = p_atomic_read(&alias_src[k]->resource_id);
+            if (w) {
+               p_atomic_set(&alias_dst[k]->resource_id, w);
+               alias_dst[k]->shader_usable = true;
+            }
+         }
+      }
+   }
+}
+
 uint64_t
 mtl_texture_get_gpu_resource_id(mtl_texture *texture)
 {
@@ -809,7 +1131,11 @@ mtl_texture_get_gpu_resource_id(mtl_texture *texture)
    /* No texture, when no object number was left for it. */
    if (t == NULL)
       return 0;
-   return t->resource_id;
+   uint64_t id = p_atomic_read(&t->resource_id);
+   if (id)
+      return id;
+   pvg_place_textures_batch(&texture, 1);
+   return p_atomic_read(&t->resource_id);
 }
 
 uint32_t
@@ -950,6 +1276,8 @@ mtl_new_texture_view_with(mtl_texture *texture,
    if (exact_whole || whole_3d || planes_of_3d) {
       view->id = base->id;
       view->render_id = base->id;
+      view->shader_usable = true;
+      base->shader_usable = true;
       return view;
    }
    if (type == MTL_TEXTURE_TYPE_1D || type == MTL_TEXTURE_TYPE_1D_ARRAY) {
@@ -1014,11 +1342,15 @@ mtl_new_texture_view_with(mtl_texture *texture,
    view->desc.format = format;
    view->desc.type = type;
    view->desc.levels = num_levels;
-   /* A view is no resource: its base is listed, and the view named. */
-   uint64_t words[2] = {0};
-   if (pvg_device_place(dev, &base->id, 1, NULL, 0, &view->id, 1, words) == 0)
-      view->resource_id = words[1];
+   view->shader_usable = true;
+   base->shader_usable = true;
+   /* Place surface views eagerly (only 2-3 per app); regular views are
+    * placed lazily or in batches on descriptor updates. */
    if (base->surface) {
+      uint64_t words[2] = {0};
+      if (pvg_device_place(dev, &base->id, 1, NULL, 0, &view->id, 1, words) ==
+          0)
+         view->resource_id = words[1];
       pvg_log("view %u of surface texture %u, %s, format %u: resource id "
               "%#llx\n",
               view->id, base->id,

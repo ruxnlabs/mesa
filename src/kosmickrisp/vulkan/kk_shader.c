@@ -776,7 +776,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
              uint32_t set_layout_count,
              struct vk_descriptor_set_layout *const *set_layouts,
              const struct vk_graphics_pipeline_state *state,
-             enum kk_feature_key features)
+             enum kk_feature_key features, uint32_t *used_tex_sets_mask_out)
 {
    struct kk_physical_device *pdev = kk_device_physical(dev);
 
@@ -897,7 +897,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
     * the lower descriptor pass
     */
    NIR_PASS(_, nir, kk_nir_lower_descriptors, rs, set_layout_count,
-            set_layouts);
+            set_layouts, used_tex_sets_mask_out);
 
    /* KK_WORKAROUND_16 - must be called after kk_nir_lower_descriptors(), which
     * lowers all image intrinsics to be bindless */
@@ -1287,7 +1287,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
       msl_nir_lower_clip_cull_distance(nir, 0);
       /* Descriptors were lowered with the GS, this lowers the system values
        * the hardware vertex lowering added */
-      NIR_PASS(_, nir, kk_nir_lower_descriptors, robustness, 0, NULL);
+      NIR_PASS(_, nir, kk_nir_lower_descriptors, robustness, 0, NULL, NULL);
    }
 
    /* KK_WORKAROUND_19 Only the stage that feeds geometry will be dispatched
@@ -1385,7 +1385,8 @@ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
       .null_uniform_buffer_descriptor = false,
       .null_storage_buffer_descriptor = false,
    };
-   kk_lower_nir(dev, nir, false, &no_robustness, 0u, NULL, state, features);
+   kk_lower_nir(dev, nir, false, &no_robustness, 0u, NULL, state, features,
+                NULL);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
    return nir;
@@ -1865,6 +1866,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
    /* Lower shaders, notably lowering IO. This is a prerequisite for intershader
     * optimization. */
    const struct vk_pipeline_robustness_state *vertex_robustness = &rs_none;
+   uint32_t used_tex_sets[shader_count + 1u];
+   memset(used_tex_sets, 0, sizeof(used_tex_sets));
    for (uint32_t i = 0u; i < shader_count; ++i) {
       const struct vk_shader_compile_info *info = &infos[i];
       nir_shader *nir = info->nir;
@@ -1876,7 +1879,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
 
       msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
       kk_lower_nir(dev, nir, emulated_stage, info->robustness,
-                   info->set_layout_count, info->set_layouts, state, features);
+                   info->set_layout_count, info->set_layouts, state, features,
+                   &used_tex_sets[i]);
 
       if (nir->info.stage == MESA_SHADER_VERTEX)
          vertex_robustness = info->robustness;
@@ -1934,6 +1938,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
 
          return result;
       }
+
+      shaders[i]->info.used_tex_sets_mask = used_tex_sets[i];
    }
 
    /* Compile pipeline:

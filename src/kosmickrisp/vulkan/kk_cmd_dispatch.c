@@ -27,6 +27,13 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
 
    if (desc->push_dirty)
       kk_cmd_buffer_flush_push_descriptors(cmd, desc);
+#if KK_PVG
+   struct kk_shader *cs = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   uint32_t mask = cs ? cs->info.used_tex_sets_mask : ~0u;
+   if (cmd->in_meta)
+      mask &= 1u;
+   kk_pvg_flush_descriptor_uses(desc, encoder, 0u, mask);
+#endif
    if (desc->root_dirty)
       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
 

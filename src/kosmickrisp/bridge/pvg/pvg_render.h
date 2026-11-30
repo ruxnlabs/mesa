@@ -43,7 +43,8 @@ struct pvg_argument_table {
  * many as it needs. A segment lies in one of them and is at most
  * PVG_SEGMENT_BYTES long; a longer render pass is cut into several. A
  * commit sends at most 16 segments a submit. */
-#define PVG_COMMAND_BYTES (256u * 1024u)
+#define PVG_COMMAND_FIRST_BYTES (32u * 1024u)
+#define PVG_COMMAND_BYTES       (256u * 1024u)
 
 struct pvg_command_chunk {
    uint32_t handle;
@@ -63,6 +64,8 @@ struct pvg_command_segment {
    uint32_t first_use, use_count;
 };
 
+struct pvg_render_encoder;
+
 struct pvg_command_buffer {
    struct pvg_object base;
    struct pvg_device *dev;
@@ -75,6 +78,8 @@ struct pvg_command_buffer {
     * open segment's starts at open_uses. */
    struct util_dynarray uses; /* struct pvg_use */
    uint32_t open_uses;
+   uint32_t *scratch_ids;
+   uint32_t scratch_ids_cap;
    bool failed; /* something was not written; the commit is refused */
    uint64_t last_stamp; /* the last submit of its segments */
 
@@ -86,6 +91,7 @@ struct pvg_command_buffer {
     * guest's processor, as the time the submit that ends after `segments`
     * segments was seen done. */
    struct util_dynarray stamps; /* struct pvg_time_write */
+   struct util_dynarray query_ranges; /* struct pvg_query_range */
 
    /* Objects its commands name that the driver may release while they wait
     * to run, such as a draw's dynamic depth and stencil state, which Metal's
@@ -96,11 +102,22 @@ struct pvg_command_buffer {
     * a heap of its own, made when first needed. */
    struct pvg_heap *args;
    uint64_t args_used;
+
+   struct pvg_render_encoder *pending_render;
 };
+
+void pvg_command_buffer_flush_pending_render(struct pvg_command_buffer *cmd);
 
 struct pvg_time_write {
    uint32_t segments;
+   uint32_t heap_id;
    uint64_t *cpu;
+};
+
+struct pvg_query_range {
+   uint32_t segments;
+   const uint64_t *lo;
+   const uint64_t *hi;
 };
 
 /* Bytes the open segment may still take, or a new one if none is open. */
@@ -117,6 +134,9 @@ bool pvg_command_buffer_make_room(struct pvg_command_buffer *cmd, size_t bytes);
 /* The open segment names a resource: a heap's or a texture's number. */
 void pvg_command_buffer_use(struct pvg_command_buffer *cmd, uint32_t id,
                             bool written);
+void pvg_command_buffer_use_batch(struct pvg_command_buffer *cmd,
+                                  const uint32_t *ids, uint32_t count,
+                                  bool written);
 
 enum pvg_encoder_kind {
    PVG_ENCODER_RENDER,
@@ -138,6 +158,27 @@ struct pvg_encoder {
    uint32_t bound_object[2][PVG_TABLE_BINDINGS];
    uint64_t bound_offset[2][PVG_TABLE_BINDINGS];
    bool bound_valid[2][PVG_TABLE_BINDINGS];
+
+   /* Resource IDs bound via descriptor sets for draws/dispatches on this
+    * encoder, plus fallback flag when an UPDATE_AFTER_BIND set or internal
+    * path requests all shader-usable resources. */
+   struct util_dynarray bound_ids; /* uint32_t */
+   uint64_t *bound_bits;
+   uint32_t bound_bits_words;
+   struct util_dynarray bound_vs_ids; /* uint32_t */
+   uint64_t *bound_vs_bits;
+   uint32_t bound_vs_bits_words;
+   struct util_dynarray bound_rw_ids; /* uint32_t */
+   uint64_t *bound_rw_bits;
+   uint32_t bound_rw_bits_words;
+#define PVG_ENCODER_SET_CACHE 8u
+   const void *cached_sets[PVG_ENCODER_SET_CACHE];
+   uint32_t cached_gens[PVG_ENCODER_SET_CACHE];
+   uint8_t cached_stages[PVG_ENCODER_SET_CACHE];
+   uint32_t cached_set_count;
+   uint32_t cached_set_next;
+   bool has_bound_tracking;
+   bool use_all;
 };
 
 void pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd);
@@ -147,5 +188,21 @@ void pvg_command_buffer_release_held(struct pvg_command_buffer *cmd);
 
 /* useResource for every heap of the device, at the start of a segment. */
 void pvg_encoder_use_heaps(struct pvg_encoder *encoder);
+void pvg_encoder_set_bound_tracking(void *encoder);
+void pvg_encoder_set_use_all(void *encoder);
+void pvg_encoder_use_resource_id(void *encoder, uint32_t id);
+void pvg_encoder_use_resource_ids(void *encoder, const uint32_t *ids,
+                                  uint32_t count);
+void pvg_encoder_use_vs_resource_ids(void *encoder, const uint32_t *ids,
+                                     uint32_t count);
+void pvg_encoder_use_rw_resource_ids(void *encoder, const uint32_t *ids,
+                                     uint32_t count);
+bool pvg_encoder_has_cached_set(void *encoder, const void *set, uint32_t gen,
+                                uint8_t stages);
+void pvg_encoder_cache_set(void *encoder, const void *set, uint32_t gen,
+                           uint8_t stages);
+uint32_t pvg_texture_resource_id(mtl_texture *tex, bool *is_surface);
+void pvg_command_buffer_note_query_range(mtl_command_buffer *cmd_buf,
+                                         const void *lo, const void *hi);
 
 #endif /* PVG_RENDER_H */

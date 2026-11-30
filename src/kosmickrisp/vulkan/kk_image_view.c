@@ -191,9 +191,11 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
       if (view->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) {
          view->planes[view_plane].mtl_handle_sampled =
             mtl_new_texture_view_with(mtl_handle, &view_layout, true);
+#if !KK_PVG
          view->planes[view_plane].sampled_gpu_resource_id =
             mtl_texture_get_gpu_resource_id(
                view->planes[view_plane].mtl_handle_sampled);
+#endif
       }
 
       if (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
@@ -204,9 +206,11 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
 
          view->planes[view_plane].mtl_handle_storage =
             mtl_new_texture_view_with(mtl_handle, &view_layout, true);
+#if !KK_PVG
          view->planes[view_plane].storage_gpu_resource_id =
             mtl_texture_get_gpu_resource_id(
                view->planes[view_plane].mtl_handle_storage);
+#endif
       }
 
       if (view->vk.usage & (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
@@ -235,9 +239,11 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
             } else
                view->planes[view_plane].mtl_handle_input =
                   mtl_retain(mtl_handle);
+#if !KK_PVG
             view->planes[view_plane].input_gpu_resource_id =
                mtl_texture_get_gpu_resource_id(
                   view->planes[view_plane].mtl_handle_input);
+#endif
             view_layout.view_type = original_type;
          }
 

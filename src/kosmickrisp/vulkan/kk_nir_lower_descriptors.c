@@ -25,6 +25,7 @@
 
 struct lower_descriptors_ctx {
    const struct kk_descriptor_set_layout *set_layouts[KK_MAX_SETS];
+   uint32_t used_tex_sets_mask;
 
    bool clamp_desc_array_bounds;
    nir_address_format ubo_addr_format;
@@ -325,11 +326,13 @@ get_resource_deref_binding(nir_builder *b, nir_deref_instr *deref,
 static nir_def *
 load_resource_addr(nir_builder *b, unsigned num_components, unsigned bit_size,
                    nir_deref_instr *deref, unsigned offset_B,
-                   const struct lower_descriptors_ctx *ctx)
+                   struct lower_descriptors_ctx *ctx)
 {
    uint32_t set, binding;
    nir_def *index;
    get_resource_deref_binding(b, deref, &set, &binding, &index);
+   if (set < KK_MAX_SETS)
+      ctx->used_tex_sets_mask |= BITFIELD_BIT(set);
 
    const struct kk_descriptor_set_binding_layout *binding_layout =
       get_binding_layout(set, binding, ctx);
@@ -362,7 +365,7 @@ load_resource_deref_desc(nir_builder *b, unsigned num_components,
 
 static bool
 lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
-                   const struct lower_descriptors_ctx *ctx)
+                   struct lower_descriptors_ctx *ctx)
 {
    b->cursor = nir_before_instr(&intr->instr);
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
@@ -400,7 +403,7 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
 
 static bool
 try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
-                 const struct lower_descriptors_ctx *ctx)
+                 struct lower_descriptors_ctx *ctx)
 {
    switch (intrin->intrinsic) {
    case nir_intrinsic_load_vulkan_descriptor:
@@ -470,7 +473,7 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
 
 static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex,
-          const struct lower_descriptors_ctx *ctx)
+          struct lower_descriptors_ctx *ctx)
 {
    b->cursor = nir_before_instr(&tex->instr);
 
@@ -609,7 +612,7 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
 static bool
 try_lower_descriptors_instr(nir_builder *b, nir_instr *instr, void *_data)
 {
-   const struct lower_descriptors_ctx *ctx = _data;
+   struct lower_descriptors_ctx *ctx = _data;
 
    switch (instr->type) {
    case nir_instr_type_tex:
@@ -778,7 +781,8 @@ bool
 kk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          uint32_t set_layout_count,
-                         struct vk_descriptor_set_layout *const *set_layouts)
+                         struct vk_descriptor_set_layout *const *set_layouts,
+                         uint32_t *used_tex_sets_mask_out)
 {
    struct lower_descriptors_ctx ctx = {
       .clamp_desc_array_bounds =
@@ -807,6 +811,9 @@ kk_nir_lower_descriptors(nir_shader *nir,
 
    bool pass_lower_ssbo = nir_shader_intrinsics_pass(
       nir, lower_ssbo_descriptor, nir_metadata_control_flow, &ctx);
+
+   if (used_tex_sets_mask_out != NULL)
+      *used_tex_sets_mask_out = ctx.used_tex_sets_mask;
 
    return pass_lower_descriptors || pass_lower_ssbo;
 }

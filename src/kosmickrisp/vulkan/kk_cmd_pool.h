@@ -14,8 +14,10 @@
 
 #include "util/u_dynarray.h"
 
-#define KK_CMD_BO_SIZE     (1024 * 128)
-#define KK_CMD_POOL_BO_MAX 32
+#define KK_CMD_BO_SIZE            (1024 * 128)
+#define KK_CMD_POOL_BO_MAX        4
+#define KK_CMD_POOL_CMD_BUF_MAX   8
+#define KK_CMD_POOL_ALLOCATOR_MAX 16
 
 /* Recyclable command buffer BO, used for both push buffers and upload */
 struct kk_cmd_bo {

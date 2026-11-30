@@ -21,6 +21,7 @@
 #endif
 #include "util/os_time.h"
 #include "util/bitscan.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 
 #include <errno.h>
@@ -128,7 +129,7 @@ pvg_device_free_id(struct pvg_device *dev, uint32_t id)
    simple_mtx_lock(&dev->lock);
    if (dev->ids[id / 32] & (1u << (id % 32)))
       dev->ids_in_use--;
-   dev->id_gen[id]++;
+   p_atomic_inc(&dev->id_gen[id]);
    dev->ids[id / 32] &= ~(1u << (id % 32));
    simple_mtx_unlock(&dev->lock);
 }
@@ -170,7 +171,7 @@ pvg_device_submit(struct pvg_device *dev,
                   uint32_t resource_count, const struct pvg_segment *segments,
                   uint32_t segment_count, uint64_t *stamp)
 {
-   struct pvg_cmd_buf buffers[16];
+   struct pvg_cmd_buf buffers[PVG_MOST_BUFFERS];
    if (segment_count > ARRAY_SIZE(buffers) || segment_count > dev->max_buffers ||
        resource_count > dev->max_resources)
       return -E2BIG;
@@ -275,14 +276,15 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
                  uint32_t view_count, uint64_t *words)
 {
    struct pvg_resource list[64];
-   struct pvg_segment segments[2];
+   struct pvg_segment segments[16];
    struct pvg_wire wire;
    uint32_t count = 0, segment_count = 0;
 
    if (resource_count + 1 > ARRAY_SIZE(list) || sampler_count > 16 ||
-       view_count > 16)
+       view_count > 240)
       return -E2BIG;
 
+   simple_mtx_lock(&dev->place_lock);
    simple_mtx_lock(&dev->lock);
 
    /* The scratch page is written; the others are only listed. A buffer is
@@ -303,14 +305,16 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
       .offset = wire.segment,
       .size = length,
    };
-   /* A sampler has its pair once a command has named it. */
+   /* A sampler or view has its pair once a command has named it. Pack up to
+    * 16 samplers + 16 views into the first compute segment, and any extra
+    * views into additional compute segments (up to 15 compute segments). */
+   uint32_t v_off = 0;
    if (sampler_count || view_count) {
+      uint32_t first_views = MIN2(view_count, 16u);
       pvg_wire_begin_compute(&wire);
       for (uint32_t i = 0; i < sampler_count; i++)
          pvg_wire_set_sampler(&wire, i, samplers[i]);
-      /* A view has its pair once a command has named it, a view over a
-       * surface's texture too. */
-      for (uint32_t i = 0; i < view_count; i++)
+      for (uint32_t i = 0; i < first_views; i++)
          pvg_wire_set_texture(&wire, i, views[i]);
       length = pvg_wire_end(&wire);
       segments[segment_count++] = (struct pvg_segment){
@@ -318,17 +322,33 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
          .offset = wire.segment,
          .size = length,
       };
+      v_off = first_views;
+      while (v_off < view_count && segment_count < ARRAY_SIZE(segments)) {
+         uint32_t batch = MIN2(view_count - v_off, 16u);
+         pvg_wire_begin_compute(&wire);
+         for (uint32_t i = 0; i < batch; i++)
+            pvg_wire_set_texture(&wire, i, views[v_off + i]);
+         length = pvg_wire_end(&wire);
+         segments[segment_count++] = (struct pvg_segment){
+            .handle = dev->own_handle,
+            .offset = wire.segment,
+            .size = length,
+         };
+         v_off += batch;
+      }
    }
    simple_mtx_unlock(&dev->lock);
-   if (wire.failed)
+   if (wire.failed || v_off < view_count) {
+      simple_mtx_unlock(&dev->place_lock);
       return -ENOSPC;
+   }
 
-   /* The bridge's own memory is used by one submit at a time: version 1's
-    * submit waits. */
+   /* The bridge's own memory is protected by place_lock across the wait. */
    uint64_t stamp;
    int ret = pvg_device_submit(dev, list, count, segments, segment_count, &stamp);
    if (ret == 0)
       ret = pvg_device_wait(dev, stamp);
+   simple_mtx_unlock(&dev->place_lock);
    if (ret)
       return ret;
 
@@ -354,10 +374,10 @@ pvg_device_heap_at(struct pvg_device *dev, uint64_t address, uint64_t *offset)
    struct pvg_heap *found = NULL;
    simple_mtx_lock(&dev->lock);
    util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
-      if ((*heap)->gpu && address >= (*heap)->gpu &&
-          address < (*heap)->gpu + (*heap)->size) {
+      uint64_t gpu = p_atomic_read(&(*heap)->gpu);
+      if (gpu && address >= gpu && address < gpu + (*heap)->size) {
          found = *heap;
-         *offset = address - (*heap)->gpu;
+         *offset = address - gpu;
          break;
       }
    }
@@ -476,6 +496,9 @@ device_destroy(struct pvg_object *object)
       keep_for_stats(dev, false);
    }
    mtl_release(dev->scratch);
+   pvg_cmd_chunk_destroy_pool(dev);
+   pvg_heap_destroy_pools(dev);
+   pvg_compiler_destroy_pools(dev);
    if (dev->own_handle)
       pvg_platform_bo_destroy(dev->plat, dev->own_handle, dev->own_cpu,
                               dev->own_size, false);
@@ -485,6 +508,9 @@ device_destroy(struct pvg_object *object)
    util_dynarray_fini(&dev->heaps);
    util_dynarray_fini(&dev->textures);
    util_dynarray_fini(&dev->surface_views);
+   free(dev->commit_written_seen);
+   free(dev->commit_seen);
+   free(dev->commit_list);
    free(dev->ids);
    free(dev->id_gen);
 #ifndef _WIN32
@@ -493,6 +519,10 @@ device_destroy(struct pvg_object *object)
    if (dev->fence_in >= 0)
       close(dev->fence_in);
 #endif
+   simple_mtx_destroy(&dev->cmd_chunk_lock);
+   simple_mtx_destroy(&dev->heap_pool_lock);
+   simple_mtx_destroy(&dev->lib_lock);
+   simple_mtx_destroy(&dev->place_lock);
    simple_mtx_destroy(&dev->submit_lock);
    simple_mtx_destroy(&dev->lock);
    pvg_platform_close(dev->plat);
@@ -523,6 +553,13 @@ mtl_device_create(void)
    dev->fence_in = -1;
    simple_mtx_init(&dev->lock, mtx_plain);
    simple_mtx_init(&dev->submit_lock, mtx_plain);
+   simple_mtx_init(&dev->place_lock, mtx_plain);
+   simple_mtx_init(&dev->lib_lock, mtx_plain);
+   simple_mtx_init(&dev->heap_pool_lock, mtx_plain);
+   simple_mtx_init(&dev->cmd_chunk_lock, mtx_plain);
+   util_dynarray_init(&dev->lib_chunks, NULL);
+   util_dynarray_init(&dev->heap_chunks, NULL);
+   util_dynarray_init(&dev->free_cmd_chunks, NULL);
    util_dynarray_init(&dev->heaps, NULL);
    util_dynarray_init(&dev->textures, NULL);
    util_dynarray_init(&dev->surface_views, NULL);
@@ -553,7 +590,11 @@ mtl_device_create(void)
 
    dev->ids = calloc(DIV_ROUND_UP(dev->max_objects, 32), sizeof(uint32_t));
    dev->id_gen = calloc(dev->max_objects, sizeof(uint32_t));
-   if (dev->ids == NULL || dev->id_gen == NULL)
+   dev->commit_list = malloc(sizeof(*dev->commit_list) * MAX2(dev->max_resources, 1));
+   dev->commit_seen = malloc(DIV_ROUND_UP(dev->max_objects, 32) * sizeof(uint32_t));
+   dev->commit_written_seen = malloc(DIV_ROUND_UP(dev->max_objects, 32) * sizeof(uint32_t));
+   if (dev->ids == NULL || dev->id_gen == NULL || dev->commit_list == NULL ||
+       dev->commit_seen == NULL || dev->commit_written_seen == NULL)
       goto fail;
 
    /* The bridge's own memory, for the commands it sends of its own. */
@@ -563,7 +604,7 @@ mtl_device_create(void)
    dev->own_handle = bo.handle;
    dev->own_size = bo.size;
    dev->own_cpu = bo.cpu;
-   dev->allocated += bo.size;
+   p_atomic_add(&dev->allocated, bo.size);
 
    /* The page that placing submits write. */
    dev->scratch = mtl_new_heap(dev, PVG_WIRE_PAGE, 0);
@@ -667,7 +708,7 @@ uint64_t
 mtl_device_current_allocated_size(mtl_device *dev)
 {
    struct pvg_device *pdev = dev;
-   return pdev->allocated;
+   return p_atomic_read(&pdev->allocated);
 }
 
 uint32_t

@@ -101,6 +101,12 @@ void
 kk_cmd_pool_return_allocator(struct kk_cmd_pool *pool,
                              mtl_command_allocator *allocator)
 {
+   if (util_dynarray_num_elements(&pool->metal.free_allocators,
+                                  mtl_command_allocator *) >=
+       KK_CMD_POOL_ALLOCATOR_MAX) {
+      mtl_release(allocator);
+      return;
+   }
    util_dynarray_append(&pool->metal.free_allocators, allocator);
 }
 
@@ -120,6 +126,12 @@ void
 kk_cmd_pool_return_cmd_buf(struct kk_cmd_pool *pool,
                            mtl_command_buffer *cmd_buf)
 {
+   if (util_dynarray_num_elements(&pool->metal.free_cmd_bufs,
+                                  mtl_command_buffer *) >=
+       KK_CMD_POOL_CMD_BUF_MAX) {
+      mtl_release(cmd_buf);
+      return;
+   }
    util_dynarray_append(&pool->metal.free_cmd_bufs, cmd_buf);
 }
 
