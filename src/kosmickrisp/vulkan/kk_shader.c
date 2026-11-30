@@ -36,6 +36,8 @@
 #include "vk_nir_convert_ycbcr.h"
 #include "vk_pipeline.h"
 
+#include "util/os_time.h"
+
 static const nir_shader_compiler_options *
 kk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs)
@@ -1854,6 +1856,10 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
    VkResult result = VK_SUCCESS;
    struct kk_device *dev = container_of(device, struct kk_device, vk);
    struct kk_physical_device *pdev = kk_device_physical(dev);
+#if KK_PVG
+   /* For the bridge's scope: how long the shaders of this call took. */
+   uint64_t compile_start = os_time_get_nano();
+#endif
 
    enum kk_feature_key features = kk_make_feature_key(enabled_features, pdev);
 
@@ -1970,6 +1976,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
 #if KK_PVG
       for (uint32_t i = 0; i < shader_count; i++)
          mtl_device_count_shader(dev->mtl_handle, false);
+      mtl_device_note_compile(dev->mtl_handle, shader_count,
+                              os_time_get_nano() - compile_start);
 #endif
    }
 

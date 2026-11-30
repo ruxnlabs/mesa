@@ -13,6 +13,7 @@
 #include "kk_image.h"
 #include "kk_instance.h"
 #include "wsi_common.h"
+#include "wsi_common_entrypoints.h"
 #if KK_PVG
 #include "wsi_common_drm.h"
 #endif
@@ -145,6 +146,37 @@ kk_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
    int ours = mtl_device_get_drm_fd(pdev->mtl_dev_handle);
 
    return ours >= 0 && wsi_common_drm_devices_equal(fd, ours);
+}
+
+/* The window system's two calls a frame's story hangs on, taken here only to
+ * tell the bridge's scope (bridge/pvg/pvg_scope.h): a swapchain made, and
+ * each present with what the window system answered. The common code does
+ * the work. */
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_CreateSwapchainKHR(VkDevice device,
+                      const VkSwapchainCreateInfoKHR *pCreateInfo,
+                      const VkAllocationCallbacks *pAllocator,
+                      VkSwapchainKHR *pSwapchain)
+{
+   VK_FROM_HANDLE(kk_device, dev, device);
+   VkResult result =
+      wsi_CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+   mtl_device_note_swapchain(dev->mtl_handle, pCreateInfo->imageExtent.width,
+                             pCreateInfo->imageExtent.height,
+                             pCreateInfo->minImageCount, result);
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+{
+   VK_FROM_HANDLE(vk_queue, queue, _queue);
+   struct kk_device *dev =
+      container_of(queue->base.device, struct kk_device, vk);
+   VkResult result = wsi_QueuePresentKHR(_queue, pPresentInfo);
+   mtl_device_note_present(dev->mtl_handle, pPresentInfo->swapchainCount,
+                           result);
+   return result;
 }
 #endif
 
