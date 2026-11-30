@@ -794,6 +794,9 @@ mtl_device_create(void)
    /* KK_PVG_BC3D=0: no BC texture in 3D, as before. */
    const char *bc3d = getenv("KK_PVG_BC3D");
    dev->bc_3d_on = dev->bc_on && !(bc3d && strcmp(bc3d, "0") == 0);
+   /* KK_PVG_MSAA2=0: no texture of two samples, as before. */
+   const char *msaa2 = getenv("KK_PVG_MSAA2");
+   dev->msaa2_on = !(msaa2 && strcmp(msaa2, "0") == 0);
 
    const char *reach = getenv("KK_PVG_REACH");
    dev->reach_all = (reach && strcmp(reach, "all") == 0) ||
@@ -883,9 +886,12 @@ bool
 mtl_device_supports_sample_count(mtl_device *dev, uint32_t sample_count)
 {
    /* Four samples were held against the helper and draw what Metal draws
-    * on the Mac (tools/pvg-wire's README, ms-draw); two and eight were not
-    * sent. */
-   return sample_count == 1 || sample_count == 4;
+    * on the Mac (tools/pvg-wire's README, ms-draw); two were held by this
+    * driver's own draw and resolve against lavapipe's (KK_PVG_MSAA2=0: not
+    * told); eight were not sent. */
+   struct pvg_device *pdev = dev;
+   return sample_count == 1 || sample_count == 4 ||
+          (sample_count == 2 && pdev->msaa2_on);
 }
 
 struct mtl_size

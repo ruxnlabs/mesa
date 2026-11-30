@@ -227,7 +227,7 @@ texture_is_written(const struct pvg_wire_texture *texture)
     * laid out here, but a shader that samples its second cube was seen to
     * get the first. A view of type cube array over a 2D array samples right.
     */
-   held = (!multisample || texture->samples == 4) && texture->type != TYPE_CUBE_ARRAY;
+   held = (!multisample || texture->samples == 4 || texture->samples == 2) && texture->type != TYPE_CUBE_ARRAY;
 #ifdef PVG_WIRE_LEADS
    held = true;
 #endif

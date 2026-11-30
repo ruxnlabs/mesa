@@ -621,7 +621,7 @@ texture_slice_bytes(const struct pvg_wire_texture *desc, struct pvg_texel texel)
 
 static bool
 texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc,
-             bool bc_3d)
+             bool bc_3d, bool msaa2)
 {
    pvg_wire_texture_init(desc);
    desc->type = layout->type;
@@ -636,8 +636,9 @@ texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc
    desc->gpu_optimized = layout->optimized_layout;
    /* What tools/pvg-wire writes and the helper was seen to take: 2D
     * textures, 2D arrays and 3D textures, with levels, of one sample, and
-    * 2D textures and 2D arrays of four samples. The types KosmicKrisp
-    * makes; its cubes are views of 2D arrays. */
+    * 2D textures and 2D arrays of four samples, and of two (the same
+    * description with the other number; KK_PVG_MSAA2=0: not). The types
+    * KosmicKrisp makes; its cubes are views of 2D arrays. */
    bool type = (layout->type == MTL_TEXTURE_TYPE_2D && layout->layers == 1 &&
                 layout->depth_px == 1) ||
                (layout->type == MTL_TEXTURE_TYPE_2D_ARRAY &&
@@ -657,7 +658,9 @@ texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc
              (bc_3d || layout->type != MTL_TEXTURE_TYPE_3D) &&
              layout->sample_count_sa == 1;
    return ((type && layout->sample_count_sa == 1) ||
-           (multisample && layout->sample_count_sa == 4 &&
+           (multisample &&
+            (layout->sample_count_sa == 4 ||
+             (msaa2 && layout->sample_count_sa == 2)) &&
             layout->levels == 1)) &&
           (!compressed || bc) &&
           util_format_get_num_planes(layout->format.pipe) == 1;
@@ -713,8 +716,8 @@ mtl_heap_texture_size_and_align_with_descriptor(mtl_device *device,
                                                 uint64_t *align_B)
 {
    struct pvg_wire_texture desc, depth, stencil;
-   texture_desc(layout, &desc,
-                mtl_device_supports_bc_3d(device));
+   struct pvg_device *dev = device;
+   texture_desc(layout, &desc, dev->bc_3d_on, dev->msaa2_on);
    uint64_t bytes;
    if (texture_is_split(&desc)) {
       split_desc(&desc, &depth, &stencil);
@@ -968,7 +971,7 @@ mtl_new_texture_with_descriptor(mtl_heap *heap,
    if (h->surface)
       return surface_texture(h, layout, offset);
 
-   if (!texture_desc(layout, &desc, h->dev->bc_3d_on)) {
+   if (!texture_desc(layout, &desc, h->dev->bc_3d_on, h->dev->msaa2_on)) {
       pvg_fault(h->dev, PVG_E_texture_type,
                 PVG_NUMS(layout->type, layout->sample_count_sa,
                          layout->format.mtl, layout->levels, layout->layers),
