@@ -147,6 +147,9 @@ kk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
     * than 0 */
    assert(pool->vk.query_count > 0);
 
+   static uint32_t pools_made;
+   pool->number = p_atomic_inc_return(&pools_made);
+
    /* We place the availability, then index, and then data (if in this buffer).
     * Timestamp pools carry availability in the report itself, so they need no
     * availability array. */
@@ -258,6 +261,9 @@ kk_ResetQueryPool(VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
    VK_FROM_HANDLE(kk_device, dev, device);
    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
 
+#if KK_PVG
+   mtl_device_note_query_reset(dev->mtl_handle, queryCount);
+#endif
    host_zero_queries(dev, pool, firstQuery, queryCount, false);
 }
 
@@ -301,6 +307,10 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
       cs_end(cmd);
 
+#if KK_PVG
+   mtl_device_note_query_reset(kk_cmd_buffer_device(cmd)->mtl_handle,
+                               queryCount);
+#endif
    emit_zero_queries(cmd, pool, firstQuery, queryCount, false);
 }
 
@@ -511,6 +521,13 @@ kk_query_wait_for_available(struct kk_device *dev, struct kk_query_pool *pool,
          return status;
    }
 
+#if KK_PVG
+   /* The loss is the Vulkan part's alone, and a build without debugging
+    * writes no line of it: the scope has to say it. */
+   mtl_device_note_query_wait_given_up(dev->mtl_handle, pool->number, query,
+                                       pool->vk.query_type,
+                                       pool->vk.query_count, KK_QUERY_TIMEOUT);
+#endif
    return vk_device_set_lost(&dev->vk, "query timeout");
 }
 
@@ -540,6 +557,8 @@ kk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
       return VK_ERROR_DEVICE_LOST;
 
    VkResult status = VK_SUCCESS;
+   uint32_t first_not_ready = firstQuery;
+   bool not_ready = false;
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t query = firstQuery + i;
 
@@ -551,6 +570,12 @@ kk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
             return status;
 
          available = true;
+      }
+      /* Also where the program takes a part for an answer and gets no
+       * VK_NOT_READY: it still asks again. */
+      if (!available && !not_ready) {
+         not_ready = true;
+         first_not_ready = query;
       }
 
       bool write_results = available || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
@@ -573,6 +598,13 @@ kk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
          cpu_write_query_result(dst, reports, flags, available);
    }
 
+#if KK_PVG
+   mtl_device_note_query_results(dev->mtl_handle,
+                                 flags & VK_QUERY_RESULT_WAIT_BIT,
+                                 not_ready, pool->number,
+                                 first_not_ready, pool->vk.query_type,
+                                 pool->vk.query_count);
+#endif
    return status;
 }
 

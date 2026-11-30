@@ -35,6 +35,10 @@ struct kk_query_pool {
    uint32_t query_start;
    uint32_t query_stride;
 
+   /* The pool's number in the order the process made its pools, from 1: what
+    * the scope of the Linux guest's bridge names a pool by. */
+   uint32_t number;
+
    union {
       struct kk_ts_state ts;
       struct kk_oq_state oq;

@@ -665,6 +665,74 @@ mtl_device_note_occlusion_full(mtl_device *device, uint32_t asked,
              asked, in_use, limit);
 }
 
+/* How many answers of not ready one after another are a program that spins:
+ * a frame asks some hundreds, a loop with nothing else in it a million in a
+ * second. Said once for a device. */
+#define PVG_QUERY_SPIN 100000u
+
+void
+mtl_device_note_query_results(mtl_device *device, bool wait, bool not_ready,
+                              uint32_t pool, uint32_t query, uint32_t type,
+                              uint32_t count)
+{
+   struct pvg_device *dev = device;
+   if (wait) {
+      pvg_count(dev, query_results_wait, 1);
+      return;
+   }
+   pvg_count(dev, query_results_nowait, 1);
+   if (!not_ready) {
+      pvg_set(dev, query_not_ready_run, 0);
+      if (pvg_read(dev, query_not_ready_pool) == pool &&
+          pvg_read(dev, query_not_ready_query) == query)
+         pvg_set(dev, query_not_ready_row, 0);
+      return;
+   }
+   pvg_count(dev, query_results_not_ready, 1);
+   /* No lock: two threads that ask at once may count a row short. */
+   uint64_t row = 1;
+   if (pvg_read(dev, query_not_ready_pool) == pool &&
+       pvg_read(dev, query_not_ready_query) == query)
+      row = pvg_read(dev, query_not_ready_row) + 1;
+   pvg_set(dev, query_not_ready_pool, pool);
+   pvg_set(dev, query_not_ready_query, query);
+   pvg_set(dev, query_not_ready_type, type);
+   pvg_set(dev, query_not_ready_row, row);
+   pvg_most(dev, query_not_ready_row_most, row);
+   uint64_t run = pvg_read(dev, query_not_ready_run) + 1;
+   pvg_set(dev, query_not_ready_run, run);
+   pvg_most(dev, query_not_ready_run_most, run);
+   if (run == PVG_QUERY_SPIN && !p_atomic_xchg(&dev->query_spin_said, 1))
+      pvg_fault(dev, PVG_E_query_never_ready,
+                PVG_NUMS(pool, query, type, count, run),
+                "query %u of pool %u (type %u, %u queries) was answered as "
+                "not ready %llu times one after another: a program that "
+                "asks so spins",
+                query, pool, type, count, (unsigned long long)run);
+}
+
+void
+mtl_device_note_query_wait_given_up(mtl_device *device, uint32_t pool,
+                                    uint32_t query, uint32_t type,
+                                    uint32_t count, uint64_t ns)
+{
+   struct pvg_device *dev = device;
+   pvg_count(dev, query_waits_given_up, 1);
+   pvg_fault(dev, PVG_E_query_wait_given_up,
+             PVG_NUMS(pool, query, type, count, ns),
+             "a wait for query %u of pool %u (type %u, %u queries) was given "
+             "up after %llu ms: the Vulkan part takes the device for lost",
+             query, pool, type, count, (unsigned long long)(ns / 1000000));
+}
+
+void
+mtl_device_note_query_reset(mtl_device *device, uint32_t queries)
+{
+   struct pvg_device *dev = device;
+   pvg_count(dev, query_resets, 1);
+   pvg_count(dev, query_resets_queries, queries);
+}
+
 static void
 say_stats_shaders(struct pvg_device *dev)
 {

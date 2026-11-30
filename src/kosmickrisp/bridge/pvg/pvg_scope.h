@@ -137,6 +137,28 @@ struct pvg_device;
      "query pools refused for asking for more than the table had free")        \
    X(passes_cut_queries, count, -,                                             \
      "passes cut where their queries went on in another visibility buffer")    \
+   X(query_results_wait, count, -,                                             \
+     "query results asked for with the wait flag")                             \
+   X(query_results_nowait, count, -,                                           \
+     "query results asked for without the wait flag")                          \
+   X(query_results_not_ready, count, -, "of them answered as not ready")       \
+   X(query_waits_given_up, count, -,                                           \
+     "waits for a query given up after two seconds: the device is lost")       \
+   X(query_resets, count, -, "resets of queries, in a command or at once")     \
+   X(query_resets_queries, count, -, "queries those resets named")             \
+   X(query_not_ready_pool, gauge, -,                                           \
+     "the last answer of not ready: its pool, numbered as the pools were made")\
+   X(query_not_ready_query, gauge, -, "and its query in the pool")             \
+   X(query_not_ready_type, gauge, -,                                           \
+     "and the pool's type: 0 occlusion, 2 timestamp")                          \
+   X(query_not_ready_row, gauge, -,                                            \
+     "how often that query was answered so in a row")                          \
+   X(query_not_ready_row_most, most, -,                                        \
+     "the most one query was answered as not ready in a row")                  \
+   X(query_not_ready_run, gauge, -,                                            \
+     "answers of not ready since a query asked without the wait was ready")    \
+   X(query_not_ready_run_most, most, -, "the most such answers one after "     \
+                                        "another")                             \
    X(swapchains, count, -, "swapchains made")                                  \
    X(frames, count, -, "images presented")                                     \
    X(lost, gauge, -, "1 when the device is lost")                              \
@@ -271,6 +293,12 @@ enum pvg_scope_ring_id {
    X(66, visibility_offset_far, E, FAULTS,                                     \
      "a visibility result at {0:x} of its heap, and the host writes none "     \
      "from {1:x} on: the query reads 0")                                       \
+   X(67, query_never_ready, E, FAULTS,                                         \
+     "query {1} of pool {0} (type {2}, {3} queries) was answered as not "      \
+     "ready {4} times one after another: a program that asks so spins")        \
+   X(68, query_wait_given_up, E, FAULTS,                                       \
+     "a wait for query {1} of pool {0} (type {2}, {3} queries) was given up "  \
+     "after {4:ms} ms: the Vulkan part takes the device for lost")             \
    X(61, vertex_amplification, E, FAULTS,                                      \
      "vertex amplification has no counterpart: {0}")                           \
    X(62, draw_arguments_no_room, E, FAULTS, "no room for a draw's arguments")  \

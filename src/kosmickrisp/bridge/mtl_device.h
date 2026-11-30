@@ -76,6 +76,19 @@ void mtl_device_note_occlusion_queries(mtl_device *dev, uint32_t in_use,
                                        uint32_t limit);
 void mtl_device_note_occlusion_full(mtl_device *dev, uint32_t asked,
                                     uint32_t in_use, uint32_t limit);
+/* And of what a program asks of its queries, so that one that asks for
+ * ever is seen: results asked for with the wait flag or without, answered
+ * as not ready or not (`pool` is the pool's number in the order they were
+ * made, `query` the first query not ready, `type` and `count` the pool's);
+ * a wait given up, after which the Vulkan part takes the device for lost
+ * and says so nowhere; resets. Only the bridge of the Linux guest. */
+void mtl_device_note_query_results(mtl_device *dev, bool wait, bool not_ready,
+                                   uint32_t pool, uint32_t query,
+                                   uint32_t type, uint32_t count);
+void mtl_device_note_query_wait_given_up(mtl_device *dev, uint32_t pool,
+                                         uint32_t query, uint32_t type,
+                                         uint32_t count, uint64_t ns);
+void mtl_device_note_query_reset(mtl_device *dev, uint32_t queries);
 
 /* Timestamp query */
 uint64_t mtl_device_get_gpu_timestamp(mtl_device *dev);
