@@ -2803,6 +2803,19 @@ emit_tex_buffer(struct air_ctx *ctx, nir_tex_instr *tex,
    ctx->defs[tex->def.index] = value;
 }
 
+/* A level of detail or a bias on it as the float Metal's sample takes. A
+ * sampler's bias that the shader adds comes as a half, from the descriptor
+ * (nir_lower_tex, lower_sampler_lod_bias), and so does a level it was
+ * added to. */
+static struct air_value *
+to_f32(struct air_ctx *ctx, struct air_value *value)
+{
+   value = to_float(ctx, value);
+   if (bit_size_of(value) == 32 || components_of(value) != 1)
+      return value;
+   return air_build_cast(&ctx->b, AIR_OP_FPEXT, value, ctx->f32);
+}
+
 static void
 emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
 {
@@ -2820,7 +2833,7 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
          coord = value;
          break;
       case nir_tex_src_bias:
-         bias = to_float(ctx, value);
+         bias = to_f32(ctx, value);
          break;
       case nir_tex_src_lod:
          lod = value;
@@ -2990,7 +3003,7 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
       }
       if (!grad) {
          push(&args, const_bool(ctx, lod != NULL));
-         push(&args, lod    ? to_float(ctx, lod)
+         push(&args, lod    ? to_f32(ctx, lod)
                      : bias ? bias
                             : const_f32(ctx, 0.0));
          push(&args, min_lod ? min_lod : const_f32(ctx, 0.0));
