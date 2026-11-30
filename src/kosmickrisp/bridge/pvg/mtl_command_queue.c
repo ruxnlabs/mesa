@@ -693,6 +693,14 @@ struct pvg_pending {
    /* The pool's buffer objects its submits' segments were copied into,
     * each held until the stamps are done. */
    struct util_dynarray chunks; /* struct pvg_pool_chunk * */
+   /* Not a commit's entry but a gate: the queue's thread sleeps here until
+    * this event has the value, and what lies behind is held back. */
+   struct pvg_event *gate;
+   uint64_t gate_value;
+   /* Or a commit held back behind a gate: its command buffers, which the
+    * queue's thread commits when it comes to it (`options` above). */
+   mtl_command_buffer **held;
+   uint32_t held_count;
 };
 
 struct pvg_queue {
@@ -704,6 +712,10 @@ struct pvg_queue {
    uint32_t timed; /* entries on the list with timestamps to write */
    thrd_t thread;
    bool has_thread, stop;
+   /* Gates and commits held back on the list that the thread has yet to
+    * pass or send: while there are any, a commit is held back behind them,
+    * so that the queue's submits keep their order. */
+   uint32_t held;
 };
 
 /* The time a timestamp gets: the guest's monotonic clock, never less than
@@ -869,6 +881,43 @@ complete(struct pvg_queue *queue, struct pvg_pending *p, bool timed)
    finish(p, error, message);
 }
 
+static bool event_wait(struct pvg_event *event, uint64_t value,
+                       uint64_t timeout_ms);
+static void commit_now(struct pvg_queue *q, mtl_command_buffer **command_buffers,
+                       uint32_t count, mtl_commit_options *options,
+                       bool in_thread);
+
+/* The queue's thread at a gate: it sleeps until the event has the value. A
+ * queue that is given back with the value never there goes on, so that its
+ * end does not wait for ever. */
+static void
+pass_gate(struct pvg_queue *queue, struct pvg_pending *p)
+{
+   uint64_t start = os_time_get_nano();
+   for (;;) {
+      if (event_wait(p->gate, p->gate_value, 100))
+         break;
+      mtx_lock(&queue->lock);
+      bool stop = queue->stop;
+      mtx_unlock(&queue->lock);
+      if (stop)
+         break;
+   }
+   pvg_count(queue->dev, event_wait_queue_ns, os_time_get_nano() - start);
+   mtl_release(p->gate);
+}
+
+/* And at a commit held back behind one. */
+static void
+send_held(struct pvg_queue *queue, struct pvg_pending *p)
+{
+   commit_now(queue, p->held, p->held_count, p->options, true);
+   for (uint32_t i = 0; i < p->held_count; i++)
+      mtl_release(p->held[i]);
+   free(p->held);
+   mtl_release(p->options);
+}
+
 static int
 queue_thread(void *data)
 {
@@ -883,6 +932,18 @@ queue_thread(void *data)
          list_first_entry(&queue->pending, struct pvg_pending, link);
       /* complete() frees the entry, so it leaves the list first. */
       list_del(&p->link);
+      if (p->gate || p->held) {
+         mtx_unlock(&queue->lock);
+         if (p->gate)
+            pass_gate(queue, p);
+         else
+            send_held(queue, p);
+         free(p);
+         mtx_lock(&queue->lock);
+         queue->held--;
+         cnd_broadcast(&queue->changed);
+         continue;
+      }
       bool timed = util_dynarray_num_elements(&p->times,
                                               struct pvg_pending_time) > 0;
       mtx_unlock(&queue->lock);
@@ -918,12 +979,18 @@ wait_for_times(struct pvg_queue *queue)
    if (!queue->has_thread)
       return;
    mtx_lock(&queue->lock);
+   bool sleeps = queue->timed > 0;
+   uint64_t start = sleeps ? os_time_get_nano() : 0;
    struct pvg_scope_wait *in =
-      queue->timed ? pvg_wait_begin(queue->dev, PVG_W_timestamps, 0) : NULL;
+      sleeps ? pvg_wait_begin(queue->dev, PVG_W_timestamps, 0) : NULL;
    while (queue->timed)
       cnd_wait(&queue->changed, &queue->lock);
    pvg_wait_end(queue->dev, in);
    mtx_unlock(&queue->lock);
+   if (sleeps) {
+      pvg_count(queue->dev, times_waits, 1);
+      pvg_count(queue->dev, times_wait_ns, os_time_get_nano() - start);
+   }
 }
 
 static void
@@ -1043,13 +1110,69 @@ list_resources(struct pvg_device *dev, struct pvg_command_buffer *cmd,
    return n;
 }
 
+/* An entry made by a commit goes to the queue's thread; one the thread made
+ * itself, for a commit held back, is finished by it there and then, before
+ * what lies behind it on the list. */
+static void
+hand_over(struct pvg_queue *q, struct pvg_pending *p, bool in_thread)
+{
+   if (in_thread)
+      complete(q, p, false);
+   else
+      add_pending(q, p);
+}
+
 void
 mtl_command_queue_commit(mtl_command_queue *queue,
                          mtl_command_buffer **command_buffers, uint32_t count,
                          mtl_commit_options *options)
 {
    struct pvg_queue *q = queue;
+   /* Behind a gate (mtl_wait_for_event) the commit is the queue's thread's
+    * to make: the command buffers are kept as they are until then, as a
+    * program may not touch one that is pending. */
+   if (q->has_thread) {
+      mtx_lock(&q->lock);
+      struct pvg_pending *p = q->held ? calloc(1, sizeof(*p)) : NULL;
+      if (p)
+         p->held = malloc(sizeof(*p->held) * MAX2(count, 1));
+      if (p && p->held) {
+         for (uint32_t i = 0; i < count; i++)
+            p->held[i] = mtl_retain(command_buffers[i]);
+         p->held_count = count;
+         p->options = mtl_retain(options);
+         list_addtail(&p->link, &q->pending);
+         q->held++;
+         cnd_broadcast(&q->changed);
+         mtx_unlock(&q->lock);
+         pvg_count(q->dev, commits_held, 1);
+         return;
+      }
+      /* With no memory for that it is sent now, out of its order. */
+      free(p);
+      mtx_unlock(&q->lock);
+   }
+   commit_now(q, command_buffers, count, options, false);
+}
+
+void
+mtl_command_queue_flush_held(mtl_command_queue *queue)
+{
+   struct pvg_queue *q = queue;
+   if (!q->has_thread)
+      return;
+   mtx_lock(&q->lock);
+   while (q->held)
+      cnd_wait(&q->changed, &q->lock);
+   mtx_unlock(&q->lock);
+}
+
+static void
+commit_now(struct pvg_queue *q, mtl_command_buffer **command_buffers,
+           uint32_t count, mtl_commit_options *options, bool in_thread)
+{
    struct pvg_device *dev = q->dev;
+   uint64_t commit_start = os_time_get_nano();
    struct pvg_pending *p = calloc(1, sizeof(*p));
    struct drm_pvg_resource *list =
       malloc(sizeof(*list) * MAX2(dev->max_resources, 1));
@@ -1065,13 +1188,14 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       p->cause = PVG_E_commit_no_memory;
       pvg_scope_event(dev, p->cause, PVG_NUMS(0));
       p->options = mtl_retain(options);
-      add_pending(q, p);
+      hand_over(q, p, in_thread);
       return;
    }
    p->options = mtl_retain(options);
    /* What is sent now may read timestamps the queue's thread has yet to
-    * write. */
-   wait_for_times(q);
+    * write; the thread itself has written those of every entry before. */
+   if (!in_thread)
+      wait_for_times(q);
 
    for (uint32_t c = 0; c < count; c++) {
       struct pvg_command_buffer *cmd = command_buffers[c];
@@ -1118,7 +1242,10 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          /* The list is made and handed to the kernel with no object
           * destroyed in between: list_resources leaves out what was let go
           * before, and what is let go after is the kernel's to hold. */
+         uint64_t lock_asked = os_time_get_nano();
          simple_mtx_lock(&dev->submit_lock);
+         uint64_t lock_had = os_time_get_nano();
+         pvg_count(dev, submit_lock_wait_ns, lock_had - lock_asked);
          uint32_t heaps;
          uint32_t resources = list_resources(dev, cmd, s, n, list,
                                              dev->max_resources, seen, &heaps);
@@ -1225,6 +1352,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          int ret =
             pvg_device_submit(dev, list, resources, segments, n, &stamp);
          simple_mtx_unlock(&dev->submit_lock);
+         pvg_count(dev, submit_lock_held_ns, os_time_get_nano() - lock_had);
          s += n;
          if (ret) {
             pvg_count(dev, submits_refused, 1);
@@ -1246,7 +1374,10 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          if (s < segment_count || c + 1 < count) {
             /* More follows that may read the times on the GPU: they are
              * written first, here. */
+            uint64_t times_start = os_time_get_nano();
             ret = pvg_device_wait_result(dev, stamp);
+            pvg_count(dev, times_waits, 1);
+            pvg_count(dev, times_wait_ns, os_time_get_nano() - times_start);
             if (ret) {
                p->failed = true;
                p->message = "a submit with a timestamp failed";
@@ -1277,7 +1408,9 @@ mtl_command_queue_commit(mtl_command_queue *queue,
    }
    free(seen);
    free(list);
-   add_pending(q, p);
+   hand_over(q, p, in_thread);
+   if (!in_thread)
+      pvg_count(dev, commit_ns, os_time_get_nano() - commit_start);
 }
 
 void
@@ -1299,6 +1432,15 @@ struct pvg_event {
    mtx_t lock;
    cnd_t changed;
    uint64_t value;
+   /* The highest value a signal for which is on a queue's list, and the
+    * device of that queue (only compared): the submits before that signal
+    * are in the device's ring, so one sent now runs after them. */
+   uint64_t queued;
+   const struct pvg_device *ring;
+   /* The queue on whose list that signal lies behind commits held back,
+    * or NULL: those are not in the ring yet, and only that queue's own
+    * submits are sure to go after them. */
+   const struct pvg_queue *held_by;
 };
 
 static void
@@ -1374,14 +1516,89 @@ mtl_signal_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
    }
    p->event = mtl_retain(event);
    p->value = value;
+   struct pvg_event *e = event;
+   struct pvg_queue *q = queue;
+   mtx_lock(&q->lock);
+   bool behind_held = q->held > 0;
+   mtx_unlock(&q->lock);
+   mtx_lock(&e->lock);
+   if (value > e->queued) {
+      e->queued = value;
+      e->ring = q->dev;
+      e->held_by = behind_held ? q : NULL;
+   }
+   mtx_unlock(&e->lock);
    add_pending(queue, p);
+}
+
+/* KK_PVG_EVENT_WAIT=caller: a vkQueueSubmit sleeps until each event it
+ * waits for has its value, as before. */
+static bool
+event_wait_in_caller(void)
+{
+   static int caller = -1;
+   if (caller < 0) {
+      const char *value = getenv("KK_PVG_EVENT_WAIT");
+      caller = value && strcmp(value, "caller") == 0;
+   }
+   return caller;
 }
 
 void
 mtl_wait_for_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
 {
-   /* A queue that waits: the next submit is sent after the value is there. */
+   /* A queue that waits: the next submit is sent after the value is there.
+    * Upstream's Metal call returns at once and the queue holds the submit
+    * back. Here the ring does, where it can: when the signal for the value
+    * is on a queue's list of this device, the submits it stands behind were
+    * handed to the kernel before, and the ring runs its submits in their
+    * order, so the next one is sent now and runs after them. That is a
+    * frame's chain (the present's submit behind the frame's last, each
+    * submit behind the one before), and the thread in vkQueueSubmit no
+    * longer sleeps for the GPU there.
+    *
+    * A value nothing in the ring signals (a wait before its signal, a
+    * value the program sets itself, another device's queue) is a gate on
+    * the queue's list: its thread sleeps there, the commits that come
+    * while it does are held back behind it and sent by the thread in
+    * their order (mtl_command_queue_commit), and the signals behind them
+    * follow as ever. So a thread that waits for what it signals later
+    * itself gets to do so.
+    *
+    * KK_PVG_EVENT_WAIT=caller, or a queue with no thread: the caller
+    * sleeps, as before, and is counted. */
+   struct pvg_queue *q = queue;
+   struct pvg_event *e = event;
+   bool queue_waits = !event_wait_in_caller() && q->has_thread;
+   mtx_lock(&e->lock);
+   bool there = e->value >= value;
+   bool ordered = !there && queue_waits && e->queued >= value &&
+                  e->ring == q->dev && (e->held_by == NULL || e->held_by == q);
+   mtx_unlock(&e->lock);
+   if (there)
+      return;
+   if (ordered) {
+      pvg_count(q->dev, event_waits_ordered, 1);
+      return;
+   }
+   struct pvg_pending *gate = queue_waits ? calloc(1, sizeof(*gate)) : NULL;
+   if (gate) {
+      gate->gate = mtl_retain(event);
+      gate->gate_value = value;
+      mtx_lock(&q->lock);
+      list_addtail(&gate->link, &q->pending);
+      q->held++;
+      cnd_broadcast(&q->changed);
+      mtx_unlock(&q->lock);
+      pvg_count(q->dev, event_waits_queue, 1);
+      return;
+   }
+   uint64_t start = os_time_get_nano();
    event_wait(event, value, UINT64_MAX);
+   uint64_t waited = os_time_get_nano() - start;
+   pvg_count(q->dev, event_waits_submit, 1);
+   pvg_count(q->dev, event_wait_submit_ns, waited);
+   pvg_most(q->dev, event_wait_submit_ns_most, waited);
 }
 
 mtl_fence *

@@ -36,6 +36,12 @@ void mtl_command_queue_commit(mtl_command_queue *queue,
                               mtl_command_buffer **command_buffers,
                               uint32_t count, mtl_commit_options *options);
 
+/* Waits until every commit the queue held back behind a wait for an event
+ * has been sent (pvg/mtl_command_queue.c, mtl_wait_for_event): for whoever
+ * needs the last submit's fence to be that of what was just committed. Only
+ * the bridge of the Linux guest. */
+void mtl_command_queue_flush_held(mtl_command_queue *queue);
+
 void mtl_command_queue_wait_for_drawable(mtl_command_queue *queue,
                                          void *drawable);
 

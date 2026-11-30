@@ -301,9 +301,12 @@ kk_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
       mtl_device_note_vulkan_lost(dev->mtl_handle, 1, 0);
    void *in = mtl_device_wait_begin(dev->mtl_handle, MTL_DEVICE_WAIT_SUBMIT,
                                     submitCount);
+   uint64_t start = os_time_get_nano();
    VkResult result =
       vk_common_QueueSubmit2(_queue, submitCount, pSubmits, fence);
    mtl_device_wait_end(dev->mtl_handle, in);
+   mtl_device_note_call(dev->mtl_handle, MTL_DEVICE_WAIT_SUBMIT,
+                        os_time_get_nano() - start);
    return result;
 }
 

@@ -27,6 +27,7 @@
 #include "kosmickrisp/bridge/mtl_command_buffer.h"
 #include "kosmickrisp/bridge/mtl_types.h"
 
+#include "c11/threads.h"
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
 #include "util/vma.h"
@@ -91,6 +92,7 @@ extern bool pvg_debug;
    } while (0)
 
 struct pvg_heap;
+struct pvg_queue;
 
 struct pvg_device {
    struct pvg_object base;
@@ -117,6 +119,26 @@ struct pvg_device {
    /* For each object number in use, what has it (enum pvg_id_kind). */
    uint8_t *id_kind;
    uint32_t next_id; /* where the search for a free number starts */
+   /* The numbers let go that the kernel driver has yet to be told of, in
+    * the order they were let go (a view before its texture), under `lock`.
+    * The kernel driver's destroy waits for every submit of the file that is
+    * in flight and then for the host's answer, so the caller does not make
+    * it: the number's generation is counted on at once, so that no list
+    * names it again, its bit in `ids` stays set, so that it is not given
+    * out, and a thread of the device's own tells the kernel
+    * (pvg_device_reap): when no submit is in flight, when the list is
+    * PVG_DEAD_MOST long, or at once for what holds memory (`dead_urgent`:
+    * heaps and textures). Not the queue's thread, which signals fences and
+    * would hold them back meanwhile. KK_PVG_DESTROY_LATE=0: the caller
+    * tells the kernel, under the submit lock, as before. `reap_lock` is for
+    * the thread's sleep; `lock` is taken inside it and it inside no other. */
+   bool destroy_late_on;
+   struct util_dynarray dead; /* uint32_t */
+   uint32_t dead_urgent;
+   mtx_t reap_lock;
+   cnd_t reap_changed;
+   thrd_t reap_thread;
+   bool has_reaper, reap_stop;
 
    /* Every heap, for finding a heap from an address, and every texture of
     * kind 2: each submit lists them all. */
@@ -472,6 +494,14 @@ int pvg_ioctl(int fd, unsigned long request, void *arg);
 uint32_t pvg_device_new_state(struct pvg_device *dev, const void *operation,
                               size_t length);
 void pvg_device_destroy_object(struct pvg_device *dev, uint32_t id);
+
+/* The most numbers let go that wait for a moment with no submit in flight
+ * before the device's thread tells the kernel anyway, and how many it tells
+ * in one hold of the submit lock. */
+#define PVG_DEAD_MOST  256u
+#define PVG_REAP_BATCH 16u
+/* Tells the kernel of every number let go and frees them (mtl_device.c). */
+void pvg_device_reap(struct pvg_device *dev);
 
 /* Has the host make the objects named, by a submit that lists the buffers
  * and textures, names the samplers and the views in a compute segment, and

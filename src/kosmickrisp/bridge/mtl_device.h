@@ -132,6 +132,11 @@ void mtl_device_note_vulkan_lost(mtl_device *dev, uint32_t what, int error);
 void *mtl_device_wait_begin(mtl_device *dev, enum mtl_device_wait kind,
                             uint64_t number);
 void mtl_device_wait_end(mtl_device *dev, void *wait);
+/* How long a vkQueueSubmit (MTL_DEVICE_WAIT_SUBMIT) or a vkQueuePresentKHR
+ * (MTL_DEVICE_WAIT_PRESENT) took as a whole, for the scope's counters: where
+ * an image's time went. Only the bridge of the Linux guest. */
+void mtl_device_note_call(mtl_device *dev, enum mtl_device_wait kind,
+                          uint64_t ns);
 /* The two other things a program can ask for ever with no system call: an
  * event's status, and a timeline semaphore's value. */
 void mtl_device_note_event_status(mtl_device *dev, bool set);

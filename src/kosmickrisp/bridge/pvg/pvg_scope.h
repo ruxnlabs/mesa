@@ -127,6 +127,47 @@ struct pvg_device;
    X(wait_ns, count, ns, "time spent in those waits")                          \
    X(wait_ns_most, most, ns, "the longest such wait")                          \
    X(waits_long, count, -, "waits longer than a tenth of a second")            \
+   X(queue_submits, count, -, "vkQueueSubmit calls")                           \
+   X(queue_submit_ns, count, ns, "time in them, each as a whole")              \
+   X(queue_submit_ns_most, most, ns, "the longest of them")                    \
+   X(presents, count, -, "vkQueuePresentKHR calls")                            \
+   X(present_ns, count, ns, "time in them, each as a whole")                   \
+   X(present_ns_most, most, ns, "the longest of them")                         \
+   X(commit_ns, count, ns, "time in the bridge's commits, in those calls")     \
+   X(submit_lock_wait_ns, count, ns,                                           \
+     "of it, a submit waiting for the submit lock")                            \
+   X(submit_lock_held_ns, count, ns,                                           \
+     "of it, a submit holding the lock: its list, its copy, the kernel's call")\
+   X(submit_ioctl_ns, count, ns, "of that, in the kernel driver's call")       \
+   X(times_waits, count, -,                                                    \
+     "commits that slept until timestamps before them were written")           \
+   X(times_wait_ns, count, ns, "time in those sleeps")                         \
+   X(event_waits_submit, count, -,                                             \
+     "a vkQueueSubmit slept until an event had its value")                     \
+   X(event_wait_submit_ns, count, ns, "time in those sleeps")                  \
+   X(event_wait_submit_ns_most, most, ns, "the longest of them")               \
+   X(event_waits_ordered, count, -,                                            \
+     "waits of a vkQueueSubmit left to the ring's order: no sleep")            \
+   X(event_waits_queue, count, -,                                              \
+     "waits of a vkQueueSubmit left to the queue's thread: a gate on its list")\
+   X(event_wait_queue_ns, count, ns, "time the queue's thread slept at gates") \
+   X(commits_held, count, -,                                                   \
+     "commits held back behind a gate and sent by the queue's thread")         \
+   X(destroys, count, -, "objects with a number destroyed")                    \
+   X(destroy_ns, count, ns, "time their callers spent on it")                  \
+   X(destroy_ns_most, most, ns, "the longest a caller spent")                  \
+   X(destroy_lock_wait_ns, count, ns,                                          \
+     "of it, waiting for the submit lock")                                     \
+   X(destroys_late, count, -, "of them left to the device's thread")           \
+   X(destroy_ioctls, count, -, "the kernel driver's destroy calls")            \
+   X(destroy_ioctl_ns, count, ns, "time in them, whoever called")              \
+   X(destroy_ioctl_ns_most, most, ns, "the longest of them")                   \
+   X(destroy_refused, count, -, "of them the kernel driver refused")           \
+   X(destroy_reaps, count, -, "times the device's thread or a caller emptied " \
+                              "the list of numbers let go")                    \
+   X(ids_dead, gauge, -,                                                       \
+     "object numbers let go that the kernel driver has yet to be told of")     \
+   X(ids_dead_most, most, -, "the most of them at once")                       \
    X(functions, count, -, "shader functions handed to the device")             \
    X(functions_let_go, count, -, "of them let go once their pipeline was made")\
    X(pipelines, count, -, "pipelines made")                                    \
@@ -397,6 +438,9 @@ enum pvg_scope_ring_id {
    X(89, table_address_zero, E, FAULTS,                                        \
      "address 0 was set for binding {0} of an argument table: its buffer "     \
      "is not bound")                                                           \
+   X(96, destroy_refused, E, FAULTS,                                           \
+     "the kernel driver refused to destroy object {0}, of kind {1}: errno "    \
+     "{2}; its number is not given out again")                                 \
    X(90, heap_too_large, E, FAULTS,                                            \
      "a heap of {0} bytes was asked for and the kernel driver's largest "      \
      "buffer object is {1}")

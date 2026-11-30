@@ -256,6 +256,9 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       if (signal->sync->type == &kk_sync_file_type) {
          struct kk_sync_file *file =
             container_of(signal->sync, struct kk_sync_file, base);
+         /* A commit held back behind a wait for an event has no fence
+          * yet: it is sent first. */
+         mtl_command_queue_flush_held(queue->mtl_handle);
          int fd = mtl_device_get_last_fence(dev->mtl_handle);
          if (file->fd >= 0)
             close(file->fd);

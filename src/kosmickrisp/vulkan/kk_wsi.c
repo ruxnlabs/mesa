@@ -20,8 +20,8 @@
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
-#if KK_PVG
 #include "util/os_time.h"
+#if KK_PVG
 #include "util/simple_mtx.h"
 #include "vk_util.h"
 #endif
@@ -245,8 +245,11 @@ kk_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    uint32_t with_id = kk_note_present_ids(pPresentInfo, start);
    void *in = mtl_device_wait_begin(dev->mtl_handle, MTL_DEVICE_WAIT_PRESENT,
                                     pPresentInfo->swapchainCount);
+   uint64_t start = os_time_get_nano();
    VkResult result = wsi_QueuePresentKHR(_queue, pPresentInfo);
    mtl_device_wait_end(dev->mtl_handle, in);
+   mtl_device_note_call(dev->mtl_handle, MTL_DEVICE_WAIT_PRESENT,
+                        os_time_get_nano() - start);
    mtl_device_note_present(dev->mtl_handle, pPresentInfo->swapchainCount,
                            result);
    mtl_device_note_present_time(dev->mtl_handle, os_time_get_nano() - start,

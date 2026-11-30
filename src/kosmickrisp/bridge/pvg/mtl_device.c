@@ -26,6 +26,7 @@
 #include "util/bitscan.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
+#include "util/u_thread.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -136,24 +137,33 @@ uint32_t
 pvg_device_new_id(struct pvg_device *dev, enum pvg_id_kind kind)
 {
    uint32_t id = 0, in_use = 0;
-   simple_mtx_lock(&dev->lock);
-   for (uint32_t i = 0; i < dev->max_objects - 1; i++) {
-      uint32_t n = 1 + (dev->next_id + i) % (dev->max_objects - 1);
-      if (!(dev->ids[n / 32] & (1u << (n % 32)))) {
-         dev->ids[n / 32] |= 1u << (n % 32);
-         dev->next_id = n;
-         id = n;
-         break;
+   /* With none free, those let go that the kernel has yet to be told of are
+    * told now, and the search is made once more. */
+   for (unsigned round = 0; round < 2 && id == 0; round++) {
+      if (round) {
+         if (!dev->destroy_late_on || pvg_read(dev, ids_dead) == 0)
+            break;
+         pvg_device_reap(dev);
       }
+      simple_mtx_lock(&dev->lock);
+      for (uint32_t i = 0; i < dev->max_objects - 1; i++) {
+         uint32_t n = 1 + (dev->next_id + i) % (dev->max_objects - 1);
+         if (!(dev->ids[n / 32] & (1u << (n % 32)))) {
+            dev->ids[n / 32] |= 1u << (n % 32);
+            dev->next_id = n;
+            id = n;
+            break;
+         }
+      }
+      if (id) {
+         dev->id_kind[id] = kind;
+         pvg_move(dev, ids, 1);
+         p_atomic_inc(pvg_counter(&dev->scope, id_counters[kind]));
+         pvg_most(dev, ids_most, pvg_read(dev, ids));
+      }
+      in_use = pvg_read(dev, ids);
+      simple_mtx_unlock(&dev->lock);
    }
-   if (id) {
-      dev->id_kind[id] = kind;
-      pvg_move(dev, ids, 1);
-      p_atomic_inc(pvg_counter(&dev->scope, id_counters[kind]));
-      pvg_most(dev, ids_most, pvg_read(dev, ids));
-   }
-   in_use = pvg_read(dev, ids);
-   simple_mtx_unlock(&dev->lock);
    pvg_log("object number %u taken, %u in use\n", id, in_use);
    if (id == 0)
       pvg_fault(dev, PVG_E_no_object_number,
@@ -162,18 +172,27 @@ pvg_device_new_id(struct pvg_device *dev, enum pvg_id_kind kind)
    return id;
 }
 
+/* With the device's lock held. `counted` is whether the number's generation
+ * is to be counted on: not for one let go late, whose was when it was. */
+static void
+free_id_locked(struct pvg_device *dev, uint32_t id, bool counted)
+{
+   if (dev->ids[id / 32] & (1u << (id % 32))) {
+      pvg_move(dev, ids, -1);
+      p_atomic_dec(pvg_counter(&dev->scope, id_counters[dev->id_kind[id]]));
+   }
+   if (counted)
+      dev->id_gen[id]++;
+   dev->ids[id / 32] &= ~(1u << (id % 32));
+}
+
 void
 pvg_device_free_id(struct pvg_device *dev, uint32_t id)
 {
    if (id == 0)
       return;
    simple_mtx_lock(&dev->lock);
-   if (dev->ids[id / 32] & (1u << (id % 32))) {
-      pvg_move(dev, ids, -1);
-      p_atomic_dec(pvg_counter(&dev->scope, id_counters[dev->id_kind[id]]));
-   }
-   dev->id_gen[id]++;
-   dev->ids[id / 32] &= ~(1u << (id % 32));
+   free_id_locked(dev, id, true);
    simple_mtx_unlock(&dev->lock);
 }
 
@@ -201,19 +220,169 @@ pvg_device_new_state(struct pvg_device *dev, const void *operation,
    return id;
 }
 
+/* The kernel driver's destroy of one number, with the submit lock held: not
+ * while a submit's list is on its way to the kernel, since the list was
+ * made when the number still had its object. True when the number is free:
+ * one the kernel refused to let go of still has its object there, and a new
+ * object by that number would be refused, so it stays taken. */
+static bool
+destroy_in_kernel(struct pvg_device *dev, uint32_t id)
+{
+   struct drm_pvg_object_destroy destroy = {.id = id};
+   uint64_t start = os_time_get_nano();
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_DESTROY, &destroy);
+   uint64_t took = os_time_get_nano() - start;
+   pvg_count(dev, destroy_ioctls, 1);
+   pvg_count(dev, destroy_ioctl_ns, took);
+   pvg_most(dev, destroy_ioctl_ns_most, took);
+   pvg_log("object %u destroyed: %d\n", id, ret);
+   if (ret == 0 || ret == -ENOENT)
+      return true;
+   pvg_count(dev, destroy_refused, 1);
+   pvg_fault(dev, PVG_E_destroy_refused,
+             PVG_NUMS(id, dev->id_kind[id], -ret),
+             "the kernel driver refused to destroy object %u: %s", id,
+             strerror(-ret));
+   return false;
+}
+
+/* Whether the device's thread should tell the kernel now. */
+static bool
+reap_due(struct pvg_device *dev)
+{
+   uint64_t dead = pvg_read(dev, ids_dead);
+   if (dead == 0)
+      return false;
+   if (dead >= PVG_DEAD_MOST || p_atomic_read(&dev->dead_urgent))
+      return true;
+   /* With no submit in flight the kernel's destroy has none to wait for. */
+   simple_mtx_lock(&dev->lock);
+   bool idle = dev->stamp == dev->done;
+   simple_mtx_unlock(&dev->lock);
+   return idle;
+}
+
+static void
+reap_wake(struct pvg_device *dev)
+{
+   mtx_lock(&dev->reap_lock);
+   cnd_broadcast(&dev->reap_changed);
+   mtx_unlock(&dev->reap_lock);
+}
+
+static int
+reaper_thread(void *data)
+{
+   struct pvg_device *dev = data;
+   u_thread_setname("kk-pvg:reap");
+   mtx_lock(&dev->reap_lock);
+   while (!dev->reap_stop) {
+      if (!reap_due(dev)) {
+         cnd_wait(&dev->reap_changed, &dev->reap_lock);
+         continue;
+      }
+      mtx_unlock(&dev->reap_lock);
+      pvg_device_reap(dev);
+      mtx_lock(&dev->reap_lock);
+   }
+   mtx_unlock(&dev->reap_lock);
+   return 0;
+}
+
+void
+pvg_device_reap(struct pvg_device *dev)
+{
+   pvg_count(dev, destroy_reaps, 1);
+   for (;;) {
+      uint32_t ids[PVG_REAP_BATCH];
+      bool freed[PVG_REAP_BATCH];
+      /* A few in one hold of the lock, so that a submit gets in between. */
+      simple_mtx_lock(&dev->submit_lock);
+      simple_mtx_lock(&dev->lock);
+      uint32_t have = util_dynarray_num_elements(&dev->dead, uint32_t);
+      uint32_t n = MIN2(have, PVG_REAP_BATCH);
+      if (n) {
+         memcpy(ids, dev->dead.data, n * sizeof(uint32_t));
+         memmove(dev->dead.data, (uint32_t *)dev->dead.data + n,
+                 (have - n) * sizeof(uint32_t));
+         dev->dead.size = (have - n) * sizeof(uint32_t);
+      }
+      simple_mtx_unlock(&dev->lock);
+      for (uint32_t i = 0; i < n; i++)
+         freed[i] = destroy_in_kernel(dev, ids[i]);
+      simple_mtx_lock(&dev->lock);
+      for (uint32_t i = 0; i < n; i++) {
+         enum pvg_id_kind kind = dev->id_kind[ids[i]];
+         if (kind == PVG_ID_HEAP || kind == PVG_ID_TEXTURE ||
+             kind == PVG_ID_SURFACE_TEXTURE)
+            dev->dead_urgent--;
+         if (freed[i])
+            free_id_locked(dev, ids[i], false);
+         pvg_move(dev, ids_dead, -1);
+      }
+      simple_mtx_unlock(&dev->lock);
+      simple_mtx_unlock(&dev->submit_lock);
+      if (n < PVG_REAP_BATCH)
+         break;
+      /* The lock is not a fair one: whoever waits for it gets to run. */
+      thrd_yield();
+   }
+}
+
+/* Leaves a number to the device's thread, if it has one. */
+static bool
+destroy_late(struct pvg_device *dev, uint32_t id)
+{
+   if (!dev->has_reaper)
+      return false;
+   simple_mtx_lock(&dev->lock);
+   /* No list made from here on names it. */
+   dev->id_gen[id]++;
+   util_dynarray_append(&dev->dead, id);
+   enum pvg_id_kind kind = dev->id_kind[id];
+   bool urgent = kind == PVG_ID_HEAP || kind == PVG_ID_TEXTURE ||
+                 kind == PVG_ID_SURFACE_TEXTURE;
+   if (urgent)
+      dev->dead_urgent++;
+   pvg_move(dev, ids_dead, 1);
+   uint64_t dead = pvg_read(dev, ids_dead);
+   pvg_most(dev, ids_dead_most, dead);
+   simple_mtx_unlock(&dev->lock);
+   /* The thread sleeps while reap_due says no: with one let go it looks
+    * whether a submit is in flight, and a wait that comes back says when
+    * none is any more (pvg_device_wait_result). */
+   if (dead == 1 || urgent || dead == PVG_DEAD_MOST)
+      reap_wake(dev);
+   return true;
+}
+
 void
 pvg_device_destroy_object(struct pvg_device *dev, uint32_t id)
 {
    if (id == 0)
       return;
-   struct drm_pvg_object_destroy destroy = {.id = id};
-   /* Not while a submit's list is on its way to the kernel: the list was
-    * made when the number still had its object. */
-   simple_mtx_lock(&dev->submit_lock);
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_DESTROY, &destroy);
-   pvg_log("object %u destroyed: %d\n", id, ret);
-   pvg_device_free_id(dev, id);
-   simple_mtx_unlock(&dev->submit_lock);
+   uint64_t start = os_time_get_nano();
+   pvg_count(dev, destroys, 1);
+   if (dev->destroy_late_on && destroy_late(dev, id)) {
+      pvg_count(dev, destroys_late, 1);
+   } else {
+      /* Those let go before it go first: a view before its texture. */
+      if (pvg_read(dev, ids_dead))
+         pvg_device_reap(dev);
+      simple_mtx_lock(&dev->submit_lock);
+      pvg_count(dev, destroy_lock_wait_ns, os_time_get_nano() - start);
+      bool freed = destroy_in_kernel(dev, id);
+      simple_mtx_lock(&dev->lock);
+      if (freed)
+         free_id_locked(dev, id, true);
+      else
+         dev->id_gen[id]++;
+      simple_mtx_unlock(&dev->lock);
+      simple_mtx_unlock(&dev->submit_lock);
+   }
+   uint64_t took = os_time_get_nano() - start;
+   pvg_count(dev, destroy_ns, took);
+   pvg_most(dev, destroy_ns_most, took);
 }
 
 int
@@ -251,7 +420,9 @@ pvg_device_submit(struct pvg_device *dev,
          .flags = PVG_QUEUE_FENCE_OUT | (in >= 0 ? PVG_QUEUE_FENCE_IN : 0),
          .fence_fd = in,
       };
+      uint64_t start = os_time_get_nano();
       ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_QUEUE, &queue);
+      pvg_count(dev, submit_ioctl_ns, os_time_get_nano() - start);
       if (in >= 0) {
          pvg_log("submit with a fence going in: %d\n", ret);
          close(in);
@@ -277,7 +448,9 @@ pvg_device_submit(struct pvg_device *dev,
          .resource_count = resource_count,
          .buffer_count = segment_count,
       };
+      uint64_t start = os_time_get_nano();
       ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_SUBMIT, &submit);
+      pvg_count(dev, submit_ioctl_ns, os_time_get_nano() - start);
       simple_mtx_lock(&dev->lock);
       number = ++dev->stamp;
       dev->done = number;
@@ -344,7 +517,11 @@ pvg_device_wait_result(struct pvg_device *dev, uint64_t stamp)
       /* Numbers are done in their order. */
       if (stamp > dev->done)
          dev->done = stamp;
+      bool idle = dev->done == dev->stamp;
       simple_mtx_unlock(&dev->lock);
+      /* No submit in flight: the moment for the numbers let go. */
+      if (idle && dev->has_reaper && pvg_read(dev, ids_dead))
+         reap_wake(dev);
    }
    return ret;
 }
@@ -759,6 +936,21 @@ mtl_device_wait_end(mtl_device *device, void *wait)
 }
 
 void
+mtl_device_note_call(mtl_device *device, enum mtl_device_wait kind, uint64_t ns)
+{
+   struct pvg_device *dev = device;
+   if (kind == MTL_DEVICE_WAIT_SUBMIT) {
+      pvg_count(dev, queue_submits, 1);
+      pvg_count(dev, queue_submit_ns, ns);
+      pvg_most(dev, queue_submit_ns_most, ns);
+   } else if (kind == MTL_DEVICE_WAIT_PRESENT) {
+      pvg_count(dev, presents, 1);
+      pvg_count(dev, present_ns, ns);
+      pvg_most(dev, present_ns_most, ns);
+   }
+}
+
+void
 mtl_device_note_occlusion_queries(mtl_device *device, uint32_t in_use,
                                   uint32_t limit)
 {
@@ -923,6 +1115,16 @@ static void
 device_destroy(struct pvg_object *object)
 {
    struct pvg_device *dev = (struct pvg_device *)object;
+   /* Its thread first: what is destroyed from here on is told to the
+    * kernel at once, after what the thread had left. */
+   if (dev->has_reaper) {
+      mtx_lock(&dev->reap_lock);
+      dev->reap_stop = true;
+      cnd_broadcast(&dev->reap_changed);
+      mtx_unlock(&dev->reap_lock);
+      thrd_join(dev->reap_thread, NULL);
+      dev->has_reaper = false;
+   }
    mtl_release(dev->scratch);
    mtl_release(dev->zeroes);
    if (dev->own_cpu)
@@ -934,6 +1136,10 @@ device_destroy(struct pvg_object *object)
    util_dynarray_foreach(&dev->depth_stencils, struct pvg_depth_stencil *, s)
       mtl_release(*s);
    pvg_command_pool_fini(dev);
+   /* What was let go and not yet told: the file's end would take it too. */
+   if (dev->scope.counts && pvg_read(dev, ids_dead))
+      pvg_device_reap(dev);
+   util_dynarray_fini(&dev->dead);
    /* Nothing counts from here on: the lines, then the scope's end. A device
     * that could not be set up may have no counters. */
    if (dev->stats) {
@@ -958,6 +1164,8 @@ device_destroy(struct pvg_object *object)
       close(dev->fence_in);
    simple_mtx_destroy(&dev->slab_lock);
    simple_mtx_destroy(&dev->submit_lock);
+   cnd_destroy(&dev->reap_changed);
+   mtx_destroy(&dev->reap_lock);
    simple_mtx_destroy(&dev->view_lock);
    simple_mtx_destroy(&dev->place_lock);
    simple_mtx_destroy(&dev->command_pool_lock);
@@ -991,6 +1199,9 @@ mtl_device_create(void)
    dev->fence_in = -1;
    simple_mtx_init(&dev->lock, mtx_plain);
    simple_mtx_init(&dev->submit_lock, mtx_plain);
+   mtx_init(&dev->reap_lock, mtx_plain);
+   cnd_init(&dev->reap_changed);
+   util_dynarray_init(&dev->dead, NULL);
    simple_mtx_init(&dev->view_lock, mtx_plain);
    simple_mtx_init(&dev->place_lock, mtx_plain);
    simple_mtx_init(&dev->command_pool_lock, mtx_plain);
@@ -1021,6 +1232,11 @@ mtl_device_create(void)
     * keeps version 1's submit. */
    dev->queued = dev->uapi_version >= 2 && !getenv("KK_PVG_SUBMIT") &&
                  get_param(fd, PVG_PARAM_OWN_RING) == 1;
+   /* A destroyed object's number is told to the kernel by the queue's
+    * thread; KK_PVG_DESTROY_LATE=0: by the caller, as before. */
+   const char *destroy_late_env = getenv("KK_PVG_DESTROY_LATE");
+   dev->destroy_late_on =
+      dev->queued && !(destroy_late_env && strcmp(destroy_late_env, "0") == 0);
    /* Version 3 takes a sync_file going in; KK_PVG_FENCE_IN=0 keeps the
     * wait on the CPU before the submit. */
    const char *fence_in = getenv("KK_PVG_FENCE_IN");
@@ -1112,6 +1328,9 @@ mtl_device_create(void)
    pvg_log("the scratch page is at %#llx\n",
            (unsigned long long)dev->scratch->gpu);
 
+   if (dev->destroy_late_on &&
+       thrd_create(&dev->reap_thread, reaper_thread, dev) == thrd_success)
+      dev->has_reaper = true;
    return dev;
 
 fail:
