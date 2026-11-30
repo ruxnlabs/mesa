@@ -52,6 +52,28 @@ kk_get_vk_version()
    return VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION);
 }
 
+/* KK_PVG_PRESENT_WAIT=0: VK_KHR_present_wait and its second version are not
+ * told (present ids still are), read once. A program that waits for its
+ * presents' ids then paces itself by acquire and present alone, which tells
+ * a wait for an id apart from a present's call as what holds it; the scope
+ * counts both. Told otherwise: on X11 an id is there a fifth of a
+ * millisecond after the present's call returns with immediate, and at the
+ * next refresh with FIFO. */
+static bool
+kk_present_wait_told(void)
+{
+#if KK_PVG
+   static int told = -1;
+   if (told < 0) {
+      const char *value = getenv("KK_PVG_PRESENT_WAIT");
+      told = !(value && strcmp(value, "0") == 0);
+   }
+   return told;
+#else
+   return true;
+#endif
+}
+
 static void
 kk_get_device_extensions(const struct kk_instance *instance,
                          const struct kk_physical_device *pdev,
@@ -183,8 +205,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
 #ifdef KK_USE_WSI_PLATFORM
       .KHR_present_id = true,
       .KHR_present_id2 = true,
-      .KHR_present_wait = true,
-      .KHR_present_wait2 = true,
+      .KHR_present_wait = kk_present_wait_told(),
+      .KHR_present_wait2 = kk_present_wait_told(),
 #endif
       .KHR_robustness2 = true,
       .KHR_shader_fma = true,
@@ -421,10 +443,10 @@ kk_get_device_features(
       .presentId2 = true,
 
       /* VK_KHR_present_wait */
-      .presentWait = true,
+      .presentWait = kk_present_wait_told(),
 
       /* VK_KHR_present_wait2 */
-      .presentWait2 = true,
+      .presentWait2 = kk_present_wait_told(),
 #endif
 
       /* VK_KHR_robustness2 */
