@@ -761,6 +761,8 @@ texture_destroy(struct pvg_object *object)
    }
    if (texture->parent) {
       /* A view: of kind 8, or the texture itself. */
+      if (texture->whole_view)
+         pvg_move(texture->dev, views_whole, -1);
       if (texture->id != texture->parent->id)
          pvg_device_destroy_object(texture->dev, texture->id);
       mtl_release(texture->parent);
@@ -772,6 +774,8 @@ texture_destroy(struct pvg_object *object)
    pvg_stats_lists(texture->dev);
    if (texture->surface)
       pvg_move(texture->dev, surface_textures, -1);
+   else
+      pvg_move(texture->dev, texture_bytes, -(int64_t)texture->bytes);
    simple_mtx_unlock(&texture->dev->lock);
    pvg_device_destroy_object(texture->dev, texture->id);
    if (texture->stencil)
@@ -927,10 +931,13 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
    }
    texture->heap = mtl_retain(h);
    texture->render_id = texture->id;
+   texture->bytes = bytes;
    texture->base.destroy = texture_destroy;
    simple_mtx_lock(&dev->lock);
    util_dynarray_append(&dev->textures, texture);
    pvg_stats_lists(dev);
+   pvg_move(dev, texture_bytes, bytes);
+   pvg_most(dev, texture_bytes_most, pvg_read(dev, texture_bytes));
    simple_mtx_unlock(&dev->lock);
 
    uint64_t word = 0;
@@ -1187,6 +1194,8 @@ mtl_new_texture_view_with(mtl_texture *texture,
    view->base.destroy = texture_destroy;
    view->parent = mtl_retain(base);
    view->heap = NULL;
+   view->bytes = 0;
+   view->whole_view = false;
    view->render_id = whole ? base->id : 0;
 
    /* A 2D or 2D array view of a 3D texture (2D_ARRAY_COMPATIBLE) is only an
@@ -1264,6 +1273,10 @@ mtl_new_texture_view_with(mtl_texture *texture,
    }
    if (!whole)
       view->render_id = view->id;
+   if (plain && format == base->desc.format && !base->surface) {
+      view->whole_view = true;
+      pvg_move(dev, views_whole, 1);
+   }
    view->desc.format = format;
    view->desc.type = type;
    view->desc.levels = layout->num_levels;

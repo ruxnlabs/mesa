@@ -61,6 +61,9 @@ struct pvg_device;
    X(heaps_always, count, -, "heaps named always for an address handed out")   \
    X(textures, gauge, -, "textures a submit may name, surfaces' with them")    \
    X(textures_most, most, -, "the most such textures at once")                 \
+   X(texture_bytes, gauge, bytes, "bytes of buffer objects textures lie over") \
+   X(texture_bytes_most, most, bytes, "the most such bytes at once")           \
+   X(views_whole, gauge, -, "views with a number that are their 2D texture whole")\
    X(surface_textures, gauge, -, "textures over surfaces")                     \
    X(slabs_made, count, -, "slabs made")                                       \
    X(slabs, gauge, -, "slabs there are")                                       \

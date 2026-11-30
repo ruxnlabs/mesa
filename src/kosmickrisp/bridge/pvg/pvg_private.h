@@ -280,6 +280,12 @@ struct pvg_texture {
    /* Operation 9 over a heap's buffer (mtl_new_texture_with_descriptor_linear):
     * no resource of its own, the heap is. */
    bool linear;
+   /* The bytes of its heap an object of kind 2 lies over: the guest's pages
+    * the host loads it from at its first use, counted as texture_bytes. */
+   uint64_t bytes;
+   /* A view of kind 8 that is its 2D texture whole, in its format: counted
+    * as views_whole, the numbers that a view being its texture would spare. */
+   bool whole_view;
 };
 
 /* The object of a view of kind 8 over a surface's texture. Every render
