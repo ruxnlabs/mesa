@@ -77,6 +77,12 @@ struct kk_physical_device {
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
 
+   /* The Linux guest's heap (kk_physical_device.c, kk_guest_heap): its size,
+    * and whether the size and the budget are by the guest's memory, which
+    * KK_PVG_HEAP_MB takes back. */
+   uint64_t guest_heap_B;
+   bool guest_heap_by_rule;
+
    // Emulated binary sync type
    struct vk_sync_binary_type sync_binary_type;
    const struct vk_sync_type *sync_types[4];

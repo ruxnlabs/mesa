@@ -31,6 +31,7 @@
 
 #if KK_PVG
 #include <fcntl.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -1078,12 +1079,70 @@ kk_physical_device_free_disk_cache(struct kk_physical_device *pdev)
 #endif
 }
 
+#if KK_PVG
+/* What a Linux guest's program is told of the heap.
+ *
+ * The device's limit is the task, 4 GiB, but every byte of a buffer object
+ * is a page of the guest's own memory, which the kernel driver holds from
+ * the object's making to its end: the host maps it by its address, so it is
+ * neither swapped nor given back under pressure, and a texture's bytes are
+ * held a second time by the host. A game told of 4 GiB in a guest of 8 GiB
+ * filled them and was killed by the guest's kernel (Counter-Strike 2, 3.7 GiB
+ * of buffer objects), its own memory having nowhere left to go.
+ *
+ * So the heap is a quarter of the guest's memory, and never more than the
+ * task: a game's own memory is as a rule larger than what it gives the GPU,
+ * a desktop and a launcher run beside it, and what is left has to hold the
+ * swap too, which is the guest's compressed memory. The budget is half of
+ * what this device holds and what the guest could give now, taken together:
+ * of the two halves one is for the program's own growing. Taking the half of
+ * the sum, and not of what is free, keeps the budget where it was while the
+ * program fills it (each byte it takes is one less free), and lets it fall
+ * when the guest's memory goes elsewhere.
+ *
+ * KK_PVG_HEAP_MB=N says the heap's size by hand, in MiB, and the budget is
+ * then Mesa's own under it (nine tenths of what is free); KK_PVG_HEAP_MB=0
+ * is the whole task, as it was before there was a rule. */
+#define KK_GUEST_HEAP_SHARE   4
+#define KK_GUEST_HEAP_LEAST_B (256ull << 20)
+#define KK_GUEST_BUDGET_SHARE 2
+
+static void
+kk_guest_heap(struct kk_physical_device *pdev)
+{
+   const uint64_t task_B =
+      mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle);
+   uint64_t heap_B = task_B, total_B;
+   bool by_rule = false;
+
+   const char *by_hand = getenv("KK_PVG_HEAP_MB");
+   if (by_hand && *by_hand) {
+      const uint64_t mib = strtoull(by_hand, NULL, 10);
+      if (mib)
+         heap_B = MIN2(mib << 20, task_B);
+   } else if (os_get_total_physical_memory(&total_B)) {
+      heap_B = MAX2(total_B / KK_GUEST_HEAP_SHARE, KK_GUEST_HEAP_LEAST_B);
+      heap_B = MIN2(ROUND_DOWN_TO(heap_B, 1 << 20), task_B);
+      by_rule = true;
+   }
+
+   pdev->guest_heap_B = heap_B;
+   pdev->guest_heap_by_rule = by_rule;
+}
+#endif
+
 static uint64_t
 kk_get_sysmem_heap_size(struct kk_physical_device *pdev)
 {
+#if KK_PVG
+   if (pdev->guest_heap_B == 0)
+      kk_guest_heap(pdev);
+   return pdev->guest_heap_B;
+#else
    /* Report the recommended Metal working set size as the GPU heap size. This
     * is a fixed percent of the total available system memory. */
    return mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle);
+#endif
 }
 
 static uint64_t
@@ -1112,6 +1171,16 @@ kk_get_sysmem_heap_budget(struct kk_physical_device *pdev)
 {
    uint64_t heap_size = kk_get_sysmem_heap_size(pdev);
    uint64_t used = kk_get_sysmem_heap_used(pdev);
+
+#if KK_PVG
+   /* The guest's rule, see kk_guest_heap. A budget is never zero. */
+   uint64_t free_B;
+   if (pdev->guest_heap_by_rule && os_get_available_system_memory(&free_B)) {
+      uint64_t budget = (used + free_B) / KK_GUEST_BUDGET_SHARE;
+      budget = ROUND_DOWN_TO(MIN2(budget, heap_size), 1 << 20);
+      return MAX2(budget, 1ull << 20);
+   }
+#endif
 
    /* Budget is calculated using the default Mesa logic, based on available
     * system memory. Available memory is reduced to 90% to avoid thrashing. */
