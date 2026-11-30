@@ -462,13 +462,24 @@ kk_cmd_reach_all(struct kk_cmd_buffer *cmd, enum mtl_reach_kind kind)
 #endif
 }
 
-/* What the sets bound and pushed for a draw or a dispatch point at. */
+/* The sets the shaders bound for a draw (or, for a dispatch, the kernel)
+ * read, a bit each (kk_shader_info::sets_read). A set stays bound from
+ * pipeline to pipeline while the layouts agree, so a game's table of every
+ * texture is bound for a depth pass too, whose shaders name none of it.
+ * KK_PVG_SETS_READ=0 says every set, as before. */
+uint32_t kk_cmd_sets_read(const struct kk_cmd_buffer *cmd, bool compute);
+
+/* What the sets bound and pushed for a draw or a dispatch point at, those
+ * of them that `sets_read` has a bit for. */
 static inline void
 kk_cmd_reach_descriptors(struct kk_cmd_buffer *cmd,
-                         const struct kk_descriptor_state *desc)
+                         const struct kk_descriptor_state *desc,
+                         uint32_t sets_read)
 {
 #if KK_PVG
    for (unsigned s = 0; s < KK_MAX_SETS; s++) {
+      if (!(sets_read & (1u << s)))
+         continue;
       if (desc->sets[s] != NULL) {
          mtl_command_buffer_reach(cmd->metal.cmd_buf, desc->sets[s]->reach);
          if (desc->sets[s]->reach_whole)

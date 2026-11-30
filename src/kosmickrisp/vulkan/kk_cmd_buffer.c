@@ -804,6 +804,33 @@ kk_cmd_buffer_flush_push_descriptors(struct kk_cmd_buffer *cmd,
    desc->push_dirty = 0;
 }
 
+uint32_t
+kk_cmd_sets_read(const struct kk_cmd_buffer *cmd, bool compute)
+{
+#if KK_PVG
+   static int only_read = -1;
+   if (only_read < 0) {
+      const char *value = getenv("KK_PVG_SETS_READ");
+      only_read = !(value && value[0] == '0');
+   }
+   if (!only_read)
+      return ~0u;
+   if (compute) {
+      const struct kk_shader *cs = cmd->state.shaders[MESA_SHADER_COMPUTE];
+      return cs ? cs->info.sets_read : ~0u;
+   }
+   uint32_t sets = 0;
+   for (unsigned stage = 0; stage < MESA_SHADER_COMPUTE; stage++) {
+      const struct kk_shader *shader = cmd->state.shaders[stage];
+      if (shader)
+         sets |= shader->info.sets_read;
+   }
+   return sets;
+#else
+   return ~0u;
+#endif
+}
+
 void
 kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
                     bool pre_gfx, enum libkk_program idx, void *data,

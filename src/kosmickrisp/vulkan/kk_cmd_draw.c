@@ -2367,13 +2367,15 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
    kk_flush_gfx_state(cmd);
 
-   /* What the draw's shaders reach: the sets, and with the stages that run
-    * as kernels over the geometry heap, or with a predicate, everything.
+   /* What the draw's shaders reach: the sets they read, and with the stages
+    * that run as kernels over the geometry heap, or with a predicate,
+    * everything.
     * The root table, what is pushed and the draw's own data lie in the
     * command buffer's memory (kk_pool_alloc); the vertex buffers were
     * reached when they were bound, and the index and the indirect buffer
     * are the bridge's to follow. */
-   kk_cmd_reach_descriptors(cmd, &cmd->state.gfx.descriptors);
+   kk_cmd_reach_descriptors(cmd, &cmd->state.gfx.descriptors,
+                            kk_cmd_sets_read(cmd, false));
    if (cmd->state.shaders[MESA_SHADER_TESS_CTRL] ||
        cmd->state.shaders[MESA_SHADER_TESS_EVAL] ||
        cmd->state.shaders[MESA_SHADER_GEOMETRY])

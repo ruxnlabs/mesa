@@ -29,6 +29,11 @@ struct lower_descriptors_ctx {
    bool clamp_desc_array_bounds;
    nir_address_format ubo_addr_format;
    nir_address_format ssbo_addr_format;
+
+   /* A bit for each set a binding of which the shader names, if asked for:
+    * every load from a set, or of one of its dynamic buffers, looks its
+    * binding up in get_binding_layout. */
+   uint32_t *sets_read;
 };
 
 static const struct kk_descriptor_set_binding_layout *
@@ -39,6 +44,9 @@ get_binding_layout(uint32_t set, uint32_t binding,
    assert(ctx->set_layouts[set] != NULL);
 
    const struct kk_descriptor_set_layout *set_layout = ctx->set_layouts[set];
+
+   if (ctx->sets_read)
+      *ctx->sets_read |= 1u << set;
 
    assert(binding < set_layout->binding_count);
    return &set_layout->binding[binding];
@@ -778,9 +786,11 @@ bool
 kk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          uint32_t set_layout_count,
-                         struct vk_descriptor_set_layout *const *set_layouts)
+                         struct vk_descriptor_set_layout *const *set_layouts,
+                         uint32_t *sets_read)
 {
    struct lower_descriptors_ctx ctx = {
+      .sets_read = sets_read,
       .clamp_desc_array_bounds =
          rs->storage_buffers !=
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED ||

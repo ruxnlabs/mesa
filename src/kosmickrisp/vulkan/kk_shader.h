@@ -51,6 +51,12 @@ struct kk_shader_info {
    mesa_shader_stage stage;
    bool uses_per_draw_data;
 
+   /* A bit for each descriptor set the shader names a binding of, as the
+    * lowering of its descriptors saw it: a shader reads no other set, bound
+    * or not. Every set for a shader whose lowering was not seen. For the pvg
+    * bridge, which names what a draw's shaders reach (kk_cmd_buffer.h). */
+   uint32_t sets_read;
+
    /* Required for fragment shader cull distance discards. */
    uint8_t num_cull_distances;
 
@@ -177,11 +183,14 @@ kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
    }
 }
 
+/* sets_read, if not NULL, is given a bit for each set the shader names a
+ * binding of: the bits are added to what it holds. */
 bool
 kk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          uint32_t set_layout_count,
-                         struct vk_descriptor_set_layout *const *set_layouts);
+                         struct vk_descriptor_set_layout *const *set_layouts,
+                         uint32_t *sets_read);
 
 /* KK_WORKAROUND_18 */
 bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
