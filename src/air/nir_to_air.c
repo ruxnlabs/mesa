@@ -1446,6 +1446,12 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
       result = build_resize(ctx, AIR_OP_SEXT, src[0],
                             vec_type(ctx, int_type(ctx, bit_size), components));
       break;
+   case nir_op_b2b1:
+      /* The other way, as memory's bool is read: any bit set is true. */
+      src[0] = to_int(ctx, src[0]);
+      result = emit_compare(ctx, nir_op_ine, src[0],
+                            air_const_null(src[0]->type));
+      break;
 
    case nir_op_f2i8:
    case nir_op_f2i16:
