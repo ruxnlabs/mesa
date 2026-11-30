@@ -571,7 +571,9 @@ say_stats(struct pvg_device *dev)
    fprintf(stderr,
            "kk-pvg: stats: commands: pool %s, most %llu bytes of buffer "
            "objects for commands at once, now %llu with %llu of them in the "
-           "pool, %llu bytes mapped to write in; whole views: %s, now %u "
+           "pool, %llu bytes mapped to write in, %llu of them written since "
+           "their begin, %llu calls that gave such back; whole views: %s, "
+           "now %u "
            "by their texture's number and %u with their own; late views: "
            "%s, %llu made, %llu numbered, %llu let go with none, %u wait\n",
            dev->command_pool_on ? "on" : "off",
@@ -579,6 +581,8 @@ say_stats(struct pvg_device *dev)
            (unsigned long long)pvg_read(dev, command_bytes),
            (unsigned long long)pvg_read(dev, command_pool_bytes),
            (unsigned long long)pvg_read(dev, command_memory),
+           (unsigned long long)pvg_read(dev, command_memory_used),
+           (unsigned long long)pvg_read(dev, command_memory_given),
            dev->view_whole_on ? "on" : "off",
            (unsigned)pvg_read(dev, views_spared),
            (unsigned)pvg_read(dev, views_whole),
@@ -930,6 +934,8 @@ mtl_device_create(void)
    /* KK_PVG_BC=0: no BC format, as before. */
    const char *command_pool = getenv("KK_PVG_COMMAND_POOL");
    dev->command_pool_on = !(command_pool && strcmp(command_pool, "0") == 0);
+   const char *command_keep = getenv("KK_PVG_COMMAND_KEEP");
+   dev->command_keep = command_keep && strcmp(command_keep, "1") == 0;
    const char *view_whole = getenv("KK_PVG_VIEW_WHOLE");
    dev->view_whole_on = !(view_whole && strcmp(view_whole, "0") == 0);
    /* KK_PVG_VIEW_LATE=0: a view has its object when it is made. */

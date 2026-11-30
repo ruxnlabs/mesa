@@ -27,6 +27,7 @@
 
 #include "c11/threads.h"
 #include "util/list.h"
+#include "util/u_math.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 
@@ -34,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 /* The longest segment the bridge writes. KK_PVG_SEGMENT_BYTES=N sets
  * another, for a probe of what the helper takes. */
@@ -215,6 +217,8 @@ static void
 command_buffer_destroy(struct pvg_object *object)
 {
    struct pvg_command_buffer *cmd = (struct pvg_command_buffer *)object;
+   if (cmd->used_counted)
+      pvg_move(cmd->dev, command_memory_used, -(int64_t)cmd->used_counted);
    util_dynarray_foreach(&cmd->chunks, struct pvg_command_chunk, chunk)
       free_chunk(cmd->dev, chunk);
    util_dynarray_fini(&cmd->chunks);
@@ -258,6 +262,95 @@ chunk_at(struct pvg_command_buffer *cmd, uint32_t i)
    return util_dynarray_element(&cmd->chunks, struct pvg_command_chunk, i);
 }
 
+/* What a command buffer wrote since its begin, for command_memory_used:
+ * memory of the process's only, as command_memory. */
+static void
+count_used(struct pvg_command_buffer *cmd)
+{
+   if (!cmd->dev->command_pool_on)
+      return;
+   uint64_t now = cmd->written_before + (cmd->wire.bytes ? cmd->wire.used : 0);
+   if (now != cmd->used_counted) {
+      pvg_move(cmd->dev, command_memory_used,
+               (int64_t)now - (int64_t)cmd->used_counted);
+      cmd->used_counted = now;
+   }
+}
+
+/* Gives back the memory a command buffer writes in that its last recording
+ * did not need, at a begin: the chunks after the last it wrote are
+ * unmapped, and the pages of that one after what it wrote, written by an
+ * earlier recording, go back by MADV_DONTNEED when they are
+ * PVG_COMMAND_GIVE_MOST bytes or more. A command buffer that writes as much
+ * every time makes no system call; one that wrote less than before pays
+ * one munmap a chunk it no longer needs and at most one madvise, once.
+ * `all` unmaps every chunk: the command buffer goes back to the Vulkan
+ * pool's free list, and a begin maps its first chunk again when a segment
+ * asks for room.
+ *
+ * Nothing reads the memory after a commit (it copies the segments into the
+ * pool's buffer objects), so it can go while a submit of it runs; buffer
+ * objects of its own (KK_PVG_COMMAND_POOL=0) are the host's to read and are
+ * kept, as with KK_PVG_COMMAND_KEEP=1. The pages read as zero after
+ * MADV_DONTNEED, and the wire zeroes what it takes anyway. */
+static void
+give_back(struct pvg_command_buffer *cmd, bool all)
+{
+   struct pvg_device *dev = cmd->dev;
+   uint32_t count =
+      util_dynarray_num_elements(&cmd->chunks, struct pvg_command_chunk);
+   uint32_t used = cmd->wire.bytes ? cmd->chunk + 1 : 0;
+   if (used)
+      chunk_at(cmd, cmd->chunk)->used = cmd->wire.used;
+   for (uint32_t i = 0; i < used; i++) {
+      struct pvg_command_chunk *chunk = chunk_at(cmd, i);
+      chunk->dirty = MAX2(chunk->dirty, chunk->used);
+   }
+
+   if (dev->command_pool_on && !dev->command_keep) {
+      uint32_t keep = MIN2(all ? 0 : MAX2(used, 1), count);
+      for (uint32_t i = keep; i < count; i++) {
+         free_chunk(dev, chunk_at(cmd, i));
+         pvg_count(dev, command_memory_given, 1);
+      }
+      cmd->chunks.size = keep * sizeof(struct pvg_command_chunk);
+      if (keep) {
+         static uint64_t page;
+         if (page == 0)
+            page = (uint64_t)sysconf(_SC_PAGESIZE);
+         struct pvg_command_chunk *last = chunk_at(cmd, keep - 1);
+         uint64_t from = keep == used ? align64(last->used, page) : 0;
+         if (last->dirty > from &&
+             last->dirty - from >= PVG_COMMAND_GIVE_MOST) {
+            if (madvise((uint8_t *)last->cpu + from, last->dirty - from,
+                        MADV_DONTNEED) == 0)
+               last->dirty = from;
+            pvg_count(dev, command_memory_given, 1);
+         }
+      }
+      if (keep < used) {
+         cmd->chunk = 0;
+         pvg_wire_init(&cmd->wire, NULL, 0);
+      }
+   }
+
+   util_dynarray_foreach(&cmd->chunks, struct pvg_command_chunk, chunk)
+      chunk->used = 0;
+   cmd->written_before = 0;
+   if (cmd->used_counted) {
+      pvg_move(dev, command_memory_used, -(int64_t)cmd->used_counted);
+      cmd->used_counted = 0;
+   }
+}
+
+void
+mtl_command_buffer_give_back(mtl_command_buffer *command_buffer)
+{
+   struct pvg_command_buffer *cmd = command_buffer;
+   give_back(cmd, true);
+   util_dynarray_clear(&cmd->segments);
+}
+
 mtl_command_buffer *
 mtl_new_command_buffer(mtl_device *device)
 {
@@ -295,6 +388,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
     * last submit of them is done. So are its draws' arguments, and what it
     * holds is let go below. */
    pvg_device_wait(cmd->dev, cmd->last_stamp);
+   give_back(cmd, false);
    /* No memory until a segment asks for room, which gives the first chunk. */
    cmd->chunk = 0;
    pvg_wire_init(&cmd->wire, NULL, 0);
@@ -357,9 +451,14 @@ pvg_command_buffer_make_room(struct pvg_command_buffer *cmd, size_t bytes)
       cmd->failed = true;
       return false;
    }
+   if (cmd->wire.bytes) {
+      chunk_at(cmd, cmd->chunk)->used = cmd->wire.used;
+      cmd->written_before += cmd->wire.used;
+   }
    cmd->chunk = next;
    struct pvg_command_chunk *chunk = chunk_at(cmd, cmd->chunk);
    pvg_wire_init(&cmd->wire, chunk->cpu, chunk->size);
+   count_used(cmd);
    if (next)
       pvg_log("a command buffer goes on in buffer object %u, its %u.\n",
               chunk->handle, cmd->chunk + 1);
@@ -955,6 +1054,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       pvg_most(dev, segments_most, segment_count);
       pvg_most(dev, chunks_most, chunk_count);
       pvg_count(dev, command_buffers, 1);
+      count_used(cmd);
       if (cmd->reach_whole_ever) {
          pvg_count(dev, whole, 1);
          /* The kinds' counters lie in the order of the kinds. */

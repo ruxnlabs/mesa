@@ -120,6 +120,9 @@ void
 kk_cmd_pool_return_cmd_buf(struct kk_cmd_pool *pool,
                            mtl_command_buffer *cmd_buf)
 {
+#if KK_PVG
+   mtl_command_buffer_give_back(cmd_buf);
+#endif
    util_dynarray_append(&pool->metal.free_cmd_bufs, cmd_buf);
 }
 

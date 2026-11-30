@@ -57,6 +57,10 @@ enum mtl_reach_kind {
    MTL_REACH_KINDS,
 };
 
+/* The pvg bridge only: a command buffer goes back to the Vulkan pool's free
+ * list, and the memory it writes in goes back to the system. */
+void mtl_command_buffer_give_back(mtl_command_buffer *command_buffer);
+
 /* Sets the bit of what a buffer or a texture is listed as. */
 void mtl_reach_buffer(uint32_t *words, mtl_buffer *buffer);
 void mtl_reach_texture(uint32_t *words, mtl_texture *texture);

@@ -61,7 +61,15 @@ struct pvg_command_chunk {
    uint32_t handle; /* 0 for memory that is no buffer object */
    void *cpu;
    uint64_t size;
+   /* Of memory of the process's: the bytes written since the last begin,
+    * and how far pages were written since they were last given back. */
+   uint64_t used, dirty;
 };
+
+/* Pages of a command buffer's memory that the last recording left
+ * unwritten are given back at a begin when they are at least this many
+ * bytes (mtl_command_queue.c, give_back). */
+#define PVG_COMMAND_GIVE_MOST (64u * 1024u)
 
 /* A resource a segment names, with the number's generation then. */
 struct pvg_use {
@@ -100,6 +108,9 @@ struct pvg_command_buffer {
     * from a begin until the first segment asks for room. */
    uint32_t chunk;
    struct pvg_wire wire;
+   /* The bytes of the chunks before `chunk` written since the last begin,
+    * and what of all of it the counter command_memory_used has. */
+   uint64_t written_before, used_counted;
    struct util_dynarray segments; /* struct pvg_command_segment */
    /* What the segments name, as a submit lists it: object numbers of heaps
     * and textures with their flags. Each segment has a range of it; the

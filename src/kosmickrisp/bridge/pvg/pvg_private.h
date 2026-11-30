@@ -175,6 +175,12 @@ struct pvg_device {
     * the one the next commit's segments go into, command_pool those that no
     * submit has; the lock is for both, and nothing else is taken in it. */
    bool command_pool_on;
+   /* A command buffer gives back the memory it writes in that its last
+    * recording did not need, at its begin, and all of it when it goes back
+    * to the Vulkan pool's free list (mtl_command_queue.c, give_back);
+    * KK_PVG_COMMAND_KEEP=1 keeps it until the command buffer is destroyed,
+    * as before. */
+   bool command_keep;
    simple_mtx_t command_pool_lock;
    struct pvg_pool_chunk *command_fill;
    struct util_dynarray command_pool; /* struct pvg_pool_chunk * */

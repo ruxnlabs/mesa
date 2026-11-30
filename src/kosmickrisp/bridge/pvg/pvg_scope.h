@@ -60,6 +60,8 @@ struct pvg_device;
    X(command_bytes_most, most, bytes, "the most such bytes at once")           \
    X(command_pool_bytes, gauge, bytes, "of them in the pool, no submit's")     \
    X(command_memory, gauge, bytes, "bytes command buffers mapped to write in") \
+   X(command_memory_used, gauge, bytes, "of them written since their begin")   \
+   X(command_memory_given, count, -, "calls that gave such memory back")       \
    X(heaps, gauge, -, "heaps a submit may name: slabs and heaps alone")        \
    X(heaps_most, most, -, "the most such heaps at once")                       \
    X(heaps_always, count, -, "heaps named always for an address handed out")   \
