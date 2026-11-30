@@ -65,7 +65,11 @@ def say_event(fmt, numbers, events):
 
 def is_live(path):
     """Whether the file's device is still there: it holds a lock on its
-    file. None where that cannot be asked, as on a copy."""
+    file. None where that cannot be asked: a copy has no lock on it whether
+    its process runs or not, and only a file in /dev/shm is taken for the
+    file itself."""
+    if not os.path.realpath(path).startswith("/dev/shm/"):
+        return None
     try:
         import fcntl
         with open(path, "rb") as f:
