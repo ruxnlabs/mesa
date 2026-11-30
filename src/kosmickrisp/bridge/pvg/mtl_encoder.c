@@ -1487,6 +1487,7 @@ mtl_render_set_pipeline_state(mtl_render_encoder *encoder,
       return;
    }
    pvg_log("render pipeline %u set\n", p->id);
+   pvg_pipeline_named(r->e.cmd, p);
    add_op(r, (struct render_op){.kind = OP_PIPELINE, .id = p->id});
 }
 

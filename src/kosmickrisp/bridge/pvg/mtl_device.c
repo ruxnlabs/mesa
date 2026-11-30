@@ -806,6 +806,9 @@ mtl_device_create(void)
    /* KK_PVG_VIEW_LATE=0: a view has its object when it is made. */
    const char *view_late = getenv("KK_PVG_VIEW_LATE");
    dev->view_late_on = !(view_late && strcmp(view_late, "0") == 0);
+   /* KK_PVG_FUNCTIONS_GO=1: a try, see pvg_private.h. */
+   const char *functions_go = getenv("KK_PVG_FUNCTIONS_GO");
+   dev->functions_go = functions_go && strcmp(functions_go, "1") == 0;
    const char *bc = getenv("KK_PVG_BC");
    dev->bc_on = !(bc && strcmp(bc, "0") == 0);
    /* KK_PVG_BC3D=0: no BC texture in 3D, as before. */

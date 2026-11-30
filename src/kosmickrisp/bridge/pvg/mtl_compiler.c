@@ -15,6 +15,7 @@
 #include "kosmickrisp/bridge/mtl_compiler.h"
 
 #include "pvg_private.h"
+#include "pvg_render.h"
 
 #include "util/os_time.h"
 #include "util/u_math.h"
@@ -213,6 +214,57 @@ mtl_new_library_function_descriptor(mtl_library *library,
    return function;
 }
 
+/*
+ * Letting a pipeline's functions go. The notes have it that the host makes
+ * a pipeline when a command first names it and refuses the draw ("Failed
+ * to get function") when a function was deleted before that; of the time
+ * after they say nothing. Metal itself needs no function once a pipeline
+ * state is made. So, as a try behind KK_PVG_FUNCTIONS_GO=1: the command
+ * buffer that first names a render pipeline keeps it, the commit says which
+ * submit carried it, and the next command that names the pipeline once that
+ * submit is done lets the two functions go, each an object number of the
+ * task's. Not a compute pipeline: none was tried.
+ */
+void
+pvg_pipeline_named(struct pvg_command_buffer *cmd, struct pvg_pipeline *p)
+{
+   struct pvg_device *dev = p->dev;
+   if (!dev->functions_go || !p->render)
+      return;
+   int state = p_atomic_read(&p->state);
+   if (state == PVG_PIPELINE_FRESH) {
+      if (p_atomic_cmpxchg(&p->state, PVG_PIPELINE_FRESH,
+                           PVG_PIPELINE_NAMED) == PVG_PIPELINE_FRESH)
+         util_dynarray_append(&cmd->pipelines, mtl_retain(p));
+   } else if (state == PVG_PIPELINE_SENT && p->sent <= dev->done) {
+      if (p_atomic_cmpxchg(&p->state, PVG_PIPELINE_SENT,
+                           PVG_PIPELINE_ALONE) == PVG_PIPELINE_SENT) {
+         for (unsigned i = 0; i < 2; i++) {
+            if (p->functions[i])
+               pvg_count(dev, functions_let_go, 1);
+            mtl_release(p->functions[i]);
+            p->functions[i] = NULL;
+         }
+         pvg_log("pipeline %u: its functions are let go, submit %llu is "
+                 "done\n",
+                 p->id, (unsigned long long)p->sent);
+      }
+   }
+}
+
+void
+pvg_command_buffer_pipelines_sent(struct pvg_command_buffer *cmd,
+                                  uint64_t stamp)
+{
+   util_dynarray_foreach(&cmd->pipelines, struct pvg_pipeline *, p) {
+      (*p)->sent = stamp;
+      p_atomic_set(&(*p)->state,
+                   stamp ? PVG_PIPELINE_SENT : PVG_PIPELINE_FRESH);
+      mtl_release(*p);
+   }
+   util_dynarray_clear(&cmd->pipelines);
+}
+
 static void
 pipeline_destroy(struct pvg_object *object)
 {
@@ -237,6 +289,7 @@ new_pipeline(struct pvg_device *dev, uint32_t id, const void *operation,
    if (id && length && pvg_device_new_state(dev, operation, length) == id) {
       uint64_t taken = os_time_get_nano() - start;
       pipeline->id = id;
+      pipeline->render = kind == 1;
       pipeline->functions[0] = mtl_retain(first);
       pipeline->functions[1] = mtl_retain(second);
       pipeline->base.destroy = pipeline_destroy;

@@ -116,6 +116,7 @@ struct pvg_device;
    X(wait_ns_most, most, ns, "the longest such wait")                          \
    X(waits_long, count, -, "waits longer than a tenth of a second")            \
    X(functions, count, -, "shader functions handed to the device")             \
+   X(functions_let_go, count, -, "of them let go once their pipeline was made")\
    X(pipelines, count, -, "pipelines made")                                    \
    X(pipeline_ns, count, ns, "time the bridge spent making pipelines")         \
    X(shaders_compiled, count, -, "shaders compiled")                           \

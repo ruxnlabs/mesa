@@ -160,6 +160,11 @@ struct pvg_command_buffer {
     * encoder would retain: held until it is begun again or destroyed. */
    struct util_dynarray held; /* struct pvg_object * */
 
+   /* Pipelines this command buffer is the first to name, each kept until
+    * the commit says whether it was sent (pvg_command_buffer_pipelines_sent,
+    * mtl_compiler.c). Empty without KK_PVG_FUNCTIONS_GO. */
+   struct util_dynarray pipelines; /* struct pvg_pipeline * */
+
    /* Arguments of draws that the bridge writes as indirect ones, render 16:
     * a heap of its own, made when first needed. */
    struct pvg_heap *args;
@@ -234,6 +239,14 @@ void pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd,
 void pvg_command_buffer_written(struct pvg_command_buffer *cmd, uint32_t id);
 /* Releases what the command buffer held for its commands. */
 void pvg_command_buffer_release_held(struct pvg_command_buffer *cmd);
+
+/* A command of the command buffer names the pipeline. */
+void pvg_pipeline_named(struct pvg_command_buffer *cmd,
+                        struct pvg_pipeline *pipeline);
+/* The command buffer's segments all went out, the last in submit `stamp`;
+ * or with 0 they did not, or it is begun again or destroyed. */
+void pvg_command_buffer_pipelines_sent(struct pvg_command_buffer *cmd,
+                                       uint64_t stamp);
 
 /* The command buffer reaches the heap or texture of this number. */
 static inline void

@@ -226,6 +226,8 @@ command_buffer_destroy(struct pvg_object *object)
    util_dynarray_fini(&cmd->written);
    pvg_command_buffer_release_held(cmd);
    util_dynarray_fini(&cmd->held);
+   pvg_command_buffer_pipelines_sent(cmd, 0);
+   util_dynarray_fini(&cmd->pipelines);
 }
 
 /* One more chunk for a command buffer's segments: memory of the process's,
@@ -272,6 +274,7 @@ mtl_new_command_buffer(mtl_device *device)
    util_dynarray_init(&cmd->stamps, NULL);
    util_dynarray_init(&cmd->written, NULL);
    util_dynarray_init(&cmd->held, NULL);
+   util_dynarray_init(&cmd->pipelines, NULL);
    /* Memory is mapped when the first segment asks for room; a buffer
     * object of its own it has from the start, as it always had. */
    if (!dev->command_pool_on && !add_chunk(cmd)) {
@@ -313,6 +316,8 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cmd->reach_serial++;
    util_dynarray_clear(&cmd->written);
    pvg_command_buffer_release_held(cmd);
+   /* Named and never committed. */
+   pvg_command_buffer_pipelines_sent(cmd, 0);
 }
 
 void
@@ -966,6 +971,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          p->message = "the bridge could not write a command";
          p->cause = PVG_E_command_not_written;
          pvg_scope_event(dev, p->cause, PVG_NUMS(0));
+         pvg_command_buffer_pipelines_sent(cmd, 0);
          continue;
       }
       uint32_t per_submit = segments_per_submit(dev);
@@ -1135,6 +1141,10 @@ mtl_command_queue_commit(mtl_command_queue *queue,
             }
          }
       }
+      /* The pipelines it was the first to name are the host's once its
+       * last submit is done; none of them if anything was held back. */
+      pvg_command_buffer_pipelines_sent(
+         cmd, p->failed || segment_count == 0 ? 0 : cmd->last_stamp);
    }
    free(seen);
    free(list);

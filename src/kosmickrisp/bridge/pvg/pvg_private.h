@@ -183,6 +183,10 @@ struct pvg_device {
     * `submit_lock` are taken inside it. */
    bool view_late_on;
    simple_mtx_t view_lock;
+   /* KK_PVG_FUNCTIONS_GO=1: a render pipeline's functions give their
+    * object numbers back once the host has made the pipeline. Off unless
+    * asked for: seen in one run only. */
+   bool functions_go;
    /* Small heaps are pieces of slabs (mtl_heap.c); KK_PVG_SLAB=0 gives each
     * a buffer object and an object number of its own, as before. */
    bool slabs_on;
@@ -375,8 +379,21 @@ struct pvg_pipeline {
    struct pvg_device *dev;
    uint32_t id; /* 0 when it could not be made */
    /* The host makes a pipeline when a command first names it, and then
-    * needs its functions: they stay as long as the pipeline. */
+    * needs its functions: they stay as long as the pipeline. With
+    * KK_PVG_FUNCTIONS_GO=1, a try, a render pipeline's functions are let
+    * go once a submit that named it is done (mtl_compiler.c): `state` says
+    * how far that is, and `sent` is that submit's number. */
    struct pvg_function *functions[2];
+   bool render;
+   int state; /* enum pvg_pipeline_state, read and set with p_atomic */
+   uint64_t sent;
+};
+
+enum pvg_pipeline_state {
+   PVG_PIPELINE_FRESH, /* no command has named it */
+   PVG_PIPELINE_NAMED, /* a command buffer that is not sent yet names it */
+   PVG_PIPELINE_SENT,  /* named by submit `sent` */
+   PVG_PIPELINE_ALONE, /* its functions are let go */
 };
 
 struct pvg_depth_stencil {
