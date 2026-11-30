@@ -72,7 +72,7 @@ kk_GetMemoryMetalHandlePropertiesEXT(
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
    pMemoryMetalHandleProperties->memoryTypeBits =
-      BITFIELD_MASK(pdev->mem_type_count);
+      BITFIELD_MASK(pdev->mem_type_count) & ~pdev->pageless_types;
 
    return VK_SUCCESS;
 }
@@ -95,7 +95,7 @@ kk_GetMemoryHostPointerPropertiesEXT(
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
    pMemoryHostPointerProperties->memoryTypeBits =
-      BITFIELD_MASK(pdev->mem_type_count);
+      BITFIELD_MASK(pdev->mem_type_count) & ~pdev->pageless_types;
 
    return VK_SUCCESS;
 }
@@ -288,6 +288,15 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       if (mem->vk.export_handle_types)
          result = kk_alloc_bo_alone(dev, &dev->vk.base, aligned_size,
                                     alignment, &mem->bo);
+#if KK_PVG
+      /* Of the type without pages (KK_PVG_TEXTURE_PAGES=1): a size for
+       * textures to be made in. Memory that is to leave has pages, whatever
+       * type was asked. */
+      else if (kk_device_physical(dev)->pageless_types &
+               BITFIELD_BIT(pAllocateInfo->memoryTypeIndex))
+         result = kk_alloc_bo_pageless(dev, &dev->vk.base, aligned_size,
+                                       &mem->bo);
+#endif
       else
          result = kk_alloc_bo(dev, &dev->vk.base, aligned_size, alignment,
                               &mem->bo);
@@ -335,6 +344,13 @@ kk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
       *ppData = NULL;
       return VK_SUCCESS;
    }
+
+#if KK_PVG
+   /* Memory without pages is of a type that is not host-visible. */
+   if (mem->bo->cpu == NULL)
+      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                       "memory of a type that cannot be mapped");
+#endif
 
    const VkDeviceSize offset = pMemoryMapInfo->offset;
    const VkDeviceSize size = vk_device_memory_range(
@@ -501,9 +517,10 @@ kk_GetMemoryFdPropertiesKHR(VkDevice device,
    default:
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
-   /* The one memory type is host-visible device memory, as every buffer
-    * object of the kernel driver is. */
-   pMemoryFdProperties->memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count);
+   /* The memory type with pages is host-visible device memory, as every
+    * buffer object of the kernel driver is. */
+   pMemoryFdProperties->memoryTypeBits =
+      BITFIELD_MASK(pdev->mem_type_count) & ~pdev->pageless_types;
    return VK_SUCCESS;
 }
 #endif

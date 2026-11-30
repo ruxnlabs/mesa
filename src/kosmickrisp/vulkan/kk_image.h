@@ -70,6 +70,9 @@ struct kk_image {
     * row pitch is set when that memory is made. */
    bool scanout;
    uint32_t scanout_pitch_B;
+   /* An image of Mesa's window system (wsi_image_create_info): its memory
+    * has pages, whatever else it is. */
+   bool wsi;
 
    uint8_t plane_count;
    struct kk_image_plane planes[3];

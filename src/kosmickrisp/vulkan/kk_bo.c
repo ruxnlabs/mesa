@@ -108,6 +108,51 @@ kk_alloc_bo_alone(struct kk_device *dev, struct vk_object_base *log_obj,
    return alloc_bo(dev, log_obj, size_B, align_B, true, bo_out);
 }
 
+#if KK_PVG
+VkResult
+kk_alloc_bo_pageless(struct kk_device *dev, struct vk_object_base *log_obj,
+                     uint64_t size_B, struct kk_bo **bo_out)
+{
+   /* Where it is refused: such memory takes none of the task, so the task
+    * no longer ends what a program can put on the host, and the heap's size
+    * is only told. What the device could hold before there was such memory
+    * was the task, with pages or not, and that stays the most: 95 % of it,
+    * as KK_WORKAROUND_20 has it for memory with pages. */
+   const uint64_t task =
+      mtl_device_recommended_max_working_set_size(dev->mtl_handle);
+   const uint64_t used = mtl_device_current_allocated_size(dev->mtl_handle) +
+                         mtl_device_pageless_allocated_size(dev->mtl_handle);
+   const uint64_t limit = (task / 100) * 95;
+   if (used > limit || size_B > limit - used)
+      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "memory without pages: the device would hold more "
+                       "than its task");
+
+   mtl_heap *handle = mtl_new_heap_pageless(dev->mtl_handle, size_B);
+   if (handle == NULL)
+      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
+   /* A buffer of it, as all memory has: it has no address and no contents,
+    * and nothing is bound to it but images. */
+   mtl_buffer *map = mtl_new_buffer_with_length(handle, size_B, 0u);
+   struct kk_bo *bo = CALLOC_STRUCT(kk_bo);
+   if (map == NULL || bo == NULL) {
+      if (map)
+         mtl_release(map);
+      FREE(bo);
+      mtl_release(handle);
+      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   bo->mtl_handle = handle;
+   bo->size_B = size_B;
+   bo->map = map;
+   bo->gpu = 0;
+   bo->cpu = NULL;
+   kk_device_add_heap_to_residency_set(dev, handle);
+   *bo_out = bo;
+   return VK_SUCCESS;
+}
+#endif
+
 void
 kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo)
 {

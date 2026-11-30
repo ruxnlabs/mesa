@@ -82,6 +82,11 @@ struct kk_physical_device {
     * KK_PVG_HEAP_MB takes back. */
    uint64_t guest_heap_B;
    bool guest_heap_by_rule;
+   /* The memory types without pages, for textures alone, as a mask: none
+    * unless KK_PVG_TEXTURE_PAGES=1 (kk_physical_device.c,
+    * kk_get_texture_heap_size). */
+   uint32_t pageless_types;
+   uint64_t texture_heap_B;
 
    // Emulated binary sync type
    struct vk_sync_binary_type sync_binary_type;
