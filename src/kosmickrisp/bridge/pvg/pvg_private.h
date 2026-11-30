@@ -94,6 +94,52 @@ extern bool pvg_debug;
 struct pvg_heap;
 struct pvg_queue;
 
+/* A lock that is handed over in the order it was asked for. A view takes
+ * its number and every new object is placed under one (`view_lock`,
+ * `place_lock`), for the length of a submit and its wait: with a lock that
+ * whoever comes first takes, a thread that makes views one after another
+ * takes it again before the one that waited has woken, and that one was
+ * seen to wait 146 ms for what takes 0.7. */
+struct pvg_fair_lock {
+   mtx_t lock;
+   cnd_t turn;
+   uint64_t next, serving;
+};
+
+static inline void
+pvg_fair_lock_init(struct pvg_fair_lock *fair)
+{
+   mtx_init(&fair->lock, mtx_plain);
+   cnd_init(&fair->turn);
+   fair->next = fair->serving = 0;
+}
+
+static inline void
+pvg_fair_lock_destroy(struct pvg_fair_lock *fair)
+{
+   cnd_destroy(&fair->turn);
+   mtx_destroy(&fair->lock);
+}
+
+static inline void
+pvg_fair_lock(struct pvg_fair_lock *fair)
+{
+   mtx_lock(&fair->lock);
+   uint64_t mine = fair->next++;
+   while (fair->serving != mine)
+      cnd_wait(&fair->turn, &fair->lock);
+   mtx_unlock(&fair->lock);
+}
+
+static inline void
+pvg_fair_unlock(struct pvg_fair_lock *fair)
+{
+   mtx_lock(&fair->lock);
+   fair->serving++;
+   cnd_broadcast(&fair->turn);
+   mtx_unlock(&fair->lock);
+}
+
 struct pvg_device {
    struct pvg_object base;
    int fd;
@@ -164,7 +210,7 @@ struct pvg_device {
    uint32_t own_handle;
    void *own_cpu;
    uint64_t own_size;
-   simple_mtx_t place_lock;
+   struct pvg_fair_lock place_lock;
 
    /* The largest buffer object the kernel driver makes: what an allocation
     * and a buffer are told to be at most. */
@@ -225,7 +271,7 @@ struct pvg_device {
     * lock is held while such a view gets its object; `lock` and
     * `submit_lock` are taken inside it. */
    bool view_late_on;
-   simple_mtx_t view_lock;
+   struct pvg_fair_lock view_lock;
    /* KK_PVG_FUNCTIONS_GO=1: a render pipeline's functions give their
     * object numbers back once the host has made the pipeline. Off unless
     * asked for: seen in one run only. */

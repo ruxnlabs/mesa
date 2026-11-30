@@ -561,7 +561,7 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
     * placing writes it only when this one's submit is done. Two threads
     * that made a sampler or a view at once wrote each other's segments
     * before, and one of the two objects was never named. */
-   simple_mtx_lock(&dev->place_lock);
+   pvg_fair_lock(&dev->place_lock);
    simple_mtx_lock(&dev->lock);
 
    /* The scratch page is written; the others are only listed. A buffer is
@@ -608,7 +608,7 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
                                              segment_count, &stamp);
    if (ret == 0)
       ret = pvg_device_wait(dev, stamp);
-   simple_mtx_unlock(&dev->place_lock);
+   pvg_fair_unlock(&dev->place_lock);
 
    for (uint32_t i = 0;
         ret == 0 && i < resource_count + sampler_count + view_count; i++) {
@@ -1166,8 +1166,8 @@ device_destroy(struct pvg_object *object)
    simple_mtx_destroy(&dev->submit_lock);
    cnd_destroy(&dev->reap_changed);
    mtx_destroy(&dev->reap_lock);
-   simple_mtx_destroy(&dev->view_lock);
-   simple_mtx_destroy(&dev->place_lock);
+   pvg_fair_lock_destroy(&dev->view_lock);
+   pvg_fair_lock_destroy(&dev->place_lock);
    simple_mtx_destroy(&dev->command_pool_lock);
    simple_mtx_destroy(&dev->lock);
    /* Closing the file deletes the task and all it held. */
@@ -1202,8 +1202,8 @@ mtl_device_create(void)
    mtx_init(&dev->reap_lock, mtx_plain);
    cnd_init(&dev->reap_changed);
    util_dynarray_init(&dev->dead, NULL);
-   simple_mtx_init(&dev->view_lock, mtx_plain);
-   simple_mtx_init(&dev->place_lock, mtx_plain);
+   pvg_fair_lock_init(&dev->view_lock);
+   pvg_fair_lock_init(&dev->place_lock);
    simple_mtx_init(&dev->command_pool_lock, mtx_plain);
    util_dynarray_init(&dev->command_pool, NULL);
    simple_mtx_init(&dev->slab_lock, mtx_plain);

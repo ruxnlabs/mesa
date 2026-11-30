@@ -1590,7 +1590,7 @@ pvg_view_need(struct pvg_texture *view)
       return true;
    struct pvg_device *dev = view->dev;
    bool made = true;
-   simple_mtx_lock(&dev->view_lock);
+   pvg_fair_lock(&dev->view_lock);
    if (view->late) {
       int ret = view_object(view);
       made = ret == 0 || ret == -EOPNOTSUPP;
@@ -1600,7 +1600,7 @@ pvg_view_need(struct pvg_texture *view)
          p_atomic_set(&view->late, 0);
       }
    }
-   simple_mtx_unlock(&dev->view_lock);
+   pvg_fair_unlock(&dev->view_lock);
    return made;
 }
 
