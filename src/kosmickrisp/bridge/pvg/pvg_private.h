@@ -164,6 +164,8 @@ struct pvg_device {
    bool slabs_on;
    /* BC textures are made and their formats offered (KK_PVG_BC=0: not). */
    bool bc_on;
+   /* And in 3D (KK_PVG_BC3D=0: not). */
+   bool bc_3d_on;
    /* For the slabs and their counts. `lock` may be taken inside it; no
     * object is destroyed while it is held. */
    simple_mtx_t slab_lock;

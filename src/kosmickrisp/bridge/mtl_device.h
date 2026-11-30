@@ -48,6 +48,9 @@ int mtl_device_get_last_fence(mtl_device *dev);
  * caller's; false where the kernel driver cannot, and the caller waits.
  * Only the bridge of the Linux guest. */
 bool mtl_device_add_fence_in(mtl_device *dev, int fd);
+/* Whether a BC texture may be of type 3D (KK_PVG_BC3D=0: not). Only the
+ * bridge of the Linux guest. */
+bool mtl_device_supports_bc_3d(mtl_device *dev);
 /* One more shader compiled, or one more taken from a cache instead, for the
  * line KK_PVG_STATS says of them. Only the bridge of the Linux guest. */
 void mtl_device_count_shader(mtl_device *dev, bool from_cache);

@@ -401,12 +401,14 @@ kk_GetPhysicalDeviceImageFormatProperties2(
 #if KK_PVG
    /* A view of a compressed image in another format is a second texture
     * over the same memory (kk_image_view.c). The device keeps a texture's
-    * content on the host, so the two would not be one picture. And a
-    * compressed 3D texture was never sent. */
+    * content on the host, so the two would not be one picture. A compressed
+    * 3D texture is a BC one only (KK_PVG_BC3D=0: none). */
    if (vk_format_is_compressed(pImageFormatInfo->format) &&
        ((pImageFormatInfo->flags &
          VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) ||
-        pImageFormatInfo->type == VK_IMAGE_TYPE_3D))
+        (pImageFormatInfo->type == VK_IMAGE_TYPE_3D &&
+         !(vk_format_is_bc(pImageFormatInfo->format) &&
+           mtl_device_supports_bc_3d(pdev->mtl_dev_handle)))))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 #endif
 

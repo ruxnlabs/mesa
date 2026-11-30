@@ -620,7 +620,8 @@ texture_slice_bytes(const struct pvg_wire_texture *desc, struct pvg_texel texel)
 }
 
 static bool
-texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc)
+texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc,
+             bool bc_3d)
 {
    pvg_wire_texture_init(desc);
    desc->type = layout->type;
@@ -647,12 +648,13 @@ texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc
        layout->layers == 1 && layout->depth_px == 1) ||
       (layout->type == MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE &&
        layout->depth_px == 1);
-   /* A compressed texture is one of BC, in 2D or a 2D array: its
-    * description says its block, and its rows are rows of blocks. A 3D one
-    * was never sent, and the Vulkan side offers none. */
+   /* A compressed texture is one of BC, in 2D, a 2D array or 3D: its
+    * description says its block, and its rows are rows of blocks; a 3D
+    * one's depth planes lie in each level one after the other, blocks of
+    * one plane deep (KK_PVG_BC3D=0: no 3D one). */
    bool compressed = util_format_is_compressed(layout->format.pipe);
    bool bc = format_is_bc(layout->format.pipe) && type &&
-             layout->type != MTL_TEXTURE_TYPE_3D &&
+             (bc_3d || layout->type != MTL_TEXTURE_TYPE_3D) &&
              layout->sample_count_sa == 1;
    return ((type && layout->sample_count_sa == 1) ||
            (multisample && layout->sample_count_sa == 4 &&
@@ -711,7 +713,8 @@ mtl_heap_texture_size_and_align_with_descriptor(mtl_device *device,
                                                 uint64_t *align_B)
 {
    struct pvg_wire_texture desc, depth, stencil;
-   texture_desc(layout, &desc);
+   texture_desc(layout, &desc,
+                mtl_device_supports_bc_3d(device));
    uint64_t bytes;
    if (texture_is_split(&desc)) {
       split_desc(&desc, &depth, &stencil);
@@ -955,7 +958,7 @@ mtl_new_texture_with_descriptor(mtl_heap *heap,
    if (h->surface)
       return surface_texture(h, layout, offset);
 
-   if (!texture_desc(layout, &desc)) {
+   if (!texture_desc(layout, &desc, h->dev->bc_3d_on)) {
       pvg_fault(h->dev, PVG_E_texture_type,
                 PVG_NUMS(layout->type, layout->sample_count_sa,
                          layout->format.mtl, layout->levels, layout->layers),

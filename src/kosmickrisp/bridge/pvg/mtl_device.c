@@ -759,6 +759,9 @@ mtl_device_create(void)
    /* KK_PVG_BC=0: no BC format, as before. */
    const char *bc = getenv("KK_PVG_BC");
    dev->bc_on = !(bc && strcmp(bc, "0") == 0);
+   /* KK_PVG_BC3D=0: no BC texture in 3D, as before. */
+   const char *bc3d = getenv("KK_PVG_BC3D");
+   dev->bc_3d_on = dev->bc_on && !(bc3d && strcmp(bc3d, "0") == 0);
 
    const char *reach = getenv("KK_PVG_REACH");
    dev->reach_all = (reach && strcmp(reach, "all") == 0) ||
@@ -903,6 +906,16 @@ mtl_device_supports_bc_texture_compression(mtl_device *dev)
     * KK_PVG_BC=0: none is offered. */
    struct pvg_device *pdev = dev;
    return pdev->bc_on;
+}
+
+bool
+mtl_device_supports_bc_3d(mtl_device *dev)
+{
+   /* A 3D texture of a BC format: its depth planes lie in each level one
+    * after the other, each of rows of blocks (wire/pvg_wire.c).
+    * KK_PVG_BC3D=0: none is made or offered. */
+   struct pvg_device *pdev = dev;
+   return pdev->bc_3d_on;
 }
 
 bool
