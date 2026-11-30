@@ -472,6 +472,8 @@ pvg_scope_init(struct pvg_device *dev)
    pvg_scope_event(dev, PVG_E_task_start,
                    PVG_NUMS(dev->uapi_version, dev->max_objects - 1,
                             dev->max_resources, dev->task_bytes));
+   if (scope->file)
+      pvg_stacks_init(scope->path);
 }
 
 void

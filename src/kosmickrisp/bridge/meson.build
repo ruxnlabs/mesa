@@ -44,6 +44,7 @@ elif kk_bridge == 'pvg'
     'pvg/mtl_render_state.c',
     'pvg/mtl_sampler.c',
     'pvg/pvg_scope.c',
+    'pvg/pvg_stacks.c',
     'pvg/wire/pvg_wire.c',
   )
   # pvg_scope.c says Mesa's git sha in its file's head.

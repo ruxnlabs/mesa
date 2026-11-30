@@ -509,4 +509,10 @@ struct pvg_scope_wait *pvg_wait_begin(struct pvg_device *dev,
                                       enum pvg_wait kind, uint64_t number);
 void pvg_wait_end(struct pvg_device *dev, struct pvg_scope_wait *wait);
 
+/* Stacks on demand (pvg_stacks.c): a thread of the library's own that, when
+ * a file NAME.stacks.ask appears beside the scope's file NAME, writes every
+ * thread's stack into NAME.stacks. Started with the process's first scope
+ * file; KK_PVG_STACKS=0 starts none. */
+void pvg_stacks_init(const char *scope_path);
+
 #endif /* PVG_SCOPE_H */
