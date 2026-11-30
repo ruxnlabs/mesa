@@ -74,8 +74,9 @@ pack_sampler_info(const struct kk_physical_device *pdev,
       sampler_info->anisotropyEnable
          ? util_next_power_of_two(MAX2(sampler_info->maxAnisotropy, 1))
          : 1u;
-   float lod_bias =
-      pdev->info.gpu_apple_family >= 10 ? sampler_info->mipLodBias : 0.0f;
+   float lod_bias = kk_gpu_lod_bias_in_shader(&pdev->info)
+                       ? 0.0f
+                       : sampler_info->mipLodBias;
 
    enum mtl_sampler_reduction_mode reduction_mode =
       MTL_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
@@ -133,7 +134,7 @@ create_sampler_descriptor(const struct kk_device *dev,
    mtl_sampler_descriptor_set_compare_function(descriptor,
                                                packed->compare_func);
 
-   if (pdev->info.gpu_apple_family >= 10)
+   if (!kk_gpu_lod_bias_in_shader(&pdev->info))
       mtl_sampler_descriptor_set_lod_bias(descriptor, packed->lod_bias);
 
    if (pdev->vk.supported_extensions.EXT_sampler_filter_minmax)
@@ -249,7 +250,7 @@ kk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
 
    /* When LOD bias is natively supported, pass 0 for any pre-compiled shaders
     * that still lower it */
-   sampler->lod_bias_fp16 = pdev->info.gpu_apple_family < 10
+   sampler->lod_bias_fp16 = kk_gpu_lod_bias_in_shader(&pdev->info)
                                ? _mesa_float_to_half(pCreateInfo->mipLodBias)
                                : 0;
 

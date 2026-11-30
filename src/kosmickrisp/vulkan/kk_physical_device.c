@@ -83,7 +83,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .KHR_maintenance1 = true,
       .KHR_maintenance2 = true,
       .KHR_maintenance3 = true,
-      .KHR_multiview = true,
+      .KHR_multiview = KK_PVG_MULTIVIEW,
       .KHR_relaxed_block_layout = true,
       .KHR_sampler_ycbcr_conversion = true,
       .KHR_shader_draw_parameters = true,
@@ -213,7 +213,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_depth_clip_enable = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_metal = true,
-      .EXT_external_memory_host = true,
+      .EXT_external_memory_host = KK_PVG_HOST_MEMORY,
       .EXT_hdr_metadata = true,
       /* A 2D view of a 3D image is a second texture on its memory, which the
        * pvg bridge cannot alias (kk_image.c). */
@@ -305,7 +305,7 @@ kk_get_device_features(
       .vertexPipelineStoresAndAtomics = true,
 
       /* Vulkan 1.1 */
-      .multiview = true,
+      .multiview = KK_PVG_MULTIVIEW,
       .samplerYcbcrConversion = !KK_PVG,
       .shaderDrawParameters = true,
       .storageBuffer16BitAccess = true,
@@ -657,7 +657,8 @@ kk_get_device_properties(
       .mipmapPrecisionBits = 8,
       .maxDrawIndexedIndexValue = UINT32_MAX,
       .maxDrawIndirectCount = UINT16_MAX,
-      .maxSamplerLodBias = KK_PVG_SAMPLER_LOD_BIAS ? 15 : 0,
+      .maxSamplerLodBias =
+         KK_PVG_SAMPLER_LOD_BIAS || pdev->info.lod_bias_in_shader ? 15 : 0,
       .maxSamplerAnisotropy = 16,
       .maxViewports = KK_PVG_VIEWPORTS ? KK_MAX_VIEWPORTS : 1,
       .maxViewportDimensions = {32768, 32768},
@@ -1038,6 +1039,9 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
     * disk outlives the environment and the Mac it was filled on. */
    const uint64_t compiler_flags[] = {
       pdev->info.gpu_apple_family,
+      /* KK_PVG_LOD_BIAS=0 leaves the samplers' bias out of every shader
+       * that samples. */
+      pdev->info.lod_bias_in_shader,
       pdev->settings.disabled_workarounds,
       KK_DEBUG(FORCE_ROBUSTNESS) ? 1 : 0,
 #if KK_AIR
@@ -1280,6 +1284,13 @@ get_metal_limits(struct kk_physical_device *pdev)
       mtl_device_supports_32_bit_float_filtering(pdev->mtl_dev_handle);
    pdev->info.gpu_apple_family =
       mtl_device_get_gpu_apple_family(pdev->mtl_dev_handle);
+#if KK_PVG
+   /* The wire's sampler has no bias, so the shader adds it. Read once:
+    * KK_PVG_LOD_BIAS=0 drops the bias and tells Vulkan a largest of 0, as
+    * before. */
+   const char *lod_bias = getenv("KK_PVG_LOD_BIAS");
+   pdev->info.lod_bias_in_shader = !(lod_bias && strcmp(lod_bias, "0") == 0);
+#endif
 
    /* Determine the supported MSL version based on the OS. The version used to
     * compile determines what features are available. */

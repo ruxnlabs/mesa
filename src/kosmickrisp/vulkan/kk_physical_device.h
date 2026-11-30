@@ -48,6 +48,9 @@ struct kk_device_info {
    VkSampleCountFlags supported_sample_counts;
    bool supports_bc_texture_compression;
    bool supports_32_bit_float_filtering;
+   /* The bridge's sampler carries no bias on the level of detail: only the
+    * Linux guest's, unless KK_PVG_LOD_BIAS=0. */
+   bool lod_bias_in_shader;
 };
 
 struct kk_env_settings {
@@ -131,18 +134,39 @@ void kk_physical_device_destroy(struct vk_physical_device *vk_device);
 #define KK_PVG_TEXEL_BUFFERS 1
 /* More than one viewport and scissor: render 131 and 118, track X's. */
 #define KK_PVG_VIEWPORTS 1
-/* A sampler's bias on the level of detail and its reduction mode. */
+/* A sampler's bias on the level of detail and its reduction mode. The
+ * wire's sampler has no field for the bias that was found, so the shader
+ * adds it, as it does for the GPU families under 10
+ * (kk_device_info::lod_bias_in_shader); with KK_PVG_LOD_BIAS=0 it is
+ * dropped and told as 0, as before. */
 #define KK_PVG_SAMPLER_LOD_BIAS 0
 #define KK_PVG_SAMPLER_REDUCTION 0
 /* Depth bounds: no command of the wire. */
 #define KK_PVG_DEPTH_BOUNDS 0
+/* Multiview: the pipeline's amplification count is not written and the
+ * encoder's has no command that is known, so only the first view would be
+ * drawn. */
+#define KK_PVG_MULTIVIEW 0
+/* VK_EXT_external_memory_host: the kernel driver cannot make a buffer
+ * object over a program's own pages. */
+#define KK_PVG_HOST_MEMORY 0
 #else
 #define KK_PVG_TEXEL_BUFFERS 1
 #define KK_PVG_VIEWPORTS 1
 #define KK_PVG_SAMPLER_LOD_BIAS 1
 #define KK_PVG_SAMPLER_REDUCTION 1
 #define KK_PVG_DEPTH_BOUNDS 1
+#define KK_PVG_MULTIVIEW 1
+#define KK_PVG_HOST_MEMORY 1
 #endif
+
+/* The sampler's bias is added by the shader, from the descriptor, and the
+ * sampler handed to Metal has none. */
+static inline bool
+kk_gpu_lod_bias_in_shader(const struct kk_device_info *info)
+{
+   return info->gpu_apple_family < 10 || info->lod_bias_in_shader;
+}
 
 static inline bool
 kk_gpu_supports_depth_bounds(const struct kk_device_info *info)
