@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+# Copyright 2026 Guesthouse contributors
+# SPDX-License-Identifier: MIT
+"""kk-pvg-scope [--json] [--events N] [--all] [--watch SECONDS] [FILE...]
+
+Reads the files KosmicKrisp's bridge for Apple's paravirtualized graphics
+device keeps of itself, one for each device of each process, in
+/dev/shm/kk-pvg-UID/ (pvg_scope.h beside this file says what they are): the
+head, the counters, and the last events. In the guest, or anywhere on a copy
+of a file: it is whole after its process fell too.
+
+With no FILE, every file of the user's folder in /dev/shm. Every name comes
+from the dictionary the file carries, so this reads a later driver's file
+with no change. Python 3 and its standard library, nothing else.
+
+  --json       one JSON document: a list with an object for each file
+  --events N   the last N events of each file (default 30; 0 for none)
+  --all        counters that are zero too
+  --watch S    read again after S seconds and say which counters moved
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import struct
+import sys
+import time
+
+MAGIC = b"KKPVGSCO"
+HEAD = struct.Struct("<8sIIQIIQQ32s64s48sIIIIQIIIIIIIIII")
+RING = struct.Struct("<QII16s")
+RECORD = struct.Struct("<QQII5Q")
+
+
+def text(raw):
+    return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+def when(ns):
+    if not ns:
+        return None
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ns // 10**9)) + \
+        ".%03d" % (ns % 10**9 // 10**6)
+
+
+def say_event(fmt, numbers, events):
+    """A record's numbers in its event's format: {0}, {0:x}, {0:code},
+    {0:ms}. What this does not know is said as a plain number."""
+    def one(match):
+        i = int(match.group(1))
+        if i >= len(numbers):
+            return match.group(0)
+        n, spec = numbers[i], match.group(2)
+        if spec == "x":
+            return "%#x" % n
+        if spec == "ms":
+            return "%.1f" % (n / 1e6)
+        if spec == "code":
+            return "%s (%d)" % (events.get(n, {}).get("name", "?"), n)
+        return str(n)
+    return re.sub(r"\{(\d)(?::(\w+))?\}", one, fmt)
+
+
+def is_live(path):
+    """Whether the file's device is still there: it holds a lock on its
+    file. None where that cannot be asked, as on a copy."""
+    try:
+        import fcntl
+        with open(path, "rb") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            fcntl.flock(f, fcntl.LOCK_UN)
+            return False
+    except (ImportError, OSError):
+        return None
+
+
+def read(path, live_asked=True):
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < HEAD.size or data[:8] != MAGIC:
+        raise ValueError("not a scope file, or one that was never whole")
+    (_, version, head_bytes, file_bytes, pid, uid, start_ns, end_ns, name,
+     build, build_id, uapi, max_objects, max_resources, max_buffers,
+     task_bytes, counters_offset, counter_count, events_offset, event_codes,
+     dict_offset, dict_bytes, rings_offset, ring_count, ring_head_bytes,
+     record_bytes) = HEAD.unpack_from(data)
+
+    counters, events = {}, {}
+    for line in data[dict_offset:dict_offset + dict_bytes].decode(
+            "utf-8", "replace").splitlines():
+        part = line.split(" ", 5)
+        if part[0] == "counter" and len(part) == 6:
+            counters[int(part[1])] = {"name": part[2], "kind": part[3],
+                                      "unit": part[4], "text": part[5]}
+        elif part[0] == "event" and len(part) == 6:
+            events[int(part[1])] = {"name": part[2], "class": part[3],
+                                    "ring": part[4], "format": part[5]}
+
+    out = {
+        "file": path,
+        "version": version,
+        "pid": pid,
+        "uid": uid,
+        "name": text(name),
+        "build": text(build),
+        "build_id": text(build_id),
+        "start_ns": start_ns,
+        "start": when(start_ns),
+        "end_ns": end_ns,
+        "end": when(end_ns),
+        "limits": {"interface": uapi, "object_numbers": max_objects - 1,
+                   "resources_a_submit": max_resources,
+                   "segments_a_submit": max_buffers, "task_bytes": task_bytes},
+        "counters": {},
+        "events_seen": {},
+        "events": [],
+    }
+    for i in range(counter_count):
+        value, = struct.unpack_from("<Q", data, counters_offset + 8 * i)
+        c = counters.get(i, {"name": "counter_%d" % i, "kind": "?",
+                             "unit": "-", "text": ""})
+        out["counters"][c["name"]] = dict(c, value=value)
+    for code in range(event_codes):
+        value, = struct.unpack_from("<Q", data, events_offset + 8 * code)
+        if value or code in events:
+            e = events.get(code, {"name": "event_%d" % code, "class": "?"})
+            out["events_seen"][e["name"]] = {
+                "code": code, "class": e["class"], "count": value}
+
+    for r in range(ring_count):
+        written, offset, records, ring_name = RING.unpack_from(
+            data, rings_offset + r * ring_head_bytes)
+        for slot in range(min(written, records)):
+            seq, time_ns, tid, code, *numbers = RECORD.unpack_from(
+                data, offset + slot * record_bytes)
+            # A record being written, or one of a place taken and not yet
+            # filled, is left out.
+            if seq == 0 or (seq - 1) % records != slot:
+                continue
+            e = events.get(code, {"name": "event_%d" % code, "class": "?",
+                                  "format": "{0} {1} {2} {3} {4}"})
+            out["events"].append({
+                "time_ns": time_ns, "time": when(time_ns), "tid": tid,
+                "code": code, "class": e["class"], "name": e["name"],
+                "ring": text(ring_name), "seq": seq, "numbers": numbers,
+                "text": say_event(e["format"], numbers, events)})
+    out["events"].sort(key=lambda e: (e["time_ns"], e["seq"]))
+
+    # How the file's device is: there, given back, or gone with no word.
+    live = is_live(path) if live_asked else None
+    names = [e["name"] for e in out["events"]]
+    if end_ns:
+        state = "the device was given back"
+    elif live:
+        state = "running"
+    elif "process_exit" in names:
+        state = "the process ended by exit"
+    elif live is False:
+        state = "the process fell or was killed: no end was written"
+    else:
+        state = "no end written: running, or fell (a copy cannot say which)"
+    out["state"] = state
+    lost = out["counters"].get("lost", {}).get("value")
+    if lost:
+        code = out["counters"].get("lost_code", {}).get("value", 0)
+        out["lost"] = {
+            "since": when(out["counters"].get("lost_ns", {}).get("value", 0)),
+            "code": code,
+            "name": events.get(code, {}).get("name", "?")}
+    return out
+
+
+def amount(value, unit):
+    if unit == "bytes":
+        for step, word in ((1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")):
+            if value >= step:
+                return "%d (%.1f %s)" % (value, value / step, word)
+    if unit == "ns" and value:
+        return "%d (%.1f ms)" % (value, value / 1e6)
+    return str(value)
+
+
+def show(one, count, everything, out=sys.stdout):
+    w = out.write
+    w("%s\n" % one["file"])
+    w("  %s, pid %d, uid %d: %s\n" % (one["name"], one["pid"], one["uid"],
+                                      one["state"]))
+    w("  started %s%s\n" % (one["start"], ", ended %s" % one["end"]
+                            if one["end"] else ""))
+    w("  build %s, build id %s, layout %d\n" % (
+        one["build"], one["build_id"] or "none", one["version"]))
+    lim = one["limits"]
+    w("  limits: interface %d, %d object numbers, %d resources and %d "
+      "segments a submit, a task of %s bytes\n" % (
+          lim["interface"], lim["object_numbers"], lim["resources_a_submit"],
+          lim["segments_a_submit"], amount(lim["task_bytes"], "bytes")))
+    if "lost" in one:
+        w("  THE DEVICE IS LOST since %s for E%d %s\n" % (
+            one["lost"]["since"], one["lost"]["code"], one["lost"]["name"]))
+    w("  counters:\n")
+    for name, c in one["counters"].items():
+        if c["value"] or everything:
+            w("    %-24s %-22s %s\n" % (name, amount(c["value"], c["unit"]),
+                                        c["text"]))
+    seen = [(n, e) for n, e in one["events_seen"].items() if e["count"]]
+    w("  events seen: %s\n" % (", ".join(
+        "%s%d %s x%d" % (e["class"], e["code"], n, e["count"])
+        for n, e in seen) or "none"))
+    if count:
+        w("  the last %d of %d events in the rings:\n" % (
+            min(count, len(one["events"])), len(one["events"])))
+        for e in one["events"][-count:]:
+            w("    %s %-6d %s%-3d %-22s %s\n" % (
+                e["time"][11:], e["tid"], e["class"], e["code"], e["name"],
+                e["text"]))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("files", nargs="*", metavar="FILE")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--events", type=int, default=30, metavar="N")
+    parser.add_argument("--all", action="store_true")
+    parser.add_argument("--watch", type=float, metavar="SECONDS")
+    args = parser.parse_args()
+
+    files = args.files or sorted(
+        glob.glob("/dev/shm/kk-pvg-%d/*" % os.getuid()))
+    if not files:
+        sys.exit("kk-pvg-scope: no file given and none in /dev/shm/kk-pvg-%d"
+                 % os.getuid())
+    result, status = [], 0
+    for path in files:
+        try:
+            result.append(read(path))
+        except (OSError, ValueError, struct.error) as error:
+            sys.stderr.write("kk-pvg-scope: %s: %s\n" % (path, error))
+            status = 1
+    if args.watch:
+        time.sleep(args.watch)
+        for one in result:
+            try:
+                later = read(one["file"])
+            except (OSError, ValueError, struct.error):
+                continue
+            one["moved"] = {
+                name: c["value"] - one["counters"][name]["value"]
+                for name, c in later["counters"].items()
+                if name in one["counters"]
+                and c["value"] != one["counters"][name]["value"]}
+            moved = one["moved"]
+            one.update(later)
+            one["moved"] = moved
+    if args.json:
+        json.dump(result, sys.stdout, indent=1)
+        sys.stdout.write("\n")
+    else:
+        for one in result:
+            show(one, args.events, args.all)
+            if args.watch:
+                sys.stdout.write("  moved in %g seconds: %s\n" % (
+                    args.watch, ", ".join(
+                        "%s %+d" % item for item in one["moved"].items())
+                    or "nothing"))
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
