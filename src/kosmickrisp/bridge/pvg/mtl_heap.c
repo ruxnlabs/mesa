@@ -355,6 +355,31 @@ mtl_get_contents(mtl_buffer *buffer)
 
 /* Textures */
 
+static uint32_t
+whole_block_levels(uint32_t width, uint32_t height, uint32_t levels)
+{
+   uint32_t n = 0;
+
+   while (n < levels && (width >> n) >= 4 && (height >> n) >= 4)
+      n++;
+   return n ? n : 1;
+}
+
+static bool
+is_bc_format(enum pipe_format fmt, uint32_t *block_bytes)
+{
+   if (!util_format_is_compressed(fmt) ||
+       util_format_get_blockwidth(fmt) != 4 ||
+       util_format_get_blockheight(fmt) != 4)
+      return false;
+   uint32_t bs = util_format_get_blocksize(fmt);
+   if (bs != 8 && bs != 16)
+      return false;
+   if (block_bytes)
+      *block_bytes = bs;
+   return true;
+}
+
 static bool
 texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc)
 {
@@ -377,16 +402,31 @@ texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc
                 layout->depth_px == 1) ||
                (layout->type == MTL_TEXTURE_TYPE_2D_ARRAY &&
                 layout->depth_px == 1) ||
+               (layout->type == MTL_TEXTURE_TYPE_CUBE && layout->layers == 1 &&
+                layout->depth_px == 1) ||
                (layout->type == MTL_TEXTURE_TYPE_3D && layout->layers == 1);
    bool multisample =
       (layout->type == MTL_TEXTURE_TYPE_2D_MULTISAMPLE &&
        layout->layers == 1 && layout->depth_px == 1) ||
       (layout->type == MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE &&
        layout->depth_px == 1);
+   uint32_t bc_bytes = 0;
+   bool compressed = is_bc_format(layout->format.pipe, &bc_bytes);
+   if (compressed) {
+      desc->storage = 2; /* MTLStorageModePrivate */
+      if (desc->width < 4)
+         desc->width = 4;
+      if (desc->height < 4)
+         desc->height = 4;
+      desc->levels = whole_block_levels(desc->width, desc->height, desc->levels);
+   }
+   bool format_ok = !util_format_is_compressed(layout->format.pipe) ||
+                    (compressed && layout->sample_count_sa == 1);
    return ((type && layout->sample_count_sa == 1) ||
-           (multisample && layout->sample_count_sa == 4 &&
+           (multisample &&
+            (layout->sample_count_sa == 2 || layout->sample_count_sa == 4) &&
             layout->levels == 1)) &&
-          !util_format_is_compressed(layout->format.pipe) &&
+          format_ok &&
           util_format_get_num_planes(layout->format.pipe) == 1;
 }
 
@@ -397,12 +437,17 @@ texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc
  * though the texture's slices lie a slice apart.
  */
 static uint64_t
-texture_room(const struct pvg_wire_texture *desc, uint32_t bpp)
+texture_room(const struct pvg_wire_texture *desc, bool compressed, uint32_t bpp)
 {
-   uint64_t bytes = pvg_wire_texture_bytes(desc, bpp);
-   if (desc->array_length > 1)
-      bytes = desc->array_length *
-              align64(pvg_wire_texture_slice_bytes(desc, bpp), PVG_WIRE_PAGE);
+   uint64_t bytes = compressed
+      ? pvg_wire_compressed_texture_bytes(desc, 4, 4, bpp)
+      : pvg_wire_texture_bytes(desc, bpp);
+   if (desc->array_length > 1) {
+      uint64_t slice = compressed
+         ? pvg_wire_compressed_texture_slice_bytes(desc, 4, 4, bpp)
+         : pvg_wire_texture_slice_bytes(desc, bpp);
+      bytes = desc->array_length * align64(slice, PVG_WIRE_PAGE);
+   }
    return align64(MAX2(bytes, 1), PVG_WIRE_PAGE);
 }
 
@@ -436,13 +481,16 @@ mtl_heap_texture_size_and_align_with_descriptor(mtl_device *device,
                                                 uint64_t *align_B)
 {
    struct pvg_wire_texture desc, depth, stencil;
+   uint32_t bc_bytes = 0;
+   bool compressed = is_bc_format(layout->format.pipe, &bc_bytes);
    texture_desc(layout, &desc);
    uint64_t bytes;
    if (texture_is_split(&desc)) {
       split_desc(&desc, &depth, &stencil);
-      bytes = texture_room(&depth, 4) + texture_room(&stencil, 1);
+      bytes = texture_room(&depth, false, 4) + texture_room(&stencil, false, 1);
    } else {
-      bytes = texture_room(&desc, util_format_get_blocksize(layout->format.pipe));
+      uint32_t bpp = compressed ? bc_bytes : util_format_get_blocksize(layout->format.pipe);
+      bytes = texture_room(&desc, compressed, bpp);
    }
    if (size_B)
       *size_B = bytes;
@@ -520,9 +568,10 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
        layout->depth_px != 1 || layout->width_px > h->width ||
        align(layout->width_px, 4) != h->width ||
        layout->height_px != h->height || offset != 0 ||
-       layout->format.mtl != PVG_SURFACE_FORMAT) {
+       (layout->format.mtl != PVG_SURFACE_FORMAT &&
+        layout->format.mtl != MTL_PIXEL_FORMAT_B8G8R8A8_SRGB)) {
       pvg_warn_once("a surface's texture is one level of %ux%u in BGRA8 "
-                    "unorm, and this is %ux%u format %u with %u levels",
+                    "unorm/srgb, and this is %ux%u format %u with %u levels",
                     h->width, h->height, layout->width_px, layout->height_px,
                     layout->format.mtl, layout->levels);
       return NULL;
@@ -535,7 +584,7 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
    texture->dev = dev;
    texture->surface = true;
    pvg_wire_texture_init(&texture->desc);
-   texture->desc.format = PVG_SURFACE_FORMAT;
+   texture->desc.format = layout->format.mtl;
    texture->desc.width = h->width;
    texture->desc.height = h->height;
    texture->desc.usage = PVG_SURFACE_USAGE;
@@ -581,12 +630,15 @@ fail:
 /* A texture of kind 2 over the heap's memory from `offset` on. */
 static struct pvg_texture *
 new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
-            uint32_t bpp, uint64_t offset)
+            bool compressed, uint32_t bpp, uint64_t offset)
 {
    struct pvg_device *dev = h->dev;
    struct pvg_wire_texture desc = *wire_desc;
    uint8_t description[PVG_WIRE_MOST_DESCRIPTION];
-   uint64_t bytes = align64(pvg_wire_texture_bytes(&desc, bpp), PVG_WIRE_PAGE);
+   uint64_t raw_bytes = compressed
+      ? pvg_wire_compressed_texture_bytes(&desc, 4, 4, bpp)
+      : pvg_wire_texture_bytes(&desc, bpp);
+   uint64_t bytes = align64(MAX2(raw_bytes, 1), PVG_WIRE_PAGE);
    if (offset % PVG_WIRE_PAGE || offset + bytes > h->size)
       return NULL;
 
@@ -602,8 +654,11 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
       return NULL;
    }
    /* The kernel writes the head, the length and the page. */
-   size_t length = pvg_wire_texture(description, sizeof(description),
-                                    texture->id, &desc, 0, bpp);
+   size_t length = compressed
+      ? pvg_wire_compressed_texture(description, sizeof(description),
+                                    texture->id, &desc, 0, 4, 4, bpp)
+      : pvg_wire_texture(description, sizeof(description),
+                         texture->id, &desc, 0, bpp);
    if (length <= PVG_WIRE_HEAD_TEXTURE)
       goto fail;
    int ret = pvg_platform_object_create(
@@ -651,15 +706,18 @@ mtl_new_texture_with_descriptor(mtl_heap *heap,
                     layout->type, layout->sample_count_sa);
       return NULL;
    }
-   if (!texture_is_split(&desc))
-      return new_texture(h, &desc, util_format_get_blocksize(layout->format.pipe),
-                         offset);
+   if (!texture_is_split(&desc)) {
+      uint32_t bc_bytes = 0;
+      bool compressed = is_bc_format(layout->format.pipe, &bc_bytes);
+      uint32_t bpp = compressed ? bc_bytes : util_format_get_blocksize(layout->format.pipe);
+      return new_texture(h, &desc, compressed, bpp, offset);
+   }
    split_desc(&desc, &depth, &stencil);
-   struct pvg_texture *texture = new_texture(h, &depth, 4, offset);
+   struct pvg_texture *texture = new_texture(h, &depth, false, 4, offset);
    if (texture == NULL)
       return NULL;
    texture->stencil =
-      new_texture(h, &stencil, 1, offset + texture_room(&depth, 4));
+      new_texture(h, &stencil, false, 1, offset + texture_room(&depth, false, 4));
    if (texture->stencil == NULL) {
       mtl_release(texture);
       return NULL;
@@ -807,6 +865,8 @@ mtl_texture *
 mtl_new_texture_view_with(mtl_texture *texture,
                           const struct kk_view_layout *layout, bool swizzle)
 {
+   if (texture == NULL)
+      return NULL;
    struct pvg_texture *base = texture;
    while (base->parent)
       base = base->parent;
@@ -832,22 +892,41 @@ mtl_new_texture_view_with(mtl_texture *texture,
       type = type == MTL_TEXTURE_TYPE_2D_ARRAY
                 ? MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE
                 : MTL_TEXTURE_TYPE_2D_MULTISAMPLE;
+   uint32_t base_level = layout->base_level;
+   uint32_t num_levels = layout->num_levels;
+   if (base->desc.levels && base_level >= base->desc.levels)
+      base_level = base->desc.levels - 1;
+   if (base_level + num_levels > base->desc.levels)
+      num_levels = base->desc.levels - base_level;
    bool whole = format == base->desc.format &&
                 layout->base_array_layer == 0 && layout->array_len == 1 &&
-                layout->base_level == 0 &&
-                layout->num_levels == base->desc.levels &&
+                base_level == 0 &&
+                num_levels == base->desc.levels &&
                 (type == MTL_TEXTURE_TYPE_2D ||
                  type == MTL_TEXTURE_TYPE_2D_ARRAY) &&
                 identity;
    /* A view of a 3D or a multisample texture as all of it is that texture:
     * it spares an object. */
+   uint32_t base_slices =
+      (base->desc.type == MTL_TEXTURE_TYPE_CUBE ||
+       base->desc.type == MTL_TEXTURE_TYPE_CUBE_ARRAY)
+         ? base->desc.array_length * 6
+         : base->desc.array_length;
+   bool exact_whole = !base->surface && !base->linear &&
+                      type == base->desc.type &&
+                      format == base->desc.format &&
+                      base_level == 0 &&
+                      num_levels == base->desc.levels &&
+                      layout->base_array_layer == 0 &&
+                      layout->array_len == base_slices &&
+                      identity;
    bool whole_3d = (type == MTL_TEXTURE_TYPE_3D ||
                     type == MTL_TEXTURE_TYPE_2D_MULTISAMPLE ||
                     type == MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE) &&
                    type == base->desc.type &&
                    format == base->desc.format &&
-                   layout->base_level == 0 &&
-                   layout->num_levels == base->desc.levels &&
+                   base_level == 0 &&
+                   num_levels == base->desc.levels &&
                    layout->base_array_layer == 0 &&
                    layout->array_len == base->desc.array_length && identity;
 
@@ -868,7 +947,7 @@ mtl_new_texture_view_with(mtl_texture *texture,
    bool planes_of_3d = base->desc.type == MTL_TEXTURE_TYPE_3D &&
                        (type == MTL_TEXTURE_TYPE_2D ||
                         type == MTL_TEXTURE_TYPE_2D_ARRAY);
-   if (whole_3d || planes_of_3d) {
+   if (exact_whole || whole_3d || planes_of_3d) {
       view->id = base->id;
       view->render_id = base->id;
       return view;
@@ -897,8 +976,8 @@ mtl_new_texture_view_with(mtl_texture *texture,
    if (view->id == 0)
       goto fail;
    bool plain = identity && layout->base_array_layer == 0 &&
-                layout->array_len == 1 && layout->base_level == 0 &&
-                layout->num_levels == base->desc.levels &&
+                layout->array_len == 1 && base_level == 0 &&
+                num_levels == base->desc.levels &&
                 type == MTL_TEXTURE_TYPE_2D &&
                 base->desc.type == MTL_TEXTURE_TYPE_2D;
    if (plain) {
@@ -909,7 +988,7 @@ mtl_new_texture_view_with(mtl_texture *texture,
          channels[i] = mtl_swizzle(layout->swizzle.channels[i]);
       length = pvg_wire_texture_view_range(
          operation, sizeof(operation), view->id, base->id, format,
-         type, layout->base_level, layout->num_levels,
+         type, base_level, num_levels,
          layout->base_array_layer, layout->array_len,
          identity ? NULL : channels);
    }
@@ -934,7 +1013,7 @@ mtl_new_texture_view_with(mtl_texture *texture,
       view->render_id = view->id;
    view->desc.format = format;
    view->desc.type = type;
-   view->desc.levels = layout->num_levels;
+   view->desc.levels = num_levels;
    /* A view is no resource: its base is listed, and the view named. */
    uint64_t words[2] = {0};
    if (pvg_device_place(dev, &base->id, 1, NULL, 0, &view->id, 1, words) == 0)

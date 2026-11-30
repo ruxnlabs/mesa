@@ -227,7 +227,7 @@ texture_is_written(const struct pvg_wire_texture *texture)
     * laid out here, but a shader that samples its second cube was seen to
     * get the first. A view of type cube array over a 2D array samples right.
     */
-   held = (!multisample || texture->samples == 4) && texture->type != TYPE_CUBE_ARRAY;
+   held = (!multisample || texture->samples == 2 || texture->samples == 4) && texture->type != TYPE_CUBE_ARRAY;
 #ifdef PVG_WIRE_LEADS
    held = true;
 #endif
@@ -247,17 +247,30 @@ level_depth(const struct pvg_wire_texture *texture, uint32_t level)
    return texture->type == TYPE_3D ? level_size(texture->depth, level) : 1;
 }
 
-/* A row's bytes at a level: the samples of a pixel lie side by side. */
+/* A pixel (1 x 1) or a compressed format's block, and its bytes. */
+struct block {
+   uint32_t width, height, bytes;
+};
+
 static uint64_t
-level_row(const struct pvg_wire_texture *texture, uint32_t level, uint32_t bytes_per_pixel)
+blocks(uint32_t pixels, uint32_t block)
 {
-   return (uint64_t)level_size(texture->width, level) * bytes_per_pixel * (texture->samples ? texture->samples : 1);
+   return ((uint64_t)pixels + block - 1) / block;
+}
+
+/* A row's bytes at a level: of blocks for a compressed format; a multisample pixel's samples lie side by side. */
+static uint64_t
+level_row(const struct pvg_wire_texture *texture, uint32_t level, struct block block)
+{
+   return blocks(level_size(texture->width, level), block.width) * block.bytes *
+          (texture->samples ? texture->samples : 1);
 }
 
 static uint64_t
-level_bytes(const struct pvg_wire_texture *texture, uint32_t level, uint32_t bytes_per_pixel)
+level_bytes(const struct pvg_wire_texture *texture, uint32_t level, struct block block)
 {
-   return level_row(texture, level, bytes_per_pixel) * level_size(texture->height, level) * level_depth(texture, level);
+   return level_row(texture, level, block) * blocks(level_size(texture->height, level), block.height) *
+          level_depth(texture, level);
 }
 
 /* How many slices: an array's length, six faces to a cube. */
@@ -284,64 +297,99 @@ texture_descriptor(uint8_t *at, const struct pvg_wire_texture *texture)
    put16(at + 22, (texture->storage & 15) << 4);
 }
 
-uint64_t
-pvg_wire_texture_slice_bytes(const struct pvg_wire_texture *texture, uint32_t bytes_per_pixel)
+static uint64_t
+slice_bytes(const struct pvg_wire_texture *texture, struct block block)
 {
    uint64_t bytes = 0;
 
    for (uint32_t level = 0; level < texture->levels; ++level)
-      bytes += level_bytes(texture, level, bytes_per_pixel);
+      bytes += level_bytes(texture, level, block);
    return bytes;
+}
+
+static uint64_t
+texture_bytes(const struct pvg_wire_texture *texture, struct block block)
+{
+   uint64_t bytes = texture_slices(texture) * slice_bytes(texture, block);
+
+   return (bytes + PVG_WIRE_PAGE - 1) & ~(uint64_t)(PVG_WIRE_PAGE - 1);
+}
+
+uint64_t
+pvg_wire_texture_slice_bytes(const struct pvg_wire_texture *texture, uint32_t bytes_per_pixel)
+{
+   return slice_bytes(texture, (struct block){ 1, 1, bytes_per_pixel });
 }
 
 uint64_t
 pvg_wire_texture_bytes(const struct pvg_wire_texture *texture, uint32_t bytes_per_pixel)
 {
-   uint64_t bytes = texture_slices(texture) * pvg_wire_texture_slice_bytes(texture, bytes_per_pixel);
-
-   return (bytes + PVG_WIRE_PAGE - 1) & ~(uint64_t)(PVG_WIRE_PAGE - 1);
+   return texture_bytes(texture, (struct block){ 1, 1, bytes_per_pixel });
 }
 
-size_t
-pvg_wire_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_texture *texture, uint32_t page,
-                 uint32_t bytes_per_pixel)
+uint64_t
+pvg_wire_compressed_texture_slice_bytes(const struct pvg_wire_texture *texture, uint32_t block_width,
+                                        uint32_t block_height, uint32_t block_bytes)
 {
+   return block_width && block_height ? slice_bytes(texture, (struct block){ block_width, block_height, block_bytes })
+                                      : 0;
+}
+
+uint64_t
+pvg_wire_compressed_texture_bytes(const struct pvg_wire_texture *texture, uint32_t block_width, uint32_t block_height,
+                                  uint32_t block_bytes)
+{
+   return block_width && block_height ? texture_bytes(texture, (struct block){ block_width, block_height, block_bytes })
+                                      : 0;
+}
+
+static size_t
+texture_description(uint8_t *at, size_t size, uint32_t number, const struct pvg_wire_texture *texture, uint32_t page,
+                    struct block block)
+{
+   bool compressed = block.width != 1 || block.height != 1;
    size_t length;
    uint64_t offset = 0;
-   uint8_t *at = out, *level_at;
+   uint8_t *level_at;
 
-   if (!texture_is_written(texture) || !bytes_per_pixel || bytes_per_pixel > 255)
+   if (!texture_is_written(texture) || !block.bytes || block.bytes > 255 || !block.width || block.width > 255 ||
+       !block.height || block.height > 255)
       return 0;
    length = 12 + 24 + 36 * (size_t)texture->levels + 44;
    if (size < length)
       return 0;
    memset(at, 0, length);
    /* Where the content lies in the task: its length in whole pages, and its first page. */
-   put64(at, pvg_wire_texture_bytes(texture, bytes_per_pixel));
+   put64(at, texture_bytes(texture, block));
    put32(at + 8, page);
    /*
-    * The whole texture: the number of levels in 14 bits and a bit for a
-    * cube, the array length as Metal counts it, where the first slice
-    * starts, a slice's size, a block of one pixel, and a pixel's bytes.
-    * The slices lie one after the other, a slice's size apart: an array's
-    * elements, a cube's six faces, a cube array's faces element by element.
+    * The whole texture: the number of levels in 14 bits, a bit for a cube
+    * and one for a compressed format, the array length as Metal counts it,
+    * where the first slice starts, a slice's size, a block's width, height
+    * and depth (a pixel for a format that is not compressed), and a pixel's
+    * or a block's bytes. The slices lie one after the other, a slice's size
+    * apart: an array's elements, a cube's six faces, a cube array's faces
+    * element by element.
     */
-   put16(at + 12, texture->levels | (texture_is_cube(texture) ? 1u << 14 : 0));
+   put16(at + 12, texture->levels | (texture_is_cube(texture) ? 1u << 14 : 0) | (compressed ? 1u << 15 : 0));
    put16(at + 14, texture->array_length);
-   at[32] = at[33] = at[34] = 1;
-   at[35] = (uint8_t)bytes_per_pixel;
+   at[32] = (uint8_t)block.width;
+   at[33] = (uint8_t)block.height;
+   at[34] = 1;
+   at[35] = (uint8_t)block.bytes;
    /*
-    * Each level: its place in the slice, its size, a row's length, and its
-    * width, height and depth. A 3D texture's depth planes lie in its level
-    * one after the other.
+    * Each level: its place in the slice, its size, a row's length (of
+    * blocks, for a compressed format), and its width, height and depth in
+    * pixels. A 3D texture's depth planes lie in its level one after the
+    * other.
     */
    level_at = at + 36;
    for (uint32_t level = 0; level < texture->levels; ++level, level_at += 36) {
-      uint64_t bytes = level_bytes(texture, level, bytes_per_pixel);
+      uint64_t bytes = level_bytes(texture, level, block);
 
       put64(level_at, offset);
       put64(level_at + 8, bytes);
-      put64(level_at + 16, level_row(texture, level, bytes_per_pixel));
+      put64(level_at + 16, level_row(texture, level, block));
       put32(level_at + 24, level_size(texture->width, level));
       put32(level_at + 28, level_size(texture->height, level));
       put32(level_at + 32, level_depth(texture, level));
@@ -351,6 +399,32 @@ pvg_wire_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_
    operation(level_at, OP_TEXTURE, 44, number);
    texture_descriptor(level_at + 12, texture);
    return length;
+}
+
+size_t
+pvg_wire_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_texture *texture, uint32_t page,
+                 uint32_t bytes_per_pixel)
+{
+   return texture_description(out, size, number, texture, page, (struct block){ 1, 1, bytes_per_pixel });
+}
+
+size_t
+pvg_wire_compressed_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_texture *texture,
+                            uint32_t page, uint32_t block_width, uint32_t block_height, uint32_t block_bytes)
+{
+   uint32_t last = texture->levels ? texture->levels - 1 : 0;
+   bool held = (texture->type == TYPE_2D || texture->type == TYPE_2D_ARRAY ||
+                texture->type == TYPE_CUBE || texture->type == TYPE_3D) &&
+               texture->samples == 1 && block_width == 4 && block_height == 4 &&
+               (block_bytes == 8 || block_bytes == 16) && level_size(texture->width, last) >= 4 &&
+               level_size(texture->height, last) >= 4;
+
+#ifdef PVG_WIRE_LEADS
+   held = texture->samples == 1;
+#endif
+   if (!held || (block_width == 1 && block_height == 1))
+      return 0;
+   return texture_description(out, size, number, texture, page, (struct block){ block_width, block_height, block_bytes });
 }
 
 size_t

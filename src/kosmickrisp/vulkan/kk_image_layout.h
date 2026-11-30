@@ -168,6 +168,10 @@ kk_image_layout_level_offsets_defined(const struct kk_image_layout *layout)
    if (layout->linear)
       return true;
 
+#if KK_PVG
+   return false;
+#endif
+
    /* We don't calculate tiled levels if we don't calculate tiled layers */
    if (!kk_image_layout_layer_stride_defined(layout))
       return false;

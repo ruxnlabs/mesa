@@ -175,6 +175,20 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_load_sampler_handle_kk:
       state->uses_slot[1] = true;
       return false;
+   case nir_intrinsic_store_clip_distance_kk: {
+      unsigned base = nir_intrinsic_base(intr);
+      struct nir_io_semantics io = {
+         .location = VARYING_SLOT_CLIP_DIST0 + base / 4,
+         .num_slots = 1,
+      };
+      b->shader->info.clip_distance_array_size =
+         MAX2(b->shader->info.clip_distance_array_size, base + 1);
+      nir_store_output(b, intr->src[0].ssa, nir_imm_int(b, 0),
+                       .write_mask = 1, .component = base % 4,
+                       .src_type = nir_type_float32, .io_semantics = io);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
    default:
       return false;
    }
@@ -257,6 +271,11 @@ add_io_variables(nir_shader *nir, struct kk_air_state *state)
          var->data.centroid = state->centroid[location];
          var->data.sample = state->sample[location];
       }
+   }
+   if (out[VARYING_SLOT_CLIP_DIST1].components &&
+       !out[VARYING_SLOT_CLIP_DIST0].components) {
+      out[VARYING_SLOT_CLIP_DIST0].components = 1;
+      out[VARYING_SLOT_CLIP_DIST0].type = nir_type_float32;
    }
    for (unsigned location = 0; location < ARRAY_SIZE(out); location++) {
       if (!out[location].components)

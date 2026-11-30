@@ -85,8 +85,11 @@ add_chunk(struct pvg_command_buffer *cmd)
 {
    struct pvg_device *dev = cmd->dev;
    struct pvg_bo_info bo = {0};
-   if (pvg_platform_bo_create(dev->plat, PVG_COMMAND_BYTES, &bo) ||
-       bo.cpu == NULL) {
+   int ret = pvg_platform_bo_create(dev->plat, PVG_COMMAND_BYTES, &bo);
+   if (ret || bo.cpu == NULL) {
+      pvg_warn_once("add_chunk: bo_create(%zu) failed (%d, cpu=%p, alloc=%llu)",
+                    (size_t)PVG_COMMAND_BYTES, ret, bo.cpu,
+                    (unsigned long long)dev->allocated);
       if (bo.handle)
          pvg_platform_bo_destroy(dev->plat, bo.handle, bo.cpu, bo.size, false);
       return false;
@@ -555,11 +558,12 @@ mtl_command_queue_remove_residency_set(mtl_command_queue *cmd_queue,
 static uint32_t
 list_resources(struct pvg_device *dev, struct pvg_command_buffer *cmd,
                uint32_t first, uint32_t count, struct pvg_resource *list,
-               uint32_t most, uint32_t *seen)
+               uint32_t most, uint32_t *seen, uint32_t *written_seen)
 {
    uint32_t n = 0;
    uint32_t words = DIV_ROUND_UP(dev->max_objects, 32);
    memset(seen, 0, words * sizeof(uint32_t));
+   memset(written_seen, 0, words * sizeof(uint32_t));
    simple_mtx_lock(&dev->lock);
    for (uint32_t s = first; s < first + count; s++) {
       struct pvg_command_segment *segment = util_dynarray_element(
@@ -571,16 +575,13 @@ list_resources(struct pvg_device *dev, struct pvg_command_buffer *cmd,
           * buffer's, which this one may not use. */
          if (dev->id_gen[use->id] != use->gen)
             continue;
+         uint32_t word = use->id / 32;
          uint32_t bit = 1u << (use->id % 32);
-         if (seen[use->id / 32] & bit) {
-            /* Written by one segment is written for the submit. */
-            for (uint32_t i = 0; i < MIN2(n, most); i++) {
-               if (list[i].id == use->id)
-                  list[i].flags |= use->flags;
-            }
+         if (use->flags & PVG_RESOURCE_WRITTEN)
+            written_seen[word] |= bit;
+         if (seen[word] & bit)
             continue;
-         }
-         seen[use->id / 32] |= bit;
+         seen[word] |= bit;
          if (n < most)
             list[n] = (struct pvg_resource){.id = use->id, .flags = use->flags};
          n++;
@@ -588,11 +589,14 @@ list_resources(struct pvg_device *dev, struct pvg_command_buffer *cmd,
    }
    simple_mtx_unlock(&dev->lock);
    /* A texture a pass or a blit of the command buffer writes. */
+   util_dynarray_foreach(&cmd->written, uint32_t, w) {
+      if (*w < dev->max_objects)
+         written_seen[*w / 32] |= 1u << (*w % 32);
+   }
    for (uint32_t i = 0; i < MIN2(n, most); i++) {
-      util_dynarray_foreach(&cmd->written, uint32_t, w) {
-         if (*w == list[i].id)
-            list[i].flags |= PVG_RESOURCE_WRITTEN;
-      }
+      uint32_t id = list[i].id;
+      if (written_seen[id / 32] & (1u << (id % 32)))
+         list[i].flags |= PVG_RESOURCE_WRITTEN;
    }
    return n;
 }
@@ -608,10 +612,13 @@ mtl_command_queue_commit(mtl_command_queue *queue,
    struct pvg_resource *list =
       malloc(sizeof(*list) * MAX2(dev->max_resources, 1));
    uint32_t *seen = malloc(DIV_ROUND_UP(dev->max_objects, 32) * sizeof(uint32_t));
+   uint32_t *written_seen =
+      malloc(DIV_ROUND_UP(dev->max_objects, 32) * sizeof(uint32_t));
 
-   if (p == NULL || list == NULL || seen == NULL) {
+   if (p == NULL || list == NULL || seen == NULL || written_seen == NULL) {
       free(list);
       free(seen);
+      free(written_seen);
       if (p == NULL)
          return;
       p->failed = true;
@@ -659,8 +666,9 @@ mtl_command_queue_commit(mtl_command_queue *queue,
           * before, and what is let go after is the kernel's to hold.
           * Shrink the segment batch if combined resources exceed the cap. */
          simple_mtx_lock(&dev->submit_lock);
-         uint32_t resources =
-            list_resources(dev, cmd, s, n, list, dev->max_resources, seen);
+         uint32_t resources = list_resources(dev, cmd, s, n, list,
+                                             dev->max_resources, seen,
+                                             written_seen);
          while (resources > dev->max_resources && n > 1) {
             n = MAX2(n / 2, 1u);
             timed = false;
@@ -668,8 +676,8 @@ mtl_command_queue_commit(mtl_command_queue *queue,
                if (t->segments == s + n)
                   timed = true;
             }
-            resources =
-               list_resources(dev, cmd, s, n, list, dev->max_resources, seen);
+            resources = list_resources(dev, cmd, s, n, list,
+                                       dev->max_resources, seen, written_seen);
          }
          pvg_stats_submit(dev, resources);
          if (resources > dev->max_resources) {
@@ -732,6 +740,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          }
       }
    }
+   free(written_seen);
    free(seen);
    free(list);
    add_pending(q, p);

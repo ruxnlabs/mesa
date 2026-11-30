@@ -631,7 +631,7 @@ mtl_device_supports_sample_count(mtl_device *dev, uint32_t sample_count)
    /* Four samples were held against the helper and draw what Metal draws
     * on the Mac (tools/pvg-wire's README, ms-draw); two and eight were not
     * sent. */
-   return sample_count == 1 || sample_count == 4;
+   return sample_count == 1 || sample_count == 2 || sample_count == 4;
 }
 
 struct mtl_size
@@ -679,8 +679,7 @@ mtl_device_max_argument_buffer_sampler_count(mtl_device *dev)
 bool
 mtl_device_supports_bc_texture_compression(mtl_device *dev)
 {
-   /* The library writes no compressed texture yet. */
-   return false;
+   return true;
 }
 
 bool

@@ -201,11 +201,16 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
    caps->surfaceCapabilities.minImageCount = 1;
 
    if (wsi_win32_has_dxgi(wsi_device)) {
-      /* DXGI doesn't support random presenting order (images need to
-       * be presented in the order they were acquired), so we can't
-       * expose more than two image per swapchain.
-       */
-      caps->surfaceCapabilities.minImageCount = caps->surfaceCapabilities.maxImageCount = 2;
+      if (wsi_device->win32.get_d3d11_device) {
+         caps->surfaceCapabilities.minImageCount = 2;
+         caps->surfaceCapabilities.maxImageCount = 8;
+      } else {
+         /* DXGI doesn't support random presenting order (images need to
+          * be presented in the order they were acquired), so we can't
+          * expose more than two image per swapchain.
+          */
+         caps->surfaceCapabilities.minImageCount = caps->surfaceCapabilities.maxImageCount = 2;
+      }
    } else {
       caps->surfaceCapabilities.minImageCount = 1;
       /* Software callbacke, there is no real maximum */
@@ -380,9 +385,15 @@ wsi_win32_surface_get_formats(VkIcdSurfaceBase *icd_surface,
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
 
    if (wsi_device->win32.get_d3d11_device) {
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
-         f->format = VK_FORMAT_B8G8R8A8_UNORM;
-         f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+      static const VkFormat d3d11_formats[] = {
+         VK_FORMAT_B8G8R8A8_UNORM,
+         VK_FORMAT_B8G8R8A8_SRGB,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(d3d11_formats); i++) {
+         vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
+            f->format = d3d11_formats[i];
+            f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+         }
       }
       return vk_outarray_status(&out);
    }
@@ -410,10 +421,16 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
 
    if (wsi_device->win32.get_d3d11_device) {
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
-         assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
-         f->surfaceFormat.format = VK_FORMAT_B8G8R8A8_UNORM;
-         f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+      static const VkFormat d3d11_formats[] = {
+         VK_FORMAT_B8G8R8A8_UNORM,
+         VK_FORMAT_B8G8R8A8_SRGB,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(d3d11_formats); i++) {
+         vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
+            assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
+            f->surfaceFormat.format = d3d11_formats[i];
+            f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+         }
       }
       return vk_outarray_status(&out);
    }
@@ -723,12 +740,13 @@ static void
 wsi_win32_set_image_idle(struct wsi_win32_swapchain *chain,
                          struct wsi_win32_image *image)
 {
-   if (!chain->dxgi)
+   bool sync = !chain->dxgi || chain->is_d3d11;
+   if (sync)
       mtx_lock(&chain->acquire_mutex);
 
    image->state = WSI_IMAGE_IDLE;
 
-   if (!chain->dxgi) {
+   if (sync) {
       u_cnd_monotonic_broadcast(&chain->acquire_cond);
       mtx_unlock(&chain->acquire_mutex);
    }
@@ -823,19 +841,56 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
       return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);
 
    if (chain->is_d3d11) {
-      uint32_t index = chain->acquire_cursor;
-      if (chain->images[index].state == WSI_IMAGE_QUEUED &&
-          chain->base.fences[index] != VK_NULL_HANDLE) {
+      mtx_lock(&chain->acquire_mutex);
+      uint32_t index = 0;
+      auto find_ready = [&]() -> bool {
+         for (uint32_t i = 0; i < chain->base.image_count; i++) {
+            uint32_t cand = (chain->acquire_cursor + i) % chain->base.image_count;
+            if (chain->images[cand].state == WSI_IMAGE_IDLE ||
+                chain->images[cand].state == WSI_IMAGE_QUEUED) {
+               index = cand;
+               return true;
+            }
+         }
+         return false;
+      };
+      if (!find_ready()) {
+         if (info->timeout == 0) {
+            mtx_unlock(&chain->acquire_mutex);
+            return VK_NOT_READY;
+         }
+         const uint64_t abs_timeout = os_time_get_absolute_timeout(info->timeout);
+         struct timespec abs_timespec;
+         timespec_from_nsec(&abs_timespec, abs_timeout);
+         do {
+            int ret = u_cnd_monotonic_timedwait(
+               &chain->acquire_cond, &chain->acquire_mutex, &abs_timespec);
+            if (ret == thrd_timedout) {
+               mtx_unlock(&chain->acquire_mutex);
+               return VK_TIMEOUT;
+            } else if (ret != thrd_success) {
+               mtx_unlock(&chain->acquire_mutex);
+               return VK_ERROR_OUT_OF_DATE_KHR;
+            }
+         } while (!find_ready());
+      }
+      bool was_queued = (chain->images[index].state == WSI_IMAGE_QUEUED);
+      chain->images[index].state = WSI_IMAGE_DRAWING;
+      chain->acquire_cursor = (index + 1) % chain->base.image_count;
+      mtx_unlock(&chain->acquire_mutex);
+
+      if (was_queued && chain->base.fences[index] != VK_NULL_HANDLE) {
          if (chain->wsi->wsi->WaitForFences(chain->base.device, 1,
                                             &chain->base.fences[index],
-                                            false, info->timeout) != VK_SUCCESS)
+                                            false, info->timeout) != VK_SUCCESS) {
+            mtx_lock(&chain->acquire_mutex);
+            chain->images[index].state = WSI_IMAGE_QUEUED;
+            u_cnd_monotonic_broadcast(&chain->acquire_cond);
+            mtx_unlock(&chain->acquire_mutex);
             return VK_TIMEOUT;
-      } else if (chain->images[index].state == WSI_IMAGE_DRAWING) {
-         return VK_NOT_READY;
+         }
       }
-      chain->acquire_cursor = (index + 1) % chain->base.image_count;
       *image_index = index;
-      chain->images[index].state = WSI_IMAGE_DRAWING;
       return VK_SUCCESS;
    }
 
@@ -878,7 +933,8 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
       rects,
    };
 
-   image->state = WSI_IMAGE_QUEUED;
+   if (!chain->is_d3d11)
+      image->state = WSI_IMAGE_QUEUED;
    if (chain->is_d3d11) {
       uint32_t image_idx =
          ((uintptr_t)image - (uintptr_t)chain->images) / sizeof(*image);
@@ -893,6 +949,12 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
       DXGI_PRESENT_ALLOW_TEARING : 0;
 
    HRESULT hres = chain->dxgi->Present1(sync_interval, present_flags, &params);
+   if (chain->is_d3d11) {
+      mtx_lock(&chain->acquire_mutex);
+      image->state = WSI_IMAGE_QUEUED;
+      u_cnd_monotonic_broadcast(&chain->acquire_cond);
+      mtx_unlock(&chain->acquire_mutex);
+   }
    switch (hres) {
    case DXGI_ERROR_DEVICE_REMOVED: return VK_ERROR_DEVICE_LOST;
    case E_OUTOFMEMORY: return VK_ERROR_OUT_OF_DEVICE_MEMORY;

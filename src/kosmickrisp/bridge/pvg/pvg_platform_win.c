@@ -18,6 +18,7 @@
 #include "util/os_time.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -450,7 +451,7 @@ pvg_platform_submit(struct pvg_platform *p,
    (void)fence_in;
    if (fence_out)
       *fence_out = -1;
-   if (resource_count > 256 || buffer_count > 16 || buffer_count == 0)
+   if (resource_count > 7168 || buffer_count > 16 || buffer_count == 0)
       return -EINVAL;
 
    size_t hdr_bytes = queued ? sizeof(struct ruxnpvg_queue)
@@ -458,9 +459,12 @@ pvg_platform_submit(struct pvg_platform *p,
    size_t res_bytes = resource_count * sizeof(struct ruxnpvg_resource);
    size_t buf_bytes = buffer_count * sizeof(struct ruxnpvg_command_buffer);
    size_t total = hdr_bytes + res_bytes + buf_bytes;
-   uint8_t payload[sizeof(struct ruxnpvg_queue) +
-                   256 * sizeof(struct ruxnpvg_resource) +
-                   16 * sizeof(struct ruxnpvg_command_buffer)];
+   uint8_t stack_payload[sizeof(struct ruxnpvg_queue) +
+                         256 * sizeof(struct ruxnpvg_resource) +
+                         16 * sizeof(struct ruxnpvg_command_buffer)];
+   uint8_t *payload = total <= sizeof(stack_payload) ? stack_payload : malloc(total);
+   if (!payload)
+      return -ENOMEM;
    if (queued) {
       struct ruxnpvg_queue hdr = {
          .resource_count = resource_count,
@@ -488,15 +492,19 @@ pvg_platform_submit(struct pvg_platform *p,
       buf_out[i].offset = buffers[i].offset;
       buf_out[i].size = buffers[i].size;
    }
+   int ret;
    if (queued) {
       struct ruxnpvg_queue_out qout = {.stamp = 0};
-      int ret = pvg_control(p, RUXNPVG_IOCTL_QUEUE, payload, (DWORD)total,
-                            &qout, sizeof(qout));
+      ret = pvg_control(p, RUXNPVG_IOCTL_QUEUE, payload, (DWORD)total,
+                        &qout, sizeof(qout));
       if (ret == 0 && stamp_out)
          *stamp_out = qout.stamp;
-      return ret;
+   } else {
+      ret = pvg_control(p, RUXNPVG_IOCTL_SUBMIT, payload, (DWORD)total, NULL, 0);
    }
-   return pvg_control(p, RUXNPVG_IOCTL_SUBMIT, payload, (DWORD)total, NULL, 0);
+   if (payload != stack_payload)
+      free(payload);
+   return ret;
 }
 
 int
@@ -515,16 +523,22 @@ pvg_platform_wait(struct pvg_platform *p, uint64_t stamp, int64_t timeout_ns)
 int
 pvg_platform_sync(struct pvg_platform *p, const uint32_t *ids, uint32_t count)
 {
-   if (count == 0 || count > 256)
+   if (count == 0 || count > 7168)
       return -EINVAL;
-   uint8_t payload[sizeof(struct ruxnpvg_sync) + 256 * sizeof(ULONG)];
+   uint8_t stack_payload[sizeof(struct ruxnpvg_sync) + 256 * sizeof(ULONG)];
+   size_t total = sizeof(struct ruxnpvg_sync) + count * sizeof(ULONG);
+   uint8_t *payload = total <= sizeof(stack_payload) ? stack_payload : malloc(total);
+   if (!payload)
+      return -ENOMEM;
    struct ruxnpvg_sync hdr = {.count = count};
    memcpy(payload, &hdr, sizeof(hdr));
    ULONG *id_out = (ULONG *)(payload + sizeof(hdr));
    for (uint32_t i = 0; i < count; i++)
       id_out[i] = ids[i];
-   return pvg_control(p, RUXNPVG_IOCTL_SYNC, payload,
-                      (DWORD)(sizeof(hdr) + count * sizeof(ULONG)), NULL, 0);
+   int ret = pvg_control(p, RUXNPVG_IOCTL_SYNC, payload, (DWORD)total, NULL, 0);
+   if (payload != stack_payload)
+      free(payload);
+   return ret;
 }
 
 int

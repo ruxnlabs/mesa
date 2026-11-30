@@ -223,15 +223,17 @@ kk_image_layout_calc_offsets(const struct kk_device *dev,
    uint32_t pot_h_px = bh_px * h_el;
    uint32_t max_blocks_w = tile_size_el.x / bw_px;
    uint32_t max_blocks_h = tile_size_el.y / bh_px;
-   do {
-      uint32_t pot_w_el = util_format_get_nblocksx(p_format, pot_w_px);
-      uint32_t pot_h_el = util_format_get_nblocksy(p_format, pot_h_px);
-      if (pot_w_el < max_blocks_w || pot_h_el < max_blocks_h)
-         break;
-      pot_w_px = u_minify(pot_w_px, 1);
-      pot_h_px = u_minify(pot_h_px, 1);
-      pot_level++;
-   } while (1);
+   if (tile_size_el.x >= bw_px && tile_size_el.y >= bh_px) {
+      do {
+         uint32_t pot_w_el = util_format_get_nblocksx(p_format, pot_w_px);
+         uint32_t pot_h_el = util_format_get_nblocksy(p_format, pot_h_px);
+         if (pot_w_el < max_blocks_w || pot_h_el < max_blocks_h)
+            break;
+         pot_w_px = u_minify(pot_w_px, 1);
+         pot_h_px = u_minify(pot_h_px, 1);
+         pot_level++;
+      } while (1);
+   }
 
    for (uint8_t level = 0; level < layout->levels; ++level) {
       calc_layout.width_px = u_minify(layout->width_px, level);

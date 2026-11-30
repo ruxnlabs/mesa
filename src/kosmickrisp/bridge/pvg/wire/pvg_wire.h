@@ -135,6 +135,19 @@ size_t pvg_wire_texture(void *out, size_t size, uint32_t number, const struct pv
                         uint32_t page, uint32_t bytes_per_pixel);
 
 /*
+ * A texture of a compressed format: the levels word's bit 15, a block of
+ * `block_width` x `block_height` pixels of `block_bytes`, rows of blocks,
+ * each level's size in pixels. Its content is
+ * pvg_wire_compressed_texture_bytes long.
+ */
+size_t pvg_wire_compressed_texture(void *out, size_t size, uint32_t number, const struct pvg_wire_texture *texture,
+                                   uint32_t page, uint32_t block_width, uint32_t block_height, uint32_t block_bytes);
+uint64_t pvg_wire_compressed_texture_bytes(const struct pvg_wire_texture *texture, uint32_t block_width,
+                                           uint32_t block_height, uint32_t block_bytes);
+uint64_t pvg_wire_compressed_texture_slice_bytes(const struct pvg_wire_texture *texture, uint32_t block_width,
+                                                 uint32_t block_height, uint32_t block_bytes);
+
+/*
  * A view of another texture with a pixel format of its own, kind 8
  * (PVG_WIRE_KIND_TEXTURE_VIEW). It is no resource: it stays out of command
  * 67's list, and its base texture is listed.
