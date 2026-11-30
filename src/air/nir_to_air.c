@@ -227,6 +227,9 @@ struct air_ctx {
 
    /* Memory a thread group shares: one array of bytes, or NULL. */
    struct air_global *shared;
+   /* The shader's constant data, as one array of words in the constant
+    * address space, made when first read: or NULL. */
+   struct air_global *constant_data;
    /* Memory of the function's own, each an alloca in the entry block, made
     * when first needed: NIR's scratch as one array of bytes, and the word a
     * comparing exchange takes its expected value in. */
@@ -1816,6 +1819,62 @@ shared_pointer(struct air_ctx *ctx, nir_src offset, unsigned base)
    return gep_bytes(ctx, &ctx->shared->value, at);
 }
 
+/* A place in the shader's constant data: a byte offset and a base.
+ *
+ * The data is one array of 32-bit words with its values, internal and in
+ * the constant address space, and a read goes through its address as one of
+ * bytes. That is what Apple's public compiler writes for the source
+ * KosmicKrisp's nir_to_msl makes of the same NIR,
+ *
+ *   constant uint constant_data[N] = {...};
+ *   *(constant T *)((constant uchar *)constant_data + base + offset)
+ *
+ * which is `@constant_data = internal unnamed_addr addrspace(2) constant
+ * [N x i32] [...], align 4`, a getelementptr of i8 on the array's address
+ * cast to a pointer to i8, and a load of T through another cast.
+ *
+ * An offset past the last place a value of that size has is read as the
+ * last place: a shader's wrong index gets a value of the table's and not
+ * what lies behind it. */
+static struct air_value *
+constant_pointer(struct air_ctx *ctx, nir_src offset, unsigned base,
+                 unsigned bytes)
+{
+   unsigned size = ctx->nir->constant_data_size;
+   unsigned words = DIV_ROUND_UP(size, 4);
+   if (base + bytes > words * 4) {
+      fail(ctx, "constant data read past its end");
+      return air_const_undef(pointer_type(ctx, AIR_AS_CONSTANT));
+   }
+   if (!ctx->constant_data) {
+      const uint8_t *data = ctx->nir->constant_data;
+      struct air_type *type = air_type_array(ctx->m, ctx->i32, words);
+      struct air_value **elements =
+         ralloc_array(ctx->m, struct air_value *, words);
+      for (unsigned i = 0; i < words; i++) {
+         uint32_t word = 0;
+         memcpy(&word, data + i * 4, MIN2(4, size - i * 4));
+         elements[i] = air_const_int(ctx->i32, word);
+      }
+      ctx->constant_data =
+         air_add_global(ctx->m, "constant_data", type, AIR_AS_CONSTANT);
+      ctx->constant_data->initializer =
+         air_const_aggregate(type, elements, words);
+      ctx->constant_data->constant = true;
+      ctx->constant_data->linkage = AIR_LINKAGE_INTERNAL;
+      ctx->constant_data->unnamed_addr = true;
+      ctx->constant_data->align = 4;
+   }
+   struct air_value *at = to_int(ctx, get_src(ctx, offset));
+   struct air_value *last = const_i32(ctx, words * 4 - base - bytes);
+   at = air_build_select(&ctx->b,
+                         air_build_icmp(&ctx->b, AIR_ICMP_ULT, at, last), at,
+                         last);
+   if (base)
+      at = build_binop(ctx, AIR_OP_ADD, at, const_i32(ctx, base));
+   return gep_bytes(ctx, &ctx->constant_data->value, at);
+}
+
 /*
  * Subgroups, as Apple's public compiler writes Metal's SIMD-group functions
  * (tools/pvg-shader/probes/a3.metal):
@@ -2507,6 +2566,15 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
                         shared_pointer(ctx, intr->src[0],
                                        nir_intrinsic_base(intr)),
                         nir_intrinsic_align(intr));
+      break;
+   case nir_intrinsic_load_constant:
+      *def = load_value(
+         ctx, &intr->def,
+         constant_pointer(ctx, intr->src[0], nir_intrinsic_base(intr),
+                          intr->def.num_components *
+                             (intr->def.bit_size == 1 ? 4
+                                                      : intr->def.bit_size / 8)),
+         nir_intrinsic_align(intr));
       break;
    case nir_intrinsic_store_shared:
       emit_store_ssbo(ctx, intr);
