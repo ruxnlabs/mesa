@@ -768,6 +768,11 @@ texture_destroy(struct pvg_object *object)
          pvg_move(texture->dev, views_whole, -1);
       if (texture->spared_view)
          pvg_move(texture->dev, views_spared, -1);
+      if (texture->late) {
+         /* Never read: it took no number, and has none to give back. */
+         pvg_move(texture->dev, views_late_waiting, -1);
+         pvg_count(texture->dev, views_late_never, 1);
+      }
       if (texture->id != texture->parent->id)
          pvg_device_destroy_object(texture->dev, texture->id);
       mtl_release(texture->parent);
@@ -1083,16 +1088,6 @@ mtl_resource_set_label(mtl_resource *resource, const char *label)
 {
 }
 
-uint64_t
-mtl_texture_get_gpu_resource_id(mtl_texture *texture)
-{
-   struct pvg_texture *t = texture;
-   /* No texture, when no object number was left for it. */
-   if (t == NULL)
-      return 0;
-   return t->resource_id;
-}
-
 uint32_t
 mtl_texture_first_mipmap_in_tail(mtl_texture *texture)
 {
@@ -1140,6 +1135,96 @@ view_type(VkImageViewType type)
    default:
       return MTL_TEXTURE_TYPE_2D;
    }
+}
+
+/* Makes the object of a view: of kind 8, from the view's shape. 0, or
+ * -EOPNOTSUPP for a view that is its texture whole on a kernel driver with
+ * no kind 8, which is the texture then; any other errno when it has no
+ * object. */
+static int
+view_object(struct pvg_texture *view)
+{
+   struct pvg_texture *base = view->parent;
+   struct pvg_device *dev = view->dev;
+   const struct pvg_view_shape *shape = &view->shape;
+   uint8_t operation[64];
+   size_t length;
+   uint32_t id = pvg_device_new_id(dev, PVG_ID_VIEW);
+   if (id == 0)
+      return -ENOSPC;
+   if (shape->plain) {
+      length = pvg_wire_texture_view(operation, sizeof(operation), id,
+                                     base->id, shape->format);
+   } else {
+      length = pvg_wire_texture_view_range(
+         operation, sizeof(operation), id, base->id, shape->format,
+         shape->type, shape->base_level, shape->levels, shape->base_layer,
+         shape->layers, shape->identity ? NULL : shape->channels);
+   }
+   if (length == 0) {
+      pvg_device_free_id(dev, id);
+      return -EINVAL;
+   }
+   struct drm_pvg_object_create create = {
+      .id = id,
+      .kind = PVG_OBJECT_TEXTURE_VIEW,
+      .data = (uintptr_t)operation,
+      .data_size = length,
+   };
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
+   if (ret) {
+      pvg_device_free_id(dev, id);
+      view->id = base->id;
+      if (shape->whole) {
+         /* Version 1 has no kind 8: a view that is its texture whole is
+          * the texture. */
+         return -EOPNOTSUPP;
+      }
+      pvg_fault(dev, PVG_E_view_refused, PVG_NUMS(-ret),
+                "a view of part of a texture needs object kind 8, which "
+                "the kernel driver refused: %s", strerror(-ret));
+      return ret == -EOPNOTSUPP ? -EINVAL : ret;
+   }
+   if (shape->plain && shape->format == base->desc.format && !base->surface) {
+      view->whole_view = true;
+      pvg_move(dev, views_whole, 1);
+   }
+   view->desc.format = shape->format;
+   view->desc.type = shape->type;
+   view->desc.levels = shape->levels;
+   /* A view is no resource: its base is listed, and the view named. */
+   uint64_t words[2] = {0};
+   uint64_t resource_id = view->resource_id;
+   if (pvg_device_place(dev, &base->id, 1, NULL, 0, &id, 1, words) == 0)
+      resource_id = words[1];
+   /* The number last: who reads the view while it is made late on another
+    * thread waits for it (pvg_view_need). */
+   view->resource_id = resource_id;
+   if (!shape->whole)
+      view->render_id = id;
+   view->id = id;
+   if (base->surface) {
+      pvg_log("view %u of surface texture %u, %s, format %u: resource id "
+              "%#llx\n",
+              view->id, base->id,
+              shape->plain ? "operation 7"
+                           : shape->identity ? "a range" : "swizzled",
+              shape->format, (unsigned long long)view->resource_id);
+      /* Without it no segment names the view, and its shader reads
+       * nothing; the view is the view's own to destroy then. */
+      struct pvg_surface_view *named = pvg_object_new(
+         sizeof(*named), PVG_TYPE_SURFACE_VIEW, surface_view_destroy);
+      if (named) {
+         named->dev = dev;
+         named->id = view->id;
+         named->texture = mtl_retain(base);
+         view->surface_view = named;
+         simple_mtx_lock(&dev->lock);
+         util_dynarray_append(&dev->surface_views, named);
+         simple_mtx_unlock(&dev->lock);
+      }
+   }
+   return 0;
 }
 
 mtl_texture *
@@ -1260,87 +1345,100 @@ mtl_new_texture_view_with(mtl_texture *texture,
     * client's buffer, and a compositor's own screen, which it reads back to
     * blur what lies behind a panel. Zink makes one with alpha one for a
     * buffer in XRGB. */
-   uint8_t operation[64];
-   uint8_t channels[4];
-   size_t length;
-   view->id = pvg_device_new_id(dev, PVG_ID_VIEW);
-   if (view->id == 0)
-      goto fail;
-   if (plain) {
-      length = pvg_wire_texture_view(operation, sizeof(operation), view->id,
-                                     base->id, format);
-   } else {
-      for (unsigned i = 0; i < 4; i++)
-         channels[i] = mtl_swizzle(layout->swizzle.channels[i]);
-      length = pvg_wire_texture_view_range(
-         operation, sizeof(operation), view->id, base->id, format,
-         type, layout->base_level, layout->num_levels,
-         layout->base_array_layer, layout->array_len,
-         identity ? NULL : channels);
-   }
-   if (length == 0)
-      goto fail_id;
-   struct drm_pvg_object_create create = {
-      .id = view->id,
-      .kind = PVG_OBJECT_TEXTURE_VIEW,
-      .data = (uintptr_t)operation,
-      .data_size = length,
+   view->shape = (struct pvg_view_shape){
+      .format = format,
+      .type = type,
+      .base_level = layout->base_level,
+      .levels = layout->num_levels,
+      .base_layer = layout->base_array_layer,
+      .layers = layout->array_len,
+      .plain = plain,
+      .whole = whole,
+      .identity = identity,
    };
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
-   if (ret) {
-      pvg_device_free_id(dev, view->id);
-      view->id = base->id;
-      if (whole) {
-         /* Version 1 has no kind 8: a view that is its texture whole is
-          * the texture. */
-         return view;
-      }
-      pvg_fault(dev, PVG_E_view_refused, PVG_NUMS(-ret),
-                "a view of part of a texture needs object kind 8, which "
-                "the kernel driver refused: %s", strerror(-ret));
-      goto fail;
-   }
-   if (!whole)
-      view->render_id = view->id;
-   if (plain && format == base->desc.format && !base->surface) {
-      view->whole_view = true;
-      pvg_move(dev, views_whole, 1);
-   }
-   view->desc.format = format;
-   view->desc.type = type;
-   view->desc.levels = layout->num_levels;
-   /* A view is no resource: its base is listed, and the view named. */
-   uint64_t words[2] = {0};
-   if (pvg_device_place(dev, &base->id, 1, NULL, 0, &view->id, 1, words) == 0)
-      view->resource_id = words[1];
-   if (base->surface) {
-      pvg_log("view %u of surface texture %u, %s, format %u: resource id "
-              "%#llx\n",
-              view->id, base->id,
-              plain ? "operation 7" : identity ? "a range" : "swizzled", format,
-              (unsigned long long)view->resource_id);
-      /* Without it no segment names the view, and its shader reads
-       * nothing; the view is the view's own to destroy then. */
-      struct pvg_surface_view *named = pvg_object_new(
-         sizeof(*named), PVG_TYPE_SURFACE_VIEW, surface_view_destroy);
-      if (named) {
-         named->dev = dev;
-         named->id = view->id;
-         named->texture = mtl_retain(base);
-         view->surface_view = named;
-         simple_mtx_lock(&dev->lock);
-         util_dynarray_append(&dev->surface_views, named);
-         simple_mtx_unlock(&dev->lock);
-      }
-   }
-   return view;
+   for (unsigned i = 0; i < 4; i++)
+      view->shape.channels[i] = mtl_swizzle(layout->swizzle.channels[i]);
 
-fail_id:
-   pvg_device_free_id(dev, view->id);
-fail:
+   /* A view takes its number when it is first needed: when its resource id
+    * is asked for, which is when a descriptor is written with it
+    * (mtl_texture_get_gpu_resource_id), or when a pass or a blit is handed
+    * it (pvg_view_need). A game makes an sRGB and a linear view of each of
+    * some thousand textures and reads most through one; and KosmicKrisp
+    * makes a second view, to draw into, for each view in another format of
+    * an image that can be copied into (kk_image.c gives such an image the
+    * usage of an attachment), which no pass ever names for a texture a
+    * game only reads. Each object is one of the task's numbers. Until then
+    * the view holds what its object is made from, and stands by its
+    * texture's number, which is what a set's reach and a submit's list go
+    * by in any case (mtl_reach_texture, resource_of). Not over a surface,
+    * whose views every render segment names. KK_PVG_VIEW_LATE=0: each view
+    * has its object when it is made, as before. */
+   if (dev->view_late_on && !base->surface) {
+      view->id = base->id;
+      view->render_id = base->id;
+      view->desc.format = format;
+      view->desc.type = type;
+      view->desc.levels = layout->num_levels;
+      view->late = 1;
+      pvg_count(dev, views_late, 1);
+      pvg_move(dev, views_late_waiting, 1);
+      return view;
+   }
+   int ret = view_object(view);
+   if (ret == 0 || ret == -EOPNOTSUPP)
+      return view;
    mtl_release(view->parent);
    free(view);
    return NULL;
+}
+
+/* A view that waited gets its object: at the first descriptor written with
+ * it, on whichever thread writes it, or when a pass or a blit is handed it.
+ * One at a time: the object's making is a submit of the bridge's own. A
+ * view that gets no number stays as it is and is tried again when next
+ * asked for; false then. */
+bool
+pvg_view_need(struct pvg_texture *view)
+{
+   if (view == NULL || !p_atomic_read(&view->late))
+      return true;
+   struct pvg_device *dev = view->dev;
+   bool made = true;
+   simple_mtx_lock(&dev->view_lock);
+   if (view->late) {
+      int ret = view_object(view);
+      made = ret == 0 || ret == -EOPNOTSUPP;
+      if (made) {
+         pvg_count(dev, views_late_numbered, 1);
+         pvg_move(dev, views_late_waiting, -1);
+         p_atomic_set(&view->late, 0);
+      }
+   }
+   simple_mtx_unlock(&dev->view_lock);
+   return made;
+}
+
+uint64_t
+mtl_texture_get_gpu_resource_id(mtl_texture *texture)
+{
+   struct pvg_texture *t = texture;
+   /* No texture, when no object number was left for it. */
+   if (t == NULL)
+      return 0;
+   if (!pvg_view_need(t)) {
+      /* A view with no number: in another format only, it reads as its
+       * texture, which is a picture with the wrong curve; any other reads
+       * as no texture does. */
+      uint64_t instead = t->shape.plain ? t->parent->resource_id : 0;
+      pvg_fault(t->dev, PVG_E_view_no_number,
+                PVG_NUMS(t->parent->id, t->shape.format, t->shape.type,
+                         instead != 0),
+                "a view of texture %u in format %u got no object number "
+                "when it was first read",
+                t->parent->id, t->shape.format);
+      return instead;
+   }
+   return t->resource_id;
 }
 
 void

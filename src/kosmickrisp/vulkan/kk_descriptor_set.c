@@ -17,6 +17,8 @@
 #include "kk_physical_device.h"
 #include "kk_sampler.h"
 
+#include "kosmickrisp/bridge/mtl_bridge.h"
+
 #include "util/format/u_format.h"
 #include "util/half_float.h"
 
@@ -53,6 +55,21 @@ write_desc(struct kk_descriptor_set *set, uint32_t binding, uint32_t elem,
    memcpy(dst, desc_data, desc_size);
 }
 
+/* A view's resource id for a descriptor. With the pvg bridge the bridge is
+ * asked each time: a view there has its object, and so its resource id,
+ * only from the first time it is read (bridge/pvg/mtl_heap.c), and a view
+ * that got no object number reads as nothing. */
+static uint64_t
+view_resource_id(mtl_texture *handle, uint64_t kept)
+{
+#if KK_PVG
+   return mtl_texture_get_gpu_resource_id(handle);
+#else
+   assert(kept);
+   return kept;
+#endif
+}
+
 static void
 get_sampled_image_view_desc(VkDescriptorType descriptor_type,
                             const VkDescriptorImageInfo *const info, void *dst,
@@ -68,13 +85,13 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
       plane_count = view->plane_count;
       for (uint8_t plane = 0; plane < plane_count; plane++) {
          if (is_input_attachment) {
-            assert(view->planes[plane].input_gpu_resource_id);
             desc[plane].image_gpu_resource_id =
-               view->planes[plane].input_gpu_resource_id;
+               view_resource_id(view->planes[plane].mtl_handle_input,
+                                view->planes[plane].input_gpu_resource_id);
          } else {
-            assert(view->planes[plane].sampled_gpu_resource_id);
             desc[plane].image_gpu_resource_id =
-               view->planes[plane].sampled_gpu_resource_id;
+               view_resource_id(view->planes[plane].mtl_handle_sampled,
+                                view->planes[plane].sampled_gpu_resource_id);
          }
 
          float min_lod = MAX2(view->vk.min_lod - view->vk.base_mip_level, 0.0);
@@ -179,8 +196,9 @@ get_storage_image_view_desc(
       assert(view->plane_count == 1);
       uint8_t plane = 0;
 
-      assert(view->planes[plane].storage_gpu_resource_id);
-      desc.image_gpu_resource_id = view->planes[plane].storage_gpu_resource_id;
+      desc.image_gpu_resource_id =
+         view_resource_id(view->planes[plane].mtl_handle_storage,
+                          view->planes[plane].storage_gpu_resource_id);
    }
 
    assert(sizeof(desc) <= dst_size);

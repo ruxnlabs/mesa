@@ -1177,6 +1177,8 @@ mtl_copy_from_buffer_to_buffer(mtl_compute_encoder *encoder,
 static uint32_t
 base_id(struct pvg_texture *texture)
 {
+   /* A view that waited for its number has it before a blit names it. */
+   pvg_view_need(texture);
    return texture->render_id;
 }
 
@@ -1387,6 +1389,23 @@ mtl_new_render_command_encoder_with_descriptor(
    for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
       mtl_retain(r->pass.attachments[i].texture);
       mtl_retain(r->pass.attachments[i].resolve);
+      /* A view that waited for its number and got none when the pass was
+       * handed it (mtl_render_state.c), nor now: the pass can't draw into
+       * its texture in the view's place, so the command buffer is not
+       * sent. */
+      struct pvg_texture *both[2] = {r->pass.attachments[i].texture,
+                                     r->pass.attachments[i].resolve};
+      for (unsigned t = 0; t < 2; t++) {
+         if (pvg_view_need(both[t]))
+            continue;
+         pvg_fault(r->e.cmd->dev, PVG_E_view_no_number,
+                   PVG_NUMS(both[t]->parent->id, both[t]->shape.format,
+                            both[t]->shape.type, 2),
+                   "a view of texture %u in format %u got no object number "
+                   "when a pass first drew into it",
+                   both[t]->parent->id, both[t]->shape.format);
+         r->e.cmd->failed = true;
+      }
    }
    mtl_retain(r->pass.visibility);
    util_dynarray_init(&r->ops, NULL);

@@ -563,7 +563,8 @@ say_stats(struct pvg_device *dev)
            "kk-pvg: stats: commands: pool %s, most %llu bytes of buffer "
            "objects for commands at once, now %llu with %llu of them in the "
            "pool, %llu bytes mapped to write in; whole views: %s, now %u "
-           "by their texture's number and %u with their own\n",
+           "by their texture's number and %u with their own; late views: "
+           "%s, %llu made, %llu numbered, %llu let go with none, %u wait\n",
            dev->command_pool_on ? "on" : "off",
            (unsigned long long)pvg_read(dev, command_bytes_most),
            (unsigned long long)pvg_read(dev, command_bytes),
@@ -571,7 +572,12 @@ say_stats(struct pvg_device *dev)
            (unsigned long long)pvg_read(dev, command_memory),
            dev->view_whole_on ? "on" : "off",
            (unsigned)pvg_read(dev, views_spared),
-           (unsigned)pvg_read(dev, views_whole));
+           (unsigned)pvg_read(dev, views_whole),
+           dev->view_late_on ? "on" : "off",
+           (unsigned long long)pvg_read(dev, views_late),
+           (unsigned long long)pvg_read(dev, views_late_numbered),
+           (unsigned long long)pvg_read(dev, views_late_never),
+           (unsigned)pvg_read(dev, views_late_waiting));
 }
 
 /* The shaders' line. A shader here is one of Vulkan's, a stage of a
@@ -708,6 +714,7 @@ device_destroy(struct pvg_object *object)
       close(dev->fence_in);
    simple_mtx_destroy(&dev->slab_lock);
    simple_mtx_destroy(&dev->submit_lock);
+   simple_mtx_destroy(&dev->view_lock);
    simple_mtx_destroy(&dev->command_pool_lock);
    simple_mtx_destroy(&dev->lock);
    /* Closing the file deletes the task and all it held. */
@@ -739,6 +746,7 @@ mtl_device_create(void)
    dev->fence_in = -1;
    simple_mtx_init(&dev->lock, mtx_plain);
    simple_mtx_init(&dev->submit_lock, mtx_plain);
+   simple_mtx_init(&dev->view_lock, mtx_plain);
    simple_mtx_init(&dev->command_pool_lock, mtx_plain);
    util_dynarray_init(&dev->command_pool, NULL);
    simple_mtx_init(&dev->slab_lock, mtx_plain);
@@ -795,6 +803,9 @@ mtl_device_create(void)
    dev->command_pool_on = !(command_pool && strcmp(command_pool, "0") == 0);
    const char *view_whole = getenv("KK_PVG_VIEW_WHOLE");
    dev->view_whole_on = !(view_whole && strcmp(view_whole, "0") == 0);
+   /* KK_PVG_VIEW_LATE=0: a view has its object when it is made. */
+   const char *view_late = getenv("KK_PVG_VIEW_LATE");
+   dev->view_late_on = !(view_late && strcmp(view_late, "0") == 0);
    const char *bc = getenv("KK_PVG_BC");
    dev->bc_on = !(bc && strcmp(bc, "0") == 0);
    /* KK_PVG_BC3D=0: no BC texture in 3D, as before. */

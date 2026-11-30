@@ -69,6 +69,10 @@ struct pvg_device;
    X(texture_bytes_most, most, bytes, "the most such bytes at once")           \
    X(views_whole, gauge, -, "views with a number that are their 2D texture whole")\
    X(views_spared, gauge, -, "such views that stand by their texture's number")\
+   X(views_late, count, -, "views made that take a number when first needed")  \
+   X(views_late_numbered, count, -, "of them, needed and given their number")  \
+   X(views_late_never, count, -, "of them, let go and never given a number")   \
+   X(views_late_waiting, gauge, -, "views there are that have no number yet")  \
    X(surface_textures, gauge, -, "textures over surfaces")                     \
    X(slabs_made, count, -, "slabs made")                                       \
    X(slabs, gauge, -, "slabs there are")                                       \
@@ -277,6 +281,10 @@ enum pvg_scope_ring_id {
      "reading a texture from the host is not written yet")                     \
    X(78, texture_write, E, FAULTS,                                             \
      "writing a texture from the host is not written yet")                     \
+   X(79, view_no_number, E, FAULTS,                                            \
+     "a view of texture {0} in format {1}, type {2}, got no object number "    \
+     "when it was first needed ({3}: 0 it reads as no texture, 1 as its "      \
+     "texture, 2 its pass is not sent)")                                       \
    /* Shaders, pipelines' descriptors and samplers. */                         \
    X(80, shading_language, E, FAULTS,                                          \
      "Metal's shading language is not compiled in the guest")                  \

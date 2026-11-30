@@ -81,6 +81,8 @@ mtl_render_pass_attachment_descriptor_set_texture(
    mtl_render_pass_attachment_descriptor *descriptor, mtl_texture *texture)
 {
    struct pvg_pass_attachment *a = descriptor;
+   /* A view that waited for its number has it before a pass names it. */
+   pvg_view_need(texture);
    mtl_release(a->texture);
    a->texture = mtl_retain(texture);
 }
@@ -161,6 +163,7 @@ mtl_render_pass_attachment_descriptor_set_resolve_texture(
    mtl_texture *resolve_texture)
 {
    struct pvg_pass_attachment *a = descriptor;
+   pvg_view_need(resolve_texture);
    mtl_release(a->resolve);
    a->resolve = mtl_retain(resolve_texture);
 }

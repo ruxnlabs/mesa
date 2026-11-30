@@ -176,6 +176,13 @@ struct pvg_device {
    /* A view that is its 2D texture whole stands by the texture's number
     * (mtl_heap.c); KK_PVG_VIEW_WHOLE=0 gives it an object of its own. */
    bool view_whole_on;
+   /* A view takes its object number when it is first needed, by a
+    * descriptor, a pass or a blit (mtl_heap.c); KK_PVG_VIEW_LATE=0 gives it
+    * one when it is made. The
+    * lock is held while such a view gets its object; `lock` and
+    * `submit_lock` are taken inside it. */
+   bool view_late_on;
+   simple_mtx_t view_lock;
    /* Small heaps are pieces of slabs (mtl_heap.c); KK_PVG_SLAB=0 gives each
     * a buffer object and an object number of its own, as before. */
    bool slabs_on;
@@ -278,6 +285,16 @@ struct pvg_buffer {
    uint64_t offset, length;
 };
 
+/* What a view's object of kind 8 is made from. */
+struct pvg_view_shape {
+   uint32_t format, type;
+   uint32_t base_level, levels, base_layer, layers;
+   uint8_t channels[4];
+   bool plain;    /* operation 7: all of a 2D texture, in a format */
+   bool whole;    /* all of its texture in the texture's format */
+   bool identity; /* no swizzle */
+};
+
 struct pvg_texture {
    struct pvg_object base;
    struct pvg_device *dev;
@@ -314,7 +331,17 @@ struct pvg_texture {
    /* Such a view that took no object: it has its texture's number and
     * resource id, counted as views_spared. */
    bool spared_view;
+   /* A view that has no object yet, and what it will be made from: it
+    * stands by its texture's number until pvg_view_need has made it. Not
+    * zero while it waits; read with p_atomic_read outside the device's
+    * view_lock. */
+   int late;
+   struct pvg_view_shape shape;
 };
+
+/* Before a view's own number or resource id is read: makes its object if
+ * it waited (mtl_heap.c). False when it got none. */
+bool pvg_view_need(struct pvg_texture *view);
 
 /* The object of a view of kind 8 over a surface's texture. Every render
  * segment names every such view of the device, so a segment may wait to run
