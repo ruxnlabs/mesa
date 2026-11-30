@@ -387,7 +387,13 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
     * buffer's own when it runs them: they are written again only once the
     * last submit of them is done. So are its draws' arguments, and what it
     * holds is let go below. */
-   pvg_device_wait(cmd->dev, cmd->last_stamp);
+   int waited = pvg_device_wait(cmd->dev, cmd->last_stamp);
+   /* A wait that failed is not a submit that ended. The queue's thread
+    * meets the same number and takes the device for lost; said here too,
+    * since this thread goes on to write. */
+   if (waited)
+      pvg_scope_event(cmd->dev, PVG_E_wait_failed,
+                      PVG_NUMS(cmd->last_stamp, -waited));
    give_back(cmd, false);
    /* No memory until a segment asks for room, which gives the first chunk. */
    cmd->chunk = 0;
@@ -807,7 +813,10 @@ complete(struct pvg_queue *queue, struct pvg_pending *p)
    uint64_t at = p->cause_stamp;
    bool ended = true;
    util_dynarray_foreach(&p->stamps, uint64_t, stamp) {
-      int ret = pvg_device_wait(dev, *stamp);
+      /* The submit's own result: another thread's wait for this number or
+       * a later one may have come back first, and a refusal is not to be
+       * lost with it. */
+      int ret = pvg_device_wait_result(dev, *stamp);
       pvg_log("submit %llu done: %d\n", (unsigned long long)*stamp, ret);
       if (ret && ret != -EIO)
          ended = false;
@@ -1217,7 +1226,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          if (s < segment_count || c + 1 < count) {
             /* More follows that may read the times on the GPU: they are
              * written first, here. */
-            ret = pvg_device_wait(dev, stamp);
+            ret = pvg_device_wait_result(dev, stamp);
             if (ret) {
                p->failed = true;
                p->message = "a submit with a timestamp failed";

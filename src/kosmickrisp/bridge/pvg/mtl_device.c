@@ -299,13 +299,13 @@ pvg_device_submit(struct pvg_device *dev,
    return ret;
 }
 
+/* The kernel driver's answer for a submit's number: 0 when it is done,
+ * -EIO when the device refused it, and it answers so for a number long done
+ * too. Whoever needs the submit's own result asks here. */
 int
-pvg_device_wait(struct pvg_device *dev, uint64_t stamp)
+pvg_device_wait_result(struct pvg_device *dev, uint64_t stamp)
 {
-   simple_mtx_lock(&dev->lock);
-   bool done = !dev->queued || stamp == 0 || stamp <= dev->done;
-   simple_mtx_unlock(&dev->lock);
-   if (done)
+   if (!dev->queued || stamp == 0)
       return 0;
 
    int ret;
@@ -336,6 +336,21 @@ pvg_device_wait(struct pvg_device *dev, uint64_t stamp)
       simple_mtx_unlock(&dev->lock);
    }
    return ret;
+}
+
+/* Waits until a submit has ended, done or refused: 0 for both once any
+ * wait has come back for its number or a later one, with nothing asked. For
+ * whoever only needs the host to have let go of the submit's memory; the
+ * submit's own result is pvg_device_wait_result()'s. */
+int
+pvg_device_wait(struct pvg_device *dev, uint64_t stamp)
+{
+   simple_mtx_lock(&dev->lock);
+   bool done = !dev->queued || stamp == 0 || stamp <= dev->done;
+   simple_mtx_unlock(&dev->lock);
+   if (done)
+      return 0;
+   return pvg_device_wait_result(dev, stamp);
 }
 
 int
