@@ -74,6 +74,21 @@ heap_destroy(struct pvg_object *object)
       return;
    }
 
+   if (heap->pageless) {
+      pvg_move(dev, pageless_bytes, -(int64_t)heap->size);
+      return;
+   }
+
+   if (heap->zeroes) {
+      /* The kernel keeps the pages until the last texture over them is
+       * destroyed. */
+      pvg_stats_bo(dev, -(int64_t)heap->size);
+      pvg_move(dev, zero_bytes, -(int64_t)heap->size);
+      struct drm_gem_close close_bo = {.handle = heap->handle};
+      pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+      return;
+   }
+
    if (heap->surface) {
       if (heap->cpu)
          munmap(heap->cpu, heap->size);
@@ -270,6 +285,94 @@ mtl_new_heap_alone(mtl_device *device, uint64_t size,
    if (heap)
       pvg_count(dev, heaps_asked, 1);
    return heap;
+}
+
+/*
+ * A heap without pages, KK_PVG_TEXTURE_PAGES=1. A texture of kind 2 names
+ * guest memory, which the host loads it from at its first use and never
+ * reads again: from then on its content is the host's, written by blits and
+ * passes and read by them, and the guest's pages under it are zeroes held
+ * for nothing (the bridge never sends command 53, which would write them).
+ * A game's textures were held twice so, and the guest swapped.
+ *
+ * Such a heap is a size and nothing else. Every texture made in it lies
+ * over the same buffer object of zeroes (zeroes_for), whatever its offset
+ * in the heap: many textures over the same guest pages each keep their own
+ * content, and pages written later change none (held against the device
+ * with captures/pvg-cs2/pages/pagetest.c of the project that has the wire).
+ * Nothing but a texture of kind 2 can be made in it: no buffer, no texture
+ * over a buffer, no dma-buf, no address.
+ */
+mtl_heap *
+mtl_new_heap_pageless(mtl_device *device, uint64_t size)
+{
+   struct pvg_device *dev = device;
+   if (!dev->texture_pages_on)
+      return NULL;
+   struct pvg_heap *heap = pvg_object_new(sizeof(*heap), PVG_TYPE_HEAP, NULL);
+   if (heap == NULL)
+      return NULL;
+   heap->dev = dev;
+   heap->size = align64(MAX2(size, 1), PVG_WIRE_PAGE);
+   heap->pageless = true;
+   heap->base.destroy = heap_destroy;
+   pvg_move(dev, pageless_bytes, heap->size);
+   pvg_most(dev, pageless_bytes_most, pvg_read(dev, pageless_bytes));
+   pvg_log("heap without pages: %llu bytes\n", (unsigned long long)heap->size);
+   return heap;
+}
+
+/* The least the zeroes are, and they double from there: with it the buffer
+ * objects of zeroes a device ever holds at once stay under twice its
+ * largest texture, plus this. */
+#define PVG_ZEROES_LEAST (1ull * 1024 * 1024)
+
+/*
+ * The buffer object of zeroes a texture of `bytes` in a heap without pages
+ * lies over, kept for the caller: the device's, or a larger one that takes
+ * its place. It has no object of kind 1 and no mapping: the kernel driver
+ * hands out pages of zeroes, and no one here can write them.
+ */
+static struct pvg_heap *
+zeroes_for(struct pvg_device *dev, uint64_t bytes)
+{
+   struct pvg_heap *zeroes, *old = NULL;
+
+   simple_mtx_lock(&dev->slab_lock);
+   zeroes = dev->zeroes;
+   if (zeroes == NULL || zeroes->size < bytes) {
+      zeroes = pvg_object_new(sizeof(*zeroes), PVG_TYPE_HEAP, NULL);
+      struct drm_pvg_bo_create bo = {
+         .size = MAX2(util_next_power_of_two64(bytes), PVG_ZEROES_LEAST),
+      };
+      int ret = zeroes ? pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo)
+                       : -ENOMEM;
+      if (ret) {
+         simple_mtx_unlock(&dev->slab_lock);
+         pvg_log("zeroes of %llu bytes: %s\n", (unsigned long long)bo.size,
+                 strerror(-ret));
+         pvg_count(dev, bo_refused, 1);
+         pvg_scope_event(dev, PVG_E_bo_refused, PVG_NUMS(bo.size, -ret, 7));
+         free(zeroes);
+         return NULL;
+      }
+      zeroes->dev = dev;
+      zeroes->handle = bo.handle;
+      zeroes->size = bo.size;
+      zeroes->zeroes = true;
+      zeroes->base.destroy = heap_destroy;
+      pvg_stats_bo(dev, zeroes->size);
+      pvg_move(dev, zero_bytes, zeroes->size);
+      pvg_log("zeroes for textures without pages: %llu bytes, handle %u\n",
+              (unsigned long long)zeroes->size, zeroes->handle);
+      old = dev->zeroes;
+      dev->zeroes = zeroes;
+   }
+   mtl_retain(zeroes);
+   simple_mtx_unlock(&dev->slab_lock);
+   /* Outside the lock: its textures keep it as long as they are. */
+   mtl_release(old);
+   return zeroes;
 }
 
 mtl_heap *
@@ -469,6 +572,11 @@ int
 mtl_heap_export_dma_buf(mtl_heap *heap)
 {
    struct pvg_heap *h = heap;
+   if (h->pageless) {
+      pvg_fault(h->dev, PVG_E_pageless_use, PVG_NUMS(2, h->size),
+                "a dma-buf of memory without pages is not given");
+      return -1;
+   }
    if (h->slab) {
       /* The handle is the slab's, with other heaps' memory in it. Memory
        * that is to leave is made with mtl_new_heap_alone. */
@@ -493,8 +601,8 @@ mtl_heap_export_dma_buf(mtl_heap *heap)
 uint64_t
 pvg_heap_gpu(struct pvg_heap *heap)
 {
-   /* A surface does not lie in the task. */
-   if (heap->surface)
+   /* A surface does not lie in the task, nor does a heap without pages. */
+   if (heap->surface || heap->pageless)
       return 0;
    /* A piece lies in its slab, which is placed once for all of them. */
    if (heap->slab) {
@@ -562,6 +670,9 @@ void *
 mtl_get_contents(mtl_buffer *buffer)
 {
    struct pvg_buffer *b = buffer;
+   /* Memory without pages has no contents a program can reach. */
+   if (b->heap->cpu == NULL)
+      return NULL;
    return (uint8_t *)b->heap->cpu + b->offset;
 }
 
@@ -784,12 +895,15 @@ texture_destroy(struct pvg_object *object)
    pvg_stats_lists(texture->dev);
    if (texture->surface)
       pvg_move(texture->dev, surface_textures, -1);
+   else if (texture->zeroes)
+      pvg_move(texture->dev, texture_bytes_spared, -(int64_t)texture->bytes);
    else
       pvg_move(texture->dev, texture_bytes, -(int64_t)texture->bytes);
    simple_mtx_unlock(&texture->dev->lock);
    pvg_device_destroy_object(texture->dev, texture->id);
    if (texture->stencil)
       mtl_release(texture->stencil);
+   mtl_release(texture->zeroes);
    mtl_release(texture->heap);
 }
 
@@ -900,15 +1014,26 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
    uint64_t bytes = align64(texture_bytes(&desc, texel), PVG_WIRE_PAGE);
    if (offset % PVG_WIRE_PAGE || offset + bytes > h->size)
       return NULL;
+   /* In a heap without pages: over the zeroes, from their start. */
+   struct pvg_heap *zeroes = NULL;
+   if (h->pageless) {
+      zeroes = zeroes_for(dev, bytes);
+      if (zeroes == NULL)
+         return NULL;
+   }
 
    struct pvg_texture *texture =
       pvg_object_new(sizeof(*texture), PVG_TYPE_TEXTURE, NULL);
-   if (texture == NULL)
+   if (texture == NULL) {
+      mtl_release(zeroes);
       return NULL;
+   }
    texture->dev = dev;
    texture->desc = desc;
+   texture->zeroes = zeroes;
    texture->id = pvg_device_new_id(dev, PVG_ID_TEXTURE);
    if (texture->id == 0) {
+      mtl_release(zeroes);
       free(texture);
       return NULL;
    }
@@ -925,9 +1050,9 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
    struct drm_pvg_object_create create = {
       .id = texture->id,
       .kind = PVG_OBJECT_TEXTURE,
-      .handle = h->handle,
+      .handle = zeroes ? zeroes->handle : h->handle,
       /* In the buffer object: a piece's own offset in its slab too. */
-      .offset = h->offset + offset,
+      .offset = zeroes ? 0 : h->offset + offset,
       .size = bytes,
       .data = (uintptr_t)(description + PVG_WIRE_HEAD_TEXTURE),
       .data_size = length - PVG_WIRE_HEAD_TEXTURE,
@@ -947,8 +1072,14 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
    util_dynarray_append(&dev->textures, texture);
    dev->textures_made++;
    pvg_stats_lists(dev);
-   pvg_move(dev, texture_bytes, bytes);
-   pvg_most(dev, texture_bytes_most, pvg_read(dev, texture_bytes));
+   if (zeroes) {
+      pvg_move(dev, texture_bytes_spared, bytes);
+      pvg_most(dev, texture_bytes_spared_most,
+               pvg_read(dev, texture_bytes_spared));
+   } else {
+      pvg_move(dev, texture_bytes, bytes);
+      pvg_most(dev, texture_bytes_most, pvg_read(dev, texture_bytes));
+   }
    simple_mtx_unlock(&dev->lock);
 
    uint64_t word = 0;
@@ -961,6 +1092,7 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
 
 fail:
    pvg_device_free_id(dev, texture->id);
+   mtl_release(zeroes);
    free(texture);
    return NULL;
 }
@@ -1014,6 +1146,12 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
    struct pvg_buffer *b = buffer;
    struct pvg_heap *h = b->heap;
    struct pvg_device *dev = h->dev;
+   if (h->pageless) {
+      pvg_fault(dev, PVG_E_pageless_use, PVG_NUMS(1, h->size),
+                "a texture over a buffer in memory without pages is not "
+                "made");
+      return NULL;
+   }
    if (h->id == 0 ||
        (layout->type != MTL_TEXTURE_TYPE_2D &&
         layout->type != MTL_TEXTURE_TYPE_TEXTURE_BUFFER) ||
@@ -1285,6 +1423,7 @@ mtl_new_texture_view_with(mtl_texture *texture,
    view->base.destroy = texture_destroy;
    view->parent = mtl_retain(base);
    view->heap = NULL;
+   view->zeroes = NULL;
    view->bytes = 0;
    view->whole_view = false;
    view->spared_view = false;

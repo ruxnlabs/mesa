@@ -197,6 +197,15 @@ struct pvg_device {
    /* Multisample textures and pipelines of two samples are made and two is
     * told as a sample count (KK_PVG_MSAA2=0: one and four only). */
    bool msaa2_on;
+   /* KK_PVG_TEXTURE_PAGES=1: a heap may be made without pages
+    * (mtl_new_heap_pageless), for textures only, each of which lies over
+    * `zeroes`. Off unless set. */
+   bool texture_pages_on;
+   /* The buffer object of zeroes that the next texture of a heap without
+    * pages lies over, or NULL: as large as the largest such texture so far.
+    * A larger one takes its place when a larger texture comes; a texture
+    * keeps the one it was made over. Under the slabs' lock. */
+   struct pvg_heap *zeroes;
    /* For the slabs and their counts. `lock` may be taken inside it; no
     * object is destroyed while it is held. */
    simple_mtx_t slab_lock;
@@ -263,6 +272,14 @@ struct pvg_heap {
     * (pvg_heap_gpu, and a buffer's `heap`). */
    struct pvg_slab *slab;
    uint64_t offset;
+   /* A heap without pages (mtl_new_heap_pageless): a size and nothing else,
+    * no buffer object, no number, no address, no mapping. Only textures of
+    * kind 2 are made in it, whose content is the host's. */
+   bool pageless;
+   /* A buffer object of zeroes that such textures lie over (`zeroes` of the
+    * device): a handle and a size, no number and no mapping, so nothing in
+    * this process can write it. */
+   bool zeroes;
 };
 
 /* A slab: a heap of the bridge's own whose memory small heaps share, each a
@@ -327,8 +344,11 @@ struct pvg_texture {
     * no resource of its own, the heap is. */
    bool linear;
    /* The bytes of its heap an object of kind 2 lies over: the guest's pages
-    * the host loads it from at its first use, counted as texture_bytes. */
+    * the host loads it from at its first use, counted as texture_bytes. In
+    * a heap without pages they are counted as texture_bytes_spared, and the
+    * object lies over `zeroes`, kept here. */
    uint64_t bytes;
+   struct pvg_heap *zeroes;
    /* A view of kind 8 that is its 2D texture whole, in its format: counted
     * as views_whole, the numbers that a view being its texture would spare. */
    bool whole_view;

@@ -33,6 +33,12 @@ mtl_heap *mtl_new_heap_alone(mtl_device *device, uint64_t size,
 mtl_heap *mtl_new_heap_surface(mtl_device *device, uint32_t width,
                                uint32_t height, uint32_t *pitch_B);
 
+/* A heap without pages, for textures alone, whose content is the host's:
+ * no buffer can be made in it, it has no address and no contents, and it
+ * does not leave as a dma-buf. NULL unless mtl_device_has_pageless_heaps.
+ * Only the bridge of the Linux guest has one. */
+mtl_heap *mtl_new_heap_pageless(mtl_device *device, uint64_t size);
+
 /* Memory taken in from a dma-buf of the kernel driver, given as a file
  * descriptor the caller keeps. *surface says whether it is a surface, with
  * its size in *width and *height. Only the bridge of the Linux guest has

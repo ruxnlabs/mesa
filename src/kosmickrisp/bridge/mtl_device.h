@@ -48,6 +48,10 @@ int mtl_device_get_last_fence(mtl_device *dev);
  * caller's; false where the kernel driver cannot, and the caller waits.
  * Only the bridge of the Linux guest. */
 bool mtl_device_add_fence_in(mtl_device *dev, int fd);
+/* Whether mtl_new_heap_pageless makes heaps (KK_PVG_TEXTURE_PAGES=1), and
+ * the bytes of those there are. Only the bridge of the Linux guest. */
+bool mtl_device_has_pageless_heaps(mtl_device *dev);
+uint64_t mtl_device_pageless_allocated_size(mtl_device *dev);
 /* Whether a BC texture may be of type 3D (KK_PVG_BC3D=0: not). Only the
  * bridge of the Linux guest. */
 bool mtl_device_supports_bc_3d(mtl_device *dev);

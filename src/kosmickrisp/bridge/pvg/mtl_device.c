@@ -557,6 +557,15 @@ say_stats(struct pvg_device *dev)
            (unsigned)pvg_read(dev, heaps_large),
            (unsigned)pvg_read(dev, heaps_asked), (unsigned)pvg_read(dev, slabs),
            (unsigned long long)pvg_read(dev, slab_used));
+   /* Memory without pages (mtl_heap.c). */
+   fprintf(stderr,
+           "kk-pvg: stats: memory without pages: %s, most %llu bytes of it "
+           "at once, most %llu bytes of textures in it, which lay over %llu "
+           "bytes of zeroes at the end\n",
+           dev->texture_pages_on ? "on" : "off",
+           (unsigned long long)pvg_read(dev, pageless_bytes_most),
+           (unsigned long long)pvg_read(dev, texture_bytes_spared_most),
+           (unsigned long long)pvg_read(dev, zero_bytes));
    /* What the commands take of the task (pvg_render.h), and the views that
     * took no object number (mtl_heap.c). */
    fprintf(stderr,
@@ -681,6 +690,7 @@ device_destroy(struct pvg_object *object)
 {
    struct pvg_device *dev = (struct pvg_device *)object;
    mtl_release(dev->scratch);
+   mtl_release(dev->zeroes);
    if (dev->own_cpu)
       munmap(dev->own_cpu, dev->own_size);
    if (dev->own_handle) {
@@ -818,6 +828,10 @@ mtl_device_create(void)
    const char *msaa2 = getenv("KK_PVG_MSAA2");
    dev->msaa2_on = !(msaa2 && strcmp(msaa2, "0") == 0);
 
+   /* KK_PVG_TEXTURE_PAGES=1: memory without pages for textures. */
+   const char *texture_pages = getenv("KK_PVG_TEXTURE_PAGES");
+   dev->texture_pages_on = texture_pages && strcmp(texture_pages, "1") == 0;
+
    const char *reach = getenv("KK_PVG_REACH");
    dev->reach_all = (reach && strcmp(reach, "all") == 0) ||
                     dev->max_objects > 32 * MTL_REACH_WORDS;
@@ -948,6 +962,20 @@ mtl_device_current_allocated_size(mtl_device *dev)
 {
    struct pvg_device *pdev = dev;
    return pvg_read(pdev, bo_bytes);
+}
+
+bool
+mtl_device_has_pageless_heaps(mtl_device *dev)
+{
+   struct pvg_device *pdev = dev;
+   return pdev->texture_pages_on;
+}
+
+uint64_t
+mtl_device_pageless_allocated_size(mtl_device *dev)
+{
+   struct pvg_device *pdev = dev;
+   return pvg_read(pdev, pageless_bytes);
 }
 
 uint32_t

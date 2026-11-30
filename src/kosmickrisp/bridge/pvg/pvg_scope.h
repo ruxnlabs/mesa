@@ -67,6 +67,13 @@ struct pvg_device;
    X(textures_most, most, -, "the most such textures at once")                 \
    X(texture_bytes, gauge, bytes, "bytes of buffer objects textures lie over") \
    X(texture_bytes_most, most, bytes, "the most such bytes at once")           \
+   X(texture_bytes_spared, gauge, bytes,                                       \
+     "bytes textures of memory without pages would lie over")                  \
+   X(texture_bytes_spared_most, most, bytes, "the most such bytes at once")    \
+   X(pageless_bytes, gauge, bytes, "bytes of the memory without pages")        \
+   X(pageless_bytes_most, most, bytes, "the most such bytes at once")          \
+   X(zero_bytes, gauge, bytes,                                                 \
+     "bytes of the buffer objects of zeroes such textures lie over")           \
    X(views_whole, gauge, -, "views with a number that are their 2D texture whole")\
    X(views_spared, gauge, -, "such views that stand by their texture's number")\
    X(views_late, count, -, "views made that take a number when first needed")  \
@@ -180,7 +187,7 @@ enum pvg_scope_ring_id {
    X(9, bo_refused, I, NOTABLE,                                                \
      "a buffer object of {0} bytes was refused: errno {1} (1 heap, 2 "         \
      "surface, 3 library, 4 commands, 5 dma-buf taken in, 6 the pool for "     \
-     "commands: {2})")                                                         \
+     "commands, 7 zeroes for textures without pages: {2})")                                                         \
    X(10, object_refused, I, NOTABLE,                                           \
      "object {0} of the wire's kind {1} was refused: errno {2}")               \
    X(12, process_exit, I, NOTABLE,                                             \
@@ -261,6 +268,9 @@ enum pvg_scope_ring_id {
      "an indirect draw's or its indices' address lies in no heap: {0:x} "      \
      "and {1:x}")                                                              \
    /* Heaps and textures. */                                                   \
+   X(69, pageless_use, E, FAULTS,                                              \
+     "memory without pages was asked for what needs pages (1 a texture "       \
+     "over a buffer, 2 a dma-buf: {0}), {1} bytes")                            \
    X(70, dma_buf_no_info, E, FAULTS,                                           \
      "taking in a dma-buf needs BO_INFO of the interface's version 3, and "    \
      "one of this device: errno {0}, flags {1:x}")                             \
