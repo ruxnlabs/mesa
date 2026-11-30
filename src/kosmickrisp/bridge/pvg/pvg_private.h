@@ -31,6 +31,7 @@
 #include "util/u_dynarray.h"
 #include "util/vma.h"
 
+#include "pvg_scope.h"
 #include "wire/pvg_drm.h"
 #include "wire/pvg_wire.h"
 
@@ -78,16 +79,9 @@ struct pvg_object {
 void *pvg_object_new(size_t size, enum pvg_type type,
                      void (*destroy)(struct pvg_object *object));
 
-/* Says why something is not done, once for each place, on stderr. */
-#define pvg_warn_once(...)                                                     \
-   do {                                                                        \
-      static bool _warned;                                                     \
-      if (!_warned) {                                                          \
-         _warned = true;                                                       \
-         fprintf(stderr, "kk-pvg: " __VA_ARGS__);                              \
-         fprintf(stderr, "\n");                                                \
-      }                                                                        \
-   } while (0)
+/* Why something is not done is said by pvg_fault (pvg_scope.h): once for
+ * each place on stderr, with the fault's code, and each time in the scope's
+ * ring. */
 
 extern bool pvg_debug;
 #define pvg_log(...)                                                           \
@@ -104,7 +98,10 @@ struct pvg_device {
    uint32_t uapi_version;
    uint32_t max_objects, max_resources, max_buffers;
    uint64_t task_bytes;
-   uint64_t allocated; /* bytes of buffer objects made */
+
+   /* The device's counters and its file of them (pvg_scope.h). Every count
+    * the bridge keeps is there: KK_PVG_STATS says its lines from them. */
+   struct pvg_scope scope;
 
    simple_mtx_t lock;
    /* Held from the making of a submit's list until the kernel has taken the
@@ -117,6 +114,8 @@ struct pvg_device {
    /* For each object number, how often it was let go: a command buffer
     * that named it before knows it is another object's now. */
    uint32_t *id_gen;
+   /* For each object number in use, what has it (enum pvg_id_kind). */
+   uint8_t *id_kind;
    uint32_t next_id; /* where the search for a free number starts */
 
    /* Every heap, for finding a heap from an address, and every texture of
@@ -145,25 +144,13 @@ struct pvg_device {
    uint64_t stamp, done;
    uint64_t last_time; /* the last timestamp written */
 
-   /* What the device used at most, said at its end with KK_PVG_STATS=1. */
+   /* KK_PVG_STATS=1: the counters' lines are said at the device's end. */
    bool stats;
-   uint32_t ids_in_use;
-   struct {
-      uint32_t ids, resources, segments, chunks, submits, refused;
-      uint64_t segment_bytes;
-   } most;
 
    /* KK_PVG_REACH=all, or more object numbers than a command buffer's set
     * has bits: every segment names every heap and texture, as before a
     * command buffer knew what it reaches (mtl_command_buffer.h). */
    bool reach_all;
-   /* For KK_PVG_STATS: command buffers committed, those given everything
-    * and why, the most heaps and textures there were at once, and the heaps
-    * named always for an address handed out. */
-   struct {
-      uint32_t command_buffers, whole, kinds[MTL_REACH_KINDS];
-      uint32_t heaps, textures, always;
-   } reach;
    /* A sync_file of the last queued submit, or -1: the fence a semaphore
     * exported as a sync file hands out. */
    int last_fence;
@@ -181,24 +168,11 @@ struct pvg_device {
     * object is destroyed while it is held. */
    simple_mtx_t slab_lock;
    struct util_dynarray slabs; /* struct pvg_slab * */
-   /* For KK_PVG_STATS: slabs made, there now and at most, their bytes and
-    * the bytes of the pieces in them, now and at most, pieces made, and the
-    * heaps that got a buffer object of their own: too large for a piece, or
-    * asked for alone (memory that leaves as a dma-buf). */
-   struct {
-      uint32_t made, now, most, pieces, large, asked;
-      uint64_t held, most_held, used, most_used;
-   } slab;
-
    /* Depth and stencil states made, each kept and given again for the same
     * description: KosmicKrisp makes one for each draw whose dynamic state
     * changed, and each is an object number of the task's 1024. Past
     * PVG_KEPT_DEPTH_STENCILS those no one else holds are let go. */
    struct util_dynarray depth_stencils; /* struct pvg_depth_stencil * */
-
-   /* Shaders the Vulkan part compiled and shaders it took from a cache
-    * (mtl_device_count_shader), said with the stats in a line of their own. */
-   uint32_t shaders_compiled, shaders_cached;
 };
 
 #define PVG_KEPT_DEPTH_STENCILS 64
@@ -207,44 +181,26 @@ struct pvg_device {
  * another. */
 #define PVG_SEGMENT_BYTES (64u * 1024u)
 
-/* Counts for KK_PVG_STATS. */
-static inline void
-pvg_stats_segment(struct pvg_device *dev, uint64_t bytes)
-{
-   if (bytes > dev->most.segment_bytes)
-      dev->most.segment_bytes = bytes;
-}
-
-static inline void
-pvg_stats_command_buffer(struct pvg_device *dev, uint32_t segments,
-                         uint32_t chunks)
-{
-   if (segments > dev->most.segments)
-      dev->most.segments = segments;
-   if (chunks > dev->most.chunks)
-      dev->most.chunks = chunks;
-}
-
-/* With the device's lock held, after a heap or a texture joined its list. */
+/* With the device's lock held, after a heap or a texture joined or left
+ * its list. */
 static inline void
 pvg_stats_lists(struct pvg_device *dev)
 {
    uint32_t heaps = util_dynarray_num_elements(&dev->heaps, void *);
    uint32_t textures = util_dynarray_num_elements(&dev->textures, void *);
-   if (heaps > dev->reach.heaps)
-      dev->reach.heaps = heaps;
-   if (textures > dev->reach.textures)
-      dev->reach.textures = textures;
+   pvg_set(dev, heaps, heaps);
+   pvg_most(dev, heaps_most, heaps);
+   pvg_set(dev, textures, textures);
+   pvg_most(dev, textures_most, textures);
 }
 
+/* A buffer object was made, or given back with a negative number. */
 static inline void
-pvg_stats_submit(struct pvg_device *dev, uint32_t resources)
+pvg_stats_bo(struct pvg_device *dev, int64_t bytes)
 {
-   dev->most.submits++;
-   if (resources > dev->most.resources)
-      dev->most.resources = resources;
-   if (resources > dev->max_resources)
-      dev->most.refused++;
+   pvg_move(dev, bo_bytes, bytes);
+   if (bytes > 0)
+      pvg_most(dev, bo_bytes_most, pvg_read(dev, bo_bytes));
 }
 
 struct pvg_heap {
@@ -367,8 +323,21 @@ struct pvg_depth_stencil {
    struct pvg_wire_depth_stencil wire; /* what it was made from */
 };
 
+/* What has an object number, for the counters of them. */
+enum pvg_id_kind {
+   PVG_ID_HEAP,
+   PVG_ID_TEXTURE,
+   PVG_ID_SURFACE_TEXTURE,
+   PVG_ID_VIEW,
+   PVG_ID_SAMPLER,
+   PVG_ID_FUNCTION,
+   PVG_ID_PIPELINE,
+   PVG_ID_DEPTH_STENCIL,
+   PVG_ID_KINDS,
+};
+
 /* The device's calls, pvg_device.c. */
-uint32_t pvg_device_new_id(struct pvg_device *dev);
+uint32_t pvg_device_new_id(struct pvg_device *dev, enum pvg_id_kind kind);
 void pvg_device_free_id(struct pvg_device *dev, uint32_t id);
 int pvg_ioctl(int fd, unsigned long request, void *arg);
 

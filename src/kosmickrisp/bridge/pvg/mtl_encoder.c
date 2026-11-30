@@ -133,7 +133,9 @@ sync_table(struct pvg_encoder *encoder, struct pvg_render_encoder *render)
       struct pvg_heap *heap =
          pvg_device_heap_at(encoder->cmd->dev, address, &offset);
       if (heap == NULL) {
-         pvg_warn_once("an address in the argument table lies in no heap");
+         pvg_fault(encoder->cmd->dev, PVG_E_table_address_no_heap,
+                   PVG_NUMS(address),
+                   "an address in the argument table lies in no heap");
          encoder->cmd->failed = true;
          continue;
       }
@@ -299,19 +301,22 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
    *count = MIN2(n, most);
    /* What a list near the device's number is made of, said once. */
    if (n + surfaces > dev->max_resources * 3 / 4)
-      pvg_warn_once("a segment names %u heaps, %u textures and %u surfaces' "
-                    "textures (everything for kinds %#x), of %u heaps and %u "
-                    "textures the device has",
-                    heaps, n - heaps, surfaces, cmd->reach_whole,
-                    (uint32_t)util_dynarray_num_elements(&dev->heaps,
-                                                         struct pvg_heap *),
-                    (uint32_t)util_dynarray_num_elements(
-                       &dev->textures, struct pvg_texture *));
+      pvg_fault(dev, PVG_E_segment_list_long,
+                PVG_NUMS(heaps, n - heaps, surfaces, cmd->reach_whole),
+                "a segment names %u heaps, %u textures and %u surfaces' "
+                "textures (everything for kinds %#x), of %u heaps and %u "
+                "textures the device has",
+                heaps, n - heaps, surfaces, cmd->reach_whole,
+                (uint32_t)util_dynarray_num_elements(&dev->heaps,
+                                                     struct pvg_heap *),
+                (uint32_t)util_dynarray_num_elements(&dev->textures,
+                                                     struct pvg_texture *));
    /* The submit's list, with the surfaces, is held to the device's number
     * at the commit. */
    if (n > most) {
-      pvg_warn_once("a segment would name %u resources, and a submit takes %u",
-                    n, most);
+      pvg_fault(dev, PVG_E_segment_list_too_long, PVG_NUMS(n, most),
+                "a segment would name %u resources, and a submit takes %u", n,
+                most);
       cmd->failed = true;
       return false;
    }
@@ -388,9 +393,10 @@ use_surface_views(struct pvg_command_buffer *cmd,
    }
    simple_mtx_unlock(&dev->lock);
    if (left_out)
-      pvg_warn_once("a segment names %u views over surfaces, and %u more are "
-                    "not read by its shaders",
-                    n, left_out);
+      pvg_fault(dev, PVG_E_surface_views_left_out, PVG_NUMS(n, left_out),
+                "a segment names %u views over surfaces, and %u more are "
+                "not read by its shaders",
+                n, left_out);
    if (n)
       pvg_wire_use_resources(&cmd->wire, ids, n, 1, 2);
 }
@@ -753,7 +759,8 @@ write_render(struct pvg_render_encoder *render)
       }
       /* A pass with no commands, that only clears, is one segment. */
       if (n == 0 && next < op_count) {
-         pvg_warn_once("a render command does not fit a segment");
+         pvg_fault(cmd->dev, PVG_E_render_command_no_room, PVG_NUMS(0),
+                   "a render command does not fit a segment");
          cmd->failed = true;
          return;
       }
@@ -1096,7 +1103,8 @@ mtl_compute_set_pipeline_state(mtl_compute_encoder *encoder,
    struct pvg_compute_encoder *c = encoder;
    struct pvg_pipeline *pipeline = state_handle;
    if (pipeline == NULL || pipeline->id == 0) {
-      pvg_warn_once("a compute pipeline with no code is not sent");
+      pvg_fault(c->e.cmd->dev, PVG_E_compute_pipeline_no_code, PVG_NUMS(0),
+                "a compute pipeline with no code is not sent");
       c->e.cmd->failed = true;
       return;
    }
@@ -1135,7 +1143,8 @@ mtl_dispatch_threads(mtl_compute_encoder *encoder, struct mtl_size grid_size,
    open_compute(c);
    sync_table(&c->e, NULL);
    if (local_size.x == 0 || local_size.y == 0 || local_size.z == 0) {
-      pvg_warn_once("a dispatch with an empty group");
+      pvg_fault(c->e.cmd->dev, PVG_E_dispatch_empty_group, PVG_NUMS(0),
+                "a dispatch with an empty group");
       c->e.cmd->failed = true;
       return;
    }
@@ -1165,7 +1174,9 @@ mtl_dispatch_threadgroups_with_indirect_buffer(mtl_compute_encoder *encoder,
    open_compute(c);
    sync_table(&c->e, NULL);
    if (heap == NULL) {
-      pvg_warn_once("an indirect dispatch's address lies in no heap");
+      pvg_fault(c->e.cmd->dev, PVG_E_indirect_dispatch_no_heap,
+                PVG_NUMS(addr),
+                "an indirect dispatch's address lies in no heap");
       c->e.cmd->failed = true;
       return;
    }
@@ -1178,8 +1189,9 @@ mtl_dispatch_threads_with_indirect_buffer(mtl_compute_encoder *encoder,
                                           uint64_t addr)
 {
    struct pvg_compute_encoder *c = encoder;
-   pvg_warn_once("a dispatch of threads from an indirect buffer has no "
-                 "counterpart");
+   pvg_fault(c->e.cmd->dev, PVG_E_dispatch_threads_indirect, PVG_NUMS(0),
+             "a dispatch of threads from an indirect buffer has no "
+             "counterpart");
    c->e.cmd->failed = true;
 }
 
@@ -1274,7 +1286,8 @@ mtl_render_set_pipeline_state(mtl_render_encoder *encoder,
    struct pvg_render_encoder *r = encoder;
    struct pvg_pipeline *p = pipeline;
    if (p == NULL || p->id == 0) {
-      pvg_warn_once("a render pipeline with no code is not sent");
+      pvg_fault(r->e.cmd->dev, PVG_E_render_pipeline_no_code, PVG_NUMS(0),
+                "a render pipeline with no code is not sent");
       r->e.cmd->failed = true;
       return;
    }
@@ -1327,7 +1340,8 @@ mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
    struct pvg_buffer *visibility = r->pass.visibility;
    if (visibility == NULL) {
       if (mode != MTL_VISIBILITY_RESULT_MODE_DISABLED)
-         pvg_warn_once("a visibility mode with no visibility buffer");
+         pvg_fault(r->e.cmd->dev, PVG_E_visibility_no_buffer, PVG_NUMS(0),
+                   "a visibility mode with no visibility buffer");
       return;
    }
    add_op(r, (struct render_op){
@@ -1367,7 +1381,9 @@ mtl_set_vertex_amplification_count(mtl_render_encoder *encoder,
                                    uint32_t *layer_ids, uint32_t id_count)
 {
    if (id_count > 1)
-      pvg_warn_once("vertex amplification has no counterpart");
+      pvg_fault(((struct pvg_render_encoder *)encoder)->e.cmd->dev,
+                PVG_E_vertex_amplification, PVG_NUMS(id_count),
+                "vertex amplification has no counterpart");
 }
 
 void
@@ -1399,7 +1415,8 @@ mtl_draw_primitives(mtl_render_encoder *encoder,
       if (cmd->args == NULL)
          cmd->args = pvg_heap_new_alone(cmd->dev, PVG_ARGS_BYTES);
       if (cmd->args == NULL || cmd->args_used + 16 > cmd->args->size) {
-         pvg_warn_once("no room for a draw's arguments");
+         pvg_fault(cmd->dev, PVG_E_draw_arguments_no_room, PVG_NUMS(0),
+                   "no room for a draw's arguments");
          cmd->failed = true;
          return;
       }
@@ -1438,7 +1455,9 @@ mtl_draw_indexed_primitives(mtl_render_encoder *encoder,
    uint64_t offset = 0;
    struct pvg_heap *heap = pvg_device_heap_at(r->e.cmd->dev, index_addr, &offset);
    if (heap == NULL) {
-      pvg_warn_once("an index buffer's address lies in no heap");
+      pvg_fault(r->e.cmd->dev, PVG_E_index_buffer_no_heap,
+                PVG_NUMS(index_addr),
+                "an index buffer's address lies in no heap");
       r->e.cmd->failed = true;
       return;
    }
@@ -1460,7 +1479,8 @@ mtl_draw_primitives_indirect(mtl_render_encoder *encoder,
    uint64_t offset = 0;
    struct pvg_heap *heap = pvg_device_heap_at(r->e.cmd->dev, addr, &offset);
    if (heap == NULL) {
-      pvg_warn_once("an indirect draw's address lies in no heap");
+      pvg_fault(r->e.cmd->dev, PVG_E_indirect_draw_no_heap, PVG_NUMS(addr),
+                "an indirect draw's address lies in no heap");
       r->e.cmd->failed = true;
       return;
    }
@@ -1488,8 +1508,10 @@ mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
    struct pvg_heap *indices =
       pvg_device_heap_at(r->e.cmd->dev, index_addr, &index_offset);
    if (heap == NULL || indices == NULL) {
-      pvg_warn_once("an indirect draw's or its indices' address lies in no "
-                    "heap");
+      pvg_fault(r->e.cmd->dev, PVG_E_indirect_indexed_draw_no_heap,
+                PVG_NUMS(addr, index_addr),
+                "an indirect draw's or its indices' address lies in no "
+                "heap");
       r->e.cmd->failed = true;
       return;
    }
@@ -1651,7 +1673,7 @@ mtl_buffer_reached_always(mtl_buffer *buffer)
    simple_mtx_lock(&dev->lock);
    if (!b->heap->always) {
       b->heap->always = true;
-      dev->reach.always++;
+      pvg_count(dev, heaps_always, 1);
    }
    simple_mtx_unlock(&dev->lock);
 }

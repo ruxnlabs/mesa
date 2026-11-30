@@ -43,8 +43,11 @@ elif kk_bridge == 'pvg'
     'pvg/mtl_heap.c',
     'pvg/mtl_render_state.c',
     'pvg/mtl_sampler.c',
+    'pvg/pvg_scope.c',
     'pvg/wire/pvg_wire.c',
   )
+  # pvg_scope.c says Mesa's git sha in its file's head.
+  mtl_bridge_files += sha1_h
 else
   mtl_bridge_files += files(
     'stubs/mtl_argument_table.c',

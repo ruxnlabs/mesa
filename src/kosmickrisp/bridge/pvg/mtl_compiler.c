@@ -16,6 +16,7 @@
 
 #include "pvg_private.h"
 
+#include "util/os_time.h"
 #include "util/u_math.h"
 
 #include <stdlib.h>
@@ -76,8 +77,10 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
                 enum mtl_math_floating_point_functions math_fp_fns)
 {
    /* Replaced by src/air. Until then a library of source text has no code. */
-   pvg_warn_once("Metal's shading language is not compiled in the guest; "
-                 "shaders have no code until the driver uses src/air");
+   pvg_fault(((struct pvg_compiler *)compiler)->dev, PVG_E_shading_language,
+             PVG_NUMS(0),
+             "Metal's shading language is not compiled in the guest; "
+             "shaders have no code until the driver uses src/air");
    struct pvg_library *library =
       pvg_object_new(sizeof(*library), PVG_TYPE_LIBRARY, NULL);
    if (library)
@@ -94,7 +97,7 @@ library_destroy(struct pvg_object *object)
    if (library->handle) {
       struct drm_gem_close close_bo = {.handle = library->handle};
       pvg_ioctl(library->dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
-      library->dev->allocated -= library->bytes;
+      pvg_stats_bo(library->dev, -(int64_t)library->bytes);
    }
 }
 
@@ -114,12 +117,14 @@ mtl_new_library_with_data(mtl_compiler *compiler, const void *data,
    if (ret) {
       pvg_log("a library's buffer object of %zu bytes: %s\n", size,
               strerror(-ret));
+      pvg_count(dev, bo_refused, 1);
+      pvg_scope_event(dev, PVG_E_bo_refused, PVG_NUMS(bo.size, -ret, 3));
       mtl_release(library);
       return NULL;
    }
    library->handle = bo.handle;
    library->bytes = bo.size;
-   dev->allocated += bo.size;
+   pvg_stats_bo(dev, bo.size);
    library->cpu =
       mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd, bo.offset);
    if (library->cpu == MAP_FAILED) {
@@ -174,7 +179,7 @@ mtl_new_library_function_descriptor(mtl_library *library,
       return function; /* id 0: no code */
 
    uint8_t description[64];
-   uint32_t id = pvg_device_new_id(dev);
+   uint32_t id = pvg_device_new_id(dev, PVG_ID_FUNCTION);
    size_t length = id ? pvg_wire_function(description, sizeof(description), id,
                                           0, l->size)
                       : 0;
@@ -194,10 +199,13 @@ mtl_new_library_function_descriptor(mtl_library *library,
    int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
    if (ret) {
       pvg_log("object %u of kind 6: %s\n", id, strerror(-ret));
+      pvg_scope_event(dev, PVG_E_object_refused,
+                      PVG_NUMS(id, PVG_OBJECT_FUNCTION, -ret));
       pvg_device_free_id(dev, id);
       return function;
    }
    function->f.id = id;
+   pvg_count(dev, functions, 1);
    function->library = mtl_retain(l);
    function->f.base.destroy = function_destroy;
    pvg_log("function %u: a library of %llu bytes, library-%d\n", id,
@@ -214,21 +222,27 @@ pipeline_destroy(struct pvg_object *object)
    mtl_release(pipeline->functions[1]);
 }
 
+/* `kind` is for the scope's record: 1 a render pipeline, 2 a compute one. */
 static struct pvg_pipeline *
 new_pipeline(struct pvg_device *dev, uint32_t id, const void *operation,
              size_t length, struct pvg_function *first,
-             struct pvg_function *second)
+             struct pvg_function *second, uint32_t kind)
 {
    struct pvg_pipeline *pipeline =
       pvg_object_new(sizeof(*pipeline), PVG_TYPE_PIPELINE, NULL);
    if (pipeline == NULL)
       return NULL;
    pipeline->dev = dev;
+   uint64_t start = os_time_get_nano();
    if (id && length && pvg_device_new_state(dev, operation, length) == id) {
+      uint64_t taken = os_time_get_nano() - start;
       pipeline->id = id;
       pipeline->functions[0] = mtl_retain(first);
       pipeline->functions[1] = mtl_retain(second);
       pipeline->base.destroy = pipeline_destroy;
+      pvg_count(dev, pipelines, 1);
+      pvg_count(dev, pipeline_ns, taken);
+      pvg_scope_event(dev, PVG_E_pipeline, PVG_NUMS(id, taken, kind));
    } else {
       pvg_device_free_id(dev, id);
    }
@@ -249,12 +263,12 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
 
    /* A function with no code gives a pipeline with no object. */
    if (f && f->id) {
-      id = pvg_device_new_id(dev);
+      id = pvg_device_new_id(dev, PVG_ID_PIPELINE);
       if (id)
          length = pvg_wire_compute_pipeline(operation, sizeof(operation), id,
                                             f->id);
    }
-   return new_pipeline(dev, id, operation, length, f, NULL);
+   return new_pipeline(dev, id, operation, length, f, NULL, 2);
 }
 
 static void
@@ -378,7 +392,8 @@ mtl_render_pipeline_descriptor_set_rasterization_enabled(
    mtl_render_pipeline_descriptor *descriptor, bool enabled)
 {
    if (!enabled)
-      pvg_warn_once("a pipeline with no rasterization is not written yet");
+      pvg_fault(NULL, PVG_E_no_rasterization, PVG_NUMS(0),
+                "a pipeline with no rasterization is not written yet");
 }
 
 void
@@ -403,7 +418,7 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
        (!desc->fragment || desc->fragment->id)) {
       desc->wire.vertex_function = desc->vertex->id;
       desc->wire.fragment_function = desc->fragment ? desc->fragment->id : 0;
-      id = pvg_device_new_id(dev);
+      id = pvg_device_new_id(dev, PVG_ID_PIPELINE);
       if (id)
          length = pvg_wire_render_pipeline(operation, sizeof(operation), id,
                                            &desc->wire);
@@ -421,5 +436,5 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
       }
    }
    return new_pipeline(dev, id, operation, length, desc->vertex,
-                       desc->fragment);
+                       desc->fragment, 1);
 }

@@ -51,6 +51,14 @@ bool mtl_device_add_fence_in(mtl_device *dev, int fd);
 /* One more shader compiled, or one more taken from a cache instead, for the
  * line KK_PVG_STATS says of them. Only the bridge of the Linux guest. */
 void mtl_device_count_shader(mtl_device *dev, bool from_cache);
+/* What that bridge's scope says of the Vulkan part (pvg/pvg_scope.h): the
+ * time a call that compiled shaders took, a swapchain made with its
+ * VkResult, and a present of so many images with its. Only the bridge of the
+ * Linux guest. */
+void mtl_device_note_compile(mtl_device *dev, uint32_t shaders, uint64_t ns);
+void mtl_device_note_swapchain(mtl_device *dev, uint32_t width,
+                               uint32_t height, uint32_t images, int result);
+void mtl_device_note_present(mtl_device *dev, uint32_t images, int result);
 
 /* Timestamp query */
 uint64_t mtl_device_get_gpu_timestamp(mtl_device *dev);

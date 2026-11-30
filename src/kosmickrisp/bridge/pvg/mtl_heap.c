@@ -43,12 +43,12 @@ piece_destroy(struct pvg_heap *piece)
    simple_mtx_lock(&dev->slab_lock);
    util_vma_heap_free(&slab->free, PVG_SLAB_BASE + piece->offset, piece->size);
    slab->used -= piece->size;
-   dev->slab.used -= piece->size;
+   pvg_move(dev, slab_used, -(int64_t)piece->size);
    empty = slab->used == 0;
    if (empty) {
       util_dynarray_delete_unordered(&dev->slabs, struct pvg_slab *, slab);
-      dev->slab.now--;
-      dev->slab.held -= slab->heap->size;
+      pvg_move(dev, slabs, -1);
+      pvg_move(dev, slab_bytes, -(int64_t)slab->heap->size);
    }
    simple_mtx_unlock(&dev->slab_lock);
    pvg_log("piece of heap %u let go: %llu bytes at %#llx\n", piece->id,
@@ -84,7 +84,8 @@ heap_destroy(struct pvg_object *object)
 
    simple_mtx_lock(&dev->lock);
    util_dynarray_delete_unordered(&dev->heaps, struct pvg_heap *, heap);
-   dev->allocated -= heap->size;
+   pvg_stats_lists(dev);
+   pvg_stats_bo(dev, -(int64_t)heap->size);
    simple_mtx_unlock(&dev->lock);
 
    /* Command 37 for the buffer; the kernel keeps the memory until the host
@@ -110,6 +111,8 @@ pvg_heap_new_alone(struct pvg_device *dev, uint64_t size)
    if (ret) {
       pvg_log("a buffer object of %llu bytes: %s\n", (unsigned long long)size,
               strerror(-ret));
+      pvg_count(dev, bo_refused, 1);
+      pvg_scope_event(dev, PVG_E_bo_refused, PVG_NUMS(bo.size, -ret, 1));
       free(heap);
       return NULL;
    }
@@ -122,7 +125,7 @@ pvg_heap_new_alone(struct pvg_device *dev, uint64_t size)
       goto fail;
    }
 
-   heap->id = pvg_device_new_id(dev);
+   heap->id = pvg_device_new_id(dev, PVG_ID_HEAP);
    if (heap->id == 0)
       goto fail;
    struct drm_pvg_object_create create = {
@@ -135,6 +138,8 @@ pvg_heap_new_alone(struct pvg_device *dev, uint64_t size)
    ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
    if (ret) {
       pvg_log("object %u of kind 1: %s\n", heap->id, strerror(-ret));
+      pvg_scope_event(dev, PVG_E_object_refused,
+                      PVG_NUMS(heap->id, PVG_OBJECT_BUFFER, -ret));
       pvg_device_free_id(dev, heap->id);
       heap->id = 0;
       goto fail;
@@ -144,7 +149,7 @@ pvg_heap_new_alone(struct pvg_device *dev, uint64_t size)
    simple_mtx_lock(&dev->lock);
    util_dynarray_append(&dev->heaps, heap);
    pvg_stats_lists(dev);
-   dev->allocated += heap->size;
+   pvg_stats_bo(dev, heap->size);
    simple_mtx_unlock(&dev->lock);
    pvg_log("heap %u: %llu bytes, handle %u\n", heap->id,
            (unsigned long long)heap->size, heap->handle);
@@ -173,11 +178,11 @@ slab_new(struct pvg_device *dev)
    }
    util_vma_heap_init(&slab->free, PVG_SLAB_BASE, slab->heap->size);
    util_dynarray_append(&dev->slabs, slab);
-   dev->slab.made++;
-   dev->slab.now++;
-   dev->slab.most = MAX2(dev->slab.most, dev->slab.now);
-   dev->slab.held += slab->heap->size;
-   dev->slab.most_held = MAX2(dev->slab.most_held, dev->slab.held);
+   pvg_count(dev, slabs_made, 1);
+   pvg_move(dev, slabs, 1);
+   pvg_most(dev, slabs_most, pvg_read(dev, slabs));
+   pvg_move(dev, slab_bytes, slab->heap->size);
+   pvg_most(dev, slab_bytes_most, pvg_read(dev, slab_bytes));
    pvg_log("heap %u is a slab\n", slab->heap->id);
    return slab;
 }
@@ -221,9 +226,9 @@ piece_new(struct pvg_device *dev, uint64_t size)
       return NULL;
    }
    slab->used += size;
-   dev->slab.pieces++;
-   dev->slab.used += size;
-   dev->slab.most_used = MAX2(dev->slab.most_used, dev->slab.used);
+   pvg_count(dev, slab_pieces, 1);
+   pvg_move(dev, slab_used, size);
+   pvg_most(dev, slab_used_most, pvg_read(dev, slab_used));
    simple_mtx_unlock(&dev->slab_lock);
 
    piece->dev = dev;
@@ -251,11 +256,8 @@ mtl_new_heap(mtl_device *device, uint64_t size,
          return piece;
    }
    struct pvg_heap *heap = pvg_heap_new_alone(dev, size);
-   if (heap) {
-      simple_mtx_lock(&dev->slab_lock);
-      dev->slab.large++;
-      simple_mtx_unlock(&dev->slab_lock);
-   }
+   if (heap)
+      pvg_count(dev, heaps_large, 1);
    return heap;
 }
 
@@ -265,11 +267,8 @@ mtl_new_heap_alone(mtl_device *device, uint64_t size,
 {
    struct pvg_device *dev = device;
    struct pvg_heap *heap = pvg_heap_new_alone(dev, size);
-   if (heap) {
-      simple_mtx_lock(&dev->slab_lock);
-      dev->slab.asked++;
-      simple_mtx_unlock(&dev->slab_lock);
-   }
+   if (heap)
+      pvg_count(dev, heaps_asked, 1);
    return heap;
 }
 
@@ -292,6 +291,9 @@ mtl_new_heap_surface(mtl_device *device, uint32_t width, uint32_t height,
    int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo);
    if (ret) {
       pvg_log("a surface of %ux%u: %s\n", width, height, strerror(-ret));
+      pvg_count(dev, bo_refused, 1);
+      pvg_scope_event(dev, PVG_E_bo_refused,
+                      PVG_NUMS((uint64_t)width * height * 4, -ret, 2));
       free(heap);
       return NULL;
    }
@@ -370,14 +372,17 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
    int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime);
    if (ret) {
       pvg_log("taking in dma-buf %d: %s\n", fd, strerror(-ret));
+      pvg_count(dev, bo_refused, 1);
+      pvg_scope_event(dev, PVG_E_bo_refused, PVG_NUMS(0, -ret, 5));
       return NULL;
    }
    struct drm_pvg_bo_info info = {.handle = prime.handle};
    ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_INFO, &info);
    if (ret || (info.flags & PVG_BO_INFO_OTHER_DEVICE)) {
-      pvg_warn_once("taking in a dma-buf needs BO_INFO of the interface's "
-                    "version 3, and one of this device: %s, flags %#x",
-                    strerror(-ret), info.flags);
+      pvg_fault(dev, PVG_E_dma_buf_no_info, PVG_NUMS(-ret, info.flags),
+                "taking in a dma-buf needs BO_INFO of the interface's "
+                "version 3, and one of this device: %s, flags %#x",
+                strerror(-ret), info.flags);
       struct pvg_heap *own = heap_with_handle(dev, prime.handle);
       if (own) {
          /* This file's own handle stays open. */
@@ -418,7 +423,7 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
    } else {
       /* A plain buffer object lies in this file's task too, at an address
        * of its own: an object of kind 1 over it, as mtl_new_heap makes. */
-      heap->id = pvg_device_new_id(dev);
+      heap->id = pvg_device_new_id(dev, PVG_ID_HEAP);
       if (heap->id == 0)
          goto fail_unmap;
       struct drm_pvg_object_create create = {
@@ -432,13 +437,15 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
       if (ret) {
          pvg_log("object %u of kind 1 over a dma-buf: %s\n", heap->id,
                  strerror(-ret));
+         pvg_scope_event(dev, PVG_E_object_refused,
+                         PVG_NUMS(heap->id, PVG_OBJECT_BUFFER, -ret));
          pvg_device_free_id(dev, heap->id);
          goto fail_unmap;
       }
       simple_mtx_lock(&dev->lock);
       util_dynarray_append(&dev->heaps, heap);
-   pvg_stats_lists(dev);
-      dev->allocated += heap->size;
+      pvg_stats_lists(dev);
+      pvg_stats_bo(dev, heap->size);
       simple_mtx_unlock(&dev->lock);
    }
    heap->base.destroy = heap_destroy;
@@ -465,8 +472,9 @@ mtl_heap_export_dma_buf(mtl_heap *heap)
    if (h->slab) {
       /* The handle is the slab's, with other heaps' memory in it. Memory
        * that is to leave is made with mtl_new_heap_alone. */
-      pvg_warn_once("a dma-buf of a heap that is a piece of a slab is not "
-                    "given");
+      pvg_fault(h->dev, PVG_E_dma_buf_of_piece, PVG_NUMS(h->size),
+                "a dma-buf of a heap that is a piece of a slab is not "
+                "given");
       return -1;
    }
    struct drm_prime_handle prime = {
@@ -758,6 +766,9 @@ texture_destroy(struct pvg_object *object)
    simple_mtx_lock(&texture->dev->lock);
    util_dynarray_delete_unordered(&texture->dev->textures, struct pvg_texture *,
                                   texture);
+   pvg_stats_lists(texture->dev);
+   if (texture->surface)
+      pvg_move(texture->dev, surface_textures, -1);
    simple_mtx_unlock(&texture->dev->lock);
    pvg_device_destroy_object(texture->dev, texture->id);
    if (texture->stencil)
@@ -789,10 +800,13 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
        align(layout->width_px, 4) != h->width ||
        layout->height_px != h->height || offset != 0 ||
        layout->format.mtl != PVG_SURFACE_FORMAT) {
-      pvg_warn_once("a surface's texture is one level of %ux%u in BGRA8 "
-                    "unorm, and this is %ux%u format %u with %u levels",
-                    h->width, h->height, layout->width_px, layout->height_px,
-                    layout->format.mtl, layout->levels);
+      pvg_fault(dev, PVG_E_surface_texture_shape,
+                PVG_NUMS(h->width, h->height, layout->width_px,
+                         layout->height_px, layout->format.mtl),
+                "a surface's texture is one level of %ux%u in BGRA8 "
+                "unorm, and this is %ux%u format %u with %u levels",
+                h->width, h->height, layout->width_px, layout->height_px,
+                layout->format.mtl, layout->levels);
       return NULL;
    }
 
@@ -811,7 +825,7 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
    if (layout->usage & ~(uint32_t)PVG_SURFACE_USAGE)
       pvg_log("a surface's texture asked for usage %#x, made with %#x\n",
               layout->usage, PVG_SURFACE_USAGE);
-   texture->id = pvg_device_new_id(dev);
+   texture->id = pvg_device_new_id(dev, PVG_ID_SURFACE_TEXTURE);
    if (texture->id == 0) {
       free(texture);
       return NULL;
@@ -830,6 +844,8 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
    int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
    if (ret) {
       pvg_log("object %u of kind 11: %s\n", texture->id, strerror(-ret));
+      pvg_scope_event(dev, PVG_E_object_refused,
+                      PVG_NUMS(texture->id, PVG_OBJECT_SURFACE_TEXTURE, -ret));
       goto fail;
    }
    texture->heap = mtl_retain(h);
@@ -839,6 +855,7 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
    simple_mtx_lock(&dev->lock);
    util_dynarray_append(&dev->textures, texture);
    pvg_stats_lists(dev);
+   pvg_move(dev, surface_textures, 1);
    simple_mtx_unlock(&dev->lock);
    /* It has no resource id: a shader reads it through a view. */
    pvg_log("surface texture %u: %ux%u over handle %u\n", texture->id, h->width,
@@ -869,7 +886,7 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
       return NULL;
    texture->dev = dev;
    texture->desc = desc;
-   texture->id = pvg_device_new_id(dev);
+   texture->id = pvg_device_new_id(dev, PVG_ID_TEXTURE);
    if (texture->id == 0) {
       free(texture);
       return NULL;
@@ -897,6 +914,8 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
    int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
    if (ret) {
       pvg_log("object %u of kind 2: %s\n", texture->id, strerror(-ret));
+      pvg_scope_event(dev, PVG_E_object_refused,
+                      PVG_NUMS(texture->id, PVG_OBJECT_TEXTURE, -ret));
       goto fail;
    }
    texture->heap = mtl_retain(h);
@@ -933,8 +952,10 @@ mtl_new_texture_with_descriptor(mtl_heap *heap,
       return surface_texture(h, layout, offset);
 
    if (!texture_desc(layout, &desc)) {
-      pvg_warn_once("a texture of type %u with %u samples is not written yet",
-                    layout->type, layout->sample_count_sa);
+      pvg_fault(h->dev, PVG_E_texture_type,
+                PVG_NUMS(layout->type, layout->sample_count_sa),
+                "a texture of type %u with %u samples is not written yet",
+                layout->type, layout->sample_count_sa);
       return NULL;
    }
    if (!texture_is_split(&desc))
@@ -970,8 +991,10 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
        layout->sample_count_sa != 1 ||
        util_format_is_compressed(layout->format.pipe) ||
        util_format_get_num_planes(layout->format.pipe) != 1) {
-      pvg_warn_once("a texture over a buffer of type %u is not written",
-                    layout->type);
+      pvg_fault(b->heap->dev, PVG_E_linear_texture_type,
+                PVG_NUMS(layout->type),
+                "a texture over a buffer of type %u is not written",
+                layout->type);
       return NULL;
    }
 
@@ -987,7 +1010,7 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
    texture->desc.height = layout->height_px;
    texture->desc.usage = layout->usage;
    texture->desc.gpu_optimized = false;
-   texture->id = pvg_device_new_id(dev);
+   texture->id = pvg_device_new_id(dev, PVG_ID_TEXTURE);
    if (texture->id == 0) {
       free(texture);
       return NULL;
@@ -1007,6 +1030,8 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
    if (ret) {
       pvg_log("object %u, a texture over a buffer: %s\n", texture->id,
               strerror(-ret));
+      pvg_scope_event(dev, PVG_E_object_refused,
+                      PVG_NUMS(texture->id, PVG_OBJECT_TEXTURE_VIEW, -ret));
       pvg_device_free_id(dev, texture->id);
       free(texture);
       return NULL;
@@ -1166,7 +1191,8 @@ mtl_new_texture_view_with(mtl_texture *texture,
       /* Kind 8 was held against the helper with types 2D, 2D array, cube,
        * cube array, 3D, 2D multisample and its array (tools/pvg-wire's
        * README); KosmicKrisp makes no 1D textures. */
-      pvg_warn_once("a view of type %u is not written", type);
+      pvg_fault(dev, PVG_E_view_type, PVG_NUMS(type),
+                "a view of type %u is not written", type);
       mtl_release(view->parent);
       free(view);
       return NULL;
@@ -1182,7 +1208,7 @@ mtl_new_texture_view_with(mtl_texture *texture,
    uint8_t operation[64];
    uint8_t channels[4];
    size_t length;
-   view->id = pvg_device_new_id(dev);
+   view->id = pvg_device_new_id(dev, PVG_ID_VIEW);
    if (view->id == 0)
       goto fail;
    bool plain = identity && layout->base_array_layer == 0 &&
@@ -1219,8 +1245,9 @@ mtl_new_texture_view_with(mtl_texture *texture,
           * the texture. */
          return view;
       }
-      pvg_warn_once("a view of part of a texture needs object kind 8, which "
-                    "the kernel driver refused: %s", strerror(-ret));
+      pvg_fault(dev, PVG_E_view_refused, PVG_NUMS(-ret),
+                "a view of part of a texture needs object kind 8, which "
+                "the kernel driver refused: %s", strerror(-ret));
       goto fail;
    }
    if (!whole)
@@ -1267,12 +1294,14 @@ mtl_texture_get_bytes(mtl_texture *texture, void *host_ptr,
                       struct mtl_texture_memory_copy *data)
 {
    /* The texture's paging memory, written back by ring command 53. */
-   pvg_warn_once("reading a texture from the host is not written yet");
+   pvg_fault(((struct pvg_texture *)texture)->dev, PVG_E_texture_read,
+             PVG_NUMS(0), "reading a texture from the host is not written yet");
 }
 
 void
 mtl_texture_replace_region(mtl_texture *texture, const void *host_ptr,
                            struct mtl_texture_memory_copy *data)
 {
-   pvg_warn_once("writing a texture from the host is not written yet");
+   pvg_fault(((struct pvg_texture *)texture)->dev, PVG_E_texture_write,
+             PVG_NUMS(0), "writing a texture from the host is not written yet");
 }

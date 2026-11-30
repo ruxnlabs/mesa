@@ -103,7 +103,8 @@ mtl_sampler_descriptor_set_lod_bias(mtl_sampler_descriptor *descriptor,
 {
    /* Operation 3 has no field for it that was found. */
    if (lod_bias != 0.0f)
-      pvg_warn_once("a sampler's bias on the level of detail is not written");
+      pvg_fault(NULL, PVG_E_sampler_lod_bias, PVG_NUMS(0),
+                "a sampler's bias on the level of detail is not written");
 }
 
 void
@@ -111,7 +112,8 @@ mtl_sampler_descriptor_set_reduction_mode(mtl_sampler_descriptor *descriptor,
                                           enum mtl_sampler_reduction_mode mode)
 {
    if (mode != MTL_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE)
-      pvg_warn_once("a sampler's reduction mode is not written");
+      pvg_fault(NULL, PVG_E_sampler_reduction, PVG_NUMS(mode),
+                "a sampler's reduction mode is not written");
 }
 
 static void
@@ -133,7 +135,7 @@ mtl_new_sampler(mtl_device *device, mtl_sampler_descriptor *descriptor)
    if (sampler == NULL)
       return NULL;
    sampler->dev = dev;
-   uint32_t id = pvg_device_new_id(dev);
+   uint32_t id = pvg_device_new_id(dev, PVG_ID_SAMPLER);
    size_t length =
       id ? pvg_wire_sampler(operation, sizeof(operation), id, &desc->wire) : 0;
    if (length == 0 || pvg_device_new_state(dev, operation, length) != id) {

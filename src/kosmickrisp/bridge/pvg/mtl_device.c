@@ -111,8 +111,20 @@ mtl_drawable_get_texture(void *drawable_ptr)
 
 /* Object numbers. */
 
+/* The gauge of each kind of object number. */
+static const enum pvg_counter id_counters[PVG_ID_KINDS] = {
+   [PVG_ID_HEAP] = PVG_N_ids_heap,
+   [PVG_ID_TEXTURE] = PVG_N_ids_texture,
+   [PVG_ID_SURFACE_TEXTURE] = PVG_N_ids_surface_texture,
+   [PVG_ID_VIEW] = PVG_N_ids_view,
+   [PVG_ID_SAMPLER] = PVG_N_ids_sampler,
+   [PVG_ID_FUNCTION] = PVG_N_ids_function,
+   [PVG_ID_PIPELINE] = PVG_N_ids_pipeline,
+   [PVG_ID_DEPTH_STENCIL] = PVG_N_ids_depth_stencil,
+};
+
 uint32_t
-pvg_device_new_id(struct pvg_device *dev)
+pvg_device_new_id(struct pvg_device *dev, enum pvg_id_kind kind)
 {
    uint32_t id = 0, in_use = 0;
    simple_mtx_lock(&dev->lock);
@@ -126,15 +138,18 @@ pvg_device_new_id(struct pvg_device *dev)
       }
    }
    if (id) {
-      dev->ids_in_use++;
-      if (dev->ids_in_use > dev->most.ids)
-         dev->most.ids = dev->ids_in_use;
+      dev->id_kind[id] = kind;
+      pvg_move(dev, ids, 1);
+      p_atomic_inc(pvg_counter(&dev->scope, id_counters[kind]));
+      pvg_most(dev, ids_most, pvg_read(dev, ids));
    }
-   in_use = dev->ids_in_use;
+   in_use = pvg_read(dev, ids);
    simple_mtx_unlock(&dev->lock);
    pvg_log("object number %u taken, %u in use\n", id, in_use);
    if (id == 0)
-      pvg_warn_once("the task has no free object number");
+      pvg_fault(dev, PVG_E_no_object_number,
+                PVG_NUMS(in_use, dev->max_objects - 1, kind),
+                "the task has no free object number");
    return id;
 }
 
@@ -144,8 +159,10 @@ pvg_device_free_id(struct pvg_device *dev, uint32_t id)
    if (id == 0)
       return;
    simple_mtx_lock(&dev->lock);
-   if (dev->ids[id / 32] & (1u << (id % 32)))
-      dev->ids_in_use--;
+   if (dev->ids[id / 32] & (1u << (id % 32))) {
+      pvg_move(dev, ids, -1);
+      p_atomic_dec(pvg_counter(&dev->scope, id_counters[dev->id_kind[id]]));
+   }
    dev->id_gen[id]++;
    dev->ids[id / 32] &= ~(1u << (id % 32));
    simple_mtx_unlock(&dev->lock);
@@ -168,6 +185,8 @@ pvg_device_new_state(struct pvg_device *dev, const void *operation,
    int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_CREATE, &create);
    if (ret) {
       pvg_log("a state object %u: %s\n", id, strerror(-ret));
+      pvg_scope_event(dev, PVG_E_object_refused,
+                      PVG_NUMS(id, PVG_OBJECT_STATE, -ret));
       return 0;
    }
    return id;
@@ -257,6 +276,15 @@ pvg_device_submit(struct pvg_device *dev,
    }
    if (stamp)
       *stamp = number;
+   if (ret == 0) {
+      uint64_t bytes = 0;
+      for (uint32_t i = 0; i < segment_count; i++)
+         bytes += segments[i].size;
+      pvg_count(dev, submit_segments, segment_count);
+      pvg_count(dev, submit_bytes, bytes);
+      pvg_scope_event(dev, PVG_E_submit,
+                      PVG_NUMS(number, segment_count, resource_count, bytes));
+   }
    pvg_log("submit %llu: %u resources, %u segments: %d\n",
            (unsigned long long)number, resource_count, segment_count, ret);
    if (pvg_debug) {
@@ -281,6 +309,7 @@ pvg_device_wait(struct pvg_device *dev, uint64_t stamp)
       return 0;
 
    int ret;
+   uint64_t start = os_time_get_nano();
    do {
       /* A second at a time, so that a wait that never ends says so. */
       struct drm_pvg_wait wait = {
@@ -291,6 +320,14 @@ pvg_device_wait(struct pvg_device *dev, uint64_t stamp)
       if (ret == -ETIMEDOUT)
          pvg_log("still waiting for submit %llu\n", (unsigned long long)stamp);
    } while (ret == -ETIMEDOUT);
+   uint64_t waited = os_time_get_nano() - start;
+   pvg_count(dev, waits, 1);
+   pvg_count(dev, wait_ns, waited);
+   pvg_most(dev, wait_ns_most, waited);
+   if (waited > 100000000ull) {
+      pvg_count(dev, waits_long, 1);
+      pvg_scope_event(dev, PVG_E_wait_long, PVG_NUMS(stamp, waited));
+   }
    if (ret == 0 || ret == -EIO) {
       simple_mtx_lock(&dev->lock);
       /* Numbers are done in their order. */
@@ -476,10 +513,13 @@ say_stats(struct pvg_device *dev)
            "submit %u of %u, %u submits, %u not sent for their list, most "
            "segments a command buffer %u in %u buffer objects, longest "
            "segment %llu bytes\n",
-           dev->most.ids, dev->max_objects - 1, dev->most.resources,
-           dev->max_resources, dev->most.submits, dev->most.refused,
-           dev->most.segments, dev->most.chunks,
-           (unsigned long long)dev->most.segment_bytes);
+           (unsigned)pvg_read(dev, ids_most), dev->max_objects - 1,
+           (unsigned)pvg_read(dev, resources_most), dev->max_resources,
+           (unsigned)pvg_read(dev, submits),
+           (unsigned)pvg_read(dev, submits_not_sent),
+           (unsigned)pvg_read(dev, segments_most),
+           (unsigned)pvg_read(dev, chunks_most),
+           (unsigned long long)pvg_read(dev, segment_bytes_most));
    /* What the command buffers reached (mtl_command_buffer.h), and what a
     * submit would name if it named everything: the heaps and textures. */
    fprintf(stderr,
@@ -487,14 +527,17 @@ say_stats(struct pvg_device *dev)
            "whole list (kernel %u, stages %u, predicate %u, update after "
            "bind %u, memory %u, address %u), most heaps %u, most textures "
            "%u, %u heaps named always for an address\n",
-           dev->reach_all ? "all" : "followed", dev->reach.whole,
-           dev->reach.command_buffers, dev->reach.kinds[MTL_REACH_KERNEL],
-           dev->reach.kinds[MTL_REACH_STAGES],
-           dev->reach.kinds[MTL_REACH_PREDICATE],
-           dev->reach.kinds[MTL_REACH_UPDATE_AFTER_BIND],
-           dev->reach.kinds[MTL_REACH_MEMORY],
-           dev->reach.kinds[MTL_REACH_ADDRESS], dev->reach.heaps,
-           dev->reach.textures, dev->reach.always);
+           dev->reach_all ? "all" : "followed", (unsigned)pvg_read(dev, whole),
+           (unsigned)pvg_read(dev, command_buffers),
+           (unsigned)pvg_read(dev, whole_kernel),
+           (unsigned)pvg_read(dev, whole_stages),
+           (unsigned)pvg_read(dev, whole_predicate),
+           (unsigned)pvg_read(dev, whole_update_after_bind),
+           (unsigned)pvg_read(dev, whole_memory),
+           (unsigned)pvg_read(dev, whole_address),
+           (unsigned)pvg_read(dev, heaps_most),
+           (unsigned)pvg_read(dev, textures_most),
+           (unsigned)pvg_read(dev, heaps_always));
    /* The slabs (mtl_heap.c): what small heaps cost together, and the heaps
     * that have a buffer object of their own. */
    fprintf(stderr,
@@ -502,12 +545,15 @@ say_stats(struct pvg_device *dev)
            "once, most %llu bytes held, most %llu bytes in use, %u pieces, "
            "alone %u too large and %u asked, now %u slabs with %llu bytes "
            "in use\n",
-           dev->slabs_on ? "on" : "off", dev->slab.made,
-           (unsigned long long)PVG_SLAB_BYTES, dev->slab.most,
-           (unsigned long long)dev->slab.most_held,
-           (unsigned long long)dev->slab.most_used, dev->slab.pieces,
-           dev->slab.large, dev->slab.asked, dev->slab.now,
-           (unsigned long long)dev->slab.used);
+           dev->slabs_on ? "on" : "off", (unsigned)pvg_read(dev, slabs_made),
+           (unsigned long long)PVG_SLAB_BYTES,
+           (unsigned)pvg_read(dev, slabs_most),
+           (unsigned long long)pvg_read(dev, slab_bytes_most),
+           (unsigned long long)pvg_read(dev, slab_used_most),
+           (unsigned)pvg_read(dev, slab_pieces),
+           (unsigned)pvg_read(dev, heaps_large),
+           (unsigned)pvg_read(dev, heaps_asked), (unsigned)pvg_read(dev, slabs),
+           (unsigned long long)pvg_read(dev, slab_used));
 }
 
 /* The shaders' line. A shader here is one of Vulkan's, a stage of a
@@ -518,7 +564,40 @@ void
 mtl_device_count_shader(mtl_device *device, bool from_cache)
 {
    struct pvg_device *dev = device;
-   p_atomic_inc(from_cache ? &dev->shaders_cached : &dev->shaders_compiled);
+   if (from_cache)
+      pvg_count(dev, shaders_cached, 1);
+   else
+      pvg_count(dev, shaders_compiled, 1);
+}
+
+void
+mtl_device_note_compile(mtl_device *device, uint32_t shaders, uint64_t ns)
+{
+   struct pvg_device *dev = device;
+   pvg_count(dev, shader_ns, ns);
+   pvg_scope_event(dev, PVG_E_shaders, PVG_NUMS(shaders, ns));
+}
+
+void
+mtl_device_note_swapchain(mtl_device *device, uint32_t width, uint32_t height,
+                          uint32_t images, int result)
+{
+   struct pvg_device *dev = device;
+   if (result == 0)
+      pvg_count(dev, swapchains, 1);
+   pvg_scope_event(dev, PVG_E_swapchain,
+                   PVG_NUMS(width, height, images, -(int64_t)result));
+}
+
+void
+mtl_device_note_present(mtl_device *device, uint32_t images, int result)
+{
+   struct pvg_device *dev = device;
+   /* Suboptimal is positive: the image was shown. */
+   if (result >= 0)
+      pvg_count(dev, frames, images);
+   else
+      pvg_scope_event(dev, PVG_E_swapchain_gone, PVG_NUMS(-(int64_t)result));
 }
 
 static void
@@ -526,8 +605,8 @@ say_stats_shaders(struct pvg_device *dev)
 {
    fprintf(stderr,
            "kk-pvg: stats: shaders: %u compiled, %u taken from the cache\n",
-           p_atomic_read(&dev->shaders_compiled),
-           p_atomic_read(&dev->shaders_cached));
+           (unsigned)pvg_read(dev, shaders_compiled),
+           (unsigned)pvg_read(dev, shaders_cached));
 }
 
 static void
@@ -561,11 +640,6 @@ static void
 device_destroy(struct pvg_object *object)
 {
    struct pvg_device *dev = (struct pvg_device *)object;
-   if (dev->stats) {
-      say_stats(dev);
-      say_stats_shaders(dev);
-      keep_for_stats(dev, false);
-   }
    mtl_release(dev->scratch);
    if (dev->own_cpu)
       munmap(dev->own_cpu, dev->own_size);
@@ -575,6 +649,16 @@ device_destroy(struct pvg_object *object)
    }
    util_dynarray_foreach(&dev->depth_stencils, struct pvg_depth_stencil *, s)
       mtl_release(*s);
+   /* Nothing counts from here on: the lines, then the scope's end. A device
+    * that could not be set up may have no counters. */
+   if (dev->stats) {
+      if (dev->scope.counts) {
+         say_stats(dev);
+         say_stats_shaders(dev);
+      }
+      keep_for_stats(dev, false);
+   }
+   pvg_scope_fini(dev);
    util_dynarray_fini(&dev->depth_stencils);
    util_dynarray_fini(&dev->slabs);
    util_dynarray_fini(&dev->heaps);
@@ -582,6 +666,7 @@ device_destroy(struct pvg_object *object)
    util_dynarray_fini(&dev->surface_views);
    free(dev->ids);
    free(dev->id_gen);
+   free(dev->id_kind);
    if (dev->last_fence >= 0)
       close(dev->last_fence);
    if (dev->fence_in >= 0)
@@ -648,6 +733,13 @@ mtl_device_create(void)
        dev->max_buffers < 2 || dev->task_bytes == 0)
       goto fail;
 
+   /* The limits are the first thing the scope's file says, and nothing is
+    * counted before the scope is there. A file that is no pvg device's
+    * leaves none. */
+   pvg_scope_init(dev);
+   if (dev->scope.counts == NULL)
+      goto fail;
+
    /* KK_PVG_REACH=all: every segment names all the device has. So it does
     * when the task has more object numbers than a command buffer has bits. */
    /* KK_PVG_SLAB=0: no heap is a piece of a slab. */
@@ -664,7 +756,8 @@ mtl_device_create(void)
 
    dev->ids = calloc(DIV_ROUND_UP(dev->max_objects, 32), sizeof(uint32_t));
    dev->id_gen = calloc(dev->max_objects, sizeof(uint32_t));
-   if (dev->ids == NULL || dev->id_gen == NULL)
+   dev->id_kind = calloc(dev->max_objects, sizeof(uint8_t));
+   if (dev->ids == NULL || dev->id_gen == NULL || dev->id_kind == NULL)
       goto fail;
 
    /* The bridge's own memory, for the commands it sends of its own. */
@@ -679,7 +772,7 @@ mtl_device_create(void)
       dev->own_cpu = NULL;
       goto fail;
    }
-   dev->allocated += bo.size;
+   pvg_stats_bo(dev, bo.size);
 
    /* The page that placing submits write. */
    dev->scratch = pvg_heap_new_alone(dev, PVG_WIRE_PAGE);
@@ -783,7 +876,7 @@ uint64_t
 mtl_device_current_allocated_size(mtl_device *dev)
 {
    struct pvg_device *pdev = dev;
-   return pdev->allocated;
+   return pvg_read(pdev, bo_bytes);
 }
 
 uint32_t
@@ -875,6 +968,7 @@ mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
                                   uint64_t size_B)
 {
    /* Would need the kernel driver to pin a program's pages. */
-   pvg_warn_once("memory of the program's own can't be a buffer yet");
+   pvg_fault(device, PVG_E_buffer_no_copy, PVG_NUMS(size_B),
+             "memory of the program's own can't be a buffer yet");
    return NULL;
 }

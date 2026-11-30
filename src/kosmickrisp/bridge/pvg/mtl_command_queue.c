@@ -69,7 +69,7 @@ command_buffer_destroy(struct pvg_object *object)
       munmap(chunk->cpu, chunk->size);
       struct drm_gem_close close_bo = {.handle = chunk->handle};
       pvg_ioctl(cmd->dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
-      cmd->dev->allocated -= chunk->size;
+      pvg_stats_bo(cmd->dev, -(int64_t)chunk->size);
    }
    util_dynarray_fini(&cmd->chunks);
    mtl_release(cmd->args);
@@ -87,8 +87,12 @@ add_chunk(struct pvg_command_buffer *cmd)
 {
    struct pvg_device *dev = cmd->dev;
    struct drm_pvg_bo_create bo = {.size = PVG_COMMAND_BYTES};
-   if (pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo))
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo);
+   if (ret) {
+      pvg_count(dev, bo_refused, 1);
+      pvg_scope_event(dev, PVG_E_bo_refused, PVG_NUMS(bo.size, -ret, 4));
       return false;
+   }
    void *cpu =
       mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd, bo.offset);
    if (cpu == MAP_FAILED) {
@@ -101,7 +105,7 @@ add_chunk(struct pvg_command_buffer *cmd)
                                          .cpu = cpu,
                                          .size = bo.size,
                                       }));
-   dev->allocated += bo.size;
+   pvg_stats_bo(dev, bo.size);
    return true;
 }
 
@@ -191,7 +195,8 @@ pvg_command_buffer_make_room(struct pvg_command_buffer *cmd, size_t bytes)
    if (cmd->chunk + 1 ==
           util_dynarray_num_elements(&cmd->chunks, struct pvg_command_chunk) &&
        !add_chunk(cmd)) {
-      pvg_warn_once("no memory for a command buffer's next segments");
+      pvg_fault(cmd->dev, PVG_E_segments_no_memory, PVG_NUMS(bytes),
+                "no memory for a command buffer's next segments");
       cmd->failed = true;
       return false;
    }
@@ -229,7 +234,8 @@ pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd)
    uint32_t first = cmd->open_uses;
    cmd->open_uses = uses;
    if (length == 0 || cmd->wire.failed) {
-      pvg_warn_once("a segment is longer than the memory it was given");
+      pvg_fault(cmd->dev, PVG_E_segment_too_long, PVG_NUMS(length),
+                "a segment is longer than the memory it was given");
       cmd->failed = true;
       return;
    }
@@ -244,7 +250,7 @@ pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd)
                                            .first_use = first,
                                            .use_count = uses - first,
                                         }));
-   pvg_stats_segment(cmd->dev, length);
+   pvg_most(cmd->dev, segment_bytes_most, length);
 }
 
 void
@@ -273,7 +279,9 @@ mtl_command_resolve_counter_heap(mtl_command_buffer *command_buffer,
       struct pvg_heap *h =
          pvg_device_heap_at(cmd->dev, dst_addr + 8 * i, &offset);
       if (h == NULL || h->cpu == NULL || offset + 8 > h->size) {
-         pvg_warn_once("a timestamp's address lies in no heap");
+         pvg_fault(cmd->dev, PVG_E_timestamp_no_heap,
+                   PVG_NUMS(dst_addr + 8 * i),
+                   "a timestamp's address lies in no heap");
          cmd->failed = true;
          return;
       }
@@ -351,6 +359,9 @@ struct pvg_pending {
    struct util_dynarray times;  /* struct pvg_pending_time */
    bool failed; /* refused before it was queued */
    const char *message;
+   /* What it failed for, as the scope's code, and at which submit. */
+   enum pvg_scope_code cause;
+   uint64_t cause_stamp;
    struct pvg_commit_options *options; /* or NULL */
    struct pvg_event *event;            /* or NULL */
    uint64_t value;
@@ -423,33 +434,46 @@ lost_by_test(void)
    return at != UINT64_MAX && p_atomic_inc_return(&done) >= at;
 }
 
-/* Waits for each number of a pending entry and finishes it. */
+/* Waits for each number of a pending entry and finishes it. An entry that
+ * ends in an error is what the Vulkan part takes for a lost device: the
+ * scope says so, with the code of what the entry failed for. */
 static void
 complete(struct pvg_queue *queue, struct pvg_pending *p)
 {
+   struct pvg_device *dev = queue->dev;
    enum mtl_command_queue_error error =
       p->failed ? MTL_COMMAND_QUEUE_ERROR_INTERNAL : MTL_COMMAND_QUEUE_ERROR_NONE;
    const char *message = p->message;
+   enum pvg_scope_code cause = p->cause;
+   uint64_t at = p->cause_stamp;
    util_dynarray_foreach(&p->stamps, uint64_t, stamp) {
-      int ret = pvg_device_wait(queue->dev, *stamp);
+      int ret = pvg_device_wait(dev, *stamp);
       pvg_log("submit %llu done: %d\n", (unsigned long long)*stamp, ret);
       if (ret) {
          error = MTL_COMMAND_QUEUE_ERROR_INTERNAL;
          message = ret == -EIO ? "the device refused a command buffer"
                                : "waiting for a submit failed";
+         cause = ret == -EIO ? PVG_E_device_refused : PVG_E_wait_failed;
+         at = *stamp;
+         pvg_scope_event(dev, cause, PVG_NUMS(*stamp, -ret));
       } else if (lost_by_test()) {
          error = MTL_COMMAND_QUEUE_ERROR_INTERNAL;
          message = "a loss made by KK_PVG_LOSE_AT";
+         cause = PVG_E_lose_at;
+         at = *stamp;
+         pvg_scope_event(dev, cause, PVG_NUMS(*stamp));
       }
       uint64_t time = 0;
       util_dynarray_foreach(&p->times, struct pvg_pending_time, t) {
          if (t->stamp != *stamp)
             continue;
          if (time == 0)
-            time = next_time(queue->dev);
+            time = next_time(dev);
          *t->cpu = time;
       }
    }
+   if (error != MTL_COMMAND_QUEUE_ERROR_NONE)
+      pvg_scope_lost(dev, cause, at, message);
    finish(p, error, message);
 }
 
@@ -639,6 +663,8 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          return;
       p->failed = true;
       p->message = "no memory for the resource list";
+      p->cause = PVG_E_commit_no_memory;
+      pvg_scope_event(dev, p->cause, PVG_NUMS(0));
       p->options = mtl_retain(options);
       add_pending(q, p);
       return;
@@ -654,18 +680,25 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          util_dynarray_num_elements(&cmd->segments, struct pvg_command_segment);
       pvg_log("commit: a command buffer of %u segments in %u buffer objects%s\n",
               segment_count, cmd->chunk + 1, cmd->failed ? ", failed" : "");
-      pvg_stats_command_buffer(dev, segment_count, cmd->chunk + 1);
-      dev->reach.command_buffers++;
+      pvg_most(dev, segments_most, segment_count);
+      pvg_most(dev, chunks_most, cmd->chunk + 1);
+      pvg_count(dev, command_buffers, 1);
       if (cmd->reach_whole) {
-         dev->reach.whole++;
+         pvg_count(dev, whole, 1);
+         /* The kinds' counters lie in the order of the kinds. */
+         static_assert(PVG_N_whole_address - PVG_N_whole_kernel ==
+                          MTL_REACH_KINDS - 1,
+                       "a counter for each kind");
          for (unsigned k = 0; k < MTL_REACH_KINDS; k++) {
             if (cmd->reach_whole & (1u << k))
-               dev->reach.kinds[k]++;
+               p_atomic_inc(pvg_counter(&dev->scope, PVG_N_whole_kernel + k));
          }
       }
       if (cmd->failed) {
          p->failed = true;
          p->message = "the bridge could not write a command";
+         p->cause = PVG_E_command_not_written;
+         pvg_scope_event(dev, p->cause, PVG_NUMS(0));
          continue;
       }
       uint32_t per_submit = MIN2(dev->max_buffers, 16);
@@ -697,6 +730,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
           * KK_PVG_SPLIT=0 leaves the submit whole, to be refused. */
          while (resources > dev->max_resources && n > 1 && split_submits()) {
             n /= 2;
+            pvg_count(dev, submits_split, 1);
             resources =
                list_resources(dev, cmd, s, n, list, dev->max_resources, seen);
             timed = false;
@@ -705,14 +739,19 @@ mtl_command_queue_commit(mtl_command_queue *queue,
                   timed = true;
             }
          }
-         pvg_stats_submit(dev, resources);
+         pvg_count(dev, submits, 1);
+         pvg_most(dev, resources_most, resources);
          if (resources > dev->max_resources) {
             simple_mtx_unlock(&dev->submit_lock);
             /* A short list would leave out what a segment names: the rest
              * of the command buffer is not sent. */
-            pvg_warn_once("%u segments of a submit name %u resources, and "
-                          "the device takes %u: it is not sent",
-                          n, resources, dev->max_resources);
+            pvg_count(dev, submits_not_sent, 1);
+            pvg_fault(dev, PVG_E_submit_not_sent,
+                      PVG_NUMS(n, resources, dev->max_resources),
+                      "%u segments of a submit name %u resources, and "
+                      "the device takes %u: it is not sent",
+                      n, resources, dev->max_resources);
+            p->cause = PVG_E_submit_not_sent;
             p->failed = true;
             p->message = "a submit names more resources than the device takes";
             stopped = true;
@@ -730,8 +769,13 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          simple_mtx_unlock(&dev->submit_lock);
          s += n;
          if (ret) {
-            pvg_warn_once("a submit of %u resources was refused: %s",
-                          resources, strerror(-ret));
+            pvg_count(dev, submits_refused, 1);
+            pvg_fault(dev, PVG_E_submit_refused,
+                      PVG_NUMS(resources, n, -ret),
+                      "a submit of %u resources was refused: %s", resources,
+                      strerror(-ret));
+            p->cause = PVG_E_submit_refused;
+            p->cause_stamp = stamp;
             p->failed = true;
             p->message = ret == -EIO ? "the device refused a command buffer"
                                      : "the submit was refused";
@@ -748,6 +792,9 @@ mtl_command_queue_commit(mtl_command_queue *queue,
             if (ret) {
                p->failed = true;
                p->message = "a submit with a timestamp failed";
+               p->cause = PVG_E_timed_submit_failed;
+               p->cause_stamp = stamp;
+               pvg_scope_event(dev, p->cause, PVG_NUMS(stamp, -ret));
             }
             uint64_t time = next_time(dev);
             util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {

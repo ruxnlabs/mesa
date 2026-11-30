@@ -409,7 +409,7 @@ mtl_new_depth_stencil_state(mtl_device *device,
    if (state == NULL)
       return NULL;
    state->dev = dev;
-   uint32_t id = pvg_device_new_id(dev);
+   uint32_t id = pvg_device_new_id(dev, PVG_ID_DEPTH_STENCIL);
    size_t length = id ? pvg_wire_depth_stencil(operation, sizeof(operation),
                                                id, &desc->wire)
                       : 0;
