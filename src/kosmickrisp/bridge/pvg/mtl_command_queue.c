@@ -304,6 +304,8 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    memset(cmd->reach, 0, sizeof(cmd->reach));
    memset(cmd->reach_pass, 0, sizeof(cmd->reach_pass));
    cmd->reach_whole = 0;
+   cmd->reach_whole_pass = 0;
+   cmd->reach_whole_ever = 0;
    cmd->reach_serial++;
    util_dynarray_clear(&cmd->written);
    pvg_command_buffer_release_held(cmd);
@@ -893,14 +895,14 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       pvg_most(dev, segments_most, segment_count);
       pvg_most(dev, chunks_most, chunk_count);
       pvg_count(dev, command_buffers, 1);
-      if (cmd->reach_whole) {
+      if (cmd->reach_whole_ever) {
          pvg_count(dev, whole, 1);
          /* The kinds' counters lie in the order of the kinds. */
          static_assert(PVG_N_whole_address - PVG_N_whole_kernel ==
                           MTL_REACH_KINDS - 1,
                        "a counter for each kind");
          for (unsigned k = 0; k < MTL_REACH_KINDS; k++) {
-            if (cmd->reach_whole & (1u << k))
+            if (cmd->reach_whole_ever & (1u << k))
                p_atomic_inc(pvg_counter(&dev->scope, PVG_N_whole_kernel + k));
          }
       }

@@ -214,6 +214,25 @@ pass_reach(void)
    return pass;
 }
 
+/* Whether a set that may change after it is bound makes only the passes
+ * that draw with it name every texture: the kind is kept as what a pass's
+ * sets reach is, until the pass's segments are written. A game keeps its
+ * textures in one such table and has some hundred passes in a command
+ * buffer, of which a depth pass, a blit by a shader and the interface's
+ * read none of it; each segment that names some thousand textures costs
+ * milliseconds on the host's side. KK_PVG_PASS_WHOLE=0 keeps the kind for
+ * the whole command buffer, as before. */
+static bool
+pass_whole(void)
+{
+   static int pass = -1;
+   if (pass < 0) {
+      const char *value = getenv("KK_PVG_PASS_WHOLE");
+      pass = pass_reach() && !(value && value[0] == '0');
+   }
+   return pass;
+}
+
 /* Whether a segment names every surface's texture and every view of one,
  * as it did before a shader's reach was kept for them too:
  * KK_PVG_SURFACES=all. */
@@ -231,9 +250,9 @@ every_surface(void)
 /* Whether a shader of the command buffer reads the surface's texture: a
  * descriptor of a view of it was reached (mtl_reach_texture, which says a
  * linear texture by its heap). */
-/* Whether the command buffer names every texture: one that used a set whose
- * descriptors may change after it is bound, which says nothing of what it
- * holds. The other ways the driver does not follow (a kernel's addresses, a
+/* Whether the segment to be written names every texture: its pass, or a
+ * dispatch since the pass before, used a set whose descriptors may change
+ * after it is bound, which says nothing of what it holds. The other ways the driver does not follow (a kernel's addresses, a
  * geometry or tessellation stage run as kernels, a predicate, a fill of
  * memory) reach memory by its address, which is a heap's and never a
  * texture's: they name every heap, and the textures their sets say. An X
@@ -243,7 +262,8 @@ static bool
 every_texture(const struct pvg_command_buffer *cmd)
 {
    return cmd->dev->reach_all ||
-          (cmd->reach_whole & (1u << MTL_REACH_UPDATE_AFTER_BIND));
+          ((cmd->reach_whole | cmd->reach_whole_pass) &
+           (1u << MTL_REACH_UPDATE_AFTER_BIND));
 }
 
 static bool
@@ -280,7 +300,8 @@ static uint32_t
 reachable(struct pvg_command_buffer *cmd)
 {
    struct pvg_device *dev = cmd->dev;
-   bool all = dev->reach_all || cmd->reach_whole;
+   uint32_t whole = cmd->reach_whole | cmd->reach_whole_pass;
+   bool all = dev->reach_all || whole;
    uint32_t most = dev->max_resources;
    uint32_t n = 0, heaps = 0, surfaces = 0;
    util_dynarray_clear(&cmd->names);
@@ -319,11 +340,11 @@ reachable(struct pvg_command_buffer *cmd)
    /* What a list near the device's number is made of, said once. */
    if (n + surfaces > dev->max_resources * 3 / 4)
       pvg_fault(dev, PVG_E_segment_list_long,
-                PVG_NUMS(heaps, n - heaps, surfaces, cmd->reach_whole),
+                PVG_NUMS(heaps, n - heaps, surfaces, whole),
                 "a segment names %u heaps, %u textures and %u surfaces' "
                 "textures (everything for kinds %#x), of %u heaps and %u "
                 "textures the device has",
-                heaps, n - heaps, surfaces, cmd->reach_whole,
+                heaps, n - heaps, surfaces, whole,
                 (uint32_t)util_dynarray_num_elements(&dev->heaps,
                                                      struct pvg_heap *),
                 (uint32_t)util_dynarray_num_elements(&dev->textures,
@@ -833,6 +854,7 @@ write_render(struct pvg_render_encoder *render)
     * pass's to say again, at its own draws. */
    if (pass_reach())
       memset(cmd->reach_pass, 0, sizeof(cmd->reach_pass));
+   cmd->reach_whole_pass = 0;
 }
 
 /* Ends the segment a compute encoder has open, if it has one. */
@@ -1744,9 +1766,15 @@ mtl_command_buffer_reach_all(mtl_command_buffer *command_buffer,
    struct pvg_command_buffer *cmd = command_buffer;
    if (cmd == NULL || cmd->dev->reach_all)
       return;
-   if (cmd->reach_whole == 0)
+   /* A kind that is new to the segments to come: an open compute segment
+    * has named too little. */
+   if (!((cmd->reach_whole | cmd->reach_whole_pass) & (1u << kind)))
       cmd->reach_serial++;
-   cmd->reach_whole |= 1u << kind;
+   cmd->reach_whole_ever |= 1u << kind;
+   if (kind == MTL_REACH_UPDATE_AFTER_BIND && pass_whole())
+      cmd->reach_whole_pass |= 1u << kind;
+   else
+      cmd->reach_whole |= 1u << kind;
 }
 
 void

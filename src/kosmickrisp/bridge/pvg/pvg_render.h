@@ -120,6 +120,13 @@ struct pvg_command_buffer {
    uint32_t reach_pass[MTL_REACH_WORDS];
    uint32_t reach_serial;
    uint32_t reach_whole;
+   /* The kinds a draw or a dispatch said since the last render pass was
+    * written, of those that are kept for a pass (mtl_encoder.c,
+    * pass_whole): a set that may change after it is bound makes the passes
+    * that draw with it name every texture, and no other. reach_whole_ever
+    * is every kind the command buffer had, for the commit's counters. */
+   uint32_t reach_whole_pass;
+   uint32_t reach_whole_ever;
    uint64_t last_stamp; /* the last submit of its segments */
 
    /* Textures written by its render passes and blits, to be listed as
