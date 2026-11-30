@@ -6,7 +6,8 @@
  * mtl_argument_table.h and mtl_sync.h.
  *
  * The queue is the task's ring. A command buffer is a list of segments in
- * buffer objects of its own; its commit is ring command 67 with what its
+ * memory of its own, which a commit copies into buffer objects of the
+ * device's pool (pvg_render.h); the commit is ring command 67 with what the
  * segments name in the resource list, at most 16 segments a submit, so a
  * longer one goes as several submits in order. On version 1 of the
  * interface a submit returns when the GPU is done, and the feedback handlers
@@ -61,16 +62,161 @@ mtl_command_allocator_reset(mtl_command_allocator *allocator)
 {
 }
 
+/* A buffer object for commands, mapped. */
+static bool
+new_command_bo(struct pvg_device *dev, struct pvg_command_chunk *chunk,
+               uint32_t why)
+{
+   struct drm_pvg_bo_create bo = {.size = PVG_COMMAND_BYTES};
+   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo);
+   if (ret) {
+      pvg_count(dev, bo_refused, 1);
+      pvg_scope_event(dev, PVG_E_bo_refused, PVG_NUMS(bo.size, -ret, why));
+      return false;
+   }
+   void *cpu =
+      mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd, bo.offset);
+   if (cpu == MAP_FAILED) {
+      struct drm_gem_close close_bo = {.handle = bo.handle};
+      pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+      return false;
+   }
+   *chunk = (struct pvg_command_chunk){
+      .handle = bo.handle,
+      .cpu = cpu,
+      .size = bo.size,
+   };
+   pvg_stats_bo(dev, bo.size);
+   pvg_move(dev, command_bytes, bo.size);
+   pvg_most(dev, command_bytes_most, pvg_read(dev, command_bytes));
+   return true;
+}
+
+/* Lets go of a chunk: a buffer object, which the kernel driver keeps in the
+ * task for as long as a submit that names it has not ended, or memory. */
+static void
+free_chunk(struct pvg_device *dev, struct pvg_command_chunk *chunk)
+{
+   munmap(chunk->cpu, chunk->size);
+   if (chunk->handle == 0) {
+      pvg_move(dev, command_memory, -(int64_t)chunk->size);
+      return;
+   }
+   struct drm_gem_close close_bo = {.handle = chunk->handle};
+   pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+   pvg_stats_bo(dev, -(int64_t)chunk->size);
+   pvg_move(dev, command_bytes, -(int64_t)chunk->size);
+}
+
+/* The pool. A commit copies its segments into the buffer object the device
+ * is filling, one after the other, and a commit after it goes on where it
+ * ended: a frame's commits lie in one or two. Each entry of the queue with
+ * segments in a buffer object has a hold on it until its submits are done,
+ * since the host reads the segments when it runs them; the device has one
+ * on the one it fills. With only the device's left it is filled from its
+ * start again, and one that is full and let go by all is kept for the next
+ * time one is needed, up to PVG_COMMAND_POOL_MOST of them. */
+struct pvg_pool_chunk {
+   struct pvg_command_chunk chunk;
+   uint64_t used;
+   uint32_t holds;
+   /* A submit that names it may not have ended, its wait having failed: it
+    * is not written again. */
+   bool spoiled;
+};
+
+/* With the pool's lock held. What is to be closed is handed back, to be
+ * closed without the lock. */
+static struct pvg_pool_chunk *
+pool_let_go(struct pvg_device *dev, struct pvg_pool_chunk *pc)
+{
+   if (--pc->holds) {
+      if (pc->holds == 1 && pc == dev->command_fill && !pc->spoiled)
+         pc->used = 0;
+      return NULL;
+   }
+   if (pc->spoiled ||
+       util_dynarray_num_elements(&dev->command_pool, struct pvg_pool_chunk *) >=
+          PVG_COMMAND_POOL_MOST)
+      return pc;
+   pc->used = 0;
+   util_dynarray_append(&dev->command_pool, pc);
+   pvg_move(dev, command_pool_bytes, pc->chunk.size);
+   return NULL;
+}
+
+static void
+pool_close(struct pvg_device *dev, struct pvg_pool_chunk *pc)
+{
+   if (pc == NULL)
+      return;
+   free_chunk(dev, &pc->chunk);
+   free(pc);
+}
+
+/* Room for `size` bytes of a segment in the buffer object being filled, or
+ * in the next when that one has less: where, and the buffer object, which
+ * is the caller's to hold. */
+static struct pvg_pool_chunk *
+pool_room(struct pvg_device *dev, uint64_t size, uint64_t *offset,
+          struct pvg_pool_chunk *held)
+{
+   struct pvg_pool_chunk *full = NULL;
+   if (size > PVG_COMMAND_BYTES)
+      return NULL;
+   simple_mtx_lock(&dev->command_pool_lock);
+   struct pvg_pool_chunk *pc = dev->command_fill;
+   if (pc == NULL || pc->spoiled || size > pc->chunk.size - pc->used) {
+      if (pc) {
+         dev->command_fill = NULL;
+         full = pool_let_go(dev, pc);
+      }
+      if (util_dynarray_num_elements(&dev->command_pool,
+                                     struct pvg_pool_chunk *)) {
+         pc = util_dynarray_pop(&dev->command_pool, struct pvg_pool_chunk *);
+         pvg_move(dev, command_pool_bytes, -(int64_t)pc->chunk.size);
+      } else {
+         pc = calloc(1, sizeof(*pc));
+         if (pc && !new_command_bo(dev, &pc->chunk, 6)) {
+            free(pc);
+            pc = NULL;
+         }
+      }
+      if (pc) {
+         pc->holds = 1;
+         dev->command_fill = pc;
+      }
+   }
+   if (pc) {
+      *offset = pc->used;
+      pc->used += size;
+      if (pc != held)
+         pc->holds++;
+   }
+   simple_mtx_unlock(&dev->command_pool_lock);
+   pool_close(dev, full);
+   return pc;
+}
+
+void
+pvg_command_pool_fini(struct pvg_device *dev)
+{
+   if (dev->command_fill)
+      pool_close(dev, dev->command_fill);
+   dev->command_fill = NULL;
+   util_dynarray_foreach(&dev->command_pool, struct pvg_pool_chunk *, pc) {
+      pvg_move(dev, command_pool_bytes, -(int64_t)(*pc)->chunk.size);
+      pool_close(dev, *pc);
+   }
+   util_dynarray_fini(&dev->command_pool);
+}
+
 static void
 command_buffer_destroy(struct pvg_object *object)
 {
    struct pvg_command_buffer *cmd = (struct pvg_command_buffer *)object;
-   util_dynarray_foreach(&cmd->chunks, struct pvg_command_chunk, chunk) {
-      munmap(chunk->cpu, chunk->size);
-      struct drm_gem_close close_bo = {.handle = chunk->handle};
-      pvg_ioctl(cmd->dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
-      pvg_stats_bo(cmd->dev, -(int64_t)chunk->size);
-   }
+   util_dynarray_foreach(&cmd->chunks, struct pvg_command_chunk, chunk)
+      free_chunk(cmd->dev, chunk);
    util_dynarray_fini(&cmd->chunks);
    mtl_release(cmd->args);
    util_dynarray_fini(&cmd->segments);
@@ -81,31 +227,25 @@ command_buffer_destroy(struct pvg_object *object)
    util_dynarray_fini(&cmd->held);
 }
 
-/* One more buffer object for a command buffer's segments. */
+/* One more chunk for a command buffer's segments: memory of the process's,
+ * which costs what is written of it, or with the pool switched off a buffer
+ * object. */
 static bool
 add_chunk(struct pvg_command_buffer *cmd)
 {
    struct pvg_device *dev = cmd->dev;
-   struct drm_pvg_bo_create bo = {.size = PVG_COMMAND_BYTES};
-   int ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_BO_CREATE, &bo);
-   if (ret) {
-      pvg_count(dev, bo_refused, 1);
-      pvg_scope_event(dev, PVG_E_bo_refused, PVG_NUMS(bo.size, -ret, 4));
+   struct pvg_command_chunk chunk;
+   if (dev->command_pool_on) {
+      void *cpu = mmap(NULL, PVG_COMMAND_BYTES, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (cpu == MAP_FAILED)
+         return false;
+      chunk = (struct pvg_command_chunk){.cpu = cpu, .size = PVG_COMMAND_BYTES};
+      pvg_move(dev, command_memory, chunk.size);
+   } else if (!new_command_bo(dev, &chunk, 4)) {
       return false;
    }
-   void *cpu =
-      mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd, bo.offset);
-   if (cpu == MAP_FAILED) {
-      struct drm_gem_close close_bo = {.handle = bo.handle};
-      pvg_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
-      return false;
-   }
-   util_dynarray_append(&cmd->chunks, ((struct pvg_command_chunk){
-                                         .handle = bo.handle,
-                                         .cpu = cpu,
-                                         .size = bo.size,
-                                      }));
-   pvg_stats_bo(dev, bo.size);
+   util_dynarray_append(&cmd->chunks, chunk);
    return true;
 }
 
@@ -130,12 +270,13 @@ mtl_new_command_buffer(mtl_device *device)
    util_dynarray_init(&cmd->stamps, NULL);
    util_dynarray_init(&cmd->written, NULL);
    util_dynarray_init(&cmd->held, NULL);
-   if (!add_chunk(cmd)) {
+   /* Memory is mapped when the first segment asks for room; a buffer
+    * object of its own it has from the start, as it always had. */
+   if (!dev->command_pool_on && !add_chunk(cmd)) {
       mtl_release(cmd);
       return NULL;
    }
-   struct pvg_command_chunk *chunk = chunk_at(cmd, 0);
-   pvg_wire_init(&cmd->wire, chunk->cpu, chunk->size);
+   pvg_wire_init(&cmd->wire, NULL, 0);
    return cmd;
 }
 
@@ -144,12 +285,14 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
                          mtl_command_allocator *allocator)
 {
    struct pvg_command_buffer *cmd = command_buffer;
-   /* The host reads the segments when it runs them: they are written again
-    * only once the last submit of them is done. */
+   /* The host reads the segments of a buffer object of the command
+    * buffer's own when it runs them: they are written again only once the
+    * last submit of them is done. So are its draws' arguments, and what it
+    * holds is let go below. */
    pvg_device_wait(cmd->dev, cmd->last_stamp);
+   /* No memory until a segment asks for room, which gives the first chunk. */
    cmd->chunk = 0;
-   struct pvg_command_chunk *chunk = chunk_at(cmd, 0);
-   pvg_wire_init(&cmd->wire, chunk->cpu, chunk->size);
+   pvg_wire_init(&cmd->wire, NULL, 0);
    util_dynarray_clear(&cmd->segments);
    util_dynarray_clear(&cmd->uses);
    util_dynarray_clear(&cmd->stamps);
@@ -191,8 +334,9 @@ pvg_command_buffer_make_room(struct pvg_command_buffer *cmd, size_t bytes)
       return !cmd->failed;
    if (pvg_command_buffer_room(cmd) >= bytes)
       return true;
-   /* The next buffer object, which is empty. */
-   if (cmd->chunk + 1 ==
+   /* The next chunk, which is empty: the first when the wire has none. */
+   uint32_t next = cmd->wire.bytes ? cmd->chunk + 1 : 0;
+   if (next ==
           util_dynarray_num_elements(&cmd->chunks, struct pvg_command_chunk) &&
        !add_chunk(cmd)) {
       pvg_fault(cmd->dev, PVG_E_segments_no_memory, PVG_NUMS(bytes),
@@ -200,11 +344,12 @@ pvg_command_buffer_make_room(struct pvg_command_buffer *cmd, size_t bytes)
       cmd->failed = true;
       return false;
    }
-   cmd->chunk++;
+   cmd->chunk = next;
    struct pvg_command_chunk *chunk = chunk_at(cmd, cmd->chunk);
    pvg_wire_init(&cmd->wire, chunk->cpu, chunk->size);
-   pvg_log("a command buffer goes on in buffer object %u, its %u.\n",
-           chunk->handle, cmd->chunk + 1);
+   if (next)
+      pvg_log("a command buffer goes on in buffer object %u, its %u.\n",
+              chunk->handle, cmd->chunk + 1);
    return true;
 }
 
@@ -247,6 +392,7 @@ pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd)
                                                  .offset = cmd->wire.segment,
                                                  .size = length,
                                               },
+                                           .chunk = cmd->chunk,
                                            .first_use = first,
                                            .use_count = uses - first,
                                         }));
@@ -365,6 +511,9 @@ struct pvg_pending {
    struct pvg_commit_options *options; /* or NULL */
    struct pvg_event *event;            /* or NULL */
    uint64_t value;
+   /* The pool's buffer objects its submits' segments were copied into,
+    * each held until the stamps are done. */
+   struct util_dynarray chunks; /* struct pvg_pool_chunk * */
 };
 
 struct pvg_queue {
@@ -417,6 +566,51 @@ finish(struct pvg_pending *p, enum mtl_command_queue_error error,
    free(p);
 }
 
+/* Copies a segment out of a command buffer's memory into the pool's
+ * buffer object that is being filled, on which the entry takes a hold if it
+ * has none, and says where the segment lies now. */
+static bool
+copy_segment(struct pvg_device *dev, struct pvg_pending *p, const void *bytes,
+             struct pvg_segment *segment)
+{
+   uint32_t count =
+      util_dynarray_num_elements(&p->chunks, struct pvg_pool_chunk *);
+   /* A buffer object the entry holds is not in the pool, so the one being
+    * filled is its last or none of its. */
+   struct pvg_pool_chunk *last =
+      count ? *util_dynarray_element(&p->chunks, struct pvg_pool_chunk *,
+                                     count - 1)
+            : NULL;
+   uint64_t offset = 0;
+   struct pvg_pool_chunk *pc = pool_room(dev, segment->size, &offset, last);
+   if (pc == NULL)
+      return false;
+   if (pc != last)
+      util_dynarray_append(&p->chunks, pc);
+   memcpy((uint8_t *)pc->chunk.cpu + offset, bytes, segment->size);
+   segment->handle = pc->chunk.handle;
+   segment->offset = offset;
+   return true;
+}
+
+/* An entry lets go of its buffer objects when its submits have ended. One
+ * whose submit may not have ended, the wait having failed, is not written
+ * again: it is closed when all have let go, and the kernel driver keeps it
+ * for the submit. */
+static void
+chunks_back(struct pvg_device *dev, struct pvg_pending *p, bool ended)
+{
+   util_dynarray_foreach(&p->chunks, struct pvg_pool_chunk *, pc) {
+      simple_mtx_lock(&dev->command_pool_lock);
+      if (!ended)
+         (*pc)->spoiled = true;
+      struct pvg_pool_chunk *gone = pool_let_go(dev, *pc);
+      simple_mtx_unlock(&dev->command_pool_lock);
+      pool_close(dev, gone);
+   }
+   util_dynarray_fini(&p->chunks);
+}
+
 /* KK_PVG_LOSE_AT=N: the Nth submit to be done, and every one after it, is
  * reported as refused though the device took it, as a lost device reports
  * them. A test of what a loss does above the bridge, with no word sent that
@@ -446,9 +640,12 @@ complete(struct pvg_queue *queue, struct pvg_pending *p)
    const char *message = p->message;
    enum pvg_scope_code cause = p->cause;
    uint64_t at = p->cause_stamp;
+   bool ended = true;
    util_dynarray_foreach(&p->stamps, uint64_t, stamp) {
       int ret = pvg_device_wait(dev, *stamp);
       pvg_log("submit %llu done: %d\n", (unsigned long long)*stamp, ret);
+      if (ret && ret != -EIO)
+         ended = false;
       if (ret) {
          error = MTL_COMMAND_QUEUE_ERROR_INTERNAL;
          message = ret == -EIO ? "the device refused a command buffer"
@@ -474,6 +671,7 @@ complete(struct pvg_queue *queue, struct pvg_pending *p)
    }
    if (error != MTL_COMMAND_QUEUE_ERROR_NONE)
       pvg_scope_lost(dev, cause, at, message);
+   chunks_back(dev, p, ended);
    finish(p, error, message);
 }
 
@@ -678,10 +876,11 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       struct pvg_command_buffer *cmd = command_buffers[c];
       uint32_t segment_count =
          util_dynarray_num_elements(&cmd->segments, struct pvg_command_segment);
+      uint32_t chunk_count = cmd->wire.bytes ? cmd->chunk + 1 : 0;
       pvg_log("commit: a command buffer of %u segments in %u buffer objects%s\n",
-              segment_count, cmd->chunk + 1, cmd->failed ? ", failed" : "");
+              segment_count, chunk_count, cmd->failed ? ", failed" : "");
       pvg_most(dev, segments_most, segment_count);
-      pvg_most(dev, chunks_most, cmd->chunk + 1);
+      pvg_most(dev, chunks_most, chunk_count);
       pvg_count(dev, command_buffers, 1);
       if (cmd->reach_whole) {
          pvg_count(dev, whole, 1);
@@ -757,12 +956,33 @@ mtl_command_queue_commit(mtl_command_queue *queue,
             stopped = true;
             break;
          }
+         /* The segments as they lie in buffer objects: the command
+          * buffer's own, or the pool's, into which they are copied here. */
          struct pvg_segment segments[16];
-         for (uint32_t i = 0; i < n; i++)
-            segments[i] = util_dynarray_element(&cmd->segments,
-                                                struct pvg_command_segment,
-                                                s + i)
-                             ->segment;
+         bool copied = true;
+         for (uint32_t i = 0; i < n && copied; i++) {
+            struct pvg_command_segment *segment = util_dynarray_element(
+               &cmd->segments, struct pvg_command_segment, s + i);
+            segments[i] = segment->segment;
+            if (segments[i].handle == 0)
+               copied = copy_segment(
+                  dev, p,
+                  (uint8_t *)chunk_at(cmd, segment->chunk)->cpu +
+                     segment->segment.offset,
+                  &segments[i]);
+         }
+         if (!copied) {
+            simple_mtx_unlock(&dev->submit_lock);
+            pvg_fault(dev, PVG_E_commit_no_segments, PVG_NUMS(n, s),
+                      "no buffer object for the %u segments of a submit: it "
+                      "is not sent",
+                      n);
+            p->cause = PVG_E_commit_no_segments;
+            p->failed = true;
+            p->message = "no buffer object for a submit's segments";
+            stopped = true;
+            break;
+         }
          uint64_t stamp = 0;
          int ret =
             pvg_device_submit(dev, list, resources, segments, n, &stamp);

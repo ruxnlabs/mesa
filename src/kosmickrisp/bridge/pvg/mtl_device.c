@@ -554,6 +554,16 @@ say_stats(struct pvg_device *dev)
            (unsigned)pvg_read(dev, heaps_large),
            (unsigned)pvg_read(dev, heaps_asked), (unsigned)pvg_read(dev, slabs),
            (unsigned long long)pvg_read(dev, slab_used));
+   /* What the commands take of the task (pvg_render.h). */
+   fprintf(stderr,
+           "kk-pvg: stats: commands: pool %s, most %llu bytes of buffer "
+           "objects for commands at once, now %llu with %llu of them in the "
+           "pool, %llu bytes mapped to write in\n",
+           dev->command_pool_on ? "on" : "off",
+           (unsigned long long)pvg_read(dev, command_bytes_most),
+           (unsigned long long)pvg_read(dev, command_bytes),
+           (unsigned long long)pvg_read(dev, command_pool_bytes),
+           (unsigned long long)pvg_read(dev, command_memory));
 }
 
 /* The shaders' line. A shader here is one of Vulkan's, a stage of a
@@ -659,6 +669,7 @@ device_destroy(struct pvg_object *object)
    }
    util_dynarray_foreach(&dev->depth_stencils, struct pvg_depth_stencil *, s)
       mtl_release(*s);
+   pvg_command_pool_fini(dev);
    /* Nothing counts from here on: the lines, then the scope's end. A device
     * that could not be set up may have no counters. */
    if (dev->stats) {
@@ -683,6 +694,7 @@ device_destroy(struct pvg_object *object)
       close(dev->fence_in);
    simple_mtx_destroy(&dev->slab_lock);
    simple_mtx_destroy(&dev->submit_lock);
+   simple_mtx_destroy(&dev->command_pool_lock);
    simple_mtx_destroy(&dev->lock);
    /* Closing the file deletes the task and all it held. */
    close(dev->fd);
@@ -713,6 +725,8 @@ mtl_device_create(void)
    dev->fence_in = -1;
    simple_mtx_init(&dev->lock, mtx_plain);
    simple_mtx_init(&dev->submit_lock, mtx_plain);
+   simple_mtx_init(&dev->command_pool_lock, mtx_plain);
+   util_dynarray_init(&dev->command_pool, NULL);
    simple_mtx_init(&dev->slab_lock, mtx_plain);
    util_dynarray_init(&dev->slabs, NULL);
    util_dynarray_init(&dev->heaps, NULL);
@@ -757,6 +771,8 @@ mtl_device_create(void)
    dev->slabs_on = !(slab && strcmp(slab, "0") == 0);
 
    /* KK_PVG_BC=0: no BC format, as before. */
+   const char *command_pool = getenv("KK_PVG_COMMAND_POOL");
+   dev->command_pool_on = !(command_pool && strcmp(command_pool, "0") == 0);
    const char *bc = getenv("KK_PVG_BC");
    dev->bc_on = !(bc && strcmp(bc, "0") == 0);
    /* KK_PVG_BC3D=0: no BC texture in 3D, as before. */

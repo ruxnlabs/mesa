@@ -56,6 +56,10 @@ struct pvg_device;
    X(bo_bytes, gauge, bytes, "bytes of the buffer objects made")               \
    X(bo_bytes_most, most, bytes, "the most bytes of buffer objects at once")   \
    X(bo_refused, count, -, "buffer objects the kernel driver refused")         \
+   X(command_bytes, gauge, bytes, "bytes of the buffer objects for commands")  \
+   X(command_bytes_most, most, bytes, "the most such bytes at once")           \
+   X(command_pool_bytes, gauge, bytes, "of them in the pool, no submit's")     \
+   X(command_memory, gauge, bytes, "bytes command buffers mapped to write in") \
    X(heaps, gauge, -, "heaps a submit may name: slabs and heaps alone")        \
    X(heaps_most, most, -, "the most such heaps at once")                       \
    X(heaps_always, count, -, "heaps named always for an address handed out")   \
@@ -161,7 +165,8 @@ enum pvg_scope_ring_id {
      "presenting answered VkResult -{0}")                                      \
    X(9, bo_refused, I, NOTABLE,                                                \
      "a buffer object of {0} bytes was refused: errno {1} (1 heap, 2 "         \
-     "surface, 3 library, 4 commands, 5 dma-buf taken in: {2})")               \
+     "surface, 3 library, 4 commands, 5 dma-buf taken in, 6 the pool for "     \
+     "commands: {2})")                                                         \
    X(10, object_refused, I, NOTABLE,                                           \
      "object {0} of the wire's kind {1} was refused: errno {2}")               \
    X(12, process_exit, I, NOTABLE,                                             \
@@ -197,6 +202,9 @@ enum pvg_scope_ring_id {
      "no memory for a command buffer's next segments")                         \
    X(41, segment_too_long, E, FAULTS,                                          \
      "a segment is longer than the memory it was given")                       \
+   X(43, commit_no_segments, E, FAULTS,                                        \
+     "no buffer object for the {0} segments of a submit, from the command "    \
+     "buffer's segment {1} on: it is not sent")                                \
    X(42, timestamp_no_heap, E, FAULTS,                                         \
      "a timestamp's address lies in no heap: {0:x}")                           \
    /* What an encoder writes. */                                               \

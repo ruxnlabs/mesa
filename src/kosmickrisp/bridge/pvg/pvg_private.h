@@ -159,6 +159,16 @@ struct pvg_device {
    int fence_in;
    bool fence_in_ok; /* version 3, a ring of the task's own, not switched off */
 
+   /* Command buffers write into memory of the process's, and a commit
+    * copies their segments into buffer objects of this pool, which a submit
+    * has until it is done (pvg_render.h); KK_PVG_COMMAND_POOL=0 gives each
+    * command buffer buffer objects of its own, as before. command_fill is
+    * the one the next commit's segments go into, command_pool those that no
+    * submit has; the lock is for both, and nothing else is taken in it. */
+   bool command_pool_on;
+   simple_mtx_t command_pool_lock;
+   struct pvg_pool_chunk *command_fill;
+   struct util_dynarray command_pool; /* struct pvg_pool_chunk * */
    /* Small heaps are pieces of slabs (mtl_heap.c); KK_PVG_SLAB=0 gives each
     * a buffer object and an object number of its own, as before. */
    bool slabs_on;
@@ -379,6 +389,10 @@ int pvg_device_submit(struct pvg_device *dev,
 /* Waits until submit `stamp` is done: 0, or -EIO when the device refused
  * it. Returns at once for a number that is known done. */
 int pvg_device_wait(struct pvg_device *dev, uint64_t stamp);
+
+/* At the device's end: the buffer objects of the pool for commands are
+ * closed (mtl_command_queue.c). */
+void pvg_command_pool_fini(struct pvg_device *dev);
 
 /* Finds the heap whose range holds a GPU address. */
 struct pvg_heap *pvg_device_heap_at(struct pvg_device *dev, uint64_t address,

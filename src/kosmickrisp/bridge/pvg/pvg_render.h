@@ -39,14 +39,26 @@ struct pvg_argument_table {
 };
 
 /* A command buffer: segments laid out one after the other in memory of its
- * own, buffer objects of the kernel driver's of PVG_COMMAND_BYTES each, as
- * many as it needs. A segment lies in one of them and is at most
- * PVG_SEGMENT_BYTES long; a longer render pass is cut into several. A
- * commit sends at most 16 segments a submit. */
+ * own, chunks of PVG_COMMAND_BYTES each, as many as it needs. A segment lies
+ * in one of them and is at most PVG_SEGMENT_BYTES long; a longer render pass
+ * is cut into several. A commit sends at most 16 segments a submit.
+ *
+ * A chunk is the process's own memory, mapped when the first segment is
+ * written, and the device reads none of it: a commit copies the segments of
+ * a submit into a buffer object of the same size that the device fills,
+ * commit after commit, and that is written again when the submits whose
+ * segments lie in it are done (mtl_command_queue.c: the pool). So a command
+ * buffer that is kept, written or waiting to run, holds no buffer
+ * object, and a game that keeps thousands of them does not fill its task
+ * with them. With KK_PVG_COMMAND_POOL=0 a chunk is a buffer object of the
+ * command buffer's own, made with it, and a submit names it as it lies. */
 #define PVG_COMMAND_BYTES (256u * 1024u)
 
+/* The buffer objects the pool keeps that no submit has; more are closed. */
+#define PVG_COMMAND_POOL_MOST 16
+
 struct pvg_command_chunk {
-   uint32_t handle;
+   uint32_t handle; /* 0 for memory that is no buffer object */
    void *cpu;
    uint64_t size;
 };
@@ -60,6 +72,7 @@ struct pvg_use {
  * them. */
 struct pvg_command_segment {
    struct pvg_segment segment;
+   uint32_t chunk; /* which of the command buffer's it lies in */
    uint32_t first_use, use_count;
 };
 
@@ -67,7 +80,9 @@ struct pvg_command_buffer {
    struct pvg_object base;
    struct pvg_device *dev;
    struct util_dynarray chunks; /* struct pvg_command_chunk */
-   uint32_t chunk;              /* the one the wire writes into */
+   /* The one the wire writes into, when the wire has memory: it has none
+    * from a begin until the first segment asks for room. */
+   uint32_t chunk;
    struct pvg_wire wire;
    struct util_dynarray segments; /* struct pvg_command_segment */
    /* What the segments name, as a submit lists it: object numbers of heaps
