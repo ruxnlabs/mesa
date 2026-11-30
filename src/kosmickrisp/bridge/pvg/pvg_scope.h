@@ -178,6 +178,17 @@ struct pvg_device;
      "the most such one after another")                                        \
    X(swapchains, count, -, "swapchains made")                                  \
    X(frames, count, -, "images presented")                                     \
+   X(present_ns, count, ns, "time spent in vkQueuePresentKHR")                 \
+   X(present_ns_most, most, ns, "the longest vkQueuePresentKHR")               \
+   X(presents_with_id, count, -, "images presented with a present id")         \
+   X(present_waits, count, -, "waits for a present's id")                      \
+   X(present_waits_out, count, -, "of them those whose time ran out")          \
+   X(present_wait_ns, count, ns, "time spent in those waits")                  \
+   X(present_wait_ns_most, most, ns, "the longest such wait")                  \
+   X(present_ids, count, -, "present ids a wait found there")                  \
+   X(present_id_ns, count, ns,                                                 \
+     "time from those presents' calls to their ids being found there")         \
+   X(present_id_ns_most, most, ns, "the longest such time")                    \
    X(lost, gauge, -, "1 when the device is lost")                              \
    X(lost_ns, gauge, ns, "when it was lost, realtime")                         \
    X(lost_code, gauge, -, "the code of what led to the loss")
@@ -423,7 +434,8 @@ enum pvg_scope_code {
    X(15, queue_wait_idle, "vkQueueWaitIdle")                                   \
    X(16, device_wait_idle, "vkDeviceWaitIdle")                                 \
    X(17, query_results, "vkGetQueryPoolResults with the wait flag, from "      \
-                        "query {0} on")
+                        "query {0} on")                                        \
+   X(18, present_id, "vkWaitForPresentKHR for present id {0}")
 
 enum pvg_wait {
 #define X(kind, name, text) PVG_W_##name = kind,

@@ -695,6 +695,33 @@ mtl_device_note_present(mtl_device *device, uint32_t images, int result)
       pvg_scope_event(dev, PVG_E_swapchain_gone, PVG_NUMS(-(int64_t)result));
 }
 
+void
+mtl_device_note_present_time(mtl_device *device, uint64_t ns, uint32_t with_id)
+{
+   struct pvg_device *dev = device;
+   pvg_count(dev, present_ns, ns);
+   pvg_most(dev, present_ns_most, ns);
+   if (with_id)
+      pvg_count(dev, presents_with_id, with_id);
+}
+
+void
+mtl_device_note_present_wait(mtl_device *device, uint64_t ns, bool ran_out,
+                             uint64_t since_present_ns)
+{
+   struct pvg_device *dev = device;
+   pvg_count(dev, present_waits, 1);
+   pvg_count(dev, present_wait_ns, ns);
+   pvg_most(dev, present_wait_ns_most, ns);
+   if (ran_out)
+      pvg_count(dev, present_waits_out, 1);
+   if (since_present_ns) {
+      pvg_count(dev, present_ids, 1);
+      pvg_count(dev, present_id_ns, since_present_ns);
+      pvg_most(dev, present_id_ns_most, since_present_ns);
+   }
+}
+
 static_assert((int)MTL_DEVICE_WAIT_SYNC_FILE == PVG_W_sync_file &&
               (int)MTL_DEVICE_WAIT_FENCES == PVG_W_wait_for_fences &&
               (int)MTL_DEVICE_WAIT_SEMAPHORES == PVG_W_wait_semaphores &&
@@ -703,7 +730,8 @@ static_assert((int)MTL_DEVICE_WAIT_SYNC_FILE == PVG_W_sync_file &&
               (int)MTL_DEVICE_WAIT_SUBMIT == PVG_W_queue_submit &&
               (int)MTL_DEVICE_WAIT_QUEUE_IDLE == PVG_W_queue_wait_idle &&
               (int)MTL_DEVICE_WAIT_DEVICE_IDLE == PVG_W_device_wait_idle &&
-              (int)MTL_DEVICE_WAIT_QUERY_RESULTS == PVG_W_query_results,
+              (int)MTL_DEVICE_WAIT_QUERY_RESULTS == PVG_W_query_results &&
+              (int)MTL_DEVICE_WAIT_PRESENT_ID == PVG_W_present_id,
               "the Vulkan part's waits are the scope's kinds");
 
 void

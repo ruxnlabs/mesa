@@ -20,6 +20,12 @@
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
+#if KK_PVG
+#include "util/os_time.h"
+#include "util/simple_mtx.h"
+#include "vk_util.h"
+#endif
+
 static PFN_vkVoidFunction
 kk_instance_get_proc_addr_unchecked(const struct vk_instance *instance,
                                     const char *name)
@@ -171,19 +177,135 @@ kk_CreateSwapchainKHR(VkDevice device,
    return result;
 }
 
+/* The last presents that had an id, with when their call began: a wait that
+ * finds its id there says how long that took, which is what a program that
+ * waits for its presents (VK_KHR_present_wait) is held by. Only for the
+ * scope; a present that falls out of the table is not timed. */
+static struct {
+   VkSwapchainKHR swapchain;
+   uint64_t id;
+   uint64_t ns;
+} kk_presents_with_id[16];
+static uint32_t kk_presents_with_id_next;
+static simple_mtx_t kk_presents_with_id_lock = SIMPLE_MTX_INITIALIZER;
+
+static uint32_t
+kk_note_present_ids(const VkPresentInfoKHR *info, uint64_t ns)
+{
+   const VkPresentIdKHR *ids = vk_find_struct_const(info->pNext, PRESENT_ID_KHR);
+   const VkPresentId2KHR *ids2 =
+      vk_find_struct_const(info->pNext, PRESENT_ID_2_KHR);
+   uint32_t with_id = 0;
+
+   for (uint32_t i = 0; i < info->swapchainCount; i++) {
+      uint64_t id = 0;
+      if (ids && ids->pPresentIds && i < ids->swapchainCount)
+         id = ids->pPresentIds[i];
+      if (!id && ids2 && ids2->pPresentIds && i < ids2->swapchainCount)
+         id = ids2->pPresentIds[i];
+      if (!id)
+         continue;
+      with_id++;
+      simple_mtx_lock(&kk_presents_with_id_lock);
+      uint32_t at =
+         kk_presents_with_id_next++ % ARRAY_SIZE(kk_presents_with_id);
+      kk_presents_with_id[at].swapchain = info->pSwapchains[i];
+      kk_presents_with_id[at].id = id;
+      kk_presents_with_id[at].ns = ns;
+      simple_mtx_unlock(&kk_presents_with_id_lock);
+   }
+   return with_id;
+}
+
+/* When the present of this id began, once: 0 if it is not in the table. */
+static uint64_t
+kk_take_present_id(VkSwapchainKHR swapchain, uint64_t id)
+{
+   uint64_t ns = 0;
+   simple_mtx_lock(&kk_presents_with_id_lock);
+   for (uint32_t i = 0; i < ARRAY_SIZE(kk_presents_with_id); i++) {
+      if (kk_presents_with_id[i].swapchain == swapchain &&
+          kk_presents_with_id[i].id == id) {
+         ns = kk_presents_with_id[i].ns;
+         kk_presents_with_id[i].swapchain = VK_NULL_HANDLE;
+         break;
+      }
+   }
+   simple_mtx_unlock(&kk_presents_with_id_lock);
+   return ns;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 {
    VK_FROM_HANDLE(vk_queue, queue, _queue);
    struct kk_device *dev =
       container_of(queue->base.device, struct kk_device, vk);
+   uint64_t start = os_time_get_nano();
+   uint32_t with_id = kk_note_present_ids(pPresentInfo, start);
    void *in = mtl_device_wait_begin(dev->mtl_handle, MTL_DEVICE_WAIT_PRESENT,
                                     pPresentInfo->swapchainCount);
    VkResult result = wsi_QueuePresentKHR(_queue, pPresentInfo);
    mtl_device_wait_end(dev->mtl_handle, in);
    mtl_device_note_present(dev->mtl_handle, pPresentInfo->swapchainCount,
                            result);
+   mtl_device_note_present_time(dev->mtl_handle, os_time_get_nano() - start,
+                                with_id);
    return result;
+}
+
+/* The wait for a present's id, said to the scope as a wait and counted: how
+ * many, how long, how many ran out, and how long after its present's call
+ * an id was found there. */
+static VkResult
+kk_wait_for_present(struct kk_device *dev, VkSwapchainKHR swapchain,
+                    uint64_t id, uint64_t timeout,
+                    VkResult (VKAPI_PTR *wait)(VkDevice, VkSwapchainKHR, uint64_t,
+                                               uint64_t))
+{
+   uint64_t start = os_time_get_nano();
+   void *in = timeout ? mtl_device_wait_begin(dev->mtl_handle,
+                                              MTL_DEVICE_WAIT_PRESENT_ID, id)
+                      : NULL;
+   VkResult result = wait(kk_device_to_handle(dev), swapchain, id, timeout);
+   mtl_device_wait_end(dev->mtl_handle, in);
+   uint64_t end = os_time_get_nano();
+   uint64_t began = result == VK_SUCCESS ? kk_take_present_id(swapchain, id) : 0;
+   mtl_device_note_present_wait(dev->mtl_handle, end - start,
+                                result == VK_TIMEOUT,
+                                began && end > began ? end - began : 0);
+   return result;
+}
+
+static VkResult
+kk_wait_for_present2(VkDevice device, VkSwapchainKHR swapchain, uint64_t id,
+                     uint64_t timeout)
+{
+   const VkPresentWait2InfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR,
+      .presentId = id,
+      .timeout = timeout,
+   };
+   return wsi_WaitForPresent2KHR(device, swapchain, &info);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_WaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain,
+                     uint64_t presentId, uint64_t timeout)
+{
+   VK_FROM_HANDLE(kk_device, dev, device);
+   return kk_wait_for_present(dev, swapchain, presentId, timeout,
+                              wsi_WaitForPresentKHR);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_WaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain,
+                      const VkPresentWait2InfoKHR *pPresentWait2Info)
+{
+   VK_FROM_HANDLE(kk_device, dev, device);
+   return kk_wait_for_present(dev, swapchain, pPresentWait2Info->presentId,
+                              pPresentWait2Info->timeout,
+                              kk_wait_for_present2);
 }
 
 /* And the one a thread can sleep in for an image, said to the scope as a

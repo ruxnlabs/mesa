@@ -76,6 +76,15 @@ void mtl_device_note_swapchain_asked(mtl_device *dev, uint32_t format,
 void mtl_device_note_swapchain(mtl_device *dev, uint32_t width,
                                uint32_t height, uint32_t images, int result);
 void mtl_device_note_present(mtl_device *dev, uint32_t images, int result);
+/* And of presents with an id (VK_KHR_present_id) and the waits for one
+ * (vkWaitForPresentKHR): how long the present's call took and how many of
+ * its images had an id; a wait with its time and whether it ran out; and,
+ * for a wait that found its id there, the time since that present's call
+ * (0 when it is not known). Only the bridge of the Linux guest. */
+void mtl_device_note_present_time(mtl_device *dev, uint64_t ns,
+                                  uint32_t with_id);
+void mtl_device_note_present_wait(mtl_device *dev, uint64_t ns, bool ran_out,
+                                  uint64_t since_present_ns);
 /* And of the device's table of occlusion queries: how many are in use of
  * how many, said under the table's lock, and a pool refused for asking for
  * more than are free. Only the bridge of the Linux guest. */
@@ -112,6 +121,7 @@ enum mtl_device_wait {
    MTL_DEVICE_WAIT_QUEUE_IDLE = 15,
    MTL_DEVICE_WAIT_DEVICE_IDLE = 16,
    MTL_DEVICE_WAIT_QUERY_RESULTS = 17,
+   MTL_DEVICE_WAIT_PRESENT_ID = 18,
 };
 /* The Vulkan part takes the device for lost, or turns a submit away for a
  * loss before: it says so nowhere in a build without debugging, and a
