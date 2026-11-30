@@ -185,7 +185,8 @@ enum pvg_scope_ring_id {
    /* Submits, and what a loss is put down to. */                              \
    X(30, submit_not_sent, E, FAULTS,                                           \
      "{0} segments of a submit name {1} resources, and the device takes "      \
-     "{2}: it is not sent")                                                    \
+     "{2}: it is not sent (1 render, 2 compute, 4 blit: {3}; {4} of the "      \
+     "names are heaps, the others textures)")                                  \
    X(31, submit_refused, E, FAULTS,                                            \
      "a submit of {0} resources in {1} segments was refused: errno {2}")       \
    X(32, device_refused, I, FAULTS,                                            \

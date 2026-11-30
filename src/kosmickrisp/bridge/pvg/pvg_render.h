@@ -68,12 +68,24 @@ struct pvg_use {
    uint32_t id, flags, gen;
 };
 
+/* What a segment is, a bit each, so that several can be said in one number
+ * (E30). A render and a compute segment name what their shaders reach, as it
+ * is when the segment is begun, and a render segment its attachments; a blit
+ * segment names what each of its copies reads and writes, so its list grows
+ * with its commands. */
+enum pvg_segment_kind {
+   PVG_SEGMENT_RENDER = 1,
+   PVG_SEGMENT_COMPUTE = 2,
+   PVG_SEGMENT_BLIT = 4,
+};
+
 /* A segment, and the resources it names: uses[first_use] on, use_count of
  * them. */
 struct pvg_command_segment {
    struct pvg_segment segment;
    uint32_t chunk; /* which of the command buffer's it lies in */
    uint32_t first_use, use_count;
+   uint32_t kind; /* enum pvg_segment_kind */
 };
 
 struct pvg_command_buffer {
@@ -169,7 +181,9 @@ struct pvg_encoder {
    bool bound_valid[2][PVG_TABLE_BINDINGS];
 };
 
-void pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd);
+/* Ends the open segment, of this kind. */
+void pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd,
+                                    enum pvg_segment_kind kind);
 void pvg_command_buffer_written(struct pvg_command_buffer *cmd, uint32_t id);
 /* Releases what the command buffer held for its commands. */
 void pvg_command_buffer_release_held(struct pvg_command_buffer *cmd);

@@ -806,7 +806,7 @@ write_render(struct pvg_render_encoder *render)
          write_op(wire, render, &ops[i]);
          keep_state(&state, &ops[i]);
       }
-      pvg_command_buffer_segment_end(cmd);
+      pvg_command_buffer_segment_end(cmd, PVG_SEGMENT_RENDER);
       next += n;
       first = false;
    } while (next < op_count && !cmd->failed);
@@ -816,16 +816,26 @@ write_render(struct pvg_render_encoder *render)
       memset(cmd->reach_pass, 0, sizeof(cmd->reach_pass));
 }
 
+/* Ends the segment a compute encoder has open, if it has one. */
+static void
+end_open(struct pvg_encoder *e)
+{
+   if (e->open != PVG_OPEN_NONE)
+      pvg_command_buffer_segment_end(e->cmd, e->open == PVG_OPEN_BLIT
+                                                ? PVG_SEGMENT_BLIT
+                                                : PVG_SEGMENT_COMPUTE);
+   e->open = PVG_OPEN_NONE;
+}
+
 /* Common encoder utils */
 void
 mtl_end_encoding(void *encoder)
 {
    struct pvg_encoder *e = encoder;
-   if (e->kind == PVG_ENCODER_RENDER) {
+   if (e->kind == PVG_ENCODER_RENDER)
       write_render((struct pvg_render_encoder *)e);
-   } else if (e->open != PVG_OPEN_NONE) {
-      pvg_command_buffer_segment_end(e->cmd);
-   }
+   else
+      end_open(e);
    e->open = PVG_OPEN_NONE;
 }
 
@@ -905,9 +915,7 @@ open_compute(struct pvg_compute_encoder *c)
    if (e->open == PVG_OPEN_COMPUTE &&
        pvg_command_buffer_room(e->cmd) >= PVG_COMPUTE_ROOM)
       return;
-   if (e->open != PVG_OPEN_NONE)
-      pvg_command_buffer_segment_end(e->cmd);
-   e->open = PVG_OPEN_NONE;
+   end_open(e);
    if (!pvg_command_buffer_make_room(e->cmd, PVG_COMPUTE_START))
       return;
    pvg_wire_begin_compute(&e->cmd->wire);
@@ -936,10 +944,8 @@ reach_for_dispatch(struct pvg_compute_encoder *c, struct pvg_heap *indirect)
    reach_table(e);
    if (indirect)
       pvg_command_buffer_reach_id(e->cmd, indirect->id);
-   if (e->open == PVG_OPEN_COMPUTE && c->named_serial != e->cmd->reach_serial) {
-      pvg_command_buffer_segment_end(e->cmd);
-      e->open = PVG_OPEN_NONE;
-   }
+   if (e->open == PVG_OPEN_COMPUTE && c->named_serial != e->cmd->reach_serial)
+      end_open(e);
 }
 
 static void
@@ -949,9 +955,7 @@ open_blit(struct pvg_compute_encoder *c)
    if (e->open == PVG_OPEN_BLIT &&
        pvg_command_buffer_room(e->cmd) >= PVG_COMPUTE_ROOM)
       return;
-   if (e->open != PVG_OPEN_NONE)
-      pvg_command_buffer_segment_end(e->cmd);
-   e->open = PVG_OPEN_NONE;
+   end_open(e);
    if (!pvg_command_buffer_make_room(e->cmd, PVG_COMPUTE_START))
       return;
    pvg_wire_begin_blit(&e->cmd->wire);

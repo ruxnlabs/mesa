@@ -372,7 +372,8 @@ pvg_command_buffer_use(struct pvg_command_buffer *cmd, uint32_t id,
 /* An encoder opens a segment with one of the library's begin calls; its
  * end is recorded as a command buffer of the submit, with what it named. */
 void
-pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd)
+pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd,
+                               enum pvg_segment_kind kind)
 {
    size_t length = pvg_wire_end(&cmd->wire);
    uint32_t uses = util_dynarray_num_elements(&cmd->uses, struct pvg_use);
@@ -395,6 +396,7 @@ pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd)
                                            .chunk = cmd->chunk,
                                            .first_use = first,
                                            .use_count = uses - first,
+                                           .kind = kind,
                                         }));
    pvg_most(cmd->dev, segment_bytes_most, length);
 }
@@ -795,13 +797,15 @@ split_submits(void)
 /* The resources of a submit: what its segments name, each once, written
  * where one of them writes it. Views and states are never named. Returns
  * how many there are, which may be more than `most`: then the list is not
- * whole and is not to be sent. */
+ * whole and is not to be sent. `heaps` is how many of them are heaps, the
+ * others being textures. */
 static uint32_t
 list_resources(struct pvg_device *dev, struct pvg_command_buffer *cmd,
                uint32_t first, uint32_t count, struct drm_pvg_resource *list,
-               uint32_t most, uint32_t *seen)
+               uint32_t most, uint32_t *seen, uint32_t *heaps)
 {
    uint32_t n = 0;
+   *heaps = 0;
    uint32_t words = DIV_ROUND_UP(dev->max_objects, 32);
    memset(seen, 0, words * sizeof(uint32_t));
    simple_mtx_lock(&dev->lock);
@@ -829,6 +833,8 @@ list_resources(struct pvg_device *dev, struct pvg_command_buffer *cmd,
             list[n] = (struct drm_pvg_resource){.id = use->id,
                                                 .flags = use->flags};
          n++;
+         if (dev->id_kind[use->id] == PVG_ID_HEAP)
+            (*heaps)++;
       }
    }
    simple_mtx_unlock(&dev->lock);
@@ -921,8 +927,9 @@ mtl_command_queue_commit(mtl_command_queue *queue,
           * destroyed in between: list_resources leaves out what was let go
           * before, and what is let go after is the kernel's to hold. */
          simple_mtx_lock(&dev->submit_lock);
-         uint32_t resources =
-            list_resources(dev, cmd, s, n, list, dev->max_resources, seen);
+         uint32_t heaps;
+         uint32_t resources = list_resources(dev, cmd, s, n, list,
+                                             dev->max_resources, seen, &heaps);
          /* More than the device takes in one submit: fewer segments name
           * fewer, and what is left goes in the submits after. A desktop's X
           * server names some hundreds in a frame of many windows.
@@ -930,8 +937,8 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          while (resources > dev->max_resources && n > 1 && split_submits()) {
             n /= 2;
             pvg_count(dev, submits_split, 1);
-            resources =
-               list_resources(dev, cmd, s, n, list, dev->max_resources, seen);
+            resources = list_resources(dev, cmd, s, n, list,
+                                       dev->max_resources, seen, &heaps);
             timed = false;
             util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
                if (t->segments == s + n)
@@ -943,13 +950,23 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          if (resources > dev->max_resources) {
             simple_mtx_unlock(&dev->submit_lock);
             /* A short list would leave out what a segment names: the rest
-             * of the command buffer is not sent. */
+             * of the command buffer is not sent. What the segments are says
+             * where the names came from: a blit's from its copies, a render
+             * or a compute segment's from what its shaders reach. */
+            uint32_t kinds = 0;
+            for (uint32_t i = 0; i < n; i++)
+               kinds |= util_dynarray_element(&cmd->segments,
+                                              struct pvg_command_segment,
+                                              s + i)
+                           ->kind;
             pvg_count(dev, submits_not_sent, 1);
             pvg_fault(dev, PVG_E_submit_not_sent,
-                      PVG_NUMS(n, resources, dev->max_resources),
+                      PVG_NUMS(n, resources, dev->max_resources, kinds, heaps),
                       "%u segments of a submit name %u resources, and "
-                      "the device takes %u: it is not sent",
-                      n, resources, dev->max_resources);
+                      "the device takes %u: it is not sent (1 render, 2 "
+                      "compute, 4 blit: %u; %u of the names are heaps, the "
+                      "others textures)",
+                      n, resources, dev->max_resources, kinds, heaps);
             p->cause = PVG_E_submit_not_sent;
             p->failed = true;
             p->message = "a submit names more resources than the device takes";
