@@ -482,6 +482,32 @@ is_simple_element(const struct air_value *v)
    return v->kind == AIR_VALUE_CONST_INT || v->kind == AIR_VALUE_CONST_FLOAT;
 }
 
+/* What is written as one DATA record, the elements' bits one after the
+ * other: a vector of integers or floats, and an array of them, which is how
+ * Apple's public compiler writes a shader's constant table (`constant uint
+ * table[1024]` is one record of 1024 numbers). An array of vectors is an
+ * AGGREGATE of such records there, and here. */
+static bool
+is_data_record(const struct air_value *v)
+{
+   if (v->kind == AIR_VALUE_CONST_AGGREGATE) {
+      /* LLVM reads such a record for these elements and no others. */
+      const struct air_type *e = v->type->element;
+      if (v->type->kind != AIR_TYPE_ARRAY ||
+          !(air_type_is_float(e) ||
+            (e->kind == AIR_TYPE_INT &&
+             (e->n == 8 || e->n == 16 || e->n == 32 || e->n == 64))))
+         return false;
+   } else if (v->kind != AIR_VALUE_CONST_VECTOR) {
+      return false;
+   }
+   for (unsigned i = 0; i < v->aggregate.count; i++) {
+      if (!is_simple_element(v->aggregate.elements[i]))
+         return false;
+   }
+   return true;
+}
+
 /* A vector LLVM would have as all undef or all poison. */
 static enum air_value_kind
 uniform_kind(const struct air_value *v)
@@ -517,10 +543,7 @@ add_constant(struct ctx *c, struct air_value *v, struct hash_table *ids,
    if ((v->kind == AIR_VALUE_CONST_VECTOR ||
         v->kind == AIR_VALUE_CONST_AGGREGATE) &&
        !is_null_record(v) && uniform_kind(v) == v->kind) {
-      bool data = v->kind == AIR_VALUE_CONST_VECTOR;
-      for (unsigned i = 0; i < v->aggregate.count; i++)
-         data &= is_simple_element(v->aggregate.elements[i]);
-      if (!data) {
+      if (!is_data_record(v)) {
          for (unsigned i = 0; i < v->aggregate.count; i++)
             add_constant(c, v->aggregate.elements[i], ids, list);
       }
@@ -1029,9 +1052,7 @@ write_constant(struct ctx *c, struct air_value *v)
       break;
    case AIR_VALUE_CONST_VECTOR:
    case AIR_VALUE_CONST_AGGREGATE: {
-      bool data = v->kind == AIR_VALUE_CONST_VECTOR;
-      for (unsigned i = 0; i < v->aggregate.count; i++)
-         data &= is_simple_element(v->aggregate.elements[i]);
+      bool data = is_data_record(v);
       for (unsigned i = 0; i < v->aggregate.count; i++) {
          struct air_value *e = v->aggregate.elements[i];
          push(&c->r, data ? e->integer : value_id(c, e));
