@@ -202,7 +202,7 @@ libkk = static_library(
 libvulkan_kosmickrisp = shared_library(
   'vulkan_kosmickrisp',
   link_whole: [libkk],
-  vs_module_defs : host_machine.system() == 'windows' ? vulkan_api_def : [],
+  vs_module_defs : vulkan_api_def,
   link_args: host_machine.system() == 'windows' ? [] : [ld_args_build_id, kk_link_args_undefined],
   gnu_symbol_visibility : 'hidden',
   name_prefix : host_machine.system() == 'windows' ? '' : [],
