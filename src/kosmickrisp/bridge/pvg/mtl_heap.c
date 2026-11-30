@@ -322,9 +322,10 @@ mtl_new_heap_pageless(mtl_device *device, uint64_t size)
    return heap;
 }
 
-/* The least the zeroes are, and they double from there: with it the buffer
- * objects of zeroes a device ever holds at once stay under twice its
- * largest texture, plus this. */
+/* The least the zeroes are, and each is a power of two: a smaller one
+ * stays as long as a texture made over it does, so at worst there is one
+ * of each size, which together are under four times the largest such
+ * texture. As a rule the large textures come first and there are few. */
 #define PVG_ZEROES_LEAST (1ull * 1024 * 1024)
 
 /*
