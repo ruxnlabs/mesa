@@ -803,7 +803,7 @@ lost_by_test(void)
  * ends in an error is what the Vulkan part takes for a lost device: the
  * scope says so, with the code of what the entry failed for. */
 static void
-complete(struct pvg_queue *queue, struct pvg_pending *p)
+complete(struct pvg_queue *queue, struct pvg_pending *p, bool timed)
 {
    struct pvg_device *dev = queue->dev;
    enum mtl_command_queue_error error =
@@ -845,6 +845,18 @@ complete(struct pvg_queue *queue, struct pvg_pending *p)
    }
    if (error != MTL_COMMAND_QUEUE_ERROR_NONE)
       pvg_scope_lost(dev, cause, at, message);
+   /* The entry's timestamps are written: a commit that waits for them
+    * goes on now, before the entry's callbacks run. A callback of the
+    * Vulkan part takes its queue's mutex, which a thread holds while it
+    * commits a command buffer recorded anew, and that commit waits here
+    * (wait_for_times): told only after the callbacks, the two would wait
+    * for each other for ever. */
+   if (timed) {
+      mtx_lock(&queue->lock);
+      queue->timed--;
+      cnd_broadcast(&queue->changed);
+      mtx_unlock(&queue->lock);
+   }
    chunks_back(dev, p, ended);
    finish(p, error, message);
 }
@@ -866,11 +878,8 @@ queue_thread(void *data)
       bool timed = util_dynarray_num_elements(&p->times,
                                               struct pvg_pending_time) > 0;
       mtx_unlock(&queue->lock);
-      complete(queue, p);
+      complete(queue, p, timed);
       mtx_lock(&queue->lock);
-      if (timed)
-         queue->timed--;
-      cnd_broadcast(&queue->changed);
    }
    mtx_unlock(&queue->lock);
    return 0;
@@ -882,7 +891,7 @@ static void
 add_pending(struct pvg_queue *queue, struct pvg_pending *p)
 {
    if (!queue->has_thread) {
-      complete(queue, p);
+      complete(queue, p, false);
       return;
    }
    mtx_lock(&queue->lock);
