@@ -23,6 +23,8 @@ struct kk_bo {
    uint64_t size_B;
    uint64_t gpu; // GPU address
    void *cpu;    // CPU address
+   /* Memory without pages (kk_alloc_bo_pageless): a size alone. */
+   bool pageless;
 };
 
 struct kk_ptr {
@@ -43,8 +45,9 @@ VkResult kk_alloc_bo_alone(struct kk_device *dev,
                            struct vk_object_base *log_obj, uint64_t size_B,
                            uint64_t align_B, struct kk_bo **bo_out);
 
-/* Memory without pages (mtl_new_heap_pageless), for textures alone: no
- * address, no contents. Only with the bridge of the Linux guest. */
+/* Memory without pages (mtl_new_heap_pageless): no address, no contents.
+ * Textures are made in it; a buffer bound to it has pages of its own
+ * (kk_buffer.c). Only with the bridge of the Linux guest. */
 VkResult kk_alloc_bo_pageless(struct kk_device *dev,
                               struct vk_object_base *log_obj, uint64_t size_B,
                               struct kk_bo **bo_out);

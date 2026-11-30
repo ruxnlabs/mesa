@@ -18,6 +18,8 @@
 #include "kosmickrisp/clc/kk_precompiled_shader.h"
 #include "libkk_shaders.h"
 
+#include "util/list.h"
+#include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
 
 #include "vk_device.h"
@@ -96,6 +98,12 @@ struct kk_device {
    /* Track all heaps the user allocated so we can set them all as resident when
     * recording as required by Metal. */
    struct kk_residency_set residency_set;
+
+   /* Pages for buffers bound to memory without pages (kk_buffer.c). */
+   struct {
+      simple_mtx_t mutex;
+      struct list_head chunks; /* struct kk_buffer_chunk */
+   } buffer_pages;
 
    struct kk_precompiled_cache precompiled_cache;
 

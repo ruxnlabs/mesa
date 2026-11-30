@@ -305,6 +305,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->residency_set.handle = mtl_new_residency_set(dev->mtl_handle);
    if (dev->residency_set.handle == NULL)
       goto fail_compiler;
+   kk_device_init_buffer_pages(dev);
 
    if (pCreateInfo->queueCreateInfoCount > 0) {
       result =
@@ -366,6 +367,7 @@ fail_queue:
       dev->has_queue = false;
    }
 fail_vab_memory:
+   kk_device_finish_buffer_pages(dev);
    mtl_release(dev->residency_set.handle);
    simple_mtx_destroy(&dev->residency_set.mutex);
 fail_compiler:
@@ -406,6 +408,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       kk_queue_finish(dev, &dev->queue);
       dev->has_queue = false;
    }
+
+   kk_device_finish_buffer_pages(dev);
 
    /* Release the residency set last once all BOs are released. */
    mtl_release(dev->residency_set.handle);

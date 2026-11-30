@@ -131,8 +131,8 @@ kk_alloc_bo_pageless(struct kk_device *dev, struct vk_object_base *log_obj,
    mtl_heap *handle = mtl_new_heap_pageless(dev->mtl_handle, size_B);
    if (handle == NULL)
       return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
-   /* A buffer of it, as all memory has: it has no address and no contents,
-    * and nothing is bound to it but images. */
+   /* A buffer of it, as all memory has: it has no address and no contents.
+    * A buffer bound to such memory is not a range of it (kk_buffer.c). */
    mtl_buffer *map = mtl_new_buffer_with_length(handle, size_B, 0u);
    struct kk_bo *bo = CALLOC_STRUCT(kk_bo);
    if (map == NULL || bo == NULL) {
@@ -147,6 +147,7 @@ kk_alloc_bo_pageless(struct kk_device *dev, struct vk_object_base *log_obj,
    bo->map = map;
    bo->gpu = 0;
    bo->cpu = NULL;
+   bo->pageless = true;
    kk_device_add_heap_to_residency_set(dev, handle);
    *bo_out = bo;
    return VK_SUCCESS;

@@ -86,6 +86,9 @@ struct kk_physical_device {
     * unless KK_PVG_TEXTURE_PAGES=1 (kk_physical_device.c,
     * kk_get_texture_heap_size). */
    uint32_t pageless_types;
+   /* A buffer may take those types too, and then has pages of its own
+    * (kk_buffer.c): so unless KK_PVG_TEXTURE_PAGES_BUFFERS=0. */
+   bool pageless_buffers;
    uint64_t texture_heap_B;
 
    // Emulated binary sync type

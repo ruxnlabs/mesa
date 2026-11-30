@@ -15,6 +15,10 @@
 
 #include "vk_buffer.h"
 
+struct kk_bo;
+struct kk_buffer_chunk;
+struct kk_device;
+
 struct kk_buffer {
    struct vk_buffer vk;
 
@@ -24,6 +28,15 @@ struct kk_buffer {
        * offset calculations through kk_buffer_mtl_offset */
       uint64_t offset;
    } metal;
+
+   /* The pages of a buffer bound to memory without pages
+    * (kk_buffer_take_pages): a range of a chunk that small buffers share,
+    * or a bo of the buffer's own. Neither for any other buffer. */
+   struct {
+      struct kk_buffer_chunk *chunk;
+      uint64_t at, size_B;
+      struct kk_bo *bo;
+   } pages;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_buffer, vk.base, VkBuffer,
@@ -58,5 +71,9 @@ kk_buffer_to_mtl_resource(const struct kk_buffer *buffer)
 }
 
 void kk_buffer_set_label(struct kk_buffer *buf, const char *label);
+
+/* The chunks of pages that buffers bound to memory without pages share. */
+void kk_device_init_buffer_pages(struct kk_device *dev);
+void kk_device_finish_buffer_pages(struct kk_device *dev);
 
 #endif // KK_BUFFER_H
