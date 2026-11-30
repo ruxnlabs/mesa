@@ -379,6 +379,14 @@ wsi_win32_surface_get_formats(VkIcdSurfaceBase *icd_surface,
 {
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
 
+   if (wsi_device->win32.get_d3d11_device) {
+      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
+         f->format = VK_FORMAT_B8G8R8A8_UNORM;
+         f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+      }
+      return vk_outarray_status(&out);
+   }
+
    VkFormat sorted_formats[ARRAY_SIZE(available_surface_formats)];
    get_sorted_vk_formats(wsi_device, sorted_formats);
 
@@ -400,6 +408,15 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
                                VkSurfaceFormat2KHR* pSurfaceFormats)
 {
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
+
+   if (wsi_device->win32.get_d3d11_device) {
+      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
+         assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
+         f->surfaceFormat.format = VK_FORMAT_B8G8R8A8_UNORM;
+         f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+      }
+      return vk_outarray_status(&out);
+   }
 
    VkFormat sorted_formats[ARRAY_SIZE(available_surface_formats)];
    get_sorted_vk_formats(wsi_device, sorted_formats);
@@ -871,7 +888,8 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
                                         false, UINT64_MAX);
    }
    UINT sync_interval = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1 : 0;
-   UINT present_flags = chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ?
+   UINT present_flags =
+      (!chain->is_d3d11 && chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) ?
       DXGI_PRESENT_ALLOW_TEARING : 0;
 
    HRESULT hres = chain->dxgi->Present1(sync_interval, present_flags, &params);
@@ -963,7 +981,8 @@ wsi_win32_surface_create_swapchain_dxgi(
       DXGI_SCALING_STRETCH,
       DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
       alpha_mode,
-      chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ?
+      (!wsi->wsi->win32.get_d3d11_device &&
+       chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) ?
          DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u
    };
 
