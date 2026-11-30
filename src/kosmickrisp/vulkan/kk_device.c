@@ -180,6 +180,13 @@ kk_sampler_heap_add_locked(struct kk_device *dev, struct kk_sampler_heap *h,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    mtl_sampler *handle = kk_sampler_create(dev, &desc);
+   if (!handle) {
+      /* The bridge of the Linux guest makes none when the task has no
+       * object number left or the sampler could not be placed, and says
+       * so itself. */
+      ralloc_free(rc);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
    uint64_t gpu_id = mtl_sampler_get_gpu_resource_id(handle);
 
    uint32_t index;

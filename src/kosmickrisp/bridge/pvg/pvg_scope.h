@@ -369,7 +369,26 @@ enum pvg_scope_ring_id {
    X(84, vulkan_lost, E, FAULTS,                                               \
      "the Vulkan part takes the device for lost (1 a submit came after the "   \
      "loss: it is turned away and what it would signal is never signalled, "   \
-     "2 a wait for a sync file failed: {0}), errno {1}")
+     "2 a wait for a sync file failed: {0}), errno {1}")                       \
+   /* What was dropped without a word before, and what is refused. */         \
+   X(85, place_failed, E, FAULTS,                                              \
+     "the submit that places {0} resources, {1} samplers and {2} views "       \
+     "failed: errno {3}; the first of them is object {4}, which is not made")  \
+   X(86, depth_bounds, E, FAULTS,                                              \
+     "depth bounds were set, {0} to {1} in millionths: the wire has no "       \
+     "command for them and the test is not made")                              \
+   X(87, table_binding_dropped, E, FAULTS,                                     \
+     "an address for binding {0} of an argument table, which has {1}: "        \
+     "dropped")                                                                \
+   X(88, feedback_handler_dropped, E, FAULTS,                                  \
+     "a commit's options take {0} feedback handlers and one more was "         \
+     "added: it is never called")                                              \
+   X(89, table_address_zero, E, FAULTS,                                        \
+     "address 0 was set for binding {0} of an argument table: its buffer "     \
+     "is not bound")                                                           \
+   X(90, heap_too_large, E, FAULTS,                                            \
+     "a heap of {0} bytes was asked for and the kernel driver's largest "      \
+     "buffer object is {1}")
 
 enum pvg_scope_code {
 #define X(code, name, class, ring, format) PVG_E_##name = code,

@@ -23,8 +23,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Memory for the arguments of 4096 draws with a base instance. */
+/* Memory for the arguments of 4096 draws with a base instance: a command
+ * buffer's first heap of them. One that is full is kept until the command
+ * buffer is begun again, and a next of twice its size is written, up to
+ * PVG_ARGS_MOST_BYTES each. */
 #define PVG_ARGS_BYTES (64u * 1024u)
+#define PVG_ARGS_MOST_BYTES (1024u * 1024u)
 
 /* The most resources one useResource names: as many as it was seen to
  * take, which was a submit's list before the kernel driver took a longer
@@ -1679,7 +1683,18 @@ mtl_set_depth_clip_mode(mtl_render_encoder *encoder,
 void
 mtl_set_depth_test_bounds(mtl_render_encoder *encoder, float min, float max)
 {
-   /* No counterpart. */
+   /* No counterpart, and Vulkan is told so (KK_PVG_DEPTH_BOUNDS). The
+    * call comes all the same, for the family the device tells: with 0 to
+    * 1, which is Metal's word for no test, as long as a program keeps to
+    * what it was told. */
+   if (min > 0.0f || max < 1.0f)
+      pvg_fault(((struct pvg_render_encoder *)encoder)->e.cmd->dev,
+                PVG_E_depth_bounds,
+                PVG_NUMS((uint64_t)(int64_t)(min * 1e6f),
+                         (uint64_t)(int64_t)(max * 1e6f)),
+                "depth bounds %f to %f were set: the wire has no command "
+                "for them and the test is not made",
+                min, max);
 }
 
 void
@@ -1718,10 +1733,25 @@ mtl_draw_primitives(mtl_render_encoder *encoder,
        * through the helper; the indirect draw, render 16, has. Its four
        * words, MTLDrawPrimitivesIndirectArguments, go into memory of the
        * command buffer's, which is written again only after its submits. */
-      if (cmd->args == NULL)
+      if (cmd->args == NULL) {
          cmd->args = pvg_heap_new_alone(cmd->dev, PVG_ARGS_BYTES);
+      } else if (cmd->args_used + 16 > cmd->args->size) {
+         /* The heap is full: the draws written so far read it when the
+          * command buffer runs, so it is held until then, and the draws
+          * from here on have a next one. The 4097th such draw of a
+          * command buffer lost the device before. */
+         struct pvg_heap *next = pvg_heap_new_alone(
+            cmd->dev, MIN2(cmd->args->size * 2, PVG_ARGS_MOST_BYTES));
+         if (next) {
+            struct pvg_object *full = &cmd->args->base;
+            util_dynarray_append(&cmd->held, full);
+            cmd->args = next;
+            cmd->args_used = 0;
+         }
+      }
       if (cmd->args == NULL || cmd->args_used + 16 > cmd->args->size) {
-         pvg_fault(cmd->dev, PVG_E_draw_arguments_no_room, PVG_NUMS(0),
+         pvg_fault(cmd->dev, PVG_E_draw_arguments_no_room,
+                   PVG_NUMS(cmd->args ? cmd->args->size : 0, cmd->args_used),
                    "no room for a draw's arguments");
          cmd->failed = true;
          return;

@@ -47,9 +47,18 @@ bool pvg_debug;
 #define PVG_HOST_THREADS_PER_GROUP      1024u
 #define PVG_HOST_THREADGROUP_MEMORY     32768u
 #define PVG_HOST_MAX_BUFFER             9534832640ull
-/* A sampler is an object of the task, and the task has 1023 numbers for all
- * of them. Metal's own answer is 500000. */
+/* A sampler is an object of the task: a quarter of the task's numbers may
+ * be samplers. That is 256 for a task of 1023, and with 16383 and more as
+ * many as the Vulkan part's table of samplers holds and Vulkan tells
+ * (MSL_MAX_SAMPLERS, kk_physical_device.c), so that what is told is what a
+ * program gets. Metal's own answer is 500000. */
 #define PVG_HOST_SAMPLERS               256u
+#define PVG_HOST_SAMPLERS_MOST          4096u
+/* The kernel driver's largest buffer object (pvg_bo.c, PVG_BO_MAX_BYTES),
+ * which no parameter says: 64 MiB up to version 2 of the interface, 256 MiB
+ * since version 3. */
+#define PVG_BO_MOST_V2                  (64ull << 20)
+#define PVG_BO_MOST_V3                  (256ull << 20)
 
 /* Metal 4's version of macOS is the host's; the device's protocol is that of
  * macOS 27. */
@@ -370,6 +379,12 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
        view_count > 16)
       return -E2BIG;
 
+   /* The page the segments are written in is the device's one, and with
+    * QUEUE the host reads it after the submit's call has returned: the next
+    * placing writes it only when this one's submit is done. Two threads
+    * that made a sampler or a view at once wrote each other's segments
+    * before, and one of the two objects was never named. */
+   simple_mtx_lock(&dev->place_lock);
    simple_mtx_lock(&dev->lock);
 
    /* The scratch page is written; the others are only listed. A buffer is
@@ -407,19 +422,19 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
       };
    }
    simple_mtx_unlock(&dev->lock);
-   if (wire.failed)
-      return -ENOSPC;
 
    /* The bridge's own memory is used by one submit at a time: version 1's
-    * submit waits. */
+    * submit waits, and a queued one is waited for under the lock. */
    uint64_t stamp;
-   int ret = pvg_device_submit(dev, list, count, segments, segment_count, &stamp);
+   int ret = wire.failed ? -ENOSPC
+                         : pvg_device_submit(dev, list, count, segments,
+                                             segment_count, &stamp);
    if (ret == 0)
       ret = pvg_device_wait(dev, stamp);
-   if (ret)
-      return ret;
+   simple_mtx_unlock(&dev->place_lock);
 
-   for (uint32_t i = 0; i < resource_count + sampler_count + view_count; i++) {
+   for (uint32_t i = 0;
+        ret == 0 && i < resource_count + sampler_count + view_count; i++) {
       uint32_t id = i < resource_count ? resources[i]
                     : i < resource_count + sampler_count
                        ? samplers[i - resource_count]
@@ -427,12 +442,28 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
       struct drm_pvg_object_placement placement = {.id = id};
       ret = pvg_ioctl(dev->fd, DRM_IOCTL_PVG_OBJECT_PLACEMENT, &placement);
       if (ret)
-         return ret;
+         break;
       words[i] = placement.words[0];
       pvg_log("object %u placed at %#llx\n", placement.id,
               (unsigned long long)placement.words[0]);
    }
-   return 0;
+   if (ret) {
+      /* Said here for every caller, none of which hands out what was to
+       * be placed: with a resource id or an address of 0 a shader reads
+       * no texture and a buffer is not bound, and nothing says why. */
+      uint32_t first = view_count      ? views[0]
+                       : sampler_count ? samplers[0]
+                       : resource_count ? resources[0]
+                                        : dev->scratch->id;
+      pvg_fault(dev, PVG_E_place_failed,
+                PVG_NUMS(resource_count, sampler_count, view_count, -ret,
+                         first),
+                "placing %u resources, %u samplers and %u views failed, the "
+                "first of them object %u: %s",
+                resource_count, sampler_count, view_count, first,
+                strerror(-ret));
+   }
+   return ret;
 }
 
 struct pvg_heap *
@@ -900,6 +931,7 @@ device_destroy(struct pvg_object *object)
    simple_mtx_destroy(&dev->slab_lock);
    simple_mtx_destroy(&dev->submit_lock);
    simple_mtx_destroy(&dev->view_lock);
+   simple_mtx_destroy(&dev->place_lock);
    simple_mtx_destroy(&dev->command_pool_lock);
    simple_mtx_destroy(&dev->lock);
    /* Closing the file deletes the task and all it held. */
@@ -932,6 +964,7 @@ mtl_device_create(void)
    simple_mtx_init(&dev->lock, mtx_plain);
    simple_mtx_init(&dev->submit_lock, mtx_plain);
    simple_mtx_init(&dev->view_lock, mtx_plain);
+   simple_mtx_init(&dev->place_lock, mtx_plain);
    simple_mtx_init(&dev->command_pool_lock, mtx_plain);
    util_dynarray_init(&dev->command_pool, NULL);
    simple_mtx_init(&dev->slab_lock, mtx_plain);
@@ -951,6 +984,10 @@ mtl_device_create(void)
       dev->max_resources = MIN2(dev->max_resources, PVG_LIST_SHORT);
    dev->max_buffers = get_param(fd, PVG_PARAM_MAX_BUFFERS);
    dev->task_bytes = get_param(fd, PVG_PARAM_TASK_BYTES);
+   dev->max_bo_bytes =
+      dev->uapi_version >= 3 ? PVG_BO_MOST_V3 : PVG_BO_MOST_V2;
+   dev->max_samplers = CLAMP(dev->max_objects / 4, PVG_HOST_SAMPLERS,
+                             PVG_HOST_SAMPLERS_MOST);
    /* A submit that does not wait needs version 2 and a ring of the task's
     * own; on the first ring QUEUE waits as SUBMIT does. KK_PVG_SUBMIT=1
     * keeps version 1's submit. */
@@ -1122,8 +1159,12 @@ mtl_device_max_threadgroup_memory_length(mtl_device *dev)
 uint64_t
 mtl_device_max_buffer_length(mtl_device *dev)
 {
+   /* What one allocation and one buffer can be: a heap alone is one buffer
+    * object. The task's size was told before, and an allocation between the
+    * two was refused by the kernel driver with no word to the program
+    * beforehand. */
    struct pvg_device *pdev = dev;
-   return MIN2(PVG_HOST_MAX_BUFFER, pdev->task_bytes);
+   return MIN3(PVG_HOST_MAX_BUFFER, pdev->task_bytes, pdev->max_bo_bytes);
 }
 
 uint64_t
@@ -1158,7 +1199,7 @@ mtl_device_pageless_allocated_size(mtl_device *dev)
 uint32_t
 mtl_device_max_argument_buffer_sampler_count(mtl_device *dev)
 {
-   return PVG_HOST_SAMPLERS;
+   return ((struct pvg_device *)dev)->max_samplers;
 }
 
 bool

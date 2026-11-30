@@ -277,6 +277,16 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
           * only be usable for buffers */
          mem->bo->map = mtl_new_buffer_with_bytes_no_copy(
             dev->mtl_handle, host_info->pHostPointer, mem->vk.size);
+         if (!mem->bo->map) {
+            /* The bridge of the Linux guest makes none (the extension is
+             * not told there): an error, not a read of no buffer. */
+            FREE(mem->bo);
+            mem->bo = NULL;
+            result = vk_errorf(&dev->vk.base,
+                               VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                               "no buffer over a host pointer");
+            goto fail_alloc;
+         }
          mem->bo->size_B = mtl_buffer_get_length(mem->bo->map);
          kk_device_add_buffer_to_residency_set(dev, mem->bo->map);
       }

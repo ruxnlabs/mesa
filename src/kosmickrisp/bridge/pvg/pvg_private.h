@@ -135,10 +135,20 @@ struct pvg_device {
     * new objects writes into, as the fill of tools/pvg-wire's scenes. */
    struct pvg_heap *scratch;
 
-   /* Memory for commands that the bridge sends of its own. */
+   /* Memory for commands that the bridge sends of its own: one page, so
+    * one placing submit at a time writes it, sends it and waits for it,
+    * under `place_lock`. That lock is the outermost but for `view_lock`:
+    * `lock` and `submit_lock` are taken inside it. */
    uint32_t own_handle;
    void *own_cpu;
    uint64_t own_size;
+   simple_mtx_t place_lock;
+
+   /* The largest buffer object the kernel driver makes: what an allocation
+    * and a buffer are told to be at most. */
+   uint64_t max_bo_bytes;
+   /* How many samplers the Vulkan part may keep at once. */
+   uint32_t max_samplers;
 
    /* The number of the last submit, and of the last one known done. On
     * version 1 of the interface, or on the first ring, every submit waits,

@@ -128,6 +128,15 @@ pvg_heap_new_alone(struct pvg_device *dev, uint64_t size)
               strerror(-ret));
       pvg_count(dev, bo_refused, 1);
       pvg_scope_event(dev, PVG_E_bo_refused, PVG_NUMS(bo.size, -ret, 1));
+      /* More than Vulkan was told an allocation can be: a refusal for
+       * want of memory is the program's to meet, this one is not. */
+      if (dev->max_bo_bytes && bo.size > dev->max_bo_bytes)
+         pvg_fault(dev, PVG_E_heap_too_large,
+                   PVG_NUMS(bo.size, dev->max_bo_bytes, -ret),
+                   "a heap of %llu bytes is over the kernel driver's "
+                   "largest buffer object, %llu",
+                   (unsigned long long)bo.size,
+                   (unsigned long long)dev->max_bo_bytes);
       free(heap);
       return NULL;
    }
@@ -611,6 +620,9 @@ pvg_heap_gpu(struct pvg_heap *heap)
       return gpu ? gpu + heap->offset : 0;
    }
    if (heap->gpu == 0) {
+      /* A failure is said by the placing, and the heap, which is there
+       * already, has no address: 0 is what its buffers answer then, and
+       * mtl_set_address says an address of 0 set in a table. */
       uint64_t word = 0;
       if (pvg_device_place(heap->dev, &heap->id, 1, NULL, 0, NULL, 0, &word) == 0)
          heap->gpu = word;
@@ -1102,8 +1114,13 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
    simple_mtx_unlock(&dev->lock);
 
    uint64_t word = 0;
-   if (pvg_device_place(dev, &texture->id, 1, NULL, 0, NULL, 0, &word) == 0)
-      texture->resource_id = word;
+   if (pvg_device_place(dev, &texture->id, 1, NULL, 0, NULL, 0, &word)) {
+      /* Said by the placing. With resource id 0 a shader would read no
+       * texture through it: it is not made. */
+      mtl_release(texture);
+      return NULL;
+   }
+   texture->resource_id = word;
    pvg_log("texture %u: %ux%u format %u, resource id %#llx\n", texture->id,
            desc.width, desc.height, desc.format,
            (unsigned long long)texture->resource_id);
@@ -1230,8 +1247,12 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
    texture->render_id = texture->id;
    texture->base.destroy = texture_destroy;
    uint64_t words[2] = {0};
-   if (pvg_device_place(dev, &h->id, 1, NULL, 0, &texture->id, 1, words) == 0)
-      texture->resource_id = words[1];
+   if (pvg_device_place(dev, &h->id, 1, NULL, 0, &texture->id, 1, words)) {
+      /* Said by the placing; not made, as a texture of kind 2 is not. */
+      mtl_release(texture);
+      return NULL;
+   }
+   texture->resource_id = words[1];
    return texture;
 }
 
@@ -1342,6 +1363,18 @@ view_object(struct pvg_texture *view)
                 "the kernel driver refused: %s", strerror(-ret));
       return ret == -EOPNOTSUPP ? -EINVAL : ret;
    }
+   /* A view is no resource: its base is listed, and the view named. */
+   uint64_t words[2] = {0};
+   ret = pvg_device_place(dev, &base->id, 1, NULL, 0, &id, 1, words);
+   if (ret) {
+      /* Said by the placing. The view has no object then, as when the
+       * kernel driver refused it: one made late is tried again when next
+       * asked for, any other is not made. */
+      pvg_device_destroy_object(dev, id);
+      view->id = base->id;
+      return ret == -EOPNOTSUPP ? -EINVAL : ret;
+   }
+   uint64_t resource_id = words[1];
    if (shape->plain && shape->format == base->desc.format && !base->surface) {
       view->whole_view = true;
       pvg_move(dev, views_whole, 1);
@@ -1349,11 +1382,6 @@ view_object(struct pvg_texture *view)
    view->desc.format = shape->format;
    view->desc.type = shape->type;
    view->desc.levels = shape->levels;
-   /* A view is no resource: its base is listed, and the view named. */
-   uint64_t words[2] = {0};
-   uint64_t resource_id = view->resource_id;
-   if (pvg_device_place(dev, &base->id, 1, NULL, 0, &id, 1, words) == 0)
-      resource_id = words[1];
    /* The number last: who reads the view while it is made late on another
     * thread waits for it (pvg_view_need). */
    view->resource_id = resource_id;

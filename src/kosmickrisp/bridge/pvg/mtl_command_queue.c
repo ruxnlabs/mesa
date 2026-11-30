@@ -654,6 +654,14 @@ mtl_commit_options_add_feedback_handler(mtl_commit_options *options,
       o->callbacks[o->count] = callback;
       o->data[o->count] = data;
       o->count++;
+   } else {
+      /* KosmicKrisp adds one. A handler dropped is a submit that is never
+       * reported done. */
+      pvg_fault(NULL, PVG_E_feedback_handler_dropped,
+                PVG_NUMS(PVG_MOST_HANDLERS),
+                "a commit's options take %u feedback handlers and one more "
+                "was added: it is never called",
+                PVG_MOST_HANDLERS);
    }
 }
 
@@ -1495,6 +1503,22 @@ void
 mtl_set_address(mtl_argument_table *table, uint64_t address, uint32_t binding)
 {
    struct pvg_argument_table *t = table;
-   if (binding < PVG_TABLE_BINDINGS)
-      t->addresses[binding] = address;
+   if (binding >= PVG_TABLE_BINDINGS) {
+      /* KosmicKrisp uses three. */
+      pvg_fault(t->dev, PVG_E_table_binding_dropped,
+                PVG_NUMS(binding, PVG_TABLE_BINDINGS),
+                "an address for binding %u of an argument table, which has "
+                "%u: dropped",
+                binding, PVG_TABLE_BINDINGS);
+      return;
+   }
+   /* An address of 0 is one that a heap never placed answers, and a draw
+    * leaves such a binding as it was (sync_table): its shader reads
+    * another buffer or none. KosmicKrisp sets none of its own will. */
+   if (address == 0)
+      pvg_fault(t->dev, PVG_E_table_address_zero, PVG_NUMS(binding),
+                "address 0 was set for binding %u of an argument table: "
+                "its buffer is not bound",
+                binding);
+   t->addresses[binding] = address;
 }
