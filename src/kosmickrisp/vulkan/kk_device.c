@@ -249,8 +249,13 @@ kk_get_timestamp(struct vk_device *device, uint64_t *timestamp)
    uint64_t gpu_ns = mtl_device_get_gpu_timestamp(dev->mtl_handle);
    uint64_t frequency = mtl_device_timestamp_frequency(dev->mtl_handle);
 
+#ifdef __SIZEOF_INT128__
    *timestamp =
       (uint64_t)(((unsigned __int128)gpu_ns * frequency) / 1000000000ull);
+#else
+   *timestamp = (gpu_ns / 1000000000ull) * frequency +
+                ((gpu_ns % 1000000000ull) * frequency) / 1000000000ull;
+#endif
    return VK_SUCCESS;
 }
 
