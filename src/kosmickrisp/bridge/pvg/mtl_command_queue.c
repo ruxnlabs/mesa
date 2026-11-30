@@ -1513,12 +1513,9 @@ mtl_set_address(mtl_argument_table *table, uint64_t address, uint32_t binding)
       return;
    }
    /* An address of 0 is one that a heap never placed answers, and a draw
-    * leaves such a binding as it was (sync_table): its shader reads
-    * another buffer or none. KosmicKrisp sets none of its own will. */
-   if (address == 0)
-      pvg_fault(t->dev, PVG_E_table_address_zero, PVG_NUMS(binding),
-                "address 0 was set for binding %u of an argument table: "
-                "its buffer is not bound",
-                binding);
+    * leaves such a binding as it was (sync_table). It is not said as a
+    * fault: KosmicKrisp sets 0 for a binding with nothing bound all the
+    * time (Steam's web helper 26551 times in two minutes, the game 320 in
+    * one), so the code table_address_zero is no longer raised. */
    t->addresses[binding] = address;
 }
