@@ -1351,6 +1351,37 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
       break;
    }
 
+   case nir_op_bitfield_insert: {
+      /* As NIR lowers it where there is no bfm or bfi: insert's low `bits`
+       * bits shifted by offset, over base's, and insert whole for a field
+       * as wide as the value (the shifts take their count modulo it). */
+      struct air_value *base = to_int(ctx, src[0]);
+      struct air_value *insert = to_int(ctx, src[1]);
+      struct air_value *bits = to_int(ctx, src[3]);
+      struct air_type *element = element_type_of(base);
+      struct air_value *one = splat(ctx, air_const_int(element, 1), components);
+      struct air_value *mask = emit_shift(
+         ctx, nir_op_ishl,
+         build_binop(ctx, AIR_OP_SUB, emit_shift(ctx, nir_op_ishl, one, bits),
+                     one),
+         src[2]);
+      struct air_value *outside = build_binop(
+         ctx, AIR_OP_XOR, mask,
+         splat(ctx, air_const_int(element, ~0ull), components));
+      struct air_value *field = build_binop(
+         ctx, AIR_OP_OR, build_binop(ctx, AIR_OP_AND, base, outside),
+         build_binop(ctx, AIR_OP_AND,
+                     emit_shift(ctx, nir_op_ishl, insert, src[2]), mask));
+      struct air_value *whole = emit_compare(
+         ctx, nir_op_ult,
+         splat(ctx,
+               air_const_int(element_type_of(bits), bit_size_of(base) - 1),
+               components),
+         bits);
+      result = air_build_select(&ctx->b, whole, insert, field);
+      break;
+   }
+
    case nir_op_flt:
    case nir_op_fge:
    case nir_op_feq:
