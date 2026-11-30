@@ -745,6 +745,11 @@ texture_desc(const struct kk_image_layout *layout, struct pvg_wire_texture *desc
    desc->samples = layout->sample_count_sa;
    desc->array_length = layout->layers;
    desc->usage = layout->usage;
+   /* No shader writes a compressed texture: an image a program means to
+    * store into through views of another format asks for it, and its views
+    * are textures of their own (kk_image_view.c). */
+   if (util_format_is_compressed(layout->format.pipe))
+      desc->usage &= ~(uint32_t)MTL_TEXTURE_USAGE_SHADER_WRITE;
    desc->gpu_optimized = layout->optimized_layout;
    /* What tools/pvg-wire writes and the helper was seen to take: 2D
     * textures, 2D arrays and 3D textures, with levels, of one sample, and

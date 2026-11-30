@@ -153,9 +153,18 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
        * having to create a texture for every possible subresource up-front */
       if (util_format_is_compressed(plane->layout.format.pipe) &&
           !util_format_is_compressed(view_layout.format.pipe)) {
+         /* With the pvg bridge a texture's content is the host's, and two
+          * textures over the same memory are two contents: the view shares
+          * nothing with its image wherever it lies. So it lies at the
+          * image's start, where the device can make it: a texture begins at
+          * a whole page, which a level's place in its slice is not, and one
+          * level and layer of the image never take more room than the
+          * whole. */
          uint64_t subres_offset_B =
-            kk_get_layer_level_B(&plane->layout, view_layout.base_array_layer,
-                                 view_layout.base_level);
+            KK_PVG ? 0
+                   : kk_get_layer_level_B(&plane->layout,
+                                          view_layout.base_array_layer,
+                                          view_layout.base_level);
 
          /* Construct layout for the reinterpreted image */
          struct kk_image_layout subres_layout = plane->layout;
@@ -176,6 +185,8 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
          mtl_handle = kk_image_plane_create_texture(plane, &subres_layout,
                                                     subres_offset_B);
          view->planes[view_plane].mtl_handle_subres = mtl_handle;
+         if (mtl_handle == NULL)
+            return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
          /* Adjust for new base texture pointing to subresource */
          view_layout.base_level = 0u;
