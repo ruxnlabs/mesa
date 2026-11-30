@@ -69,6 +69,13 @@ void mtl_device_note_swapchain_asked(mtl_device *dev, uint32_t format,
 void mtl_device_note_swapchain(mtl_device *dev, uint32_t width,
                                uint32_t height, uint32_t images, int result);
 void mtl_device_note_present(mtl_device *dev, uint32_t images, int result);
+/* And of the device's table of occlusion queries: how many are in use of
+ * how many, said under the table's lock, and a pool refused for asking for
+ * more than are free. Only the bridge of the Linux guest. */
+void mtl_device_note_occlusion_queries(mtl_device *dev, uint32_t in_use,
+                                       uint32_t limit);
+void mtl_device_note_occlusion_full(mtl_device *dev, uint32_t asked,
+                                    uint32_t in_use, uint32_t limit);
 
 /* Timestamp query */
 uint64_t mtl_device_get_gpu_timestamp(mtl_device *dev);

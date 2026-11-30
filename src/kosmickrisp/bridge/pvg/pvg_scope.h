@@ -129,6 +129,14 @@ struct pvg_device;
    X(shaders_compiled, count, -, "shaders compiled")                           \
    X(shaders_cached, count, -, "shaders taken from a cache")                   \
    X(shader_ns, count, ns, "time spent compiling shaders and pipelines")       \
+   X(occlusion_queries, gauge, -, "occlusion queries in the pools there are")  \
+   X(occlusion_queries_most, most, -, "the most occlusion queries at once")    \
+   X(occlusion_queries_limit, gauge, -,                                        \
+     "occlusion queries the device's table holds")                             \
+   X(occlusion_pools_refused, count, -,                                        \
+     "query pools refused for asking for more than the table had free")        \
+   X(passes_cut_queries, count, -,                                             \
+     "passes cut where their queries went on in another visibility buffer")    \
    X(swapchains, count, -, "swapchains made")                                  \
    X(frames, count, -, "images presented")                                     \
    X(lost, gauge, -, "1 when the device is lost")                              \
@@ -202,6 +210,9 @@ enum pvg_scope_ring_id {
      "the task has no free object number: {0} of {1} in use")                  \
    X(21, buffer_no_copy, E, FAULTS,                                            \
      "memory of the program's own can't be a buffer yet: {0} bytes")           \
+   X(22, occlusion_queries_full, E, FAULTS,                                    \
+     "a query pool of {0} occlusion queries is refused: {1} of the device's "  \
+     "{2} are in use")                                                         \
    /* Submits, and what a loss is put down to. */                              \
    X(30, submit_not_sent, E, FAULTS,                                           \
      "{0} segments of a submit name {1} resources, and the device takes "      \
@@ -257,6 +268,9 @@ enum pvg_scope_ring_id {
      "a render pipeline with no code is not sent")                             \
    X(60, visibility_no_buffer, E, FAULTS,                                      \
      "a visibility mode with no visibility buffer")                            \
+   X(66, visibility_offset_far, E, FAULTS,                                     \
+     "a visibility result at {0:x} of its heap, and the host writes none "     \
+     "from {1:x} on: the query reads 0")                                       \
    X(61, vertex_amplification, E, FAULTS,                                      \
      "vertex amplification has no counterpart: {0}")                           \
    X(62, draw_arguments_no_room, E, FAULTS, "no room for a draw's arguments")  \

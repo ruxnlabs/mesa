@@ -643,6 +643,28 @@ mtl_device_note_present(mtl_device *device, uint32_t images, int result)
       pvg_scope_event(dev, PVG_E_swapchain_gone, PVG_NUMS(-(int64_t)result));
 }
 
+void
+mtl_device_note_occlusion_queries(mtl_device *device, uint32_t in_use,
+                                  uint32_t limit)
+{
+   struct pvg_device *dev = device;
+   pvg_set(dev, occlusion_queries, in_use);
+   pvg_most(dev, occlusion_queries_most, in_use);
+   pvg_set(dev, occlusion_queries_limit, limit);
+}
+
+void
+mtl_device_note_occlusion_full(mtl_device *device, uint32_t asked,
+                               uint32_t in_use, uint32_t limit)
+{
+   struct pvg_device *dev = device;
+   pvg_count(dev, occlusion_pools_refused, 1);
+   pvg_fault(dev, PVG_E_occlusion_queries_full, PVG_NUMS(asked, in_use, limit),
+             "a query pool of %u occlusion queries is refused: %u of the "
+             "device's %u are in use (KK_PVG_QUERIES)",
+             asked, in_use, limit);
+}
+
 static void
 say_stats_shaders(struct pvg_device *dev)
 {
