@@ -59,6 +59,10 @@ kk_timeline_get_value(struct vk_device *device, struct vk_sync *sync,
    struct kk_sync_timeline *timeline =
       container_of(sync, struct kk_sync_timeline, base);
    *value = mtl_shared_event_get_signaled_value(timeline->mtl_handle);
+#if KK_PVG
+   struct kk_device *dev = container_of(device, struct kk_device, vk);
+   mtl_device_note_timeline_value(dev->mtl_handle, *value);
+#endif
    return VK_SUCCESS;
 }
 

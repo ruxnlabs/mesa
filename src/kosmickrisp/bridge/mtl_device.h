@@ -89,6 +89,10 @@ void mtl_device_note_query_wait_given_up(mtl_device *dev, uint32_t pool,
                                          uint32_t query, uint32_t type,
                                          uint32_t count, uint64_t ns);
 void mtl_device_note_query_reset(mtl_device *dev, uint32_t queries);
+/* The two other things a program can ask for ever with no system call: an
+ * event's status, and a timeline semaphore's value. */
+void mtl_device_note_event_status(mtl_device *dev, bool set);
+void mtl_device_note_timeline_value(mtl_device *dev, uint64_t value);
 
 /* Timestamp query */
 uint64_t mtl_device_get_gpu_timestamp(mtl_device *dev);

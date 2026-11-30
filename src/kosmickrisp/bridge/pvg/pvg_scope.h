@@ -152,13 +152,25 @@ struct pvg_device;
    X(query_not_ready_type, gauge, -,                                           \
      "and the pool's type: 0 occlusion, 2 timestamp")                          \
    X(query_not_ready_row, gauge, -,                                            \
-     "how often that query was answered so in a row")                          \
-   X(query_not_ready_row_most, most, -,                                        \
-     "the most one query was answered as not ready in a row")                  \
+     "how often that query was answered so in a row, no other between")        \
    X(query_not_ready_run, gauge, -,                                            \
-     "answers of not ready since a query asked without the wait was ready")    \
+     "answers of not ready since one asked without the wait was ready")        \
    X(query_not_ready_run_most, most, -, "the most such answers one after "     \
                                         "another")                             \
+   X(query_not_ready_ns, gauge, ns,                                            \
+     "how long those answers have gone on, read at every 1024th")              \
+   X(query_not_ready_ns_most, most, ns, "the longest they went on")            \
+   X(event_status_asked, count, -, "vkGetEventStatus calls")                   \
+   X(event_status_unset_run, gauge, -,                                         \
+     "of them the last ones that all said not set, one after another")         \
+   X(event_status_unset_run_most, most, -, "the most such one after another")  \
+   X(timeline_values_asked, count, -,                                          \
+     "a timeline semaphore's value asked for, with no wait")                   \
+   X(timeline_values_same_run, gauge, -,                                       \
+     "of them the last ones that all read the value before, one after "        \
+     "another")                                                                \
+   X(timeline_values_same_run_most, most, -,                                   \
+     "the most such one after another")                                        \
    X(swapchains, count, -, "swapchains made")                                  \
    X(frames, count, -, "images presented")                                     \
    X(lost, gauge, -, "1 when the device is lost")                              \
@@ -294,8 +306,9 @@ enum pvg_scope_ring_id {
      "a visibility result at {0:x} of its heap, and the host writes none "     \
      "from {1:x} on: the query reads 0")                                       \
    X(67, query_never_ready, E, FAULTS,                                         \
-     "query {1} of pool {0} (type {2}, {3} queries) was answered as not "      \
-     "ready {4} times one after another: a program that asks so spins")        \
+     "query {1} of pool {0} (type {2}, {3} queries) and others were "          \
+     "answered as not ready {4} times in two seconds with none ready "         \
+     "between: a program that asks so spins")                                  \
    X(68, query_wait_given_up, E, FAULTS,                                       \
      "a wait for query {1} of pool {0} (type {2}, {3} queries) was given up "  \
      "after {4:ms} ms: the Vulkan part takes the device for lost")             \

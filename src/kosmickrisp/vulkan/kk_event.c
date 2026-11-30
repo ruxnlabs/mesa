@@ -12,6 +12,8 @@
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 
+#include "kosmickrisp/bridge/mtl_bridge.h"
+
 #define KK_EVENT_MEM_SIZE sizeof(VkResult)
 
 static_assert(sizeof(uint32_t) == KK_EVENT_MEM_SIZE, "Events are 32 bits");
@@ -66,6 +68,11 @@ kk_GetEventStatus(VkDevice device, VkEvent _event)
 {
    VK_FROM_HANDLE(kk_event, event, _event);
 
+#if KK_PVG
+   VK_FROM_HANDLE(kk_device, dev, device);
+   mtl_device_note_event_status(dev->mtl_handle,
+                                *event->status == VK_EVENT_SET);
+#endif
    return *event->status;
 }
 

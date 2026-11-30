@@ -665,10 +665,12 @@ mtl_device_note_occlusion_full(mtl_device *device, uint32_t asked,
              asked, in_use, limit);
 }
 
-/* How many answers of not ready one after another are a program that spins:
- * a frame asks some hundreds, a loop with nothing else in it a million in a
- * second. Said once for a device. */
-#define PVG_QUERY_SPIN 100000u
+/* How long answers of not ready one after another, with none ready between
+ * them, are a program that spins: a frame's worth is some milliseconds, and
+ * a count says little, a loop with nothing else in it asks twenty million
+ * times a second. The clock is read at every 1024th answer. Said once for a
+ * device. */
+#define PVG_QUERY_SPIN_NS 2000000000ull
 
 void
 mtl_device_note_query_results(mtl_device *device, bool wait, bool not_ready,
@@ -683,13 +685,12 @@ mtl_device_note_query_results(mtl_device *device, bool wait, bool not_ready,
    pvg_count(dev, query_results_nowait, 1);
    if (!not_ready) {
       pvg_set(dev, query_not_ready_run, 0);
-      if (pvg_read(dev, query_not_ready_pool) == pool &&
-          pvg_read(dev, query_not_ready_query) == query)
-         pvg_set(dev, query_not_ready_row, 0);
+      pvg_set(dev, query_not_ready_row, 0);
+      pvg_set(dev, query_not_ready_ns, 0);
       return;
    }
    pvg_count(dev, query_results_not_ready, 1);
-   /* No lock: two threads that ask at once may count a row short. */
+   /* No lock: two threads that ask at once may count short. */
    uint64_t row = 1;
    if (pvg_read(dev, query_not_ready_pool) == pool &&
        pvg_read(dev, query_not_ready_query) == query)
@@ -698,17 +699,23 @@ mtl_device_note_query_results(mtl_device *device, bool wait, bool not_ready,
    pvg_set(dev, query_not_ready_query, query);
    pvg_set(dev, query_not_ready_type, type);
    pvg_set(dev, query_not_ready_row, row);
-   pvg_most(dev, query_not_ready_row_most, row);
    uint64_t run = pvg_read(dev, query_not_ready_run) + 1;
    pvg_set(dev, query_not_ready_run, run);
    pvg_most(dev, query_not_ready_run_most, run);
-   if (run == PVG_QUERY_SPIN && !p_atomic_xchg(&dev->query_spin_said, 1))
-      pvg_fault(dev, PVG_E_query_never_ready,
-                PVG_NUMS(pool, query, type, count, run),
-                "query %u of pool %u (type %u, %u queries) was answered as "
-                "not ready %llu times one after another: a program that "
-                "asks so spins",
-                query, pool, type, count, (unsigned long long)run);
+   if (run == 1) {
+      p_atomic_set(&dev->query_run_start, os_time_get_nano());
+   } else if (run % 1024 == 0) {
+      uint64_t ns = os_time_get_nano() - p_atomic_read(&dev->query_run_start);
+      pvg_set(dev, query_not_ready_ns, ns);
+      pvg_most(dev, query_not_ready_ns_most, ns);
+      if (ns > PVG_QUERY_SPIN_NS && !p_atomic_xchg(&dev->query_spin_said, 1))
+         pvg_fault(dev, PVG_E_query_never_ready,
+                   PVG_NUMS(pool, query, type, count, run),
+                   "query %u of pool %u (type %u, %u queries) and others "
+                   "were answered as not ready %llu times in two seconds "
+                   "with none ready between: a program that asks so spins",
+                   query, pool, type, count, (unsigned long long)run);
+   }
 }
 
 void
@@ -731,6 +738,28 @@ mtl_device_note_query_reset(mtl_device *device, uint32_t queries)
    struct pvg_device *dev = device;
    pvg_count(dev, query_resets, 1);
    pvg_count(dev, query_resets_queries, queries);
+}
+
+void
+mtl_device_note_event_status(mtl_device *device, bool set)
+{
+   struct pvg_device *dev = device;
+   pvg_count(dev, event_status_asked, 1);
+   uint64_t run = set ? 0 : pvg_read(dev, event_status_unset_run) + 1;
+   pvg_set(dev, event_status_unset_run, run);
+   pvg_most(dev, event_status_unset_run_most, run);
+}
+
+void
+mtl_device_note_timeline_value(mtl_device *device, uint64_t value)
+{
+   struct pvg_device *dev = device;
+   pvg_count(dev, timeline_values_asked, 1);
+   uint64_t run = p_atomic_xchg(&dev->timeline_value_last, value) == value
+                     ? pvg_read(dev, timeline_values_same_run) + 1
+                     : 0;
+   pvg_set(dev, timeline_values_same_run, run);
+   pvg_most(dev, timeline_values_same_run_most, run);
 }
 
 static void

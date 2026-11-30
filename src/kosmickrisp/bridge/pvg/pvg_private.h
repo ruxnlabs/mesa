@@ -147,8 +147,11 @@ struct pvg_device {
    bool queued;
    uint64_t stamp, done;
    uint64_t last_time; /* the last timestamp written */
-   /* A program that asks a query for ever was said (E67), once. */
+   /* When the answers of not ready that go on began, and that a program
+    * that asks for ever was said (E67), once. */
+   uint64_t query_run_start;
    int query_spin_said;
+   uint64_t timeline_value_last; /* the last a program asked and got */
 
    /* KK_PVG_STATS=1: the counters' lines are said at the device's end. */
    bool stats;
