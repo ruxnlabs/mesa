@@ -211,6 +211,28 @@ def amount(value, unit):
     return str(value)
 
 
+def image_line(v):
+    """Where an image's time went, from the counters `v` (name to value) of a
+    whole run or of what moved in a while; None with no image presented."""
+    n = v.get("frames", 0)
+    if n <= 0:
+        return None
+    ms = lambda name: v.get(name, 0) / 1e6 / n
+    per = lambda name: v.get(name, 0) / n
+    return ("an image, of %d: %.1f submits, %.1f ms in vkQueueSubmit and "
+            "%.1f in vkQueuePresentKHR (of both: %.1f ms asleep for an "
+            "event, %.1f for timestamps, %.1f waiting for the submit lock, "
+            "%.1f in the kernel's submit call); %.1f destroys, %.1f ms in "
+            "them for their callers (%.1f waiting for the submit lock); "
+            "beside them the kernel's destroy calls took %.1f ms and the "
+            "waits for submits %.1f ms, the queue's thread's with them" % (
+                n, per("submits"), ms("queue_submit_ns"), ms("present_ns"),
+                ms("event_wait_submit_ns"), ms("times_wait_ns"),
+                ms("submit_lock_wait_ns"), ms("submit_ioctl_ns"),
+                per("destroys"), ms("destroy_ns"), ms("destroy_lock_wait_ns"),
+                ms("destroy_ioctl_ns"), ms("wait_ns")))
+
+
 def show(one, count, everything, out=sys.stdout):
     w = out.write
     w("%s\n" % one["file"])
@@ -231,6 +253,9 @@ def show(one, count, everything, out=sys.stdout):
     for x in one["waits"]:
         w("  thread %d is in %s since %s (%.1f s to now): %s\n" % (
             x["tid"], x["name"], x["since"][11:], x["for_s"], x["text"]))
+    line = image_line({n: c["value"] for n, c in one["counters"].items()})
+    if line:
+        w("  %s\n" % line)
     w("  counters:\n")
     for name, c in one["counters"].items():
         if c["value"] or everything:
@@ -300,6 +325,9 @@ def main():
                     args.watch, ", ".join(
                         "%s %+d" % item for item in one["moved"].items())
                     or "nothing"))
+                line = image_line(one["moved"])
+                if line:
+                    sys.stdout.write("  in that time, %s\n" % line)
     return status
 
 
