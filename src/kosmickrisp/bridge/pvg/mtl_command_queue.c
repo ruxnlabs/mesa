@@ -227,6 +227,7 @@ command_buffer_destroy(struct pvg_object *object)
    util_dynarray_fini(&cmd->uses);
    util_dynarray_fini(&cmd->names);
    util_dynarray_fini(&cmd->stamps);
+   util_dynarray_fini(&cmd->cuts);
    util_dynarray_fini(&cmd->written);
    pvg_command_buffer_release_held(cmd);
    util_dynarray_fini(&cmd->held);
@@ -365,6 +366,7 @@ mtl_new_command_buffer(mtl_device *device)
    util_dynarray_init(&cmd->uses, NULL);
    util_dynarray_init(&cmd->names, NULL);
    util_dynarray_init(&cmd->stamps, NULL);
+   util_dynarray_init(&cmd->cuts, NULL);
    util_dynarray_init(&cmd->written, NULL);
    util_dynarray_init(&cmd->held, NULL);
    util_dynarray_init(&cmd->pipelines, NULL);
@@ -401,6 +403,9 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    util_dynarray_clear(&cmd->segments);
    util_dynarray_clear(&cmd->uses);
    util_dynarray_clear(&cmd->stamps);
+   util_dynarray_clear(&cmd->cuts);
+   cmd->pieces = 0;
+   cmd->named_apart = false;
    cmd->open_uses = 0;
    cmd->args_used = 0;
    cmd->failed = false;
@@ -491,12 +496,17 @@ segments_per_submit(const struct pvg_device *dev)
 }
 
 /* The segments of the submit that begins at segment `s`, of at most
- * `most`: a submit ends where a timestamp is. */
+ * `most`: a submit ends where a timestamp is, and before a segment the
+ * writer asked a new one for (pvg_command_buffer_cut_here). */
 static uint32_t
 segments_to_stamp(struct pvg_command_buffer *cmd, uint32_t s, uint32_t most,
                   bool *timed)
 {
    uint32_t n = most;
+   util_dynarray_foreach(&cmd->cuts, uint32_t, c) {
+      if (*c > s && *c < s + n)
+         n = *c - s;
+   }
    util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
       if (t->segments > s && t->segments <= s + n) {
          n = t->segments - s;
@@ -520,6 +530,30 @@ pvg_command_buffer_cut(struct pvg_command_buffer *cmd, uint32_t segment)
          return cmd->cut;
       cmd->cut += n;
    }
+}
+
+uint32_t
+pvg_command_buffer_per_submit(const struct pvg_command_buffer *cmd)
+{
+   return segments_per_submit(cmd->dev);
+}
+
+uint32_t
+pvg_command_buffer_slots(struct pvg_command_buffer *cmd, uint32_t segment)
+{
+   return pvg_command_buffer_cut(cmd, segment) +
+          segments_per_submit(cmd->dev) - segment;
+}
+
+bool
+pvg_command_buffer_cut_here(struct pvg_command_buffer *cmd)
+{
+   uint32_t index =
+      util_dynarray_num_elements(&cmd->segments, struct pvg_command_segment);
+   if (pvg_command_buffer_cut(cmd, index) == index)
+      return false;
+   util_dynarray_append(&cmd->cuts, index);
+   return true;
 }
 
 void

@@ -155,6 +155,14 @@ struct pvg_command_buffer {
    uint32_t once_listed;
    uint32_t listed_by;
    uint32_t cut;
+   /* Every texture named in pieces (mtl_encoder.c, write_pieces): how many
+    * of cmd->names, at its end, reachable left for the pieces, in how many
+    * pieces; named_apart while the segment that draws is gathered after
+    * pieces that went into submits of their own. cuts are the segments
+    * before which a submit ends for them. */
+   uint32_t pieces, piece_count;
+   bool named_apart;
+   struct util_dynarray cuts; /* uint32_t */
    uint64_t last_stamp; /* the last submit of its segments */
 
    /* Textures written by its render passes and blits, to be listed as
@@ -217,6 +225,16 @@ int pvg_name_once(void);
  * halved for its long list is cut elsewhere, which the commit sees. */
 uint32_t pvg_command_buffer_cut(struct pvg_command_buffer *cmd,
                                 uint32_t segment);
+
+/* The most segments a submit has, and how many of them are left from the
+ * segment of this index on in the submit the commit will send it in. */
+uint32_t pvg_command_buffer_per_submit(const struct pvg_command_buffer *cmd);
+uint32_t pvg_command_buffer_slots(struct pvg_command_buffer *cmd,
+                                  uint32_t segment);
+
+/* The commit ends a submit before the segment to be written next. False
+ * if one begins there anyway. */
+bool pvg_command_buffer_cut_here(struct pvg_command_buffer *cmd);
 
 /* The open segment names a resource: a heap's or a texture's number. */
 void pvg_command_buffer_use(struct pvg_command_buffer *cmd, uint32_t id,
