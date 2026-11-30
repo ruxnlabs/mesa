@@ -433,6 +433,11 @@ void kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
 
 void kk_cmd_write(struct kk_cmd_buffer *cmd, struct libkk_imm_write write);
 
+/* With the bridge for the Linux guest: copies what the image's views in an
+ * uncompressed format hold into the image, for the views in `range`. */
+void kk_cmd_copy_block_views(struct kk_cmd_buffer *cmd, struct kk_image *image,
+                             const VkImageSubresourceRange *range);
+
 void kk_cmd_buffer_set_label(struct kk_cmd_buffer *cb, const char *label);
 
 /* What the command buffer's shaders reach, for the pvg bridge

@@ -736,6 +736,8 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
               const VkImageCreateInfo *pCreateInfo)
 {
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+   list_inithead(&image->block_views);
+   simple_mtx_init(&image->block_views_lock, mtx_plain);
 
    const struct wsi_image_create_info *wsi_info =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
@@ -865,6 +867,7 @@ kk_image_finish(struct kk_device *dev, struct kk_image *image,
                             pAllocator);
    }
 
+   simple_mtx_destroy(&image->block_views_lock);
    vk_image_finish(&image->vk);
 }
 

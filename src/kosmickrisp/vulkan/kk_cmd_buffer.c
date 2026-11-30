@@ -12,6 +12,7 @@
 #include "kk_descriptor_set_layout.h"
 #include "kk_entrypoints.h"
 #include "kk_format.h"
+#include "kk_image.h"
 #include "kk_image_view.h"
 #include "kk_physical_device.h"
 
@@ -463,6 +464,30 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+
+#if KK_PVG
+   /* A compressed image a program writes through views in an uncompressed
+    * format (VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT): on this
+    * device each such view is a texture of its own. A store into an image
+    * needs the layout GENERAL, so the image's barrier out of it is where
+    * what the views hold becomes the image's (KK_PVG_BLOCK_VIEW_COPY=0:
+    * never, and the image keeps what it had). Read once. */
+   static int copy_on = -1;
+   if (copy_on < 0) {
+      const char *value = getenv("KK_PVG_BLOCK_VIEW_COPY");
+      copy_on = !(value && value[0] == '0');
+   }
+   if (copy_on && !cmd->metal.render) {
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+         const VkImageMemoryBarrier2 *barrier =
+            &pDependencyInfo->pImageMemoryBarriers[i];
+         VK_FROM_HANDLE(kk_image, image, barrier->image);
+         if (barrier->oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
+             !list_is_empty(&image->block_views))
+            kk_cmd_copy_block_views(cmd, image, &barrier->subresourceRange);
+      }
+   }
+#endif
 
    /* TODO_KOSMICKRISP Lighten barriers according to the actual requested
     * barrier. To take advantage of this we need to remove the chaining of

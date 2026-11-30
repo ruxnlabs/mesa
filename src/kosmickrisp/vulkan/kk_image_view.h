@@ -16,10 +16,15 @@
 
 #include "vk_image.h"
 
+#include "util/list.h"
+
 struct kk_device;
 
 struct kk_image_view {
    struct vk_image_view vk;
+
+   /* In kk_image::block_views, or a list of its own. */
+   struct list_head block_link;
 
    uint8_t plane_count;
    struct {

@@ -59,6 +59,7 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
    memset(view, 0, sizeof(*view));
 
    vk_image_view_init(&dev->vk, &view->vk, pCreateInfo);
+   list_inithead(&view->block_link);
 
    if (image->wsi_opaque_alpha &&
        (pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA))
@@ -159,7 +160,8 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
           * image's start, where the device can make it: a texture begins at
           * a whole page, which a level's place in its slice is not, and one
           * level and layer of the image never take more room than the
-          * whole. */
+          * whole. What a program stores through it is copied into the image
+          * at the image's next barrier (kk_cmd_copy_block_views). */
          uint64_t subres_offset_B =
             KK_PVG ? 0
                    : kk_get_layer_level_B(&plane->layout,
@@ -187,6 +189,13 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
          view->planes[view_plane].mtl_handle_subres = mtl_handle;
          if (mtl_handle == NULL)
             return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         if (KK_PVG && (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+             image->vk.image_type == VK_IMAGE_TYPE_2D && view_plane == 0 &&
+             list_is_empty(&view->block_link)) {
+            simple_mtx_lock(&image->block_views_lock);
+            list_addtail(&view->block_link, &image->block_views);
+            simple_mtx_unlock(&image->block_views_lock);
+         }
 
          /* Adjust for new base texture pointing to subresource */
          view_layout.base_level = 0u;
@@ -298,6 +307,14 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
 void
 kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view)
 {
+   if (!list_is_empty(&view->block_link)) {
+      struct kk_image *image =
+         container_of(view->vk.image, struct kk_image, vk);
+      simple_mtx_lock(&image->block_views_lock);
+      list_delinit(&view->block_link);
+      simple_mtx_unlock(&image->block_views_lock);
+   }
+
    for (uint8_t plane = 0; plane < view->plane_count; plane++) {
       if (view->planes[plane].mtl_handle_sampled)
          mtl_release(view->planes[plane].mtl_handle_sampled);

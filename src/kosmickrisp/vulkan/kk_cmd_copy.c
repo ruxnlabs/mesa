@@ -11,6 +11,8 @@
 #include "kk_buffer.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
+#include "kk_image.h"
+#include "kk_image_view.h"
 #include "kk_physical_device.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -403,4 +405,77 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
                                    buf.buffer, buffer_offset, region);
       }
    }
+}
+
+void
+kk_cmd_copy_block_views(struct kk_cmd_buffer *cmd, struct kk_image *image,
+                        const VkImageSubresourceRange *range)
+{
+   struct kk_image_plane *plane = &image->planes[0];
+   const enum pipe_format image_format = plane->layout.format.pipe;
+   const uint32_t bw_px = util_format_get_blockwidth(image_format);
+   const uint32_t bh_px = util_format_get_blockheight(image_format);
+   const uint32_t block_B = util_format_get_blocksize(image_format);
+   const uint32_t range_levels =
+      vk_image_subresource_level_count(&image->vk, range);
+   const uint32_t range_layers =
+      vk_image_subresource_layer_count(&image->vk, range);
+
+   simple_mtx_lock(&image->block_views_lock);
+   list_for_each_entry(struct kk_image_view, view, &image->block_views,
+                       block_link) {
+      mtl_texture *texture = view->planes[0].mtl_handle_subres;
+      const uint32_t base_level = view->vk.base_mip_level;
+      const uint32_t base_layer = view->vk.base_array_layer;
+      if (texture == NULL || plane->mtl_handle == NULL ||
+          util_format_get_blocksize(view->planes[0].format) != block_B ||
+          base_level >= range->baseMipLevel + range_levels ||
+          range->baseMipLevel >= base_level + view->vk.level_count ||
+          base_layer >= range->baseArrayLayer + range_layers ||
+          range->baseArrayLayer >= base_layer + view->vk.layer_count)
+         continue;
+
+      /* A level of the view is the image's level counted in blocks. */
+      uint32_t bytes = 0;
+      for (uint32_t l = 0; l < view->vk.level_count; l++) {
+         uint32_t w_px = u_minify(image->vk.extent.width, base_level + l);
+         uint32_t h_px = u_minify(image->vk.extent.height, base_level + l);
+         bytes += DIV_ROUND_UP(w_px, bw_px) * DIV_ROUND_UP(h_px, bh_px) *
+                  block_B * view->vk.layer_count;
+      }
+      struct kk_ptr buf = kk_pool_alloc(cmd, bytes, 8);
+      if (unlikely(!buf.gpu))
+         break;
+
+      mtl_compute_encoder *encoder = cs_get_compute(cmd);
+      size_t offset = buf.offset;
+      for (uint32_t l = 0; l < view->vk.level_count; l++) {
+         uint32_t w_px = u_minify(image->vk.extent.width, base_level + l);
+         uint32_t h_px = u_minify(image->vk.extent.height, base_level + l);
+         uint32_t w_el = DIV_ROUND_UP(w_px, bw_px);
+         uint32_t h_el = DIV_ROUND_UP(h_px, bh_px);
+         for (uint32_t s = 0; s < view->vk.layer_count; s++) {
+            struct mtl_buffer_image_copy copy = {
+               .image_size = {w_el, h_el, 1},
+               .buffer = buf.buffer,
+               .image = texture,
+               .buffer_offset_B = offset,
+               .buffer_stride_B = w_el * block_B,
+               .image_slice = s,
+               .image_level = l,
+               .options = MTL_BLIT_OPTION_NONE,
+            };
+            mtl_copy_from_texture_to_buffer(encoder, &copy);
+            mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT,
+                                             MTL_STAGE_BLIT);
+            copy.image = plane->mtl_handle;
+            copy.image_size = (struct mtl_size){w_px, h_px, 1};
+            copy.image_slice = base_layer + s;
+            copy.image_level = base_level + l;
+            mtl_copy_from_buffer_to_texture(encoder, &copy);
+            offset += (size_t)w_el * h_el * block_B;
+         }
+      }
+   }
+   simple_mtx_unlock(&image->block_views_lock);
 }

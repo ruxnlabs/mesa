@@ -17,6 +17,9 @@
 
 #include "vk_image.h"
 
+#include "util/list.h"
+#include "util/simple_mtx.h"
+
 struct kk_device_memory;
 struct kk_physical_device;
 struct kk_queue;
@@ -73,6 +76,14 @@ struct kk_image {
    /* An image of Mesa's window system (wsi_image_create_info): its memory
     * has pages, whatever else it is. */
    bool wsi;
+
+   /* With the bridge for the Linux guest: the views of this compressed image
+    * in an uncompressed format that a program may store through
+    * (kk_image_view::block_link). Each is a texture with a content of its
+    * own there, copied into the image at the image's next barrier
+    * (kk_cmd_copy_block_views). */
+   struct list_head block_views;
+   simple_mtx_t block_views_lock;
 
    uint8_t plane_count;
    struct kk_image_plane planes[3];
