@@ -962,6 +962,81 @@ open_blit(struct pvg_compute_encoder *c)
    e->open = PVG_OPEN_BLIT;
 }
 
+/* Whether a blit segment ends before the copy that would bring its list of
+ * resources past what a submit takes. A blit segment names what each of its
+ * copies reads and writes, and a segment has room for some hundreds of
+ * copies: a game that fills its textures out of one buffer in one command
+ * buffer named 348 in one segment, and a submit takes 256. The commit can
+ * halve a submit down to one segment and no further, so the segment is cut
+ * here, between two copies, where nothing is left open: the parts are
+ * segments like any other, in their order, and a timestamp counts them as
+ * they are. KK_PVG_CUT=0 leaves the segment whole, to be refused at the
+ * commit (E30).
+ *
+ * A render or a compute segment is not cut: its list is what its shaders
+ * reach, said once at its start, and each part would say the same again. */
+static bool
+cut_segments(void)
+{
+   static int cut = -1;
+   if (cut < 0) {
+      const char *value = getenv("KK_PVG_CUT");
+      cut = !(value && value[0] == '0');
+   }
+   return cut;
+}
+
+/* The open segment's use of an object, or NULL when it has not named it:
+ * the object that has the number now, not one that had it before. */
+static struct pvg_use *
+open_use(struct pvg_command_buffer *cmd, uint32_t id)
+{
+   if (id == 0 || id >= cmd->dev->max_objects)
+      return NULL;
+   uint32_t gen = p_atomic_read(&cmd->dev->id_gen[id]);
+   uint32_t count = util_dynarray_num_elements(&cmd->uses, struct pvg_use);
+   for (uint32_t u = cmd->open_uses; u < count; u++) {
+      struct pvg_use *use =
+         util_dynarray_element(&cmd->uses, struct pvg_use, u);
+      if (use->id == id && use->gen == gen)
+         return use;
+   }
+   return NULL;
+}
+
+/* A copy of the open blit segment names a resource. Each is named once in
+ * a segment, so that the number of its uses is the length of its list;
+ * with KK_PVG_CUT=0 once for each copy, as before. */
+static void
+blit_use(struct pvg_command_buffer *cmd, uint32_t id, bool written)
+{
+   struct pvg_use *use = cut_segments() ? open_use(cmd, id) : NULL;
+   if (use == NULL)
+      pvg_command_buffer_use(cmd, id, written);
+   else if (written)
+      use->flags |= PVG_RESOURCE_WRITTEN;
+}
+
+/* A blit segment for one copy between two resources: the open one, unless
+ * it has no room, or would with this copy name more than a submit takes. */
+static void
+open_blit_for(struct pvg_compute_encoder *c, uint32_t a, uint32_t b)
+{
+   struct pvg_encoder *e = &c->e;
+   struct pvg_command_buffer *cmd = e->cmd;
+   if (e->open == PVG_OPEN_BLIT && cut_segments()) {
+      uint32_t named =
+         util_dynarray_num_elements(&cmd->uses, struct pvg_use) -
+         cmd->open_uses;
+      uint32_t fresh = !open_use(cmd, a) + (b != a && !open_use(cmd, b));
+      if (named && named + fresh > cmd->dev->max_resources) {
+         end_open(e);
+         pvg_count(cmd->dev, segments_cut, 1);
+      }
+   }
+   open_blit(c);
+}
+
 mtl_compute_encoder *
 mtl_new_compute_command_encoder(mtl_command_buffer *cmd_buffer)
 {
@@ -997,10 +1072,10 @@ mtl_copy_from_buffer_to_buffer(mtl_compute_encoder *encoder,
    if (!buffer_at(&c->e, src_buf, &src, &so) ||
        !buffer_at(&c->e, dst_buf, &dst, &d))
       return;
-   open_blit(c);
+   open_blit_for(c, src, dst);
    pvg_wire_copy_buffer(&c->e.cmd->wire, src, so, dst, d, size);
-   pvg_command_buffer_use(c->e.cmd, src, false);
-   pvg_command_buffer_use(c->e.cmd, dst, true);
+   blit_use(c->e.cmd, src, false);
+   blit_use(c->e.cmd, dst, true);
 }
 
 static uint32_t
@@ -1033,14 +1108,14 @@ mtl_copy_from_buffer_to_texture(mtl_compute_encoder *encoder,
                        data->image_size.z};
    uint64_t origin[3] = {data->image_origin.x, data->image_origin.y,
                          data->image_origin.z};
-   open_blit(c);
+   open_blit_for(c, buffer, resource_of(texture));
    pvg_wire_copy_buffer_to_texture(&c->e.cmd->wire, buffer, offset,
                                    data->buffer_stride_B,
                                    data->buffer_2d_image_size_B, size,
                                    base_id(texture), data->image_slice,
                                    data->image_level, origin);
-   pvg_command_buffer_use(c->e.cmd, buffer, false);
-   pvg_command_buffer_use(c->e.cmd, resource_of(texture), true);
+   blit_use(c->e.cmd, buffer, false);
+   blit_use(c->e.cmd, resource_of(texture), true);
    pvg_command_buffer_written(c->e.cmd, resource_of(texture));
 }
 
@@ -1059,13 +1134,13 @@ mtl_copy_from_texture_to_buffer(mtl_compute_encoder *encoder,
                        data->image_size.z};
    uint64_t origin[3] = {data->image_origin.x, data->image_origin.y,
                          data->image_origin.z};
-   open_blit(c);
+   open_blit_for(c, resource_of(texture), buffer);
    pvg_wire_copy_texture_to_buffer(&c->e.cmd->wire, base_id(texture),
                                    data->image_slice, data->image_level, origin,
                                    size, buffer, offset, data->buffer_stride_B,
                                    data->buffer_2d_image_size_B);
-   pvg_command_buffer_use(c->e.cmd, resource_of(texture), false);
-   pvg_command_buffer_use(c->e.cmd, buffer, true);
+   blit_use(c->e.cmd, resource_of(texture), false);
+   blit_use(c->e.cmd, buffer, true);
 }
 
 void
@@ -1079,23 +1154,24 @@ mtl_copy_from_texture_to_texture(
    uint64_t so[3] = {src_origin.x, src_origin.y, src_origin.z};
    uint64_t size[3] = {src_size.x, src_size.y, src_size.z};
    uint64_t d[3] = {dst_origin.x, dst_origin.y, dst_origin.z};
-   open_blit(c);
+   open_blit_for(c, resource_of(src_tex_handle), resource_of(dst_tex_handle));
    pvg_wire_copy_texture(&c->e.cmd->wire, base_id(src_tex_handle), src_slice,
                          src_level, so, size, base_id(dst_tex_handle),
                          dst_slice, dst_level, d);
-   pvg_command_buffer_use(c->e.cmd, resource_of(src_tex_handle), false);
-   pvg_command_buffer_use(c->e.cmd, resource_of(dst_tex_handle), true);
+   blit_use(c->e.cmd, resource_of(src_tex_handle), false);
+   blit_use(c->e.cmd, resource_of(dst_tex_handle), true);
    pvg_command_buffer_written(c->e.cmd, resource_of(dst_tex_handle));
    /* A Depth32Float_Stencil8's stencil is a texture of its own. */
    struct pvg_texture *src_stencil = stencil_plane(src_tex_handle);
    struct pvg_texture *dst_stencil = stencil_plane(dst_tex_handle);
    if (src_stencil != (struct pvg_texture *)src_tex_handle &&
        dst_stencil != (struct pvg_texture *)dst_tex_handle) {
+      open_blit_for(c, resource_of(src_stencil), resource_of(dst_stencil));
       pvg_wire_copy_texture(&c->e.cmd->wire, base_id(src_stencil), src_slice,
                             src_level, so, size, base_id(dst_stencil),
                             dst_slice, dst_level, d);
-      pvg_command_buffer_use(c->e.cmd, resource_of(src_stencil), false);
-      pvg_command_buffer_use(c->e.cmd, resource_of(dst_stencil), true);
+      blit_use(c->e.cmd, resource_of(src_stencil), false);
+      blit_use(c->e.cmd, resource_of(dst_stencil), true);
       pvg_command_buffer_written(c->e.cmd, resource_of(dst_stencil));
    }
 }

@@ -92,6 +92,8 @@ struct pvg_device;
    X(segments_most, most, -, "the most segments one command buffer had")       \
    X(chunks_most, most, -, "the most buffer objects one command buffer had")   \
    X(segment_bytes_most, most, bytes, "the longest segment")                   \
+   X(segments_cut, count, -,                                                   \
+     "blit segments ended where their list would pass a submit's")             \
    X(submits, count, -, "submits made, those not sent with them")              \
    X(submit_segments, count, -, "segments handed to the kernel driver")        \
    X(submit_bytes, count, bytes, "bytes of those segments")                    \

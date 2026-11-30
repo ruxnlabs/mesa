@@ -512,14 +512,17 @@ say_stats(struct pvg_device *dev)
            "kk-pvg: stats: most object numbers %u of %u, most resources a "
            "submit %u of %u, %u submits, %u not sent for their list, most "
            "segments a command buffer %u in %u buffer objects, longest "
-           "segment %llu bytes\n",
+           "segment %llu bytes, %u submits halved and %u blit segments cut "
+           "for their list\n",
            (unsigned)pvg_read(dev, ids_most), dev->max_objects - 1,
            (unsigned)pvg_read(dev, resources_most), dev->max_resources,
            (unsigned)pvg_read(dev, submits),
            (unsigned)pvg_read(dev, submits_not_sent),
            (unsigned)pvg_read(dev, segments_most),
            (unsigned)pvg_read(dev, chunks_most),
-           (unsigned long long)pvg_read(dev, segment_bytes_most));
+           (unsigned long long)pvg_read(dev, segment_bytes_most),
+           (unsigned)pvg_read(dev, submits_split),
+           (unsigned)pvg_read(dev, segments_cut));
    /* What the command buffers reached (mtl_command_buffer.h), and what a
     * submit would name if it named everything: the heaps and textures. */
    fprintf(stderr,
