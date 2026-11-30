@@ -292,6 +292,12 @@ struct pvg_slab {
    uint64_t used;             /* bytes of its pieces */
 };
 
+/* How far from its heap's start the host writes a pass's visibility results:
+ * 32768 of them. Held against the device, captures/pvg-cs2/queries: results
+ * were right below it and 0 from it on, in a heap of 256 KiB, 4 MiB or
+ * 8 MiB alike, and all 0 in a piece at the top of a slab. */
+#define PVG_VISIBILITY_BYTES (256ull * 1024)
+
 /* A slab's size, and the largest heap that is a piece of one. */
 #define PVG_SLAB_BYTES (32ull * 1024 * 1024)
 #define PVG_SLAB_PIECE_MOST (4ull * 1024 * 1024)
