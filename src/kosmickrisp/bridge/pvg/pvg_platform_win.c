@@ -15,6 +15,7 @@
 
 #include "pvg_platform.h"
 #include "wire/ruxnwddm_escape.h"
+#include "util/os_time.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -109,6 +110,9 @@ ntstatus_to_errno(NTSTATUS st)
       return -EBUSY;
    case 0xC00000BBu: /* STATUS_NOT_SUPPORTED */
       return -ENOSYS;
+   case 0x00000102u: /* STATUS_TIMEOUT */
+   case 0xC00000B5u: /* STATUS_IO_TIMEOUT */
+      return -ETIMEDOUT;
    case 0xC000009Cu: /* STATUS_DEVICE_DATA_ERROR */
    case 0xC0000185u: /* STATUS_IO_DEVICE_ERROR */
    case 0xC000000Eu: /* STATUS_NO_SUCH_DEVICE */
@@ -152,8 +156,8 @@ is_ruxnwddm_adapter(PFN_ESCAPE fn, D3DKMT_HANDLE adapter)
 }
 
 static int
-pvg_control(struct pvg_platform *p, DWORD code, const void *in, DWORD in_size,
-            void *out, DWORD out_size)
+pvg_control_ex(struct pvg_platform *p, DWORD code, const void *in,
+               DWORD in_size, void *out, DWORD out_size, bool take_lock)
 {
    DWORD capacity = in_size > out_size ? in_size : out_size;
    UINT total = (UINT)(sizeof(struct ruxnwddm_escape_pvg) + capacity);
@@ -172,10 +176,12 @@ pvg_control(struct pvg_platform *p, DWORD code, const void *in, DWORD in_size,
    if (in_size)
       memcpy(esc->data, in, in_size);
 
-   EnterCriticalSection(&p->lock);
+   if (take_lock)
+      EnterCriticalSection(&p->lock);
    NTSTATUS kmt =
       send_escape_raw(p->escape, p->adapter, p->device, esc, total);
-   LeaveCriticalSection(&p->lock);
+   if (take_lock)
+      LeaveCriticalSection(&p->lock);
 
    int ret = 0;
    if (kmt < 0) {
@@ -189,6 +195,13 @@ pvg_control(struct pvg_platform *p, DWORD code, const void *in, DWORD in_size,
    if ((void *)esc != (void *)stack_buf)
       free(esc);
    return ret;
+}
+
+static int
+pvg_control(struct pvg_platform *p, DWORD code, const void *in, DWORD in_size,
+            void *out, DWORD out_size)
+{
+   return pvg_control_ex(p, code, in, in_size, out, out_size, true);
 }
 
 struct pvg_platform *
@@ -434,38 +447,54 @@ pvg_platform_submit(struct pvg_platform *p,
                     uint32_t buffer_count, bool queued, int fence_in,
                     uint64_t *stamp_out, int *fence_out)
 {
-   (void)queued;
    (void)fence_in;
-   (void)stamp_out;
    if (fence_out)
       *fence_out = -1;
    if (resource_count > 256 || buffer_count > 16 || buffer_count == 0)
       return -EINVAL;
 
+   size_t hdr_bytes = queued ? sizeof(struct ruxnpvg_queue)
+                             : sizeof(struct ruxnpvg_submit);
    size_t res_bytes = resource_count * sizeof(struct ruxnpvg_resource);
    size_t buf_bytes = buffer_count * sizeof(struct ruxnpvg_command_buffer);
-   size_t total = sizeof(struct ruxnpvg_submit) + res_bytes + buf_bytes;
-   uint8_t payload[sizeof(struct ruxnpvg_submit) +
+   size_t total = hdr_bytes + res_bytes + buf_bytes;
+   uint8_t payload[sizeof(struct ruxnpvg_queue) +
                    256 * sizeof(struct ruxnpvg_resource) +
                    16 * sizeof(struct ruxnpvg_command_buffer)];
-   struct ruxnpvg_submit hdr = {
-      .resource_count = resource_count,
-      .buffer_count = buffer_count,
-   };
-   memcpy(payload, &hdr, sizeof(hdr));
+   if (queued) {
+      struct ruxnpvg_queue hdr = {
+         .resource_count = resource_count,
+         .buffer_count = buffer_count,
+      };
+      memcpy(payload, &hdr, sizeof(hdr));
+   } else {
+      struct ruxnpvg_submit hdr = {
+         .resource_count = resource_count,
+         .buffer_count = buffer_count,
+      };
+      memcpy(payload, &hdr, sizeof(hdr));
+   }
    struct ruxnpvg_resource *res_out =
-      (struct ruxnpvg_resource *)(payload + sizeof(hdr));
+      (struct ruxnpvg_resource *)(payload + hdr_bytes);
    for (uint32_t i = 0; i < resource_count; i++) {
       res_out[i].id = resources[i].id;
       res_out[i].flags = resources[i].flags;
    }
    struct ruxnpvg_command_buffer *buf_out =
-      (struct ruxnpvg_command_buffer *)(payload + sizeof(hdr) + res_bytes);
+      (struct ruxnpvg_command_buffer *)(payload + hdr_bytes + res_bytes);
    for (uint32_t i = 0; i < buffer_count; i++) {
       buf_out[i].handle = buffers[i].handle;
       buf_out[i].pad = 0;
       buf_out[i].offset = buffers[i].offset;
       buf_out[i].size = buffers[i].size;
+   }
+   if (queued) {
+      struct ruxnpvg_queue_out qout = {.stamp = 0};
+      int ret = pvg_control(p, RUXNPVG_IOCTL_QUEUE, payload, (DWORD)total,
+                            &qout, sizeof(qout));
+      if (ret == 0 && stamp_out)
+         *stamp_out = qout.stamp;
+      return ret;
    }
    return pvg_control(p, RUXNPVG_IOCTL_SUBMIT, payload, (DWORD)total, NULL, 0);
 }
@@ -473,10 +502,14 @@ pvg_platform_submit(struct pvg_platform *p,
 int
 pvg_platform_wait(struct pvg_platform *p, uint64_t stamp, int64_t timeout_ns)
 {
-   (void)p;
-   (void)stamp;
-   (void)timeout_ns;
-   return 0;
+   int64_t now = (int64_t)os_time_get_nano();
+   uint64_t rel_ns = timeout_ns > now ? (uint64_t)(timeout_ns - now) : 0;
+   struct ruxnpvg_wait wait_arg = {
+      .stamp = stamp,
+      .timeout_ns = rel_ns,
+   };
+   return pvg_control_ex(p, RUXNPVG_IOCTL_WAIT, &wait_arg, sizeof(wait_arg),
+                         NULL, 0, false);
 }
 
 int
