@@ -42,6 +42,68 @@ names_size(uint32_t count)
    return 16 * (size_t)DIV_ROUND_UP(count, PVG_MOST_USED) + 4 * (size_t)count;
 }
 
+/* Every texture in pieces. The host's time for a render segment that names
+ * N textures by useResource goes by the square of N (0.13 ms and 0.165 ns
+ * times N squared, seen 2026-11-30: 8 ms for 6900), and the square is of
+ * the segment's own names, not of the submit's list: the same 6900 named
+ * by 2, 4, 8 and 15 render segments of one submit, which lists them all,
+ * cost it 3.7, 2.3, 1.6 and 1.3 ms in place of 7.1, of which some 0.7 are
+ * the list's. So a segment that would name every texture has small render
+ * segments before it in its submit, each of which names a piece of them
+ * and draws nothing, and leaves the textures to those as a later segment
+ * of the submit leaves them to it (reachable). A piece has
+ * PVG_PIECE_NAMES numbers or, when the textures are more than
+ * PVG_PIECES_MOST such pieces, as many as that count of pieces needs: the
+ * pieces take segments of a submit's sixteen, and half of them are left
+ * for those that draw. A table of fewer than three pieces' numbers is
+ * named whole.
+ *
+ * KK_PVG_NAME_PIECES=0: none, the segment names them itself, as before;
+ * a number from 16 on is a piece's numbers. KK_PVG_NAME_PIECES_MOST=N: at
+ * most N pieces a submit, 2 to 15. KK_PVG_NAME_PIECES_APART=1, for
+ * measuring only: each piece in a submit of its own, which lists that
+ * piece alone, and the segment that draws lists every texture and names
+ * none, as with KK_PVG_NAME_ONCE=2; it was no faster (more submits). */
+#define PVG_PIECE_NAMES 512
+#define PVG_PIECES_MOST 8
+
+static uint32_t
+piece_names(void)
+{
+   static int names = -1;
+   if (names < 0) {
+      const char *value = getenv("KK_PVG_NAME_PIECES");
+      long n = value ? strtol(value, NULL, 10) : PVG_PIECE_NAMES;
+      names = value && value[0] == '0' ? 0
+              : n >= 16 && n <= 65536  ? n
+                                       : PVG_PIECE_NAMES;
+   }
+   return names;
+}
+
+static uint32_t
+pieces_most(void)
+{
+   static int most = -1;
+   if (most < 0) {
+      const char *value = getenv("KK_PVG_NAME_PIECES_MOST");
+      long n = value ? strtol(value, NULL, 10) : PVG_PIECES_MOST;
+      most = n >= 2 && n <= 15 ? n : PVG_PIECES_MOST;
+   }
+   return most;
+}
+
+static bool
+pieces_apart(void)
+{
+   static int apart = -1;
+   if (apart < 0) {
+      const char *value = getenv("KK_PVG_NAME_PIECES_APART");
+      apart = value && value[0] == '1';
+   }
+   return apart;
+}
+
 /* What a render encoder keeps until its end. */
 enum render_op_kind {
    OP_PIPELINE,
@@ -319,9 +381,15 @@ surface_reached(const struct pvg_command_buffer *cmd,
  * leant on by none: only render segments were tried. With
  * KK_PVG_NAME_ONCE=2 the one that named them may be in an earlier submit of
  * the command buffer; the first such segment of a submit then puts every
- * texture into the submit's list, and names none. */
+ * texture into the submit's list, and names none.
+ *
+ * In pieces (write_pieces): with `pieces`, a render segment that would
+ * name every texture itself, and has enough of them, leaves them at the
+ * end of cmd->names, not yet listed, says how many in cmd->pieces and in
+ * how many pieces, and returns as if it had named them; its caller writes
+ * the pieces and asks again, for what the segment itself then names. */
 static uint32_t
-reachable(struct pvg_command_buffer *cmd, bool render)
+reachable(struct pvg_command_buffer *cmd, bool render, bool pieces)
 {
    struct pvg_device *dev = cmd->dev;
    uint32_t whole = cmd->reach_whole | cmd->reach_whole_pass;
@@ -335,21 +403,26 @@ reachable(struct pvg_command_buffer *cmd, bool render)
    /* Whether the textures' names are left to an earlier segment, and
     * whether this one lists them all the same. */
    bool lean = false, list = false;
+   /* After pieces that went into submits of their own. */
+   bool apart = cmd->named_apart;
    util_dynarray_clear(&cmd->names);
    cmd->listed_by = 0;
+   cmd->pieces = 0;
+   cmd->named_apart = false;
    if (cmd->failed)
       return 0;
    simple_mtx_lock(&dev->lock);
    if (once && cmd->once_segment != UINT32_MAX &&
        cmd->once_textures == dev->textures_made) {
       uint32_t cut = pvg_command_buffer_cut(cmd, index);
-      if (pvg_name_once() == 2) {
+      if (pvg_name_once() == 2 || apart) {
          lean = true;
          list = cmd->once_listed < cut;
       } else {
          lean = cmd->once_segment >= cut;
       }
    }
+   pieces = pieces && once && !lean && piece_names() && dev->pieces_target;
    util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
       if (*heap == dev->scratch)
          continue;
@@ -371,6 +444,9 @@ reachable(struct pvg_command_buffer *cmd, bool render)
          }
          continue;
       }
+      /* The bridge's own, which no shader reads. */
+      if (*texture == dev->pieces_target)
+         continue;
       if (!every_texture(cmd) && !reached(cmd, (*texture)->id))
          continue;
       /* Named by the segment this one leans on, and listed by it, or
@@ -380,15 +456,40 @@ reachable(struct pvg_command_buffer *cmd, bool render)
             pvg_command_buffer_use(cmd, (*texture)->id, false);
          continue;
       }
-      pvg_command_buffer_use(cmd, (*texture)->id, false);
+      /* In pieces, each piece lists its own. */
+      if (!pieces)
+         pvg_command_buffer_use(cmd, (*texture)->id, false);
       if (n < most)
          util_dynarray_append(&cmd->names, (*texture)->id);
       n++;
+   }
+   if (pieces) {
+      uint32_t textures = n - heaps;
+      uint32_t count =
+         n > most || textures < 3 * piece_names()
+            ? 0
+            : pieces_apart()
+                 ? DIV_ROUND_UP(textures, piece_names())
+                 : MIN3(DIV_ROUND_UP(textures, piece_names()), pieces_most(),
+                        pvg_command_buffer_per_submit(cmd) - 1);
+      if (count >= 2) {
+         cmd->pieces = textures;
+         cmd->piece_count = count;
+      } else {
+         /* Too few for pieces: named and listed here after all. */
+         const uint32_t *ids = cmd->names.data;
+         for (uint32_t i = heaps; i < MIN2(n, most); i++)
+            pvg_command_buffer_use(cmd, ids[i], false);
+      }
    }
    if (lean) {
       if (list)
          cmd->once_listed = index;
       cmd->listed_by = cmd->once_listed + 1;
+      /* After pieces apart, the later segments of this submit lean on
+       * this one, which lists every texture. */
+      if (apart)
+         cmd->once_segment = index;
       pvg_count(dev, segments_named_by, 1);
    } else if (once && n <= most) {
       cmd->once_segment = index;
@@ -435,6 +536,59 @@ use_everything(struct pvg_command_buffer *cmd)
       pvg_wire_use_resources(&cmd->wire, ids + i,
                              MIN2(count - i, PVG_MOST_USED), 3, 3);
    pvg_count(cmd->dev, name_bytes, names_size(count));
+}
+
+static size_t render_start(uint32_t names);
+
+/* Writes the pieces reachable left in cmd->names: render segments of a
+ * pass over the bridge's own small texture, neither loaded nor stored,
+ * each with the useResource commands for its piece and nothing else, and
+ * its piece in its list. They and the segment that draws have to share a
+ * submit, so a submit is ended before them when the one they would be in
+ * has too few segments left. reachable has put down the first piece's
+ * index as the segment that names every texture (once_segment), so the
+ * segment that draws, gathered after this, leans on it. */
+static void
+write_pieces(struct pvg_command_buffer *cmd)
+{
+   struct pvg_device *dev = cmd->dev;
+   uint32_t textures = cmd->pieces, count = cmd->piece_count;
+   uint32_t heaps =
+      util_dynarray_num_elements(&cmd->names, uint32_t) - textures;
+   uint32_t size = DIV_ROUND_UP(textures, count);
+   uint32_t first =
+      util_dynarray_num_elements(&cmd->segments, struct pvg_command_segment);
+   bool apart = pieces_apart();
+   struct pvg_wire_pass pass;
+
+   if ((apart || pvg_command_buffer_slots(cmd, first) < count + 1) &&
+       pvg_command_buffer_cut_here(cmd))
+      pvg_count(dev, submits_cut_pieces, 1);
+   pvg_wire_pass_init(&pass);
+   pass.colours[0].texture = dev->pieces_target->render_id;
+   pass.colours[0].load = MTL_LOAD_ACTION_DONT_CARE;
+   pass.colours[0].store = MTL_STORE_ACTION_DONT_CARE;
+   for (uint32_t at = 0; at < textures; at += size) {
+      uint32_t n = MIN2(size, textures - at);
+      if (!pvg_command_buffer_make_room(cmd, render_start(n) + 128))
+         return;
+      const uint32_t *ids = (const uint32_t *)cmd->names.data + heaps + at;
+      pvg_wire_begin_render(&cmd->wire, &pass);
+      for (uint32_t i = 0; i < n; i += PVG_MOST_USED)
+         pvg_wire_use_resources(&cmd->wire, ids + i,
+                                MIN2(n - i, PVG_MOST_USED), 3, 3);
+      for (uint32_t i = 0; i < n; i++)
+         pvg_command_buffer_use(cmd, ids[i], false);
+      pvg_command_buffer_use(cmd, dev->pieces_target->id, true);
+      pvg_command_buffer_segment_end(cmd, PVG_SEGMENT_RENDER);
+      if (cmd->failed)
+         return;
+      pvg_count(dev, name_bytes, names_size(n));
+      pvg_count(dev, segments_pieces, 1);
+      if (apart)
+         pvg_command_buffer_cut_here(cmd);
+   }
+   cmd->named_apart = apart;
 }
 
 /* The most views over surfaces a render segment names, as many numbers as
@@ -881,7 +1035,16 @@ write_render(struct pvg_render_encoder *render)
       if (!first && state.visibility &&
           !visibility_goes_on(ops, next, op_count))
          state.visibility = NULL;
-      size_t start = render_start(reachable(cmd, true)) +
+      /* A segment that would name every texture has them named in
+       * pieces before it, and names what is left. */
+      if (piece_names() && every_texture(cmd))
+         pvg_device_pieces_target(cmd->dev);
+      uint32_t names = reachable(cmd, true, true);
+      if (cmd->pieces) {
+         write_pieces(cmd);
+         names = reachable(cmd, true, false);
+      }
+      size_t start = render_start(names) +
                      (first ? 0 : state_size(render, &state));
       /* The buffer this part's visibility results go to, once known. */
       struct pvg_buffer *kept =
@@ -1106,7 +1269,8 @@ open_compute(struct pvg_compute_encoder *c)
    end_open(e);
    /* Compute 135 for what a kernel reaches by number has its room too. */
    if (!pvg_command_buffer_make_room(
-          e->cmd, PVG_COMPUTE_START + names_size(reachable(e->cmd, false))))
+          e->cmd,
+          PVG_COMPUTE_START + names_size(reachable(e->cmd, false, false))))
       return;
    pvg_wire_begin_compute(&e->cmd->wire);
    e->open = PVG_OPEN_COMPUTE;

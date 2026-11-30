@@ -1133,6 +1133,36 @@ fail:
    return NULL;
 }
 
+struct pvg_texture *
+pvg_device_pieces_target(struct pvg_device *dev)
+{
+   static simple_mtx_t once = SIMPLE_MTX_INITIALIZER;
+   simple_mtx_lock(&once);
+   if (!dev->pieces_tried) {
+      struct pvg_wire_texture desc;
+      pvg_wire_texture_init(&desc);
+      desc.format = MTL_PIXEL_FORMAT_R8G8B8A8_UNORM;
+      desc.width = desc.height = 16;
+      /* As a program's render target is, which the helper takes. */
+      desc.usage =
+         MTL_TEXTURE_USAGE_SHADER_READ | MTL_TEXTURE_USAGE_RENDER_TARGET;
+      struct pvg_heap *heap = pvg_heap_new_alone(dev, PVG_WIRE_PAGE);
+      struct pvg_texture *texture =
+         heap ? new_texture(heap, &desc, (struct pvg_texel){1, 1, 4}, 0)
+              : NULL;
+      /* The texture holds its heap. */
+      mtl_release(heap);
+      if (texture == NULL)
+         pvg_log("no texture for the segments that name in pieces\n");
+      simple_mtx_lock(&dev->lock);
+      dev->pieces_target = texture;
+      dev->pieces_tried = true;
+      simple_mtx_unlock(&dev->lock);
+   }
+   simple_mtx_unlock(&once);
+   return dev->pieces_target;
+}
+
 mtl_texture *
 mtl_new_texture_with_descriptor(mtl_heap *heap,
                                 const struct kk_image_layout *layout,

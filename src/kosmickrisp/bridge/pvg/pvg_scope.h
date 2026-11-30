@@ -121,6 +121,10 @@ struct pvg_device;
    X(segments_whole, count, -, "segments that named every texture")            \
    X(segments_named_by, count, -,                                              \
      "segments that left every texture's name to an earlier segment")          \
+   X(segments_pieces, count, -,                                                \
+     "segments that only name a piece of every texture")                       \
+   X(submits_cut_pieces, count, -,                                             \
+     "submits ended early so that the pieces and their segment share one")     \
    X(submits_not_sent, count, -, "submits not sent for their long list")       \
    X(submits_refused, count, -, "submits the kernel driver refused")           \
    X(waits, count, -, "waits for a submit that was not done yet")              \

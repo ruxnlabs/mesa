@@ -203,6 +203,13 @@ struct pvg_device {
     * new objects writes into, as the fill of tools/pvg-wire's scenes. */
    struct pvg_heap *scratch;
 
+   /* A texture of 16 by 16 of the bridge's own, which the render segments
+    * that only name a piece of every texture have as their pass's colour
+    * attachment, neither loaded nor stored (mtl_encoder.c, write_pieces).
+    * Made when first asked for; pieces_tried says it was asked for. */
+   struct pvg_texture *pieces_target;
+   bool pieces_tried;
+
    /* Memory for commands that the bridge sends of its own: one page, so
     * one placing submit at a time writes it, sends it and waits for it,
     * under `place_lock`. That lock is the outermost but for `view_lock`:
@@ -594,5 +601,8 @@ uint64_t pvg_heap_gpu(struct pvg_heap *heap);
 /* A heap with a buffer object and an object number of its own, never a
  * piece of a slab: for the bridge's own memory, which names its number. */
 struct pvg_heap *pvg_heap_new_alone(struct pvg_device *dev, uint64_t size);
+
+/* dev->pieces_target, made at the first call; NULL if it could not be. */
+struct pvg_texture *pvg_device_pieces_target(struct pvg_device *dev);
 
 #endif /* PVG_PRIVATE_H */
