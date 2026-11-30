@@ -99,6 +99,9 @@ struct pvg_device;
    X(submit_bytes, count, bytes, "bytes of those segments")                    \
    X(resources_most, most, -, "the most resources one submit named")           \
    X(submits_split, count, -, "times a submit was halved for its long list")   \
+   X(submits_long, count, -, "submits that named more than 256 resources")     \
+   X(name_bytes, count, bytes,                                                 \
+     "bytes segments spent on naming what their shaders reach")                \
    X(submits_not_sent, count, -, "submits not sent for their long list")       \
    X(submits_refused, count, -, "submits the kernel driver refused")           \
    X(waits, count, -, "waits for a submit that was not done yet")              \

@@ -102,6 +102,9 @@ struct pvg_command_buffer {
     * open segment's starts at open_uses. */
    struct util_dynarray uses; /* struct pvg_use */
    uint32_t open_uses;
+   /* The numbers the segment being written names by useResource, gathered
+    * before it begins, so that its start is given room for them. */
+   struct util_dynarray names; /* uint32_t */
    bool failed; /* something was not written; the commit is refused */
 
    /* What its shaders reach by address or by resource id: a bit for each
@@ -187,9 +190,6 @@ void pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd,
 void pvg_command_buffer_written(struct pvg_command_buffer *cmd, uint32_t id);
 /* Releases what the command buffer held for its commands. */
 void pvg_command_buffer_release_held(struct pvg_command_buffer *cmd);
-
-/* useResource for every heap of the device, at the start of a segment. */
-void pvg_encoder_use_heaps(struct pvg_encoder *encoder);
 
 /* The command buffer reaches the heap or texture of this number. */
 static inline void

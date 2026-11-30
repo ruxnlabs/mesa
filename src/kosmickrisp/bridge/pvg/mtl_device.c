@@ -744,6 +744,12 @@ mtl_device_create(void)
    dev->uapi_version = get_param(fd, PVG_PARAM_UAPI_VERSION);
    dev->max_objects = get_param(fd, PVG_PARAM_MAX_OBJECTS);
    dev->max_resources = get_param(fd, PVG_PARAM_MAX_RESOURCES);
+   /* A kernel driver that takes a list of some thousand says so here, and
+    * one of before says 256. KK_PVG_LISTS=0 holds a submit to that 256 on
+    * either: a segment that would name more fails, as it did. */
+   const char *lists = getenv("KK_PVG_LISTS");
+   if (lists && strcmp(lists, "0") == 0)
+      dev->max_resources = MIN2(dev->max_resources, PVG_LIST_SHORT);
    dev->max_buffers = get_param(fd, PVG_PARAM_MAX_BUFFERS);
    dev->task_bytes = get_param(fd, PVG_PARAM_TASK_BYTES);
    /* A submit that does not wait needs version 2 and a ring of the task's

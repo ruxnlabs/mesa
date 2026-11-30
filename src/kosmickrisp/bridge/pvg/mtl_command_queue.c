@@ -221,6 +221,7 @@ command_buffer_destroy(struct pvg_object *object)
    mtl_release(cmd->args);
    util_dynarray_fini(&cmd->segments);
    util_dynarray_fini(&cmd->uses);
+   util_dynarray_fini(&cmd->names);
    util_dynarray_fini(&cmd->stamps);
    util_dynarray_fini(&cmd->written);
    pvg_command_buffer_release_held(cmd);
@@ -267,6 +268,7 @@ mtl_new_command_buffer(mtl_device *device)
    util_dynarray_init(&cmd->chunks, NULL);
    util_dynarray_init(&cmd->segments, NULL);
    util_dynarray_init(&cmd->uses, NULL);
+   util_dynarray_init(&cmd->names, NULL);
    util_dynarray_init(&cmd->stamps, NULL);
    util_dynarray_init(&cmd->written, NULL);
    util_dynarray_init(&cmd->held, NULL);
@@ -947,6 +949,8 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          }
          pvg_count(dev, submits, 1);
          pvg_most(dev, resources_most, resources);
+         if (resources > PVG_LIST_SHORT && resources <= dev->max_resources)
+            pvg_count(dev, submits_long, 1);
          if (resources > dev->max_resources) {
             simple_mtx_unlock(&dev->submit_lock);
             /* A short list would leave out what a segment names: the rest

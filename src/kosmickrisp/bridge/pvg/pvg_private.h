@@ -192,6 +192,11 @@ struct pvg_device {
 
 #define PVG_KEPT_DEPTH_STENCILS 64
 
+/* The most resources a submit named before the kernel driver took a longer
+ * list, and still the most with KK_PVG_LISTS=0 and on a kernel driver of
+ * before, which says this number itself. */
+#define PVG_LIST_SHORT 256
+
 /* The longest segment the bridge writes, unless KK_PVG_SEGMENT_BYTES says
  * another. */
 #define PVG_SEGMENT_BYTES (64u * 1024u)

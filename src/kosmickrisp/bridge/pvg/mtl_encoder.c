@@ -26,8 +26,17 @@
 /* Memory for the arguments of 4096 draws with a base instance. */
 #define PVG_ARGS_BYTES (64u * 1024u)
 
-/* The most resources one useResource names: a submit's list. */
+/* The most resources one useResource names: as many as it was seen to
+ * take, which was a submit's list before the kernel driver took a longer
+ * one. A segment that names more has several. */
 #define PVG_MOST_USED 256
+
+/* The bytes of the useResource commands that name `count` resources. */
+static size_t
+names_size(uint32_t count)
+{
+   return 16 * (size_t)DIV_ROUND_UP(count, PVG_MOST_USED) + 4 * (size_t)count;
+}
 
 /* What a render encoder keeps until its end. */
 enum render_op_kind {
@@ -259,15 +268,24 @@ surface_reached(const struct pvg_command_buffer *cmd,
  * views of it (use_surface_views), but stays out of useResource: it has no
  * resource id. One that is drawn into or copied is named by its pass or
  * blit. An X server makes every pixmap a surface, some hundreds under a
- * desktop, which is more than a submit takes. False when there are more
- * than a submit can name: the command buffer is then failed. */
-static bool
-reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
-          uint32_t *count)
+ * desktop, which is more than a submit takes.
+ *
+ * Called before the segment begins: the numbers are kept in cmd->names for
+ * use_everything, and their count says the room the segment's start needs.
+ * A command buffer that reaches everything by number (a set that may change
+ * after it is bound) names every texture, some thousand under a game. None
+ * when there are more than a submit can name: the command buffer is then
+ * failed. */
+static uint32_t
+reachable(struct pvg_command_buffer *cmd)
 {
    struct pvg_device *dev = cmd->dev;
    bool all = dev->reach_all || cmd->reach_whole;
+   uint32_t most = dev->max_resources;
    uint32_t n = 0, heaps = 0, surfaces = 0;
+   util_dynarray_clear(&cmd->names);
+   if (cmd->failed)
+      return 0;
    simple_mtx_lock(&dev->lock);
    util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
       if (*heap == dev->scratch)
@@ -275,7 +293,7 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
       if (!all && !(*heap)->always && !reached(cmd, (*heap)->id))
          continue;
       if (n < most)
-         ids[n] = (*heap)->id;
+         util_dynarray_append(&cmd->names, (*heap)->id);
       n++;
       heaps++;
       pvg_command_buffer_use(cmd, (*heap)->id, true);
@@ -294,11 +312,10 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
          continue;
       pvg_command_buffer_use(cmd, (*texture)->id, false);
       if (n < most)
-         ids[n] = (*texture)->id;
+         util_dynarray_append(&cmd->names, (*texture)->id);
       n++;
    }
    simple_mtx_unlock(&dev->lock);
-   *count = MIN2(n, most);
    /* What a list near the device's number is made of, said once. */
    if (n + surfaces > dev->max_resources * 3 / 4)
       pvg_fault(dev, PVG_E_segment_list_long,
@@ -318,22 +335,24 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
                 "a segment would name %u resources, and a submit takes %u", n,
                 most);
       cmd->failed = true;
-      return false;
+      util_dynarray_clear(&cmd->names);
+      return 0;
    }
-   return true;
+   return n;
 }
 
-/* useResource, render 137, for what a shader reaches by number (reachable).
+/* useResource, render 137, for what a shader reaches by number: what
+ * reachable gathered, PVG_MOST_USED numbers a command.
  * MTLResourceUsageRead | Write, MTLRenderStageVertex | Fragment. */
 static void
 use_everything(struct pvg_command_buffer *cmd)
 {
-   uint32_t ids[PVG_MOST_USED];
-   uint32_t count;
-   if (reachable(cmd, ids, MIN2(cmd->dev->max_resources, PVG_MOST_USED),
-                 &count) &&
-       count)
-      pvg_wire_use_resources(&cmd->wire, ids, count, 3, 3);
+   const uint32_t *ids = cmd->names.data;
+   uint32_t count = util_dynarray_num_elements(&cmd->names, uint32_t);
+   for (uint32_t i = 0; i < count; i += PVG_MOST_USED)
+      pvg_wire_use_resources(&cmd->wire, ids + i,
+                             MIN2(count - i, PVG_MOST_USED), 3, 3);
+   pvg_count(cmd->dev, name_bytes, names_size(count));
 }
 
 /* The most views over surfaces a render segment names, as many numbers as
@@ -405,18 +424,12 @@ use_surface_views(struct pvg_command_buffer *cmd,
 static void
 use_everything_compute(struct pvg_command_buffer *cmd)
 {
-   uint32_t ids[PVG_MOST_USED];
-   uint32_t count;
-   if (reachable(cmd, ids, MIN2(cmd->dev->max_resources, PVG_MOST_USED),
-                 &count) &&
-       count)
-      pvg_wire_use_compute_resources(&cmd->wire, ids, count, 3);
-}
-
-void
-pvg_encoder_use_heaps(struct pvg_encoder *encoder)
-{
-   use_everything(encoder->cmd);
+   const uint32_t *ids = cmd->names.data;
+   uint32_t count = util_dynarray_num_elements(&cmd->names, uint32_t);
+   for (uint32_t i = 0; i < count; i += PVG_MOST_USED)
+      pvg_wire_use_compute_resources(&cmd->wire, ids + i,
+                                     MIN2(count - i, PVG_MOST_USED), 3);
+   pvg_count(cmd->dev, name_bytes, names_size(count));
 }
 
 static void
@@ -487,10 +500,15 @@ stencil_plane(struct pvg_texture *texture)
 }
 
 /* What a render segment's start takes before its commands: the segment's
- * head, command 26 of 592 bytes, useResource of up to 256 numbers and
- * another of the views over surfaces. The state set again comes on top. */
-#define PVG_RENDER_START                                                       \
-   (8 + 592 + 16 + 4 * PVG_MOST_USED + 16 + 4 * PVG_MOST_SURFACE_VIEWS)
+ * head, command 26 of 592 bytes, the useResource commands for `names`
+ * numbers and another of the views over surfaces. The state set again
+ * comes on top. */
+static size_t
+render_start(uint32_t names)
+{
+   return 8 + 592 + names_size(MAX2(names, PVG_MOST_USED)) + 16 +
+          4 * PVG_MOST_SURFACE_VIEWS;
+}
 
 /* The state an encoder has set before a given command, to set again at the
  * start of a segment that goes on with a pass. */
@@ -736,7 +754,8 @@ write_render(struct pvg_render_encoder *render)
    do {
       /* What fits: the commands from `next` on that the room here takes, or
        * a fresh buffer object's when not all of them fit here. */
-      size_t start = PVG_RENDER_START + (first ? 0 : state_size(render, &state));
+      size_t start = render_start(reachable(cmd)) +
+                     (first ? 0 : state_size(render, &state));
       uint32_t n = 0;
       for (int tries = 0; tries < 2; tries++) {
          if (!pvg_command_buffer_make_room(cmd, start + 128))
@@ -916,7 +935,9 @@ open_compute(struct pvg_compute_encoder *c)
        pvg_command_buffer_room(e->cmd) >= PVG_COMPUTE_ROOM)
       return;
    end_open(e);
-   if (!pvg_command_buffer_make_room(e->cmd, PVG_COMPUTE_START))
+   /* Compute 135 for what a kernel reaches by number has its room too. */
+   if (!pvg_command_buffer_make_room(
+          e->cmd, PVG_COMPUTE_START + names_size(reachable(e->cmd))))
       return;
    pvg_wire_begin_compute(&e->cmd->wire);
    e->open = PVG_OPEN_COMPUTE;
