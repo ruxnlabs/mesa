@@ -26,8 +26,10 @@
 /* Memory for the arguments of 4096 draws with a base instance. */
 #define PVG_ARGS_BYTES (64u * 1024u)
 
-/* The most resources one useResource names: a submit's list. */
-#define PVG_MOST_USED 256
+/* The most resources a submit lists, emitted in batches of PVG_USE_BATCH. */
+#define PVG_USE_BATCH 256
+#define PVG_MOST_USED 7168
+#define PVG_USE_BATCHES (((PVG_MOST_USED) + (PVG_USE_BATCH) - 1) / (PVG_USE_BATCH))
 
 /* What a render encoder keeps until its end. */
 enum render_op_kind {
@@ -169,7 +171,7 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
           uint32_t *count)
 {
    struct pvg_device *dev = cmd->dev;
-   uint32_t n = 0;
+   uint32_t n = 0, total = 0;
    simple_mtx_lock(&dev->lock);
    util_dynarray_foreach(&dev->heaps, struct pvg_heap *, heap) {
       if (*heap == dev->scratch)
@@ -177,10 +179,12 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
       if (n < most)
          ids[n] = (*heap)->id;
       n++;
+      total++;
       pvg_command_buffer_use(cmd, (*heap)->id, true);
    }
    util_dynarray_foreach(&dev->textures, struct pvg_texture *, texture) {
       pvg_command_buffer_use(cmd, (*texture)->id, false);
+      total++;
       /* A surface's texture is an attachment, or a blit's. */
       if ((*texture)->surface)
          continue;
@@ -192,9 +196,9 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
    *count = MIN2(n, most);
    /* The submit's list, with the surfaces, is held to the device's number
     * at the commit. */
-   if (n > most) {
+   if (total > most) {
       pvg_warn_once("a segment would name %u resources, and a submit takes %u",
-                    n, most);
+                    total, most);
       cmd->failed = true;
       return false;
    }
@@ -206,19 +210,27 @@ reachable(struct pvg_command_buffer *cmd, uint32_t *ids, uint32_t most,
 static void
 use_everything(struct pvg_command_buffer *cmd)
 {
-   uint32_t ids[PVG_MOST_USED];
-   uint32_t count;
-   if (reachable(cmd, ids, MIN2(cmd->dev->max_resources, PVG_MOST_USED),
-                 &count) &&
-       count)
-      pvg_wire_use_resources(&cmd->wire, ids, count, 3, 3);
+   uint32_t limit = MIN2(cmd->dev->max_resources, PVG_MOST_USED);
+   uint32_t *ids = limit ? malloc(limit * sizeof(*ids)) : NULL;
+   uint32_t count = 0;
+   if (ids == NULL) {
+      cmd->failed = true;
+      return;
+   }
+   if (reachable(cmd, ids, limit, &count)) {
+      for (uint32_t off = 0; off < count; off += PVG_USE_BATCH) {
+         uint32_t batch = MIN2(PVG_USE_BATCH, count - off);
+         pvg_wire_use_resources(&cmd->wire, ids + off, batch, 3, 3);
+      }
+   }
+   free(ids);
 }
 
 /* The most views over surfaces a render segment names, as many numbers as
  * one useResource was seen to take. A compositor has one or two for each
  * buffer of each client that draws with the GPU, and for each buffer of a
  * screen it reads back. */
-#define PVG_MOST_SURFACE_VIEWS PVG_MOST_USED
+#define PVG_MOST_SURFACE_VIEWS 256
 
 /* The surface a texture or a view lies over, or NULL. */
 static struct pvg_heap *
@@ -278,12 +290,20 @@ use_surface_views(struct pvg_command_buffer *cmd,
 static void
 use_everything_compute(struct pvg_command_buffer *cmd)
 {
-   uint32_t ids[PVG_MOST_USED];
-   uint32_t count;
-   if (reachable(cmd, ids, MIN2(cmd->dev->max_resources, PVG_MOST_USED),
-                 &count) &&
-       count)
-      pvg_wire_use_compute_resources(&cmd->wire, ids, count, 3);
+   uint32_t limit = MIN2(cmd->dev->max_resources, PVG_MOST_USED);
+   uint32_t *ids = limit ? malloc(limit * sizeof(*ids)) : NULL;
+   uint32_t count = 0;
+   if (ids == NULL) {
+      cmd->failed = true;
+      return;
+   }
+   if (reachable(cmd, ids, limit, &count)) {
+      for (uint32_t off = 0; off < count; off += PVG_USE_BATCH) {
+         uint32_t batch = MIN2(PVG_USE_BATCH, count - off);
+         pvg_wire_use_compute_resources(&cmd->wire, ids + off, batch, 3);
+      }
+   }
+   free(ids);
 }
 
 void
@@ -360,10 +380,11 @@ stencil_plane(struct pvg_texture *texture)
 }
 
 /* What a render segment's start takes before its commands: the segment's
- * head, command 26 of 592 bytes, useResource of up to 256 numbers and
+ * head, command 26 of 592 bytes, batched useResource commands and
  * another of the views over surfaces. The state set again comes on top. */
 #define PVG_RENDER_START                                                       \
-   (8 + 592 + 16 + 4 * PVG_MOST_USED + 16 + 4 * PVG_MOST_SURFACE_VIEWS)
+   (8 + 592 + PVG_USE_BATCHES * 16 + 4 * PVG_MOST_USED + 16 +                  \
+    4 * PVG_MOST_SURFACE_VIEWS)
 
 /* The state an encoder has set before a given command, to set again at the
  * start of a segment that goes on with a pass. */
@@ -764,7 +785,7 @@ mtl_encoder_pop_debug_group(void *encoder)
  * another in the room that is left, or in the next buffer object. The most
  * a command takes is 96 bytes, compute 135 with 256 numbers 1040. */
 #define PVG_COMPUTE_ROOM 2048
-#define PVG_COMPUTE_START 4096
+#define PVG_COMPUTE_START (4096 + PVG_USE_BATCHES * 16 + 4 * PVG_MOST_USED)
 
 static void
 open_compute(struct pvg_compute_encoder *c)
@@ -864,6 +885,19 @@ blit_plane(struct pvg_texture *texture, enum mtl_blit_options options)
    return texture;
 }
 
+static bool
+is_bc_mtl_format(uint32_t fmt)
+{
+   return fmt >= 130 && fmt <= 153;
+}
+
+static uint32_t
+level_dim(uint32_t dim, uint32_t level)
+{
+   uint32_t d = dim >> level;
+   return d ? d : 1;
+}
+
 void
 mtl_copy_from_buffer_to_texture(mtl_compute_encoder *encoder,
                                 struct mtl_buffer_image_copy *data)
@@ -875,10 +909,24 @@ mtl_copy_from_buffer_to_texture(mtl_compute_encoder *encoder,
    if (!buffer_at(&c->e, data->buffer, &buffer, &offset) || texture == NULL)
       return;
    texture = blit_plane(texture, data->options);
+   if (data->image_level >= texture->desc.levels)
+      return;
    uint64_t size[3] = {data->image_size.x, data->image_size.y,
                        data->image_size.z};
    uint64_t origin[3] = {data->image_origin.x, data->image_origin.y,
                          data->image_origin.z};
+   if (is_bc_mtl_format(texture->desc.format)) {
+      uint32_t lw = level_dim(texture->desc.width, data->image_level);
+      uint32_t lh = level_dim(texture->desc.height, data->image_level);
+      if (size[0] < 4 && lw > origin[0]) {
+         uint64_t avail = lw - origin[0];
+         size[0] = avail < 4 ? avail : 4;
+      }
+      if (size[1] < 4 && lh > origin[1]) {
+         uint64_t avail = lh - origin[1];
+         size[1] = avail < 4 ? avail : 4;
+      }
+   }
    open_blit(c);
    pvg_wire_copy_buffer_to_texture(&c->e.cmd->wire, buffer, offset,
                                    data->buffer_stride_B,
@@ -901,6 +949,8 @@ mtl_copy_from_texture_to_buffer(mtl_compute_encoder *encoder,
    if (!buffer_at(&c->e, data->buffer, &buffer, &offset) || texture == NULL)
       return;
    texture = blit_plane(texture, data->options);
+   if (data->image_level >= texture->desc.levels)
+      return;
    uint64_t size[3] = {data->image_size.x, data->image_size.y,
                        data->image_size.z};
    uint64_t origin[3] = {data->image_origin.x, data->image_origin.y,
@@ -921,6 +971,11 @@ mtl_copy_from_texture_to_texture(
    mtl_texture *dst_tex_handle, size_t dst_slice, size_t dst_level,
    struct mtl_origin dst_origin)
 {
+   struct pvg_texture *src_tex = src_tex_handle;
+   struct pvg_texture *dst_tex = dst_tex_handle;
+   if (src_tex == NULL || dst_tex == NULL ||
+       src_level >= src_tex->desc.levels || dst_level >= dst_tex->desc.levels)
+      return;
    struct pvg_compute_encoder *c = encoder;
    uint64_t so[3] = {src_origin.x, src_origin.y, src_origin.z};
    uint64_t size[3] = {src_size.x, src_size.y, src_size.z};

@@ -125,9 +125,9 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
     * does not make yet. Programs then take the staging path. */
    if (tiling == VK_IMAGE_TILING_LINEAR)
       return 0;
-   /* Nor does it write a compressed texture. Mesa's state tracker then
+   /* Nor does it write non-BC compressed textures. Mesa's state tracker then
     * decompresses on the CPU. */
-   if (vk_format_is_compressed(vk_format))
+   if (vk_format_is_compressed(vk_format) && !vk_format_is_bc(vk_format))
       return 0;
 #endif
 
@@ -780,11 +780,17 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
       VkFormat format =
          ycbcr_info ? ycbcr_info->planes[plane].format : pCreateInfo->format;
+      enum pipe_format p_format = vk_format_to_pipe_format(format);
+      if (kk_get_va_format(p_format) == NULL) {
+         vk_image_finish(&image->vk);
+         return vk_errorf(dev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                          "Unsupported image format %d", format);
+      }
       const uint8_t width_scale =
          ycbcr_info ? ycbcr_info->planes[plane].denominator_scales[0] : 1;
       const uint8_t height_scale =
          ycbcr_info ? ycbcr_info->planes[plane].denominator_scales[1] : 1;
-      kk_image_layout_init(dev, &image->vk, vk_format_to_pipe_format(format),
+      kk_image_layout_init(dev, &image->vk, p_format,
                            width_scale, height_scale,
                            &image->planes[plane].layout);
    }

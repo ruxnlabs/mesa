@@ -137,7 +137,7 @@ kk_wsi_format_properties(VkPhysicalDevice physicalDevice, VkFormat format,
                          VkFormatProperties *props)
 {
    kk_wsi_format_properties_next(physicalDevice, format, props);
-   if (format != VK_FORMAT_B8G8R8A8_UNORM)
+   if (format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_B8G8R8A8_SRGB)
       props->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
 }
 #endif

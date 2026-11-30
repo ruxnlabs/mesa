@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdio.h>
 #include "kk_cmd_buffer.h"
 
 #include "kk_buffer.h"
