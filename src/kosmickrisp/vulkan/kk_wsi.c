@@ -27,6 +27,7 @@
 #include <d3d11.h>
 #include <dxgi1_4.h>
 #include "kosmickrisp/bridge/pvg/pvg_platform.h"
+#include "kosmickrisp/bridge/pvg/pvg_waits.h"
 #endif
 
 static PFN_vkVoidFunction
@@ -147,6 +148,28 @@ typedef HRESULT(WINAPI *PFN_CREATE_DXGI_FACTORY1)(REFIID, void **);
 typedef HRESULT(WINAPI *PFN_D3D11_CREATE_DEVICE)(
    IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *,
    UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+
+/* The window system's waits go into the bridge's (pvg_waits.h), whose
+ * wsi_* places are in the order of enum wsi_win32_wait. */
+static uint64_t
+kk_wsi_wait_start(void)
+{
+   return pvg_wait_start();
+}
+
+static void
+kk_wsi_wait_end(unsigned site, uint64_t start)
+{
+   STATIC_ASSERT(PVG_WAIT_wsi_present_depth - PVG_WAIT_wsi_acquire ==
+                 WSI_WIN32_WAIT_PRESENT_DEPTH);
+   pvg_wait_end(PVG_WAIT_wsi_acquire + site, start);
+}
+
+static void
+kk_wsi_wait_value(unsigned site, uint64_t value)
+{
+   pvg_wait_value(PVG_WAIT_wsi_acquire + site, value);
+}
 
 static void *
 kk_wsi_get_d3d11_device(VkDevice _device)
@@ -359,6 +382,9 @@ kk_init_wsi(struct kk_physical_device *pdev)
       kk_wsi_create_d3d11_swapchain_tokens;
    wsi->win32.create_image_memory_from_token =
       kk_wsi_create_image_memory_from_token;
+   wsi->win32.wait_start = kk_wsi_wait_start;
+   wsi->win32.wait_end = kk_wsi_wait_end;
+   wsi->win32.wait_value = kk_wsi_wait_value;
 #endif
 #endif
 

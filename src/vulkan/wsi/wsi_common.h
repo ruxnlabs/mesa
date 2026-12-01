@@ -54,6 +54,17 @@ struct driOptionCache;
 
 #define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_METAL + 1)
 
+/* The waits of the Win32 DXGI path, in this order (wsi->win32.wait_end). */
+enum wsi_win32_wait {
+   WSI_WIN32_WAIT_ACQUIRE,       /* acquire, all of it */
+   WSI_WIN32_WAIT_ACQUIRE_IMAGE, /* for an image the present thread holds */
+   WSI_WIN32_WAIT_ACQUIRE_FENCE, /* for the image's last fence */
+   WSI_WIN32_WAIT_PRESENT_ROOM,  /* present: room in the present queue */
+   WSI_WIN32_WAIT_PRESENT_FENCE, /* present thread: the image's fence */
+   WSI_WIN32_WAIT_PRESENT1,      /* present thread: IDXGISwapChain::Present1 */
+   WSI_WIN32_WAIT_PRESENT_DEPTH, /* the queue's depth at a present (value) */
+};
+
 struct wsi_device {
    /* Allocator for the instance */
    VkAllocationCallbacks instance_alloc;
@@ -153,6 +164,11 @@ struct wsi_device {
       VkResult (*create_image_memory_from_token)(
          VkDevice device, uint64_t surface_token, VkImage image,
          const VkAllocationCallbacks *alloc, VkDeviceMemory *out);
+      /* Times the DXGI path's waits for a driver's statistics, or NULL:
+       * wait_start() is 0 when they are off. Sites: enum wsi_win32_wait. */
+      uint64_t (*wait_start)(void);
+      void (*wait_end)(unsigned site, uint64_t start);
+      void (*wait_value)(unsigned site, uint64_t value);
       /* Needs to be per VkDevice, not VkPhysicalDevice, depends on queue config */
       bool (*requires_blits)(VkDevice device);
       VkResult (*create_image_memory)(VkDevice device, void *resource,

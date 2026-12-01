@@ -243,13 +243,14 @@ pvg_device_submit(struct pvg_device *dev,
 }
 
 int
-pvg_device_wait(struct pvg_device *dev, uint64_t stamp)
+pvg_device_wait_at(struct pvg_device *dev, uint64_t stamp, enum pvg_wait site)
 {
    simple_mtx_lock(&dev->lock);
    bool done = !dev->queued || stamp == 0 || stamp <= dev->done;
    simple_mtx_unlock(&dev->lock);
    if (done)
       return 0;
+   uint64_t start = pvg_wait_start();
 
    int ret;
    do {
@@ -259,6 +260,7 @@ pvg_device_wait(struct pvg_device *dev, uint64_t stamp)
       if (ret == -ETIMEDOUT)
          pvg_log("still waiting for submit %llu\n", (unsigned long long)stamp);
    } while (ret == -ETIMEDOUT);
+   pvg_wait_end(site, start);
    if (ret == 0 || ret == -EIO) {
       simple_mtx_lock(&dev->lock);
       /* Numbers are done in their order. */
@@ -347,7 +349,7 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
    uint64_t stamp;
    int ret = pvg_device_submit(dev, list, count, segments, segment_count, &stamp);
    if (ret == 0)
-      ret = pvg_device_wait(dev, stamp);
+      ret = pvg_device_wait_at(dev, stamp, PVG_WAIT_wait_place);
    simple_mtx_unlock(&dev->place_lock);
    if (ret)
       return ret;
@@ -508,6 +510,7 @@ device_destroy(struct pvg_object *object)
    util_dynarray_fini(&dev->heaps);
    util_dynarray_fini(&dev->textures);
    util_dynarray_fini(&dev->surface_views);
+   pvg_stats_device_fini(dev);
    free(dev->commit_written_seen);
    free(dev->commit_seen);
    free(dev->commit_list);
@@ -596,6 +599,7 @@ mtl_device_create(void)
    if (dev->ids == NULL || dev->id_gen == NULL || dev->commit_list == NULL ||
        dev->commit_seen == NULL || dev->commit_written_seen == NULL)
       goto fail;
+   pvg_stats_device_init(dev);
 
    /* The bridge's own memory, for the commands it sends of its own. */
    struct pvg_bo_info bo = {0};

@@ -15,6 +15,9 @@
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
+#if KK_PVG
+#include "kosmickrisp/bridge/pvg/pvg_waits.h"
+#endif
 
 #include "vk_cmd_queue.h"
 
@@ -32,10 +35,16 @@ struct kk_commit_data {
 static void
 kk_queue_wait_for_commits(struct kk_queue *queue)
 {
+#if KK_PVG
+   uint64_t start = pvg_wait_start();
+#endif
    mtx_lock(&queue->mutex);
    while (queue->commits_in_flight > 0u)
       cnd_wait(&queue->cond, &queue->mutex);
    mtx_unlock(&queue->mutex);
+#if KK_PVG
+   pvg_wait_end(PVG_WAIT_vk_queue_idle, start);
+#endif
 }
 
 static void
@@ -187,8 +196,25 @@ unlock:
    return result;
 }
 
+static VkResult kk_queue_submit_now(struct vk_queue *vk_queue,
+                                    struct vk_queue_submit *submit);
+
+/* vkQueueSubmit's whole time, for KK_PVG_STATS=path (vk_queue_submit). */
 static VkResult
 kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+{
+#if KK_PVG
+   uint64_t start = pvg_wait_start();
+#endif
+   VkResult result = kk_queue_submit_now(vk_queue, submit);
+#if KK_PVG
+   pvg_wait_end(PVG_WAIT_vk_queue_submit, start);
+#endif
+   return result;
+}
+
+static VkResult
+kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
    struct kk_queue *queue = container_of(vk_queue, struct kk_queue, vk);
    struct kk_device *dev = kk_queue_device(queue);
@@ -249,7 +275,13 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          /* Metal's command buffers are one time use, re-record multiple
           * submissions. */
          if (cmd_buffer->submitted) {
+#if KK_PVG
+            uint64_t rerecording = pvg_wait_start();
+#endif
             VkResult result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
+#if KK_PVG
+            pvg_wait_end(PVG_WAIT_vk_rerecord, rerecording);
+#endif
             if (result != VK_SUCCESS)
                return result;
          } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
