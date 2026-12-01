@@ -502,11 +502,25 @@ surface_of(struct pvg_texture *texture)
  * their maker lets go of before the segment has run (pvg_surface_view). */
 static void
 use_surface_views(struct pvg_command_buffer *cmd,
-                  const struct pvg_render_pass *pass)
+                  const struct pvg_render_pass *pass, const uint32_t *bound,
+                  uint32_t bound_count, bool all_bound)
 {
    struct pvg_device *dev = cmd->dev;
    uint32_t ids[PVG_MOST_SURFACE_VIEWS];
    uint32_t n = 0, left_out = 0;
+   /* KK_PVG_SURFACE_VIEWS=bound: only views over a surface whose texture
+    * the segment's descriptors name, as with the textures themselves. */
+   uint64_t *map = NULL;
+   if (dev->surface_views_bound && !all_bound) {
+      if (cmd->bound_map == NULL)
+         cmd->bound_map =
+            calloc(DIV_ROUND_UP(dev->max_objects, 64), sizeof(uint64_t));
+      map = cmd->bound_map;
+      for (uint32_t i = 0; map && i < bound_count; i++) {
+         if (bound[i] < dev->max_objects)
+            map[bound[i] >> 6] |= 1ull << (bound[i] & 63u);
+      }
+   }
 
    simple_mtx_lock(&dev->lock);
    util_dynarray_foreach(&dev->surface_views, struct pvg_surface_view *,
@@ -518,6 +532,10 @@ use_surface_views(struct pvg_command_buffer *cmd,
                  surface_of(pass->attachments[i].resolve) == surface;
       if (drawn)
          continue;
+      uint32_t texture = (*view)->texture ? (*view)->texture->id : 0;
+      if (map && !(texture < dev->max_objects &&
+                   (map[texture >> 6] >> (texture & 63u)) & 1u))
+         continue;
       if (n == ARRAY_SIZE(ids)) {
          left_out++;
          continue;
@@ -527,6 +545,10 @@ use_surface_views(struct pvg_command_buffer *cmd,
       ids[n++] = (*view)->id;
    }
    simple_mtx_unlock(&dev->lock);
+   for (uint32_t i = 0; map && i < bound_count; i++) {
+      if (bound[i] < dev->max_objects)
+         map[bound[i] >> 6] = 0;
+   }
    if (left_out)
       pvg_warn_once("a segment names %u views over surfaces, and %u more are "
                     "not read by its shaders",
@@ -1194,7 +1216,9 @@ write_render(struct pvg_render_encoder *render)
          declare(cmd, ids, id_count, rw_count, wire_rw_count, wire_vs_count,
                  heap_count);
       }
-      use_surface_views(cmd, &render->pass);
+      use_surface_views(cmd, &render->pass, ids, id_count,
+                        render->e.use_all || !render->e.has_bound_tracking ||
+                           pvg_use_all_env());
       for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
          struct pvg_texture *t = render->pass.attachments[i].texture;
          struct pvg_texture *r = render->pass.attachments[i].resolve;

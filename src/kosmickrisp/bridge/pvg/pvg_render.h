@@ -128,6 +128,7 @@ struct pvg_command_buffer {
    struct util_dynarray deferred; /* struct pvg_deferred */
    struct util_dynarray heads;    /* uint8_t */
    int32_t open_deferred;         /* the open segment's, or -1 */
+   uint64_t *bound_map; /* KK_PVG_SURFACE_VIEWS=bound, by object number */
    bool committed;                /* since it was begun */
 };
 

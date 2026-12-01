@@ -181,6 +181,7 @@ command_buffer_destroy(struct pvg_object *object)
    util_dynarray_fini(&cmd->held);
    util_dynarray_fini(&cmd->deferred);
    util_dynarray_fini(&cmd->heads);
+   free(cmd->bound_map);
 }
 
 mtl_command_buffer *
