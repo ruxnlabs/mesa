@@ -27,7 +27,9 @@
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
 
+#include "pvg_counts.h"
 #include "pvg_platform.h"
+#include "pvg_waits.h"
 #include "wire/pvg_wire.h"
 
 #include <stdbool.h>
@@ -180,7 +182,37 @@ struct pvg_device {
     * changed, and each is an object number of the task's 1024. Past
     * PVG_KEPT_DEPTH_STENCILS those no one else holds are let go. */
    struct util_dynarray depth_stencils; /* struct pvg_depth_stencil * */
+
+   /* Declare-once at commit (pvg_finalize.h): its scratch, and a byte for
+    * each object number a render or compute segment ever wrote. */
+   struct pvg_finalize_scratch *finalize;
+   uint8_t *shader_written;
+
+   /* A render segment names only the views over surfaces its descriptors
+    * name, unless KK_PVG_SURFACE_VIEWS=all (mtl_encoder.c, use_surface_views).
+    */
+   bool surface_views_bound;
+
+   /* KK_PVG_STATS=path (pvg_stats.c). */
+   bool counts_on;
+   char *counts_path;
+   uint64_t counts[PVG_COUNT_MAX];
 };
+
+/* Adds to a count of KK_PVG_STATS=path. */
+static inline void
+pvg_count(struct pvg_device *dev, enum pvg_count which, uint64_t n)
+{
+   if (dev->counts_on && n)
+      __atomic_add_fetch(&dev->counts[which], n, __ATOMIC_RELAXED);
+}
+
+/* pvg_stats.c. pvg_count_submit is called under submit_lock for each
+ * command 67. */
+void pvg_stats_device_init(struct pvg_device *dev);
+void pvg_stats_device_fini(struct pvg_device *dev);
+void pvg_count_submit(struct pvg_device *dev, uint32_t segments,
+                      uint32_t resources);
 
 #define PVG_KEPT_DEPTH_STENCILS 512
 #define PVG_MOST_BUFFERS 128u
@@ -349,7 +381,13 @@ int pvg_device_submit(struct pvg_device *dev,
 
 /* Waits until submit `stamp` is done: 0, or -EIO when the device refused
  * it. Returns at once for a number that is known done. */
-int pvg_device_wait(struct pvg_device *dev, uint64_t stamp);
+int pvg_device_wait_at(struct pvg_device *dev, uint64_t stamp,
+                       enum pvg_wait site);
+static inline int
+pvg_device_wait(struct pvg_device *dev, uint64_t stamp)
+{
+   return pvg_device_wait_at(dev, stamp, PVG_WAIT_wait_other);
+}
 
 /* Finds the heap whose range holds a GPU address. */
 struct pvg_heap *pvg_device_heap_at(struct pvg_device *dev, uint64_t address,

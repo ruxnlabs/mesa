@@ -22,6 +22,7 @@
 #include "kosmickrisp/bridge/mtl_sync.h"
 
 #include "pvg_private.h"
+#include "pvg_finalize.h"
 #include "pvg_render.h"
 
 #include "c11/threads.h"
@@ -166,7 +167,7 @@ command_buffer_destroy(struct pvg_object *object)
       mtl_release(cmd->pending_render);
       cmd->pending_render = NULL;
    }
-   pvg_device_wait(cmd->dev, cmd->last_stamp);
+   pvg_device_wait_at(cmd->dev, cmd->last_stamp, PVG_WAIT_wait_destroy);
    free(cmd->scratch_ids);
    release_chunks(cmd, 0);
    util_dynarray_fini(&cmd->chunks);
@@ -178,6 +179,9 @@ command_buffer_destroy(struct pvg_object *object)
    util_dynarray_fini(&cmd->written);
    pvg_command_buffer_release_held(cmd);
    util_dynarray_fini(&cmd->held);
+   util_dynarray_fini(&cmd->deferred);
+   util_dynarray_fini(&cmd->heads);
+   free(cmd->bound_map);
 }
 
 mtl_command_buffer *
@@ -196,6 +200,9 @@ mtl_new_command_buffer(mtl_device *device)
    util_dynarray_init(&cmd->query_ranges, NULL);
    util_dynarray_init(&cmd->written, NULL);
    util_dynarray_init(&cmd->held, NULL);
+   util_dynarray_init(&cmd->deferred, NULL);
+   util_dynarray_init(&cmd->heads, NULL);
+   cmd->open_deferred = -1;
    pvg_wire_init(&cmd->wire, NULL, 0);
    return cmd;
 }
@@ -211,7 +218,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    }
    /* The host reads the segments when it runs them: they are written again
     * only once the last submit of them is done. */
-   pvg_device_wait(cmd->dev, cmd->last_stamp);
+   pvg_device_wait_at(cmd->dev, cmd->last_stamp, PVG_WAIT_wait_begin);
    release_chunks(cmd, 0);
    cmd->chunk = 0;
    pvg_wire_init(&cmd->wire, NULL, 0);
@@ -224,6 +231,10 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cmd->failed = false;
    util_dynarray_clear(&cmd->written);
    pvg_command_buffer_release_held(cmd);
+   util_dynarray_clear(&cmd->deferred);
+   util_dynarray_clear(&cmd->heads);
+   cmd->open_deferred = -1;
+   cmd->committed = false;
 }
 
 void
@@ -338,7 +349,9 @@ pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd)
    size_t length = pvg_wire_end(&cmd->wire);
    uint32_t uses = util_dynarray_num_elements(&cmd->uses, struct pvg_use);
    uint32_t first = cmd->open_uses;
+   int32_t deferred = cmd->open_deferred;
    cmd->open_uses = uses;
+   cmd->open_deferred = -1;
    if (length == 0 || cmd->wire.failed) {
       pvg_warn_once("a segment is longer than the memory it was given");
       cmd->failed = true;
@@ -354,8 +367,17 @@ pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd)
                                               },
                                            .first_use = first,
                                            .use_count = uses - first,
+                                           .deferred = deferred,
                                         }));
+   if (deferred >= 0)
+      util_dynarray_element(&cmd->deferred, struct pvg_deferred, deferred)
+         ->end = cmd->wire.segment + length;
    pvg_stats_segment(cmd->dev, length);
+   pvg_count(cmd->dev,
+             cmd->open_kind == PVG_SEGMENT_RENDER    ? PVG_COUNT_seg_render
+             : cmd->open_kind == PVG_SEGMENT_COMPUTE ? PVG_COUNT_seg_compute
+                                                     : PVG_COUNT_seg_blit,
+             1);
 }
 
 void
@@ -484,6 +506,7 @@ struct pvg_pending {
    struct pvg_commit_options *options; /* or NULL */
    struct pvg_event *event;            /* or NULL */
    uint64_t value;
+   uint64_t committed; /* pvg_wait_start() at the commit (submit_latency) */
 };
 
 struct pvg_queue {
@@ -562,7 +585,7 @@ complete(struct pvg_queue *queue, struct pvg_pending *p)
       p->failed ? MTL_COMMAND_QUEUE_ERROR_INTERNAL : MTL_COMMAND_QUEUE_ERROR_NONE;
    const char *message = p->message;
    util_dynarray_foreach(&p->stamps, uint64_t, stamp) {
-      int ret = pvg_device_wait(queue->dev, *stamp);
+      int ret = pvg_device_wait_at(queue->dev, *stamp, PVG_WAIT_wait_complete);
       pvg_log("submit %llu done: %d\n", (unsigned long long)*stamp, ret);
       if (ret) {
          error = MTL_COMMAND_QUEUE_ERROR_INTERNAL;
@@ -581,6 +604,8 @@ complete(struct pvg_queue *queue, struct pvg_pending *p)
          *t->cpu = time;
       }
    }
+   if (p->stamps.size)
+      pvg_wait_end(PVG_WAIT_submit_latency, p->committed);
    bool timed = util_dynarray_num_elements(&p->times, struct pvg_pending_time) > 0;
    if (timed && queue->has_thread) {
       mtx_lock(&queue->lock);
@@ -667,6 +692,7 @@ wait_for_times_if_needed(struct pvg_queue *queue,
    }
    if (!any_range)
       return;
+   uint64_t start = pvg_wait_start();
    mtx_lock(&queue->lock);
    while (queue->timed) {
       bool overlap =
@@ -682,6 +708,7 @@ wait_for_times_if_needed(struct pvg_queue *queue,
       cnd_wait(&queue->changed, &queue->lock);
    }
    mtx_unlock(&queue->lock);
+   pvg_wait_end(PVG_WAIT_times_wait, start);
 }
 
 static void
@@ -735,10 +762,6 @@ mtl_command_queue_remove_residency_set(mtl_command_queue *cmd_queue,
  * where one of them writes it. Views and states are never named. Returns
  * how many there are, which may be more than `most`: then the list is not
  * whole and is not to be sent. */
-struct pvg_seg_entry {
-   struct pvg_command_buffer *cmd;
-   uint32_t seg;
-};
 
 static uint32_t
 list_resources_entries(struct pvg_device *dev,
@@ -820,7 +843,9 @@ submit_simple_batch(struct pvg_device *dev, struct pvg_pending *p,
    uint32_t idx = 0;
    while (entry_count - idx >= per_submit || (flush_all && idx < entry_count)) {
       uint32_t n = MIN2(per_submit, entry_count - idx);
+      uint64_t locking = pvg_wait_start();
       simple_mtx_lock(&dev->submit_lock);
+      pvg_wait_end(PVG_WAIT_submit_lock, locking);
       uint32_t resources = list_resources_entries(
          dev, &entries[idx], n, list, dev->max_resources, seen, written_seen);
       while (resources > dev->max_resources && n > 1) {
@@ -830,6 +855,7 @@ submit_simple_batch(struct pvg_device *dev, struct pvg_pending *p,
                                             written_seen);
       }
       pvg_stats_submit(dev, resources);
+      pvg_count_submit(dev, n, resources);
       if (resources > dev->max_resources) {
          simple_mtx_unlock(&dev->submit_lock);
          pvg_warn_once("a submit names %u resources, and the device takes "
@@ -839,6 +865,7 @@ submit_simple_batch(struct pvg_device *dev, struct pvg_pending *p,
          p->message = "a submit names more resources than the device takes";
          return 0;
       }
+      pvg_finalize_submit(dev, &entries[idx], n);
       struct pvg_segment segments[PVG_MOST_BUFFERS];
       for (uint32_t i = 0; i < n; i++) {
          segments[i] = util_dynarray_element(&entries[idx + i].cmd->segments,
@@ -884,6 +911,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
 
    if (p == NULL)
       return;
+   p->committed = pvg_wait_start();
    if (list == NULL || seen == NULL || written_seen == NULL) {
       p->failed = true;
       p->message = "no memory for the resource list";
@@ -902,6 +930,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
    for (uint32_t c = 0; c < count; c++) {
       struct pvg_command_buffer *cmd = command_buffers[c];
       pvg_command_buffer_flush_pending_render(cmd);
+      pvg_finalize_commit_start(cmd);
       uint32_t segment_count =
          util_dynarray_num_elements(&cmd->segments, struct pvg_command_segment);
       uint32_t chunk_count =
@@ -929,6 +958,8 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          p->message = "the bridge could not write a command";
          continue;
       }
+      pvg_count(dev, PVG_COUNT_cb_timed, cmd->stamps.size != 0);
+      pvg_count(dev, PVG_COUNT_cb_query_ranges, cmd->query_ranges.size != 0);
       /* Timestamps before any segment: now. */
       util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
          if (t->segments == 0)
@@ -942,7 +973,9 @@ mtl_command_queue_commit(mtl_command_queue *queue,
           * destroyed in between: list_resources leaves out what was let go
           * before, and what is let go after is the kernel's to hold.
           * Shrink the segment batch if combined resources exceed the cap. */
+         uint64_t locking = pvg_wait_start();
          simple_mtx_lock(&dev->submit_lock);
+         pvg_wait_end(PVG_WAIT_submit_lock, locking);
          uint32_t resources = list_resources(dev, cmd, s, n, list,
                                              dev->max_resources, seen,
                                              written_seen);
@@ -952,6 +985,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
                                        dev->max_resources, seen, written_seen);
          }
          pvg_stats_submit(dev, resources);
+         pvg_count_submit(dev, n, resources);
          if (resources > dev->max_resources) {
             simple_mtx_unlock(&dev->submit_lock);
             /* A short list would leave out what a segment names: the rest
@@ -964,6 +998,10 @@ mtl_command_queue_commit(mtl_command_queue *queue,
             stopped = true;
             break;
          }
+         struct pvg_seg_entry own[PVG_MOST_BUFFERS];
+         for (uint32_t i = 0; i < n; i++)
+            own[i] = (struct pvg_seg_entry){.cmd = cmd, .seg = s + i};
+         pvg_finalize_submit(dev, own, n);
          struct pvg_segment segments[PVG_MOST_BUFFERS];
          for (uint32_t i = 0; i < n; i++)
             segments[i] = util_dynarray_element(&cmd->segments,
@@ -1000,7 +1038,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
             }
          }
          if (sync_here) {
-            ret = pvg_device_wait(dev, stamp);
+            ret = pvg_device_wait_at(dev, stamp, PVG_WAIT_wait_timestamp);
             if (ret) {
                p->failed = true;
                p->message = "a submit with a timestamp failed";
@@ -1142,7 +1180,9 @@ mtl_wait_for_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
    if (same_queue_pending)
       return;
    /* Wait on the CPU when waiting on a signal from a different queue or CPU. */
+   uint64_t start = pvg_wait_start();
    event_wait(event, value, UINT64_MAX);
+   pvg_wait_end(PVG_WAIT_event_wait_submit, start);
 }
 
 mtl_fence *
@@ -1169,7 +1209,11 @@ mtl_shared_event_wait_until_signaled_value(mtl_shared_event *event_handle,
                                            uint64_t value, uint64_t timeout_ms)
 {
    /* 0 for a time-out, as Metal's waitUntilSignaledValue answers NO. */
-   return event_wait(event_handle, value, timeout_ms) ? 1 : 0;
+   uint64_t start = pvg_wait_start();
+   int reached = event_wait(event_handle, value, timeout_ms) ? 1 : 0;
+   pvg_wait_end(timeout_ms ? PVG_WAIT_event_wait_block : PVG_WAIT_event_wait_poll,
+                start);
+   return reached;
 }
 
 uint64_t

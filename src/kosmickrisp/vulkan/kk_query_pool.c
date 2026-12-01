@@ -7,6 +7,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#if KK_PVG
+#include "kosmickrisp/bridge/pvg/pvg_waits.h"
+#endif
 #include "kk_query_pool.h"
 
 #include "kosmickrisp/libkk/kk_query.h"
@@ -511,10 +514,18 @@ kk_query_wait_for_available(struct kk_device *dev, struct kk_query_pool *pool,
 {
    uint64_t abs_timeout_ns = os_time_get_absolute_timeout(KK_QUERY_TIMEOUT);
    uint32_t spins = 0;
+#if KK_PVG
+   uint64_t start =
+      kk_query_is_available(dev, pool, query) ? 0 : pvg_wait_start();
+#endif
 
    while (os_time_get_nano() < abs_timeout_ns) {
-      if (kk_query_is_available(dev, pool, query))
+      if (kk_query_is_available(dev, pool, query)) {
+#if KK_PVG
+         pvg_wait_end(PVG_WAIT_vk_query_wait, start);
+#endif
          return VK_SUCCESS;
+      }
 
       VkResult status = vk_device_check_status(&dev->vk);
       if (status != VK_SUCCESS)

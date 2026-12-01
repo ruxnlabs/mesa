@@ -761,6 +761,23 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
    return VK_SUCCESS;
 }
 
+/* The DXGI path's waits, timed when the driver asks (wsi->win32.wait_end). */
+static uint64_t
+wsi_wait_start(struct wsi_win32_swapchain *chain)
+{
+   struct wsi_device *wsi = chain->wsi->wsi;
+   return wsi->win32.wait_start ? wsi->win32.wait_start() : 0;
+}
+
+static void
+wsi_wait_end(struct wsi_win32_swapchain *chain, enum wsi_win32_wait site,
+             uint64_t start)
+{
+   struct wsi_device *wsi = chain->wsi->wsi;
+   if (start && wsi->win32.wait_end)
+      wsi->win32.wait_end(site, start);
+}
+
 static struct wsi_image *
 wsi_win32_get_wsi_image(struct wsi_swapchain *drv_chain,
                         uint32_t image_index)
@@ -876,6 +893,7 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
       return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);
 
    if (chain->is_d3d11) {
+      uint64_t acquiring = wsi_wait_start(chain);
       mtx_lock(&chain->acquire_mutex);
       uint32_t index = 0;
       auto find_ready = [&]() -> bool {
@@ -897,6 +915,7 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
          const uint64_t abs_timeout = os_time_get_absolute_timeout(info->timeout);
          struct timespec abs_timespec;
          timespec_from_nsec(&abs_timespec, abs_timeout);
+         uint64_t holding = wsi_wait_start(chain);
          do {
             int ret = u_cnd_monotonic_timedwait(
                &chain->acquire_cond, &chain->acquire_mutex, &abs_timespec);
@@ -908,12 +927,14 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
                return VK_ERROR_OUT_OF_DATE_KHR;
             }
          } while (!find_ready());
+         wsi_wait_end(chain, WSI_WIN32_WAIT_ACQUIRE_IMAGE, holding);
       }
       bool was_queued = (chain->images[index].state == WSI_IMAGE_QUEUED);
       chain->images[index].state = WSI_IMAGE_DRAWING;
       chain->acquire_cursor = (index + 1) % chain->base.image_count;
       mtx_unlock(&chain->acquire_mutex);
 
+      uint64_t fencing = wsi_wait_start(chain);
       if (was_queued && chain->base.fences[index] != VK_NULL_HANDLE) {
          if (chain->wsi->wsi->WaitForFences(chain->base.device, 1,
                                             &chain->base.fences[index],
@@ -925,6 +946,9 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
             return VK_TIMEOUT;
          }
       }
+      if (was_queued)
+         wsi_wait_end(chain, WSI_WIN32_WAIT_ACQUIRE_FENCE, fencing);
+      wsi_wait_end(chain, WSI_WIN32_WAIT_ACQUIRE, acquiring);
       *image_index = index;
       return VK_SUCCESS;
    }
@@ -954,9 +978,11 @@ wsi_win32_dxgi_present_one(struct wsi_win32_swapchain *chain,
                            UINT rect_count, RECT *rects)
 {
    if (chain->is_d3d11 && chain->base.fences[image_idx] != VK_NULL_HANDLE) {
+      uint64_t fencing = wsi_wait_start(chain);
       chain->wsi->wsi->WaitForFences(chain->base.device, 1,
                                      &chain->base.fences[image_idx], false,
                                      UINT64_MAX);
+      wsi_wait_end(chain, WSI_WIN32_WAIT_PRESENT_FENCE, fencing);
    }
 
    DXGI_PRESENT_PARAMETERS params = {
@@ -971,7 +997,9 @@ wsi_win32_dxgi_present_one(struct wsi_win32_swapchain *chain,
          ? DXGI_PRESENT_ALLOW_TEARING
          : 0;
 
+   uint64_t presenting = wsi_wait_start(chain);
    HRESULT hres = chain->dxgi->Present1(sync_interval, present_flags, &params);
+   wsi_wait_end(chain, WSI_WIN32_WAIT_PRESENT1, presenting);
    if (chain->is_d3d11) {
       mtx_lock(&chain->acquire_mutex);
       image->state = WSI_IMAGE_QUEUED;
@@ -1055,10 +1083,15 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
          }
       }
 
+      uint64_t waiting = wsi_wait_start(chain);
       mtx_lock(&chain->present_mutex);
+      if (waiting && chain->wsi->wsi->win32.wait_value)
+         chain->wsi->wsi->win32.wait_value(WSI_WIN32_WAIT_PRESENT_DEPTH,
+                                           chain->present_count);
       while (chain->present_count == ARRAY_SIZE(chain->present_queue) &&
              !chain->present_stop)
          cnd_wait(&chain->present_cond, &chain->present_mutex);
+      wsi_wait_end(chain, WSI_WIN32_WAIT_PRESENT_ROOM, waiting);
       VkResult res = chain->present_status;
       if (res == VK_SUCCESS && !chain->present_stop) {
          chain->present_queue[chain->present_tail].image_index = image_idx;

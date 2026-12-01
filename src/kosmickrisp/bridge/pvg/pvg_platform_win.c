@@ -14,6 +14,7 @@
 #include <winioctl.h>
 
 #include "pvg_platform.h"
+#include "pvg_waits.h"
 #include "wire/ruxnwddm_escape.h"
 #include "util/os_time.h"
 
@@ -495,8 +496,10 @@ pvg_platform_submit(struct pvg_platform *p,
    int ret;
    if (queued) {
       struct ruxnpvg_queue_out qout = {.stamp = 0};
+      uint64_t start = pvg_wait_start();
       ret = pvg_control(p, RUXNPVG_IOCTL_QUEUE, payload, (DWORD)total,
                         &qout, sizeof(qout));
+      pvg_wait_end(PVG_WAIT_queue_ioctl, start);
       if (ret == 0 && stamp_out)
          *stamp_out = qout.stamp;
    } else {
@@ -535,7 +538,9 @@ pvg_platform_sync(struct pvg_platform *p, const uint32_t *ids, uint32_t count)
    ULONG *id_out = (ULONG *)(payload + sizeof(hdr));
    for (uint32_t i = 0; i < count; i++)
       id_out[i] = ids[i];
+   uint64_t start = pvg_wait_start();
    int ret = pvg_control(p, RUXNPVG_IOCTL_SYNC, payload, (DWORD)total, NULL, 0);
+   pvg_wait_end(PVG_WAIT_sync_ioctl, start);
    if (payload != stack_payload)
       free(payload);
    return ret;

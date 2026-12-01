@@ -24,6 +24,9 @@
 #include "kosmickrisp/bridge/ns_process_info.h"
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 #include "kosmickrisp/compiler/nir_to_msl.h"
+#if KK_PVG
+#include "kosmickrisp/bridge/pvg/pvg_waits.h"
+#endif
 
 #include "nir_builder.h"
 #include "nir_lower_blend.h"
@@ -1845,7 +1848,7 @@ kk_forward_gs_primitive_id(nir_shader *gs, nir_shader *fs)
 }
 
 static VkResult
-kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
                    struct vk_shader_compile_info *infos,
                    const struct vk_graphics_pipeline_state *state,
                    const struct vk_features *enabled_features,
@@ -2044,7 +2047,7 @@ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
 }
 
 static VkResult
-kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+kk_deserialize_shader_now(struct vk_device *vk_dev, struct blob_reader *blob,
                       uint32_t binary_version,
                       const VkAllocationCallbacks *pAllocator,
                       struct vk_shader **shader_out)
@@ -2206,15 +2209,54 @@ static const struct vk_shader_ops kk_shader_ops = {
       kk_shader_get_executable_internal_representations,
 };
 
+/* Compiles and pipelines made from the cache, timed for KK_PVG_STATS=path
+ * (vk_compile): they run on the thread that asks for them. */
+static VkResult
+kk_compile_shaders_timed(struct vk_device *device, uint32_t shader_count,
+                         struct vk_shader_compile_info *infos,
+                         const struct vk_graphics_pipeline_state *state,
+                         const struct vk_features *enabled_features,
+                         const VkAllocationCallbacks *pAllocator,
+                         struct vk_shader **shaders_out)
+{
+#if KK_PVG
+   uint64_t start = pvg_wait_start();
+#endif
+   VkResult result = kk_compile_shaders_now(device, shader_count, infos, state,
+                                            enabled_features, pAllocator,
+                                            shaders_out);
+#if KK_PVG
+   pvg_wait_end(PVG_WAIT_vk_compile, start);
+#endif
+   return result;
+}
+
+static VkResult
+kk_deserialize_shader_timed(struct vk_device *vk_dev, struct blob_reader *blob,
+                            uint32_t binary_version,
+                            const VkAllocationCallbacks *pAllocator,
+                            struct vk_shader **shader_out)
+{
+#if KK_PVG
+   uint64_t start = pvg_wait_start();
+#endif
+   VkResult result = kk_deserialize_shader_now(vk_dev, blob, binary_version,
+                                               pAllocator, shader_out);
+#if KK_PVG
+   pvg_wait_end(PVG_WAIT_vk_compile, start);
+#endif
+   return result;
+}
+
 const struct vk_device_shader_ops kk_device_shader_ops = {
    .get_nir_options = kk_get_nir_options,
    .get_spirv_options = kk_get_spirv_options,
    .preprocess_nir = kk_preprocess_nir,
    .hash_state = kk_hash_graphics_state,
    .compile =
-      kk_compile_shaders, /* This will only generate the MSL string we need
+      kk_compile_shaders_timed, /* This will only generate the MSL string we need
                              to use for actual library generation */
-   .deserialize = kk_deserialize_shader,
+   .deserialize = kk_deserialize_shader_timed,
    .cmd_set_dynamic_graphics_state = vk_cmd_set_dynamic_graphics_state,
    .cmd_bind_shaders = kk_cmd_bind_shaders,
 };

@@ -57,11 +57,27 @@ struct pvg_use {
    uint32_t id, flags, gen;
 };
 
+/* What a segment is: the wire's three kinds. */
+enum pvg_segment_kind {
+   PVG_SEGMENT_RENDER,
+   PVG_SEGMENT_COMPUTE,
+   PVG_SEGMENT_BLIT,
+};
+
 /* A segment, and the resources it names: uses[first_use] on, use_count of
  * them. */
 struct pvg_command_segment {
    struct pvg_segment segment;
    uint32_t first_use, use_count;
+   /* Its declarations are written again at each commit (pvg_finalize.h):
+    * an index into the command buffer's `deferred`, or -1. */
+   int32_t deferred;
+};
+
+/* A segment of a submit being made: a command buffer's segment. */
+struct pvg_seg_entry {
+   struct pvg_command_buffer *cmd;
+   uint32_t seg;
 };
 
 struct pvg_render_encoder;
@@ -104,6 +120,16 @@ struct pvg_command_buffer {
    uint64_t args_used;
 
    struct pvg_render_encoder *pending_render;
+   uint8_t open_kind; /* of the open segment, enum pvg_segment_kind */
+
+   /* Declare-once (pvg_finalize.h): where the declarations of its segments
+    * lie, and the bytes of each segment's head, kept to write the segment
+    * again at each commit. */
+   struct util_dynarray deferred; /* struct pvg_deferred */
+   struct util_dynarray heads;    /* uint8_t */
+   int32_t open_deferred;         /* the open segment's, or -1 */
+   uint64_t *bound_map; /* bound surface textures, by object number */
+   bool committed;                /* since it was begun */
 };
 
 void pvg_command_buffer_flush_pending_render(struct pvg_command_buffer *cmd);
