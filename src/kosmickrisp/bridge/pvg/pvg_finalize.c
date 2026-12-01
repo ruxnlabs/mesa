@@ -35,8 +35,9 @@ put(uint64_t *map, uint32_t id)
 void
 pvg_finalize_device_init(struct pvg_device *dev)
 {
+   /* On unless KK_PVG_DECLARE_ONCE=0. */
    const char *once = getenv("KK_PVG_DECLARE_ONCE");
-   if (!(once && strcmp(once, "1") == 0))
+   if (once && strcmp(once, "0") == 0)
       return;
    uint32_t words = DIV_ROUND_UP(dev->max_objects, 64);
    struct pvg_finalize_scratch *f = calloc(1, sizeof(*f));

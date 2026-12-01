@@ -188,8 +188,9 @@ struct pvg_device {
    struct pvg_finalize_scratch *finalize;
    uint8_t *shader_written;
 
-   /* KK_PVG_SURFACE_VIEWS=bound: a render segment names only the views over
-    * surfaces its descriptors name (mtl_encoder.c, use_surface_views). */
+   /* A render segment names only the views over surfaces its descriptors
+    * name, unless KK_PVG_SURFACE_VIEWS=all (mtl_encoder.c, use_surface_views).
+    */
    bool surface_views_bound;
 
    /* KK_PVG_STATS=path (pvg_stats.c). */

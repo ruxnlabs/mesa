@@ -603,8 +603,9 @@ mtl_device_create(void)
       goto fail;
    pvg_stats_device_init(dev);
    pvg_finalize_device_init(dev);
+   /* Only the surface views a segment binds, unless KK_PVG_SURFACE_VIEWS=all. */
    const char *views = getenv("KK_PVG_SURFACE_VIEWS");
-   dev->surface_views_bound = views && strcmp(views, "bound") == 0;
+   dev->surface_views_bound = !(views && strcmp(views, "all") == 0);
 
    /* The bridge's own memory, for the commands it sends of its own. */
    struct pvg_bo_info bo = {0};

@@ -508,8 +508,9 @@ use_surface_views(struct pvg_command_buffer *cmd,
    struct pvg_device *dev = cmd->dev;
    uint32_t ids[PVG_MOST_SURFACE_VIEWS];
    uint32_t n = 0, left_out = 0;
-   /* KK_PVG_SURFACE_VIEWS=bound: only views over a surface whose texture
-    * the segment's descriptors name, as with the textures themselves. */
+   /* Only views over a surface whose texture the segment's descriptors
+    * name, as with the textures themselves (KK_PVG_SURFACE_VIEWS=all: every
+    * view). */
    uint64_t *map = NULL;
    if (dev->surface_views_bound && !all_bound) {
       if (cmd->bound_map == NULL)

@@ -2,12 +2,12 @@
  * Copyright 2026 Guesthouse contributors
  * SPDX-License-Identifier: MIT
  *
- * Declare-once at commit (KK_PVG_DECLARE_ONCE). Every render segment names
- * every read-only texture its descriptors reach in useResource (render 137),
- * and in a bindless game that is thousands of entries a segment, which the
- * host adds one by one to each of its command buffers. Within one command 67
- * a texture that an earlier segment has named stays resident, so a later
- * segment of the same submit need not name it again.
+ * Declare-once at commit, on unless KK_PVG_DECLARE_ONCE=0. Every render
+ * segment names every read-only texture its descriptors reach in useResource
+ * (render 137), and in a bindless game that is thousands of entries a
+ * segment, which the host adds one by one to each of its command buffers.
+ * Within one command 67 a texture that an earlier segment has named stays
+ * resident, so a later segment of the same submit need not name it again.
  *
  * A render segment's lists are written in full when the pass ends, right
  * after the segment's head (its begin and render command 26), and where they
