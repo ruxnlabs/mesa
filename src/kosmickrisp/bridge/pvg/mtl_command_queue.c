@@ -22,6 +22,7 @@
 #include "kosmickrisp/bridge/mtl_sync.h"
 
 #include "pvg_private.h"
+#include "pvg_finalize.h"
 #include "pvg_render.h"
 
 #include "c11/threads.h"
@@ -178,6 +179,8 @@ command_buffer_destroy(struct pvg_object *object)
    util_dynarray_fini(&cmd->written);
    pvg_command_buffer_release_held(cmd);
    util_dynarray_fini(&cmd->held);
+   util_dynarray_fini(&cmd->deferred);
+   util_dynarray_fini(&cmd->heads);
 }
 
 mtl_command_buffer *
@@ -196,6 +199,9 @@ mtl_new_command_buffer(mtl_device *device)
    util_dynarray_init(&cmd->query_ranges, NULL);
    util_dynarray_init(&cmd->written, NULL);
    util_dynarray_init(&cmd->held, NULL);
+   util_dynarray_init(&cmd->deferred, NULL);
+   util_dynarray_init(&cmd->heads, NULL);
+   cmd->open_deferred = -1;
    pvg_wire_init(&cmd->wire, NULL, 0);
    return cmd;
 }
@@ -224,6 +230,10 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cmd->failed = false;
    util_dynarray_clear(&cmd->written);
    pvg_command_buffer_release_held(cmd);
+   util_dynarray_clear(&cmd->deferred);
+   util_dynarray_clear(&cmd->heads);
+   cmd->open_deferred = -1;
+   cmd->committed = false;
 }
 
 void
@@ -338,7 +348,9 @@ pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd)
    size_t length = pvg_wire_end(&cmd->wire);
    uint32_t uses = util_dynarray_num_elements(&cmd->uses, struct pvg_use);
    uint32_t first = cmd->open_uses;
+   int32_t deferred = cmd->open_deferred;
    cmd->open_uses = uses;
+   cmd->open_deferred = -1;
    if (length == 0 || cmd->wire.failed) {
       pvg_warn_once("a segment is longer than the memory it was given");
       cmd->failed = true;
@@ -354,7 +366,11 @@ pvg_command_buffer_segment_end(struct pvg_command_buffer *cmd)
                                               },
                                            .first_use = first,
                                            .use_count = uses - first,
+                                           .deferred = deferred,
                                         }));
+   if (deferred >= 0)
+      util_dynarray_element(&cmd->deferred, struct pvg_deferred, deferred)
+         ->end = cmd->wire.segment + length;
    pvg_stats_segment(cmd->dev, length);
    pvg_count(cmd->dev,
              cmd->open_kind == PVG_SEGMENT_RENDER    ? PVG_COUNT_seg_render
@@ -745,10 +761,6 @@ mtl_command_queue_remove_residency_set(mtl_command_queue *cmd_queue,
  * where one of them writes it. Views and states are never named. Returns
  * how many there are, which may be more than `most`: then the list is not
  * whole and is not to be sent. */
-struct pvg_seg_entry {
-   struct pvg_command_buffer *cmd;
-   uint32_t seg;
-};
 
 static uint32_t
 list_resources_entries(struct pvg_device *dev,
@@ -852,6 +864,7 @@ submit_simple_batch(struct pvg_device *dev, struct pvg_pending *p,
          p->message = "a submit names more resources than the device takes";
          return 0;
       }
+      pvg_finalize_submit(dev, &entries[idx], n);
       struct pvg_segment segments[PVG_MOST_BUFFERS];
       for (uint32_t i = 0; i < n; i++) {
          segments[i] = util_dynarray_element(&entries[idx + i].cmd->segments,
@@ -916,6 +929,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
    for (uint32_t c = 0; c < count; c++) {
       struct pvg_command_buffer *cmd = command_buffers[c];
       pvg_command_buffer_flush_pending_render(cmd);
+      pvg_finalize_commit_start(cmd);
       uint32_t segment_count =
          util_dynarray_num_elements(&cmd->segments, struct pvg_command_segment);
       uint32_t chunk_count =
@@ -983,6 +997,10 @@ mtl_command_queue_commit(mtl_command_queue *queue,
             stopped = true;
             break;
          }
+         struct pvg_seg_entry own[PVG_MOST_BUFFERS];
+         for (uint32_t i = 0; i < n; i++)
+            own[i] = (struct pvg_seg_entry){.cmd = cmd, .seg = s + i};
+         pvg_finalize_submit(dev, own, n);
          struct pvg_segment segments[PVG_MOST_BUFFERS];
          for (uint32_t i = 0; i < n; i++)
             segments[i] = util_dynarray_element(&cmd->segments,

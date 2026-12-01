@@ -17,6 +17,7 @@
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/mtl_encoder.h"
 
+#include "pvg_finalize.h"
 #include "pvg_private.h"
 #include "pvg_render.h"
 
@@ -1001,6 +1002,45 @@ declare(struct pvg_command_buffer *cmd, const uint32_t *ids, uint32_t id_count,
    }
 }
 
+/* Declare-once: what a pass writes, its attachments and its read-write
+ * list, is never left out of a later declaration. */
+static void
+note_pass_writes(struct pvg_command_buffer *cmd,
+                 const struct pvg_render_pass *pass, const uint32_t *rw_ids,
+                 uint32_t rw_count)
+{
+   pvg_finalize_shader_written(cmd->dev, rw_ids, rw_count);
+   for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
+      struct pvg_texture *t = pass->attachments[i].texture;
+      struct pvg_texture *r = pass->attachments[i].resolve;
+      if (i == PVG_PASS_STENCIL) {
+         t = stencil_plane(t);
+         r = stencil_plane(r);
+      }
+      uint32_t ids[2], n = 0;
+      if (t)
+         ids[n++] = resource_of(t);
+      if (r)
+         ids[n++] = resource_of(r);
+      pvg_finalize_shader_written(cmd->dev, ids, n);
+   }
+}
+
+/* Declare-once: the full lists, usage 3 then usage 1 with both stages, in
+ * batches of PVG_FINALIZE_BATCH; the commit filters them. */
+static void
+write_lists(struct pvg_command_buffer *cmd, const uint32_t *ids,
+            uint32_t n_rw, uint32_t n_ro)
+{
+   STATIC_ASSERT(PVG_USE_BATCH == PVG_FINALIZE_BATCH);
+   for (uint32_t off = 0; off < n_rw; off += PVG_USE_BATCH)
+      pvg_wire_use_resources(&cmd->wire, ids + off,
+                             MIN2(PVG_USE_BATCH, n_rw - off), 3, 3);
+   for (uint32_t off = 0; off < n_ro; off += PVG_USE_BATCH)
+      pvg_wire_use_resources(&cmd->wire, ids + n_rw + off,
+                             MIN2(PVG_USE_BATCH, n_ro - off), 1, 3);
+}
+
 /* Writes a render encoder's commands, as one segment or, when they are more
  * than one segment holds, as several: each after the first loads what the
  * one before it stored, and each but the last stores. */
@@ -1134,13 +1174,26 @@ write_render(struct pvg_render_encoder *render)
 
       pvg_wire_begin_render(wire, &part);
       cmd->open_kind = PVG_SEGMENT_RENDER;
+      size_t head_end = wire->used;
+      uint32_t first_use =
+         util_dynarray_num_elements(&cmd->uses, struct pvg_use);
       pvg_command_buffer_use_batch(cmd, ids, rw_count, true);
       if (id_count > rw_count)
          pvg_command_buffer_use_batch(cmd, ids + rw_count,
                                       id_count - rw_count, false);
       pvg_command_buffer_use_batch(cmd, surf_ids, surf_count, false);
-      declare(cmd, ids, id_count, rw_count, wire_rw_count, wire_vs_count,
-              heap_count);
+      if (cmd->dev->finalize && id_count) {
+         /* Declare-once: filtered at commit (pvg_finalize.h). */
+         note_pass_writes(cmd, &render->pass, ids, rw_count);
+         write_lists(cmd, ids, wire_rw_count, id_count - wire_rw_count);
+         pvg_count(cmd->dev, PVG_COUNT_use_heap, heap_count);
+         pvg_count(cmd->dev, PVG_COUNT_use_rw, wire_rw_count - heap_count);
+         pvg_finalize_record(cmd, head_end, first_use, ids, wire_rw_count,
+                             id_count - wire_rw_count);
+      } else {
+         declare(cmd, ids, id_count, rw_count, wire_rw_count, wire_vs_count,
+                 heap_count);
+      }
       use_surface_views(cmd, &render->pass);
       for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
          struct pvg_texture *t = render->pass.attachments[i].texture;
@@ -1608,6 +1661,7 @@ flush_compute_uses(struct pvg_compute_encoder *c)
       pvg_command_buffer_use_batch(cmd, all_rw_ids + off, batch, true);
       use_compute_resources(cmd, all_rw_ids + off, batch, 3);
       pvg_count(cmd->dev, PVG_COUNT_use_rw, batch);
+      pvg_finalize_shader_written(cmd->dev, all_rw_ids + off, batch);
    }
    c->emitted_bound = total;
    c->emitted_bound_rw = rw_total;

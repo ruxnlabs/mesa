@@ -22,10 +22,10 @@
    X(queue_ioctl) X(sync_ioctl)                                               \
    /* WAIT for a submit's number, by who waits: the queue's thread, which    \
     * signals fences and semaphores; a command buffer begun again; one       \
-    * destroyed; placing new objects; a timestamp the commit must read;      \
-    * anything else. */                                                      \
+    * destroyed; placing new objects; a timestamp the commit must read; a    \
+    * command buffer submitted again with declare-once; anything else. */    \
    X(wait_complete) X(wait_begin) X(wait_destroy) X(wait_place)               \
-   X(wait_timestamp) X(wait_other)                                            \
+   X(wait_timestamp) X(wait_resubmit) X(wait_other)                           \
    /* A commit: taking the submit lock; the time from the commit to the      \
     * queue's thread seeing its last submit done; waiting for timestamps a   \
     * query range of the commit reads. */                                     \

@@ -24,6 +24,10 @@
     * read-write textures, read-only textures, everything (KK_PVG_USE_ALL    \
     * and untracked encoders), views over surfaces. */                       \
    X(use_entries) X(use_heap) X(use_rw) X(use_ro) X(use_all) X(use_surface)   \
+   /* Declare-once (pvg_finalize.h): read-only textures declared first in    \
+    * their submit, declared again because they are written in the submit   \
+    * or ever were, and left out. */                                         \
+   X(use_ro_first) X(use_ro_written) X(use_skipped)                           \
    /* Render passes dropped as no-ops, merged into the one before, and why a \
     * pass did not merge (the first check that failed). */                   \
    X(pass_noop) X(pass_merged)                                                \

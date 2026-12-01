@@ -43,6 +43,7 @@ elif kk_bridge == 'pvg'
     'pvg/mtl_heap.c',
     'pvg/mtl_render_state.c',
     'pvg/mtl_sampler.c',
+    'pvg/pvg_finalize.c',
     'pvg/pvg_stats.c',
     'pvg/pvg_waits.c',
     'pvg/wire/pvg_wire.c',

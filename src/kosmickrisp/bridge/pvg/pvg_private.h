@@ -183,6 +183,11 @@ struct pvg_device {
     * PVG_KEPT_DEPTH_STENCILS those no one else holds are let go. */
    struct util_dynarray depth_stencils; /* struct pvg_depth_stencil * */
 
+   /* Declare-once at commit (pvg_finalize.h): its scratch, and a byte for
+    * each object number a render or compute segment ever wrote. */
+   struct pvg_finalize_scratch *finalize;
+   uint8_t *shader_written;
+
    /* KK_PVG_STATS=path (pvg_stats.c). */
    bool counts_on;
    char *counts_path;

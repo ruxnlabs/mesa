@@ -13,6 +13,7 @@
 #include "kosmickrisp/bridge/ns_process_info.h"
 
 #include "pvg_private.h"
+#include "pvg_finalize.h"
 
 #ifndef _WIN32
 #include "util/libsync.h"
@@ -511,6 +512,7 @@ device_destroy(struct pvg_object *object)
    util_dynarray_fini(&dev->textures);
    util_dynarray_fini(&dev->surface_views);
    pvg_stats_device_fini(dev);
+   pvg_finalize_device_fini(dev);
    free(dev->commit_written_seen);
    free(dev->commit_seen);
    free(dev->commit_list);
@@ -600,6 +602,7 @@ mtl_device_create(void)
        dev->commit_seen == NULL || dev->commit_written_seen == NULL)
       goto fail;
    pvg_stats_device_init(dev);
+   pvg_finalize_device_init(dev);
 
    /* The bridge's own memory, for the commands it sends of its own. */
    struct pvg_bo_info bo = {0};
