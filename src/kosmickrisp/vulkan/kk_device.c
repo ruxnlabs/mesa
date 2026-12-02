@@ -129,7 +129,8 @@ kk_init_sampler_heap(struct kk_device *dev, struct kk_sampler_heap *h)
    /* We optimistically size the table to fit the maximum number of samplers we
     * advertise. If this exceeds the hardware sampler limit, it is handled by
     * additional checks in `kk_sampler_heap_add_locked` */
-   VkResult result = kk_query_table_init(dev, &h->table, MSL_MAX_SAMPLERS);
+   VkResult result =
+      kk_query_table_init(dev, &h->table, MSL_MAX_SAMPLERS, 1, false);
 
    if (result != VK_SUCCESS) {
       ralloc_free(h->ht);
@@ -328,7 +329,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_mem_cache;
 
    result = kk_query_table_init(dev, &dev->occlusion_queries,
-                                KK_MAX_OCCLUSION_QUERIES);
+                                KK_OCCLUSION_PAGE_QUERIES,
+                                KK_MAX_OCCLUSION_PAGES, KK_PVG && !KK_REMOTE);
    if (result != VK_SUCCESS)
       goto fail_meta;
 
