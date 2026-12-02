@@ -8,8 +8,12 @@
 #include "pvg_platform.h"
 #include "wire/pvg_drm.h"
 
+#include "util/macros.h"
+
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -245,15 +249,22 @@ pvg_platform_submit(struct pvg_platform *p,
                     uint32_t buffer_count, bool queued, int fence_in,
                     uint64_t *stamp_out, int *fence_out)
 {
-   struct drm_pvg_resource drm_res[256];
-   struct drm_pvg_command_buffer drm_bufs[16];
-   if (resource_count > 256 || buffer_count > 16)
+   /* As many as the kernel driver says it takes (GET_PARAM, MAX_RESOURCES
+    * and MAX_BUFFERS), which the bridge asks before it fills a submit: 256
+    * and 16 on a kernel driver of before, thousands and 90 on one of now. The
+    * resource list is the kernel's own layout and goes in as it is; the
+    * command buffers are copied, at most the bridge's 128 a submit. */
+   static_assert(sizeof(struct pvg_resource) == sizeof(struct drm_pvg_resource) &&
+                    offsetof(struct pvg_resource, id) ==
+                       offsetof(struct drm_pvg_resource, id) &&
+                    offsetof(struct pvg_resource, flags) ==
+                       offsetof(struct drm_pvg_resource, flags),
+                 "a resource is the kernel driver's");
+   const struct drm_pvg_resource *drm_res =
+      (const struct drm_pvg_resource *)resources;
+   struct drm_pvg_command_buffer drm_bufs[128];
+   if (buffer_count > ARRAY_SIZE(drm_bufs))
       return -E2BIG;
-   for (uint32_t i = 0; i < resource_count; i++)
-      drm_res[i] = (struct drm_pvg_resource){
-         .id = resources[i].id,
-         .flags = resources[i].flags,
-      };
    for (uint32_t i = 0; i < buffer_count; i++)
       drm_bufs[i] = (struct drm_pvg_command_buffer){
          .handle = buffers[i].handle,
