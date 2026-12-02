@@ -449,9 +449,13 @@ mtl_new_texture_with_descriptor(mtl_heap *heap_handle,
    }
    struct kosm_ref ref = {heap->region->id, (uint32_t)(heap->offset + offset)};
    if (heap->is_surface) {
-      /* the surface's own texture, offset 0 (PROTOCOL.md 7) */
+      /* The surface's own texture covers the full IOSurface (PROTOCOL.md 7),
+       * even when DXGI/WM widened pitch so surface->width > image width. */
+      struct kk_image_layout surf_layout = *layout;
+      surf_layout.width_px = heap->surface.width;
+      surf_layout.height_px = heap->surface.height;
       ref.offset = 0;
-      return texture_new(dev, &heap->base, layout, ref, 0, 0);
+      return texture_new(dev, &heap->base, &surf_layout, ref, 0, 0);
    }
    if (layout->linear)
       return texture_new(dev, &heap->base, layout, ref, KOSM_TEXTURE_LINEAR,
