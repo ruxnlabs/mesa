@@ -260,7 +260,12 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       struct kk_cmd_buffer *cmd_buffer =
          container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
 
-      if (cmd_buffer->drawable || cmd_buffer->submitted) {
+      /* Metal's command buffers are one time use, re-record multiple
+       * submissions. Kosmodrom's helper encodes a committed stream again
+       * (bridge/remote/PROTOCOL.md 2): there it is committed as it is. */
+      const bool rerecord = cmd_buffer->submitted && !KK_REMOTE;
+
+      if (cmd_buffer->drawable || rerecord) {
          if (batch_count > 0u) {
             kk_queue_commit_batch(queue, batch, batch_count, commit_callback,
                                   dev);
@@ -272,9 +277,7 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                                 cmd_buffer->drawable);
          }
 
-         /* Metal's command buffers are one time use, re-record multiple
-          * submissions. */
-         if (cmd_buffer->submitted) {
+         if (rerecord) {
 #if KK_PVG
             uint64_t rerecording = pvg_wait_start();
 #endif

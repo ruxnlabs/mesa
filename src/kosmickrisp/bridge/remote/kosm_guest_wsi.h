@@ -1,0 +1,79 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Kosmodrom, guest side: the interface of kosm_wsi.c, as its head
+ * gives it, for the heap and queue code of this bridge. kosm_wsi.c keeps its
+ * own copy of these lines; the two are to stay the same.
+ */
+#ifndef KOSM_GUEST_WSI_H
+#define KOSM_GUEST_WSI_H 1
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "kosm_guest_kernel.h"
+#include "kosm_protocol.h"
+
+/* A surface region: one swapchain image (or an imported surface). */
+struct kosm_wsi_surface {
+   uint32_t handle;     /* GEM handle on k->fd */
+   uint32_t region;     /* Kosmodrom region id: kosm_ref.region of its texture */
+   uint32_t serial;
+   uint32_t width, height;
+   uint32_t pitch;      /* bytes a row, the kernel's */
+   uint64_t size;       /* bytes of the BO */
+   void *cpu;           /* the BO mapped, read-write, or NULL */
+   bool imported;       /* from a dma-buf: the handle may be shared */
+};
+
+/* mtl_new_heap_surface: a new surface of width x height, BGRA8. 0 or a
+ * negative errno. */
+int kosm_wsi_surface_new(struct kosm_kernel *k, uint32_t width, uint32_t height,
+                        struct kosm_wsi_surface *out);
+
+/* mtl_new_heap_from_dma_buf for a dma-buf of this device: 0 and a surface
+ * region, -ENOTSUP for a dma-buf that is no surface (*is_surface false),
+ * another negative errno otherwise. The fd stays the caller's. */
+int kosm_wsi_surface_import(struct kosm_kernel *k, int dmabuf_fd,
+                           struct kosm_wsi_surface *out, bool *is_surface);
+
+/* mtl_heap_export_dma_buf of a surface heap: a dma-buf fd the caller owns,
+ * or a negative errno. */
+int kosm_wsi_surface_export(struct kosm_kernel *k,
+                           const struct kosm_wsi_surface *s);
+
+/* The heap's destroy, after every texture over the region is destroyed
+ * (delayed DESTROY rule, PROTOCOL.md section 3): REGION_FREE (the
+ * kernel keeps the pages until the helper's free_done), unmap, GEM close. */
+void kosm_wsi_surface_free(struct kosm_kernel *k, struct kosm_wsi_surface *s);
+
+/* mtl_device_get_last_fence: a sync_file of commit_no on queue (the
+ * queue's last COMMIT), the caller owns it; -1 when nothing was committed
+ * yet (as bridge/pvg: no fence, the present needs none). */
+int kosm_wsi_last_fence(struct kosm_kernel *k, uint32_t queue,
+                       uint64_t commit_no);
+
+/* Fence-in gates waiting for a queue's next COMMIT. */
+#define KOSM_WSI_MAX_GATES 8u
+struct kosm_wsi_gates {
+   uint32_t count;
+   uint32_t slot[KOSM_WSI_MAX_GATES];
+   uint64_t value[KOSM_WSI_MAX_GATES];
+};
+
+/* mtl_device_add_fence_in: hands fd (stays the caller's) to the kernel's
+ * gate and keeps the event slot for the queue's next commit. false when the
+ * kernel has no gate (EOPNOTSUPP) or the gates are full: the caller waits on
+ * the CPU, as bridge/pvg's false means. Called under the queue's lock. */
+bool kosm_wsi_fence_in(struct kosm_kernel *k, struct kosm_wsi_gates *gates,
+                      int fd);
+
+/* Right before a queue's COMMIT is written to the ring: writes one
+ * QUEUE_WAIT_GATE record per kept gate into out (room records), empties the
+ * gates, returns the records written. Records are kosm_queue_event, arg =
+ * queue. Called under the queue's lock. */
+uint32_t kosm_wsi_gates_take(struct kosm_wsi_gates *gates, uint32_t queue,
+                            struct kosm_queue_event *out, uint32_t room);
+
+#endif /* KOSM_GUEST_WSI_H */

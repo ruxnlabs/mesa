@@ -1092,6 +1092,57 @@ kk_get_sysmem_heap_budget(struct kk_physical_device *pdev)
       &pdev->vk, available_percent, heap_size, used);
 }
 
+#if KK_PVG
+/*
+ * Where the bridge has heaps without pages (mtl_device_has_pageless_heaps:
+ * Kosmodrom's bridge/remote, not bridge/pvg): a second heap, of memory
+ * without pages, and a memory type of it that no program can map. A
+ * texture's content is the host's (mtl_new_heap_pageless), so guest pages
+ * under it would be held for nothing, and a game's textures would weigh on
+ * the guest and on the Mac at once. An image in optimal tiling that neither leaves the
+ * device nor is a window system's takes this type and no other; buffers and
+ * every other image take the other type and never this one
+ * (kk_get_image_memory_requirements).
+ *
+ * What it is told as: the textures of this heap weigh on the Mac alone,
+ * whose memory a guest cannot see. All a guest knows of the Mac is its own
+ * size, a part of the Mac's. So this heap is told as large as the heap of
+ * guest pages (kk_get_sysmem_heap_size): a program that keeps to what it is told then has no more textures on the
+ * host than it could have before there was such memory, and the Mac no more
+ * to carry. KK_PVG_TEXTURE_HEAP_MB=N says it by hand, in MiB. The budget is
+ * what is left of it: nothing of the guest's memory goes into it. Where
+ * memory of it is refused is in kk_alloc_bo_pageless.
+ */
+static uint64_t
+kk_get_texture_heap_size(struct kk_physical_device *pdev)
+{
+   if (pdev->texture_heap_B == 0) {
+      const uint64_t task_B =
+         mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle);
+      const char *by_hand = getenv("KK_PVG_TEXTURE_HEAP_MB");
+      const uint64_t mib = by_hand ? strtoull(by_hand, NULL, 10) : 0;
+      pdev->texture_heap_B =
+         mib ? MIN2(mib << 20, task_B) : kk_get_sysmem_heap_size(pdev);
+   }
+   return pdev->texture_heap_B;
+}
+
+static uint64_t
+kk_get_texture_heap_used(struct kk_physical_device *pdev)
+{
+   return mtl_device_pageless_allocated_size(pdev->mtl_dev_handle);
+}
+
+static uint64_t
+kk_get_texture_heap_budget(struct kk_physical_device *pdev)
+{
+   const uint64_t size = kk_get_texture_heap_size(pdev);
+   const uint64_t used = kk_get_texture_heap_used(pdev);
+   /* A budget is never zero. */
+   return used < size ? MAX2(size - used, 1ull << 20) : 1ull << 20;
+}
+#endif
+
 static void
 get_metal_limits(struct kk_physical_device *pdev)
 {
@@ -1329,6 +1380,26 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
       .budget = kk_get_sysmem_heap_budget,
       .used = kk_get_sysmem_heap_used,
    };
+
+#if KK_PVG
+   /* Memory without pages, see kk_get_texture_heap_size. Its type comes
+    * first: a type whose properties are a part of another's has the lower
+    * index (Vulkan's order of memory types). */
+   if (mtl_device_has_pageless_heaps(pdev->mtl_dev_handle)) {
+      uint32_t texture_heap_idx = pdev->mem_heap_count++;
+      pdev->mem_heaps[texture_heap_idx] = (struct kk_memory_heap){
+         .size = kk_get_texture_heap_size(pdev),
+         .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+         .budget = kk_get_texture_heap_budget,
+         .used = kk_get_texture_heap_used,
+      };
+      pdev->pageless_types = BITFIELD_BIT(pdev->mem_type_count);
+      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = texture_heap_idx,
+      };
+   }
+#endif
 
    pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |

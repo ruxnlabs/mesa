@@ -197,7 +197,14 @@ struct kk_graphics_state {
       /* If enabled, index of the current occlusion query in the occlusion heap.
        * There can only be one active at a time (hardware constraint).
        */
-      uint16_t index;
+      uint32_t index;
+#if KK_REMOTE
+      /* Queries begun in the render encoder `enc`: under Kosmodrom Metal
+       * kept no more than 16384 visibility results of one pass, so the pass
+       * is restarted before that. */
+      const void *enc;
+      uint32_t enc_queries;
+#endif
    } occlusion;
 
    /* Index buffer */

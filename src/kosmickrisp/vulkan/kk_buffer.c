@@ -82,7 +82,9 @@ kk_GetDeviceBufferMemoryRequirements(
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
       .size = align64(pInfo->pCreateInfo->size, alignment),
       .alignment = alignment,
-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
+      /* A buffer needs pages: never memory without them. */
+      .memoryTypeBits =
+         BITFIELD_MASK(pdev->mem_type_count) & ~pdev->pageless_types,
    };
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {

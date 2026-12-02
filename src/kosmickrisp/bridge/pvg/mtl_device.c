@@ -447,6 +447,19 @@ mtl_device_get_drm_fd(mtl_device *device)
    return dev ? pvg_platform_get_drm_fd(dev->plat) : -1;
 }
 
+/* No heaps without pages on PVG's wire: every heap is a buffer object. */
+bool
+mtl_device_has_pageless_heaps(mtl_device *device)
+{
+   return false;
+}
+
+uint64_t
+mtl_device_pageless_allocated_size(mtl_device *device)
+{
+   return 0;
+}
+
 /* Device creation */
 
 static struct pvg_device *stats_devices[8];

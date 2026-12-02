@@ -14,7 +14,11 @@
 
 #include "kosmickrisp/bridge/mtl_format.h"
 
+#include <stdio.h>
+
+#include "util/u_atomic.h"
 #include "vk_enum_defines.h"
+#include "vk_enum_to_str.h"
 #include "vk_format.h"
 #include "vk_util.h"
 
@@ -415,7 +419,20 @@ vk_format_to_mtl_pixel_format(VkFormat vkformat)
 {
    enum pipe_format format = vk_format_to_pipe_format(vkformat);
    const struct kk_va_format *supported_format = kk_get_va_format(format);
-   assert(supported_format);
+   if (unlikely(!supported_format)) {
+      /* A pipeline may name an attachment format we never said we take
+       * (CS2 through FEX's Vulkan thunk names D24_UNORM_S8_UINT, which
+       * Metal on Apple GPUs has not). Reading through the missing entry
+       * faulted in the pipeline's thread; the program's crash handler then
+       * forked a child that never ended, and the program could not quit.
+       * No Metal format: the pipeline is made without that attachment. */
+      static uint32_t told;
+      if (p_atomic_inc_return(&told) <= 8)
+         fprintf(stderr, "kk-pvg: format %s (%d) has no Metal pixel format; "
+                 "left out of the pipeline\n", vk_Format_to_str(vkformat),
+                 (int)vkformat);
+      return MTL_PIXEL_FORMAT_INVALID;
+   }
    return supported_format->mtl_pixel_format;
 }
 

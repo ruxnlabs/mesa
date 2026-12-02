@@ -53,6 +53,10 @@ int mtl_device_get_last_fence(mtl_device *dev);
  * caller's; false where the kernel driver cannot, and the caller waits.
  * Only the bridge of the Linux guest. */
 bool mtl_device_add_fence_in(mtl_device *dev, int fd);
+/* Whether mtl_new_heap_pageless makes heaps, and the bytes of those there
+ * are. Only the bridges of the Linux guest: Kosmodrom's has them, PVG's not. */
+bool mtl_device_has_pageless_heaps(mtl_device *dev);
+uint64_t mtl_device_pageless_allocated_size(mtl_device *dev);
 
 /* Timestamp query */
 uint64_t mtl_device_get_gpu_timestamp(mtl_device *dev);

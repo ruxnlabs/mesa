@@ -49,6 +49,18 @@ elif kk_bridge == 'pvg'
     'pvg/wire/pvg_wire.c',
     host_machine.system() == 'windows' ? 'pvg/pvg_platform_win.c' : 'pvg/pvg_platform_linux.c',
   )
+elif kk_bridge == 'kosm'
+  # Kosmodrom: the seam carried to the Mac helper's Metal through memory the
+  # guest shares with it (remote/PROTOCOL.md), beside PVG for the display.
+  mtl_bridge_files += files(
+    'remote/kosm_command.c',
+    'remote/kosm_compiler.c',
+    'remote/kosm_device.c',
+    'remote/kosm_guest_kernel.c',
+    'remote/kosm_pvg_hooks.c',
+    'remote/kosm_resource.c',
+    'remote/kosm_wsi.c',
+  )
 else
   mtl_bridge_files += files(
     'stubs/mtl_argument_table.c',
@@ -74,7 +86,7 @@ mtl_bridge_dependencies = [
   idep_vulkan_util
 ]
 
-if kk_bridge == 'pvg'
+if kk_bridge == 'pvg' or kk_bridge == 'kosm'
   mtl_bridge_dependencies += [idep_mesautil]
   if host_machine.system() != 'windows'
     mtl_bridge_dependencies += [dep_libdrm]

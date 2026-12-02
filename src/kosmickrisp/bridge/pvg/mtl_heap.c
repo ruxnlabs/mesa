@@ -377,6 +377,12 @@ heap_with_handle(struct pvg_device *dev, uint32_t handle)
 }
 
 mtl_heap *
+mtl_new_heap_pageless(mtl_device *device, uint64_t size)
+{
+   return NULL;
+}
+
+mtl_heap *
 mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
                           uint32_t *width, uint32_t *height)
 {

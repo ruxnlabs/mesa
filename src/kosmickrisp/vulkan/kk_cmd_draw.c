@@ -1558,12 +1558,51 @@ kk_gfx_frag_used_tex_sets_mask(const struct kk_cmd_buffer *cmd)
 }
 #endif
 
+#if KK_REMOTE
+#define KK_REMOTE_PASS_QUERIES 16000
+
+/* Metal under Kosmodrom kept only the first 16384 visibility results of a
+ * pass in the default visibility result type (a pass of 32768 queries read
+ * 0 from the 16385th on; passes of 4096 at the same places were right). The
+ * helper accumulates now, and the pass is still ended here before its
+ * 16000th query (its stores forced, as at a barrier split) and starts again
+ * at the next encoder use. Counted per flush of a query, which may count one
+ * twice: the pass ends early, never late. */
+static void
+kk_flush_occlusion_count(struct kk_cmd_buffer *cmd)
+{
+   struct kk_graphics_state *gfx = &cmd->state.gfx;
+
+   if (!(gfx->dirty & KK_DIRTY_OCCLUSION) ||
+       gfx->occlusion.mode == MTL_VISIBILITY_RESULT_MODE_DISABLED ||
+       !gfx->render_pass_descriptor || !cmd->metal.render)
+      return;
+
+   if (cmd->metal.render != gfx->occlusion.enc) {
+      gfx->occlusion.enc = cmd->metal.render;
+      gfx->occlusion.enc_queries = 0;
+   }
+   if (++gfx->occlusion.enc_queries <= KK_REMOTE_PASS_QUERIES)
+      return;
+
+   kk_apply_attachment_store_ops(cmd, true);
+   cs_end(cmd);
+   kk_cmd_buffer_dirty_all_gfx(cmd);
+   gfx->need_to_start_render_pass = true;
+   gfx->occlusion.enc = NULL;
+   gfx->occlusion.enc_queries = 0;
+}
+#endif
+
 static void
 kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
 {
    struct kk_graphics_state *gfx = &cmd->state.gfx;
    struct kk_descriptor_state *desc = &gfx->descriptors;
 
+#if KK_REMOTE
+   kk_flush_occlusion_count(cmd);
+#endif
    kk_flush_render_pass(cmd);
    kk_flush_pipeline(cmd);
 

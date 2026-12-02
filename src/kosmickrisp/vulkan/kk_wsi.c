@@ -14,6 +14,9 @@
 #include "kk_image.h"
 #include "kk_instance.h"
 #include "wsi_common.h"
+#if KK_PVG && !defined(_WIN32)
+#include "wsi_common_drm.h"
+#endif
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
@@ -28,6 +31,9 @@
 #include <dxgi1_4.h>
 #include "kosmickrisp/bridge/pvg/pvg_platform.h"
 #include "kosmickrisp/bridge/pvg/pvg_waits.h"
+#endif
+#if KK_REMOTE
+#include "util/u_atomic.h"
 #endif
 
 static PFN_vkVoidFunction
@@ -140,6 +146,24 @@ kk_wsi_format_properties(VkPhysicalDevice physicalDevice, VkFormat format,
    kk_wsi_format_properties_next(physicalDevice, format, props);
    if (format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_B8G8R8A8_SRGB)
       props->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+}
+#endif
+
+#if KK_PVG && !defined(_WIN32)
+/* Whether a DRM file of the window system's is the device the bridge draws
+ * through. The common code's own answer compares the file's PCI address with
+ * VK_EXT_pci_bus_info's, which this driver has not, so with zeros, and X11's
+ * swapchain, which asks this of the server's DRI3 device, took every window
+ * for one of another GPU: each frame copied into a buffer whose rows are
+ * padded to 256 bytes, and a dma-buf of padded rows is no surface, so the
+ * server could not take it in. */
+static bool
+kk_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
+{
+   VK_FROM_HANDLE(kk_physical_device, pdev, physicalDevice);
+   int ours = mtl_device_get_drm_fd(pdev->mtl_dev_handle);
+
+   return ours >= 0 && wsi_common_drm_devices_equal(fd, ours);
 }
 #endif
 
@@ -376,6 +400,7 @@ kk_init_wsi(struct kk_physical_device *pdev)
     * DRM_FORMAT_MOD_INVALID, which Zink in weston takes in as linear tiling,
     * which there is none of. */
    wsi->supports_modifiers = true;
+   wsi->can_present_on_device = kk_wsi_can_present_on_device;
 #else
    wsi->win32.get_d3d11_device = kk_wsi_get_d3d11_device;
    wsi->win32.create_d3d11_swapchain_tokens =
@@ -386,6 +411,21 @@ kk_init_wsi(struct kk_physical_device *pdev)
    wsi->win32.wait_end = kk_wsi_wait_end;
    wsi->win32.wait_value = kk_wsi_wait_value;
 #endif
+#endif
+#if KK_REMOTE
+   /* Whether a dma-buf takes and gives sync_files: the common code finds
+    * out once by exporting 4 KiB of memory that belongs to no image. Under
+    * Kosmodrom only a surface is a dma-buf (bridge/remote/kosm_wsi.c), so that
+    * export failed, the answer was no, and a swapchain image's dma-buf got
+    * no fence at present and gave none at acquire: Xwayland and KWin, which
+    * read the surface on the PVG path, did not wait for the helper's Metal
+    * queue, and showed CS2's frame half drawn (its FSR input over the last
+    * frame, about one picture in five). Swapchain images are surfaces, pvg
+    * BOs whose reservation takes sync_files like any dma-buf's, and the
+    * semaphore exported as SYNC_FD is the commit's BYPASS_FENCE: the answer
+    * is yes. The value is the common code's own cache of it (result - 1). */
+   p_atomic_set(&wsi->cached_sync_file_import_export_result,
+                (uint32_t)VK_SUCCESS - 1);
 #endif
 
    /* With the bridge of the Linux guest, a semaphore exported as SYNC_FD

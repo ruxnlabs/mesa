@@ -909,23 +909,29 @@ kk_descriptor_pool_set_label(struct kk_descriptor_pool *pool, const char *label)
       kk_bo_set_label(pool->bo, label);
 }
 
+/* What a set holds but its link and its range of the pool's heap. */
 static void
-kk_descriptor_set_destroy(struct kk_device *dev,
-                          struct kk_descriptor_pool *pool,
-                          struct kk_descriptor_set *set)
+kk_descriptor_set_release(struct kk_device *dev, struct kk_descriptor_set *set)
 {
-   list_del(&set->link);
 #if KK_PVG
    free(set->pvg_tex_slots);
    util_dynarray_fini(&set->pvg_unique_ids);
    util_dynarray_fini(&set->pvg_rw_unique_ids);
    simple_mtx_destroy(&set->pvg_lock);
 #endif
+   vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
+   vk_object_free(&dev->vk, NULL, set);
+}
+
+static void
+kk_descriptor_set_destroy(struct kk_device *dev,
+                          struct kk_descriptor_pool *pool,
+                          struct kk_descriptor_set *set)
+{
+   list_del(&set->link);
    if (set->size > 0)
       kk_descriptor_pool_free(pool, set->addr, set->size);
-   vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
-
-   vk_object_free(&dev->vk, NULL, set);
+   kk_descriptor_set_release(dev, set);
 }
 
 static void
@@ -1239,8 +1245,17 @@ kk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
    VK_FROM_HANDLE(kk_device, dev, device);
    VK_FROM_HANDLE(kk_descriptor_pool, pool, descriptorPool);
 
+   /* Every set goes: the heap starts empty again rather than being given
+    * back each set's range, one by one. */
    list_for_each_entry_safe(struct kk_descriptor_set, set, &pool->sets, link)
-      kk_descriptor_set_destroy(dev, pool, set);
+      kk_descriptor_set_release(dev, set);
+   list_inithead(&pool->sets);
+
+   util_vma_heap_finish(&pool->heap);
+   if (pool->bo != NULL)
+      util_vma_heap_init(&pool->heap, pool->bo->gpu, pool->bo->size_B);
+   else
+      util_vma_heap_init(&pool->heap, 0, 0);
 
    return VK_SUCCESS;
 }
