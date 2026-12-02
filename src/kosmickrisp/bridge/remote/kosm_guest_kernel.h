@@ -40,6 +40,9 @@ struct kosm_kernel {
    uint64_t *events;
    struct kosm_region_slot *regions;
    struct kosm_loopback *loop;             /* NULL unless KOSM_LOOPBACK */
+#ifdef _WIN32
+   void *win;
+#endif
 };
 
 /* Opens the device: the DRM node's BYPASS_OPEN, or the loopback. Returns 0,
@@ -71,5 +74,11 @@ int kosm_kernel_gate(struct kosm_kernel *k, int fd, uint32_t *event,
 
 /* The doorbell: only when the device page's helper_sleeping reads 1. */
 void kosm_kernel_ring_doorbell(struct kosm_kernel *k);
+
+#ifdef _WIN32
+bool kosm_kernel_get_luid(struct kosm_kernel *k, uint8_t luid[8]);
+int kosm_kernel_query_my_surfaces(struct kosm_kernel *k, void *entries,
+                                  uint32_t max_entries, uint32_t *total_out);
+#endif
 
 #endif /* KOSM_GUEST_KERNEL_H */

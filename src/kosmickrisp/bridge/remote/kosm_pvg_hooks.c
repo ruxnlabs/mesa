@@ -81,6 +81,21 @@ pvg_command_buffer_note_query_range(mtl_command_buffer *cmd_buf,
 {
 }
 
+bool
+pvg_command_buffer_copy_times(mtl_command_buffer *cmd_buf,
+                              const void *reports, uint32_t count,
+                              uint64_t dst_addr, uint64_t dst_stride,
+                              uint32_t flags)
+{
+   (void)cmd_buf;
+   (void)reports;
+   (void)count;
+   (void)dst_addr;
+   (void)dst_stride;
+   (void)flags;
+   return false;
+}
+
 /* --- wait counters (pvg_waits.h) ----------------------------------------- */
 
 bool pvg_waits_on;

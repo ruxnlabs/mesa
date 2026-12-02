@@ -76,4 +76,10 @@ bool kosm_wsi_fence_in(struct kosm_kernel *k, struct kosm_wsi_gates *gates,
 uint32_t kosm_wsi_gates_take(struct kosm_wsi_gates *gates, uint32_t queue,
                             struct kosm_queue_event *out, uint32_t room);
 
+#ifdef _WIN32
+/* Import a Windows PVG surface token as a KOSM_REGION_SURFACE. */
+int kosm_wsi_surface_import_token(struct kosm_kernel *k, uint64_t token,
+                                  struct kosm_wsi_surface *out);
+#endif
+
 #endif /* KOSM_GUEST_WSI_H */
