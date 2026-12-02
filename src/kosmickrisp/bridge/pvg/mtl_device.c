@@ -244,12 +244,10 @@ pvg_device_submit(struct pvg_device *dev,
 }
 
 int
-pvg_device_wait_at(struct pvg_device *dev, uint64_t stamp, enum pvg_wait site)
+pvg_device_wait_result_at(struct pvg_device *dev, uint64_t stamp,
+                          enum pvg_wait site)
 {
-   simple_mtx_lock(&dev->lock);
-   bool done = !dev->queued || stamp == 0 || stamp <= dev->done;
-   simple_mtx_unlock(&dev->lock);
-   if (done)
+   if (!dev->queued || stamp == 0)
       return 0;
    uint64_t start = pvg_wait_start();
 
@@ -270,6 +268,17 @@ pvg_device_wait_at(struct pvg_device *dev, uint64_t stamp, enum pvg_wait site)
       simple_mtx_unlock(&dev->lock);
    }
    return ret;
+}
+
+int
+pvg_device_wait_at(struct pvg_device *dev, uint64_t stamp, enum pvg_wait site)
+{
+   simple_mtx_lock(&dev->lock);
+   bool done = !dev->queued || stamp == 0 || stamp <= dev->done;
+   simple_mtx_unlock(&dev->lock);
+   if (done)
+      return 0;
+   return pvg_device_wait_result_at(dev, stamp, site);
 }
 
 int

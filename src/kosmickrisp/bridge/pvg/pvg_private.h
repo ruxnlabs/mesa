@@ -384,8 +384,15 @@ int pvg_device_submit(struct pvg_device *dev,
                       const struct pvg_segment *segments,
                       uint32_t segment_count, uint64_t *stamp);
 
-/* Waits until submit `stamp` is done: 0, or -EIO when the device refused
- * it. Returns at once for a number that is known done. */
+/* Waits until submit `stamp` has ended. pvg_device_wait_result_at() asks
+ * the kernel driver each time and answers 0, or -EIO when the device refused
+ * the submit: its own result, which the kernel driver gives for a number
+ * long done too. pvg_device_wait_at() answers 0 at once, with nothing asked,
+ * for a number at or below one that some wait came back for, a refused one
+ * too: for whoever only needs the host to have let go of the submit's
+ * memory. */
+int pvg_device_wait_result_at(struct pvg_device *dev, uint64_t stamp,
+                              enum pvg_wait site);
 int pvg_device_wait_at(struct pvg_device *dev, uint64_t stamp,
                        enum pvg_wait site);
 static inline int
