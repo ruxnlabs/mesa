@@ -712,6 +712,7 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
    const struct wsi_image_create_info *wsi_info =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
    image->scanout = wsi_info && wsi_info->scanout;
+   image->wsi = wsi_info != NULL;
 
 #if KK_PVG && !defined(_WIN32)
    /* An image of the LINEAR modifier, or one that goes out as a dma-buf,
@@ -923,6 +924,26 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
    }
 
    // TODO hope for the best?
+
+#if KK_PVG
+   /* Memory without pages (kk_get_texture_heap_size): an
+    * image whose every plane is a texture of the host's own content takes
+    * it, and no other; what has to have pages never does: an image that
+    * leaves the device or came into it, a window system's, a surface, one
+    * over a buffer. */
+   if (pdev->pageless_types) {
+      bool texture = image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
+                     image->vk.external_handle_types == 0 &&
+                     !image->scanout && !image->wsi &&
+                     !(image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT);
+      for (unsigned plane = 0; plane < image->plane_count; plane++)
+         texture &= !image->planes[plane].layout.linear;
+      if (texture)
+         memory_types = pdev->pageless_types;
+      else
+         memory_types &= ~pdev->pageless_types;
+   }
+#endif
 
    uint64_t size_B = 0;
    uint32_t align_B = 0;

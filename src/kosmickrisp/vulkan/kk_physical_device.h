@@ -77,6 +77,12 @@ struct kk_physical_device {
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
 
+   /* The memory types without pages, for textures alone, as a mask: none
+    * unless the bridge has heaps without pages (kk_physical_device.c,
+    * kk_get_texture_heap_size). */
+   uint32_t pageless_types;
+   uint64_t texture_heap_B;
+
    // Emulated binary sync type
    struct vk_sync_binary_type sync_binary_type;
    const struct vk_sync_type *sync_types[4];

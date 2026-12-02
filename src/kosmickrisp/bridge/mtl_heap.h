@@ -33,6 +33,12 @@ mtl_heap *mtl_new_heap_surface(mtl_device *device, uint32_t width,
 mtl_heap *mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
                                     uint32_t *width, uint32_t *height);
 
+/* A heap without pages, for textures alone, whose content is the host's:
+ * no buffer can be made in it but the one of all its size, which has no
+ * address and no contents, and it does not leave as a dma-buf. NULL unless
+ * mtl_device_has_pageless_heaps. Only the bridges of the Linux guest. */
+mtl_heap *mtl_new_heap_pageless(mtl_device *device, uint64_t size);
+
 /* Surface imported by 64-bit token from ruxnwddm on Windows; NULL elsewhere. */
 mtl_heap *mtl_new_heap_from_surface_token(mtl_device *device, uint64_t token,
                                           uint32_t *width, uint32_t *height,

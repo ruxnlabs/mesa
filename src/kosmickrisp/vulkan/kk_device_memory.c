@@ -74,7 +74,7 @@ kk_GetMemoryMetalHandlePropertiesEXT(
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
    pMemoryMetalHandleProperties->memoryTypeBits =
-      BITFIELD_MASK(pdev->mem_type_count);
+      BITFIELD_MASK(pdev->mem_type_count) & ~pdev->pageless_types;
 
    return VK_SUCCESS;
 }
@@ -97,7 +97,7 @@ kk_GetMemoryHostPointerPropertiesEXT(
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
    pMemoryHostPointerProperties->memoryTypeBits =
-      BITFIELD_MASK(pdev->mem_type_count);
+      BITFIELD_MASK(pdev->mem_type_count) & ~pdev->pageless_types;
 
    return VK_SUCCESS;
 }
@@ -335,6 +335,14 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       mem->bo->gpu = mtl_buffer_get_gpu_address(mem->bo->map);
       mem->bo->cpu = mtl_get_contents(mem->bo->map);
    } else {
+#if KK_PVG
+      /* Of the type without pages: a size for textures to be made in. */
+      if (kk_device_physical(dev)->pageless_types &
+          BITFIELD_BIT(pAllocateInfo->memoryTypeIndex))
+         result = kk_alloc_bo_pageless(dev, &dev->vk.base, aligned_size,
+                                       &mem->bo);
+      else
+#endif
       result =
          kk_alloc_bo(dev, &dev->vk.base, aligned_size, alignment, &mem->bo);
       if (result != VK_SUCCESS)
@@ -381,6 +389,14 @@ kk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
       *ppData = NULL;
       return VK_SUCCESS;
    }
+
+#if KK_PVG
+   /* Memory without pages is of a type that is not host-visible. */
+   if (kk_device_physical(dev)->pageless_types &
+       BITFIELD_BIT(mem->vk.memory_type_index))
+      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                       "memory of a type that cannot be mapped");
+#endif
 
    const VkDeviceSize offset = pMemoryMapInfo->offset;
    const VkDeviceSize size = vk_device_memory_range(
@@ -547,9 +563,10 @@ kk_GetMemoryFdPropertiesKHR(VkDevice device,
    default:
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
-   /* The one memory type is host-visible device memory, as every buffer
-    * object of the kernel driver is. */
-   pMemoryFdProperties->memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count);
+   /* The memory type with pages is host-visible device memory, as every
+    * buffer object of the kernel driver is. */
+   pMemoryFdProperties->memoryTypeBits =
+      BITFIELD_MASK(pdev->mem_type_count) & ~pdev->pageless_types;
    return VK_SUCCESS;
 }
 #endif
