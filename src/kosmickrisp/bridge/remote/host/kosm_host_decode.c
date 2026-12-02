@@ -1,0 +1,2571 @@
+/*
+ * Copyright 2026 the Guesthouse authors
+ * SPDX-License-Identifier: MIT
+ *
+ * libkosm_host: records -> this tree's bridge/ *.m calls (PROTOCOL.md
+ * sections 2, 3, 6, 8, 12). The ring thread decodes context ring records
+ * (objects, lifetime, queue work) here; each queue's encode thread decodes
+ * the streams a COMMIT names.
+ *
+ * Every record is copied out of guest memory once (the caller for ring
+ * records, kh_stream_next() for stream records) and only the copy is
+ * checked and used. Checks: op and length; ids in range, present and of the
+ * right kind; refs inside a known region of the context; counts against the
+ * record's length; enums and sizes against what Metal takes; zero rule for
+ * pads and undefined arg bits (1.2). Any failure refuses the context.
+ */
+#include "kosm_host_priv.h"
+#include "kosm_host_pipeline.h"
+#include "kosm_host_surface.h"
+
+#include <mach/mach_time.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kk_image_layout.h"
+#include "mtl_argument_table.h"
+#include "mtl_bridge.h"
+#include "mtl_buffer.h"
+#include "mtl_command_buffer.h"
+#include "mtl_command_queue.h"
+#include "mtl_compiler.h"
+#include "mtl_device.h"
+#include "mtl_encoder.h"
+#include "mtl_render_state.h"
+#include "mtl_residency_set.h"
+#include "mtl_sampler.h"
+#include "mtl_sync.h"
+#include "mtl_texture.h"
+
+#define MAX_TEX_DIM   16384u
+#define MAX_TEX_DEPTH 2048u
+#define MAX_LAYERS    2048u
+#define MAX_BLOB      (256u << 20)
+/* texel buffers: Vulkan's maxTexelBufferElements in
+ * kk_physical_device.c, and the offset alignment it tells */
+#define KH_MAX_TEXEL_BUFFER   (16384u * 16384u)
+#define KH_TEXEL_BUFFER_ALIGN 16u
+#define KH_USAGE_ATOMIC       0x20u /* MTLTextureUsageShaderAtomic */
+
+/* ------------------------------------------------------------------------
+ * Tables
+ * ------------------------------------------------------------------------ */
+
+struct kh_obj *
+kh_obj_get(struct kh_ctx *c, uint32_t id, uint32_t kind)
+{
+   if (id == 0 || id > KOSM_ID_MAX)
+      return NULL;
+   _Atomic(struct kh_obj *) *page = c->pages[id >> KH_PAGE_BITS];
+   if (!page)
+      return NULL;
+   struct kh_obj *o =
+      atomic_load_explicit(&page[id & ((1u << KH_PAGE_BITS) - 1)],
+                           memory_order_acquire);
+   if (!o || (kind != KH_NONE && o->kind != kind))
+      return NULL;
+   return o;
+}
+
+/* ring thread only */
+static bool
+obj_put(struct kh_ctx *c, uint32_t id, struct kh_obj *o)
+{
+   uint32_t p = id >> KH_PAGE_BITS;
+   if (!c->pages[p]) {
+      c->pages[p] = calloc(1u << KH_PAGE_BITS, sizeof(*c->pages[p]));
+      if (!c->pages[p])
+         return false;
+   }
+   atomic_store_explicit(&c->pages[p][id & ((1u << KH_PAGE_BITS) - 1)], o,
+                         memory_order_release);
+   return true;
+}
+
+struct kh_region *
+kh_region_get(struct kh_ctx *c, uint32_t id)
+{
+   if (id == 0 || id >= c->regions_count)
+      return NULL;
+   return atomic_load_explicit(&c->regions[id], memory_order_acquire);
+}
+
+/* A ref of size bytes inside a GUEST/WINDOW region: the region, or NULL. */
+static struct kh_region *
+ref_check(struct kh_ctx *c, struct kosm_ref ref, uint64_t size)
+{
+   struct kh_region *r = kh_region_get(c, ref.region);
+   if (!r || !r->buffer)
+      return NULL;
+   if ((uint64_t)ref.offset > r->size || size > r->size - ref.offset)
+      return NULL;
+   return r;
+}
+
+static bool
+zero(const void *p, size_t n)
+{
+   const uint8_t *b = p;
+   for (size_t i = 0; i < n; i++)
+      if (b[i])
+         return false;
+   return true;
+}
+
+static bool
+samples_ok(uint32_t s)
+{
+   return s == 1 || s == 2 || s == 4 || s == 8;
+}
+
+/* What Metal takes, checked before anything reaches it (resolve
+ * case restarted the Mac's GPU). */
+
+/* sample counts the device page offers (kh_x_fill_caps) */
+static bool
+samples_offered(struct kh_ctx *c, uint32_t s)
+{
+   return s == 1 ||
+          (samples_ok(s) && ((c->host->dp->caps.sample_counts >> s) & 1));
+}
+
+/* Metal asserts (the helper would abort) on atomic usage with any other
+ * format: R32Uint, R32Sint, and RG32Uint for 64-bit atomics */
+static bool
+atomic_format(uint32_t mtl_format)
+{
+   return mtl_format == 53 || mtl_format == 54 || mtl_format == 103;
+}
+
+static bool
+ms_type(uint32_t type)
+{
+   return type == MTL_TEXTURE_TYPE_2D_MULTISAMPLE ||
+          type == MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE;
+}
+
+/* 1D, 2D and cube sides: 32768 from Apple10 on (the M5), else 16384 */
+static uint32_t
+max_dim(struct kh_ctx *c)
+{
+   return c->host->dp->caps.apple_family >= 10 ? 32768u : MAX_TEX_DIM;
+}
+
+static uint32_t
+minify(uint32_t v, uint32_t level)
+{
+   v = level < 32 ? v >> level : 0;
+   return v ? v : 1;
+}
+
+/* BC formats: 4x4 blocks of 8 (BC1, BC4) or 16 bytes; 0 for others */
+static uint32_t
+bc_block_bytes(uint32_t mtl_format)
+{
+   if (mtl_format < 130 || mtl_format > 153)
+      return 0;
+   const struct kh_format *f = kh_format(mtl_format);
+   if (!f || f->bytes)
+      return 0;
+   return mtl_format <= 131 || mtl_format == 140 || mtl_format == 141 ? 8 : 16;
+}
+
+static uint32_t
+tex_slices(const struct kh_obj *t)
+{
+   uint32_t n = t->type == MTL_TEXTURE_TYPE_3D ? t->depth : t->layers;
+   if (t->type == MTL_TEXTURE_TYPE_CUBE || t->type == MTL_TEXTURE_TYPE_CUBE_ARRAY)
+      n *= 6;
+   return n;
+}
+
+void
+kh_obj_release(struct kh_obj *o)
+{
+   if (!o)
+      return;
+   if (o->listener_ctx)
+      kh_x_unlisten(o->listener_ctx);
+   if (o->pl)
+      kosm_host_pipeline_release(o->pl);
+   if (o->resident && o->ctx) {
+      mtl_residency_set_remove_allocation(o->ctx->residency, o->mtl);
+      o->ctx->residency_dirty = true;
+   }
+   if (o->mtl)
+      mtl_release(o->mtl);
+   if (o->surface_region)
+      kh_region_release(o->ctx, o->surface_region);
+   free(o);
+}
+
+void
+kh_region_release(struct kh_ctx *c, struct kh_region *r)
+{
+   if (!r || --r->refs)
+      return;
+   if (r->surface)
+      kosm_host_surface_close(r->surface);
+   if (r->buffer) {
+      if (c->residency)
+         mtl_residency_set_remove_allocation(c->residency, r->buffer);
+      c->residency_dirty = true;
+      mtl_release(r->buffer);
+   }
+   if (r->ptr && c->host->cfg.unmap)
+      c->host->cfg.unmap(c->host->cfg.user, c->index, r->id, r->ptr, r->size);
+   free(r);
+}
+
+/* Bury an object or region until every commit handed so far completed. */
+void
+kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
+        uint32_t free_seq)
+{
+   struct kh_grave *g = calloc(1, sizeof(*g));
+   if (!g) {
+      /* cannot defer: leak rather than free under the GPU */
+      kh_log(c->host, KOSM_HOST_LOG_ERROR, "ctx %u: out of memory", c->index);
+      return;
+   }
+   for (uint32_t q = 0; q < c->queues; q++)
+      g->after[q] = c->q[q].handed;
+   g->obj = o;
+   g->region = r;
+   g->free_seq = free_seq;
+   pthread_mutex_lock(&c->compl_lock);
+   /* append: region frees are answered in free_seq order */
+   struct kh_grave **p = &c->graves;
+   while (*p)
+      p = &(*p)->next;
+   *p = g;
+   pthread_mutex_unlock(&c->compl_lock);
+}
+
+/* ring thread: release what no commit uses any more */
+void
+kh_reap(struct kh_ctx *c)
+{
+   struct kh_grave *ready = NULL, **tail = &ready;
+   pthread_mutex_lock(&c->compl_lock);
+   struct kh_grave **p = &c->graves;
+   bool blocked_free = false;
+   while (*p) {
+      struct kh_grave *g = *p;
+      bool done = true;
+      for (uint32_t q = 0; q < c->queues; q++)
+         if (c->q[q].done_upto < g->after[q])
+            done = false;
+      /* region frees stay in order behind an earlier one still in use */
+      if (g->region && blocked_free)
+         done = false;
+      if (!done) {
+         if (g->region)
+            blocked_free = true;
+         p = &g->next;
+         continue;
+      }
+      *p = g->next;
+      g->next = NULL;
+      *tail = g;
+      tail = &g->next;
+   }
+   pthread_mutex_unlock(&c->compl_lock);
+
+   bool freed = false;
+   while (ready) {
+      struct kh_grave *g = ready;
+      ready = g->next;
+      kh_obj_release(g->obj);
+      if (g->region) {
+         kh_region_release(c, g->region);
+         if (g->free_seq > c->pending_free_seq)
+            c->pending_free_seq = g->free_seq;
+         freed = true;
+      }
+      free(g);
+   }
+   if (freed) {
+      atomic_store_explicit((_Atomic uint64_t *)&c->kctx->free_done,
+                            c->pending_free_seq, memory_order_release);
+      kh_maybe_irq(c, KOSM_WAIT_CLOSE);
+   }
+}
+
+/* ------------------------------------------------------------------------
+ * Value slots
+ * ------------------------------------------------------------------------ */
+
+static void
+value_write(struct kh_ctx *c, uint32_t id, uint32_t serial, uint64_t value,
+            uint32_t status)
+{
+   /* id < values_count was checked by the caller */
+   struct kosm_value_slot *s =
+      (struct kosm_value_slot *)(c->block + c->values_offset) + id;
+   s->value = value;
+   s->status = status;
+   atomic_store_explicit((_Atomic uint32_t *)&s->serial, serial,
+                         memory_order_release);
+   kh_values_bumped(c);
+}
+
+/* ------------------------------------------------------------------------
+ * Regions (kernel ring)
+ * ------------------------------------------------------------------------ */
+
+void
+kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
+{
+   struct kosm_host *h = c->host;
+   uint32_t id = rn->region;
+   if (id == 0 || id >= c->regions_count) {
+      kh_log(h, KOSM_HOST_LOG_ERROR, "ctx %u: region id %u out of range",
+             c->index, id);
+      return;
+   }
+   struct kosm_region_slot *slot =
+      (struct kosm_region_slot *)(c->block + c->regions_offset) + id;
+   uint32_t status = KOSM_ERR_NONE;
+   struct kh_region *r = NULL;
+
+   if (kh_region_get(c, id)) {
+      status = KOSM_ERR_REGION; /* still live: the kernel broke its rule */
+      goto answer;
+   }
+   if (rn->pad || rn->size == 0 || rn->size % KOSM_HOST_PAGE ||
+       rn->size > h->dp->caps.max_region_size ||
+       (rn->kind != KOSM_REGION_GUEST && rn->kind != KOSM_REGION_WINDOW &&
+        rn->kind != KOSM_REGION_SURFACE) ||
+       (rn->flags & ~(KOSM_REGION_WRITE_COMBINED | KOSM_REGION_STREAMS |
+                      KOSM_REGION_IMPORTED))) {
+      status = KOSM_ERR_RANGE;
+      goto answer;
+   }
+   r = calloc(1, sizeof(*r));
+   if (!r) {
+      status = KOSM_ERR_NO_MEMORY;
+      goto answer;
+   }
+   r->id = id;
+   r->serial = rn->serial;
+   r->kind = rn->kind;
+   r->flags = rn->flags;
+   r->size = rn->size;
+   r->refs = 1;
+   if (rn->kind == KOSM_REGION_SURFACE) {
+      /* the mapper's IOSurface by mapping id (module checks the
+       * record against it); no buffer, no GPU address */
+      char why[160] = "";
+      if (!h->cfg.retain_surface ||
+          !(r->surface = kosm_host_surface_open(rn, h->cfg.retain_surface,
+                                               h->cfg.user, why, sizeof(why)))) {
+         kh_log(h, KOSM_HOST_LOG_WARN, "ctx %u: surface region %u refused: %s",
+                c->index, id, h->cfg.retain_surface ? why : "no mapper");
+         status = KOSM_ERR_REGION;
+         goto answer;
+      }
+      atomic_store_explicit(&c->regions[id], r, memory_order_release);
+      goto answer;
+   }
+   r->ptr = h->cfg.map(h->cfg.user, c->index, id, rn->kind,
+                       kosm_u64_get(rn->where), rn->size);
+   if (!r->ptr || ((uintptr_t)r->ptr & (KOSM_HOST_PAGE - 1))) {
+      status = KOSM_ERR_REGION;
+      goto answer;
+   }
+   r->buffer = kh_x_buffer_nocopy(h->device, r->ptr, r->size,
+                                  rn->flags & KOSM_REGION_WRITE_COMBINED);
+   if (!r->buffer) {
+      status = KOSM_ERR_NO_MEMORY;
+      goto answer;
+   }
+   r->gpu = mtl_buffer_get_gpu_address(r->buffer);
+   mtl_residency_set_add_allocation(c->residency, r->buffer);
+   c->residency_dirty = true;
+   atomic_store_explicit(&c->regions[id], r, memory_order_release);
+
+answer:
+   if (status != KOSM_ERR_NONE && r) {
+      if (r->surface)
+         kosm_host_surface_close(r->surface);
+      if (r->buffer)
+         mtl_release(r->buffer);
+      if (r->ptr && h->cfg.unmap)
+         h->cfg.unmap(h->cfg.user, c->index, id, r->ptr, r->size);
+      free(r);
+      r = NULL;
+   }
+   slot->gpu_base = r ? r->gpu : 0;
+   slot->size = rn->size;
+   slot->status = status;
+   atomic_store_explicit((_Atomic uint32_t *)&slot->serial, rn->serial,
+                         memory_order_release);
+   kh_values_bumped(c);
+}
+
+void
+kh_region_free(struct kh_ctx *c, const struct kosm_k_region_free *rf)
+{
+   struct kh_region *r = kh_region_get(c, rf->region);
+   if (r && r->serial != rf->serial)
+      r = NULL;
+   if (r)
+      atomic_store_explicit(&c->regions[rf->region], NULL,
+                            memory_order_release);
+   if (rf->free_seq > c->announced_free_seq)
+      c->announced_free_seq = rf->free_seq;
+   /* answered in order through the graves, even for an unknown region */
+   kh_bury(c, NULL, r, rf->free_seq);
+}
+
+/* ------------------------------------------------------------------------
+ * Context ring records
+ * ------------------------------------------------------------------------ */
+
+static uint32_t
+new_obj(struct kh_ctx *c, uint32_t id, uint32_t kind, struct kh_obj **out)
+{
+   if (id == 0 || id > KOSM_ID_MAX) {
+      kh_why(c, "id %u is 0 or above %u", id, KOSM_ID_MAX);
+      return KOSM_ERR_ID;
+   }
+   if (kh_obj_get(c, id, KH_NONE)) {
+      kh_why(c, "id %u is still live", id);
+      return KOSM_ERR_ID; /* the guest must DESTROY first */
+   }
+   struct kh_obj *o = calloc(1, sizeof(*o));
+   if (!o)
+      return KOSM_ERR_NO_MEMORY;
+   o->kind = kind;
+   o->id = id;
+   o->ctx = c;
+   *out = o;
+   return KOSM_ERR_NONE;
+}
+
+static uint32_t
+publish(struct kh_ctx *c, struct kh_obj *o)
+{
+   if (!obj_put(c, o->id, o)) {
+      kh_obj_release(o);
+      return KOSM_ERR_NO_MEMORY;
+   }
+   return KOSM_ERR_NONE;
+}
+
+/* the check that failed, for the refusal or failed-view line */
+void
+kh_why(struct kh_ctx *c, const char *fmt, ...)
+{
+   va_list ap;
+   va_start(ap, fmt);
+   vsnprintf(c->why, sizeof(c->why), fmt, ap);
+   va_end(ap);
+}
+
+/* a check of create_texture: names itself when it fails */
+#define CHECK(cond, err)                                                     \
+   do {                                                                      \
+      if (cond) {                                                            \
+         kh_why(c, "%s", #cond);                                             \
+         return (err);                                                       \
+      }                                                                      \
+   } while (0)
+
+static uint32_t
+create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
+{
+   struct kosm_host *h = c->host;
+   CHECK(t->id >= c->values_count, KOSM_ERR_ID);
+   CHECK(t->pad, KOSM_ERR_OP);
+   const struct kh_format *f = kh_format(t->pixel_format);
+   const uint32_t md = max_dim(c);
+   /* a texel buffer view: kk_buffer_view.c makes it linear over
+    * the buffer's memory, width = elements up to maxTexelBufferElements,
+    * not bound by the 2D size rule */
+   const bool tb = t->type == MTL_TEXTURE_TYPE_TEXTURE_BUFFER;
+   if (!f) {
+      kh_why(c, "pixel format %u has no entry in the helper's table",
+             t->pixel_format);
+      return KOSM_ERR_RANGE;
+   }
+   CHECK(t->type > MTL_TEXTURE_TYPE_TEXTURE_BUFFER, KOSM_ERR_RANGE);
+   CHECK(t->width == 0, KOSM_ERR_RANGE);
+   if (t->width > (tb ? KH_MAX_TEXEL_BUFFER : md)) {
+      kh_why(c, "width %u > %u", t->width, tb ? KH_MAX_TEXEL_BUFFER : md);
+      return KOSM_ERR_RANGE;
+   }
+   CHECK(t->height == 0, KOSM_ERR_RANGE);
+   if (t->height > md) {
+      kh_why(c, "height %u > %u", t->height, md);
+      return KOSM_ERR_RANGE;
+   }
+   CHECK(t->depth == 0 || t->depth > MAX_TEX_DEPTH, KOSM_ERR_RANGE);
+   CHECK(t->layers == 0 || t->layers > MAX_LAYERS, KOSM_ERR_RANGE);
+   CHECK(t->levels == 0 || t->levels > 16, KOSM_ERR_RANGE);
+   if (!samples_offered(c, t->samples)) {
+      kh_why(c, "samples %u not in the caps' sample counts 0x%x", t->samples,
+             h->dp->caps.sample_counts);
+      return KOSM_ERR_RANGE;
+   }
+   CHECK(t->flags & ~(KOSM_TEXTURE_LINEAR | KOSM_TEXTURE_OPTIMIZED), KOSM_ERR_RANGE);
+   CHECK(t->usage & ~0x37u, KOSM_ERR_RANGE);
+   CHECK((t->usage & KH_USAGE_ATOMIC) && !atomic_format(t->pixel_format),
+         KOSM_ERR_RANGE);
+   {
+      /* Metal's texture rules: multisampled only as 2D (array)
+       * textures of one level, uncompressed, private; the type's own
+       * dimensions; levels down to 1x1 */
+      const bool ms = ms_type(t->type);
+      const bool is3d = t->type == MTL_TEXTURE_TYPE_3D;
+      uint32_t big = t->width > t->height ? t->width : t->height;
+      if (is3d && t->depth > big)
+         big = t->depth;
+      const uint32_t max_levels = 32u - (uint32_t)__builtin_clz(big);
+      CHECK((t->samples > 1) != ms, KOSM_ERR_RANGE);
+      CHECK(ms && (t->levels != 1 || bc_block_bytes(t->pixel_format) ||
+                   t->memory.region != KOSM_REGION_PRIVATE), KOSM_ERR_RANGE);
+      CHECK((t->type == MTL_TEXTURE_TYPE_1D || t->type == MTL_TEXTURE_TYPE_2D ||
+             t->type == MTL_TEXTURE_TYPE_2D_MULTISAMPLE || is3d) &&
+            t->layers != 1, KOSM_ERR_RANGE);
+      CHECK((t->type == MTL_TEXTURE_TYPE_1D ||
+             t->type == MTL_TEXTURE_TYPE_1D_ARRAY) && t->height != 1,
+            KOSM_ERR_RANGE);
+      CHECK(is3d ? (t->width > MAX_TEX_DEPTH || t->height > MAX_TEX_DEPTH)
+                 : t->depth != 1, KOSM_ERR_RANGE);
+      CHECK((t->type == MTL_TEXTURE_TYPE_CUBE ||
+             t->type == MTL_TEXTURE_TYPE_CUBE_ARRAY) && t->width != t->height,
+            KOSM_ERR_RANGE);
+      if (t->levels > max_levels) {
+         kh_why(c, "levels %u > %u for the size", t->levels, max_levels);
+         return KOSM_ERR_RANGE;
+      }
+   }
+
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, t->id, KH_TEXTURE, &o);
+   if (err)
+      return err;
+   o->width = t->width;
+   o->height = t->height;
+   o->depth = t->depth;
+   o->layers = t->layers;
+   o->format = t->pixel_format;
+   o->type = t->type;
+   o->levels = t->levels;
+   o->samples = t->samples;
+
+   struct kh_region *sr = t->memory.region != KOSM_REGION_PRIVATE
+                             ? kh_region_get(c, t->memory.region) : NULL;
+   if (sr && sr->surface) {
+      if (t->memory.offset || t->linear_stride ||
+          (t->flags & KOSM_TEXTURE_LINEAR)) {
+         kh_why(c, "surface texture with offset, stride or LINEAR");
+         free(o);
+         return KOSM_ERR_RANGE;
+      }
+      char why[160] = "";
+      struct kosm_create_texture rec = *t;
+      o->mtl = kosm_host_surface_texture(sr->surface, h->device, &rec, why,
+                                        sizeof(why));
+      if (!o->mtl) {
+         kh_log(h, KOSM_HOST_LOG_WARN, "ctx %u: surface texture %u: %s",
+                c->index, t->id, why);
+         kh_why(c, "surface texture: %s", why);
+         free(o);
+         return KOSM_ERR_RANGE;
+      }
+      sr->refs++;
+      o->surface_region = sr;
+      o->resident = 1;
+      mtl_residency_set_add_allocation(c->residency, o->mtl);
+      c->residency_dirty = true;
+   } else if (tb) {
+      /* one row of width texels at a 16-byte offset (KosmicKrisp's
+       * minTexelBufferOffsetAlignment, KK_MIN_TEXEL_BUFFER_ALIGNMENT, and
+       * Metal's minimumTextureBufferAlignmentForPixelFormat on the M5);
+       * the stride is the view's byte range (kk_buffer_view.c), at least
+       * the row */
+      if (t->flags != KOSM_TEXTURE_LINEAR || f->bytes == 0 || t->levels != 1 ||
+          t->samples != 1 || t->height != 1 || t->depth != 1 || t->layers != 1 ||
+          t->memory.offset % KH_TEXEL_BUFFER_ALIGN ||
+          t->linear_stride < (uint64_t)t->width * f->bytes) {
+         kh_why(c, "texel buffer: not LINEAR, 1 level, 1 sample, one row, "
+                "offset %% %u, stride >= width x %u", KH_TEXEL_BUFFER_ALIGN,
+                f->bytes);
+         free(o);
+         return KOSM_ERR_RANGE;
+      }
+      struct kh_region *r = ref_check(c, t->memory, t->linear_stride);
+      if (!r) {
+         kh_why(c, "texel buffer: %u bytes at region %u + %u not in a live region",
+                t->linear_stride, t->memory.region, t->memory.offset);
+         free(o);
+         return KOSM_ERR_REGION;
+      }
+      o->from_region = 1;
+      o->mtl = kh_x_texture(h->device, r->buffer, t->memory.offset,
+                            t->linear_stride, t);
+   } else if (t->memory.region == KOSM_REGION_PRIVATE) {
+      if (t->memory.offset || (t->flags & KOSM_TEXTURE_LINEAR) ||
+          t->linear_stride) {
+         kh_why(c, "private texture with offset, stride or LINEAR");
+         free(o);
+         return KOSM_ERR_RANGE;
+      }
+      o->mtl = kh_x_texture(h->device, NULL, 0, 0, t);
+      if (o->mtl) {
+         o->resident = 1;
+         mtl_residency_set_add_allocation(c->residency, o->mtl);
+         c->residency_dirty = true;
+      }
+   } else {
+      /* linear over a region: one level, one sample, 2D, uncompressed */
+      uint8_t align_log2 = h->dp->caps.linear_align_log2[t->pixel_format];
+      if (!(t->flags & KOSM_TEXTURE_LINEAR) || f->bytes == 0 ||
+          align_log2 == 0xff || t->levels != 1 || t->samples != 1 ||
+          t->depth != 1 ||
+          (t->type != MTL_TEXTURE_TYPE_2D && t->type != MTL_TEXTURE_TYPE_1D &&
+           !(t->type == MTL_TEXTURE_TYPE_2D_ARRAY)) ||
+          (t->type != MTL_TEXTURE_TYPE_2D_ARRAY && t->layers != 1)) {
+         kh_why(c, "linear texture: not LINEAR, block compressed, no linear "
+                "alignment, levels, samples, depth or type");
+         free(o);
+         return KOSM_ERR_RANGE;
+      }
+      uint64_t align = 1ull << align_log2;
+      uint64_t row = (uint64_t)t->width * f->bytes;
+      if (t->linear_stride < row || t->linear_stride % align ||
+          t->memory.offset % align) {
+         kh_why(c, "linear texture: stride < %llu or stride/offset %% %llu",
+                (unsigned long long)row, (unsigned long long)align);
+         free(o);
+         return KOSM_ERR_RANGE;
+      }
+      uint64_t bytes = (uint64_t)t->linear_stride * t->height * t->layers;
+      struct kh_region *r = ref_check(c, t->memory, bytes);
+      if (!r) {
+         kh_why(c, "linear texture: %llu bytes at region %u + %u not in a live region",
+                (unsigned long long)bytes, t->memory.region, t->memory.offset);
+         free(o);
+         return KOSM_ERR_REGION;
+      }
+      o->from_region = 1;
+      o->mtl = kh_x_texture(h->device, r->buffer, t->memory.offset,
+                            t->linear_stride, t);
+   }
+   uint64_t value = o->mtl ? mtl_texture_get_gpu_resource_id(o->mtl) : 0;
+   uint32_t status = o->mtl ? KOSM_ERR_NONE : KOSM_ERR_NO_MEMORY;
+   err = publish(c, o);
+   value_write(c, t->id, t->serial, value, err ? err : status);
+   return err;
+}
+
+/* Metal's texture type for a view (mtl_texture.m, mtl_texture_view_type) */
+static uint32_t
+view_mtl_type(uint32_t view_type, uint32_t samples)
+{
+   static const uint8_t t[7] = {
+      MTL_TEXTURE_TYPE_1D, MTL_TEXTURE_TYPE_2D, MTL_TEXTURE_TYPE_3D,
+      MTL_TEXTURE_TYPE_CUBE, MTL_TEXTURE_TYPE_1D_ARRAY,
+      MTL_TEXTURE_TYPE_2D_ARRAY, MTL_TEXTURE_TYPE_CUBE_ARRAY};
+   uint32_t m = t[view_type];
+   if (samples > 1 && m == MTL_TEXTURE_TYPE_2D)
+      m = MTL_TEXTURE_TYPE_2D_MULTISAMPLE;
+   if (samples > 1 && m == MTL_TEXTURE_TYPE_2D_ARRAY)
+      m = MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE;
+   return m;
+}
+
+/* The view types Metal makes of a texture's type (newTextureViewWithDescriptor
+ * asserts, and so aborts the helper, on any other: probed on the M5) */
+static bool
+view_type_ok(uint32_t parent, uint32_t view)
+{
+#define B(x) (1u << MTL_TEXTURE_TYPE_##x)
+   uint32_t ok;
+   switch (parent) {
+   case MTL_TEXTURE_TYPE_1D:
+   case MTL_TEXTURE_TYPE_1D_ARRAY: ok = B(1D) | B(1D_ARRAY); break;
+   case MTL_TEXTURE_TYPE_2D: ok = B(2D) | B(2D_ARRAY); break;
+   case MTL_TEXTURE_TYPE_2D_ARRAY:
+   case MTL_TEXTURE_TYPE_CUBE:
+   case MTL_TEXTURE_TYPE_CUBE_ARRAY:
+      ok = B(2D) | B(2D_ARRAY) | B(CUBE) | B(CUBE_ARRAY);
+      break;
+   case MTL_TEXTURE_TYPE_2D_MULTISAMPLE:
+   case MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE:
+      ok = B(2D_MULTISAMPLE) | B(2D_ARRAY_MULTISAMPLE);
+      break;
+   case MTL_TEXTURE_TYPE_3D: ok = B(3D); break;
+   default: ok = 0; break;
+   }
+   return view < 32 && (ok >> view) & 1;
+#undef B
+}
+
+/* Why a view cannot be made (KOSM_ERR_RANGE), or 0. *planes: a 2D or
+ * 2D-array view of a 3D texture, made as its depth planes. */
+static uint32_t
+view_check(struct kh_ctx *c, const struct kh_obj *p, const struct kosm_create_view *v, bool *planes)
+{
+   *planes = false;
+   CHECK(!kh_format(v->pixel_format), KOSM_ERR_RANGE);
+   CHECK(v->view_type > 6 /* CUBE_ARRAY */, KOSM_ERR_RANGE);
+   CHECK(v->samples != p->samples, KOSM_ERR_RANGE);
+   CHECK(v->num_levels == 0 || (uint32_t)v->base_level + v->num_levels > p->levels,
+         KOSM_ERR_RANGE);
+   CHECK(v->num_layers == 0, KOSM_ERR_RANGE);
+   CHECK(v->swizzle[0] > 5 || v->swizzle[1] > 5 || v->swizzle[2] > 5 ||
+         v->swizzle[3] > 5, KOSM_ERR_RANGE);
+   CHECK(!p->mtl, KOSM_ERR_RANGE);
+   const uint32_t vt = view_mtl_type(v->view_type, v->samples);
+   uint32_t slices;
+   if (p->type == MTL_TEXTURE_TYPE_3D &&
+       (vt == MTL_TEXTURE_TYPE_2D || vt == MTL_TEXTURE_TYPE_2D_ARRAY)) {
+      /* the planes of the level: one level only (Vulkan's rule for 2D
+       * views of 3D images), not a view of a view */
+      CHECK(p->is_view || p->planes || v->num_levels != 1 ||
+            v->pixel_format != p->format, KOSM_ERR_RANGE);
+      *planes = true;
+      slices = minify(p->depth, v->base_level);
+   } else {
+      slices = p->type == MTL_TEXTURE_TYPE_3D ? 1u : p->layers *
+               ((p->type == MTL_TEXTURE_TYPE_CUBE ||
+                 p->type == MTL_TEXTURE_TYPE_CUBE_ARRAY) ? 6u : 1u);
+      CHECK(p->planes, KOSM_ERR_RANGE);
+      if (!p->is_view && !view_type_ok(p->type, vt)) {
+         kh_why(c, "Metal makes no view of type %u of a texture of type %u",
+                vt, p->type);
+         return KOSM_ERR_RANGE;
+      }
+   }
+   if ((uint32_t)v->base_layer + v->num_layers > slices) {
+      kh_why(c, "layers %u+%u > %u slices", v->base_layer, v->num_layers, slices);
+      return KOSM_ERR_RANGE;
+   }
+   /* slices a view type takes */
+   switch (vt) {
+   case MTL_TEXTURE_TYPE_1D:
+   case MTL_TEXTURE_TYPE_2D:
+   case MTL_TEXTURE_TYPE_2D_MULTISAMPLE:
+   case MTL_TEXTURE_TYPE_3D:
+      CHECK(v->num_layers != 1 && !*planes, KOSM_ERR_RANGE);
+      break;
+   case MTL_TEXTURE_TYPE_CUBE:
+   case MTL_TEXTURE_TYPE_CUBE_ARRAY:
+      CHECK((vt == MTL_TEXTURE_TYPE_CUBE ? v->num_layers != 6 : v->num_layers % 6) ||
+            p->width != p->height, KOSM_ERR_RANGE);
+      break;
+   default:
+      break;
+   }
+   CHECK(*planes && vt == MTL_TEXTURE_TYPE_2D && v->num_layers != 1, KOSM_ERR_RANGE);
+   return KOSM_ERR_NONE;
+}
+
+/* A view the helper cannot make is a failure of that object alone: its
+ * value slot says KOSM_ERR_RANGE (or NO_MEMORY when Metal gave
+ * nothing), and the context goes on; only a bad id or record refuses it. */
+static uint32_t
+create_view(struct kh_ctx *c, const struct kosm_create_view *v)
+{
+   CHECK(v->id >= c->values_count, KOSM_ERR_ID);
+   CHECK(v->pad || (v->flags & ~KOSM_VIEW_SWIZZLE), KOSM_ERR_OP);
+   struct kh_obj *p = kh_obj_get(c, v->texture, KH_TEXTURE);
+   if (!p) {
+      kh_why(c, "parent %u is no live texture", v->texture);
+      return KOSM_ERR_ID;
+   }
+
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, v->id, KH_TEXTURE, &o);
+   if (err)
+      return err;
+   bool planes;
+   const uint32_t why = view_check(c, p, v, &planes);
+   o->is_view = 1;
+   /* the view's level 0 is the parent's base_level (render targets
+    * and copies are checked against a level's size) */
+   o->width = minify(p->width, v->base_level);
+   o->height = minify(p->height, v->base_level);
+   o->depth = p->type == MTL_TEXTURE_TYPE_3D ? minify(p->depth, v->base_level)
+                                             : p->depth;
+   o->layers = v->num_layers;
+   o->levels = v->num_levels;
+   o->format = v->pixel_format;
+   o->samples = v->samples;
+   o->type = p->type;
+   if (why) {
+      /* what the view was and the check that failed; a few lines a
+       * context, then one that says the rest are not written */
+      if (c->view_lines < 4)
+         kh_log(c->host, KOSM_HOST_LOG_WARN,
+                "ctx %u: view %u of texture %u (type %u, format %u, %ux%ux%u, "
+                "%u layers, %u levels, %u samples) as view type %u, format %u, "
+                "%u samples, levels %u+%u, layers %u+%u not made; failed: %s",
+                c->index, v->id, v->texture, p->type, p->format, p->width,
+                p->height, p->depth, p->layers, p->levels, p->samples,
+                v->view_type, v->pixel_format, v->samples, v->base_level,
+                v->num_levels, v->base_layer, v->num_layers, c->why);
+      else if (c->view_lines == 4)
+         kh_log(c->host, KOSM_HOST_LOG_WARN,
+                "ctx %u: more views not made, not written", c->index);
+      c->view_lines++;
+      c->why[0] = 0;
+   } else if (planes) {
+      /* the 3D texture's planes base_layer.. at base_level, named as the
+       * slices of a 2D array (format and swizzle are the texture's: a
+       * 2D_ARRAY_COMPATIBLE view is an attachment) */
+      o->mtl = mtl_retain(p->mtl);
+      o->planes = 1;
+      o->level_base = v->base_level;
+      o->plane_base = v->base_layer;
+      o->type = MTL_TEXTURE_TYPE_2D_ARRAY;
+      o->depth = 1;
+   } else {
+      struct kk_view_layout l;
+      memset(&l, 0, sizeof(l));
+      l.view_type = (VkImageViewType)v->view_type;
+      l.sample_count_sa = v->samples;
+      l.format.mtl = v->pixel_format;
+      l.base_level = v->base_level;
+      l.num_levels = v->num_levels;
+      l.base_array_layer = v->base_layer;
+      l.array_len = v->num_layers;
+      l.swizzle.red = v->swizzle[0];
+      l.swizzle.green = v->swizzle[1];
+      l.swizzle.blue = v->swizzle[2];
+      l.swizzle.alpha = v->swizzle[3];
+      l.min_lod_clamp = v->min_lod_clamp;
+      o->mtl = mtl_new_texture_view_with(p->mtl, &l, v->flags & KOSM_VIEW_SWIZZLE);
+   }
+   uint64_t value = o->mtl ? mtl_texture_get_gpu_resource_id(o->mtl) : 0;
+   uint32_t status = o->mtl ? KOSM_ERR_NONE : why ? why : KOSM_ERR_NO_MEMORY;
+   err = publish(c, o);
+   value_write(c, v->id, v->serial, value, err ? err : status);
+   return err;
+}
+
+static uint32_t
+create_sampler(struct kh_ctx *c, const struct kosm_create_sampler *s)
+{
+   if (s->id >= c->values_count)
+      return KOSM_ERR_ID;
+   if (s->pad)
+      return KOSM_ERR_OP;
+   if (s->normalized > 1 || s->address[0] > 5 || s->address[1] > 5 ||
+       s->address[2] > 5 || s->border > 2 || s->min_filter > 1 ||
+       s->mag_filter > 1 || s->mip_filter > 2 ||
+       (s->compare > 7 && s->compare != 0xff) || s->reduction > 2 ||
+       s->max_anisotropy < 1 || s->max_anisotropy > 16 ||
+       !(s->lod_min >= 0.0f) || !(s->lod_max >= s->lod_min) ||
+       !(s->lod_bias >= -16.0f && s->lod_bias <= 16.0f))
+      return KOSM_ERR_RANGE;
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, s->id, KH_SAMPLER, &o);
+   if (err)
+      return err;
+   mtl_sampler_descriptor *d = mtl_new_sampler_descriptor();
+   mtl_sampler_descriptor_set_normalized_coordinates(d, s->normalized);
+   mtl_sampler_descriptor_set_address_mode(d, s->address[0], s->address[1],
+                                           s->address[2]);
+   mtl_sampler_descriptor_set_border_color(d, s->border);
+   mtl_sampler_descriptor_set_filters(d, s->min_filter, s->mag_filter,
+                                      s->mip_filter);
+   mtl_sampler_descriptor_set_lod_clamp(d, s->lod_min, s->lod_max);
+   mtl_sampler_descriptor_set_max_anisotropy(d, s->max_anisotropy);
+   if (s->compare != 0xff)
+      mtl_sampler_descriptor_set_compare_function(d, s->compare);
+   mtl_sampler_descriptor_set_lod_bias(d, s->lod_bias);
+   mtl_sampler_descriptor_set_reduction_mode(d, s->reduction);
+   o->mtl = mtl_new_sampler(c->host->device, d);
+   mtl_release(d);
+   uint64_t value = o->mtl ? mtl_sampler_get_gpu_resource_id(o->mtl) : 0;
+   uint32_t status = o->mtl ? KOSM_ERR_NONE : KOSM_ERR_NO_MEMORY;
+   err = publish(c, o);
+   value_write(c, s->id, s->serial, value, err ? err : status);
+   return err;
+}
+
+static uint32_t
+create_library(struct kh_ctx *c, const struct kosm_create_library *l,
+               uint32_t arg)
+{
+   if (arg > KOSM_LIBRARY_MSL || l->pad)
+      return KOSM_ERR_OP;
+   if (arg == KOSM_LIBRARY_METALLIB &&
+       (l->msl_version || l->math_mode || l->math_fp_functions))
+      return KOSM_ERR_OP;
+   if (l->size == 0 || l->size > MAX_BLOB)
+      return KOSM_ERR_RANGE;
+   struct kh_region *r = ref_check(c, l->blob, l->size);
+   if (!r)
+      return KOSM_ERR_REGION;
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, l->id, KH_LIBRARY, &o);
+   if (err)
+      return err;
+   /* One copy: Metal never parses bytes the guest may still change. */
+   uint8_t *copy = malloc((size_t)l->size + 1);
+   if (!copy) {
+      free(o);
+      return KOSM_ERR_NO_MEMORY;
+   }
+   memcpy(copy, r->ptr + l->blob.offset, l->size);
+   copy[l->size] = 0;
+   if (arg == KOSM_LIBRARY_METALLIB) {
+      struct kosm_create_library rec = *l;
+      o->mtl = kosm_host_library_get(c->host->pipelines, &rec, copy);
+   } else {
+      o->mtl = kh_x_library(c->host->device, arg, copy, l->size);
+   }
+   free(copy);
+   if (!o->mtl)
+      atomic_fetch_add(&c->host->st.refusals, 1);
+   return publish(c, o);
+}
+
+static uint32_t
+create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words)
+{
+   const struct kosm_create_function *f = (const void *)rec;
+   if (words < KOSM_WORDS(*f) + 1)
+      return KOSM_ERR_OP;
+   uint32_t room = (words - KOSM_WORDS(*f)) * 4;
+   if (f->name_bytes < 2 || f->name_bytes > 128 || f->name_bytes > room ||
+       (f->name_bytes + 3) / 4 != room / 4)
+      return KOSM_ERR_OP;
+   const char *name = (const char *)(f + 1);
+   if (name[f->name_bytes - 1] != 0 || strlen(name) != f->name_bytes - 1 ||
+       !zero(name + f->name_bytes, room - f->name_bytes))
+      return KOSM_ERR_OP;
+   struct kh_obj *lib = kh_obj_get(c, f->library, KH_LIBRARY);
+   if (!lib)
+      return KOSM_ERR_ID;
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, f->id, KH_FUNCTION, &o);
+   if (err)
+      return err;
+   if (lib->mtl)
+      o->mtl = mtl_new_library_function_descriptor(lib->mtl, name);
+   return publish(c, o);
+}
+
+static uint32_t
+create_render_pipeline(struct kh_ctx *c,
+                       const struct kosm_create_render_pipeline *p)
+{
+   struct kh_obj *vs = p->vertex ? kh_obj_get(c, p->vertex, KH_FUNCTION) : NULL;
+   struct kh_obj *fs =
+      p->fragment ? kh_obj_get(c, p->fragment, KH_FUNCTION) : NULL;
+   if ((p->vertex && !vs) || (p->fragment && !fs) || !vs)
+      return KOSM_ERR_ID;
+   if (p->topology_class > MTL_PRIMITIVE_TOPOLOGY_CLASS_TRIANGLE ||
+       (p->raster_samples && !samples_ok(p->raster_samples)) ||
+       p->rasterization > 1 || p->max_amplification > 8 ||
+       (p->depth_format && !kh_format(p->depth_format)) ||
+       (p->stencil_format && !kh_format(p->stencil_format)))
+      return KOSM_ERR_RANGE;
+   for (uint32_t i = 0; i < KOSM_MAX_COLOR; i++) {
+      const struct kosm_blend *b = &p->blend[i];
+      if (p->color_format[i] && !kh_format(p->color_format[i]))
+         return KOSM_ERR_RANGE;
+      if (b->pad || b->enabled > 1 || b->src_rgb > 18 || b->dst_rgb > 18 ||
+          b->src_alpha > 18 || b->dst_alpha > 18 || b->op_rgb > 4 ||
+          b->op_alpha > 4)
+         return b->pad ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+   }
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, p->id, KH_RENDER_PIPELINE, &o);
+   if (err)
+      return err;
+   struct kosm_create_render_pipeline rec = *p;
+   /* the raster sample count the pipeline is built with (checked
+    * against the pass's at its first draw) */
+   o->samples = p->raster_samples ? p->raster_samples : 1;
+   o->pl = kosm_host_pipeline_render(c->host->pipelines, &rec, vs->mtl,
+                                    fs ? fs->mtl : NULL);
+   return publish(c, o);
+}
+
+static uint32_t
+create_compute_pipeline(struct kh_ctx *c,
+                        const struct kosm_create_compute_pipeline *p)
+{
+   struct kh_obj *fn = kh_obj_get(c, p->function, KH_FUNCTION);
+   if (!fn)
+      return KOSM_ERR_ID;
+   if (p->max_threads > 1024)
+      return KOSM_ERR_RANGE;
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, p->id, KH_COMPUTE_PIPELINE, &o);
+   if (err)
+      return err;
+   struct kosm_create_compute_pipeline rec = *p;
+   o->pl = kosm_host_pipeline_compute(c->host->pipelines, &rec, fn->mtl);
+   return publish(c, o);
+}
+
+static mtl_stencil_descriptor *
+stencil(const struct kosm_stencil_face *f)
+{
+   mtl_stencil_descriptor *s = mtl_new_stencil_descriptor();
+   mtl_stencil_descriptor_set_stencil_failure_operation(s, f->fail);
+   mtl_stencil_descriptor_set_depth_failure_operation(s, f->depth_fail);
+   mtl_stencil_descriptor_set_depth_stencil_pass_operation(s, f->pass);
+   mtl_stencil_descriptor_set_stencil_compare_function(s, f->compare);
+   mtl_stencil_descriptor_set_read_mask(s, f->read_mask);
+   mtl_stencil_descriptor_set_write_mask(s, f->write_mask);
+   return s;
+}
+
+static bool
+face_ok(const struct kosm_stencil_face *f)
+{
+   return f->fail <= 7 && f->depth_fail <= 7 && f->pass <= 7 &&
+          f->compare <= 7 && !f->pad[0] && !f->pad[1];
+}
+
+static uint32_t
+create_depth_stencil(struct kh_ctx *c, const struct kosm_create_depth_stencil *d,
+                     uint32_t arg)
+{
+   if (arg & ~3u || d->pad[0] || d->pad[1])
+      return KOSM_ERR_OP;
+   if (d->depth_compare > 7 || d->depth_write > 1 || !face_ok(&d->front) ||
+       !face_ok(&d->back))
+      return KOSM_ERR_RANGE;
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, d->id, KH_DEPTH_STENCIL, &o);
+   if (err)
+      return err;
+   mtl_depth_stencil_descriptor *ds = mtl_new_depth_stencil_descriptor();
+   mtl_depth_stencil_descriptor_set_depth_compare_function(ds,
+                                                           d->depth_compare);
+   mtl_depth_stencil_descriptor_set_depth_write_enabled(ds, d->depth_write);
+   if (arg & 1) {
+      mtl_stencil_descriptor *s = stencil(&d->front);
+      mtl_depth_stencil_descriptor_set_front_face_stencil(ds, s);
+      mtl_release(s);
+   }
+   if (arg & 2) {
+      mtl_stencil_descriptor *s = stencil(&d->back);
+      mtl_depth_stencil_descriptor_set_back_face_stencil(ds, s);
+      mtl_release(s);
+   }
+   o->mtl = mtl_new_depth_stencil_state(c->host->device, ds);
+   mtl_release(ds);
+   return publish(c, o);
+}
+
+static uint32_t
+create_argument_table(struct kh_ctx *c,
+                      const struct kosm_create_argument_table *a)
+{
+   if (a->max_buffers == 0 || a->max_buffers > 31)
+      return KOSM_ERR_RANGE;
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, a->id, KH_ARG_TABLE, &o);
+   if (err)
+      return err;
+   mtl_argument_table_descriptor *d = mtl_new_argument_table_descriptor();
+   mtl_set_max_buffer_binding_count(d, a->max_buffers);
+   o->mtl = mtl_new_argument_table(c->host->device, d);
+   mtl_release(d);
+   o->max_buffers = a->max_buffers;
+   if (!o->mtl) {
+      free(o);
+      return KOSM_ERR_NO_MEMORY;
+   }
+   return publish(c, o);
+}
+
+struct kh_event_target {
+   struct kh_ctx *ctx;
+   uint32_t slot;
+};
+
+void
+kh_event_reached(void *target, uint64_t value)
+{
+   struct kh_event_target *t = target;
+   struct kh_ctx *c = t->ctx;
+   _Atomic uint64_t *slot =
+      (_Atomic uint64_t *)(c->block + c->events_offset) + t->slot;
+   uint64_t old = atomic_load_explicit(slot, memory_order_relaxed);
+   while (old < value &&
+          !atomic_compare_exchange_weak_explicit(slot, &old, value,
+                                                 memory_order_release,
+                                                 memory_order_relaxed))
+      ;
+   atomic_fetch_add_explicit((_Atomic uint64_t *)&c->kctx->events_seq, 1,
+                             memory_order_release);
+   kh_maybe_irq(c, KOSM_WAIT_EVENT);
+}
+
+static uint32_t
+create_sync(struct kh_ctx *c, const struct kosm_create_sync *s, uint32_t arg)
+{
+   if (arg > KOSM_SYNC_SHARED_EVENT || s->pad)
+      return KOSM_ERR_OP;
+   if (arg != KOSM_SYNC_SHARED_EVENT && (s->slot || s->initial.lo || s->initial.hi))
+      return KOSM_ERR_OP;
+   if (arg == KOSM_SYNC_SHARED_EVENT && s->slot >= c->events_count)
+      return KOSM_ERR_RANGE;
+   static const uint32_t kinds[] = {KH_FENCE, KH_EVENT, KH_SHARED_EVENT};
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, s->id, kinds[arg], &o);
+   if (err)
+      return err;
+   void *dev = c->host->device;
+   if (arg == KOSM_SYNC_FENCE) {
+      o->mtl = mtl_new_fence(dev);
+   } else if (arg == KOSM_SYNC_EVENT) {
+      o->mtl = mtl_new_event(dev);
+   } else {
+      o->mtl = mtl_new_shared_event(dev);
+      o->slot = s->slot;
+      if (o->mtl) {
+         uint64_t initial = kosm_u64_get(s->initial);
+         mtl_shared_event_set_signaled_value(o->mtl, initial);
+         struct kh_event_target *t = malloc(sizeof(*t));
+         if (t) {
+            t->ctx = c;
+            t->slot = s->slot;
+            o->listener_ctx = kh_x_listen(o->mtl, t);
+            if (!o->listener_ctx)
+               free(t);
+         }
+         kh_event_reached(&(struct kh_event_target){c, s->slot}, initial);
+      }
+   }
+   if (!o->mtl) {
+      kh_obj_release(o);
+      return KOSM_ERR_NO_MEMORY;
+   }
+   return publish(c, o);
+}
+
+static uint32_t
+destroy(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg)
+{
+   if (arg == 0 || arg > 250 || words != 1 + arg)
+      return KOSM_ERR_OP;
+   for (uint32_t i = 0; i < arg; i++) {
+      uint32_t id = rec[1 + i];
+      struct kh_obj *o = kh_obj_get(c, id, KH_NONE);
+      if (!o)
+         return KOSM_ERR_ID;
+      obj_put(c, id, NULL);
+      kh_bury(c, o, NULL, 0);
+   }
+   return KOSM_ERR_NONE;
+}
+
+static uint32_t
+hand(struct kh_ctx *c, uint32_t queue, struct kh_work *w)
+{
+   struct kh_queue *q = &c->q[queue];
+   if (!kh_queue_start(c, queue)) {
+      free(w);
+      return KOSM_ERR_NO_MEMORY;
+   }
+   w->t_handed = mach_absolute_time();
+   pthread_mutex_lock(&c->compl_lock);
+   c->pending_pos[queue] = w->ring_end;
+   pthread_mutex_unlock(&c->compl_lock);
+   pthread_mutex_lock(&q->lock);
+   if (q->tail)
+      q->tail->next = w;
+   else
+      q->head = w;
+   q->tail = w;
+   pthread_cond_signal(&q->cond);
+   pthread_mutex_unlock(&q->lock);
+   return KOSM_ERR_NONE;
+}
+
+static uint32_t
+commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
+       uint64_t end)
+{
+   const struct kosm_commit *cm = (const void *)rec;
+   uint32_t queue = arg & 0xf, count = ((arg >> 4) & 0xf) + 1;
+   uint32_t flags = arg >> 8;
+   if ((flags & ~KOSM_COMMIT_FEEDBACK) || cm->pad ||
+       words != KOSM_WORDS(*cm) + 2 * count)
+      return KOSM_ERR_OP;
+   if (queue >= c->queues)
+      return KOSM_ERR_RANGE;
+   uint64_t no = kosm_u64_get(cm->commit_no);
+   if (no != c->q[queue].handed + 1)
+      return KOSM_ERR_RANGE;
+   struct kh_work *w = calloc(1, sizeof(*w));
+   if (!w)
+      return KOSM_ERR_NO_MEMORY;
+   w->op = KOSM_OP_COMMIT;
+   w->count = count;
+   w->flags = flags;
+   w->commit_no = no;
+   w->ring_end = end;
+   memcpy(w->chunk, cm + 1, count * sizeof(struct kosm_ref));
+   if (c->residency_dirty) {
+      mtl_residency_set_commit(c->residency);
+      c->residency_dirty = false;
+   }
+   c->q[queue].handed = no;
+   uint32_t err = hand(c, queue, w);
+   if (err) {
+      c->q[queue].handed = no - 1;
+      return err;
+   }
+   atomic_fetch_add(&c->host->st.commits, 1);
+   return KOSM_ERR_NONE;
+}
+
+static uint32_t
+queue_event(struct kh_ctx *c, const struct kosm_queue_event *e, uint32_t op,
+            uint32_t arg, uint64_t end)
+{
+   if (arg >= c->queues)
+      return arg & ~0xfu ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+   struct kh_obj *ev = NULL;
+   if (op == KOSM_OP_QUEUE_WAIT_GATE) {
+      if (e->event >= c->events_count)
+         return KOSM_ERR_RANGE;
+   } else {
+      ev = kh_obj_get(c, e->event, KH_NONE);
+      if (!ev || (ev->kind != KH_EVENT && ev->kind != KH_SHARED_EVENT))
+         return KOSM_ERR_ID;
+   }
+   struct kh_work *w = calloc(1, sizeof(*w));
+   if (!w)
+      return KOSM_ERR_NO_MEMORY;
+   w->op = op;
+   w->event = ev;
+   w->gate_slot = e->event;
+   w->value = kosm_u64_get(e->value);
+   w->ring_end = end;
+   /* an event destroyed later is buried behind this queue's handed commit;
+    * the work holds it only until it is encoded, which comes first */
+   return hand(c, arg, w);
+}
+
+static uint32_t
+event_set(struct kh_ctx *c, const struct kosm_event_set *e, uint32_t arg)
+{
+   if (arg)
+      return KOSM_ERR_OP;
+   struct kh_obj *ev = kh_obj_get(c, e->event, KH_SHARED_EVENT);
+   if (!ev)
+      return KOSM_ERR_ID;
+   uint64_t v = kosm_u64_get(e->value);
+   mtl_shared_event_set_signaled_value(ev->mtl, v);
+   struct kh_event_target t = {c, ev->slot};
+   kh_event_reached(&t, v);
+   return KOSM_ERR_NONE;
+}
+
+#define FIXED(type)                                                          \
+   do {                                                                      \
+      if (words != KOSM_WORDS(type)) {                                        \
+         kh_why(c, "%u words, not %u", words, (uint32_t)KOSM_WORDS(type));    \
+         return KOSM_ERR_OP;                                                  \
+      }                                                                      \
+   } while (0)
+
+/* a refused ring record's key fields, for its one line. Texture and
+ * view records by name (the parent's too), others as their first words. */
+void
+kh_describe(struct kh_ctx *c, const uint32_t *rec, uint32_t words, char *out,
+            size_t size)
+{
+   const uint32_t op = kosm_hdr_op(rec[0]);
+   if (op == KOSM_OP_CREATE_TEXTURE && words == KOSM_WORDS(struct kosm_create_texture)) {
+      const struct kosm_create_texture *t = (const void *)rec;
+      snprintf(out, size,
+               "CREATE_TEXTURE id %u type %u format %u %ux%ux%u layers %u "
+               "levels %u samples %u usage 0x%x flags 0x%x memory %u+%u stride %u",
+               t->id, t->type, t->pixel_format, t->width, t->height, t->depth,
+               t->layers, t->levels, t->samples, t->usage, t->flags,
+               t->memory.region, t->memory.offset, t->linear_stride);
+      return;
+   }
+   if (op == KOSM_OP_CREATE_VIEW && words == KOSM_WORDS(struct kosm_create_view)) {
+      const struct kosm_create_view *v = (const void *)rec;
+      const struct kh_obj *p = kh_obj_get(c, v->texture, KH_TEXTURE);
+      int n = snprintf(out, size,
+                       "CREATE_VIEW id %u of %u view type %u format %u samples %u "
+                       "levels %u+%u layers %u+%u flags 0x%x",
+                       v->id, v->texture, v->view_type, v->pixel_format, v->samples,
+                       v->base_level, v->num_levels, v->base_layer, v->num_layers,
+                       v->flags);
+      if (p && n > 0 && (size_t)n < size)
+         snprintf(out + n, size - n,
+                  " (parent type %u format %u %ux%ux%u layers %u levels %u samples %u)",
+                  p->type, p->format, p->width, p->height, p->depth, p->layers,
+                  p->levels, p->samples);
+      return;
+   }
+   int n = snprintf(out, size, "words %u:", words);
+   for (uint32_t i = 1; i < words && i < 12 && n > 0 && (size_t)n < size; i++)
+      n += snprintf(out + n, size - n, " 0x%x", rec[i]);
+   if (words > 12 && n > 0 && (size_t)n < size)
+      snprintf(out + n, size - n, " ...");
+}
+
+uint32_t
+kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
+               uint64_t pos)
+{
+   uint32_t op = kosm_hdr_op(rec[0]), arg = kosm_hdr_arg(rec[0]);
+   uint64_t end = pos + words * 4ull;
+   c->why[0] = 0;
+   switch (op) {
+   case KOSM_OP_CREATE_TEXTURE:
+      FIXED(struct kosm_create_texture);
+      if (arg)
+         return KOSM_ERR_OP;
+      return create_texture(c, (const void *)rec);
+   case KOSM_OP_CREATE_VIEW:
+      FIXED(struct kosm_create_view);
+      if (arg)
+         return KOSM_ERR_OP;
+      return create_view(c, (const void *)rec);
+   case KOSM_OP_CREATE_SAMPLER:
+      FIXED(struct kosm_create_sampler);
+      if (arg)
+         return KOSM_ERR_OP;
+      return create_sampler(c, (const void *)rec);
+   case KOSM_OP_CREATE_LIBRARY:
+      FIXED(struct kosm_create_library);
+      return create_library(c, (const void *)rec, arg);
+   case KOSM_OP_CREATE_FUNCTION:
+      if (arg)
+         return KOSM_ERR_OP;
+      return create_function(c, rec, words);
+   case KOSM_OP_CREATE_RENDER_PIPELINE:
+      FIXED(struct kosm_create_render_pipeline);
+      if (arg)
+         return KOSM_ERR_OP;
+      return create_render_pipeline(c, (const void *)rec);
+   case KOSM_OP_CREATE_COMPUTE_PIPELINE:
+      FIXED(struct kosm_create_compute_pipeline);
+      if (arg)
+         return KOSM_ERR_OP;
+      return create_compute_pipeline(c, (const void *)rec);
+   case KOSM_OP_CREATE_DEPTH_STENCIL:
+      FIXED(struct kosm_create_depth_stencil);
+      return create_depth_stencil(c, (const void *)rec, arg);
+   case KOSM_OP_CREATE_ARGUMENT_TABLE:
+      FIXED(struct kosm_create_argument_table);
+      if (arg)
+         return KOSM_ERR_OP;
+      return create_argument_table(c, (const void *)rec);
+   case KOSM_OP_CREATE_SYNC:
+      FIXED(struct kosm_create_sync);
+      return create_sync(c, (const void *)rec, arg);
+   case KOSM_OP_DESTROY:
+      return destroy(c, rec, words, arg);
+   case KOSM_OP_COMMIT:
+      return commit(c, rec, words, arg, end);
+   case KOSM_OP_QUEUE_SIGNAL:
+   case KOSM_OP_QUEUE_WAIT:
+   case KOSM_OP_QUEUE_WAIT_GATE:
+      FIXED(struct kosm_queue_event);
+      return queue_event(c, (const void *)rec, op, arg, end);
+   case KOSM_OP_EVENT_SET:
+      FIXED(struct kosm_event_set);
+      return event_set(c, (const void *)rec, arg);
+   default:
+      /* planned (counter heaps, texture read/write, capture, chunks
+       * ready), kernel or stream ops here, 0x80..0xff: refused */
+      return KOSM_ERR_OP;
+   }
+}
+
+/* ------------------------------------------------------------------------
+ * Streams (encode threads)
+ * ------------------------------------------------------------------------ */
+
+#define MAX_TABLES 4u
+
+struct kh_stream {
+   struct kh_ctx *c;
+   struct kh_region *r;               /* current chunk's region */
+   uint64_t pos;                      /* in it */
+   uint32_t chunks;
+   uint32_t rec[256];                 /* the copy of the current record */
+   uint32_t words;
+   /* encoder state */
+   void *cmd;
+   void *enc;
+   uint32_t enc_kind;                 /* 0 none, 1 render, 2 compute */
+   uint32_t rt_width, rt_height;
+   uint32_t rt_samples;               /* the pass's raster sample count */
+   struct kh_obj *render_pipeline, *compute_pipeline;
+   bool render_pipeline_set, compute_pipeline_set;
+   bool skip_draws;
+   uint32_t compute_max_threads;      /* the set pipeline's */
+   bool said_threads;
+   struct kh_obj *cur_table;
+   struct {
+      struct kh_obj *table;
+      uint64_t last[31];
+      uint32_t set;                    /* bit per binding */
+   } tables[MAX_TABLES];
+   uint32_t tables_used;
+   uint64_t index_addr[4], index_len[4];
+   uint32_t index_set;
+   uint64_t records;
+   struct kh_region *vis;             /* the pass's visibility region (1.3) */
+   struct kh_region *addr_hit;        /* last region an address fell in */
+};
+
+/* An indirect argument address (1.3): inside one of the context's regions
+ * with room for bytes, 4-byte aligned. 0 or KOSM_ERR_REGION. */
+static uint32_t
+addr_check(struct kh_stream *s, uint64_t addr, uint64_t bytes)
+{
+   if (addr & 3)
+      return KOSM_ERR_RANGE;
+   struct kh_region *r = s->addr_hit;
+   if (r && addr >= r->gpu && bytes <= r->size && addr - r->gpu <= r->size - bytes)
+      return KOSM_ERR_NONE;
+   for (uint32_t i = 0; i < s->c->regions_count; i++) {
+      r = kh_region_get(s->c, i);
+      if (r && r->buffer && r->gpu && addr >= r->gpu && bytes <= r->size &&
+          addr - r->gpu <= r->size - bytes) {
+         s->addr_hit = r;
+         return KOSM_ERR_NONE;
+      }
+   }
+   return KOSM_ERR_REGION;
+}
+
+/* Copy the next record into s->rec: header read once, length checked
+ * against the region, the bytes copied, the copied header compared. */
+static uint32_t
+stream_next(struct kh_stream *s)
+{
+   struct kh_region *r = s->r;
+   if (s->pos + 4 > r->size)
+      return KOSM_ERR_STREAM;
+   uint32_t h0 = *(volatile uint32_t *)(r->ptr + s->pos);
+   uint32_t words = kosm_hdr_words(h0);
+   if (words == 0 || s->pos + words * 4ull > r->size)
+      return KOSM_ERR_STREAM;
+   memcpy(s->rec, r->ptr + s->pos, words * 4u);
+   if (s->rec[0] != h0)
+      return KOSM_ERR_STREAM; /* changed while we read it */
+   s->words = words;
+   s->pos += words * 4u;
+   s->records++;
+   return KOSM_ERR_NONE;
+}
+
+static uint32_t
+stream_at(struct kh_stream *s, struct kosm_ref ref)
+{
+   struct kh_region *r = kh_region_get(s->c, ref.region);
+   if (!r || !(r->flags & KOSM_REGION_STREAMS) || (ref.offset & 3) ||
+       ref.offset >= r->size)
+      return KOSM_ERR_STREAM;
+   if (++s->chunks > KOSM_MAX_STREAM_CHUNKS)
+      return KOSM_ERR_STREAM;
+   s->r = r;
+   s->pos = ref.offset;
+   return KOSM_ERR_NONE;
+}
+
+static uint64_t *
+table_last(struct kh_stream *s, struct kh_obj *t)
+{
+   for (uint32_t i = 0; i < s->tables_used; i++)
+      if (s->tables[i].table == t)
+         return s->tables[i].last;
+   if (s->tables_used == MAX_TABLES)
+      return NULL;
+   uint32_t i = s->tables_used++;
+   s->tables[i].table = t;
+   s->tables[i].set = 0;
+   return s->tables[i].last;
+}
+
+static uint32_t *
+table_set_mask(struct kh_stream *s, struct kh_obj *t)
+{
+   for (uint32_t i = 0; i < s->tables_used; i++)
+      if (s->tables[i].table == t)
+         return &s->tables[i].set;
+   return NULL;
+}
+
+static void
+end_encoder(struct kh_stream *s)
+{
+   if (s->enc) {
+      mtl_end_encoding(s->enc);
+      mtl_release(s->enc);
+   }
+   s->enc = NULL;
+   s->enc_kind = 0;
+   s->vis = NULL;
+   s->render_pipeline_set = s->compute_pipeline_set = false;
+}
+
+static uint32_t
+texture_target(struct kh_ctx *c, uint32_t id, uint32_t level, uint32_t slice,
+               struct kh_obj **out)
+{
+   struct kh_obj *t = kh_obj_get(c, id, KH_TEXTURE);
+   if (!t || !t->mtl)
+      return KOSM_ERR_ID;
+   uint32_t slices = t->type == MTL_TEXTURE_TYPE_3D ? t->depth : t->layers;
+   if (t->type == MTL_TEXTURE_TYPE_CUBE || t->type == MTL_TEXTURE_TYPE_CUBE_ARRAY)
+      slices *= 6;
+   if (level >= t->levels || slice >= slices)
+      return KOSM_ERR_RANGE;
+   *out = t;
+   return KOSM_ERR_NONE;
+}
+
+/* Where Metal finds a texture object's level and slice: a 3D
+ * texture's slice is a depth plane (Metal's slice is 0 there), and a planes
+ * view (create_view) names its 3D texture's planes and levels from its base.
+ * true when the texture is 3D in Metal; *plane is the depth plane then. */
+static bool
+tex_plane(const struct kh_obj *t, uint32_t *level, uint32_t *slice,
+          uint32_t *plane)
+{
+   *plane = 0;
+   if (t->planes) {
+      *level += t->level_base;
+      *plane = t->plane_base + *slice;
+      *slice = 0;
+      return true;
+   }
+   if (t->type == MTL_TEXTURE_TYPE_3D) {
+      *plane = *slice;
+      *slice = 0;
+      return true;
+   }
+   return false;
+}
+
+/* An attachment (or resolve) texture against the pass: the render
+ * area inside its level, the layers inside its slices. */
+static uint32_t
+att_fits(const struct kh_obj *t, uint32_t level,
+         const struct kosm_s_render_begin *b)
+{
+   if (minify(t->width, level) < b->width || minify(t->height, level) < b->height)
+      return KOSM_ERR_RANGE;
+   if (b->layers > 1 && b->layers > tex_slices(t))
+      return KOSM_ERR_RANGE;
+   return KOSM_ERR_NONE;
+}
+
+static uint32_t
+att_setup(struct kh_stream *s, mtl_render_pass_attachment_descriptor *d,
+          const struct kosm_attachment *a, bool depth_stencil,
+          const struct kosm_s_render_begin *b, uint32_t *samples)
+{
+   struct kh_obj *t, *rt;
+   uint32_t err = texture_target(s->c, a->texture, a->level, a->slice, &t);
+   if (err)
+      return err;
+   err = att_fits(t, a->level, b);
+   if (err)
+      return err;
+   /* every attachment of a pass has one sample count */
+   if (*samples && *samples != t->samples)
+      return KOSM_ERR_RANGE;
+   *samples = t->samples;
+   uint32_t load = (a->actions >> KOSM_ATT_LOAD_SHIFT) & 3;
+   uint32_t store = (a->actions >> KOSM_ATT_STORE_SHIFT) & 7;
+   if (load > 2 || store > 5 || (a->actions & 0x80))
+      return KOSM_ERR_RANGE;
+   mtl_render_pass_attachment_descriptor_set_texture(d, t->mtl);
+   {
+      uint32_t level = a->level, slice = a->slice, plane;
+      if (tex_plane(t, &level, &slice, &plane))
+         kosm_host_attachment_depth_plane(d, plane, false);
+      mtl_render_pass_attachment_descriptor_set_level(d, level);
+      mtl_render_pass_attachment_descriptor_set_slice(d, slice);
+   }
+   mtl_render_pass_attachment_descriptor_set_load_action(d, load);
+   mtl_render_pass_attachment_descriptor_set_store_action(d, store);
+   if (a->actions & KOSM_ATT_RESOLVE) {
+      err = texture_target(s->c, a->resolve_texture, a->resolve_level,
+                           a->resolve_slice, &rt);
+      if (err)
+         return err;
+      if (a->resolve_filter > (depth_stencil ? 2u : 0u))
+         return KOSM_ERR_RANGE;
+      /* a resolve: multisampled into one sample, the same format, the
+       * render area and layers inside the resolve level */
+      if (t->samples < 2 || rt->samples != 1 || ms_type(rt->type) ||
+          rt->format != t->format || att_fits(rt, a->resolve_level, b))
+         return KOSM_ERR_RANGE;
+      mtl_render_pass_attachment_descriptor_set_resolve_texture(d, rt->mtl);
+      uint32_t level = a->resolve_level, slice = a->resolve_slice, plane;
+      if (tex_plane(rt, &level, &slice, &plane))
+         kosm_host_attachment_depth_plane(d, plane, true);
+      mtl_render_pass_attachment_descriptor_set_resolve_level(d, level);
+      mtl_render_pass_attachment_descriptor_set_resolve_slice(d, slice);
+   } else if (a->resolve_texture || a->resolve_level || a->resolve_slice ||
+              a->resolve_filter) {
+      return KOSM_ERR_OP;
+   }
+   return KOSM_ERR_NONE;
+}
+
+static uint32_t
+render_begin(struct kh_stream *s)
+{
+   const struct kosm_s_render_begin *b = (const void *)s->rec;
+   uint32_t arg = kosm_hdr_arg(s->rec[0]);
+   uint32_t color_mask = arg & 0xff;
+   bool has_depth = arg & (1u << 8), has_stencil = arg & (1u << 9);
+   bool vis = arg & (1u << 10);
+   uint32_t positions = arg >> 11;
+   if (s->enc || b->pad ||
+       (!vis && (b->visibility.region || b->visibility.offset)))
+      return s->enc ? KOSM_ERR_STREAM : KOSM_ERR_OP;
+   /* KosmicKrisp names its device's occlusion buffer in every pass: the
+    * pass's visibility buffer is that whole region, and S_VISIBILITY_MODE
+    * (1.3) names each result's place in it. */
+   struct kh_region *vr = NULL;
+   if (vis && !(vr = ref_check(s->c, b->visibility, 8)))
+      return KOSM_ERR_REGION;
+   uint32_t n = (uint32_t)__builtin_popcount(color_mask) + has_depth + has_stencil;
+   uint32_t need = KOSM_WORDS(*b) + n * 4;
+   if (s->words < need)
+      return KOSM_ERR_OP;
+   const struct kosm_attachment *att = (const void *)(s->rec + KOSM_WORDS(*b));
+   uint32_t clear_words = 0;
+   for (uint32_t i = 0; i < n; i++) {
+      if (att[i].actions & KOSM_ATT_CLEAR) {
+         bool color = i < (uint32_t)__builtin_popcount(color_mask);
+         clear_words += color ? 4 : 1;
+      }
+   }
+   need += clear_words + positions * 2;
+   if (s->words != need)
+      return KOSM_ERR_OP;
+   if (b->width == 0 || b->height == 0 || b->layers == 0 ||
+       b->layers > MAX_LAYERS || !samples_ok(b->samples) || positions > 16)
+      return KOSM_ERR_RANGE;
+
+   if (b->width > max_dim(s->c) || b->height > max_dim(s->c) ||
+       !samples_offered(s->c, b->samples))
+      return KOSM_ERR_RANGE;
+   mtl_render_pass_descriptor *d = mtl_new_render_pass_descriptor();
+   const uint32_t *clear = s->rec + KOSM_WORDS(*b) + n * 4;
+   uint32_t ai = 0, err = KOSM_ERR_NONE, samples = 0;
+   for (uint32_t i = 0; i < KOSM_MAX_COLOR && !err; i++) {
+      if (!(color_mask & (1u << i)))
+         continue;
+      const struct kosm_attachment *a = &att[ai++];
+      mtl_render_pass_attachment_descriptor *ad =
+         mtl_render_pass_descriptor_get_color_attachment(d, i);
+      err = att_setup(s, ad, a, false, b, &samples);
+      if (!err && (a->actions & KOSM_ATT_CLEAR)) {
+         struct kh_obj *t = kh_obj_get(s->c, a->texture, KH_TEXTURE);
+         const struct kh_format *f = kh_format(t->format);
+         struct mtl_clear_color cc;
+         for (int k = 0; k < 4; k++) {
+            uint32_t w = clear[k];
+            if (f && f->cls == KH_FMT_UINT)
+               cc.channel[k] = (double)w;
+            else if (f && f->cls == KH_FMT_SINT)
+               cc.channel[k] = (double)(int32_t)w;
+            else {
+               float fl;
+               memcpy(&fl, &w, 4);
+               cc.channel[k] = fl;
+            }
+         }
+         clear += 4;
+         mtl_render_pass_attachment_descriptor_set_clear_color(ad, cc);
+      }
+   }
+   if (!err && has_depth) {
+      const struct kosm_attachment *a = &att[ai++];
+      mtl_render_pass_attachment_descriptor *ad =
+         mtl_render_pass_descriptor_get_depth_attachment(d);
+      err = att_setup(s, ad, a, true, b, &samples);
+      if (!err && (a->actions & KOSM_ATT_CLEAR)) {
+         float fl;
+         memcpy(&fl, clear++, 4);
+         if (!(fl >= 0.0f && fl <= 1.0f))
+            err = KOSM_ERR_RANGE;
+         else
+            mtl_render_pass_attachment_descriptor_set_clear_depth(ad, fl);
+      }
+   }
+   if (!err && has_stencil) {
+      const struct kosm_attachment *a = &att[ai++];
+      mtl_render_pass_attachment_descriptor *ad =
+         mtl_render_pass_descriptor_get_stencil_attachment(d);
+      err = att_setup(s, ad, a, true, b, &samples);
+      if (!err && (a->actions & KOSM_ATT_CLEAR))
+         mtl_render_pass_attachment_descriptor_set_clear_stencil(ad, *clear++ & 0xff);
+   }
+   /* The pass's raster sample count. With attachments it is theirs:
+    * KosmicKrisp sets a default raster sample count only for passes
+    * without attachments, and Kosmodrom's guest records 1 when none was set. A
+    * default of 1 in a pass of 4-sample attachments made every 4-sample
+    * pipeline's draw disagree with the pass (Metal's validation layer:
+    * "The raster sample count (1) does not match the renderPipelineState's
+    * raster sample count (4)"); unchecked, that restarted the Mac's GPU in
+    * the CTS's renderpass group. A count other than 1 must be the attachments'. */
+   uint32_t raster = b->samples;
+   if (!err && samples) {
+      if (b->samples != 1 && b->samples != samples)
+         err = KOSM_ERR_RANGE;
+      raster = samples;
+   }
+   if (!err) {
+      mtl_render_pass_descriptor_set_render_target_width(d, b->width);
+      mtl_render_pass_descriptor_set_render_target_height(d, b->height);
+      mtl_render_pass_descriptor_set_render_target_array_length(d, b->layers);
+      if (vr) {
+         mtl_render_pass_descriptor_set_visibility_buffer(d, vr->buffer);
+         kosm_host_visibility_accumulate(d);
+      }
+      mtl_render_pass_descriptor_set_default_raster_sample_count(d, raster);
+      if (positions) {
+         struct mtl_sample_position pos[16];
+         memcpy(pos, clear, positions * 8);
+         for (uint32_t i = 0; i < positions; i++)
+            if (!(pos[i].x >= 0.0f && pos[i].x < 1.0f && pos[i].y >= 0.0f &&
+                  pos[i].y < 1.0f))
+               err = KOSM_ERR_RANGE;
+         if (!err)
+            mtl_render_pass_descriptor_set_sample_positions(d, pos, positions);
+      }
+   }
+   if (!err) {
+      s->enc = mtl_new_render_command_encoder_with_descriptor(s->cmd, d);
+      if (!s->enc)
+         err = KOSM_ERR_RANGE;
+      s->enc_kind = 1;
+      s->vis = vr;
+      s->rt_width = b->width;
+      s->rt_height = b->height;
+      s->rt_samples = raster;
+   }
+   mtl_release(d);
+   return err;
+}
+
+/* A dispatch whose group is larger than its pipeline's
+ * maxTotalThreadsPerThreadgroup: counted as a refusal (a non-fatal
+ * skip), said once a stream. */
+static uint32_t
+skip_dispatch(struct kh_stream *s, uint64_t local)
+{
+   atomic_fetch_add(&s->c->host->st.refusals, 1);
+   if (!s->said_threads) {
+      s->said_threads = true;
+      kh_log(s->c->host, KOSM_HOST_LOG_WARN,
+             "ctx %u: dispatch of %llu threads a group skipped: the pipeline takes %u",
+             s->c->index, (unsigned long long)local, s->compute_max_threads);
+   }
+   return KOSM_ERR_NONE;
+}
+
+static bool
+draw_ready(struct kh_stream *s)
+{
+   if (s->enc_kind != 1 || !s->render_pipeline)
+      return false;
+   if (!s->render_pipeline_set) {
+      void *p = s->render_pipeline->pl ? kosm_host_pipeline_get(s->render_pipeline->pl) : NULL;
+      /* a pipeline of another raster sample count than the pass's
+       * never reaches the GPU (Metal's validation layer refuses it; the GPU
+       * without it may fault) */
+      if (!p || s->render_pipeline->samples != s->rt_samples) {
+         s->skip_draws = true;
+      } else {
+         mtl_render_set_pipeline_state(s->enc, p);
+         s->skip_draws = false;
+      }
+      s->render_pipeline_set = true;
+   }
+   if (s->skip_draws) {
+      atomic_fetch_add(&s->c->host->st.refusals, 1);
+      s->c->hdr->refusals++;
+      return false;
+   }
+   return true;
+}
+
+static uint32_t
+id_of(struct kh_stream *s, uint32_t *id)
+{
+   uint32_t arg = kosm_hdr_arg(s->rec[0]);
+   if (s->words == 1) {
+      *id = arg;
+      return arg ? KOSM_ERR_NONE : KOSM_ERR_ID;
+   }
+   if (s->words == 2 && arg == 0 && s->rec[1] >= 0x10000) {
+      *id = s->rec[1];
+      return KOSM_ERR_NONE;
+   }
+   return KOSM_ERR_OP;
+}
+
+static uint32_t
+stream_record(struct kh_stream *s, bool *end)
+{
+   const uint32_t *rec = s->rec;
+   uint32_t op = kosm_hdr_op(rec[0]), arg = kosm_hdr_arg(rec[0]);
+   uint32_t words = s->words;
+   struct kh_ctx *c = s->c;
+
+#define WANT(n)                                                              \
+   do {                                                                      \
+      if (words != (n))                                                      \
+         return KOSM_ERR_OP;                                                  \
+   } while (0)
+#define RENDER()                                                             \
+   do {                                                                      \
+      if (s->enc_kind != 1)                                                  \
+         return KOSM_ERR_STREAM;                                              \
+   } while (0)
+#define COMPUTE()                                                            \
+   do {                                                                      \
+      if (s->enc_kind != 2)                                                  \
+         return KOSM_ERR_STREAM;                                              \
+   } while (0)
+
+   switch (op) {
+   case KOSM_OP_PAD:
+      return arg ? KOSM_ERR_OP : (zero(rec + 1, (words - 1) * 4) ? 0 : KOSM_ERR_OP);
+   case KOSM_OP_S_END:
+      WANT(1);
+      if (arg || s->enc)
+         return KOSM_ERR_STREAM;
+      *end = true;
+      return KOSM_ERR_NONE;
+   case KOSM_OP_S_JUMP: {
+      WANT(KOSM_WORDS(struct kosm_s_jump));
+      if (arg)
+         return KOSM_ERR_OP;
+      const struct kosm_s_jump *j = (const void *)rec;
+      return stream_at(s, j->next);
+   }
+   case KOSM_OP_S_RENDER_BEGIN:
+      return render_begin(s);
+   case KOSM_OP_S_COMPUTE_BEGIN:
+      WANT(1);
+      if (arg || s->enc)
+         return arg ? KOSM_ERR_OP : KOSM_ERR_STREAM;
+      s->enc = mtl_new_compute_command_encoder(s->cmd);
+      s->enc_kind = 2;
+      return s->enc ? KOSM_ERR_NONE : KOSM_ERR_RANGE;
+   case KOSM_OP_S_END_ENCODER:
+      WANT(1);
+      if (arg || !s->enc)
+         return arg ? KOSM_ERR_OP : KOSM_ERR_STREAM;
+      end_encoder(s);
+      return KOSM_ERR_NONE;
+   case KOSM_OP_S_BARRIER: {
+      WANT(KOSM_WORDS(struct kosm_s_barrier));
+      const struct kosm_s_barrier *b = (const void *)rec;
+      if (arg > KOSM_BARRIER_QUEUE_STAGES || !s->enc ||
+          (b->after & ~(uint32_t)MTL_STAGE_ALL) ||
+          (b->before & ~(uint32_t)MTL_STAGE_ALL))
+         return !s->enc ? KOSM_ERR_STREAM : KOSM_ERR_RANGE;
+      if (arg == KOSM_BARRIER_STAGES)
+         mtl_barrier_after_stages(s->enc, b->after, b->before);
+      else if (arg == KOSM_BARRIER_ENCODER_STAGES)
+         mtl_barrier_after_encoder_stages(s->enc, b->after, b->before);
+      else
+         mtl_barrier_after_queue_stages(s->enc, b->after, b->before);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_ADDR: {
+      WANT(KOSM_WORDS(struct kosm_s_addr));
+      const struct kosm_s_addr *a = (const void *)rec;
+      struct kh_obj *t = kh_obj_get(c, a->table, KH_ARG_TABLE);
+      if (!t)
+         return KOSM_ERR_ID;
+      if (arg >= t->max_buffers)
+         return KOSM_ERR_RANGE;
+      uint64_t *last = table_last(s, t);
+      if (!last)
+         return KOSM_ERR_LIMIT;
+      uint64_t addr = kosm_u64_get(a->address);
+      last[arg] = addr;
+      *table_set_mask(s, t) |= 1u << arg;
+      s->cur_table = t;
+      /* GPU addresses are not checked (PROTOCOL.md section 9) */
+      mtl_set_address(t->mtl, addr, arg);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_ADDR_DELTA: {
+      WANT(1);
+      uint32_t binding = arg >> 14, step = arg & KOSM_ADDR_DELTA_MAX_STEP;
+      struct kh_obj *t = s->cur_table;
+      if (!t || binding >= t->max_buffers ||
+          !(*table_set_mask(s, t) & (1u << binding)))
+         return KOSM_ERR_STREAM;
+      uint64_t *last = table_last(s, t);
+      last[binding] += 16ull * step;
+      mtl_set_address(t->mtl, last[binding], binding);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_RENDER_TABLE:
+   case KOSM_OP_S_COMPUTE_TABLE: {
+      WANT(KOSM_WORDS(struct kosm_s_table));
+      const struct kosm_s_table *t = (const void *)rec;
+      struct kh_obj *o = kh_obj_get(c, t->table, KH_ARG_TABLE);
+      if (!o)
+         return KOSM_ERR_ID;
+      if (op == KOSM_OP_S_RENDER_TABLE) {
+         RENDER();
+         if (arg == 0 || (arg & ~0x1fu))
+            return KOSM_ERR_RANGE;
+         mtl_render_set_argument_table(s->enc, o->mtl, arg);
+      } else {
+         COMPUTE();
+         if (arg)
+            return KOSM_ERR_OP;
+         mtl_compute_set_argument_table(s->enc, o->mtl);
+      }
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_RENDER_PIPELINE: {
+      RENDER();
+      uint32_t id, err = id_of(s, &id);
+      if (err)
+         return err;
+      struct kh_obj *p = kh_obj_get(c, id, KH_RENDER_PIPELINE);
+      if (!p)
+         return KOSM_ERR_ID;
+      if (p != s->render_pipeline || !s->render_pipeline_set) {
+         s->render_pipeline = p;
+         s->render_pipeline_set = false;
+      }
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_COMPUTE_PIPELINE: {
+      COMPUTE();
+      uint32_t id, err = id_of(s, &id);
+      if (err)
+         return err;
+      struct kh_obj *p = kh_obj_get(c, id, KH_COMPUTE_PIPELINE);
+      if (!p)
+         return KOSM_ERR_ID;
+      s->compute_pipeline = p;
+      s->compute_pipeline_set = false;
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_DEPTH_STENCIL: {
+      RENDER();
+      uint32_t id, err = id_of(s, &id);
+      if (err)
+         return err;
+      struct kh_obj *d = kh_obj_get(c, id, KH_DEPTH_STENCIL);
+      if (!d)
+         return KOSM_ERR_ID;
+      mtl_set_depth_stencil_state(s->enc, d->mtl);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_RASTER:
+      WANT(1);
+      RENDER();
+      if ((arg & 3) > 2 || (arg >> 4))
+         return (arg >> 4) ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+      mtl_set_cull_mode(s->enc, arg & 3);
+      mtl_set_front_face_winding(s->enc, (arg >> 2) & 1);
+      mtl_set_depth_clip_mode(s->enc, (arg >> 3) & 1);
+      return KOSM_ERR_NONE;
+   case KOSM_OP_S_STENCIL_REF:
+      RENDER();
+      if (words == 1) {
+         mtl_set_stencil_references(s->enc, arg & 0xff, arg >> 8);
+         return KOSM_ERR_NONE;
+      }
+      WANT(KOSM_WORDS(struct kosm_s_stencil_ref));
+      if (arg)
+         return KOSM_ERR_OP;
+      mtl_set_stencil_references(s->enc, rec[1], rec[2]);
+      return KOSM_ERR_NONE;
+   case KOSM_OP_S_DEPTH_BIAS: {
+      WANT(KOSM_WORDS(struct kosm_s_depth_bias));
+      RENDER();
+      if (arg)
+         return KOSM_ERR_OP;
+      const struct kosm_s_depth_bias *b = (const void *)rec;
+      mtl_set_depth_bias(s->enc, b->bias, b->slope_scale, b->clamp);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_VIEWPORTS: {
+      RENDER();
+      if (arg == 0 || arg > KOSM_MAX_VIEWPORTS)
+         return KOSM_ERR_RANGE;
+      WANT(1 + arg * KOSM_WORDS(struct kosm_viewport));
+      const struct kosm_viewport *v = (const void *)(rec + 1);
+      struct mtl_viewport vp[KOSM_MAX_VIEWPORTS];
+      for (uint32_t i = 0; i < arg; i++) {
+         vp[i] = (struct mtl_viewport){v[i].x, v[i].y, v[i].width,
+                                       v[i].height, v[i].znear, v[i].zfar};
+      }
+      mtl_set_viewports(s->enc, vp, arg);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_SCISSORS: {
+      RENDER();
+      if (arg == 0 || arg > KOSM_MAX_VIEWPORTS)
+         return KOSM_ERR_RANGE;
+      WANT(1 + arg * KOSM_WORDS(struct kosm_scissor));
+      const struct kosm_scissor *r = (const void *)(rec + 1);
+      struct mtl_scissor_rect sr[KOSM_MAX_VIEWPORTS];
+      for (uint32_t i = 0; i < arg; i++) {
+         /* clamp to the render target: Metal takes nothing outside it */
+         uint64_t x = r[i].x < s->rt_width ? r[i].x : s->rt_width;
+         uint64_t y = r[i].y < s->rt_height ? r[i].y : s->rt_height;
+         uint64_t w = r[i].width, h = r[i].height;
+         if (w > s->rt_width - x)
+            w = s->rt_width - x;
+         if (h > s->rt_height - y)
+            h = s->rt_height - y;
+         sr[i] = (struct mtl_scissor_rect){x, y, w, h};
+      }
+      mtl_set_scissor_rects(s->enc, sr, arg);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_AMPLIFICATION: {
+      RENDER();
+      if (arg > 8)
+         return KOSM_ERR_RANGE;
+      WANT(1 + arg);
+      uint32_t ids[8];
+      memcpy(ids, rec + 1, arg * 4);
+      mtl_set_vertex_amplification_count(s->enc, ids, arg);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_STORE_ACTION: {
+      WANT(1);
+      RENDER();
+      uint32_t which = arg & 3, index = (arg >> 2) & 7, action = (arg >> 5) & 7;
+      if (which > 2 || action > 5 || (arg >> 8) || (which && index))
+         return KOSM_ERR_RANGE;
+      if (which == 0)
+         mtl_render_set_color_store_action(s->enc, action, index);
+      else if (which == 1)
+         kh_x_depth_store(s->enc, action);
+      else
+         kh_x_stencil_store(s->enc, action);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_DRAW: {
+      WANT(KOSM_WORDS(struct kosm_s_draw));
+      RENDER();
+      if (arg > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP)
+         return arg & ~7u ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+      const struct kosm_s_draw *d = (const void *)rec;
+      if (draw_ready(s))
+         mtl_draw_primitives(s->enc, arg, d->vertex_start, d->vertex_count,
+                             d->instance_count, d->base_instance);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_DRAW_SHORT: {
+      WANT(KOSM_WORDS(struct kosm_s_draw_short));
+      RENDER();
+      if (arg > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP)
+         return arg & ~7u ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+      const struct kosm_s_draw_short *d = (const void *)rec;
+      if (draw_ready(s))
+         mtl_draw_primitives(s->enc, arg, d->vertex_start, d->vertex_count, 1, 0);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_INDEX_BASE: {
+      WANT(KOSM_WORDS(struct kosm_s_index_base));
+      if (arg > 3)
+         return KOSM_ERR_RANGE;
+      const struct kosm_s_index_base *b = (const void *)rec;
+      s->index_addr[arg] = kosm_u64_get(b->address);
+      s->index_len[arg] = kosm_u64_get(b->length);
+      s->index_set |= 1u << arg;
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_DRAW_INDEXED: {
+      WANT(KOSM_WORDS(struct kosm_s_draw_indexed));
+      RENDER();
+      if ((arg & 7) > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP || (arg >> 4))
+         return KOSM_ERR_RANGE;
+      const struct kosm_s_draw_indexed *d = (const void *)rec;
+      if (draw_ready(s))
+         mtl_draw_indexed_primitives(s->enc, arg & 7, d->index_count,
+                                     (arg >> 3) & 1,
+                                     kosm_u64_get(d->index_address),
+                                     kosm_u64_get(d->index_length),
+                                     d->instance_count, d->base_vertex,
+                                     d->base_instance);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_DRAW_INDEXED_SHORT: {
+      WANT(KOSM_WORDS(struct kosm_s_draw_indexed_short));
+      RENDER();
+      uint32_t slot = (arg >> 4) & 3;
+      if ((arg & 7) > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP || (arg >> 6) ||
+          !(s->index_set & (1u << slot)))
+         return KOSM_ERR_RANGE;
+      const struct kosm_s_draw_indexed_short *d = (const void *)rec;
+      if (d->first_byte > s->index_len[slot])
+         return KOSM_ERR_RANGE;
+      if (draw_ready(s))
+         mtl_draw_indexed_primitives(s->enc, arg & 7, d->index_count,
+                                     (arg >> 3) & 1,
+                                     s->index_addr[slot] + d->first_byte,
+                                     s->index_len[slot] - d->first_byte, 1,
+                                     d->base_vertex, 0);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_DISPATCH: {
+      WANT(KOSM_WORDS(struct kosm_s_dispatch));
+      COMPUTE();
+      const struct kosm_s_dispatch *d = (const void *)rec;
+      if (arg || d->pad)
+         return KOSM_ERR_OP;
+      uint64_t local = (uint64_t)d->local[0] * d->local[1] * d->local[2];
+      if (!local || local > 1024)
+         return KOSM_ERR_RANGE;
+      if (!s->compute_pipeline)
+         return KOSM_ERR_STREAM;
+      if (!s->compute_pipeline_set) {
+         void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get(s->compute_pipeline->pl) : NULL;
+         if (p)
+            mtl_compute_set_pipeline_state(s->enc, p);
+         s->compute_pipeline_set = true;
+         s->skip_draws = !p;
+         s->compute_max_threads =
+            p ? kosm_host_pipeline_max_threads(s->compute_pipeline->pl) : 0;
+      }
+      if (s->skip_draws) {
+         atomic_fetch_add(&c->host->st.refusals, 1);
+         return KOSM_ERR_NONE;
+      }
+      /* a group larger than Metal built the pipeline for is a
+       * Metal error that loses the context; skip it and count it */
+      if (local > s->compute_max_threads)
+         return skip_dispatch(s, local);
+      mtl_dispatch_threads(s->enc,
+                           (struct mtl_size){d->grid[0], d->grid[1], d->grid[2]},
+                           (struct mtl_size){d->local[0], d->local[1], d->local[2]});
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_COPY_BUFFER: {
+      WANT(KOSM_WORDS(struct kosm_s_copy_buffer));
+      COMPUTE();
+      if (arg)
+         return KOSM_ERR_OP;
+      const struct kosm_s_copy_buffer *cp = (const void *)rec;
+      struct kh_region *src = ref_check(c, cp->src, cp->size);
+      struct kh_region *dst = ref_check(c, cp->dst, cp->size);
+      if (!src || !dst)
+         return KOSM_ERR_REGION;
+      mtl_copy_from_buffer_to_buffer(s->enc, src->buffer, cp->src.offset,
+                                     dst->buffer, cp->dst.offset, cp->size);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_COPY_BUFFER_TEXTURE:
+   case KOSM_OP_S_COPY_TEXTURE_BUFFER: { /* same form, 0x77 final in 1.2 */
+      WANT(KOSM_WORDS(struct kosm_s_copy_buffer_texture));
+      COMPUTE();
+      if (arg & ~3u)
+         return KOSM_ERR_OP;
+      const struct kosm_s_copy_buffer_texture *cp = (const void *)rec;
+      struct kh_obj *t;
+      uint32_t err = texture_target(c, cp->texture, cp->level, cp->slice, &t);
+      if (err)
+         return err;
+      /* Metal copies no multisampled texture to or from a buffer */
+      if (t->samples != 1 || (t->type == MTL_TEXTURE_TYPE_3D && cp->slice))
+         return KOSM_ERR_RANGE;
+      uint32_t lw = minify(t->width, cp->level);
+      uint32_t lh = minify(t->height, cp->level);
+      uint32_t ld = t->type == MTL_TEXTURE_TYPE_3D ? minify(t->depth, cp->level) : 1;
+      /* BC: origins on 4x4 blocks, sizes whole blocks that may run
+       * past the level's edge to the block's end (Metal: clamp to the edge,
+       * done below); rows of the buffer are rows of blocks */
+      const uint32_t bcb = bc_block_bytes(t->format);
+      const uint32_t aw = bcb ? (lw + 3) & ~3u : lw, ah = bcb ? (lh + 3) & ~3u : lh;
+      if (!cp->size[0] || !cp->size[1] || !cp->size[2] ||
+          cp->origin[0] > aw || cp->size[0] > aw - cp->origin[0] ||
+          cp->origin[1] > ah || cp->size[1] > ah - cp->origin[1] ||
+          cp->origin[2] > ld || cp->size[2] > ld - cp->origin[2] ||
+          (bcb && ((cp->origin[0] | cp->origin[1]) & 3)) ||
+          cp->origin[0] >= lw || cp->origin[1] >= lh)
+         return KOSM_ERR_RANGE;
+      uint32_t size_x = cp->size[0], size_y = cp->size[1];
+      if (size_x > lw - cp->origin[0])
+         size_x = lw - cp->origin[0];
+      if (size_y > lh - cp->origin[1])
+         size_y = lh - cp->origin[1];
+      const struct kh_format *f = kh_format(t->format);
+      uint64_t row_min = bcb ? (uint64_t)((size_x + 3) / 4) * bcb
+                       : f && f->bytes ? (uint64_t)size_x * f->bytes : 1;
+      uint64_t rows = bcb ? (size_y + 3) / 4 : size_y;
+      /* image_2d_bytes is 0 for a single 2D image, as Metal wants it
+       * (KosmicKrisp writes 0 when the image's depth is 1) */
+      uint64_t one = (uint64_t)cp->stride * (rows - 1) + row_min;
+      if (cp->stride < row_min ||
+          (cp->image_2d_bytes ? (uint64_t)cp->image_2d_bytes < one : cp->size[2] != 1))
+         return KOSM_ERR_RANGE;
+      uint64_t bytes = cp->image_2d_bytes ? (uint64_t)cp->image_2d_bytes * cp->size[2] : one;
+      struct kh_region *r = ref_check(c, cp->buffer, bytes);
+      if (!r)
+         return KOSM_ERR_REGION;
+      struct mtl_buffer_image_copy d = {
+         .image_size = {size_x, size_y, cp->size[2]},
+         .image_origin = {cp->origin[0], cp->origin[1], cp->origin[2]},
+         .buffer = r->buffer,
+         .image = t->mtl,
+         .buffer_offset_B = cp->buffer.offset,
+         .buffer_stride_B = cp->stride,
+         .buffer_2d_image_size_B = cp->image_2d_bytes,
+         .image_slice = cp->slice,
+         .image_level = cp->level,
+         .options = arg,
+      };
+      if (t->planes) {
+         /* one slice of a planes view: a plane of its 3D texture */
+         uint32_t level = cp->level, slice = cp->slice, plane;
+         tex_plane(t, &level, &slice, &plane);
+         d.image_origin.z = plane;
+         d.image_slice = slice;
+         d.image_level = level;
+         if (!d.buffer_2d_image_size_B)
+            d.buffer_2d_image_size_B = (uint64_t)cp->stride * rows;
+      }
+      if (op == KOSM_OP_S_COPY_TEXTURE_BUFFER)
+         mtl_copy_from_texture_to_buffer(s->enc, &d);
+      else
+         mtl_copy_from_buffer_to_texture(s->enc, &d);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_DRAW_INDIRECT: { /* 1.3 */
+      WANT(KOSM_WORDS(struct kosm_s_indirect));
+      RENDER();
+      if (arg > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP)
+         return arg & ~7u ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+      const struct kosm_s_indirect *d = (const void *)rec;
+      uint64_t ind = kosm_u64_get(d->indirect);
+      uint32_t err = addr_check(s, ind, 16);
+      if (err)
+         return err;
+      if (draw_ready(s))
+         mtl_draw_primitives_indirect(s->enc, arg, ind);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_DRAW_INDEXED_INDIRECT: { /* 1.3 */
+      WANT(KOSM_WORDS(struct kosm_s_draw_indexed_indirect));
+      RENDER();
+      if ((arg & 7) > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP || (arg >> 4))
+         return (arg >> 4) ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+      const struct kosm_s_draw_indexed_indirect *d = (const void *)rec;
+      uint64_t ind = kosm_u64_get(d->indirect);
+      uint32_t err = addr_check(s, ind, 20);
+      if (err)
+         return err;
+      if (draw_ready(s))
+         mtl_draw_indexed_primitives_indirect(s->enc, arg & 7, (arg >> 3) & 1,
+                                              kosm_u64_get(d->index_address),
+                                              kosm_u64_get(d->index_length), ind);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_DISPATCH_INDIRECT:          /* 1.3 */
+   case KOSM_OP_S_DISPATCH_THREADS_INDIRECT: { /* 1.3 */
+      const bool groups = op == KOSM_OP_S_DISPATCH_INDIRECT;
+      WANT(groups ? KOSM_WORDS(struct kosm_s_dispatch_indirect)
+                  : KOSM_WORDS(struct kosm_s_indirect));
+      COMPUTE();
+      if (arg)
+         return KOSM_ERR_OP;
+      const struct kosm_s_dispatch_indirect *d = (const void *)rec;
+      if (groups) {
+         uint64_t local = (uint64_t)d->local[0] * d->local[1] * d->local[2];
+         if (d->pad)
+            return KOSM_ERR_OP;
+         if (!local || local > 1024)
+            return KOSM_ERR_RANGE;
+      }
+      uint64_t ind = kosm_u64_get(d->indirect);
+      uint32_t err = addr_check(s, ind, 12);
+      if (err)
+         return err;
+      if (!s->compute_pipeline)
+         return KOSM_ERR_STREAM;
+      if (!s->compute_pipeline_set) {
+         void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get(s->compute_pipeline->pl) : NULL;
+         if (p)
+            mtl_compute_set_pipeline_state(s->enc, p);
+         s->compute_pipeline_set = true;
+         s->skip_draws = !p;
+         s->compute_max_threads =
+            p ? kosm_host_pipeline_max_threads(s->compute_pipeline->pl) : 0;
+      }
+      if (s->skip_draws) {
+         atomic_fetch_add(&c->host->st.refusals, 1);
+         return KOSM_ERR_NONE;
+      }
+      if (groups && (uint64_t)d->local[0] * d->local[1] * d->local[2] >
+                       s->compute_max_threads)
+         return skip_dispatch(s, (uint64_t)d->local[0] * d->local[1] * d->local[2]);
+      if (groups)
+         mtl_dispatch_threadgroups_with_indirect_buffer(
+            s->enc, ind,
+            (struct mtl_size){d->local[0], d->local[1], d->local[2]});
+      else
+         mtl_dispatch_threads_with_indirect_buffer(s->enc, ind);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_VISIBILITY_MODE: { /* 1.3 */
+      WANT(KOSM_WORDS(struct kosm_s_visibility_mode));
+      RENDER();
+      const struct kosm_s_visibility_mode *v = (const void *)rec;
+      if (arg > MTL_VISIBILITY_RESULT_MODE_COUNTING)
+         return arg & ~3u ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+      if (arg == MTL_VISIBILITY_RESULT_MODE_DISABLED) {
+         if (v->result.region || v->result.offset)
+            return KOSM_ERR_OP;
+         if (s->vis)
+            mtl_set_visibility_result_mode(s->enc, arg, 0);
+         return KOSM_ERR_NONE;
+      }
+      /* the result in the pass's visibility region, 8-byte aligned */
+      if (!s->vis || v->result.region != s->vis->id || (v->result.offset & 7) ||
+          !ref_check(c, v->result, 8))
+         return KOSM_ERR_REGION;
+      mtl_set_visibility_result_mode(s->enc, arg, v->result.offset);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_DEPTH_BOUNDS: { /* 1.3 */
+      WANT(KOSM_WORDS(struct kosm_s_depth_bounds));
+      RENDER();
+      if (arg)
+         return KOSM_ERR_OP;
+      const struct kosm_s_depth_bounds *b = (const void *)rec;
+      /* Vulkan takes any bounds while the test is off, and
+       * KosmicKrisp sends them as set; Metal wants 0 <= min <= max <= 1.
+       * Clamp to [0, 1] (a NaN to 0 and 1); min > max lets no sample pass
+       * in Vulkan, here the empty range [max, max] is nearest */
+      float lo = b->min >= 0.0f ? (b->min <= 1.0f ? b->min : 1.0f) : 0.0f;
+      float hi = b->max <= 1.0f ? (b->max >= 0.0f ? b->max : 0.0f) : 1.0f;
+      if (lo > hi)
+         lo = hi;
+      mtl_set_depth_test_bounds(s->enc, lo, hi);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_COPY_TEXTURE: { /* 1.3 */
+      WANT(KOSM_WORDS(struct kosm_s_copy_texture));
+      COMPUTE();
+      if (arg)
+         return KOSM_ERR_OP;
+      const struct kosm_s_copy_texture *cp = (const void *)rec;
+      struct kh_obj *st, *dt;
+      uint32_t err = texture_target(c, cp->src, cp->src_level, cp->src_slice, &st);
+      if (!err)
+         err = texture_target(c, cp->dst, cp->dst_level, cp->dst_slice, &dt);
+      if (err)
+         return err;
+      /* one sample (no blits of multisampled textures), formats of one
+       * size class (Metal copies bytes), BC alike on both sides */
+      const struct kh_format *sf = kh_format(st->format), *df = kh_format(dt->format);
+      const uint32_t sb = bc_block_bytes(st->format), db = bc_block_bytes(dt->format);
+      if (st->samples != 1 || dt->samples != 1 || !sf || !df ||
+          sf->bytes != df->bytes || sb != db ||
+          (!sf->bytes && !sb && st->format != dt->format))
+         return KOSM_ERR_RANGE;
+      const struct kh_obj *tt[2] = {st, dt};
+      const uint32_t *org[2] = {cp->src_origin, cp->dst_origin};
+      const uint32_t lvl[2] = {cp->src_level, cp->dst_level};
+      for (int i = 0; i < 2; i++) {
+         const struct kh_obj *t = tt[i];
+         uint32_t lw = minify(t->width, lvl[i]), lh = minify(t->height, lvl[i]);
+         uint32_t ld = t->type == MTL_TEXTURE_TYPE_3D ? minify(t->depth, lvl[i]) : 1;
+         uint32_t aw = sb ? (lw + 3) & ~3u : lw, ah = sb ? (lh + 3) & ~3u : lh;
+         if (!cp->size[0] || !cp->size[1] || !cp->size[2] ||
+             org[i][0] >= lw || cp->size[0] > aw - org[i][0] ||
+             org[i][1] >= lh || cp->size[1] > ah - org[i][1] ||
+             org[i][2] >= ld || cp->size[2] > ld - org[i][2] ||
+             (sb && ((org[i][0] | org[i][1]) & 3)) ||
+             (t->type == MTL_TEXTURE_TYPE_3D &&
+              (i ? cp->dst_slice : cp->src_slice)))
+            return KOSM_ERR_RANGE;
+      }
+      /* Metal: a compressed region clamps to the source's edge */
+      uint32_t sx = cp->size[0], sy = cp->size[1];
+      uint32_t slw = minify(st->width, cp->src_level), slh = minify(st->height, cp->src_level);
+      if (sx > slw - cp->src_origin[0])
+         sx = slw - cp->src_origin[0];
+      if (sy > slh - cp->src_origin[1])
+         sy = slh - cp->src_origin[1];
+      /* planes views: their slice is a plane of the 3D texture */
+      uint32_t sl = cp->src_slice, sv = cp->src_level, sz = cp->src_origin[2], pl;
+      uint32_t dl = cp->dst_slice, dv = cp->dst_level, dz = cp->dst_origin[2];
+      if (st->planes && tex_plane(st, &sv, &sl, &pl))
+         sz = pl;
+      if (dt->planes && tex_plane(dt, &dv, &dl, &pl))
+         dz = pl;
+      mtl_copy_from_texture_to_texture(
+         s->enc, st->mtl, sl, sv,
+         (struct mtl_origin){cp->src_origin[0], cp->src_origin[1], sz},
+         (struct mtl_size){sx, sy, cp->size[2]}, dt->mtl, dl, dv,
+         (struct mtl_origin){cp->dst_origin[0], cp->dst_origin[1], dz});
+      return KOSM_ERR_NONE;
+   }
+   default:
+      /* S_BEGIN in the middle, planned stream ops, ring ops, 0x80..0xff */
+      return KOSM_ERR_OP;
+   }
+#undef WANT
+#undef RENDER
+#undef COMPUTE
+}
+
+/* One command buffer: from the first chunk to S_END. 0 or KOSM_ERR_*. */
+static uint32_t
+encode_stream(struct kh_stream *s, struct kosm_ref first)
+{
+   uint32_t err = stream_at(s, first);
+   if (err)
+      return err;
+   err = stream_next(s);
+   if (err)
+      return err;
+   if (kosm_hdr_op(s->rec[0]) != KOSM_OP_S_BEGIN ||
+       s->words != KOSM_WORDS(struct kosm_s_begin) ||
+       kosm_hdr_arg(s->rec[0]) != KOSM_STREAM_DIALECT_KK || s->rec[1])
+      return KOSM_ERR_STREAM;
+   bool end = false;
+   while (!end) {
+      err = stream_next(s);
+      if (err)
+         return err;
+      err = stream_record(s, &end);
+      if (err)
+         return err;
+   }
+   return KOSM_ERR_NONE;
+}
+
+struct kh_feedback {
+   struct kh_ctx *ctx;
+   uint32_t queue;
+   uint32_t flags;
+   uint64_t commit_no;
+};
+
+void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
+                    uint32_t flags, uint32_t error, double start, double end);
+
+static void
+feedback(struct mtl_feedback_data *d)
+{
+   struct kh_feedback *f = d->user_data;
+   kh_commit_done(f->ctx, f->queue, f->commit_no, f->flags, d->error,
+                  d->gpu_start, d->gpu_end);
+   free(f);
+}
+
+void
+kh_encode_commit(struct kh_queue *q, struct kh_work *w)
+{
+   struct kh_ctx *c = q->ctx;
+   /* an allocator whose last commit completed */
+   uint32_t a = q->next_allocator;
+   q->next_allocator = (a + 1) % KH_ALLOCATORS;
+   while (q->allocator_commit[a] &&
+          atomic_load_explicit((_Atomic uint64_t *)&q->done_upto,
+                               memory_order_acquire) < q->allocator_commit[a]) {
+      if (atomic_load(&c->refused) || q->stop) {
+         kh_commit_skipped(q, w);
+         return;
+      }
+      struct timespec ts = {0, 20000};
+      nanosleep(&ts, NULL);
+   }
+   if (!q->allocator[a])
+      q->allocator[a] = mtl_new_command_allocator(c->host->device);
+   mtl_command_allocator_reset(q->allocator[a]);
+   q->allocator_commit[a] = w->commit_no;
+
+   void *pool = kh_x_pool_push();
+   uint32_t err = KOSM_ERR_NONE;
+   uint32_t made = 0;
+   struct kh_stream s;
+   for (uint32_t i = 0; i < w->count && !err; i++) {
+      if (!q->cmdbuf[i])
+         q->cmdbuf[i] = mtl_new_command_buffer(c->host->device);
+      memset(&s, 0, sizeof(s));
+      s.c = c;
+      s.cmd = q->cmdbuf[i];
+      mtl_begin_command_buffer(s.cmd, q->allocator[a]);
+      made++;
+      err = encode_stream(&s, w->chunk[i]);
+      if (err)
+         end_encoder(&s);
+      mtl_end_command_buffer(s.cmd);
+      atomic_fetch_add(&c->host->st.stream_records, s.records);
+   }
+   if (err) {
+      /* the stream record's words in the line (this thread's own
+       * text: c->what and c->why are the ring thread's) */
+      char what[200] = "";
+      if (s.words) {
+         memcpy(what, "stream record, ", 15);
+         kh_describe(c, s.rec, s.words, what + 15, sizeof(what) - 15);
+      }
+      kh_refuse_text(c, err, w->ring_end, s.words ? kosm_hdr_op(s.rec[0]) : 0,
+                     what, "");
+      kh_x_pool_drain(&pool);
+      kh_commit_skipped(q, w); /* never committed, done all the same */
+      return;
+   }
+   struct kh_feedback *f = malloc(sizeof(*f));
+   f->ctx = c;
+   f->queue = q->index;
+   f->flags = w->flags;
+   f->commit_no = w->commit_no;
+   mtl_commit_options *opt = mtl_new_commit_options();
+   mtl_commit_options_add_feedback_handler(opt, feedback, f);
+   mtl_command_queue_commit(q->mtl_queue, q->cmdbuf, made, opt);
+   mtl_release(opt);
+   kh_x_pool_drain(&pool);
+}
+
+void
+kh_ctx_release_all(struct kh_ctx *c)
+{
+   for (uint32_t p = 0; p < KH_PAGES; p++) {
+      if (!c->pages[p])
+         continue;
+      for (uint32_t i = 0; i < (1u << KH_PAGE_BITS); i++)
+         kh_obj_release(atomic_load(&c->pages[p][i]));
+      free(c->pages[p]);
+      c->pages[p] = NULL;
+   }
+   for (uint32_t r = 0; r < c->regions_count; r++) {
+      kh_region_release(c, atomic_load(&c->regions[r]));
+      c->regions[r] = NULL;
+   }
+   while (c->graves) {
+      struct kh_grave *g = c->graves;
+      c->graves = g->next;
+      kh_obj_release(g->obj);
+      kh_region_release(c, g->region);
+      free(g);
+   }
+}

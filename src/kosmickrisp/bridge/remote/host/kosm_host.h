@@ -1,0 +1,154 @@
+/*
+ * Copyright 2026 the Guesthouse authors
+ * SPDX-License-Identifier: MIT
+ *
+ * libkosm_host: the helper's half of Kosmodrom (PROTOCOL.md section 12), as the C
+ * interface the Rust helper (guesthouse-pvg-host, crates/pvg-host/src/
+ * bypass/dylib.rs) loads with dlopen.
+ *
+ * The Rust side keeps what it has: QEMU's socket, guest RAM, interrupts, the
+ * IOSurface mapper. It hands the dylib, once SETUP arrived:
+ *  - host pointers to the device page and the kernel block (both guest RAM
+ *    the guest kernel allocated, mapped through guest_ram.rs);
+ *  - the doorbell's read end (QEMU's ioeventfd for BAR 4 page 0: an eventfd
+ *    or the read end of a pipe; any byte or count readable means "rung");
+ *  - a callback that turns guest memory (a context block or a region) into a
+ *    host pointer;
+ *  - a callback that raises MSI vector 2.
+ *
+ * The dylib then fills the device page (caps, magic last), runs one ring
+ * thread (polls every context and the kernel ring, sleeps on the doorbell as
+ * PROTOCOL.md section 5 says) and one encode thread per context queue, and
+ * calls Metal through this tree's bridge/ *.m files.
+ *
+ * Every pointer handed in stays owned by the caller and must stay mapped
+ * until kosm_host_stop() returned. All callbacks may be called from the
+ * dylib's own threads, concurrently.
+ */
+#ifndef KOSM_HOST_H
+#define KOSM_HOST_H 1
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Bumped when this interface changes; the Rust side compares it with
+ * kosm_host_abi() before it calls anything else. */
+#define KOSM_HOST_ABI 2u /* 2: retain_surface */
+
+/* Guest memory -> host pointer, or NULL if the range is not guest RAM the
+ * helper may touch (the dylib then refuses the context or the region).
+ *  ctx    context index 0..63
+ *  region region id in the context; 0 for the context block itself
+ *  kind   KOSM_REGION_GUEST (where = guest physical address) or
+ *         KOSM_REGION_WINDOW (where = offset in BAR 4's window), for regions
+ *         and context blocks alike (K_CTX_OPEN's kind, protocol 1.2);
+ *         KOSM_REGION_SURFACE is not asked here (surface module)
+ *  where  see kind
+ *  size   bytes, a multiple of KOSM_HOST_PAGE
+ * The pointer must stay valid until the matching unmap (or kosm_host_stop()).
+ * It must be KOSM_HOST_PAGE aligned for GUEST and WINDOW regions (the dylib
+ * wraps them as an MTLBuffer without a copy). */
+typedef void *(*kosm_host_map_fn)(void *user, uint32_t ctx, uint32_t region,
+                                 uint32_t kind, uint64_t where, uint64_t size);
+
+/* The dylib no longer uses what map returned for (ctx, region); optional. */
+typedef void (*kosm_host_unmap_fn)(void *user, uint32_t ctx, uint32_t region,
+                                  void *ptr, uint64_t size);
+
+/* Raise MSI vector 2 towards the guest (through QEMU's socket). Called at
+ * most once per pass of the ring thread or per completion batch, only when
+ * the kernel block's ctx_wait[] asks for it. Must not block for long. */
+typedef void (*kosm_host_irq_fn)(void *user);
+
+/* Mapping id -> the IOSurface mapper's IOSurfaceRef, retained for the caller
+ * (+1), or NULL. Same type as kosm_host_surface.h's kosm_host_surface_retain_fn.
+ * Called from the dylib's ring thread at K_REGION_NEW of kind SURFACE. */
+typedef void *(*kosm_host_retain_surface_fn)(void *user, uint32_t mapping_id);
+
+/* A log line (no newline at its end), optional; NULL logs to stderr. */
+typedef void (*kosm_host_log_fn)(void *user, int level, const char *line);
+
+#define KOSM_HOST_LOG_ERROR 0
+#define KOSM_HOST_LOG_WARN 1
+#define KOSM_HOST_LOG_INFO 2
+#define KOSM_HOST_LOG_DEBUG 3
+
+struct kosm_host_config {
+   uint32_t struct_size;        /* sizeof(struct kosm_host_config) */
+   uint32_t abi;                /* KOSM_HOST_ABI */
+
+   void *device_page;           /* struct kosm_device_page, KOSM_HOST_PAGE */
+   void *kernel_block;          /* struct kosm_kernel_block + kernel ring */
+   uint64_t kernel_block_size;  /* bytes mapped at kernel_block */
+   int32_t doorbell_fd;         /* read end; -1: no doorbell, poll with naps */
+   uint32_t helper_epoch;       /* written to the device page (+1 a start) */
+   int64_t counter_offset;      /* Mac counter - guest counter (clock line) */
+
+   void *user;                  /* passed to every callback */
+   kosm_host_map_fn map;
+   kosm_host_unmap_fn unmap;     /* optional */
+   kosm_host_irq_fn raise_irq;
+   kosm_host_log_fn log;         /* optional */
+   int32_t log_level;           /* KOSM_HOST_LOG_*, lines above it dropped */
+
+   /* Tuning, 0 = default. */
+   uint32_t spin_us;            /* ring thread busy polling after work, 20 */
+   uint32_t nap_us;             /* naps after the spin, 50 */
+   uint32_t naps;               /* naps before it sleeps on the doorbell, 20 */
+   uint32_t pad0;
+
+   const char *archive_path;    /* pipeline archive (kosm_host_pipeline.h);
+                                   NULL: its default, "": none */
+   kosm_host_retain_surface_fn retain_surface; /* NULL: SURFACE regions are
+                                   refused (ABI 2) */
+};
+
+struct kosm_host;
+
+/* The interface version the dylib was built with (KOSM_HOST_ABI). */
+uint32_t kosm_host_abi(void);
+
+/* Fills the device page (caps, then version and magic, helper_state READY),
+ * starts the ring thread. NULL on failure (no Metal device, a config the
+ * dylib does not understand, a kernel block too small); the reason is
+ * logged. */
+struct kosm_host *kosm_host_start(const struct kosm_host_config *config);
+
+/* Wakes the ring thread at once (as the doorbell would), e.g. after the
+ * guest kernel resent SETUP. Safe from any thread. */
+void kosm_host_kick(struct kosm_host *host);
+
+/* Stops the threads, lets running commits finish, releases every Metal
+ * object, sets helper_state to KOSM_HELPER_GONE in the device page, calls
+ * unmap for what is still mapped. The doorbell fd stays the caller's. */
+void kosm_host_stop(struct kosm_host *host);
+
+/* Counters for the helper's log and the scope tool; any time, any thread. */
+struct kosm_host_stats {
+   uint64_t passes;             /* ring thread passes */
+   uint64_t sleeps;             /* times it slept on the doorbell */
+   uint64_t doorbells;          /* wakes by the doorbell */
+   uint64_t records;            /* context ring records decoded */
+   uint64_t kernel_records;     /* kernel ring records */
+   uint64_t stream_records;     /* stream records encoded */
+   uint64_t commits;            /* COMMITs handed to encode threads */
+   uint64_t completed;          /* commits whose completion was written */
+   uint64_t irqs;               /* raise_irq calls */
+   uint64_t refused;            /* contexts refused */
+   uint64_t refusals;           /* non-fatal skips (draws of failed pipelines) */
+   uint64_t contexts;           /* open now */
+   uint64_t ring_cpu_ns;        /* the ring thread's CPU (user + system) */
+   uint64_t encode_cpu_ns;      /* every encode thread's CPU, summed */
+   uint64_t threads_cpu_ns;     /* every other thread of the dylib (feedback,
+                                   creation workers), summed when known */
+};
+void kosm_host_stats(struct kosm_host *host, struct kosm_host_stats *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KOSM_HOST_H */

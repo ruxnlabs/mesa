@@ -1,0 +1,139 @@
+/*
+ * Copyright 2026 the Guesthouse authors
+ * SPDX-License-Identifier: MIT
+ *
+ * Kosmodrom helper: libraries, pipelines, the pipeline archive (PROTOCOL.md section 8).
+ *
+ * One kosm_host_pipelines per helper (per Metal device), shared by every
+ * context. Threads:
+ *  - the ring thread calls kosm_host_library_get() and
+ *    kosm_host_pipeline_render() / _compute(); neither waits for Metal's
+ *    compiler: libraries are made from bytes (no compile for AIR), pipelines
+ *    are queued on the module's own queue at QoS utility, at most
+ *    KOSM_PIPELINE_IN_FLIGHT of them in Metal's compiler at once, and the
+ *    handle is usable at once;
+ *  - an encode thread calls kosm_host_pipeline_get() at the first draw or
+ *    dispatch that names the pipeline; only that thread waits, only for that
+ *    one pipeline, and a build still in the queue then starts at once at
+ *    QoS user-initiated;
+ *  - the archive is opened once in kosm_host_pipelines_create() and saved in
+ *    the background (and at destroy).
+ *
+ * Object ids stay the ring's: its table maps a guest id to the handle returned here
+ * and releases it once the commits read before the id's DESTROY completed.
+ */
+#ifndef KOSM_HOST_PIPELINE_H
+#define KOSM_HOST_PIPELINE_H 1
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../kosm_protocol.h"
+#include "../../mtl_types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct kosm_host_pipelines;
+struct kosm_host_pipeline;
+
+/* Archive path: archive_path if not NULL, else $GUESTHOUSE_KOSM_ARCHIVE, else
+ * ~/Library/Caches/<main bundle id, or "com.ruxn.guesthouse.pvg-host">/
+ * kosm-pipelines.mtl4archive. An empty string turns the archive off. Opens the
+ * archive (if the file is there) before returning. NULL if Metal refuses a
+ * compiler. */
+struct kosm_host_pipelines *
+kosm_host_pipelines_create(mtl_device *device, const char *archive_path);
+
+/* Waits for queued builds, saves the archive, frees everything. Handles still
+ * held stay valid until released. */
+void kosm_host_pipelines_destroy(struct kosm_host_pipelines *p);
+
+/* Library from a CREATE_LIBRARY record and its bytes (read here, in place;
+ * the caller may let the guest reuse them when this returns). Kept by a hash
+ * of the bytes the helper computes itself (the record's hash is not trusted
+ * across processes) for every context. Returns a retained mtl_library
+ * (mtl_release() it) or NULL when Metal refuses it (logged, counted). */
+mtl_library *
+kosm_host_library_get(struct kosm_host_pipelines *p,
+                     const struct kosm_create_library *rec,
+                     const void *bytes);
+
+/* Pipelines. vertex/fragment/function are function descriptors from
+ * mtl_new_library_function_descriptor() (NULL: none); the module retains what
+ * it needs. Never NULL (a refused build is a handle whose get() is NULL). The
+ * returned handle holds one reference. */
+struct kosm_host_pipeline *
+kosm_host_pipeline_render(struct kosm_host_pipelines *p,
+                         const struct kosm_create_render_pipeline *rec,
+                         mtl_function_descriptor *vertex,
+                         mtl_function_descriptor *fragment);
+
+struct kosm_host_pipeline *
+kosm_host_pipeline_compute(struct kosm_host_pipelines *p,
+                          const struct kosm_create_compute_pipeline *rec,
+                          mtl_function_descriptor *function);
+
+/* The Metal object (id<MTLRenderPipelineState> or
+ * id<MTLComputePipelineState>), not retained for the caller: valid while the
+ * handle is. Waits until the build ended if it has not; NULL if Metal refused
+ * it (logged once; the decoder skips the draw and counts a refusal). Lock-free
+ * once built. */
+void *kosm_host_pipeline_get(struct kosm_host_pipeline *pl);
+
+/* A built compute pipeline's maxTotalThreadsPerThreadgroup (0 if none);
+ * call after kosm_host_pipeline_get() returned it. */
+uint32_t kosm_host_pipeline_max_threads(const struct kosm_host_pipeline *pl);
+
+/* MTLRenderPassAttachmentDescriptor.depthPlane (resolve: resolveDepthPlane),
+ * which the bridge's .m files do not set; here because the helper's other
+ * Objective-C file is built without ARC. */
+void kosm_host_attachment_depth_plane(void *descriptor, uint32_t plane,
+                                     bool resolve);
+
+/* MTL4RenderPassDescriptor.visibilityResultType = accumulate: under
+ * the default (reset) Metal keeps about 16383 visibility results for the
+ * passes of a command buffer in a row and every result past them reads 0,
+ * and a later pass on the same buffer zeroes its result at offset 0. The
+ * guest zeroes each query when it resets it (vkCmdResetQueryPool, host
+ * reset), so adding to it is right; offsets stay below 256 KiB (a page of
+ * 32768 queries). */
+void kosm_host_visibility_accumulate(void *descriptor);
+
+/* true once the build ended (built or refused); never waits. */
+bool kosm_host_pipeline_ready(const struct kosm_host_pipeline *pl);
+
+void kosm_host_pipeline_retain(struct kosm_host_pipeline *pl);
+void kosm_host_pipeline_release(struct kosm_host_pipeline *pl);
+
+struct kosm_host_pipeline_stats {
+   uint64_t libraries;          /* made */
+   uint64_t library_hits;       /* served from the cache */
+   uint64_t library_refused;
+   uint64_t queued;             /* pipelines handed to the queue */
+   uint64_t built;
+   uint64_t refused;
+   uint64_t waits;              /* get() calls that had to wait */
+   uint64_t hurried;            /* of them, builds the waiter started at
+                                   user-initiated QoS ahead of the queue */
+   uint64_t wait_ns;            /* their summed wait */
+   uint64_t wait_max_ns;
+   uint64_t archive_open_ns;    /* 0: no archive file at start */
+   uint64_t archive_bytes;      /* at open, then after each save */
+   uint64_t saves;
+};
+void kosm_host_pipelines_stats(struct kosm_host_pipelines *p,
+                              struct kosm_host_pipeline_stats *out);
+
+/* Saves the archive now if pipelines were built since the last save; returns
+ * when written. The module also saves by itself, in the background, a few
+ * seconds after the last build of a burst. */
+void kosm_host_pipelines_save(struct kosm_host_pipelines *p);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KOSM_HOST_PIPELINE_H */

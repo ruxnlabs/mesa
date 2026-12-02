@@ -1,0 +1,280 @@
+/*
+ * Copyright 2026 the Guesthouse authors
+ * SPDX-License-Identifier: MIT
+ *
+ * libkosm_host, inside: what kosm_host_ring.c (threads, rings, completion),
+ * kosm_host_decode.c (records -> bridge/ *.m calls) and kosm_host_extra.m
+ * (Metal calls this tree's .m files lack) share. Not an interface.
+ *
+ * Trust: everything in the device page's caps and every helper-written
+ * line is ours; everything a process can write (its context block, its
+ * regions, its streams) is read once into the helper's own memory and
+ * checked there before any use. Pointers, indices and lengths never come
+ * from guest memory unchecked.
+ */
+#ifndef KOSM_HOST_PRIV_H
+#define KOSM_HOST_PRIV_H 1
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kosm_host.h"
+#include "../kosm_protocol.h"
+#include "../../mtl_types.h"
+
+struct kosm_host_pipelines;
+struct kosm_host_pipeline;
+
+/* Object kinds in a context's id table. */
+enum kh_kind {
+   KH_NONE = 0,
+   KH_TEXTURE,      /* textures and views (views have parent != 0) */
+   KH_SAMPLER,
+   KH_LIBRARY,
+   KH_FUNCTION,
+   KH_RENDER_PIPELINE,
+   KH_COMPUTE_PIPELINE,
+   KH_DEPTH_STENCIL,
+   KH_ARG_TABLE,
+   KH_FENCE,
+   KH_EVENT,
+   KH_SHARED_EVENT,
+};
+
+/* One object; immutable once published in the table (atomic pointer), freed
+ * only after every commit read before its DESTROY completed. */
+struct kh_obj {
+   uint32_t kind;
+   uint32_t id;
+   void *mtl;                         /* retained Metal object, or NULL */
+   struct kosm_host_pipeline *pl;      /* pipelines */
+   /* textures */
+   uint32_t width, height, depth, layers;
+   uint16_t format;
+   uint8_t type, levels, samples, is_view, from_region, resident;
+   /* a 2D or 2D-array view of a 3D texture: Metal makes no such
+    * view, so mtl is the 3D texture itself and the view's slice s is its
+    * depth plane plane_base + s at level level_base + level (as on the PVG
+    * path, bridge/pvg/mtl_heap.c) */
+   uint8_t planes, level_base;
+   uint32_t plane_base;
+   /* argument tables */
+   uint32_t max_buffers;
+   /* shared events */
+   uint32_t slot;
+   void *listener_ctx;
+   /* textures over a SURFACE region hold it */
+   struct kh_region *surface_region;
+   struct kh_ctx *ctx;
+};
+
+/* One region; immutable once published, freed like objects. */
+struct kh_region {
+   uint32_t id, serial, kind, flags;
+   uint64_t size;
+   uint8_t *ptr;                      /* host mapping (GUEST/WINDOW) */
+   void *buffer;                      /* id<MTLBuffer> over ptr */
+   uint64_t gpu;
+   struct kosm_host_surface *surface;  /* SURFACE regions (module) */
+   uint32_t refs;                     /* the table's + one a texture on it */
+};
+
+/* Something released after commits complete. */
+struct kh_grave {
+   struct kh_grave *next;
+   uint64_t after[KOSM_MAX_QUEUES];    /* handed commit_no per queue at death */
+   struct kh_obj *obj;
+   struct kh_region *region;
+   uint32_t free_seq;                 /* region frees: answered in order */
+};
+
+#define KH_PAGE_BITS 12u
+#define KH_PAGES ((KOSM_ID_MAX + 1u) >> KH_PAGE_BITS)  /* 256 */
+
+/* Work an encode thread does, in ring order. */
+struct kh_work {
+   struct kh_work *next;
+   uint32_t op;                       /* KOSM_OP_COMMIT / QUEUE_* */
+   uint32_t count;
+   uint32_t flags;
+   uint32_t gate_slot;
+   uint64_t commit_no;
+   uint64_t ring_end;                 /* ring position after the record */
+   uint64_t value;
+   uint64_t t_handed;                 /* mach time the ring thread handed it */
+   struct kh_obj *event;
+   struct kosm_ref chunk[16];
+};
+
+#define KH_ALLOCATORS 8u
+#define KH_WINDOW 64u                 /* commits in flight a queue, >= ALLOCATORS */
+
+struct kh_ctx;
+
+struct kh_queue {
+   struct kh_ctx *ctx;
+   uint32_t index;
+   void *mtl_queue;
+   pthread_t thread;
+   mach_port_t thread_port;
+   bool thread_started;
+   pthread_mutex_t lock;
+   pthread_cond_t cond;
+   struct kh_work *head, *tail;
+   bool stop;
+   /* ring thread only */
+   uint64_t handed;                   /* last commit_no handed */
+   /* encode thread only */
+   void *allocator[KH_ALLOCATORS];
+   uint64_t allocator_commit[KH_ALLOCATORS];
+   void *cmdbuf[16];
+   uint32_t next_allocator;
+   /* completion (Metal's feedback thread, under ctx->compl_lock) */
+   uint64_t done_upto;
+   uint8_t done[KH_WINDOW];
+   uint8_t done_flags[KH_WINDOW];
+   uint32_t done_error[KH_WINDOW];
+   uint64_t done_start[KH_WINDOW], done_end[KH_WINDOW];
+};
+
+struct kh_ctx {
+   struct kosm_host *host;
+   uint32_t index;
+   uint32_t open_serial;
+   uint32_t pid;
+   uint32_t queues;
+   uint8_t *block;                    /* host mapping of the context block */
+   uint64_t block_size;
+   /* layout from K_CTX_OPEN, checked */
+   uint32_t ring_offset, ring_size;
+   uint32_t compl_offset, compl_count;
+   uint32_t values_offset, values_count;
+   uint32_t events_offset, events_count;
+   uint32_t regions_offset, regions_count;
+   struct kosm_ctx_header *hdr;
+   struct kosm_kernel_ctx *kctx;
+
+   _Atomic(struct kh_obj *) *pages[KH_PAGES];
+   _Atomic(struct kh_region *) *regions; /* regions_count entries */
+   uint32_t pending_free_seq;         /* highest free_seq answered */
+   uint32_t announced_free_seq;       /* highest free_seq K_REGION_FREE named */
+
+   uint64_t head_seen;                /* ring_head read in this pass */
+   uint64_t tail;                     /* our read position */
+   _Atomic bool refused;
+   bool closing;
+   bool residency_dirty;
+   void *residency;
+   struct kh_queue q[KOSM_MAX_QUEUES];
+
+   pthread_mutex_t compl_lock;        /* completions, consumed, graves */
+   struct kh_grave *graves;
+   uint64_t encoded_pos[KOSM_MAX_QUEUES]; /* ring_end of last encoded work */
+   uint64_t pending_pos[KOSM_MAX_QUEUES]; /* ring_end of last handed work */
+
+   /* what a refusal or a failed view line says (ring thread) */
+   char what[256];                    /* the record's key fields */
+   char why[160];                     /* the check that failed */
+   uint32_t view_lines;               /* failed-view lines written */
+};
+
+struct kosm_host {
+   struct kosm_host_config cfg;
+   struct kosm_device_page *dp;
+   struct kosm_kernel_block *kb;
+   uint8_t *kring;
+   uint32_t kring_size;
+   uint64_t ktail;
+   void *device;
+   struct kosm_host_pipelines *pipelines;
+   pthread_t ring_thread;
+   mach_port_t ring_port;
+   _Atomic bool stop;
+   int kick_pipe[2];
+   struct kh_ctx *ctx[KOSM_MAX_CONTEXTS];
+   uint32_t open[KOSM_MAX_CONTEXTS];      /* ring thread: indices of ctx[] set */
+   uint32_t nopen;
+   pthread_mutex_t irq_lock;
+   uint64_t next_mem_ns;
+   uint64_t mem_last;                    /* allocated_bytes last written */
+   struct {
+      _Atomic uint64_t passes, sleeps, doorbells, records, kernel_records,
+         stream_records, commits, completed, irqs, refused, refusals;
+   } st;
+   _Atomic uint64_t encode_cpu_retired;  /* CPU of encode threads that ended */
+};
+
+/* kosm_host_ring.c */
+void kh_log(struct kosm_host *h, int level, const char *fmt, ...)
+   __attribute__((format(printf, 3, 4)));
+void kh_refuse(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op);
+/* the same with the record's fields and the failed check given */
+void kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
+                    const char *what, const char *why);
+/* the ring thread's refusal of a ring record: says its key fields too */
+void kh_refuse_rec(struct kh_ctx *c, uint32_t err, uint64_t pos,
+                   const uint32_t *rec, uint32_t words);
+/* a handed commit that is not run (refused context): completed at once,
+ * so the queue's done_upto reaches what was handed and graves go */
+void kh_commit_skipped(struct kh_queue *q, const struct kh_work *w);
+void kh_values_bumped(struct kh_ctx *c);
+uint64_t kh_now_ns(void);
+void kh_maybe_irq(struct kh_ctx *c, uint32_t bits);
+bool kh_queue_start(struct kh_ctx *c, uint32_t index);
+
+/* kosm_host_decode.c */
+struct kh_obj *kh_obj_get(struct kh_ctx *c, uint32_t id, uint32_t kind);
+struct kh_region *kh_region_get(struct kh_ctx *c, uint32_t id);
+/* a context ring record (already copied, words checked): 0 or KOSM_ERR_* */
+uint32_t kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
+                        uint64_t pos);
+void kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *r);
+void kh_region_free(struct kh_ctx *c, const struct kosm_k_region_free *r);
+void kh_obj_release(struct kh_obj *o);
+void kh_region_release(struct kh_ctx *c, struct kh_region *r);
+void kh_ctx_release_all(struct kh_ctx *c);
+/* an encode thread's commit */
+void kh_encode_commit(struct kh_queue *q, struct kh_work *w);
+void kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
+             uint32_t free_seq);
+void kh_reap(struct kh_ctx *c);
+/* the check that failed (c->why), and a ring record's key fields */
+void kh_why(struct kh_ctx *c, const char *fmt, ...)
+   __attribute__((format(printf, 2, 3)));
+void kh_describe(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
+                 char *out, size_t size);
+
+/* kosm_host_extra.m: Metal calls this tree's .m files do not have */
+struct kh_format {
+   uint16_t mtl;
+   uint8_t bytes;     /* bytes a pixel; 0: block compressed (no linear) */
+   uint8_t cls;       /* KH_FMT_* */
+};
+#define KH_FMT_FLOAT   0u
+#define KH_FMT_UINT    1u
+#define KH_FMT_SINT    2u
+#define KH_FMT_DEPTH   3u
+#define KH_FMT_STENCIL 4u
+#define KH_FMT_DS      5u
+const struct kh_format *kh_format(uint32_t mtl_format);
+void kh_x_fill_caps(void *device, struct kosm_caps *caps);
+void kh_x_clock(void *device, struct kosm_device_page *dp, int64_t counter_offset);
+void *kh_x_buffer_nocopy(void *device, void *ptr, uint64_t size, bool wc);
+void *kh_x_texture(void *device, void *buffer, uint64_t offset, uint32_t stride,
+                   const struct kosm_create_texture *t);
+void *kh_x_library(void *device, uint32_t kind, const void *bytes, uint64_t size);
+void kh_x_depth_store(void *encoder, uint32_t action);
+void kh_x_stencil_store(void *encoder, uint32_t action);
+void *kh_x_listen(void *shared_event, void *ctx_slot_target);
+void kh_x_notify(void *listener, void *shared_event, uint64_t value);
+void kh_x_unlisten(void *listener);
+uint64_t kh_x_allocated(void *device);
+void kh_x_pool_drain(void **pool);
+void *kh_x_pool_push(void);
+/* the slot a shared event mirrors into: called on the listener's queue */
+void kh_event_reached(void *target, uint64_t value);
+
+#endif /* KOSM_HOST_PRIV_H */

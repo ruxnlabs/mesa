@@ -1,0 +1,364 @@
+/*
+ * Copyright 2026 the Guesthouse authors
+ * SPDX-License-Identifier: MIT
+ *
+ * libkosm_host: the Metal calls the helper needs that this tree's upstream
+ * bridge/ *.m files do not have (PROTOCOL.md section 12): a buffer over
+ * guest memory without a copy, textures from a record (private, or linear
+ * over a region's buffer) without KosmicKrisp's image layout, MSL libraries
+ * from a helper copy, depth and stencil store actions, shared-event
+ * listeners, the caps and the clock. Built without ARC, as the .m files.
+ */
+#include "kosm_host_priv.h"
+
+#include <mach/mach_time.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+/* ------------------------------------------------------------------------
+ * Formats the helper takes. Anything else is refused (KOSM_ERR_RANGE).
+ * ------------------------------------------------------------------------ */
+
+#define F(fmt, b, c) {(uint16_t)MTLPixelFormat##fmt, b, KH_FMT_##c}
+static const struct kh_format formats[] = {
+   F(A8Unorm, 1, FLOAT), F(R8Unorm, 1, FLOAT), F(R8Unorm_sRGB, 1, FLOAT),
+   F(R8Snorm, 1, FLOAT), F(R8Uint, 1, UINT), F(R8Sint, 1, SINT),
+   F(R16Unorm, 2, FLOAT), F(R16Snorm, 2, FLOAT), F(R16Uint, 2, UINT),
+   F(R16Sint, 2, SINT), F(R16Float, 2, FLOAT), F(RG8Unorm, 2, FLOAT),
+   F(RG8Unorm_sRGB, 2, FLOAT), F(RG8Snorm, 2, FLOAT), F(RG8Uint, 2, UINT),
+   F(RG8Sint, 2, SINT), F(B5G6R5Unorm, 2, FLOAT), F(A1BGR5Unorm, 2, FLOAT),
+   F(ABGR4Unorm, 2, FLOAT), F(BGR5A1Unorm, 2, FLOAT),
+   F(R32Uint, 4, UINT), F(R32Sint, 4, SINT), F(R32Float, 4, FLOAT),
+   F(RG16Unorm, 4, FLOAT), F(RG16Snorm, 4, FLOAT), F(RG16Uint, 4, UINT),
+   F(RG16Sint, 4, SINT), F(RG16Float, 4, FLOAT), F(RGBA8Unorm, 4, FLOAT),
+   F(RGBA8Unorm_sRGB, 4, FLOAT), F(RGBA8Snorm, 4, FLOAT),
+   F(RGBA8Uint, 4, UINT), F(RGBA8Sint, 4, SINT), F(BGRA8Unorm, 4, FLOAT),
+   F(BGRA8Unorm_sRGB, 4, FLOAT), F(RGB10A2Unorm, 4, FLOAT),
+   F(RGB10A2Uint, 4, UINT), F(RG11B10Float, 4, FLOAT),
+   F(RGB9E5Float, 4, FLOAT), F(BGR10A2Unorm, 4, FLOAT),
+   F(RG32Uint, 8, UINT), F(RG32Sint, 8, SINT), F(RG32Float, 8, FLOAT),
+   F(RGBA16Unorm, 8, FLOAT), F(RGBA16Snorm, 8, FLOAT),
+   F(RGBA16Uint, 8, UINT), F(RGBA16Sint, 8, SINT), F(RGBA16Float, 8, FLOAT),
+   F(RGBA32Uint, 16, UINT), F(RGBA32Sint, 16, SINT),
+   F(RGBA32Float, 16, FLOAT),
+   F(BC1_RGBA, 0, FLOAT), F(BC1_RGBA_sRGB, 0, FLOAT), F(BC2_RGBA, 0, FLOAT),
+   F(BC2_RGBA_sRGB, 0, FLOAT), F(BC3_RGBA, 0, FLOAT),
+   F(BC3_RGBA_sRGB, 0, FLOAT), F(BC4_RUnorm, 0, FLOAT),
+   F(BC4_RSnorm, 0, FLOAT), F(BC5_RGUnorm, 0, FLOAT),
+   F(BC5_RGSnorm, 0, FLOAT), F(BC6H_RGBFloat, 0, FLOAT),
+   F(BC6H_RGBUfloat, 0, FLOAT), F(BC7_RGBAUnorm, 0, FLOAT),
+   F(BC7_RGBAUnorm_sRGB, 0, FLOAT),
+   F(Depth16Unorm, 2, DEPTH), F(Depth32Float, 4, DEPTH),
+   F(Stencil8, 1, STENCIL), F(Depth32Float_Stencil8, 0, DS),
+   F(X32_Stencil8, 0, STENCIL),
+};
+#undef F
+
+static const struct kh_format *by_format[KOSM_PIXEL_FORMATS];
+
+static void
+formats_init(void)
+{
+   static dispatch_once_t once;
+   dispatch_once(&once, ^{
+      for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
+         if (formats[i].mtl < KOSM_PIXEL_FORMATS)
+            by_format[formats[i].mtl] = &formats[i];
+   });
+}
+
+const struct kh_format *
+kh_format(uint32_t mtl_format)
+{
+   formats_init();
+   return mtl_format < KOSM_PIXEL_FORMATS ? by_format[mtl_format] : NULL;
+}
+
+/* ------------------------------------------------------------------------
+ * Caps and clock
+ * ------------------------------------------------------------------------ */
+
+void
+kh_x_fill_caps(void *device, struct kosm_caps *caps)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      formats_init();
+      strncpy(caps->name, dev.name.UTF8String ?: "", sizeof(caps->name) - 1);
+      NSString *arch = dev.architecture.name;
+      strncpy(caps->architecture, arch.UTF8String ?: "",
+              sizeof(caps->architecture) - 1);
+      caps->registry_id = dev.registryID;
+      caps->max_buffer_length = dev.maxBufferLength;
+      caps->recommended_working_set = dev.recommendedMaxWorkingSetSize;
+      caps->timestamp_frequency = 1000000000ull; /* GPU times are in ns */
+      uint32_t family = 0;
+      for (uint32_t f = MTLGPUFamilyApple1; f <= MTLGPUFamilyApple1 + 20; f++)
+         if ([dev supportsFamily:(MTLGPUFamily)f])
+            family = f - MTLGPUFamilyApple1 + 1;
+      caps->apple_family = family;
+      MTLSize t = dev.maxThreadsPerThreadgroup;
+      caps->max_threads_per_group[0] = (uint32_t)t.width;
+      caps->max_threads_per_group[1] = (uint32_t)t.height;
+      caps->max_threads_per_group[2] = (uint32_t)t.depth;
+      caps->max_threadgroup_memory = (uint32_t)dev.maxThreadgroupMemoryLength;
+      caps->max_argument_sampler_count =
+         (uint32_t)dev.maxArgumentBufferSamplerCount;
+      /* Sample counts Metal takes for every format Kosmodrom's Vulkan offers
+       * multisampled (the M5 takes 1, 2, 4 and 8 for each, checked with
+       * the validation layer). The 56 GPU restarts once seen in 4-sample
+       * passes came from the pass's raster sample count (fixed in
+       * render_begin); after it the renderpass group ran with 2 and 4
+       * samples without a restart and as PVG. So 2 and 4 are offered
+       * unless GUESTHOUSE_KOSM_MSAA=0; 8 only with GUESTHOUSE_KOSM_SAMPLES8=1
+       * (one 8-sample restart was never run again). */
+      const char *ms = getenv("GUESTHOUSE_KOSM_MSAA");
+      const char *s8 = getenv("GUESTHOUSE_KOSM_SAMPLES8");
+      const uint32_t top = ms && ms[0] == '0' ? 1 : s8 && s8[0] == '1' ? 8 : 4;
+      caps->sample_counts = 0;
+      for (uint32_t s = 1; s <= top; s *= 2)
+         if ([dev supportsTextureSampleCount:s])
+            caps->sample_counts |= 1u << s;
+      caps->features = KOSM_FEATURE_PRIVATE_TEXTURES | KOSM_FEATURE_METALLIB |
+                       KOSM_FEATURE_MSL;
+      if (dev.supportsBCTextureCompression)
+         caps->features |= KOSM_FEATURE_BC | KOSM_FEATURE_BC_3D;
+      if (dev.supports32BitFloatFiltering)
+         caps->features |= KOSM_FEATURE_FLOAT32_FILTERING;
+      caps->sparse_tile_bytes = 0;
+      caps->buffer_align = 256;
+      caps->region_align = KOSM_HOST_PAGE;
+      caps->max_region_size = 0xffffffffu - KOSM_HOST_PAGE + 1;
+      NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+      caps->os_version = (uint32_t)(v.majorVersion << 16 | v.minorVersion << 8 |
+                                    v.patchVersion);
+      memset(caps->linear_align_log2, 0xff, sizeof(caps->linear_align_log2));
+      for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+         const struct kh_format *f = &formats[i];
+         if (!f->bytes || f->cls >= KH_FMT_DEPTH)
+            continue;
+         NSUInteger a = [dev minimumLinearTextureAlignmentForPixelFormat:
+                                (MTLPixelFormat)f->mtl];
+         if (a && !(a & (a - 1)))
+            caps->linear_align_log2[f->mtl] = (uint8_t)__builtin_ctzll(a);
+      }
+   }
+}
+
+void
+kh_x_clock(void *device, struct kosm_device_page *dp, int64_t counter_offset)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTLTimestamp cpu = 0, gpu = 0;
+      [dev sampleTimestamps:&cpu gpuTimestamp:&gpu];
+      mach_timebase_info_data_t tb;
+      mach_timebase_info(&tb);
+      dp->clock_seq = 1;
+      atomic_thread_fence(memory_order_release);
+      dp->host_counter = mach_absolute_time();
+      dp->gpu_ts = gpu;
+      dp->counter_offset = counter_offset;
+      dp->counter_frequency = 1000000000ull * tb.denom / tb.numer;
+      atomic_thread_fence(memory_order_release);
+      dp->clock_seq = 2;
+   }
+}
+
+uint64_t
+kh_x_allocated(void *device)
+{
+   return ((id<MTLDevice>)device).currentAllocatedSize;
+}
+
+/* ------------------------------------------------------------------------
+ * Memory and textures
+ * ------------------------------------------------------------------------ */
+
+void *
+kh_x_buffer_nocopy(void *device, void *ptr, uint64_t size, bool wc)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTLResourceOptions o = MTLResourceStorageModeShared |
+                             MTLResourceHazardTrackingModeUntracked |
+                             (wc ? MTLResourceCPUCacheModeWriteCombined
+                                 : MTLResourceCPUCacheModeDefaultCache);
+      return [dev newBufferWithBytesNoCopy:ptr
+                                    length:size
+                                   options:o
+                               deallocator:nil];
+   }
+}
+
+void *
+kh_x_texture(void *device, void *buffer, uint64_t offset, uint32_t stride,
+             const struct kosm_create_texture *t)
+{
+   @autoreleasepool {
+      MTLTextureDescriptor *d = [[MTLTextureDescriptor new] autorelease];
+      d.textureType = (MTLTextureType)t->type;
+      d.pixelFormat = (MTLPixelFormat)t->pixel_format;
+      d.width = t->width;
+      d.height = t->height;
+      d.depth = t->depth;
+      d.arrayLength = t->layers;
+      d.mipmapLevelCount = t->levels;
+      d.sampleCount = t->samples;
+      d.usage = (MTLTextureUsage)t->usage;
+      d.allowGPUOptimizedContents = (t->flags & KOSM_TEXTURE_OPTIMIZED) != 0;
+      d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+      if (!buffer) {
+         d.storageMode = MTLStorageModePrivate;
+         return [(id<MTLDevice>)device newTextureWithDescriptor:d];
+      }
+      id<MTLBuffer> b = (id<MTLBuffer>)buffer;
+      d.resourceOptions = b.resourceOptions;
+      return [b newTextureWithDescriptor:d offset:offset bytesPerRow:stride];
+   }
+}
+
+void *
+kh_x_library(void *device, uint32_t kind, const void *bytes, uint64_t size)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      NSError *err = nil;
+      id<MTLLibrary> lib = nil;
+      if (kind == KOSM_LIBRARY_MSL) {
+         /* bytes is a NUL-terminated helper copy */
+         NSString *src = [NSString stringWithUTF8String:bytes];
+         if (src)
+            lib = [dev newLibraryWithSource:src options:nil error:&err];
+      } else {
+         dispatch_data_t data =
+            dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+         lib = [dev newLibraryWithData:data error:&err];
+         dispatch_release(data);
+      }
+      if (!lib && err)
+         NSLog(@"kosm_host: library refused: %@", err.localizedDescription);
+      return lib;
+   }
+}
+
+/* The fork's depth and stencil store actions (upstream .m lack them). */
+void
+kh_x_depth_store(void *encoder, uint32_t action)
+{
+   id e = (id)encoder;
+   if ([e respondsToSelector:@selector(setDepthStoreAction:)])
+      [e setDepthStoreAction:(MTLStoreAction)action];
+}
+
+void
+kh_x_stencil_store(void *encoder, uint32_t action)
+{
+   id e = (id)encoder;
+   if ([e respondsToSelector:@selector(setStencilStoreAction:)])
+      [e setStencilStoreAction:(MTLStoreAction)action];
+}
+
+/* ------------------------------------------------------------------------
+ * Shared events: Metal's own notification mirrors values into the slot
+ * ------------------------------------------------------------------------ */
+
+/* The target (kh_event_target, malloc'd by the decoder) is shared by the
+ * listener and every pending block: a box counts them and frees the target
+ * with the last. Blocks run on one serial queue, so unlisten marks the box
+ * dead on that queue: once it returns, no block reaches the context again
+ * (a context close frees the block's pages right after). */
+struct kh_target_box {
+   _Atomic uint32_t refs;
+   bool dead;                 /* touched on the events queue only */
+   void *target;
+};
+
+struct kh_listener {
+   MTLSharedEventListener *listener;
+   struct kh_target_box *box;
+};
+
+static dispatch_queue_t
+kh_events_queue(void)
+{
+   static dispatch_queue_t q;
+   static dispatch_once_t once;
+   dispatch_once(&once, ^{
+      q = dispatch_queue_create("kosm-events", DISPATCH_QUEUE_SERIAL);
+   });
+   return q;
+}
+
+static void
+kh_box_unref(struct kh_target_box *b)
+{
+   if (atomic_fetch_sub_explicit(&b->refs, 1, memory_order_acq_rel) == 1) {
+      free(b->target);
+      free(b);
+   }
+}
+
+void *
+kh_x_listen(void *shared_event, void *target)
+{
+   (void)shared_event;
+   struct kh_listener *l = calloc(1, sizeof(*l));
+   struct kh_target_box *b = calloc(1, sizeof(*b));
+   if (!l || !b) {
+      free(l);
+      free(b);
+      return NULL;
+   }
+   atomic_init(&b->refs, 1);
+   b->target = target;
+   l->box = b;
+   l->listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:kh_events_queue()];
+   return l;
+}
+
+void
+kh_x_notify(void *listener, void *shared_event, uint64_t value)
+{
+   struct kh_listener *l = listener;
+   struct kh_target_box *b = l->box;
+   atomic_fetch_add_explicit(&b->refs, 1, memory_order_relaxed);
+   [(id<MTLSharedEvent>)shared_event
+      notifyListener:l->listener
+             atValue:value
+               block:^(id<MTLSharedEvent> ev, uint64_t v) {
+                  if (!b->dead)
+                     kh_event_reached(b->target, v);
+                  kh_box_unref(b);
+               }];
+}
+
+void
+kh_x_unlisten(void *listener)
+{
+   struct kh_listener *l = listener;
+   struct kh_target_box *b = l->box;
+   dispatch_sync(kh_events_queue(), ^{
+      b->dead = true;
+   });
+   [l->listener release];
+   kh_box_unref(b);
+   free(l);
+}
+
+void *
+kh_x_pool_push(void)
+{
+   return [NSAutoreleasePool new];
+}
+
+void
+kh_x_pool_drain(void **pool)
+{
+   [(NSAutoreleasePool *)*pool drain];
+   *pool = NULL;
+}
