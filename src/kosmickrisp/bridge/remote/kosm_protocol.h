@@ -8,7 +8,7 @@
  * guesthouse-pvg-host). PROTOCOL.md beside this file is the text; this
  * header is the bytes.
  *
- * Version 1.2: changelog at the top of PROTOCOL.md.
+ * Version 1.3: changelog at the top of PROTOCOL.md.
  *
  * The zero rule (1.2): every pad field, every reserved word and every arg
  * bit an op does not define is written as 0; the helper refuses a record
