@@ -34,6 +34,10 @@
    X(nomerge_array) X(nomerge_visibility) X(nomerge_ops) X(nomerge_clear_size)\
    X(nomerge_attachment) X(nomerge_resolve) X(nomerge_level)                  \
    X(nomerge_cur_clears) X(nomerge_store_load)                                \
+   /* Render passes cut where their occlusion queries go on in another page \
+    * of the device's table, whose results the host writes into another      \
+    * visibility buffer. */                                                  \
+   X(passes_cut_queries)                                                      \
    /* Why a waiting pass was written: a compute or blit segment opened, the  \
     * command buffer ended or was committed, or the next pass did not merge.  \
     */                                                                        \

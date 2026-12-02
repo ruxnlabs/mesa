@@ -105,6 +105,12 @@ void mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode);
 void mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
                                     enum mtl_visibility_result_mode mode,
                                     size_t offset);
+/* The buffer the visibility modes set from now on write into, in place of
+ * the pass's visibility buffer: a page of the device's table of occlusion
+ * queries, which lives as long as the device. A pass is cut where its
+ * queries go on in another. Only the PVG bridge. */
+void mtl_set_visibility_result_buffer(mtl_render_encoder *encoder,
+                                      mtl_buffer *buffer);
 
 void mtl_set_depth_bias(mtl_render_encoder *encoder, float depth_bias,
                         float slope_scale, float clamp);
