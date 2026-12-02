@@ -1,0 +1,541 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Kosmodrom context-ring and stream records. Split out of kosm_protocol.h so
+ * kernel drivers (which include only kosm_protocol.h) skip user-space command
+ * records and every wire header stays under 1,000 lines. Outside __KERNEL__
+ * and _KERNEL_MODE, kosm_protocol.h includes this file automatically.
+ */
+
+#ifndef KOSM_RECORDS_H
+#define KOSM_RECORDS_H 1
+
+#include "kosm_protocol.h"
+
+KOSM_STATIC_ASSERT(sizeof(float) == 4, "float is IEEE single");
+
+/* ------------------------------------------------------------------------
+ * Context ring records, final (vkcube subset)
+ * ------------------------------------------------------------------------ */
+
+/* kosm_create_texture.flags */
+#define KOSM_TEXTURE_LINEAR    (1u << 0) /* over region+offset, bytes shared */
+#define KOSM_TEXTURE_OPTIMIZED (1u << 1) /* allowGPUOptimizedContents */
+
+/* KOSM_OP_CREATE_TEXTURE. region KOSM_REGION_PRIVATE: the helper places it
+ * (optimal tiling). A GUEST/WINDOW region: linear over the region's buffer
+ * at offset with linear_stride. A SURFACE region: the surface's texture,
+ * offset 0. Its resource id comes back in the value slot at id. */
+struct kosm_create_texture {
+   uint32_t hdr;
+   uint32_t id;
+   uint32_t serial;
+   struct kosm_ref memory;
+   uint32_t width, height, depth, layers;
+   uint16_t pixel_format;     /* MTLPixelFormat */
+   uint8_t type;              /* mtl_texture_type */
+   uint8_t samples;
+   uint8_t levels;
+   uint8_t flags;             /* KOSM_TEXTURE_* */
+   uint16_t pad;
+   uint32_t usage;            /* mtl_texture_usage */
+   uint32_t linear_stride;    /* bytes a row, LINEAR only */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_texture) == 52, "create texture");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_create_texture, width) == 20, "ct");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_create_texture, pixel_format) == 36, "ct");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_create_texture, usage) == 44, "ct");
+
+/* kosm_create_view.flags */
+#define KOSM_VIEW_SWIZZLE (1u << 0)
+
+/* KOSM_OP_CREATE_VIEW: mtl_new_texture_view_with. Resource id comes back in
+ * the value slot at id. */
+struct kosm_create_view {
+   uint32_t hdr;
+   uint32_t id;
+   uint32_t serial;
+   uint32_t texture;          /* parent id */
+   uint32_t view_type;        /* VkImageViewType */
+   uint16_t pixel_format;     /* MTLPixelFormat */
+   uint8_t samples;
+   uint8_t flags;             /* KOSM_VIEW_* */
+   uint8_t base_level;
+   uint8_t num_levels;
+   uint16_t base_layer;
+   uint16_t num_layers;
+   uint8_t swizzle[4];        /* pipe_swizzle r, g, b, a */
+   uint16_t pad;
+   float min_lod_clamp;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_view) == 40, "create view");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_create_view, swizzle) == 30, "cv");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_create_view, min_lod_clamp) == 36, "cv");
+
+/* KOSM_OP_CREATE_SAMPLER: the whole sampler descriptor. Resource id comes
+ * back in the value slot at id. */
+struct kosm_create_sampler {
+   uint32_t hdr;
+   uint32_t id;
+   uint32_t serial;
+   uint8_t normalized;
+   uint8_t address[3];        /* mtl_sampler_address_mode u, v, w */
+   uint8_t border;            /* mtl_sampler_border_color */
+   uint8_t min_filter, mag_filter, mip_filter;
+   uint8_t compare;           /* mtl_compare_function, 0xff none */
+   uint8_t reduction;         /* mtl_sampler_reduction_mode */
+   uint8_t max_anisotropy;
+   uint8_t pad;
+   float lod_min, lod_max, lod_bias;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_sampler) == 36, "create sampler");
+
+/* kosm_create_library: arg */
+#define KOSM_LIBRARY_METALLIB 0u /* mtl_new_library_with_data: AIR in a metallib */
+#define KOSM_LIBRARY_MSL     1u /* mtl_new_library: MSL text */
+
+/* KOSM_OP_CREATE_LIBRARY, arg = KOSM_LIBRARY_*. The bytes lie in a guest region
+ * (a blob), not in the ring; the guest may reuse them once consumed passes
+ * this record. */
+struct kosm_create_library {
+   uint32_t hdr;
+   uint32_t id;
+   struct kosm_ref blob;
+   uint32_t size;
+   uint32_t msl_version;      /* mtl_language_version, MSL only */
+   uint8_t math_mode;         /* MSL only */
+   uint8_t math_fp_functions; /* MSL only */
+   uint16_t pad;
+   uint32_t hash_lo, hash_hi; /* of the bytes: the helper's cache key */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_library) == 36, "create library");
+
+/* KOSM_OP_CREATE_FUNCTION: an entry point; the name follows, NUL-terminated,
+ * padded to a word, at most 128 bytes. */
+struct kosm_create_function {
+   uint32_t hdr;
+   uint32_t id;
+   uint32_t library;
+   uint32_t name_bytes;       /* with the NUL */
+   /* char name[] */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_function) == 16, "create function");
+
+/* one colour attachment of a render pipeline */
+struct kosm_blend {
+   uint8_t enabled;
+   uint8_t src_rgb, dst_rgb, op_rgb;     /* MTLBlendFactor / MTLBlendOperation */
+   uint8_t src_alpha, dst_alpha, op_alpha;
+   uint8_t pad;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_blend) == 8, "blend");
+
+/* KOSM_OP_CREATE_RENDER_PIPELINE: the whole render pipeline descriptor. The
+ * helper builds it asynchronously; the id is usable at once. */
+struct kosm_create_render_pipeline {
+   uint32_t hdr;
+   uint32_t id;
+   uint32_t vertex;           /* function ids, 0 none */
+   uint32_t fragment;
+   uint8_t topology_class;    /* mtl_primitive_topology_class */
+   uint8_t raster_samples;
+   uint8_t rasterization;     /* 0 off */
+   uint8_t max_amplification;
+   uint16_t depth_format;     /* MTLPixelFormat, 0 none */
+   uint16_t stencil_format;
+   uint16_t color_format[KOSM_MAX_COLOR];
+   struct kosm_blend blend[KOSM_MAX_COLOR];
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_render_pipeline) == 104, "crp");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_create_render_pipeline, blend) == 40, "crp");
+
+/* KOSM_OP_CREATE_COMPUTE_PIPELINE: built asynchronously too. */
+struct kosm_create_compute_pipeline {
+   uint32_t hdr;
+   uint32_t id;
+   uint32_t function;
+   uint32_t max_threads;      /* max total threads per threadgroup */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_compute_pipeline) == 16, "ccp");
+
+struct kosm_stencil_face {
+   uint8_t fail, depth_fail, pass; /* VkStencilOp */
+   uint8_t compare;                /* VkCompareOp */
+   uint8_t read_mask, write_mask;
+   uint8_t pad[2];
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_stencil_face) == 8, "stencil face");
+
+/* KOSM_OP_CREATE_DEPTH_STENCIL, arg bit 0 front stencil set, bit 1 back */
+struct kosm_create_depth_stencil {
+   uint32_t hdr;
+   uint32_t id;
+   uint8_t depth_compare;     /* VkCompareOp */
+   uint8_t depth_write;
+   uint8_t pad[2];
+   struct kosm_stencil_face front, back;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_depth_stencil) == 28, "cds");
+
+/* KOSM_OP_CREATE_ARGUMENT_TABLE */
+struct kosm_create_argument_table {
+   uint32_t hdr;
+   uint32_t id;
+   uint32_t max_buffers;      /* set_max_buffer_binding_count */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_argument_table) == 12, "cat");
+
+/* KOSM_OP_CREATE_SYNC, arg = KOSM_SYNC_* */
+#define KOSM_SYNC_FENCE       0u /* MTLFence, encoder level */
+#define KOSM_SYNC_EVENT       1u /* MTLEvent, queue level */
+#define KOSM_SYNC_SHARED_EVENT 2u /* MTLSharedEvent, mirrored in a slot */
+struct kosm_create_sync {
+   uint32_t hdr;
+   uint32_t id;
+   uint32_t slot;             /* SHARED_EVENT: event slot it mirrors into */
+   uint32_t pad;
+   struct kosm_u64 initial;    /* SHARED_EVENT: first value */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_sync) == 24, "create sync");
+
+/* KOSM_OP_DESTROY, arg = count (1..250): ids follow */
+struct kosm_destroy {
+   uint32_t hdr;
+   /* uint32_t id[count] */
+};
+
+/* kosm_commit.flags (in arg bits 8..15) */
+#define KOSM_COMMIT_FEEDBACK (1u << 0) /* write a kosm_completion when done; the
+                                         guest keeps at most compl_count such
+                                         commits in flight (1.1) */
+
+/* KOSM_OP_COMMIT, arg bits 0..3 queue, 4..7 count-1 (1..16 command buffers),
+ * 8..15 KOSM_COMMIT_*. Each command buffer by the place of its first chunk. */
+struct kosm_commit {
+   uint32_t hdr;
+   uint32_t pad;
+   struct kosm_u64 commit_no;  /* per queue, +1 each commit, from 1 */
+   /* struct kosm_ref first_chunk[count] */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_commit) == 16, "commit");
+
+/* KOSM_OP_QUEUE_SIGNAL and KOSM_OP_QUEUE_WAIT, arg = queue. KOSM_OP_QUEUE_WAIT_GATE
+ * too, with event = an event slot the guest kernel writes (a sync_file's
+ * gate): the helper holds that queue's later commits until slot >= value. */
+struct kosm_queue_event {
+   uint32_t hdr;
+   uint32_t event;            /* KOSM_SYNC_EVENT or SHARED_EVENT id */
+   struct kosm_u64 value;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_queue_event) == 16, "queue event");
+
+/* KOSM_OP_EVENT_SET: mtl_shared_event_set_signaled_value from the CPU */
+struct kosm_event_set {
+   uint32_t hdr;
+   uint32_t event;
+   struct kosm_u64 value;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_event_set) == 16, "event set");
+
+/* ------------------------------------------------------------------------
+ * Stream records, final (vkcube subset)
+ * ------------------------------------------------------------------------ */
+
+/* KOSM_OP_S_BEGIN: first record of a command buffer's stream. arg = the
+ * stream's dialect, KOSM_STREAM_DIALECT_KK (0) (1.2). */
+struct kosm_s_begin {
+   uint32_t hdr;
+   uint32_t pad;
+};
+
+/* KOSM_OP_S_END: last record. KOSM_OP_S_END_ENCODER: end of an encoder. Both
+ * are the header alone. */
+
+/* KOSM_OP_S_JUMP: the stream goes on at another chunk; the rest of this one
+ * is unused. A stream has at most KOSM_MAX_STREAM_CHUNKS chunks; the helper
+ * refuses the context at the next jump (KOSM_ERR_STREAM), so a cycle ends. */
+struct kosm_s_jump {
+   uint32_t hdr;
+   struct kosm_ref next;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_jump) == 12, "jump");
+
+/* render pass attachment, inside kosm_s_render_begin */
+#define KOSM_ATT_LOAD_SHIFT     0  /* 2 bits mtl_load_action */
+#define KOSM_ATT_STORE_SHIFT    2  /* 3 bits mtl_store_action */
+#define KOSM_ATT_CLEAR          (1u << 5) /* a clear value follows */
+#define KOSM_ATT_RESOLVE        (1u << 6) /* resolve fields are valid */
+struct kosm_attachment {
+   uint32_t texture;          /* id */
+   uint32_t resolve_texture;  /* id, 0 none */
+   uint16_t slice;
+   uint16_t resolve_slice;
+   uint8_t level;
+   uint8_t resolve_level;
+   uint8_t actions;           /* KOSM_ATT_* */
+   uint8_t resolve_filter;    /* depth or stencil resolve filter */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_attachment) == 16, "attachment");
+
+/* kosm_s_render_begin: arg bits 0..7 colour mask (attachment i present),
+ * bit 8 depth present, bit 9 stencil present, bit 10 visibility buffer,
+ * bits 11..15 sample position count. After the fixed part come, in order:
+ * the colour attachments in index order, depth, stencil (each a
+ * kosm_attachment); then the clear values of those with KOSM_ATT_CLEAR in the
+ * same order (colour: 4 x 32-bit raw, as VkClearColorValue; depth: float;
+ * stencil: uint32); then the sample positions (2 floats each). */
+struct kosm_s_render_begin {
+   uint32_t hdr;
+   uint16_t width, height;    /* render target size */
+   uint16_t layers;           /* render target array length */
+   uint8_t samples;           /* default raster sample count */
+   uint8_t pad;
+   struct kosm_ref visibility; /* visibility result buffer, if arg bit 10 */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_render_begin) == 20, "render begin");
+
+/* KOSM_OP_S_COMPUTE_BEGIN: the header alone (compute encoder, also copies) */
+
+/* KOSM_OP_S_BARRIER, arg = KOSM_BARRIER_* */
+#define KOSM_BARRIER_STAGES        0u /* mtl_barrier_after_stages */
+#define KOSM_BARRIER_ENCODER_STAGES 1u /* mtl_barrier_after_encoder_stages */
+#define KOSM_BARRIER_QUEUE_STAGES  2u /* mtl_barrier_after_queue_stages */
+struct kosm_s_barrier {
+   uint32_t hdr;
+   uint32_t after;            /* mtl_stages */
+   uint32_t before;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_barrier) == 12, "barrier");
+
+/* KOSM_OP_S_ADDR, arg = binding: mtl_set_address on a table. It also makes
+ * the table the stream's current table for KOSM_OP_S_ADDR_DELTA. */
+struct kosm_s_addr {
+   uint32_t hdr;
+   uint32_t table;
+   struct kosm_u64 address;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_addr) == 16, "addr");
+
+/* KOSM_OP_S_ADDR_DELTA, header alone: arg bits 14..15 binding, bits 0..13 the
+ * step in 16-byte units from that binding's last address on the current
+ * table (address = last + 16 * step). The root table's per-draw rebind. */
+#define KOSM_ADDR_DELTA_ARG(binding, step) \
+   ((uint32_t)((binding) << 14) | (uint32_t)(step))
+#define KOSM_ADDR_DELTA_MAX_STEP 0x3fffu
+
+/* KOSM_OP_S_RENDER_TABLE, arg = mtl_render_stages; KOSM_OP_S_COMPUTE_TABLE */
+struct kosm_s_table {
+   uint32_t hdr;
+   uint32_t table;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_table) == 8, "table");
+
+/* KOSM_OP_S_RENDER_PIPELINE, KOSM_OP_S_DEPTH_STENCIL,
+ * KOSM_OP_S_COMPUTE_PIPELINE: one word with the id in arg when the id is
+ * below 0x10000, else two words with the id in the second. */
+struct kosm_s_object {
+   uint32_t hdr;
+   uint32_t id;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_object) == 8, "object");
+
+/* KOSM_OP_S_RASTER, header alone: arg bits 0..1 mtl_cull_mode, bit 2
+ * mtl_winding, bit 3 mtl_depth_clip_mode. */
+#define KOSM_RASTER_ARG(cull, winding, clip) \
+   ((uint32_t)(cull) | ((uint32_t)(winding) << 2) | ((uint32_t)(clip) << 3))
+
+/* KOSM_OP_S_STENCIL_REF: header alone with arg = front | back << 8 when both
+ * fit in 8 bits, else this form with arg 0. */
+struct kosm_s_stencil_ref {
+   uint32_t hdr;
+   uint32_t front, back;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_stencil_ref) == 12, "stencil ref");
+
+/* KOSM_OP_S_DEPTH_BIAS */
+struct kosm_s_depth_bias {
+   uint32_t hdr;
+   float bias, slope_scale, clamp;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_depth_bias) == 16, "depth bias");
+
+/* KOSM_OP_S_VIEWPORTS, arg = count (1..16); count of these follow */
+struct kosm_viewport {
+   float x, y, width, height, znear, zfar;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_viewport) == 24, "viewport");
+
+/* KOSM_OP_S_SCISSORS, arg = count (1..16); count of these follow */
+struct kosm_scissor {
+   uint32_t x, y, width, height;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_scissor) == 16, "scissor");
+
+/* KOSM_OP_S_AMPLIFICATION, arg = count (0..8): layer ids follow, uint32 each */
+
+/* KOSM_OP_S_STORE_ACTION, header alone: arg bits 0..1 which (0 colour, 1
+ * depth, 2 stencil), bits 2..4 colour index, bits 5..7 mtl_store_action. */
+#define KOSM_STORE_ARG(which, index, action) \
+   ((uint32_t)(which) | ((uint32_t)(index) << 2) | ((uint32_t)(action) << 5))
+
+/* Draws. arg bits 0..2 mtl_primitive_type; indexed: bit 3 mtl_index_type,
+ * bits 4..5 the index base slot (KOSM_OP_S_INDEX_BASE). */
+#define KOSM_DRAW_ARG(prim, index_type, slot) \
+   ((uint32_t)(prim) | ((uint32_t)(index_type) << 3) | ((uint32_t)(slot) << 4))
+
+/* KOSM_OP_S_DRAW: mtl_draw_primitives */
+struct kosm_s_draw {
+   uint32_t hdr;
+   uint32_t vertex_start, vertex_count;
+   uint32_t instance_count, base_instance;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_draw) == 20, "draw");
+
+/* KOSM_OP_S_DRAW_SHORT: one instance, base instance 0 */
+struct kosm_s_draw_short {
+   uint32_t hdr;
+   uint32_t vertex_start, vertex_count;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_draw_short) == 12, "draw short");
+
+/* KOSM_OP_S_DRAW_INDEXED: mtl_draw_indexed_primitives, everything given */
+struct kosm_s_draw_indexed {
+   uint32_t hdr;
+   uint32_t index_count;
+   uint32_t instance_count;
+   int32_t base_vertex;
+   uint32_t base_instance;
+   struct kosm_u64 index_address;
+   struct kosm_u64 index_length;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_draw_indexed) == 36, "draw indexed");
+
+/* KOSM_OP_S_INDEX_BASE, arg = slot (0..3): an index buffer's address and
+ * length that short indexed draws name by slot. */
+struct kosm_s_index_base {
+   uint32_t hdr;
+   struct kosm_u64 address;
+   struct kosm_u64 length;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_index_base) == 20, "index base");
+
+/* KOSM_OP_S_DRAW_INDEXED_SHORT: one instance, base instance 0; index
+ * address = slot's address + first_byte, index length = slot's length -
+ * first_byte. */
+struct kosm_s_draw_indexed_short {
+   uint32_t hdr;
+   uint32_t index_count;
+   uint32_t first_byte;
+   int32_t base_vertex;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_draw_indexed_short) == 16, "dis");
+
+/* KOSM_OP_S_DISPATCH: mtl_dispatch_threads */
+struct kosm_s_dispatch {
+   uint32_t hdr;
+   uint32_t grid[3];
+   uint16_t local[3];
+   uint16_t pad;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_dispatch) == 24, "dispatch");
+
+/* KOSM_OP_S_COPY_BUFFER: mtl_copy_from_buffer_to_buffer */
+struct kosm_s_copy_buffer {
+   uint32_t hdr;
+   struct kosm_ref src;
+   struct kosm_ref dst;
+   uint32_t size;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_copy_buffer) == 24, "copy buffer");
+
+/* KOSM_OP_S_COPY_BUFFER_TEXTURE (mtl_copy_from_buffer_to_texture) and
+ * KOSM_OP_S_COPY_TEXTURE_BUFFER (mtl_copy_from_texture_to_buffer, final in
+ * 1.2), the same form: struct mtl_buffer_image_copy; arg = mtl_blit_options. */
+struct kosm_s_copy_buffer_texture {
+   uint32_t hdr;
+   struct kosm_ref buffer;
+   uint32_t stride;           /* bytes a row */
+   uint32_t image_2d_bytes;   /* bytes a 2D image */
+   uint32_t texture;
+   uint16_t slice;
+   uint16_t level;
+   uint32_t origin[3];
+   uint32_t size[3];
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_copy_buffer_texture) == 52, "cbt");
+
+/* ------------------------------------------------------------------------
+ * Stream records, final in 1.3 (what the CTS's draw, query and copy
+ * groups need). A GPU address in them (indirect arguments) must lie inside
+ * one of the context's GUEST or WINDOW regions with room for the arguments
+ * (the helper checks it, unlike draw and index addresses).
+ * ------------------------------------------------------------------------ */
+
+/* KOSM_OP_S_DRAW_INDIRECT (mtl_draw_primitives_indirect), arg =
+ * mtl_primitive_type; KOSM_OP_S_DISPATCH_THREADS_INDIRECT
+ * (mtl_dispatch_threads_with_indirect_buffer), arg 0. indirect: 4-byte
+ * aligned; 16 bytes of MTLDrawPrimitivesIndirectArguments, or 12 of the
+ * grid. */
+struct kosm_s_indirect {
+   uint32_t hdr;
+   struct kosm_u64 indirect;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_indirect) == 12, "indirect");
+
+/* KOSM_OP_S_DRAW_INDEXED_INDIRECT (mtl_draw_indexed_primitives_indirect):
+ * arg as KOSM_DRAW_ARG(prim, index_type, 0); 20 bytes of
+ * MTLDrawIndexedPrimitivesIndirectArguments at indirect. */
+struct kosm_s_draw_indexed_indirect {
+   uint32_t hdr;
+   struct kosm_u64 index_address;
+   struct kosm_u64 index_length;
+   struct kosm_u64 indirect;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_draw_indexed_indirect) == 28, "dii");
+
+/* KOSM_OP_S_DISPATCH_INDIRECT (mtl_dispatch_threadgroups_with_indirect_buffer),
+ * arg 0: 12 bytes of threadgroup counts at indirect. */
+struct kosm_s_dispatch_indirect {
+   uint32_t hdr;
+   struct kosm_u64 indirect;
+   uint16_t local[3];
+   uint16_t pad;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_dispatch_indirect) == 20, "dispatch indirect");
+
+/* KOSM_OP_S_VISIBILITY_MODE (mtl_set_visibility_result_mode), arg =
+ * mtl_visibility_result_mode (0 disabled, 1 boolean, 2 counting). result is
+ * where the mode's 8-byte result goes: inside the pass's visibility region
+ * (S_RENDER_BEGIN arg bit 10), 8-byte aligned; {0, 0} with mode 0. The
+ * helper sets the pass's visibility buffer to that whole region. */
+struct kosm_s_visibility_mode {
+   uint32_t hdr;
+   struct kosm_ref result;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_visibility_mode) == 12, "visibility mode");
+
+/* KOSM_OP_S_DEPTH_BOUNDS (mtl_set_depth_test_bounds), arg 0: 0 <= min <= max
+ * <= 1 (Metal's rule; 0 and 1 turn the test off). */
+struct kosm_s_depth_bounds {
+   uint32_t hdr;
+   float min, max;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_depth_bounds) == 12, "depth bounds");
+
+/* KOSM_OP_S_COPY_TEXTURE (mtl_copy_from_texture_to_texture), arg 0: one
+ * region of one slice. The helper takes the same pixel format size class
+ * and one sample only (no copies of multisampled textures), the region
+ * inside both levels, block aligned for compressed formats. */
+struct kosm_s_copy_texture {
+   uint32_t hdr;
+   uint32_t src, dst;         /* texture ids */
+   uint16_t src_slice, src_level;
+   uint16_t dst_slice, dst_level;
+   uint32_t src_origin[3];
+   uint32_t size[3];
+   uint32_t dst_origin[3];
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_copy_texture) == 56, "copy texture");
+
+#endif /* KOSM_RECORDS_H */

@@ -8,7 +8,9 @@ shares with the Mac's helper process: command streams and a ring in guest RAM, p
 helper (`libkosm_host`, built from `bridge/remote/host/` and this tree's own `bridge/*.m`) replays
 them on Metal 4. Apple's ParavirtualizedGraphics stays for the desktop and the display only.
 
-Version 1.3 (`KOSM_VERSION` in `kosm_protocol.h`). The header holds the bytes, this file the rules.
+Version 1.3 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
+kernel-ring records, and includes `kosm_records.h` (context-ring and stream records) outside kernel
+builds; this file holds the rules.
 A change to a final record layout is a major version step; a new record, or a planned record made
 final, a minor one. The code prefix is `kosm`; the magic `KOSM_MAGIC` still spells "KKR1", from the
 protocol's working name.
@@ -547,8 +549,9 @@ contexts.
 - **`CLOCK`:** a socket message from QEMU to the helper, sent after each `SETUP`, with the guest's
   vtimer offset; the helper keeps the device page's `counter_offset` from it.
 - **Header in the kernel:** `kosm_protocol.h` builds unchanged in the guest kernel: under
-  `__KERNEL__` it includes `<linux/types.h>` and `<linux/stddef.h>` (the fixed-width types and
-  `offsetof`) instead of `<stdint.h>` and `<stddef.h>`.
+  `__KERNEL__` it skips `kosm_records.h` (no user-space ring/stream records or `float` fields) and
+  includes `<linux/types.h>` and `<linux/stddef.h>` (the fixed-width types and `offsetof`) instead
+  of `<stdint.h>` and `<stddef.h>`. Under `_KERNEL_MODE` (Windows) it also skips `kosm_records.h`.
 - **Probe:** the kernel allocates the device page and kernel block, writes `SETUP`, waits (bounded)
   for `device_page.magic` (W0, once a boot). No helper or wrong major version: no bypass, the
   driver stays PVG-only.
@@ -620,7 +623,7 @@ by op in `bridge/remote` would settle it.
   (`host/kosm_host_surface.{h,m}`) are their own files.
 - **Guest kernel:** the `linux-pvg` DRM driver of Guesthouse carries the ioctls, regions, kernel
   ring, interrupt, fences and gates; `kosm_drm.h` is its interface, and it builds `kosm_protocol.h`
-  unchanged (`__KERNEL__` includes). Both headers are copied between the trees as they are.
+  unchanged (`__KERNEL__` skips `kosm_records.h`). Those headers are copied between the trees as they are.
 - **QEMU and the Rust helper (Guesthouse):** `pvg-fwd` gets BAR 4 (doorbell) and MSI vector 2; the
   Rust helper keeps QEMU's socket, guest RAM, interrupts and the IOSurface mapper, and calls the
   dylib.
