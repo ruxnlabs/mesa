@@ -1,0 +1,869 @@
+# Kosmodrom
+
+Kosmodrom carries Vulkan from a Linux guest to the Mac's GPU. In the guest, KosmicKrisp (Vulkan in
+Mesa) calls about 200 functions at its Metal seam (`bridge/mtl_*.h`); `bridge/pvg/` turns them into
+Apple's ParavirtualizedGraphics wire, which Apple's GPU task on the Mac decodes again for Metal.
+Kosmodrom (`bridge/remote/`) instead writes them, folded and compact, as records into memory the guest
+shares with the Mac's helper process: command streams and a ring in guest RAM, plus a doorbell. The
+helper (`libkosm_host`, built from `bridge/remote/host/` and this tree's own `bridge/*.m`) replays
+them on Metal 4. Apple's ParavirtualizedGraphics stays for the desktop and the display only.
+
+Version 1.3 (`KOSM_VERSION` in `kosm_protocol.h`). The header holds the bytes, this file the rules.
+A change to a final record layout is a major version step; a new record, or a planned record made
+final, a minor one. The code prefix is `kosm`; the magic `KOSM_MAGIC` still spells "KKR1", from the
+protocol's working name.
+
+## Version history
+
+**1.3**, later additions (no record layout change). The helper takes `CREATE_TEXTURE` type 9
+(texture buffer: linear over a region, height/depth/layers/levels/samples 1, `memory.offset % 16 ==
+0`, `linear_stride` = the view's byte range ≥ width × bytes, width up to 16384²); atomic usage (0x20)
+only on R32Uint, R32Sint, RG32Uint. A `CREATE_VIEW` the helper cannot make fails alone
+(`KOSM_ERR_RANGE`/`KOSM_ERR_NO_MEMORY` in its value slot; the context is not refused); a 2D or
+2D-array view of a 3D texture names depth planes from `base_layer` at `base_level`, usable only as an
+attachment or in copies, its value the 3D texture's resource id; a 3D attachment's `slice` is its
+depth plane. `S_DEPTH_BOUNDS` is clamped to [0, 1], min > max is no refusal; a dispatch larger than
+its pipeline's `maxTotalThreadsPerThreadgroup` is skipped and counted in `refusals`. A pipeline an
+encode thread waits for is built first at user-initiated QoS. A refused context's handed commits
+complete with `NOT_PERMITTED` without running, so its frees and close are answered. A pass's raster
+sample count is its attachments'; a draw whose pipeline's sample count differs is skipped (a pass
+count of 1 under 4-sample pipelines restarted the Mac's GPU in the CTS's renderpass group). Every
+pass with a visibility region accumulates (`visibilityResultType`): under Metal 4's default reset
+about 16,383 results of a command buffer's passes in a row are kept and later ones read 0; the guest
+zeroes queries when it resets them. Guest: a pass restarts before its 16,000th occlusion query (kept
+from before the accumulate rule); timestamps carry no record — a resolve names guest memory and the
+guest writes the commit's `gpu_end_ns` there, rising per device, all timestamps of one commit equal,
+the clock the Mac's GPU end time; the guest asks for 262,144 value slots in `BYPASS_OPEN`; the common
+WSI's dma-buf sync check is answered yes, so present puts the queue's `BYPASS_FENCE` on the swapchain
+dma-buf and acquire waits on it (without it, KWin and Xwayland showed half-drawn frames).
+
+**1.3** (no layout change of an existing final record): planned stream records made final, their
+layouts in the header's last section: `S_DRAW_INDIRECT` (0x6d) and `S_DISPATCH_THREADS_INDIRECT`
+(0x76) as `kosm_s_indirect`, `S_DRAW_INDEXED_INDIRECT` (0x6e), `S_DISPATCH_INDIRECT` (0x75),
+`S_VISIBILITY_MODE` (0x62, names its result's place in the pass's visibility region, so
+`S_VISIBILITY_BUFFER` stays planned and unused), `S_DEPTH_BOUNDS` (0x61, Metal 4's
+`setDepthTestMinBound:maxBound:`), `S_COPY_TEXTURE` (0x78, one sample only). Indirect argument
+addresses are checked against the context's regions (draw and index addresses still are not,
+section 9). Rules: a command buffer the guest could not record whole is never handed over as it is:
+its first chunk becomes an empty stream and its commit's feedback says the device is lost (the
+helper would read on into a chunk's stale bytes). The helper checks what Metal takes before it calls
+Metal: sample counts against the caps, multisampled textures only 2D (array) of one level, no buffer
+copies or blits of multisampled textures, a resolve only from several samples into one of the same
+format, attachments of one sample count whose levels hold the render area and layers, BC copies on
+4x4 blocks, 2D sizes up to 32768 from Apple10 on. `caps.sample_counts` offers 1, 2 and 4 samples
+(`GUESTHOUSE_KOSM_MSAA=0`: one only; 8 only with `GUESTHOUSE_KOSM_SAMPLES8=1`). A context offers 16
+queues (the guest's `KOSM_QUEUES`), the helper starts a queue at its first work. A guest uses the 1.3
+records only when the device page's version is 1.3 or later.
+
+**1.2** (room for other guest APIs, after a comparison with DXMT's winemetal for later Windows
+guests; nothing on the hot path). Text: the header builds in the kernel unchanged (`__KERNEL__`
+includes); the last 64 event slots of a context are the kernel's gate slots (§7); BAR 4 is 32 KiB
+without a window and `CLOCK` is a socket message after each `SETUP` (§10); §8's archive is
+`MTL4Archive` generations written by `MTL4PipelineDataSetSerializer` one build at a time, the library
+cache is keyed by the helper's own SHA-256, the app identity comes from an embedded Info.plist.
+`S_COPY_TEXTURE_BUFFER` (0x77) is final, in the form of `kosm_s_copy_buffer_texture`
+(`vkCmdCopyImageToBuffer`); new constant `KOSM_GATE_SLOTS` (64); the low id range is for values and
+stream-named objects (§3); `DRM_PVG_BYPASS_GATE` hands out the value the kernel writes into the gate
+slot (`kosm_drm.h`), and the guest waits for that value.
+
+Layout changes:
+- `KOSM_MAX_QUEUES` 4 → 16. `kosm_ctx_header`: `completed[16]` fills line 3 (384) alone; `compl_head`
+  moves 416 → 512, `values_seq` 424 → 520, new line 4; size 512 → 640. `kosm_kernel_ctx`: two lines,
+  `completed[16]` alone in line 0; line 1 has `events_seq` (128), `values_seq` (136), `consumed`
+  (144), `free_done` (152), `state` (160), `closed` (164); size 128 → 256.
+- `KOSM_MAX_CONTEXTS` 64 → 256, a fixed constant (no new header word, no variable stride).
+  `kosm_kernel_block`: `ctx_wait[256]` from 384, `ctx[]` moves 640 → 1408; size 8,832 → 66,944 (the
+  kernel ring follows at `kring_offset`).
+- `kosm_k_ctx_open`: new `kind` (72) and `pad` (76), 72 → 80 bytes. `kind` is `KOSM_REGION_GUEST`
+  (`gpa` a guest physical address, as before) or `KOSM_REGION_WINDOW` (`gpa` an offset in the BAR
+  window), so the block can live in the window. All other offsets unchanged.
+
+Rule changes:
+- **The zero rule:** every pad field, reserved word and undefined arg bit is written 0; the helper
+  refuses a record with anything else there (`KOSM_ERR_OP`). New meanings for such bits come only
+  where 0 keeps today's meaning.
+- **Stream dialect:** `S_BEGIN`'s arg is the stream's dialect, `KOSM_STREAM_DIALECT_KK` (0) today;
+  the helper refuses a dialect it does not know.
+- **Op ranges:** 0x40-0x7f stay KosmicKrisp's stream records; 0x80-0xbf are for API additions
+  (`KOSM_OP_API_FIRST`..`LAST`); 0xc0-0xfe reserved and refused; 0xff (`KOSM_OP_EXTENDED`) an escape
+  whose second word carries a 16-bit extended op (bits 16-31 zero), counted in the record's length.
+
+**1.1** (after an independent review of 1.0; nothing had shipped):
+
+Layout changes:
+- `kosm_caps`: `os_version` (the Mac's macOS) and `pad0` after `max_region_size`;
+  `linear_align_log2` moves from 176 to 184; size 816 → 824.
+- `kosm_device_page`: new line 2 (256) `allocated_bytes`, `private_bytes` (device-wide budget); new
+  line 3 (384) the clock seqlock (`clock_seq`, `host_counter`, `gpu_ts`, `counter_offset`,
+  `counter_frequency`); `caps` moves from 256 to 512.
+- `kosm_kernel_ctx`: `compl_head` dropped; new `values_seq` (40), `consumed` (48), `free_done`
+  (56), `closed` (68); `state` moves to 64; still one 128-byte line.
+- `kosm_k_ctx_open`: 24 → 72 bytes, adds `open_serial`, `queues` and the block layout (offsets and
+  counts of ring, completion ring, value table, event slots, region table).
+- `kosm_k_ctx_close`: adds `open_serial` (4 → 8 bytes).
+- `kosm_k_region_free`: adds `free_seq` (12 → 16 bytes).
+- `kosm_ctx_header`: line 3 adds `values_seq` (424); line 0 is no longer read by the helper.
+- New constants: `KOSM_WAIT_VALUE`, `KOSM_WAIT_CONSUMED`, `KOSM_WAIT_CLOSE`, `KOSM_ERR_TIMEOUT`,
+  `KOSM_VALUES_DEFAULT` (65,536), `KOSM_MAX_STREAM_CHUNKS` (1,024), `KOSM_FENCE_TIMEOUT_NS` (30 s).
+- `KOSM_OP_QUEUE_WAIT_GATE` is final (`kosm_queue_event`, event = gate slot).
+
+Rule changes: delayed `DESTROY` and a device-wide depth-stencil cache in the guest (§2, §3);
+pipeline builds hold their functions and libraries (§8); context close and region free answered in
+the kernel block, layout only from `K_CTX_OPEN` (§3, §9, §10); event slots mirrored from Metal's
+event notification (§5); publish after every `EVENT_SET`/`QUEUE_*` and before every wait (§5);
+helper reads heads, then the kernel ring, then decodes (§5); exported fences fail after 30 s
+(§7, §9); W1 rows and counts fixed, W2 at creation for samplers and texel buffer views, W4 gone
+(clock in the device page), every wait sleepable and ended by a lost helper (§4); value table 65,536
+by default (§3); images that need pages and `VK_IMAGE_CREATE_ALIAS_BIT` (§6); creation worker per
+context allowed (§5); `ns_is_os_version_at_least` in the table; completion ring and stream chunk
+caps (§2, §5); estimate with 7 commits and re-sent encoder state (§11).
+
+**1.0** the first version.
+
+## 0. Decisions at a glance
+
+| Question | Decision |
+|---|---|
+| Where calls go | 202 seam functions: 41 become stream records (inside a command buffer), 21 context-ring records, 6 guest-kernel calls, 59 fold into a later record, 50 stay in the guest, 17 read caps, 3 read a value without waiting, 5 may wait. Table in section 13. |
+| Object ids | The guest's own, per process, 1..2^20-1, no answer awaited. `DESTROY` only after every command buffer that recorded the id has completed; reuse right after it in ring order. |
+| Values only Metal makes | GPU addresses: region base + offset, one base per region, arrives in the region table. `MTLResourceID` of textures, views, samplers: in a value slot by id, read at first need. Both written by the helper when it makes the object, long before the guest usually reads them. |
+| Command bytes | Per command buffer in **streams** (chunks of guest memory the guest writes once, no lock); the **context ring** carries only object records and one `COMMIT` per Metal commit. Nothing is copied: the helper reads the guest's bytes in place. |
+| Size | CS2 image (the middle case of section 11) **~86 KiB** (68 low, 152 high at 4,000 draws). Section 11. |
+| Ring | One ring per process (context), single consumer (the helper's ring thread), producers behind a guest mutex; release/acquire on head and tail; records never wrap; doorbell only when the helper says it sleeps. |
+| Doorbell | A write to a page of a new BAR of `pvg-fwd` that QEMU turns into an eventfd (`memory_region_add_eventfd`), the guest never waits on it. |
+| Completion | Helper writes `completed[queue]` (commit numbers) into the process's page and the kernel's page, plus a completion record when asked; shared-event values from Metal's own event notification; an MSI on a new vector only when the kernel says a thread or a fence waits. Exported fences fail after 30 s. |
+| Memory | Regions: contiguous guest RAM (pattern 1) or helper memory shown through the BAR (pattern 2), both `region id + offset`; one `MTLBuffer` per region over the same bytes. Optimal textures are the helper's alone (private memory type, no guest pages). |
+| Display | Swapchain images are textures over **surface regions** named by the mapper's mapping id; the helper renders into the guest's surface through its IOSurface; the fence back is `completed[]` turned into a `sync_file` by the kernel. |
+| Shaders | The guest compiler's AIR in a metallib via `newLibraryWithData` (MSL text allowed as a second form). Pipelines build async on the helper's own queue at QoS utility, ids usable at once, a missing one holds its command buffer on the encode thread, never the ring. |
+| Discovery | New ioctls on the guest's pvg DRM node (`linux-pvg`), a kernel ring to the helper, one device page with caps. No new PCI device: `pvg-fwd` gets BAR 4 and MSI vector 2. |
+| Errors | One state word per context (`OK`, `REFUSED`, `LOST`, `HELPER_GONE`); the kernel only compares numbers it reads from the helper, in its own block; the helper takes a context's layout only from the kernel. |
+| Helper side | A dylib `libkosm_host` built from this Mesa tree (decoder + upstream `bridge/*.m`), loaded by the Rust helper. Section 12. |
+
+## 1. The pieces
+
+```
+guest process (KosmicKrisp + bridge/remote)          Mac: guesthouse-pvg-host
+  writes streams (chunks) ------------- guest RAM -------> encode thread per queue (libkosm_host)
+  writes context ring, ring_head ------ context block ---> ring thread polls, reads, ring_tail
+  reads completed[], value slots <----- context block ---- writes when objects/commits are done
+  doorbell write (only if sleeping) --- BAR 4 page 0 ----> eventfd -> ring thread wakes
+guest kernel (linux-pvg)
+  kernel ring: CTX_OPEN, REGION_NEW --- kernel block ----> ring thread drains it first
+  sleeps threads, signals sync_files <- MSI vector 2 ----- only when ctx_wait[] says so
+```
+
+Four kinds of shared memory (structures in the header):
+
+1. **Device page** (`kosm_device_page`, one a guest, 16 KiB, helper-written, mapped read-only into
+   every process): `helper_epoch`, `helper_state`, `helper_sleeping` (the doorbell word, its own cache
+   line), the device-wide memory figures (`allocated_bytes`, `private_bytes`), the clock line (so
+   W4 needs no message), and the caps (`kosm_caps`): everything `mtl_device_*` and
+   `ns_is_os_version_at_least` ask.
+2. **Kernel block** (`kosm_kernel_block`, one a guest, kernel-only): the kernel ring, `ctx_wait[64]`
+   (kernel-written: who sleeps; 256 contexts), and per context two lines the helper writes (`completed[]`,
+   `events_seq`, `values_seq`, `consumed`, `free_done`, `state`, `closed`). The kernel trusts only
+   this copy, for fences, sleepers, freeing regions and closing contexts.
+3. **Context block** (`kosm_ctx_header` + context ring + completion ring + value table + event slots +
+   region table), one a process with a device open, mapped read-write into that process only.
+4. **Regions**: guest-visible memory for buffers, linear textures, streams, blobs, query results.
+
+Cache lines are 128 bytes (the Mac's); words of different writers never share a line.
+
+## 2. Records
+
+Every record, in a ring or a stream, starts with one 32-bit header: `op` (bits 0-7), length in
+4-byte words including the header (bits 8-15, 1..255), `arg` (bits 16-31, a small operand). Records
+are 4-byte aligned; 64-bit values inside records are `kosm_u64` (two words), places in memory are
+`kosm_ref` (region, 32-bit offset). All fields little-endian; enums travel as fixed-width integers
+with Metal's or Vulkan's values as the seam already uses them (`mtl_*` enums, `MTLPixelFormat`,
+`VkCompareOp`, `VkStencilOp`, `VkImageViewType`, pipe swizzles). The header asserts every size and
+key offset; it has no implicit padding (`-Wpadded` is silent on aarch64 and x86_64).
+
+**The context ring** (ops 0x01-0x2f) carries: object creation, `DESTROY`, `COMMIT`, queue-level
+signal and waits, CPU event sets. **The kernel ring** (0x30-0x3f) carries contexts and regions.
+**Streams** (0x40-0xbf) carry everything recorded into a command buffer.
+
+**Streams.** A Vulkan command buffer's `mtl_*` encoder calls append records to its own stream: a
+chain of chunks (guest picks the size, 64 KiB suggested) in a region flagged `KOSM_REGION_STREAMS`.
+A chunk ends with `S_JUMP` to the next chunk; the stream starts with `S_BEGIN` (its arg the
+stream's dialect, 0 today) and ends with
+`S_END`. One thread records one command buffer, so streams need no lock and no atomics. A chunk is
+written once and read once by the helper in place: no copy, no intermediate buffer. A stream has at
+most `KOSM_MAX_STREAM_CHUNKS` (1,024) chunks; the helper refuses the context at the jump past it, so a
+jump cycle cannot keep an encode thread busy.
+`COMMIT` names each command buffer by the place of its first chunk. A stream may be committed again
+unchanged (Vulkan's resubmission of a command buffer): the helper encodes it again; the guest does
+not re-record. The guest reuses a chunk once `consumed` (context header) has passed the `COMMIT`
+that last named it.
+
+**Blobs.** Library bytes (and, planned, texture data for host image copy) lie in a guest region; the
+record names them by `kosm_ref` and size; they may be reused once `consumed` passes the record.
+
+**Encoding rules for the guest** (they are what keeps CS2 under 100 KiB):
+- Fold descriptors: render pass, render pipeline, depth-stencil, sampler and argument-table
+  descriptors are built in the guest and leave as one record when the object is made or the pass
+  begins (`S_RENDER_BEGIN` with all attachments, clear values and sample positions).
+- Drop what does not change: the guest keeps the encoder's state and sends a state record only when
+  the value differs (pipeline, depth-stencil, raster word, stencil refs, bias, viewports, scissors,
+  tables, store actions, amplification of one layer).
+- Short forms: `S_DRAW_SHORT` (12 B), `S_DRAW_INDEXED_SHORT` (16 B: count, first byte from an index
+  base slot, base vertex; 4 slots set by `S_INDEX_BASE`), `S_ADDR_DELTA` (4 B: the root table's new
+  address as a 14-bit step of 16 B from that binding's last address), object ids below 65,536 in the
+  header's `arg` (`S_RENDER_PIPELINE` etc. in 4 B), raster state in one 4-byte word.
+- An argument-table binding set outside a command buffer (KosmicKrisp sets the sampler table at
+  binding 1 when it makes a command buffer) is kept in the guest and sent as `S_ADDR` at the start of
+  each stream that binds the table.
+- Labels and debug groups are dropped unless the guest is built with `KOSM_DEBUG` (`S_DEBUG`, planned).
+- Depth-stencil states: KosmicKrisp makes and releases a dynamic depth-stencil state while it
+  records (`kk_cmd_draw.c`, `kk_cmd_buffer.c`). `bridge/remote` keeps a device-wide cache of
+  depth-stencil states keyed by their whole descriptor and hands out the cached object: a
+  `CREATE_DEPTH_STENCIL` only for a descriptor never seen, none in a steady image.
+
+**The zero rule.** Every pad field, reserved word and arg bit an op does not define is written 0;
+the helper refuses anything else (`KOSM_ERR_OP`), so later versions can give such bits a meaning
+where 0 keeps today's. **Op ranges:** 0x01-0x2f context ring, 0x30-0x3f kernel ring, 0x40-0x7f
+KosmicKrisp's stream records, 0x80-0xbf API additions (records other guest APIs need, given out by
+minor versions), 0xc0-0xfe reserved, 0xff an escape with a 16-bit extended op in the next word.
+
+**Helper rules for reading** (records are in memory the guest can still write): copy each record
+(at most 1020 B) into the helper's own memory before checking it; check op, length, zero rule, ids (range,
+existing, right kind), refs (region known, `offset + size` inside it), counts and enums against
+what Metal accepts, before any Metal call. Anything wrong refuses the context (section 9), never
+crashes the helper.
+
+## 3. Objects: ids and lifetime
+
+- The guest chooses every id (`kosm_*`'s `id` fields), per context, from 1 to `KOSM_ID_MAX`
+  (2^20 - 1). One id space for all kinds; the helper's table remembers the kind and refuses a wrong
+  one. Objects that carry a value back (textures, views, samplers; texel-buffer views are textures)
+  take ids below `values_count` (`KOSM_VALUES_DEFAULT` 65,536, a 1 MiB table; set at open, sent in
+  `K_CTX_OPEN`). CS2 had 15,780 numbered objects at most on the PVG path, where views took a number
+  only when read; under Kosmodrom each texture, view and sampler takes one at creation. When none is
+  left, the guest fails the create with `VK_ERROR_OUT_OF_DEVICE_MEMORY` (no record is written).
+  The low range is "values and stream-named objects": pipelines and depth-stencil states take low
+  ids too, so that streams name them in the 4-byte forms; their value slots stay unused.
+- Objects the helper makes: textures, views, samplers, libraries, functions, render and compute
+  pipelines, depth-stencil states, argument tables, fences, events, shared events, counter heaps.
+  Everything else at the seam is guest-only: buffers (region + offset), heaps (ranges of regions),
+  descriptors of all kinds, commit options, command buffers and allocators (streams), queues (an
+  index 0..15), residency sets (the helper keeps every region and private texture of a context
+  resident by itself), the compiler.
+- **Creation** never waits. The record goes into the ring and the guest goes on; later records may
+  name the id at once, because the helper reads the ring in order.
+- **Destroy, guest side.** When the guest's own count of an object reaches zero (`mtl_release`),
+  the object is not yet destroyed: KosmicKrisp releases objects while command buffers that named
+  them are still being recorded or are not yet committed (dynamic depth-stencil states,
+  `kk_cmd_draw.c`, `kk_cmd_buffer.c`). So `bridge/remote` keeps, per helper object,
+  the last command buffer (stream) that recorded its id, and writes `DESTROY` (up to 250 ids in one
+  record) only when that command buffer has completed, or was reset or freed without a commit. Until
+  then the id is not free.
+- **Destroy, helper side.** The helper takes the id out of its table when it reads `DESTROY`, and
+  releases the Metal object when every commit read before that `DESTROY` has completed and no
+  pipeline build holds it (§8) (Metal 4 command buffers do not retain resources, so the helper keeps
+  a list per queue keyed by commit number).
+- **Reuse.** The guest may give the same id to a new object right after writing `DESTROY`: the
+  helper sees destroy and create in ring order, and by the guest rule above no stream that names the
+  old object is still to be decoded. Value slots tell new from old by `serial` (next section), never
+  by id.
+- Regions are the kernel's: it picks their ids, announces them (`K_REGION_NEW`) and frees them
+  (`K_REGION_FREE`, with `free_seq` counting frees per context from 1) after the process freed them
+  or is gone. The helper releases a region's `MTLBuffer` or surface texture when the commits read
+  before the free have completed, then writes `free_done = free_seq` into the kernel block's line for
+  the context (in order: it holds a later value back until the earlier ones are released). The
+  kernel keeps the pages until `free_done` reaches the free's `free_seq` (`KOSM_WAIT_CLOSE`), and
+  never trusts the process-writable `kosm_region_slot.status` for that. A surface is thus never
+  written after the guest freed it.
+- **Close.** When a process closes its device, the kernel writes `K_CTX_CLOSE` with the context's
+  `open_serial`. The helper stops reading its ring, lets its commits finish, releases its objects
+  and regions, writes nothing more into the block, then writes `closed = open_serial` in the kernel
+  block. Only then the kernel frees the context block and the regions. If the helper is gone, its
+  Metal work died with it and the kernel frees at once.
+- **Layout.** The helper takes a context block's layout (offsets and counts of ring, completion
+  ring, value table, event slots, region table) only from `K_CTX_OPEN`, checks every area lies
+  inside the block and none overlaps another, and never reads the process-writable header line 0.
+  Every index the helper writes at (value slot, event slot, region slot, completion record) is
+  checked against those counts.
+
+## 4. Values the host makes, and every wait that remains
+
+The first rule: no round trip a call. These are all the places where the guest reads something
+only the Mac knows, and what happens when it is not there yet.
+
+| | What | How the guest knows it | When it can wait | Why not per image |
+|---|---|---|---|---|
+| — | caps (`mtl_device_*` limits, features, linear alignment per format, timestamp frequency) | device page, filled once at helper start | the kernel's probe waits for `magic` once a boot | once a boot |
+| W1 | GPU address of a buffer | region `gpu_base` + offset (`kosm_region_slot`) | if the region is new and its slot not filled yet. `kk_bo.c` reads the address right after a heap is made, so **every heap with a region of its own waits once at allocation**: heaps larger than an arena, exported memory, query tables; and **imports that are not surfaces** (`kk_device_memory.c`). Arena heaps wait only if the spare arena was not ready | the guest sub-allocates heaps in arena regions and asks for the next arena when the last has less than a quarter free; own-region allocations happen at load or swapchain time, ~3-50 µs each |
+| W2 | `MTLResourceID` of a texture, view or sampler | value slot at the id, valid when `serial` matches | if the helper has not read the create yet. **Image views:** at the first descriptor write (read lazily, as on the PVG path). **Samplers** (`kk_device.c`), **texel buffer views** (`kk_buffer_view.c`) and **WSI planes** (`kk_wsi.c`): right after the create, so the wait is the helper's record latency | the create leaves at once with a doorbell; ~1 object made an image in CS2's steady state, so at most ~1 short wait an image (µs while the helper polls, ~50 µs when it slept), in the middle of recording if that object is a texel buffer view. A burst of image views at map load waits once for everything before it; samplers and texel buffer views wait one by one. The one wait outside a Vulkan sync point (section 14) |
+| — | `mtl_device_current_allocated_size` | `allocated_bytes` in the context header | never | a number, may be a frame old |
+| — | shared event value (`get_signaled_value`) | event slot, max with the guest's own last set | never | |
+| — | command buffer done, feedback | `completed[queue]`, completion records | only at Vulkan waits (W5) | |
+| — | sizes of textures and buffers in memory | guest rules: linear textures exact (stride from caps alignment), private textures a model for accounting only (the helper places them itself), buffers `caps.buffer_align` | never | |
+| W3 | `mtl_texture_get_bytes` (host image copy to memory) | `TEXTURE_READ` (planned) into a blob, wait for `consumed` | always | not in frames (CS2: none); write direction never waits |
+| (W4) | `mtl_device_get_gpu_timestamp` | since 1.1 computed: guest counter + the device page's clock line (seqlock), no message | never | |
+| W5 | Vulkan's own waits: fences, semaphores, queue/device idle, query results with WAIT, present wait | spin briefly on the slot, then `DRM_PVG_BYPASS_WAIT` | by definition | the application's sync points (~5 an image in CS2) |
+| W6 | ring or chunk pool full; commits awaiting feedback at `compl_count` | spin, doorbell, then `DRM_PVG_BYPASS_WAIT` (`KOSM_WAIT_CONSUMED`, `KOSM_WAIT_COMPL`) | only when the helper is a whole ring behind | ring holds control records only (~1 KiB an image), streams live in chunks |
+
+Nothing else in the table of section 13 waits. Pipeline and library failures do not come back to the
+call (section 8).
+
+**Every wait ends.** Before any wait W1-W6 the guest publishes `ring_head` and rings the doorbell if
+the helper sleeps (§5), so the record it waits for is on its way. A wait spins a short while, then
+sleeps in `DRM_PVG_BYPASS_WAIT`: W1 and W2 on `KOSM_WAIT_VALUE` (the helper bumps `values_seq` after
+writing any value or region slot and interrupts if the bit is set), W5 on queue or event, W6 on
+consumed or completions. Every spin iteration and every wake checks the context's `state` and the
+device page's `helper_state` and `helper_epoch`: any change ends the wait with
+`VK_ERROR_DEVICE_LOST`. The kernel ends every sleeper when it marks a context `HELPER_GONE` or `LOST`.
+
+**Per-image system work that is not a wait** (presentation through KMS or a compositor): one
+`BYPASS_FENCE` ioctl (present fence out), one `BYPASS_GATE` ioctl (acquire fence in, when the
+compositor hands one) and up to one interrupt (for that fence). These are syscalls of the guest,
+not round trips to the helper.
+
+## 5. Ring, doorbell, completion
+
+**Context ring.** `ring_size` bytes (power of two, 64 KiB suggested) at `ring_offset`.
+Positions are byte counts that only grow; the index is `pos & (ring_size - 1)`. Producer: any guest
+thread, behind one mutex a context (ring writes are a few an image: creates, commits, signals; the hot
+path writes streams). It writes the record bytes, then `ring_head` with store-release (`stlr`). Room:
+`ring_head - load_acquire(ring_tail) + len <= ring_size`. A record never wraps: if it does not fit
+before the end, the producer writes `PAD` with length 0 ("to the end") and starts at 0. Consumer: the
+helper's ring thread, `load_acquire(ring_head)`, reads, then `ring_tail` store-release. `consumed`
+(also helper-written) is the position up to which records and the streams they name are decoded.
+
+**Batches and publishing.** A batch is whatever lies between two head updates. The guest publishes
+`ring_head` (then rings the doorbell if `helper_sleeping`) after every `COMMIT`, `EVENT_SET`,
+`QUEUE_SIGNAL`, `QUEUE_WAIT` and `QUEUE_WAIT_GATE`; after every create whose value it will read
+(textures, views, samplers); before every wait W1-W6; and otherwise at most every 16 records. No
+record that work on the Mac or a guest wait depends on stays unpublished (a CPU signal with nothing
+after it would otherwise deadlock a wait-before-signal).
+
+**Order of the helper's pass.** In each pass the ring thread first reads every context's
+`ring_head` (load-acquire), then drains the kernel ring, then decodes each context up to the head it
+read. A process publishes a record naming a region only after its ioctl returned, and the kernel
+wrote `K_REGION_NEW` before returning, so the region is known when the record is decoded. Before it
+refuses a record for an unknown region, the helper drains the kernel ring once more.
+
+**Doorbell.** The helper's ring thread polls all contexts while work comes (spin ~100 µs, then
+short naps; the helper tunes it), and before it sleeps: `helper_sleeping = 1`, full
+barrier, re-reads every context's `ring_head` and the kernel ring's head; only if nothing is new it
+waits in `poll` on the doorbell eventfd. The guest, after its store-release of `ring_head`: full
+barrier, and if `helper_sleeping` reads 1 it writes any value to the doorbell page (BAR 4 page 0,
+mapped into the process). QEMU has that page as an ioeventfd (`memory_region_add_eventfd`, handled by
+QEMU itself under HVF): the write is one exit and an eventfd write, the guest does not wait for the
+helper. The helper clears `helper_sleeping` when it wakes. No wake is lost: either the helper's
+re-read sees the new head, or the guest's read sees `sleeping`. Kernel-ring writes follow the same
+rule.
+
+**Completion.** For every `COMMIT` the helper, when Metal's feedback for it arrives:
+1. writes `completed[queue] = commit_no` (store-release) into the context header and the kernel
+   block's line for the context; commits on one queue complete in order (the helper holds back a
+   later feedback until the earlier ones are written);
+2. if `KOSM_COMMIT_FEEDBACK` was set, writes a `kosm_completion` (GPU start and end in ns, error) to the
+   completion ring and bumps `compl_head`. The guest keeps at most `compl_count` commits with
+   feedback in flight (W6), so the completion ring never overflows;
+3. full barrier, then reads `ctx_wait[ctx]`; if non-zero it raises MSI vector 2 (through its socket
+   to `pvg-fwd`, like the PVG device's interrupts today), at most once per pass over its completions.
+
+**Shared events.** Event slots are not written from commit feedback (a submit with only waits and
+signals has none, and a queue wait between commit and signal would make the copy early). For every
+`QUEUE_SIGNAL` on a shared event and every `EVENT_SET` the helper registers Metal's own notification
+for that value (`MTLSharedEvent notifyListener:atValue:block:`); the block writes
+`slot = max(slot, signaledValue)` (store-release), bumps `events_seq` in both copies and, if
+`ctx_wait` has `KOSM_WAIT_EVENT`, raises the interrupt.
+
+The guest runs KosmicKrisp's feedback callbacks (device-lost check, release of re-recorded command
+buffers) from the completion ring: at each submit, at each wait, and in a drain thread that sleeps in
+`DRM_PVG_BYPASS_WAIT` (`KOSM_WAIT_COMPL`) only while callbacks that must run in time are outstanding.
+
+**Sleeping guest threads.** `DRM_PVG_BYPASS_WAIT(ctx, what, index, value, timeout)` in the kernel:
+check the kernel block (`completed[]`) or the event slot; set the bit in `ctx_wait[ctx]`; full
+barrier; check again; sleep on the context's wait queue. The interrupt handler wakes every context
+with a bit set; each sleeper checks again. The bit is cleared when no one waits. Interrupts are thus
+sent only while someone sleeps; a game that waits on fences at most once an image costs at most one
+interrupt an image. On HVF the MSI reaches a vCPU in WFI through QEMU's kick, as the PVG device's do.
+
+**Processes and queues.** One context (block, ring, completion ring) per process that opens a device,
+up to 256 a guest (`KOSM_MAX_CONTEXTS`). One ring per context, shared by its queues (KosmicKrisp makes one); `COMMIT` and
+queue records carry the queue index; `completed[]` has one word per queue. The helper has one ring
+thread for all contexts and one encode thread per context queue: the ring thread reads records,
+makes objects and hands `COMMIT`s and queue records to the queue's encode thread in order; encoding
+(Metal's own CPU work, ~90 % of the cost) runs there, so a slow encode never stops the ring.
+The helper may also make objects on a creation worker per context (so one process's library-heavy
+load does not delay another's commits); that is the helper's choice, as long as a context's records
+take effect in ring order (a `COMMIT` is handed on only after the creates before it are done, a
+value slot is written only after its object exists).
+
+## 6. Memory
+
+- A **region** is a range of memory both sides see: `K_REGION_NEW` with `kind`
+  `GUEST` (contiguous guest RAM at a guest physical address, 16 KiB aligned, pattern 1),
+  `WINDOW` (memory the helper made and QEMU shows through BAR 4, pattern 2), or `SURFACE` (a mapper
+  surface, section 7). Size a multiple of 16 KiB, at most 4 GiB - 16 KiB. Only pattern 1 is built; nothing
+  above the kernel would change with pattern 2.
+- The helper wraps a GUEST or WINDOW region as one `MTLBuffer` over the same bytes
+  (`newBufferWithBytesNoCopy`, storage shared, default cache, untracked) and writes its
+  `gpuAddress` into the region slot. Buffers are `region + offset`; their GPU address is base +
+  offset; their CPU pointer is the process's mapping (`mmap` of the region through the DRM node) +
+  offset. Coherent both ways without flushes.
+- **Arenas.** The guest driver asks the kernel for regions in arena sizes (64 MiB suggested, larger
+  ones on demand), keeps one spare, and places `mtl_new_heap` inside them (its own sub-allocator, as
+  `bridge/pvg`'s slabs). Only a heap bigger than an arena gets a region of its own.
+- **Textures.** Linear textures (tiling linear, texel buffers, staging) are made over the region's
+  `MTLBuffer` at the offset with the row stride (`newTextureWithDescriptor:offset:bytesPerRow:`), same
+  bytes. Optimal textures live in memory the helper owns alone (`KOSM_REGION_PRIVATE`): the guest
+  offers a memory type without host access for them (the pageless type,
+  `mtl_device_has_pageless_heaps`), keeps an accounting size from its own model, and the helper places
+  them in its own private heaps with Metal's true size. Aliasing two optimal images in one memory
+  range gives each its own storage (correct for Vulkan's undefined-contents rule, more memory).
+- **Optimal images that need pages** (exported memory, host image transfer: the cases where
+  `vulkan/kk_image.c` keeps them out of the pageless type) cannot be private. The guest makes them
+  linear over a GUEST region when Metal can place the texture over a buffer: type 2D or 2D array,
+  one mip level, one sample, a colour format that is not compressed and not depth or stencil (and
+  not a format with `linear_align_log2` 0xff). Every other such image is refused: its format reports
+  no export or host-transfer support (`vkGetPhysicalDeviceImageFormatProperties2`), so a correct
+  application never asks.
+- **`VK_IMAGE_CREATE_ALIAS_BIT` is not offered** (it needs shared contents between
+  aliased images, which separate private storage cannot give).
+- **Budget.** `mtl_device_current_allocated_size` reads the device page's `allocated_bytes`, all
+  contexts together (Metal's `currentAllocatedSize` of the helper's device, which includes the
+  private textures), so KosmicKrisp's 95 % rule (`vulkan/kk_bo.c`) holds across processes.
+- **Not offered:** `mtl_new_buffer_with_bytes_no_copy` on process memory (`VK_EXT_external_memory_host`):
+  a process's pages are not contiguous.
+- Guest physical addresses come only from the kernel, never from a process: a process can name only
+  regions its kernel made for it.
+
+## 7. Display
+
+- A swapchain image is a texture (`CREATE_TEXTURE`) over a `SURFACE` region. The kernel makes the
+  surface as today (mapper surface through PVG, now **mapped at creation**, not at first show) and
+  announces it with its mapping id, size, pitch and format. The helper takes the surface's IOSurface
+  by mapping id and makes the texture on it (`newTextureWithDescriptor:iosurface:plane:`); the
+  pixels land in the guest's pages, no copy (9 µs Mac CPU an image at 1920x1080). Dumb buffers
+  and imported dma-bufs that are surfaces take the same way (`K_REGION_NEW` with `IMPORTED`).
+- **Fence helper to guest.** `mtl_device_get_last_fence` asks the kernel for a `sync_file` of
+  (context, queue, last `commit_no`); the kernel signals it from its interrupt handler when
+  `completed[queue]` reaches it. Mesa's WSI puts it on the dma-buf as today, so KMS and KWin wait for
+  the helper. **Bound:** a fence the kernel exported and that is not signalled after
+  `KOSM_FENCE_TIMEOUT_NS` (30 s: a held pipeline build, a hung helper, or a commit number never
+  written) is signalled with an error (`-ETIMEDOUT`), and the kernel marks the context `LOST`
+  (`KOSM_ERR_TIMEOUT`) in the process's header and ends its sleepers; the compositor and KMS go on. A GPU blit into the surface is the fallback inside the helper; the protocol does
+  not change.
+- **Fence guest to helper.** `mtl_device_add_fence_in` gives the kernel a `sync_file`
+  (`DRM_PVG_BYPASS_GATE`); the kernel picks a gate slot and returns it with a value (the slot's own
+  count, one more than its last use), writes that value into the slot when the fence signals and
+  rings the doorbell; the guest writes `QUEUE_WAIT_GATE` (slot, value) before the queue's next
+  `COMMIT`; the helper's encode thread holds that queue's later commits until the slot has reached
+  the value. The ring goes on.
+- **Gate slots are the kernel's:** the last 64 event slots of a context (`events_count - 64` to
+  `events_count - 1`) belong to the kernel for `BYPASS_GATE`; the guest library never uses them for
+  its shared events. The kernel frees a gate slot as soon as its fence has signalled and it has
+  written the value; because a slot's values only grow, a later gate on the same slot can never be
+  opened by an earlier value, so reuse is safe without waiting for the helper.
+
+## 8. Shaders and pipelines
+
+- **Form:** the guest compiler's AIR in a metallib (`KOSM_LIBRARY_METALLIB`, `mtl_new_library_with_data`): it is what
+  the guest compiler makes and what CS2's 4,243 pipelines already replay with; the Mac skips the MSL
+  front-end. MSL text from upstream `nir_to_msl.c` (`KOSM_LIBRARY_MSL`) stays possible for debugging
+  and as a fallback (AIR against MSL is not measured, section 14). `CREATE_LIBRARY` carries a hash
+  of the bytes, which the helper does not trust: its library cache across processes is keyed by its
+  own SHA-256 of the bytes, never by the guest's hash.
+- **Async:** `CREATE_RENDER_PIPELINE` and `CREATE_COMPUTE_PIPELINE` return nothing; the id is valid at
+  once. The ring thread queues the build on the helper's pipeline queue at QoS utility (measured:
+  the command thread is held at most 3.6 ms that way, 13-61 ms at default QoS).
+- **What a build holds:** when the ring thread reads `CREATE_RENDER_PIPELINE` or
+  `CREATE_COMPUTE_PIPELINE`, it turns the function ids (and through them the libraries) into Metal
+  objects it retains and hands to the build; the build keeps them until it ends. KosmicKrisp
+  releases functions and libraries right after making a pipeline (`kk_shader.c`,
+  `kk_device_lib.c`), so a `DESTROY` of them may come before the build runs; the retained objects
+  make that harmless.
+- **Not built yet:** the encode thread that reaches a draw or dispatch with that pipeline waits for
+  its build; it holds that command buffer and the queue's later commits, never the ring thread,
+  never another context. There is no watchdog on the hold itself (the PVG path's 10 s limit does not
+  apply); only an exported fence that the hold keeps unsignalled for 30 s ends the context (§7).
+- **Failed:** a pipeline or library Metal refuses is logged, its draws are skipped, `refusals` is
+  counted; the context stays `OK` (Vulkan has no way back to a create call that returned).
+- **Cache and archive:** the helper runs with one fixed app identity so that Metal's own shader
+  cache persists (30-37x on the second run). The identity comes from an Info.plist embedded in
+  the helper binary; a code-signature identifier alone is not enough. The archive is Metal 4's
+  `MTL4Archive`, kept in generations: at start the helper opens every generation (2-3 ms in all, not
+  at a map load) and keeps the newest 16; each process writes a new generation with only the
+  pipelines its opened archives lack, through `MTL4PipelineDataSetSerializer` on a separate archiver
+  compiler, one build at a time (the serializer crashes with several async builds in flight).
+  **Never** an async build together with `MTLPipelineOptionFailOnBinaryArchiveMiss` (crashes in
+  Apple's driver).
+- Depth-stencil states and samplers are made at once by the ring thread (no compiler).
+
+## 9. Errors
+
+`kosm_ctx_header.state` and the kernel's copy:
+
+| State | Who sets it | When | What the guest does |
+|---|---|---|---|
+| `OK` | | | |
+| `REFUSED` | helper | a record broke a rule of section 2 (`error`: `KOSM_ERR_*`, `error_pos`, `error_op`); or a per-context limit (objects, regions, bytes) | `VK_ERROR_DEVICE_LOST`; the helper reads nothing more of that context |
+| `LOST` | helper | Metal reported a command buffer error (`error_detail`: the `MTLCommandBufferError`; out of memory, page fault, timeout, access revoked) | `VK_ERROR_DEVICE_LOST`; the completion record carries the error too |
+| `LOST` | kernel | an exported fence of the context ran past 30 s (`KOSM_ERR_TIMEOUT`, §7) | `VK_ERROR_DEVICE_LOST`; the kernel signals the context's fences with an error and wakes every sleeper |
+| `HELPER_GONE` | kernel | QEMU tells the kernel the helper's socket closed (BAR 4 status bit and vector 2), or `helper_epoch` changed | `VK_ERROR_DEVICE_LOST`; the kernel signals every fence of the context with an error and wakes every sleeper |
+| `CLOSED` | kernel | the process closed its device | |
+
+Non-fatal: `refusals` (failed pipelines), the helper's log.
+
+**What the guest kernel reads from the helper**, and only that:
+- in the kernel block: `kring_tail` (checked to be between the kernel's tail and head, else
+  `HELPER_GONE`); per context `completed[]`, `events_seq`, `values_seq`, `consumed` (compared with
+  values a sleeper or a fence waits for), `free_done` (compared with `free_seq` before pages are
+  freed), `closed` (compared with `open_serial` before the block is freed), `state`;
+- event slots in the context block, compared only (for waits on events; a process can fool only its
+  own waits there);
+- in the device page: `helper_state`, `helper_epoch`, `magic`, `version` (the processes read the
+  rest, caps, memory and clock).
+
+None of them is used as an index, a size, a pointer or a length to copy; `free_done` and `closed`
+only decide *when* the kernel frees what it allocated itself. The interrupt carries no data: the
+handler wakes the contexts with `ctx_wait` bits. A helper that stops answering costs sleepers their
+timeout and exported fences their 30 s, never the kernel; a helper that never answers a close or a
+free leaks those pages until it is gone (then they are freed).
+
+**Helper restart:** the new helper bumps `helper_epoch` and finds no contexts; the kernel resends its
+setup (section 10), marks old contexts `HELPER_GONE`, keeps their regions until the processes close.
+New devices work.
+
+**Between processes:** each context has its own ids and regions; a record naming another context's
+region is refused. GPU addresses are not checked by anyone: a shader of one process can reach any
+address Metal mapped for the helper, so another process's regions too, as on any GPU without
+per-process page tables in one Metal device (section 14). A GPU fault loses that
+context's commit; many faults can make macOS revoke the helper's GPU access, which loses all
+contexts.
+
+## 10. Discovery and kernel interface
+
+- **QEMU `pvg-fwd`**: BAR 4, 32 KiB, not prefetchable, no window (pattern 2 is not built; a window
+  comes later as its own part of the BAR if it is needed): page 0 the doorbell (ioeventfd, any
+  write), page 1 control registers (handled by QEMU: `SETUP` forwarded to the helper with the kernel
+  block's and device page's guest addresses, `STATUS` with the helper-gone bit). MSI grows from 2 to
+  4 vectors; vector 2 is Kosmodrom's. The doorbell eventfd's read end goes to the helper with its greeting
+  (SCM_RIGHTS).
+- **`CLOCK`:** a socket message from QEMU to the helper, sent after each `SETUP`, with the guest's
+  vtimer offset; the helper keeps the device page's `counter_offset` from it.
+- **Header in the kernel:** `kosm_protocol.h` builds unchanged in the guest kernel: under
+  `__KERNEL__` it includes `<linux/types.h>` and `<linux/stddef.h>` (the fixed-width types and
+  `offsetof`) instead of `<stdint.h>` and `<stddef.h>`.
+- **Probe:** the kernel allocates the device page and kernel block, writes `SETUP`, waits (bounded)
+  for `device_page.magic` (W0, once a boot). No helper or wrong major version: no bypass, the
+  driver stays PVG-only.
+- **New ioctls on the `linux-pvg` DRM node** (numbers from 0x10):
+  `BYPASS_OPEN` (version in, context block and doorbell mmap offsets out; kernel ring `K_CTX_OPEN`),
+  `BYPASS_REGION` (size, kind, or a BO/dma-buf to import; region id, serial, mmap offset out;
+  `K_REGION_NEW`), `BYPASS_REGION_FREE` (`K_REGION_FREE` with `free_seq`; pages kept until
+  `free_done`), `BYPASS_WAIT` (§5: what = queue, event, value, consumed, completions; with a timeout;
+  ends on `LOST`/`HELPER_GONE`), `BYPASS_FENCE` (sync_file of a commit, signalled with an error after
+  30 s), `BYPASS_GATE` (sync_file in, event slot out). Closing the file closes the context
+  (`K_CTX_CLOSE` with `open_serial`; block and regions freed when `closed` answers).
+- **`K_CTX_OPEN`** carries the context block's layout (offsets and counts), `open_serial` and the
+  block's memory kind (`GUEST`: `gpa` is guest physical; `WINDOW`: an offset in the BAR window, so
+  with pattern 2 the block can live there too); the kernel also writes the same layout into header
+  line 0 for the process. The kernel's block header (640 bytes since 1.2) comes first in the block.
+- **Device page** lines the helper keeps current: `allocated_bytes` and `private_bytes` (at each
+  create and release), the clock line (every few seconds, seqlock; `counter_offset` is QEMU's vtimer
+  offset of the guest, from QEMU's `CLOCK` message after each `SETUP`).
+- **Version handshake:** `BYPASS_OPEN` carries the process's `KOSM_VERSION`; the kernel refuses
+  another major than the helper's (`device_page.version`); a higher minor on either side only uses
+  records both know (the lower minor rules). The kernel writes the agreed version into the context
+  header.
+- **x86_64 programs under FEX** use the aarch64 driver through FEX's Vulkan thunk, so normally
+  only aarch64 builds talk Kosmodrom; an x86_64 build of `bridge/remote` writes the same bytes (the header
+  is checked for both).
+
+## 11. Compact encoding: one CS2 image
+
+One image of CS2 as counted on the PVG path (227 segments, 7 command buffers, 4 submits, ~1 object
+made; estimated: the split into encoders, 2,000 draws and dispatches, 40 % pipeline changes), in
+Kosmodrom's records:
+
+| Kind (middle case: 110 render passes, 70 compute and 27 blit encoders, 1,800 draws, 200 dispatches) | Bytes | Rule |
+|---|---:|---|
+| Draws (85 % short 16 B, 15 % full 36 B) | 33.4 KiB | short indexed form |
+| Index base changes (15 % of draws, 20 B) | 5.3 KiB | 4 base slots |
+| Root rebind per draw and dispatch (4 B; 5 % full 16 B) | 9.0 KiB | `S_ADDR_DELTA` |
+| Pipeline changes (40 %): pipeline 4 B, raster 4 B, depth-stencil half 4 B, bias quarter 16 B | 9.8 KiB | ids in `arg`, folded raster |
+| Render passes: begin with two attachments and half the clears ~62 B, viewport, scissor, table, barrier, store actions, end | 15.3 KiB | folded pass |
+| Compute encoders (begin, table, 2 barriers, end) | 2.7 KiB | |
+| Dispatches (24 B, pipeline 4 B, threadgroup memory 30 %) | 5.9 KiB | |
+| Blit encoders (two copies each) | 2.6 KiB | |
+| Command buffers (begin, end, table re-emit, jump) | 0.3 KiB | |
+| State re-sent at each render encoder (pipeline, raster, depth-stencil: 12 B × 110) | 1.3 KiB | |
+| Occlusion queries (1.87 an image, mode on and off) | 0.03 KiB | planned records, 8 B |
+| Context ring (7 commits, one a command buffer as `kk_queue.c` commits; 6 signals and waits, 1 create, 1 destroy) | 0.3 KiB | |
+| Dynamic depth-stencil states | ~0 | device-wide cache (§2): a `CREATE_DEPTH_STENCIL` (28 B) only for a descriptor never seen |
+| **Total** | **86.0 KiB** | low case 68.1, high case (3,700 draws, 300 dispatches) 151.5 |
+
+Against ~250 KiB in a simple encoding, ~510 KiB on today's wire with naming lists; Kosmodrom has no
+per-submit resource list (residency is the helper's). The middle case is under 100 KiB; the high
+case is not, and is not pushed further: at 31 images/s 152 KiB is 4.6 MB/s, nothing for the ring,
+and the cost that remains is the number of records (~6,500 an image) the helper decodes and the
+Metal calls behind them, not their bytes. The draw count is still an estimate; a counter of records
+by op in `bridge/remote` would settle it.
+
+## 12. Where the parts live
+
+- **Guest:** `bridge/remote/*.c` with `kosm_guest*.h`, built when `-Dkosmickrisp-bridge=kosm`
+  (KosmicKrisp's own changes are behind `KK_REMOTE`: a resubmitted command buffer is committed as it
+  is, the pass restart before 16,000 occlusion queries, the dma-buf sync answer). The memory type
+  without pages (§6) is KosmicKrisp's, offered where the bridge says it has such heaps.
+- **Helper:** a dylib, `libkosm_host`, built on macOS by meson from `bridge/remote/host/` and the
+  tree's `bridge/*.m`, loaded by the helper at start; its C interface is `host/kosm_host.h`. Why in
+  this tree: the decoder calls ~120 seam functions with their own C types; in the same tree it calls
+  them directly, where another language would need a second copy of every signature, and the `.m`
+  files are MIT. `host/kosm_host_extra.m` adds the Metal calls the tree's `.m` files lack; the
+  pipeline module (`host/kosm_host_pipeline.{h,m}`) and the surface module
+  (`host/kosm_host_surface.{h,m}`) are their own files.
+- **Guest kernel:** the `linux-pvg` DRM driver of Guesthouse carries the ioctls, regions, kernel
+  ring, interrupt, fences and gates; `kosm_drm.h` is its interface, and it builds `kosm_protocol.h`
+  unchanged (`__KERNEL__` includes). Both headers are copied between the trees as they are.
+- **QEMU and the Rust helper (Guesthouse):** `pvg-fwd` gets BAR 4 (doorbell) and MSI vector 2; the
+  Rust helper keeps QEMU's socket, guest RAM, interrupts and the IOSurface mapper, and calls the
+  dylib.
+
+### vkcube, the first acceptance
+
+What vkcube does through Kosmodrom, in order: `BYPASS_OPEN`; arena regions (`K_REGION_NEW`); libkk's
+compute pipelines and vkcube's two shaders (`CREATE_LIBRARY` metallib, `CREATE_FUNCTION`,
+`CREATE_COMPUTE_PIPELINE`, `CREATE_RENDER_PIPELINE`); depth-stencil state, sampler (W2 right
+after its create), the texture (linear, or optimal with a staging copy `S_COPY_BUFFER_TEXTURE`),
+its view (W2 at the descriptor write), argument tables, shared events for fences and semaphores;
+swapchain images over surface regions; per image one stream (`S_BEGIN`, `S_ADDR`, `S_RENDER_BEGIN`
+with clear, state, `S_DRAW_SHORT` of 36 vertices, `S_END_ENCODER`, `S_END`), `COMMIT`,
+`QUEUE_SIGNAL`, fence out for present (`BYPASS_FENCE`), acquire fence in (`BYPASS_GATE`,
+`QUEUE_WAIT_GATE`); `EVENT_SET` and waits on the event slots. Every record it needs
+is final in the header; 153 of the 202 functions lie on its path, 51 of them make a record or a
+kernel call (table, column vkcube).
+
+## 13. Every seam function
+
+Kinds: **S** stream record, **R** context-ring record, **K** guest kernel (ioctl, the kernel may
+write a kernel-ring record), **F** folded into a later record, **L** guest only, **C** caps in the
+device page, **V** a value read without waiting, **W** may wait (section 4). Counted from this
+tree's `bridge/mtl_*.h` and `bridge/ns_process_info.h` (static inline functions included):
+**202 functions**: S 41, R 21, K 6, F 59, L 50, C 17, V 3, W 5. vkcube's path: 153 (S 30, R 15, K 6, F 53, L 28, C 15, V 2, W 4).
+
+| # | Function | Header | Kind | Record or answer | vkcube |
+|---:|---|---|:-:|---|:-:|
+| 1 | `mtl_new_argument_table_descriptor` | argument_table | F | into CREATE_ARGUMENT_TABLE | yes |
+| 2 | `mtl_set_max_buffer_binding_count` | argument_table | F | into CREATE_ARGUMENT_TABLE | yes |
+| 3 | `mtl_new_argument_table` | argument_table | R | CREATE_ARGUMENT_TABLE | yes |
+| 4 | `mtl_set_address` | argument_table | S | S_ADDR / S_ADDR_DELTA; outside a stream: guest shadow, sent at the next S_BEGIN that uses the table | yes |
+| 5 | `mtl_drawable_get_texture` | bridge | L | CAMetalLayer drawables do not exist in the guest; WSI uses surface regions; returns NULL |  |
+| 6 | `mtl_retain` | bridge | L | guest refcount | yes |
+| 7 | `mtl_release` | bridge | L | guest refcount; at zero DESTROY (R) for helper objects, sent only after every command buffer that recorded the id has completed (1.1); nothing for guest-only ones | yes |
+| 8 | `mtl_buffer_get_length` | buffer | L | guest object | yes |
+| 9 | `mtl_buffer_get_gpu_address` | buffer | W | W1: region gpu_base + offset; waits only while the region slot is not filled (a region the guest has just made) | yes |
+| 10 | `mtl_get_contents` | buffer | L | guest mapping of the region + offset | yes |
+| 11 | `mtl_new_texture_with_descriptor_linear` | buffer | R | CREATE_TEXTURE, LINEAR, memory = the buffer's region+offset | yes |
+| 12 | `mtl_command_allocator_reset` | command_buffer | L | helper recycles its allocators per commit | yes |
+| 13 | `mtl_begin_command_buffer` | command_buffer | S | S_BEGIN in a new stream | yes |
+| 14 | `mtl_end_command_buffer` | command_buffer | S | S_END | yes |
+| 15 | `mtl_command_resolve_counter_heap` | command_buffer | L | no record (1.3): names guest memory; the guest writes the commit's GPU end time there at completion |  |
+| 16 | `mtl_command_buffer_set_label` | command_buffer | L | dropped; S_DEBUG when KOSM_DEBUG (planned) |  |
+| 17 | `mtl_command_buffer_push_debug_group` | command_buffer | L | dropped; S_DEBUG when KOSM_DEBUG (planned) |  |
+| 18 | `mtl_command_buffer_pop_debug_group` | command_buffer | L | dropped; S_DEBUG when KOSM_DEBUG (planned) |  |
+| 19 | `mtl_new_commit_options` | command_queue | L | guest object | yes |
+| 20 | `mtl_commit_options_add_feedback_handler` | command_queue | L | callback kept in the guest by commit_no; COMMIT gets KOSM_COMMIT_FEEDBACK; run when the kosm_completion arrives | yes |
+| 21 | `mtl_new_command_queue` | command_queue | L | queue index 0..15 of the context; the helper makes its MTL4CommandQueue at CTX_OPEN or first COMMIT | yes |
+| 22 | `mtl_command_queue_add_residency_set` | command_queue | L | helper keeps one residency set a context | yes |
+| 23 | `mtl_command_queue_remove_residency_set` | command_queue | L | helper keeps one residency set a context | yes |
+| 24 | `mtl_signal_event` | command_queue | R | QUEUE_SIGNAL | yes |
+| 25 | `mtl_wait_for_event` | command_queue | R | QUEUE_WAIT | yes |
+| 26 | `mtl_command_queue_commit` | command_queue | R | COMMIT (first chunk of each command buffer) | yes |
+| 27 | `mtl_command_queue_wait_for_drawable` | command_queue | L | macOS drawables only; not reached on Linux |  |
+| 28 | `mtl_command_queue_signal_drawable` | command_queue | L | macOS drawables only; not reached on Linux |  |
+| 29 | `mtl_new_compiler` | compiler | L | one helper compiler a context, made at CTX_OPEN | yes |
+| 30 | `mtl_new_library` | compiler | R | CREATE_LIBRARY, MSL text in a blob |  |
+| 31 | `mtl_new_library_with_data` | compiler | R | CREATE_LIBRARY, metallib bytes in a blob | yes |
+| 32 | `mtl_new_library_function_descriptor` | compiler | R | CREATE_FUNCTION | yes |
+| 33 | `mtl_new_compute_pipeline_state` | compiler | R | CREATE_COMPUTE_PIPELINE (built async) | yes |
+| 34 | `mtl_new_render_pipeline_descriptor` | compiler | F | into CREATE_RENDER_PIPELINE | yes |
+| 35 | `mtl_render_pipeline_descriptor_set_vertex_shader` | compiler | F | into CREATE_RENDER_PIPELINE | yes |
+| 36 | `mtl_render_pipeline_descriptor_set_fragment_shader` | compiler | F | into CREATE_RENDER_PIPELINE | yes |
+| 37 | `mtl_render_pipeline_descriptor_set_input_primitive_topology` | compiler | F | into CREATE_RENDER_PIPELINE | yes |
+| 38 | `mtl_render_pipeline_descriptor_set_color_attachment_format` | compiler | F | into CREATE_RENDER_PIPELINE | yes |
+| 39 | `mtl_render_pipeline_descriptor_set_color_attachment_blend` | compiler | F | into CREATE_RENDER_PIPELINE | yes |
+| 40 | `mtl_render_pipeline_descriptor_set_depth_attachment_format` | compiler | F | into CREATE_RENDER_PIPELINE | yes |
+| 41 | `mtl_render_pipeline_descriptor_set_stencil_attachment_format` | compiler | F | into CREATE_RENDER_PIPELINE | yes |
+| 42 | `mtl_render_pipeline_descriptor_set_raster_sample_count` | compiler | F | into CREATE_RENDER_PIPELINE | yes |
+| 43 | `mtl_render_pipeline_descriptor_set_rasterization_enabled` | compiler | F | into CREATE_RENDER_PIPELINE | yes |
+| 44 | `mtl_render_pipeline_descriptor_set_max_vertex_amplification_count` | compiler | F | into CREATE_RENDER_PIPELINE | yes |
+| 45 | `mtl_new_render_pipeline` | compiler | R | CREATE_RENDER_PIPELINE (built async, id usable at once) | yes |
+| 46 | `mtl_device_create` | device | K | open the DRM node, DRM_PVG_BYPASS_OPEN (kernel ring CTX_OPEN); caps from the device page; no wait on the helper | yes |
+| 47 | `mtl_start_gpu_capture` | device | R | CAPTURE (planned, debug) |  |
+| 48 | `mtl_stop_gpu_capture` | device | R | CAPTURE (planned, debug) |  |
+| 49 | `mtl_device_get_name` | device | C | caps.name | yes |
+| 50 | `mtl_device_get_architecture_name` | device | C | caps.architecture |  |
+| 51 | `mtl_device_get_gpu_apple_family` | device | C | caps.apple_family | yes |
+| 52 | `mtl_device_get_registry_id` | device | C | caps.registry_id | yes |
+| 53 | `mtl_device_supports_sample_count` | device | C | caps.sample_counts | yes |
+| 54 | `mtl_device_max_threads_per_threadgroup` | device | C | caps.max_threads_per_group | yes |
+| 55 | `mtl_device_max_threadgroup_memory_length` | device | C | caps.max_threadgroup_memory | yes |
+| 56 | `mtl_device_max_buffer_length` | device | C | caps.max_buffer_length | yes |
+| 57 | `mtl_device_recommended_max_working_set_size` | device | C | caps.recommended_working_set | yes |
+| 58 | `mtl_device_current_allocated_size` | device | V | device page allocated_bytes, all contexts (1.1) | yes |
+| 59 | `mtl_device_max_argument_buffer_sampler_count` | device | C | caps.max_argument_sampler_count | yes |
+| 60 | `mtl_device_supports_bc_texture_compression` | device | C | caps.features BC | yes |
+| 61 | `mtl_device_supports_32_bit_float_filtering` | device | C | caps.features FLOAT32_FILTERING | yes |
+| 62 | `mtl_device_get_drm_fd` | device | L | the guest's own DRM fd | yes |
+| 63 | `mtl_device_get_last_fence` | device | K | DRM_PVG_BYPASS_FENCE: sync_file for the last commit_no, signalled from completed[] by interrupt | yes |
+| 64 | `mtl_device_add_fence_in` | device | K | DRM_PVG_BYPASS_GATE: kernel opens an event slot when the sync_file signals; QUEUE_WAIT_GATE (R, final) holds the queue | yes |
+| 65 | `mtl_device_has_pageless_heaps` | device | C | caps.features PRIVATE_TEXTURES | yes |
+| 66 | `mtl_device_pageless_allocated_size` | device | L | guest accounting of private memory | yes |
+| 67 | `mtl_device_get_gpu_timestamp` | device | V | computed from the guest counter and the device page's clock line (1.1; was W4) |  |
+| 68 | `mtl_device_timestamp_frequency` | device | C | caps.timestamp_frequency | yes |
+| 69 | `mtl_new_timestamp_counter_heap` | device | L | guest object (1.3: timestamps carry no record) |  |
+| 70 | `mtl_heap_buffer_size_and_align_with_length` | device | L | guest rule: caps.buffer_align; heaps caps.region_align | yes |
+| 71 | `mtl_minimum_linear_texture_alignment_for_pixel_format` | device | C | caps.linear_align_log2[format] | yes |
+| 72 | `mtl_heap_texture_size_and_align_with_descriptor` | device | L | guest model: exact for linear, accounting for private textures | yes |
+| 73 | `mtl_sparse_tile_size_in_bytes` | device | C | caps.sparse_tile_bytes (0: no sparse textures) |  |
+| 74 | `mtl_sparse_tile_size` | device | L | computed from caps; no sparse textures yet |  |
+| 75 | `mtl_sparse_tile_count` | device | L | computed from caps; no sparse textures yet |  |
+| 76 | `mtl_new_buffer_with_bytes_no_copy` | device | L | not offered: the guest turns VK_EXT_external_memory_host off (process pages are not contiguous) |  |
+| 77 | `mtl_new_command_allocator` | device | L | helper's own allocators | yes |
+| 78 | `mtl_new_command_buffer` | device | L | guest stream object; no helper object until COMMIT | yes |
+| 79 | `mtl_device_get_luid` | device | L | Windows guests only (PVG); not called on Linux |  |
+| 80 | `mtl_device_query_my_surfaces` | device | L | Windows guests only (PVG); not called on Linux |  |
+| 81 | `mtl_end_encoding` | encoder | S | S_END_ENCODER | yes |
+| 82 | `mtl_barrier_after_stages` | encoder | S | S_BARRIER STAGES | yes |
+| 83 | `mtl_barrier_after_encoder_stages` | encoder | S | S_BARRIER ENCODER_STAGES | yes |
+| 84 | `mtl_barrier_after_queue_stages` | encoder | S | S_BARRIER QUEUE_STAGES |  |
+| 85 | `mtl_update_fence` | encoder | S | S_FENCE_UPDATE (planned) |  |
+| 86 | `mtl_wait_for_fence` | encoder | S | S_FENCE_WAIT (planned) |  |
+| 87 | `mtl_encoder_set_label` | encoder | L | dropped; S_DEBUG when KOSM_DEBUG (planned) |  |
+| 88 | `mtl_encoder_insert_debug_signpost` | encoder | L | dropped; S_DEBUG when KOSM_DEBUG (planned) |  |
+| 89 | `mtl_encoder_push_debug_group` | encoder | L | dropped; S_DEBUG when KOSM_DEBUG (planned) |  |
+| 90 | `mtl_encoder_pop_debug_group` | encoder | L | dropped; S_DEBUG when KOSM_DEBUG (planned) |  |
+| 91 | `mtl_new_compute_command_encoder` | encoder | S | S_COMPUTE_BEGIN; the handle is guest-local | yes |
+| 92 | `mtl_copy_from_buffer_to_buffer` | encoder | S | S_COPY_BUFFER | yes |
+| 93 | `mtl_copy_from_buffer_to_texture` | encoder | S | S_COPY_BUFFER_TEXTURE | yes |
+| 94 | `mtl_copy_from_texture_to_buffer` | encoder | S | S_COPY_TEXTURE_BUFFER (final in 1.2, form of S_COPY_BUFFER_TEXTURE) | yes |
+| 95 | `mtl_copy_from_texture_to_texture` | encoder | S | S_COPY_TEXTURE (1.3) |  |
+| 96 | `mtl_compute_set_pipeline_state` | encoder | S | S_COMPUTE_PIPELINE | yes |
+| 97 | `mtl_compute_set_argument_table` | encoder | S | S_COMPUTE_TABLE | yes |
+| 98 | `mtl_set_threadgroup_memory_length` | encoder | S | S_THREADGROUP_MEMORY (planned) |  |
+| 99 | `mtl_dispatch_threads` | encoder | S | S_DISPATCH | yes |
+| 100 | `mtl_dispatch_threadgroups_with_indirect_buffer` | encoder | S | S_DISPATCH_INDIRECT (1.3) |  |
+| 101 | `mtl_dispatch_threads_with_indirect_buffer` | encoder | S | S_DISPATCH_THREADS_INDIRECT (1.3) |  |
+| 102 | `mtl_new_render_command_encoder_with_descriptor` | encoder | S | S_RENDER_BEGIN with the whole pass; the handle is guest-local | yes |
+| 103 | `mtl_set_viewports` | encoder | S | S_VIEWPORTS | yes |
+| 104 | `mtl_set_scissor_rects` | encoder | S | S_SCISSORS | yes |
+| 105 | `mtl_render_set_pipeline_state` | encoder | S | S_RENDER_PIPELINE | yes |
+| 106 | `mtl_set_depth_stencil_state` | encoder | S | S_DEPTH_STENCIL | yes |
+| 107 | `mtl_set_stencil_references` | encoder | S | S_STENCIL_REF | yes |
+| 108 | `mtl_set_front_face_winding` | encoder | S | S_RASTER (guest folds cull, winding, clip into one) | yes |
+| 109 | `mtl_set_cull_mode` | encoder | S | S_RASTER | yes |
+| 110 | `mtl_set_visibility_result_mode` | encoder | S | S_VISIBILITY_MODE (1.3) |  |
+| 111 | `mtl_set_depth_bias` | encoder | S | S_DEPTH_BIAS | yes |
+| 112 | `mtl_set_depth_clip_mode` | encoder | S | S_RASTER | yes |
+| 113 | `mtl_set_depth_test_bounds` | encoder | S | S_DEPTH_BOUNDS (1.3) |  |
+| 114 | `mtl_set_vertex_amplification_count` | encoder | S | S_AMPLIFICATION (guest drops the default of one layer) | yes |
+| 115 | `mtl_render_set_argument_table` | encoder | S | S_RENDER_TABLE | yes |
+| 116 | `mtl_draw_primitives` | encoder | S | S_DRAW_SHORT or S_DRAW | yes |
+| 117 | `mtl_draw_indexed_primitives` | encoder | S | S_DRAW_INDEXED_SHORT (+ S_INDEX_BASE on change) or S_DRAW_INDEXED | yes |
+| 118 | `mtl_draw_primitives_indirect` | encoder | S | S_DRAW_INDIRECT (1.3) |  |
+| 119 | `mtl_draw_indexed_primitives_indirect` | encoder | S | S_DRAW_INDEXED_INDIRECT (1.3) |  |
+| 120 | `mtl_compute_write_timestamp` | encoder | L | nothing on the Mac (1.3): the resolve writes the commit's end time |  |
+| 121 | `mtl_render_write_timestamp` | encoder | L | nothing on the Mac (1.3): the resolve writes the commit's end time |  |
+| 122 | `mtl_render_set_color_store_action` | encoder | S | S_STORE_ACTION | yes |
+| 123 | `mtl_render_set_depth_store_action` | encoder | S | S_STORE_ACTION | yes |
+| 124 | `mtl_render_set_stencil_store_action` | encoder | S | S_STORE_ACTION | yes |
+| 125 | `mtl_new_heap` | heap | L | guest sub-allocates in arena regions; a new region is K (REGION_NEW), W1 only if no arena has room and the reserve is empty | yes |
+| 126 | `mtl_new_heap_surface` | heap | K | surface BO as today, then REGION_NEW kind SURFACE (mapping id, pitch from the kernel) | yes |
+| 127 | `mtl_new_heap_pageless` | heap | L | private memory: guest accounting only, textures in it use KOSM_REGION_PRIVATE | yes |
+| 128 | `mtl_new_heap_from_dma_buf` | heap | K | import: kernel resolves the dma-buf to a SURFACE or GUEST region (REGION_NEW, IMPORTED); a GUEST import waits W1 at once (kk_device_memory.c), a surface does not | yes |
+| 129 | `mtl_heap_get_size` | heap | L | guest object | yes |
+| 130 | `mtl_heap_export_dma_buf` | heap | K | the region's BO exported by the kernel | yes |
+| 131 | `mtl_new_buffer_with_length` | heap | L | region + offset; no helper object | yes |
+| 132 | `mtl_new_texture_with_descriptor` | heap | R | CREATE_TEXTURE (PRIVATE, SURFACE or LINEAR by the heap's kind; optimal images that need pages only in the forms of section 6) | yes |
+| 133 | `mtl_heap_set_label` | heap | L | dropped | yes |
+| 134 | `mtl_resource_set_label` | heap | L | dropped | yes |
+| 135 | `mtl_new_heap_from_surface_token` | heap | L | Windows guests only (PVG); not called on Linux |  |
+| 136 | `mtl_new_render_pass_descriptor` | render_state | F | into S_RENDER_BEGIN | yes |
+| 137 | `mtl_render_pass_descriptor_get_color_attachment` | render_state | F | into S_RENDER_BEGIN | yes |
+| 138 | `mtl_render_pass_descriptor_get_depth_attachment` | render_state | F | into S_RENDER_BEGIN | yes |
+| 139 | `mtl_render_pass_descriptor_get_stencil_attachment` | render_state | F | into S_RENDER_BEGIN | yes |
+| 140 | `mtl_render_pass_attachment_descriptor_set_texture` | render_state | F | into S_RENDER_BEGIN | yes |
+| 141 | `mtl_render_pass_attachment_descriptor_set_level` | render_state | F | into S_RENDER_BEGIN | yes |
+| 142 | `mtl_render_pass_attachment_descriptor_set_slice` | render_state | F | into S_RENDER_BEGIN | yes |
+| 143 | `mtl_render_pass_attachment_descriptor_set_load_action` | render_state | F | into S_RENDER_BEGIN | yes |
+| 144 | `mtl_render_pass_attachment_descriptor_set_store_action` | render_state | F | into S_RENDER_BEGIN | yes |
+| 145 | `mtl_render_pass_attachment_descriptor_set_clear_color` | render_state | F | into S_RENDER_BEGIN (clear value) | yes |
+| 146 | `mtl_render_pass_attachment_descriptor_set_clear_depth` | render_state | F | into S_RENDER_BEGIN (clear value) | yes |
+| 147 | `mtl_render_pass_attachment_descriptor_set_clear_stencil` | render_state | F | into S_RENDER_BEGIN (clear value) | yes |
+| 148 | `mtl_render_pass_attachment_descriptor_set_depth_resolve_filter` | render_state | F | into S_RENDER_BEGIN |  |
+| 149 | `mtl_render_pass_attachment_descriptor_set_stencil_resolve_filter` | render_state | F | into S_RENDER_BEGIN |  |
+| 150 | `mtl_render_pass_attachment_descriptor_set_resolve_texture` | render_state | F | into S_RENDER_BEGIN |  |
+| 151 | `mtl_render_pass_attachment_descriptor_set_resolve_level` | render_state | F | into S_RENDER_BEGIN |  |
+| 152 | `mtl_render_pass_attachment_descriptor_set_resolve_slice` | render_state | F | into S_RENDER_BEGIN |  |
+| 153 | `mtl_render_pass_attachment_descriptor_set_resolve_depth_plane` | render_state | F | into S_RENDER_BEGIN (not called by KK today) |  |
+| 154 | `mtl_render_pass_descriptor_set_render_target_array_length` | render_state | F | into S_RENDER_BEGIN | yes |
+| 155 | `mtl_render_pass_descriptor_set_render_target_width` | render_state | F | into S_RENDER_BEGIN | yes |
+| 156 | `mtl_render_pass_descriptor_set_render_target_height` | render_state | F | into S_RENDER_BEGIN | yes |
+| 157 | `mtl_render_pass_descriptor_set_default_raster_sample_count` | render_state | F | into S_RENDER_BEGIN | yes |
+| 158 | `mtl_render_pass_descriptor_set_sample_positions` | render_state | F | into S_RENDER_BEGIN (sample positions) | yes |
+| 159 | `mtl_render_pass_descriptor_set_visibility_buffer` | render_state | F | into S_RENDER_BEGIN (visibility ref) | yes |
+| 160 | `mtl_new_stencil_descriptor` | render_state | F | into CREATE_DEPTH_STENCIL | yes |
+| 161 | `mtl_stencil_descriptor_set_stencil_failure_operation` | render_state | F | into CREATE_DEPTH_STENCIL | yes |
+| 162 | `mtl_stencil_descriptor_set_depth_failure_operation` | render_state | F | into CREATE_DEPTH_STENCIL | yes |
+| 163 | `mtl_stencil_descriptor_set_depth_stencil_pass_operation` | render_state | F | into CREATE_DEPTH_STENCIL | yes |
+| 164 | `mtl_stencil_descriptor_set_stencil_compare_function` | render_state | F | into CREATE_DEPTH_STENCIL | yes |
+| 165 | `mtl_stencil_descriptor_set_read_mask` | render_state | F | into CREATE_DEPTH_STENCIL | yes |
+| 166 | `mtl_stencil_descriptor_set_write_mask` | render_state | F | into CREATE_DEPTH_STENCIL | yes |
+| 167 | `mtl_new_depth_stencil_descriptor` | render_state | F | into CREATE_DEPTH_STENCIL | yes |
+| 168 | `mtl_depth_stencil_descriptor_set_depth_compare_function` | render_state | F | into CREATE_DEPTH_STENCIL | yes |
+| 169 | `mtl_depth_stencil_descriptor_set_depth_write_enabled` | render_state | F | into CREATE_DEPTH_STENCIL | yes |
+| 170 | `mtl_depth_stencil_descriptor_set_back_face_stencil` | render_state | F | into CREATE_DEPTH_STENCIL | yes |
+| 171 | `mtl_depth_stencil_descriptor_set_front_face_stencil` | render_state | F | into CREATE_DEPTH_STENCIL | yes |
+| 172 | `mtl_new_depth_stencil_state` | render_state | R | CREATE_DEPTH_STENCIL once per distinct descriptor: device-wide cache in the guest (1.1) | yes |
+| 173 | `mtl_new_residency_set` | residency_set | L | helper keeps every live region and private texture of a context resident | yes |
+| 174 | `mtl_residency_set_add_allocation` | residency_set | L | helper adds at create | yes |
+| 175 | `mtl_residency_set_remove_allocation` | residency_set | L | helper removes at destroy | yes |
+| 176 | `mtl_residency_set_commit` | residency_set | L | helper commits before its next commit | yes |
+| 177 | `mtl_residency_set_request_residency` | residency_set | L | helper | yes |
+| 178 | `mtl_residency_set_end_residency` | residency_set | L | helper |  |
+| 179 | `mtl_new_sampler_descriptor` | sampler | F | into CREATE_SAMPLER | yes |
+| 180 | `mtl_sampler_descriptor_set_normalized_coordinates` | sampler | F | into CREATE_SAMPLER | yes |
+| 181 | `mtl_sampler_descriptor_set_address_mode` | sampler | F | into CREATE_SAMPLER | yes |
+| 182 | `mtl_sampler_descriptor_set_border_color` | sampler | F | into CREATE_SAMPLER | yes |
+| 183 | `mtl_sampler_descriptor_set_filters` | sampler | F | into CREATE_SAMPLER | yes |
+| 184 | `mtl_sampler_descriptor_set_lod_clamp` | sampler | F | into CREATE_SAMPLER | yes |
+| 185 | `mtl_sampler_descriptor_set_max_anisotropy` | sampler | F | into CREATE_SAMPLER | yes |
+| 186 | `mtl_sampler_descriptor_set_compare_function` | sampler | F | into CREATE_SAMPLER | yes |
+| 187 | `mtl_sampler_descriptor_set_lod_bias` | sampler | F | into CREATE_SAMPLER | yes |
+| 188 | `mtl_sampler_descriptor_set_reduction_mode` | sampler | F | into CREATE_SAMPLER | yes |
+| 189 | `mtl_new_sampler` | sampler | R | CREATE_SAMPLER | yes |
+| 190 | `mtl_sampler_get_gpu_resource_id` | sampler | W | W2: value slot at the sampler's id, read right after the create (kk_device.c) | yes |
+| 191 | `mtl_new_fence` | sync | R | CREATE_SYNC FENCE |  |
+| 192 | `mtl_new_event` | sync | R | CREATE_SYNC EVENT |  |
+| 193 | `mtl_new_shared_event` | sync | R | CREATE_SYNC SHARED_EVENT with an event slot | yes |
+| 194 | `mtl_shared_event_wait_until_signaled_value` | sync | W | W5: a Vulkan wait: spin on the event slot, then DRM_PVG_BYPASS_WAIT | yes |
+| 195 | `mtl_shared_event_get_signaled_value` | sync | V | max(event slot, the guest's own last EVENT_SET) | yes |
+| 196 | `mtl_shared_event_set_signaled_value` | sync | R | EVENT_SET | yes |
+| 197 | `mtl_texture_get_gpu_resource_id` | texture | W | W2: value slot; image views at the first descriptor write, texel buffer views and WSI planes right after the create (kk_buffer_view.c, kk_wsi.c) | yes |
+| 198 | `mtl_texture_first_mipmap_in_tail` | texture | L | sparse only; 0 (as bridge/pvg) |  |
+| 199 | `mtl_new_texture_view_with` | texture | R | CREATE_VIEW | yes |
+| 200 | `mtl_texture_get_bytes` | texture | W | W3: TEXTURE_READ (R, planned) into a blob; host image copy, never in a frame |  |
+| 201 | `mtl_texture_replace_region` | texture | R | TEXTURE_WRITE (planned): the guest copies into a blob and goes on |  |
+| 202 | `ns_is_os_version_at_least` | ns_process_info | C | caps.os_version, the Mac's macOS (1.1) | yes |
+
+## 14. Known limits
+
+1. **Isolation between guest processes on the GPU.** One helper process, one Metal device: a shader
+   of one guest process can reach another's regions by address, and enough GPU faults can make macOS
+   revoke the helper's GPU access for all of them. Fine for a single-user VM; one helper process
+   (Metal device) per guest process would close it.
+2. **Aliased optimal images** get separate storage on the Mac (more memory when a game aliases render
+   targets), and `VK_IMAGE_CREATE_ALIAS_BIT` is not offered.
+3. **W2 (resource ids)** keeps up to ~1 short wait an image in CS2's steady state, 3–50 µs. The way
+   to none: descriptor writes of a not-yet-known id are recorded and patched at the next submit (a
+   Vulkan sync point).
+4. **Not measured:** AIR against MSL on the Mac; the MSI path's latency (helper socket → QEMU →
+   vCPU); the CS2 draw count behind section 11 is an estimate. The encode thread's Metal CPU, not the
+   protocol's bytes, is the cost to watch (~2.5 ms an image for CS2 natively).
+5. **Memory pattern 2** (helper memory shown through the BAR window) is specified, not built.
