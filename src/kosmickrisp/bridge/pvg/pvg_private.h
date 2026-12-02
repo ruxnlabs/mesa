@@ -193,6 +193,11 @@ struct pvg_device {
     */
    bool surface_views_bound;
 
+   /* A copy of timestamps' results into memory the guest's processor maps is
+    * made by the processor, unless KK_PVG_TIME_COPIES=gpu
+    * (mtl_command_queue.c, pvg_command_buffer_copy_times). */
+   bool cpu_time_copies;
+
    /* KK_PVG_STATS=path (pvg_stats.c). */
    bool counts_on;
    char *counts_path;

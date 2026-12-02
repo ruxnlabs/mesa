@@ -175,6 +175,7 @@ command_buffer_destroy(struct pvg_object *object)
    util_dynarray_fini(&cmd->segments);
    util_dynarray_fini(&cmd->uses);
    util_dynarray_fini(&cmd->stamps);
+   util_dynarray_fini(&cmd->time_copies);
    util_dynarray_fini(&cmd->query_ranges);
    util_dynarray_fini(&cmd->written);
    pvg_command_buffer_release_held(cmd);
@@ -197,6 +198,7 @@ mtl_new_command_buffer(mtl_device *device)
    util_dynarray_init(&cmd->segments, NULL);
    util_dynarray_init(&cmd->uses, NULL);
    util_dynarray_init(&cmd->stamps, NULL);
+   util_dynarray_init(&cmd->time_copies, NULL);
    util_dynarray_init(&cmd->query_ranges, NULL);
    util_dynarray_init(&cmd->written, NULL);
    util_dynarray_init(&cmd->held, NULL);
@@ -225,6 +227,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    util_dynarray_clear(&cmd->segments);
    util_dynarray_clear(&cmd->uses);
    util_dynarray_clear(&cmd->stamps);
+   util_dynarray_clear(&cmd->time_copies);
    util_dynarray_clear(&cmd->query_ranges);
    cmd->open_uses = 0;
    cmd->args_used = 0;
@@ -408,9 +411,56 @@ pvg_command_buffer_note_query_range(mtl_command_buffer *cmd_buf,
                         }));
 }
 
+/* A copy of timestamps the guest's processor makes once the stamps before
+ * it are written: in the queue's thread when its submit is done, or, when
+ * anything of the commit follows it, in the commit, which then ends the
+ * submit there and waits for it (what follows may read the copy on the
+ * GPU). */
+bool
+pvg_command_buffer_copy_times(mtl_command_buffer *cmd_buf, const void *reports,
+                              uint32_t count, uint64_t dst_addr,
+                              uint64_t dst_stride, uint32_t flags)
+{
+   struct pvg_command_buffer *cmd = cmd_buf;
+   if (!cmd->dev->cpu_time_copies || cmd->failed || count == 0)
+      return false;
+   pvg_command_buffer_flush_pending_render(cmd);
+   uint32_t segments =
+      util_dynarray_num_elements(&cmd->segments, struct pvg_command_segment);
+   /* Before any segment the commit would have to make it before its first
+    * submit, after the ones of the commits before: the kernel does that. */
+   if (cmd->wire.open || segments == 0)
+      return false;
+   uint64_t size = (flags & PVG_TIME_COPY_64 ? 8 : 4) *
+                   (flags & PVG_TIME_COPY_AVAILABILITY ? 2 : 1);
+   uint64_t span = (uint64_t)(count - 1) * dst_stride + size;
+   uint64_t offset = 0;
+   struct pvg_heap *h = pvg_device_heap_at(cmd->dev, dst_addr, &offset);
+   if (h == NULL || h->cpu == NULL || offset + span > h->size)
+      return false;
+   uint32_t index =
+      util_dynarray_num_elements(&cmd->time_copies, struct pvg_time_copy);
+   util_dynarray_append(&cmd->time_copies,
+                        ((struct pvg_time_copy){
+                           .reports = reports,
+                           .dst = (uint8_t *)h->cpu + offset,
+                           .stride = dst_stride,
+                           .count = count,
+                           .flags = flags,
+                        }));
+   util_dynarray_append(&cmd->stamps, ((struct pvg_time_write){
+                                         .segments = segments,
+                                         .heap_id = h->id,
+                                         .cpu = NULL,
+                                         .copy = index,
+                                      }));
+   return true;
+}
+
 /* A timestamp is the time the guest sees the submit with the segments so
- * far done: the commit ends a submit there. Each of `count` entries is a
- * 64-bit value at dst_addr on, in a heap that the guest's processor maps. */
+ * far done: the time of the submit those segments end in, written when it
+ * is done. Each of `count` entries is a 64-bit value at dst_addr on, in a
+ * heap that the guest's processor maps. */
 void
 mtl_command_resolve_counter_heap(mtl_command_buffer *command_buffer,
                                  mtl_counter_heap *heap, uint32_t first_index,
@@ -492,9 +542,13 @@ mtl_commit_options_add_feedback_handler(mtl_commit_options *options,
 struct pvg_event;
 static void event_signal(struct pvg_event *event, uint64_t value);
 
+/* A timestamp to write when a submit is done, or a copy of timestamps to
+ * make then (cpu NULL), in the order of the commands. */
 struct pvg_pending_time {
    uint64_t stamp;
    uint64_t *cpu;
+   struct pvg_time_copy copy;
+   bool done; /* in the commit already */
 };
 
 struct pvg_pending {
@@ -507,6 +561,8 @@ struct pvg_pending {
    struct pvg_event *event;            /* or NULL */
    uint64_t value;
    uint64_t committed; /* pvg_wait_start() at the commit (submit_latency) */
+   /* Counted in the queue's `timed` and `copying`. */
+   bool counted_times, counted_copies;
 };
 
 struct pvg_queue {
@@ -517,6 +573,7 @@ struct pvg_queue {
    struct list_head pending;
    struct pvg_pending *completing; /* entry currently in complete() */
    uint32_t timed; /* entries on the list or completing with timestamps */
+   uint32_t copying; /* and with copies of timestamps to make */
    thrd_t thread;
    bool has_thread, stop;
 };
@@ -533,6 +590,58 @@ next_time(struct pvg_device *dev)
    dev->last_time = now;
    simple_mtx_unlock(&dev->lock);
    return now;
+}
+
+/* One value of a query's results, as vkCmdCopyQueryPoolResults' kernel
+ * writes it (libkk/kk_query.cl, vk_write_query). */
+static void
+put_result(uint8_t *dst, unsigned index, uint32_t flags, uint64_t value)
+{
+   if (flags & PVG_TIME_COPY_64) {
+      memcpy(dst + 8 * index, &value, 8);
+   } else {
+      uint32_t low = (uint32_t)value;
+      memcpy(dst + 4 * index, &low, 4);
+   }
+}
+
+static void
+copy_times(struct pvg_device *dev, const struct pvg_time_copy *c)
+{
+   for (uint32_t i = 0; i < c->count; i++) {
+      /* Written before, by this thread or one it waited for. */
+      uint64_t value = c->reports[i];
+      /* LIBKK_QUERY_UNAVAILABLE: no time was written. */
+      bool available = value != UINT64_MAX;
+      uint8_t *dst = c->dst + (uint64_t)i * c->stride;
+      if (available || (c->flags & PVG_TIME_COPY_PARTIAL))
+         put_result(dst, 0, c->flags, value);
+      if (c->flags & PVG_TIME_COPY_AVAILABILITY)
+         put_result(dst, 1, c->flags, available);
+   }
+   pvg_count(dev, PVG_COUNT_time_copies, 1);
+}
+
+/* The times and copies of an entry that wait for submit `stamp`, or for any
+ * of its submits with `all`: the times all one, and the copies after them,
+ * in their order. */
+static void
+run_times(struct pvg_device *dev, struct pvg_pending *p, uint64_t stamp,
+          bool all)
+{
+   uint64_t time = 0;
+   util_dynarray_foreach(&p->times, struct pvg_pending_time, t) {
+      if ((!all && t->stamp != stamp) || t->done)
+         continue;
+      t->done = true;
+      if (t->cpu) {
+         if (time == 0)
+            time = next_time(dev);
+         *t->cpu = time;
+      } else {
+         copy_times(dev, &t->copy);
+      }
+   }
 }
 
 static void
@@ -595,22 +704,15 @@ complete(struct pvg_queue *queue, struct pvg_pending *p)
          error = MTL_COMMAND_QUEUE_ERROR_INTERNAL;
          message = "a loss made by KK_PVG_LOSE_AT";
       }
-      uint64_t time = 0;
-      util_dynarray_foreach(&p->times, struct pvg_pending_time, t) {
-         if (t->stamp != *stamp)
-            continue;
-         if (time == 0)
-            time = next_time(queue->dev);
-         *t->cpu = time;
-      }
+      run_times(queue->dev, p, *stamp, false);
    }
    if (p->stamps.size)
       pvg_wait_end(PVG_WAIT_submit_latency, p->committed);
-   bool timed = util_dynarray_num_elements(&p->times, struct pvg_pending_time) > 0;
-   if (timed && queue->has_thread) {
+   if (p->counted_times || p->counted_copies) {
       mtx_lock(&queue->lock);
       queue->completing = NULL;
-      queue->timed--;
+      queue->timed -= p->counted_times;
+      queue->copying -= p->counted_copies;
       cnd_broadcast(&queue->changed);
       mtx_unlock(&queue->lock);
    }
@@ -631,7 +733,7 @@ queue_thread(void *data)
          list_first_entry(&queue->pending, struct pvg_pending, link);
       /* complete() frees the entry, so it leaves the list first. */
       list_del(&p->link);
-      if (util_dynarray_num_elements(&p->times, struct pvg_pending_time) > 0)
+      if (p->counted_times)
          queue->completing = p;
       mtx_unlock(&queue->lock);
       complete(queue, p);
@@ -650,12 +752,35 @@ add_pending(struct pvg_queue *queue, struct pvg_pending *p)
       complete(queue, p);
       return;
    }
+   util_dynarray_foreach(&p->times, struct pvg_pending_time, t) {
+      if (t->done)
+         continue;
+      if (t->cpu)
+         p->counted_times = true;
+      else
+         p->counted_copies = true;
+   }
    mtx_lock(&queue->lock);
    list_addtail(&p->link, &queue->pending);
-   if (util_dynarray_num_elements(&p->times, struct pvg_pending_time))
-      queue->timed++;
+   queue->timed += p->counted_times;
+   queue->copying += p->counted_copies;
    cnd_broadcast(&queue->changed);
    mtx_unlock(&queue->lock);
+}
+
+/* Waits until the queue's thread has written the timestamps of the entries
+ * it has. */
+static void
+wait_for_queue_times(struct pvg_queue *queue)
+{
+   if (!queue->has_thread)
+      return;
+   uint64_t start = pvg_wait_start();
+   mtx_lock(&queue->lock);
+   while (queue->timed)
+      cnd_wait(&queue->changed, &queue->lock);
+   mtx_unlock(&queue->lock);
+   pvg_wait_end(PVG_WAIT_times_wait, start);
 }
 
 static bool
@@ -663,6 +788,8 @@ pending_overlaps_ranges(const struct pvg_pending *p,
                         struct pvg_command_buffer **cmds, uint32_t count)
 {
    util_dynarray_foreach(&p->times, struct pvg_pending_time, t) {
+      if (t->done || t->cpu == NULL)
+         continue;
       for (uint32_t c = 0; c < count; c++) {
          util_dynarray_foreach(&cmds[c]->query_ranges, struct pvg_query_range,
                                r) {
@@ -675,7 +802,8 @@ pending_overlaps_ranges(const struct pvg_pending *p,
 }
 
 /* Waits if any pending CPU timestamp write overlaps a query range read or
- * reset by this commit. */
+ * reset by this commit, and for copies of timestamps still to be made:
+ * nothing says what of their results this commit reads on the GPU. */
 static void
 wait_for_times_if_needed(struct pvg_queue *queue,
                          struct pvg_command_buffer **cmds, uint32_t count)
@@ -690,11 +818,13 @@ wait_for_times_if_needed(struct pvg_queue *queue,
          break;
       }
    }
-   if (!any_range)
+   if (!any_range && !p_atomic_read(&queue->copying))
       return;
    uint64_t start = pvg_wait_start();
    mtx_lock(&queue->lock);
-   while (queue->timed) {
+   while (queue->copying)
+      cnd_wait(&queue->changed, &queue->lock);
+   while (any_range && queue->timed) {
       bool overlap =
          queue->completing && pending_overlaps_ranges(queue->completing, cmds, count);
       list_for_each_entry(struct pvg_pending, p, &queue->pending, link) {
@@ -962,13 +1092,33 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       pvg_count(dev, PVG_COUNT_cb_query_ranges, cmd->query_ranges.size != 0);
       /* Timestamps before any segment: now. */
       util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
-         if (t->segments == 0)
+         if (t->segments == 0 && t->cpu)
             *t->cpu = next_time(dev);
       }
       bool stopped = false;
       for (uint32_t s = 0; s < segment_count && !stopped;) {
          uint32_t prev_s = s;
          uint32_t n = MIN2(per_submit, segment_count - s);
+         /* A segment that reads or resets timestamps on the GPU runs after
+          * the times before it are written: the submit ends before it, and
+          * the commit waits for that submit below. */
+         util_dynarray_foreach(&cmd->query_ranges, struct pvg_query_range, r) {
+            if (r->segments <= s || r->segments >= s + n)
+               continue;
+            util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
+               if (t->cpu && t->segments > s && t->segments <= r->segments &&
+                   t->cpu >= r->lo && t->cpu < r->hi) {
+                  n = r->segments - s;
+                  break;
+               }
+            }
+         }
+         /* A copy of times that segments follow ends the submit: they may
+          * read its results on the GPU. */
+         util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
+            if (t->cpu == NULL && t->segments > s && t->segments < s + n)
+               n = t->segments - s;
+         }
          /* The list is made and handed to the kernel with no object
           * destroyed in between: list_resources leaves out what was let go
           * before, and what is let go after is the kernel's to hold.
@@ -1023,40 +1173,39 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          }
          cmd->last_stamp = stamp;
          util_dynarray_append(&p->stamps, stamp);
-         bool sync_here = false;
+         bool sync_here = false, copies = false;
          util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
-            if (t->segments > prev_s && t->segments <= s) {
+            if (t->segments <= prev_s || t->segments > s)
+               continue;
+            struct pvg_pending_time time = {.stamp = stamp, .cpu = t->cpu};
+            if (t->cpu == NULL) {
+               time.copy = *util_dynarray_element(
+                  &cmd->time_copies, struct pvg_time_copy, t->copy);
+               copies = true;
+            } else {
                util_dynarray_foreach(&cmd->query_ranges,
                                      struct pvg_query_range, r) {
-                  if (r->segments >= s && t->cpu >= r->lo && t->cpu < r->hi) {
+                  if (r->segments >= s && t->cpu >= r->lo && t->cpu < r->hi)
                      sync_here = true;
-                     break;
-                  }
                }
-               if (sync_here)
-                  break;
             }
+            util_dynarray_append(&p->times, time);
          }
+         /* What follows in the commit may read a copy's results. */
+         if (copies && (s < segment_count || c + 1 < count))
+            sync_here = true;
          if (sync_here) {
             ret = pvg_device_wait_at(dev, stamp, PVG_WAIT_wait_timestamp);
             if (ret) {
                p->failed = true;
                p->message = "a submit with a timestamp failed";
             }
-            uint64_t time = next_time(dev);
-            util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
-               if (t->segments > prev_s && t->segments <= s)
-                  *t->cpu = time;
-            }
-         } else {
-            util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
-               if (t->segments > prev_s && t->segments <= s)
-                  util_dynarray_append(&p->times,
-                                       ((struct pvg_pending_time){
-                                          .stamp = stamp,
-                                          .cpu = t->cpu,
-                                       }));
-            }
+            /* A copy reads the times of the entries before too. */
+            if (copies)
+               wait_for_queue_times(q);
+            /* This submit's times and copies, and those of the submits
+             * before it in the commit, all done now. */
+            run_times(dev, p, stamp, true);
          }
       }
    }

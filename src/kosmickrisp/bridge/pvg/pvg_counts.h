@@ -39,9 +39,10 @@
     */                                                                        \
    X(flush_by_compute) X(flush_by_blit) X(flush_by_end) X(flush_by_pass)    \
    /* Command buffers committed with GPU timestamps, which are not packed    \
-    * with others, and of those the ones a later query copy of theirs reads. \
+    * with others, and of those the ones a later query copy of theirs reads; \
+    * copies of timestamps made by the guest's processor.                    \
     */                                                                        \
-   X(cb_timed) X(cb_query_ranges)
+   X(cb_timed) X(cb_query_ranges) X(time_copies)
 /* clang-format on */
 
 enum pvg_count {
