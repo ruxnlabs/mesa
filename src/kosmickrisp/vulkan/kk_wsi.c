@@ -29,6 +29,9 @@
 #include "kosmickrisp/bridge/pvg/pvg_platform.h"
 #include "kosmickrisp/bridge/pvg/pvg_waits.h"
 #endif
+#if KK_REMOTE
+#include "util/u_atomic.h"
+#endif
 
 static PFN_vkVoidFunction
 kk_instance_get_proc_addr_unchecked(const struct vk_instance *instance,
@@ -386,6 +389,21 @@ kk_init_wsi(struct kk_physical_device *pdev)
    wsi->win32.wait_end = kk_wsi_wait_end;
    wsi->win32.wait_value = kk_wsi_wait_value;
 #endif
+#endif
+#if KK_REMOTE
+   /* Whether a dma-buf takes and gives sync_files: the common code finds
+    * out once by exporting 4 KiB of memory that belongs to no image. Under
+    * Kosmodrom only a surface is a dma-buf (bridge/remote/kosm_wsi.c), so that
+    * export failed, the answer was no, and a swapchain image's dma-buf got
+    * no fence at present and gave none at acquire: Xwayland and KWin, which
+    * read the surface on the PVG path, did not wait for the helper's Metal
+    * queue, and showed CS2's frame half drawn (its FSR input over the last
+    * frame, about one picture in five). Swapchain images are surfaces, pvg
+    * BOs whose reservation takes sync_files like any dma-buf's, and the
+    * semaphore exported as SYNC_FD is the commit's BYPASS_FENCE: the answer
+    * is yes. The value is the common code's own cache of it (result - 1). */
+   p_atomic_set(&wsi->cached_sync_file_import_export_result,
+                (uint32_t)VK_SUCCESS - 1);
 #endif
 
    /* With the bridge of the Linux guest, a semaphore exported as SYNC_FD
