@@ -409,8 +409,9 @@ pvg_command_buffer_note_query_range(mtl_command_buffer *cmd_buf,
 }
 
 /* A timestamp is the time the guest sees the submit with the segments so
- * far done: the commit ends a submit there. Each of `count` entries is a
- * 64-bit value at dst_addr on, in a heap that the guest's processor maps. */
+ * far done: the time of the submit those segments end in, written when it
+ * is done. Each of `count` entries is a 64-bit value at dst_addr on, in a
+ * heap that the guest's processor maps. */
 void
 mtl_command_resolve_counter_heap(mtl_command_buffer *command_buffer,
                                  mtl_counter_heap *heap, uint32_t first_index,
@@ -969,6 +970,20 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       for (uint32_t s = 0; s < segment_count && !stopped;) {
          uint32_t prev_s = s;
          uint32_t n = MIN2(per_submit, segment_count - s);
+         /* A segment that reads or resets timestamps on the GPU runs after
+          * the times before it are written: the submit ends before it, and
+          * the commit waits for that submit below. */
+         util_dynarray_foreach(&cmd->query_ranges, struct pvg_query_range, r) {
+            if (r->segments <= s || r->segments >= s + n)
+               continue;
+            util_dynarray_foreach(&cmd->stamps, struct pvg_time_write, t) {
+               if (t->cpu && t->segments > s && t->segments <= r->segments &&
+                   t->cpu >= r->lo && t->cpu < r->hi) {
+                  n = r->segments - s;
+                  break;
+               }
+            }
+         }
          /* The list is made and handed to the kernel with no object
           * destroyed in between: list_resources leaves out what was let go
           * before, and what is let go after is the kernel's to hold.
