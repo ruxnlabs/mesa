@@ -118,7 +118,8 @@ struct pvg_command_buffer {
    struct util_dynarray held; /* struct pvg_object * */
 
    /* Arguments of draws that the bridge writes as indirect ones, render 16:
-    * a heap of its own, made when first needed. */
+    * a heap of its own, made when first needed. One that filled up is in
+    * `held`, and this is the next, larger one. */
    struct pvg_heap *args;
    uint64_t args_used;
 
