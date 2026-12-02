@@ -105,8 +105,11 @@ struct pvg_command_buffer {
 
    /* Timestamps, which the wire has no command for: each is written by the
     * guest's processor, as the time the submit that ends after `segments`
-    * segments was seen done. */
+    * segments was seen done. Copies of timestamps the processor makes
+    * (pvg_command_buffer_copy_times) lie among them, in the order of the
+    * commands: a copy reads what the stamps before it wrote. */
    struct util_dynarray stamps; /* struct pvg_time_write */
+   struct util_dynarray time_copies; /* struct pvg_time_copy */
    struct util_dynarray query_ranges; /* struct pvg_query_range */
 
    /* Objects its commands name that the driver may release while they wait
@@ -137,7 +140,26 @@ void pvg_command_buffer_flush_pending_render(struct pvg_command_buffer *cmd);
 struct pvg_time_write {
    uint32_t segments;
    uint32_t heap_id;
-   uint64_t *cpu;
+   uint64_t *cpu; /* a time's, or NULL for a copy */
+   uint32_t copy; /* a copy's index in time_copies */
+};
+
+enum pvg_time_copy_flags {
+   PVG_TIME_COPY_64 = 1 << 0,
+   PVG_TIME_COPY_PARTIAL = 1 << 1,
+   PVG_TIME_COPY_AVAILABILITY = 1 << 2,
+};
+
+/* A copy of `count` timestamps' reports into the program's memory, made by
+ * the guest's processor once the stamps before it are written: what
+ * vkCmdCopyQueryPoolResults' kernel writes, for a pool whose reports the
+ * processor writes. */
+struct pvg_time_copy {
+   const uint64_t *reports;
+   uint8_t *dst;
+   uint64_t stride;
+   uint32_t count;
+   uint32_t flags; /* enum pvg_time_copy_flags */
 };
 
 struct pvg_query_range {
@@ -230,5 +252,18 @@ void pvg_encoder_cache_set(void *encoder, const void *set, uint32_t gen,
 uint32_t pvg_texture_resource_id(mtl_texture *tex, bool *is_surface);
 void pvg_command_buffer_note_query_range(mtl_command_buffer *cmd_buf,
                                          const void *lo, const void *hi);
+
+/* vkCmdCopyQueryPoolResults of a timestamp pool, made by the guest's
+ * processor after the times before it in the command buffer are written, in
+ * place of a kernel that reads them on the GPU and so makes the commit wait
+ * for them. `reports` are the pool's, one 64-bit report a query, all ones
+ * where none was written (LIBKK_QUERY_UNAVAILABLE); `flags` are enum
+ * pvg_time_copy_flags. Asked with no encoder open. False when it is not made
+ * so (KK_PVG_TIME_COPIES=gpu, no segment before it, or a destination the
+ * processor does not map): the caller dispatches the kernel then. */
+bool pvg_command_buffer_copy_times(mtl_command_buffer *cmd_buf,
+                                   const void *reports, uint32_t count,
+                                   uint64_t dst_addr, uint64_t dst_stride,
+                                   uint32_t flags);
 
 #endif /* PVG_RENDER_H */

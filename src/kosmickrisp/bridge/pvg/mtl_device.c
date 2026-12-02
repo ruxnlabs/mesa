@@ -606,6 +606,8 @@ mtl_device_create(void)
    /* Only the surface views a segment binds, unless KK_PVG_SURFACE_VIEWS=all. */
    const char *views = getenv("KK_PVG_SURFACE_VIEWS");
    dev->surface_views_bound = !(views && strcmp(views, "all") == 0);
+   const char *copies = getenv("KK_PVG_TIME_COPIES");
+   dev->cpu_time_copies = !(copies && strcmp(copies, "gpu") == 0);
 
    /* The bridge's own memory, for the commands it sends of its own. */
    struct pvg_bo_info bo = {0};

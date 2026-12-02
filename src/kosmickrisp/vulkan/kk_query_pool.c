@@ -602,6 +602,37 @@ kk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
    return status;
 }
 
+#if KK_PVG
+/* A timestamp pool's results copied by the guest's processor, which writes
+ * the reports themselves when their submits are done: a kernel would make
+ * the commit wait for them, a round trip to the host, before it sends what
+ * follows. */
+static bool
+copy_times_on_cpu(struct kk_cmd_buffer *cmd, struct kk_query_pool *pool,
+                  uint32_t first_query, uint32_t query_count,
+                  const VkStridedDeviceAddressRangeKHR *dst,
+                  VkQueryResultFlags flags)
+{
+   static_assert(LIBKK_QUERY_UNAVAILABLE == UINT64_MAX,
+                 "the bridge takes all ones for no time");
+   if (!kk_pool_is_ts(pool) || kk_reports_per_query(pool) != 1 ||
+       cmd->metal.render != NULL || query_count == 0)
+      return false;
+   /* The stamps before it are the bridge's, and no segment is open. */
+   cs_end(cmd);
+   uint32_t copy_flags =
+      (flags & VK_QUERY_RESULT_64_BIT ? PVG_TIME_COPY_64 : 0) |
+      (flags & VK_QUERY_RESULT_PARTIAL_BIT ? PVG_TIME_COPY_PARTIAL : 0) |
+      (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT
+          ? PVG_TIME_COPY_AVAILABILITY
+          : 0);
+   return pvg_command_buffer_copy_times(
+      cmd->metal.cmd_buf,
+      kk_query_report_map(kk_cmd_buffer_device(cmd), pool, first_query),
+      query_count, dst->address, dst->stride, copy_flags);
+}
+#endif
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdCopyQueryPoolResultsToMemoryKHR(
    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery,
@@ -611,6 +642,11 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+
+#if KK_PVG
+   if (copy_times_on_cpu(cmd, pool, firstQuery, queryCount, pDstRange, flags))
+      return;
+#endif
 
    /* Timestamp results are resolved into the pool BO on a deferred command
     * buffer; make sure any pending resolve lands before this copy reads it.
