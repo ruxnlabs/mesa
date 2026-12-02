@@ -361,10 +361,9 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
    if (ret == 0)
       ret = pvg_device_wait_at(dev, stamp, PVG_WAIT_wait_place);
    simple_mtx_unlock(&dev->place_lock);
-   if (ret)
-      return ret;
 
-   for (uint32_t i = 0; i < resource_count + sampler_count + view_count; i++) {
+   for (uint32_t i = 0;
+        ret == 0 && i < resource_count + sampler_count + view_count; i++) {
       uint32_t id = i < resource_count ? resources[i]
                     : i < resource_count + sampler_count
                        ? samplers[i - resource_count]
@@ -372,12 +371,19 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
       uint64_t p_words[2] = {0};
       ret = pvg_platform_object_placement(dev->plat, id, p_words);
       if (ret)
-         return ret;
+         break;
       words[i] = p_words[0];
       pvg_log("object %u placed at %#llx\n", id,
               (unsigned long long)p_words[0]);
    }
-   return 0;
+   /* Every caller keeps what was to be placed from a shader then: a sampler
+    * is not made, a texture or view is placed again when next asked for. */
+   if (ret)
+      pvg_warn_once("placing %u resources, %u samplers and %u views failed: "
+                    "%s",
+                    resource_count, sampler_count, view_count,
+                    strerror(-ret));
+   return ret;
 }
 
 struct pvg_heap *
