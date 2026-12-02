@@ -116,8 +116,12 @@ kk_files = files(
 
 # With the bridge for Apple's paravirtualized graphics device the shaders go
 # to src/air, since a guest has no Metal compiler.
-kk_air = get_option('kosmickrisp-bridge') == 'pvg'
+# Kosmodrom (bridge/remote) is the same guest with another way to the Mac:
+# AIR, the card node, dma-bufs; KK_REMOTE says what differs.
+kk_remote = get_option('kosmickrisp-bridge') == 'kosm'
+kk_air = get_option('kosmickrisp-bridge') == 'pvg' or kk_remote
 kk_c_args = ['-DKK_AIR=@0@'.format(kk_air ? 1 : 0)]
+kk_c_args += ['-DKK_REMOTE=@0@'.format(kk_remote ? 1 : 0)]
 # What else only that bridge has: the display through its card node, and
 # memory that goes out as a dma-buf.
 kk_c_args += ['-DKK_PVG=@0@'.format(kk_air ? 1 : 0)]

@@ -122,7 +122,7 @@ if with_gallium_asahi or with_asahi_vk or with_tools.contains('asahi')
   subdir('asahi')
 endif
 # KosmicKrisp's bridge for a guest takes its shaders through air.
-if with_tools.contains('air') or (with_kosmickrisp_vk and get_option('kosmickrisp-bridge') == 'pvg')
+if with_tools.contains('air') or (with_kosmickrisp_vk and get_option('kosmickrisp-bridge') in ['pvg', 'kosm'])
   subdir('air')
 endif
 if with_kosmickrisp_vk

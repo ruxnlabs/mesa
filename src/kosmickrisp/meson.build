@@ -12,7 +12,8 @@ endif
 
 # The bridge for Apple's paravirtualized graphics device: shaders and the
 # kernels of libkk go through src/air.
-kk_bridge_pvg = get_option('kosmickrisp-bridge') == 'pvg'
+# Kosmodrom (bridge/remote) is a guest too: its shaders are AIR as well.
+kk_bridge_pvg = get_option('kosmickrisp-bridge') in ['pvg', 'kosm']
 
 subdir('bridge')
 subdir('compiler')
