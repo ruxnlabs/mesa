@@ -132,6 +132,9 @@ struct kh_queue {
    uint64_t allocator_commit[KH_ALLOCATORS];
    void *cmdbuf[16];
    uint32_t next_allocator;
+   /* late barriers: an encoder's last barrierAfterStages, moved to the
+    * next encoder of this queue as barrierAfterQueueStages */
+   uint32_t pend_after, pend_before;
    /* completion (Metal's feedback thread, under ctx->compl_lock) */
    uint64_t done_upto;
    uint8_t done[KH_WINDOW];

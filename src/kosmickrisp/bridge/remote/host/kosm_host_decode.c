@@ -1424,7 +1424,76 @@ struct kh_stream {
    uint64_t records;
    struct kh_region *vis;             /* the pass's visibility region (1.3) */
    struct kh_region *addr_hit;        /* last region an address fell in */
+   /* late barriers */
+   struct kh_queue *q;
+   uint32_t held_after, held_before;  /* this encoder's held STAGES barrier */
 };
+
+/* Late barriers. kk ends every encoder with barrierAfterStages(ALL, ALL); on
+ * AGX that producer barrier makes a render pass's endEncoding add a compute
+ * encoder of its own (encodeSyncCompute...), one more GPU command a pass.
+ * When such a barrier is an encoder's last record, it is held and put on the
+ * queue's next encoder as barrierAfterQueueStages with the same stages; the
+ * consumer barrier adds no encoder. Same order: every later encoder of the
+ * queue waits for this one through the chain.
+ *
+ * On unless GUESTHOUSE_KOSM_LATE_BARRIER=0. A switch file holding 0 or 1
+ * overrides that and is read again at most every 250 ms, for an A/B inside
+ * one running game: GUESTHOUSE_KOSM_LATE_BARRIER_FILE, or, when neither
+ * variable is set (the app passes no environment to its helper),
+ * ~/Library/Application Support/Guesthouse/kosm/late-barrier. */
+static int
+late_barrier(void)
+{
+   static _Atomic int v = -1;
+   static _Atomic uint64_t next_ns;
+   static const char *file;
+   static char deflt[1024];
+   int now = atomic_load_explicit(&v, memory_order_relaxed);
+   if (now < 0) {
+      const char *e = getenv("GUESTHOUSE_KOSM_LATE_BARRIER");
+      file = getenv("GUESTHOUSE_KOSM_LATE_BARRIER_FILE");
+      if (!e && !file && getenv("HOME")) {
+         snprintf(deflt, sizeof(deflt),
+                  "%s/Library/Application Support/Guesthouse/kosm/late-barrier",
+                  getenv("HOME"));
+         file = deflt;
+      }
+      now = e ? atoi(e) > 0 : 1;
+      atomic_store(&v, now);
+   }
+   if (file && *file) {
+      uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+      if (t >= atomic_load_explicit(&next_ns, memory_order_relaxed)) {
+         atomic_store(&next_ns, t + 250000000ull);
+         FILE *f = fopen(file, "r");
+         if (f) {
+            int x = 0;
+            if (fscanf(f, "%d", &x) == 1)
+               atomic_store(&v, now = x > 0);
+            fclose(f);
+         }
+      }
+   }
+   return now;
+}
+
+static void
+held_flush(struct kh_stream *s)
+{
+   if (s->held_after && s->enc)
+      mtl_barrier_after_stages(s->enc, s->held_after, s->held_before);
+   s->held_after = s->held_before = 0;
+}
+
+static void
+pend_take(struct kh_stream *s)
+{
+   if (s->q && s->q->pend_after && s->enc) {
+      mtl_barrier_after_queue_stages(s->enc, s->q->pend_after, s->q->pend_before);
+      s->q->pend_after = s->q->pend_before = 0;
+   }
+}
 
 /* An indirect argument address (1.3): inside one of the context's regions
  * with room for bytes, 4-byte aligned. 0 or KOSM_ERR_REGION. */
@@ -1508,6 +1577,11 @@ table_set_mask(struct kh_stream *s, struct kh_obj *t)
 static void
 end_encoder(struct kh_stream *s)
 {
+   if (s->held_after && s->q) {
+      s->q->pend_after |= s->held_after;
+      s->q->pend_before |= s->held_before;
+   }
+   s->held_after = s->held_before = 0;
    if (s->enc) {
       mtl_end_encoding(s->enc);
       mtl_release(s->enc);
@@ -1755,6 +1829,7 @@ render_begin(struct kh_stream *s)
       s->enc = mtl_new_render_command_encoder_with_descriptor(s->cmd, d);
       if (!s->enc)
          err = KOSM_ERR_RANGE;
+      pend_take(s);
       s->enc_kind = 1;
       s->vis = vr;
       s->rt_width = b->width;
@@ -1830,6 +1905,10 @@ stream_record(struct kh_stream *s, bool *end)
    uint32_t words = s->words;
    struct kh_ctx *c = s->c;
 
+   /* a held barrier stays held only while the encoder's next record ends it */
+   if (s->held_after && op != KOSM_OP_S_END_ENCODER)
+      held_flush(s);
+
 #define WANT(n)                                                              \
    do {                                                                      \
       if (words != (n))                                                      \
@@ -1870,6 +1949,7 @@ stream_record(struct kh_stream *s, bool *end)
          return arg ? KOSM_ERR_OP : KOSM_ERR_STREAM;
       s->enc = mtl_new_compute_command_encoder(s->cmd);
       s->enc_kind = 2;
+      pend_take(s);
       return s->enc ? KOSM_ERR_NONE : KOSM_ERR_RANGE;
    case KOSM_OP_S_END_ENCODER:
       WANT(1);
@@ -1884,7 +1964,10 @@ stream_record(struct kh_stream *s, bool *end)
           (b->after & ~(uint32_t)MTL_STAGE_ALL) ||
           (b->before & ~(uint32_t)MTL_STAGE_ALL))
          return !s->enc ? KOSM_ERR_STREAM : KOSM_ERR_RANGE;
-      if (arg == KOSM_BARRIER_STAGES)
+      if (arg == KOSM_BARRIER_STAGES && late_barrier() && s->q && b->after) {
+         s->held_after = b->after;
+         s->held_before = b->before;
+      } else if (arg == KOSM_BARRIER_STAGES)
          mtl_barrier_after_stages(s->enc, b->after, b->before);
       else if (arg == KOSM_BARRIER_ENCODER_STAGES)
          mtl_barrier_after_encoder_stages(s->enc, b->after, b->before);
@@ -2511,6 +2594,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          q->cmdbuf[i] = mtl_new_command_buffer(c->host->device);
       memset(&s, 0, sizeof(s));
       s.c = c;
+      s.q = q;
       s.cmd = q->cmdbuf[i];
       mtl_begin_command_buffer(s.cmd, q->allocator[a]);
       made++;
