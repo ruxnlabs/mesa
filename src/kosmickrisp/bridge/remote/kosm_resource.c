@@ -1,0 +1,760 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Kosmodrom, guest side: memory (heaps in arena regions, buffers as region +
+ * offset), textures, views, samplers and residency (PROTOCOL.md 6).
+ */
+#include "kosm_guest.h"
+
+#include <errno.h>
+#include <float.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+
+#include "drm-uapi/drm.h"
+
+#include "kk_image_layout.h"
+#include "util/format/u_format.h"
+#include "util/u_math.h"
+
+#define KOSM_ARENA_BYTES (64ull * 1024 * 1024)
+#define KOSM_ARENA_BASE (1ull << 32) /* vma offsets: 0 means none */
+
+/* --- heaps --------------------------------------------------------------- */
+
+static void
+heap_destroy(struct kosm_object *object)
+{
+   struct kosm_heap *heap = (struct kosm_heap *)object;
+   struct kosm_device *dev = heap->dev;
+   if (!heap->region) {
+      __atomic_sub_fetch(&dev->private_bytes, heap->size, __ATOMIC_RELAXED);
+      return;
+   }
+   pthread_mutex_lock(&dev->mem_lock);
+   if (heap->is_surface) {
+      util_dynarray_delete_unordered(&dev->surface_heaps, struct kosm_heap *,
+                                     heap);
+      pthread_mutex_unlock(&dev->mem_lock);
+      kosm_wsi_surface_free(&dev->k, &heap->surface);
+      return;
+   }
+   if (heap->arena) {
+      util_vma_heap_free(&heap->arena->vma, KOSM_ARENA_BASE + heap->offset,
+                         heap->size);
+      heap->arena->used -= heap->size;
+   } else {
+      kosm_region_free(dev, heap->region);
+   }
+   pthread_mutex_unlock(&dev->mem_lock);
+}
+
+static struct kosm_arena *
+arena_new(struct kosm_device *dev)
+{
+   struct kosm_arena *a = calloc(1, sizeof(*a));
+   if (!a)
+      return NULL;
+   struct kosm_region *r = kosm_region_new(dev, KOSM_ARENA_BYTES, 0);
+   if (!r) {
+      free(a);
+      return NULL;
+   }
+   a->region = *r;
+   if (r->id < dev->k.regions_count)
+      dev->regions[r->id] = &a->region;
+   free(r);
+   util_vma_heap_init(&a->vma, KOSM_ARENA_BASE, KOSM_ARENA_BYTES);
+   util_dynarray_append(&dev->arenas, a);
+   return a;
+}
+
+static struct kosm_heap *
+heap_new(struct kosm_device *dev, uint64_t size)
+{
+   struct kosm_heap *heap =
+      kosm_object_new(sizeof(*heap), KOSM_T_HEAP, heap_destroy);
+   if (heap) {
+      heap->dev = dev;
+      heap->size = align64(MAX2(size, 1), KOSM_HOST_PAGE);
+   }
+   return heap;
+}
+
+static mtl_heap *
+heap_alone(struct kosm_device *dev, uint64_t size)
+{
+   struct kosm_heap *heap = heap_new(dev, size);
+   if (!heap)
+      return NULL;
+   pthread_mutex_lock(&dev->mem_lock);
+   heap->region = kosm_region_new(dev, heap->size, 0);
+   pthread_mutex_unlock(&dev->mem_lock);
+   if (!heap->region) {
+      free(heap);
+      return NULL;
+   }
+   return heap;
+}
+
+mtl_heap *
+mtl_new_heap(mtl_device *device, uint64_t size,
+             enum mtl_resource_options resource_options)
+{
+   struct kosm_device *dev = device;
+   if (size > KOSM_ARENA_BYTES / 2)
+      return heap_alone(dev, size);
+   struct kosm_heap *heap = heap_new(dev, size);
+   if (!heap)
+      return NULL;
+   pthread_mutex_lock(&dev->mem_lock);
+   uint64_t at = 0;
+   struct kosm_arena *arena = NULL;
+   util_dynarray_foreach(&dev->arenas, struct kosm_arena *, a) {
+      at = util_vma_heap_alloc(&(*a)->vma, heap->size, KOSM_HOST_PAGE);
+      if (at) {
+         arena = *a;
+         break;
+      }
+   }
+   if (!arena) {
+      arena = arena_new(dev);
+      if (arena)
+         at = util_vma_heap_alloc(&arena->vma, heap->size, KOSM_HOST_PAGE);
+   }
+   if (!arena || !at) {
+      pthread_mutex_unlock(&dev->mem_lock);
+      free(heap);
+      return NULL;
+   }
+   arena->used += heap->size;
+   heap->arena = arena;
+   heap->region = &arena->region;
+   heap->offset = at - KOSM_ARENA_BASE;
+   /* the next arena before this one is full, so that a new heap seldom
+    * waits for a region's base (W1) */
+   bool spare = arena->used * 4 > KOSM_ARENA_BYTES * 3;
+   util_dynarray_foreach(&dev->arenas, struct kosm_arena *, a)
+      spare &= (*a)->used * 4 > KOSM_ARENA_BYTES * 3;
+   if (spare)
+      arena_new(dev);
+   pthread_mutex_unlock(&dev->mem_lock);
+   return heap;
+}
+
+mtl_heap *
+mtl_new_heap_pageless(mtl_device *device, uint64_t size)
+{
+   struct kosm_device *dev = device;
+   struct kosm_heap *heap = heap_new(dev, size);
+   if (heap)
+      __atomic_add_fetch(&dev->private_bytes, heap->size, __ATOMIC_RELAXED);
+   return heap;
+}
+
+/* A surface (swapchain image) or an imported surface: a region of kind
+ * SURFACE that kosm_wsi.c makes. */
+static struct kosm_heap *
+surface_heap(struct kosm_device *dev, const struct kosm_wsi_surface *surface)
+{
+   struct kosm_heap *heap = heap_new(dev, surface->size);
+   if (!heap)
+      return NULL;
+   heap->is_surface = true;
+   heap->surface = *surface;
+   heap->surface_region = (struct kosm_region){
+      .id = surface->region,
+      .serial = surface->serial,
+      .size = surface->size,
+      .cpu = surface->cpu,
+   };
+   heap->region = &heap->surface_region;
+   heap->size = surface->size;
+   pthread_mutex_lock(&dev->mem_lock);
+   util_dynarray_append(&dev->surface_heaps, heap);
+   pthread_mutex_unlock(&dev->mem_lock);
+   return heap;
+}
+
+mtl_heap *
+mtl_new_heap_surface(mtl_device *device, uint32_t width, uint32_t height,
+                     uint32_t *pitch_B)
+{
+   struct kosm_device *dev = device;
+   struct kosm_wsi_surface surface;
+   int ret = kosm_wsi_surface_new(&dev->k, width, height, &surface);
+   if (ret) {
+      if (ret == -ENODEV)
+         kosm_unsupported("surfaces without the DRM node (loopback)");
+      return NULL;
+   }
+   struct kosm_heap *heap = surface_heap(dev, &surface);
+   if (!heap) {
+      kosm_wsi_surface_free(&dev->k, &surface);
+      return NULL;
+   }
+   *pitch_B = surface.pitch;
+   return heap;
+}
+
+mtl_heap *
+mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
+                          uint32_t *width, uint32_t *height)
+{
+   struct kosm_device *dev = device;
+   *surface = false;
+   if (dev->k.fd < 0) {
+      kosm_unsupported("dma-buf import without the DRM node (loopback)");
+      return NULL;
+   }
+   /* A dma-buf of this file's own: PRIME gives its handle back, and the
+    * heap that has it is the one (as bridge/pvg's heap_with_handle). */
+   struct drm_prime_handle prime = {.fd = fd};
+   if (ioctl(dev->k.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime) == 0) {
+      struct kosm_heap *own = NULL;
+      pthread_mutex_lock(&dev->mem_lock);
+      util_dynarray_foreach(&dev->surface_heaps, struct kosm_heap *, h) {
+         if ((*h)->surface.handle == prime.handle)
+            own = mtl_retain(*h);
+      }
+      pthread_mutex_unlock(&dev->mem_lock);
+      if (own) {
+         *surface = true;
+         *width = own->surface.width;
+         *height = own->surface.height;
+         return own;
+      }
+   }
+   struct kosm_wsi_surface s;
+   bool is_surface = false;
+   int ret = kosm_wsi_surface_import(&dev->k, fd, &s, &is_surface);
+   if (ret) {
+      if (ret == -ENOTSUP)
+         kosm_unsupported("an imported dma-buf that is no surface");
+      return NULL;
+   }
+   struct kosm_heap *heap = surface_heap(dev, &s);
+   if (!heap) {
+      kosm_wsi_surface_free(&dev->k, &s);
+      return NULL;
+   }
+   *surface = true;
+   *width = s.width;
+   *height = s.height;
+   return heap;
+}
+
+uint64_t
+mtl_heap_get_size(mtl_heap *heap)
+{
+   return ((struct kosm_heap *)heap)->size;
+}
+
+int
+mtl_heap_export_dma_buf(mtl_heap *heap_handle)
+{
+   struct kosm_heap *heap = heap_handle;
+   if (heap->is_surface) {
+      int fd = kosm_wsi_surface_export(&heap->dev->k, &heap->surface);
+      return fd < 0 ? -1 : fd;
+   }
+   kosm_unsupported("dma-buf export of a region that is no surface");
+   return -1;
+}
+
+void
+mtl_heap_set_label(mtl_heap *heap, const char *label)
+{
+}
+
+void
+mtl_resource_set_label(mtl_resource *resource, const char *label)
+{
+}
+
+/* --- buffers ------------------------------------------------------------- */
+
+static void
+buffer_destroy(struct kosm_object *object)
+{
+   mtl_release(((struct kosm_buffer *)object)->heap);
+}
+
+mtl_buffer *
+mtl_new_buffer_with_length(mtl_heap *heap_handle, uint64_t size_B,
+                           uint64_t offset_B)
+{
+   struct kosm_heap *heap = heap_handle;
+   if (offset_B + size_B > heap->size)
+      return NULL;
+   struct kosm_buffer *b =
+      kosm_object_new(sizeof(*b), KOSM_T_BUFFER, buffer_destroy);
+   if (!b)
+      return NULL;
+   b->heap = mtl_retain(heap);
+   b->offset = heap->offset + offset_B;
+   b->length = size_B;
+   return b;
+}
+
+mtl_buffer *
+mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
+                                  uint64_t size_B)
+{
+   kosm_unsupported("buffers over process memory (external_memory_host)");
+   return NULL;
+}
+
+uint64_t
+mtl_buffer_get_length(mtl_buffer *buffer)
+{
+   return ((struct kosm_buffer *)buffer)->length;
+}
+
+uint64_t
+mtl_buffer_get_gpu_address(mtl_buffer *buffer)
+{
+   struct kosm_buffer *b = buffer;
+   if (!b->heap->region)
+      return 0; /* private memory has no address */
+   uint64_t base = kosm_region_gpu(b->heap->dev, b->heap->region);
+   return base ? base + b->offset : 0;
+}
+
+void *
+mtl_get_contents(mtl_buffer *buffer)
+{
+   struct kosm_buffer *b = buffer;
+   return b->heap->region ? b->heap->region->cpu + b->offset : NULL;
+}
+
+/* --- textures ------------------------------------------------------------ */
+
+static void
+texture_destroy(struct kosm_object *object)
+{
+   struct kosm_texture *t = (struct kosm_texture *)object;
+   kosm_hobj_release(t->dev, &t->h);
+   mtl_release(t->memory);
+}
+
+/* The CREATE_TEXTURE record of a layout; the record goes out with a
+ * publish, as its value is read soon (PROTOCOL.md 5). */
+static struct kosm_texture *
+texture_new(struct kosm_device *dev, struct kosm_object *memory,
+            const struct kk_image_layout *layout, struct kosm_ref ref,
+            uint8_t flags, uint32_t stride)
+{
+   uint32_t id = kosm_new_id(dev, true);
+   if (!id)
+      return NULL;
+   struct kosm_texture *t =
+      kosm_object_new(sizeof(*t), KOSM_T_TEXTURE, texture_destroy);
+   if (!t)
+      return NULL;
+   t->dev = dev;
+   t->h.id = id;
+   t->serial = kosm_next_serial(dev);
+   t->samples = (uint8_t)layout->sample_count_sa;
+   t->fmt_class = util_format_is_pure_uint(layout->format.pipe)   ? 1
+                  : util_format_is_pure_sint(layout->format.pipe) ? 2
+                                                                  : 0;
+   t->memory = mtl_retain(memory);
+   struct kosm_create_texture r = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_TEXTURE,
+                     KOSM_WORDS(struct kosm_create_texture), 0),
+      .id = id,
+      .serial = t->serial,
+      .memory = ref,
+      .width = layout->width_px,
+      .height = layout->height_px,
+      .depth = layout->depth_px,
+      .layers = layout->layers,
+      .pixel_format = (uint16_t)layout->format.mtl,
+      .type = (uint8_t)layout->type,
+      .samples = layout->sample_count_sa,
+      .levels = layout->levels,
+      .flags = flags | (layout->optimized_layout ? KOSM_TEXTURE_OPTIMIZED : 0),
+      .usage = layout->usage,
+      .linear_stride = (flags & KOSM_TEXTURE_LINEAR) ? stride : 0,
+   };
+   kosm_ring_write(dev, &r, sizeof(r), true);
+   return t;
+}
+
+mtl_texture *
+mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
+                                       const struct kk_image_layout *layout,
+                                       uint64_t offset)
+{
+   struct kosm_buffer *b = buffer;
+   if (!b->heap->region) {
+      kosm_unsupported("a linear texture over private memory");
+      return NULL;
+   }
+   struct kosm_ref ref = {b->heap->region->id, (uint32_t)(b->offset + offset)};
+   return texture_new(b->heap->dev, &b->base, layout, ref, KOSM_TEXTURE_LINEAR,
+                      layout->linear_stride_B);
+}
+
+mtl_texture *
+mtl_new_texture_with_descriptor(mtl_heap *heap_handle,
+                                const struct kk_image_layout *layout,
+                                uint64_t offset)
+{
+   struct kosm_heap *heap = heap_handle;
+   struct kosm_device *dev = heap->dev;
+   if (!heap->region) {
+      /* optimal: the helper places it in memory of its own */
+      struct kosm_ref ref = {KOSM_REGION_PRIVATE, 0};
+      return texture_new(dev, &heap->base, layout, ref, 0, 0);
+   }
+   struct kosm_ref ref = {heap->region->id, (uint32_t)(heap->offset + offset)};
+   if (heap->is_surface) {
+      /* the surface's own texture, offset 0 (PROTOCOL.md 7) */
+      ref.offset = 0;
+      return texture_new(dev, &heap->base, layout, ref, 0, 0);
+   }
+   if (layout->linear)
+      return texture_new(dev, &heap->base, layout, ref, KOSM_TEXTURE_LINEAR,
+                         layout->linear_stride_B);
+   /* An optimal image in memory with pages (exported, host transfer):
+    * linear over the region where Metal can place it (PROTOCOL.md 6). */
+   const enum pipe_format pf = layout->format.pipe;
+   const uint32_t format = layout->format.mtl;
+   const uint8_t align_log2 =
+      format < KOSM_PIXEL_FORMATS ? dev->caps->linear_align_log2[format] : 0xff;
+   if ((layout->type != MTL_TEXTURE_TYPE_2D &&
+        layout->type != MTL_TEXTURE_TYPE_2D_ARRAY) ||
+       layout->levels != 1 || layout->sample_count_sa != 1 ||
+       util_format_is_compressed(pf) || util_format_is_depth_or_stencil(pf) ||
+       align_log2 == 0xff) {
+      kosm_unsupported("an optimal image that needs pages in this form");
+      return NULL;
+   }
+   uint32_t stride = align(layout->width_px * util_format_get_blocksize(pf),
+                           1u << align_log2);
+   return texture_new(dev, &heap->base, layout, ref, KOSM_TEXTURE_LINEAR,
+                      stride);
+}
+
+mtl_texture *
+mtl_new_texture_view_with(mtl_texture *texture,
+                          const struct kk_view_layout *layout, bool swizzle)
+{
+   struct kosm_texture *parent = texture;
+   struct kosm_device *dev = parent->dev;
+   uint32_t id = kosm_new_id(dev, true);
+   if (!id)
+      return NULL;
+   struct kosm_texture *t =
+      kosm_object_new(sizeof(*t), KOSM_T_TEXTURE, texture_destroy);
+   if (!t)
+      return NULL;
+   t->dev = dev;
+   t->h.id = id;
+   t->serial = kosm_next_serial(dev);
+   t->samples = (uint8_t)layout->sample_count_sa;
+   t->fmt_class = util_format_is_pure_uint(layout->format.pipe)   ? 1
+                  : util_format_is_pure_sint(layout->format.pipe) ? 2
+                                                                  : 0;
+   t->memory = mtl_retain(&parent->base);
+   struct kosm_create_view r = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_VIEW, KOSM_WORDS(struct kosm_create_view), 0),
+      .id = id,
+      .serial = t->serial,
+      .texture = parent->h.id,
+      .view_type = layout->view_type,
+      .pixel_format = (uint16_t)layout->format.mtl,
+      .samples = layout->sample_count_sa,
+      .flags = swizzle ? KOSM_VIEW_SWIZZLE : 0,
+      .base_level = layout->base_level,
+      .num_levels = layout->num_levels,
+      .base_layer = layout->base_array_layer,
+      .num_layers = layout->array_len,
+      .swizzle = {layout->swizzle.channels[0], layout->swizzle.channels[1],
+                  layout->swizzle.channels[2], layout->swizzle.channels[3]},
+      .min_lod_clamp = layout->min_lod_clamp,
+   };
+   if (!swizzle)
+      memset(r.swizzle, 0, sizeof(r.swizzle));
+   /* views are read late (at the first descriptor write), so the record
+    * need not be published now */
+   kosm_ring_write(dev, &r, sizeof(r), false);
+   return t;
+}
+
+uint64_t
+mtl_texture_get_gpu_resource_id(mtl_texture *texture)
+{
+   struct kosm_texture *t = texture;
+   if (!t->resource_id)
+      t->resource_id = kosm_value_wait(t->dev, t->h.id, t->serial);
+   return t->resource_id;
+}
+
+uint32_t
+mtl_texture_first_mipmap_in_tail(mtl_texture *texture)
+{
+   return 0; /* sparse only */
+}
+
+void
+mtl_texture_get_bytes(mtl_texture *texture, void *host_ptr,
+                      struct mtl_texture_memory_copy *data)
+{
+   kosm_unsupported("host image copy from a texture (TEXTURE_READ, planned)");
+}
+
+void
+mtl_texture_replace_region(mtl_texture *texture, const void *host_ptr,
+                           struct mtl_texture_memory_copy *data)
+{
+   kosm_unsupported("host image copy to a texture (TEXTURE_WRITE, planned)");
+}
+
+/* --- sizes --------------------------------------------------------------- */
+
+void
+mtl_heap_buffer_size_and_align_with_length(mtl_device *device,
+                                           uint64_t *size_B, uint64_t *align_B)
+{
+   struct kosm_device *dev = device;
+   const uint32_t a = MAX2(dev->caps->buffer_align, 16);
+   *size_B = align64(*size_B, a);
+   *align_B = a;
+}
+
+uint64_t
+mtl_minimum_linear_texture_alignment_for_pixel_format(
+   mtl_device *device, enum mtl_pixel_format format)
+{
+   struct kosm_device *dev = device;
+   uint8_t log2 = (uint32_t)format < KOSM_PIXEL_FORMATS
+                     ? dev->caps->linear_align_log2[format]
+                     : 0xff;
+   return log2 == 0xff ? 256 : 1ull << log2;
+}
+
+static uint64_t
+level_bytes(const struct kk_image_layout *layout, uint32_t level)
+{
+   const enum pipe_format pf = layout->format.pipe;
+   uint32_t w = u_minify(layout->width_px, level);
+   uint32_t h = u_minify(layout->height_px, level);
+   uint32_t d = layout->type == MTL_TEXTURE_TYPE_3D
+                   ? u_minify(layout->depth_px, level)
+                   : 1;
+   return (uint64_t)util_format_get_nblocksx(pf, w) *
+          util_format_get_nblocksy(pf, h) * d *
+          util_format_get_blocksize(pf) * MAX2(layout->sample_count_sa, 1);
+}
+
+/* A model only: private textures are placed by the helper with Metal's
+ * true size; the guest counts this much (PROTOCOL.md 6). */
+void
+mtl_heap_texture_size_and_align_with_descriptor(mtl_device *device,
+                                                struct kk_image_layout *layout,
+                                                uint64_t *size_B,
+                                                uint64_t *align_B)
+{
+   uint64_t layer = 0;
+   for (uint32_t l = 0; l < MAX2(layout->levels, 1); l++)
+      layer += align64(level_bytes(layout, l), 256);
+   uint64_t bytes = align64(layer, KOSM_HOST_PAGE) * MAX2(layout->layers, 1);
+   /* depth and stencil together: a plane each */
+   if (util_format_is_depth_and_stencil(layout->format.pipe))
+      bytes += align64(bytes / 4, KOSM_HOST_PAGE);
+   if (size_B)
+      *size_B = MAX2(bytes, KOSM_HOST_PAGE);
+   if (align_B)
+      *align_B = KOSM_HOST_PAGE;
+}
+
+uint32_t
+mtl_sparse_tile_size_in_bytes(mtl_device *device)
+{
+   return ((struct kosm_device *)device)->caps->sparse_tile_bytes;
+}
+
+struct mtl_size
+mtl_sparse_tile_size(mtl_device *device, struct kk_image_layout *layout)
+{
+   return (struct mtl_size){0, 0, 0}; /* no sparse textures yet */
+}
+
+struct mtl_size
+mtl_sparse_tile_count(mtl_device *device, struct kk_image_layout *layout,
+                      struct mtl_size tile_size)
+{
+   return (struct mtl_size){0, 0, 0};
+}
+
+/* --- samplers ------------------------------------------------------------ */
+
+mtl_sampler_descriptor *
+mtl_new_sampler_descriptor(void)
+{
+   struct kosm_sampler_descriptor *d = kosm_object_new(
+      sizeof(*d), KOSM_T_SAMPLER_DESCRIPTOR, NULL);
+   if (!d)
+      return NULL;
+   d->rec.normalized = 1;
+   d->rec.compare = 0xff;
+   d->rec.max_anisotropy = 1;
+   d->rec.lod_max = FLT_MAX;
+   return d;
+}
+
+#define SD(d) (&((struct kosm_sampler_descriptor *)(d))->rec)
+
+void
+mtl_sampler_descriptor_set_normalized_coordinates(
+   mtl_sampler_descriptor *descriptor, bool normalized_coordinates)
+{
+   SD(descriptor)->normalized = normalized_coordinates;
+}
+
+void
+mtl_sampler_descriptor_set_address_mode(
+   mtl_sampler_descriptor *descriptor,
+   enum mtl_sampler_address_mode address_mode_u,
+   enum mtl_sampler_address_mode address_mode_v,
+   enum mtl_sampler_address_mode address_mode_w)
+{
+   SD(descriptor)->address[0] = address_mode_u;
+   SD(descriptor)->address[1] = address_mode_v;
+   SD(descriptor)->address[2] = address_mode_w;
+}
+
+void
+mtl_sampler_descriptor_set_border_color(mtl_sampler_descriptor *descriptor,
+                                        enum mtl_sampler_border_color color)
+{
+   SD(descriptor)->border = color;
+}
+
+void
+mtl_sampler_descriptor_set_filters(mtl_sampler_descriptor *descriptor,
+                                   enum mtl_sampler_min_mag_filter min_filter,
+                                   enum mtl_sampler_min_mag_filter mag_filter,
+                                   enum mtl_sampler_mip_filter mip_filter)
+{
+   SD(descriptor)->min_filter = min_filter;
+   SD(descriptor)->mag_filter = mag_filter;
+   SD(descriptor)->mip_filter = mip_filter;
+}
+
+void
+mtl_sampler_descriptor_set_lod_clamp(mtl_sampler_descriptor *descriptor,
+                                     float min, float max)
+{
+   SD(descriptor)->lod_min = min;
+   SD(descriptor)->lod_max = max;
+}
+
+void
+mtl_sampler_descriptor_set_max_anisotropy(mtl_sampler_descriptor *descriptor,
+                                          uint64_t max)
+{
+   SD(descriptor)->max_anisotropy = (uint8_t)CLAMP(max, 1, 16);
+}
+
+void
+mtl_sampler_descriptor_set_compare_function(mtl_sampler_descriptor *descriptor,
+                                            enum mtl_compare_function function)
+{
+   SD(descriptor)->compare = function;
+}
+
+void
+mtl_sampler_descriptor_set_lod_bias(mtl_sampler_descriptor *descriptor,
+                                    float lod_bias)
+{
+   SD(descriptor)->lod_bias = lod_bias;
+}
+
+void
+mtl_sampler_descriptor_set_reduction_mode(mtl_sampler_descriptor *descriptor,
+                                          enum mtl_sampler_reduction_mode mode)
+{
+   SD(descriptor)->reduction = mode;
+}
+
+static void
+sampler_destroy(struct kosm_object *object)
+{
+   struct kosm_sampler *s = (struct kosm_sampler *)object;
+   kosm_hobj_release(s->dev, &s->h);
+}
+
+mtl_sampler *
+mtl_new_sampler(mtl_device *device, mtl_sampler_descriptor *descriptor)
+{
+   struct kosm_device *dev = device;
+   uint32_t id = kosm_new_id(dev, true);
+   if (!id)
+      return NULL;
+   struct kosm_sampler *s =
+      kosm_object_new(sizeof(*s), KOSM_T_SAMPLER, sampler_destroy);
+   if (!s)
+      return NULL;
+   s->dev = dev;
+   s->h.id = id;
+   s->serial = kosm_next_serial(dev);
+   struct kosm_create_sampler r = *SD(descriptor);
+   r.hdr = KOSM_HDR(KOSM_OP_CREATE_SAMPLER, KOSM_WORDS(struct kosm_create_sampler),
+                   0);
+   r.id = id;
+   r.serial = s->serial;
+   r.pad = 0;
+   /* W2 right after the create (kk_device.c): published now */
+   kosm_ring_write(dev, &r, sizeof(r), true);
+   return s;
+}
+
+uint64_t
+mtl_sampler_get_gpu_resource_id(mtl_sampler *sampler)
+{
+   struct kosm_sampler *s = sampler;
+   if (!s->resource_id)
+      s->resource_id = kosm_value_wait(s->dev, s->h.id, s->serial);
+   return s->resource_id;
+}
+
+/* --- residency: the helper keeps a context's memory resident itself ------ */
+
+mtl_residency_set *
+mtl_new_residency_set(mtl_device *device)
+{
+   return kosm_object_new(sizeof(struct kosm_object), KOSM_T_RESIDENCY_SET, NULL);
+}
+
+void
+mtl_residency_set_add_allocation(mtl_residency_set *residency_set,
+                                 mtl_allocation *allocation)
+{
+}
+
+void
+mtl_residency_set_remove_allocation(mtl_residency_set *residency_set,
+                                    mtl_allocation *allocation)
+{
+}
+
+void
+mtl_residency_set_commit(mtl_residency_set *residency_set)
+{
+}
+
+void
+mtl_residency_set_request_residency(mtl_residency_set *residency_set)
+{
+}
+
+void
+mtl_residency_set_end_residency(mtl_residency_set *residency_set)
+{
+}
