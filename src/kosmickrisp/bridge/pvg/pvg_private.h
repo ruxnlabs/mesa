@@ -103,6 +103,9 @@ struct pvg_device {
    uint32_t uapi_version;
    uint32_t max_objects, max_resources, max_buffers;
    uint64_t task_bytes;
+   /* The largest buffer object the kernel driver makes: what an allocation
+    * and a buffer are told to be at most. */
+   uint64_t max_bo_bytes;
    uint64_t allocated; /* bytes of buffer objects made */
 
    simple_mtx_t lock;

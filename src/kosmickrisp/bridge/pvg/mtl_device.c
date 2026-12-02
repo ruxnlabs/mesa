@@ -596,6 +596,7 @@ mtl_device_create(void)
    dev->max_resources = pvg_platform_get_param(plat, PVG_PARAM_MAX_RESOURCES);
    dev->max_buffers = pvg_platform_get_param(plat, PVG_PARAM_MAX_BUFFERS);
    dev->task_bytes = pvg_platform_get_param(plat, PVG_PARAM_TASK_BYTES);
+   dev->max_bo_bytes = pvg_platform_max_bo_bytes(plat);
    /* A submit that does not wait needs version 2 and a ring of the task's
     * own; on the first ring QUEUE waits as SUBMIT does. KK_PVG_SUBMIT=1
     * keeps version 1's submit. */
@@ -607,9 +608,10 @@ mtl_device_create(void)
    dev->fence_in_ok = dev->queued && dev->uapi_version >= 3 &&
                       !(fence_in && strcmp(fence_in, "0") == 0);
    pvg_log("interface %u, %u objects, %u resources, %u buffers a submit, "
-           "%llu bytes, %s\n",
+           "%llu bytes, buffer objects up to %llu, %s\n",
            dev->uapi_version, dev->max_objects, dev->max_resources,
            dev->max_buffers, (unsigned long long)dev->task_bytes,
+           (unsigned long long)dev->max_bo_bytes,
            dev->queued ? "QUEUE and WAIT" : "SUBMIT");
    if (dev->uapi_version < 1 || dev->max_objects < 2 ||
        dev->max_buffers < 2 || dev->task_bytes == 0)
@@ -726,8 +728,12 @@ mtl_device_max_threadgroup_memory_length(mtl_device *dev)
 uint64_t
 mtl_device_max_buffer_length(mtl_device *dev)
 {
+   /* What one allocation and one buffer can be: a heap that is not one of
+    * the small pooled ones is a buffer object of its own. The task's size
+    * was told before, and an allocation between the two was refused by the
+    * kernel driver with no word to the program beforehand. */
    struct pvg_device *pdev = dev;
-   return MIN2(PVG_HOST_MAX_BUFFER, pdev->task_bytes);
+   return MIN3(PVG_HOST_MAX_BUFFER, pdev->task_bytes, pdev->max_bo_bytes);
 }
 
 uint64_t
