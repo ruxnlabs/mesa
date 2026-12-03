@@ -346,9 +346,17 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       mem->bo->cpu = mtl_get_contents(mem->bo->map);
    } else {
 #if KK_PVG
-      /* Of the type without pages: a size for textures to be made in. */
-      if (kk_device_physical(dev)->pageless_types &
-          BITFIELD_BIT(pAllocateInfo->memoryTypeIndex))
+      /* Of the type without pages: a size for textures to be made in. With
+       * the PVG bridge, memory that is to leave as a dma-buf has pages
+       * whatever its type: Mesa's window system code asks for 4 KiB of the
+       * first type, to be exported, to learn whether dma-bufs take sync
+       * files, and the first type is the one without pages. */
+      if ((kk_device_physical(dev)->pageless_types &
+           BITFIELD_BIT(pAllocateInfo->memoryTypeIndex))
+#if !KK_REMOTE
+          && mem->vk.export_handle_types == 0
+#endif
+      )
          result = kk_alloc_bo_pageless(dev, &dev->vk.base, aligned_size,
                                        &mem->bo);
       else
