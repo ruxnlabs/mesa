@@ -41,9 +41,13 @@ bool pvg_debug;
 #define PVG_HOST_THREADS_PER_GROUP      1024u
 #define PVG_HOST_THREADGROUP_MEMORY     32768u
 #define PVG_HOST_MAX_BUFFER             9534832640ull
-/* A sampler is an object of the task, and the task has 1023 numbers for all
- * of them. Metal's own answer is 500000. */
+/* A sampler is an object of the task: a quarter of the task's numbers may
+ * be samplers, at least PVG_HOST_SAMPLERS (a task of 1023) and at most as
+ * many as the Vulkan part's table of samplers holds (MSL_MAX_SAMPLERS), so
+ * that what Vulkan tells is what a program gets. Metal's own answer is
+ * 500000. */
 #define PVG_HOST_SAMPLERS               256u
+#define PVG_HOST_SAMPLERS_MOST          4096u
 
 /* Metal 4's version of macOS is the host's; the device's protocol is that of
  * macOS 27. */
@@ -361,10 +365,9 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
    if (ret == 0)
       ret = pvg_device_wait_at(dev, stamp, PVG_WAIT_wait_place);
    simple_mtx_unlock(&dev->place_lock);
-   if (ret)
-      return ret;
 
-   for (uint32_t i = 0; i < resource_count + sampler_count + view_count; i++) {
+   for (uint32_t i = 0;
+        ret == 0 && i < resource_count + sampler_count + view_count; i++) {
       uint32_t id = i < resource_count ? resources[i]
                     : i < resource_count + sampler_count
                        ? samplers[i - resource_count]
@@ -372,12 +375,19 @@ pvg_device_place(struct pvg_device *dev, const uint32_t *resources,
       uint64_t p_words[2] = {0};
       ret = pvg_platform_object_placement(dev->plat, id, p_words);
       if (ret)
-         return ret;
+         break;
       words[i] = p_words[0];
       pvg_log("object %u placed at %#llx\n", id,
               (unsigned long long)p_words[0]);
    }
-   return 0;
+   /* Every caller keeps what was to be placed from a shader then: a sampler
+    * is not made, a texture or view is placed again when next asked for. */
+   if (ret)
+      pvg_warn_once("placing %u resources, %u samplers and %u views failed: "
+                    "%s",
+                    resource_count, sampler_count, view_count,
+                    strerror(-ret));
+   return ret;
 }
 
 struct pvg_heap *
@@ -597,6 +607,8 @@ mtl_device_create(void)
    dev->max_buffers = pvg_platform_get_param(plat, PVG_PARAM_MAX_BUFFERS);
    dev->task_bytes = pvg_platform_get_param(plat, PVG_PARAM_TASK_BYTES);
    dev->max_bo_bytes = pvg_platform_max_bo_bytes(plat);
+   dev->max_samplers = CLAMP(dev->max_objects / 4, PVG_HOST_SAMPLERS,
+                             PVG_HOST_SAMPLERS_MOST);
    /* A submit that does not wait needs version 2 and a ring of the task's
     * own; on the first ring QUEUE waits as SUBMIT does. KK_PVG_SUBMIT=1
     * keeps version 1's submit. */
@@ -754,7 +766,7 @@ mtl_device_current_allocated_size(mtl_device *dev)
 uint32_t
 mtl_device_max_argument_buffer_sampler_count(mtl_device *dev)
 {
-   return PVG_HOST_SAMPLERS;
+   return ((struct pvg_device *)dev)->max_samplers;
 }
 
 bool

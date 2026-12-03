@@ -26,8 +26,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Memory for the arguments of 4096 draws with a base instance. */
+/* Memory for the arguments of 4096 draws with a base instance: a command
+ * buffer's first heap of them. One that is full is kept until the command
+ * buffer is begun again, and a next one of twice its size is written, up to
+ * PVG_ARGS_MOST_BYTES each. */
 #define PVG_ARGS_BYTES (64u * 1024u)
+#define PVG_ARGS_MOST_BYTES (1024u * 1024u)
 
 /* The most resources a submit lists, emitted in batches of PVG_USE_BATCH. */
 #define PVG_USE_BATCH 4096
@@ -2196,8 +2200,22 @@ mtl_draw_primitives(mtl_render_encoder *encoder,
        * through the helper; the indirect draw, render 16, has. Its four
        * words, MTLDrawPrimitivesIndirectArguments, go into memory of the
        * command buffer's, which is written again only after its submits. */
-      if (cmd->args == NULL)
+      if (cmd->args == NULL) {
          cmd->args = mtl_new_heap(cmd->dev, PVG_ARGS_BYTES, 0);
+      } else if (cmd->args_used + 16 > cmd->args->size) {
+         /* Full: the draws written so far read it when the command buffer
+          * runs, so it is held until then, and the draws from here on have
+          * a next one. The 4097th such draw of a command buffer failed it
+          * before. */
+         struct pvg_heap *next = mtl_new_heap(
+            cmd->dev, MIN2(cmd->args->size * 2, PVG_ARGS_MOST_BYTES), 0);
+         if (next) {
+            struct pvg_object *full = &cmd->args->base;
+            util_dynarray_append(&cmd->held, full);
+            cmd->args = next;
+            cmd->args_used = 0;
+         }
+      }
       if (cmd->args == NULL || cmd->args_used + 16 > cmd->args->size) {
          pvg_warn_once("no room for a draw's arguments");
          cmd->failed = true;

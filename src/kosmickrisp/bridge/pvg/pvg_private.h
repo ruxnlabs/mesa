@@ -106,6 +106,8 @@ struct pvg_device {
    /* The largest buffer object the kernel driver makes: what an allocation
     * and a buffer are told to be at most. */
    uint64_t max_bo_bytes;
+   /* How many samplers the Vulkan part may keep at once. */
+   uint32_t max_samplers;
    uint64_t allocated; /* bytes of buffer objects made */
 
    simple_mtx_t lock;

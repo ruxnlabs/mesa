@@ -146,13 +146,21 @@ mtl_new_sampler(mtl_device *device, mtl_sampler_descriptor *descriptor)
 
    /* A new sampler is named once before its number is read. */
    uint64_t word = 0;
-   if (pvg_device_place(dev, NULL, 0, &id, 1, NULL, 0, &word) == 0)
-      sampler->resource_id = word;
+   if (pvg_device_place(dev, NULL, 0, &id, 1, NULL, 0, &word) || word == 0) {
+      /* With no resource id a shader reads no sampler through it: it is
+       * not made, and the caller says so. */
+      mtl_release(sampler);
+      return NULL;
+   }
+   sampler->resource_id = word;
    return sampler;
 }
 
 uint64_t
 mtl_sampler_get_gpu_resource_id(mtl_sampler *sampler)
 {
+   /* No sampler, when it got no object number or was not placed. */
+   if (sampler == NULL)
+      return 0;
    return ((struct pvg_sampler *)sampler)->resource_id;
 }
