@@ -25,6 +25,7 @@
 #include "kosmickrisp/bridge/mtl_types.h"
 
 #include "util/simple_mtx.h"
+#include "util/u_atomic.h"
 #include "util/u_dynarray.h"
 
 #include "pvg_counts.h"
@@ -119,6 +120,12 @@ struct pvg_device {
    simple_mtx_t submit_lock;
    simple_mtx_t place_lock;
    uint32_t *ids;    /* a bit for each object number in use */
+   /* A bit for each number whose object is a buffer or a texture the kernel
+    * driver has taken, what a submit's list may name. A descriptor set keeps
+    * the numbers of what was written to it, and Vulkan lets the image or
+    * buffer go while the set still holds it: such a number has no object, or
+    * one of another kind, and must not reach a list. */
+   uint32_t *resource_ids;
    /* For each object number, how often it was let go: a command buffer
     * that named it before knows it is another object's now. */
    uint32_t *id_gen;
@@ -366,6 +373,15 @@ struct pvg_depth_stencil {
 /* The device's calls, mtl_device.c. */
 uint32_t pvg_device_new_id(struct pvg_device *dev);
 void pvg_device_free_id(struct pvg_device *dev, uint32_t id);
+/* The object of this number is a buffer or a texture, made. */
+void pvg_device_mark_resource(struct pvg_device *dev, uint32_t id);
+
+static inline bool
+pvg_device_is_resource(struct pvg_device *dev, uint32_t id)
+{
+   return id < dev->max_objects &&
+          (p_atomic_read(&dev->resource_ids[id / 32]) & (1u << (id % 32)));
+}
 
 /* Makes an object of a kind whose description has no head, kind 7. */
 uint32_t pvg_device_new_state(struct pvg_device *dev, const void *operation,
