@@ -10,7 +10,28 @@
 #ifndef KOSM_GUEST_H
 #define KOSM_GUEST_H 1
 
+#ifdef _WIN32
+#include "c11/threads.h"
+typedef mtx_t pthread_mutex_t;
+typedef cnd_t pthread_cond_t;
+typedef thrd_t pthread_t;
+static inline int pthread_mutex_init(pthread_mutex_t *m, const void *a)
+{ (void)a; return mtx_init(m, mtx_plain) == thrd_success ? 0 : -1; }
+static inline int pthread_mutex_lock(pthread_mutex_t *m)
+{ return mtx_lock(m) == thrd_success ? 0 : -1; }
+static inline int pthread_mutex_unlock(pthread_mutex_t *m)
+{ return mtx_unlock(m) == thrd_success ? 0 : -1; }
+static inline int pthread_cond_init(pthread_cond_t *c, const void *a)
+{ (void)a; return cnd_init(c) == thrd_success ? 0 : -1; }
+static inline int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m)
+{ return cnd_wait(c, m) == thrd_success ? 0 : -1; }
+static inline int pthread_cond_broadcast(pthread_cond_t *c)
+{ return cnd_broadcast(c) == thrd_success ? 0 : -1; }
+static inline int pthread_join(pthread_t t, void **r)
+{ (void)r; return thrd_join(t, NULL) == thrd_success ? 0 : -1; }
+#else
 #include <pthread.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,6 +46,16 @@
 #include "kosm_guest_kernel.h"
 #include "kosm_guest_wsi.h"
 #include "kosm_protocol.h"
+
+#ifdef _WIN32
+#include <errno.h>
+#ifndef ETIME
+#define ETIME ETIMEDOUT
+#endif
+#ifndef EPROTO
+#define EPROTO EIO
+#endif
+#endif
 
 /* The last event slots of a context are the kernel's, for BYPASS_GATE
  * (PROTOCOL.md 7, Mesa 406df9e2): the guest library never hands them out. */

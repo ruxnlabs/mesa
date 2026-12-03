@@ -11,9 +11,11 @@
 #include <float.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/ioctl.h>
 
 #include "drm-uapi/drm.h"
+#endif
 
 #include "kk_image_layout.h"
 #include "util/format/u_format.h"
@@ -205,6 +207,13 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
 {
    struct kosm_device *dev = device;
    *surface = false;
+#ifdef _WIN32
+   (void)dev;
+   (void)fd;
+   (void)width;
+   (void)height;
+   return NULL;
+#else
    if (dev->k.fd < 0) {
       kosm_unsupported("dma-buf import without the DRM node (loopback)");
       return NULL;
@@ -244,7 +253,34 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
    *width = s.width;
    *height = s.height;
    return heap;
+#endif
 }
+
+#ifdef _WIN32
+mtl_heap *
+mtl_new_heap_from_surface_token(mtl_device *device, uint64_t token,
+                                uint32_t *width, uint32_t *height,
+                                uint32_t *pitch_B)
+{
+   struct kosm_device *dev = device;
+   struct kosm_wsi_surface s;
+   int ret = kosm_wsi_surface_import_token(&dev->k, token, &s);
+   if (ret)
+      return NULL;
+   struct kosm_heap *heap = surface_heap(dev, &s);
+   if (!heap) {
+      kosm_wsi_surface_free(&dev->k, &s);
+      return NULL;
+   }
+   if (width)
+      *width = s.width;
+   if (height)
+      *height = s.height;
+   if (pitch_B)
+      *pitch_B = s.pitch;
+   return heap;
+}
+#endif
 
 uint64_t
 mtl_heap_get_size(mtl_heap *heap)
@@ -413,9 +449,13 @@ mtl_new_texture_with_descriptor(mtl_heap *heap_handle,
    }
    struct kosm_ref ref = {heap->region->id, (uint32_t)(heap->offset + offset)};
    if (heap->is_surface) {
-      /* the surface's own texture, offset 0 (PROTOCOL.md 7) */
+      /* The surface's own texture covers the full IOSurface (PROTOCOL.md 7),
+       * even when DXGI/WM widened pitch so surface->width > image width. */
+      struct kk_image_layout surf_layout = *layout;
+      surf_layout.width_px = heap->surface.width;
+      surf_layout.height_px = heap->surface.height;
       ref.offset = 0;
-      return texture_new(dev, &heap->base, layout, ref, 0, 0);
+      return texture_new(dev, &heap->base, &surf_layout, ref, 0, 0);
    }
    if (layout->linear)
       return texture_new(dev, &heap->base, layout, ref, KOSM_TEXTURE_LINEAR,

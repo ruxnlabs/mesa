@@ -30,6 +30,15 @@
 #define RUXNWDDM_ESCAPE_LOG		9	// a line of a process that cannot write a log (klog.c)
 #define RUXNWDDM_ESCAPE_LOG_READ	10	// those lines read back; administrators only
 #define RUXNWDDM_ESCAPE_MY_SURFACES	11	// live surface tokens of the calling process (alloc_list.c)
+#define RUXNWDDM_ESCAPE_CHILD_RINGS	12	// active child rings and their unstamped jobs; administrators only
+#define RUXNWDDM_ESCAPE_KOSM_INFO	13	// Kosmodrom BAR 4 & kernel transport counters
+#define RUXNWDDM_ESCAPE_KOSM_OPEN	14	// open Kosmodrom context + map blocks/doorbell
+#define RUXNWDDM_ESCAPE_KOSM_REGION	15	// allocate/import GUEST or SURFACE Kosmodrom region
+#define RUXNWDDM_ESCAPE_KOSM_REGION_FREE 16	// release a Kosmodrom region
+#define RUXNWDDM_ESCAPE_KOSM_WAIT	17	// wait on queue/event/compl/values_seq/consumed
+#define RUXNWDDM_ESCAPE_KOSM_EVENT_BIND	18	// bind a Win32 event HANDLE to a queue commit or event slot
+#define RUXNWDDM_ESCAPE_KOSM_CLOSE	19	// close the calling device's Kosmodrom context
+#define RUXNWDDM_ESCAPE_KOSM_DOORBELL	20	// kernel-side BAR 4 doorbell ring fallback
 
 // What the user-mode driver reports: which event (UMD_NOTE_* in umd.h), a
 // value, and the process it happened in. Kept as counters and last values.
@@ -131,6 +140,14 @@ struct ruxnwddm_escape_pvg {
 #define RUXNWDDM_SUBMIT_PROCESSES	32
 #define RUXNWDDM_IMAGE_NAME		16	// as the kernel keeps it, 15 characters
 
+struct ruxnwddm_escape_child_stats {
+	unsigned long long queue_calls, queue_stalled, space_waits, space_us, space_max_us;
+	unsigned long long lock_waits, lock_us, wait_calls, wait_us, wait_max_us;
+	unsigned long long irq_children, irq_stamps, irq_first_qpc, irq_last_qpc;
+	unsigned long long latency[7];
+	unsigned long long latency_max_us, qpc_frequency;
+};
+
 struct ruxnwddm_escape_pvg_info {
 	struct ruxnwddm_escape_header header;
 	struct ruxnpvg_task_info tasks;
@@ -162,6 +179,15 @@ struct ruxnwddm_escape_pvg_info {
 	unsigned int submit_done[RUXNWDDM_SUBMIT_PROCESSES];
 	unsigned int submit_refused[RUXNWDDM_SUBMIT_PROCESSES];
 	char submit_image[RUXNWDDM_SUBMIT_PROCESSES][RUXNWDDM_IMAGE_NAME];
+	// The child rings' waits and delays (RUXNWDDM_CHILD_STATS, ruxnwddm.h).
+	struct ruxnwddm_escape_child_stats child;
+	// The child rings' wakes (ring_wake.c): wakes by the waiters they
+	// found (none, 1, 2, 3, 4 or more), sleeps, and sleeps whose
+	// safety-net timeout found the condition already true (a missed wake
+	// or a late interrupt), with the time slept; for stamps and for room.
+	unsigned long long wake_none, wake_waiters[4];
+	unsigned long long wake_sleeps, wake_missed, wake_missed_us;
+	unsigned long long wake_space_missed, wake_space_missed_us;
 };
 
 // RUXNWDDM_ESCAPE_ALLOCATIONS: the first RUXNWDDM_ALLOCATIONS_MOST live
@@ -220,6 +246,138 @@ struct ruxnwddm_escape_my_surfaces {
 	unsigned int total;		// total matching live surfaces of this process
 	unsigned int count;		// returned entries in entries[]
 	struct ruxnwddm_my_surface entries[RUXNWDDM_MY_SURFACES_MOST];
+};
+
+// RUXNWDDM_ESCAPE_CHILD_RINGS: live child rings, their descriptors, stamp
+// cells, and up to 8 unstamped jobs each (ring_child_stats.c).
+struct ruxnwddm_escape_child_job {
+	unsigned long long stamp;
+	unsigned int start;
+	unsigned int length;
+	unsigned int words[6];
+};
+
+struct ruxnwddm_escape_child_ring {
+	unsigned int id;
+	unsigned int written;
+	unsigned int desc[5];
+	unsigned int cell_stamp;
+	unsigned long long last_stamp;
+	unsigned long long completed_stamp;
+	unsigned int irq_stamp;
+	unsigned int resumed_at;
+	unsigned long long refusal_count;
+	unsigned int job_count;
+	unsigned int reserved;
+	struct ruxnwddm_escape_child_job jobs[8];
+};
+
+struct ruxnwddm_escape_child_rings {
+	struct ruxnwddm_escape_header header;
+	unsigned int ring0_written;
+	unsigned int ring0_waited;
+	unsigned int ring0_last_stamp;
+	unsigned int ring0_irq_stamp;
+	unsigned int ring0_cell;
+	unsigned int count;
+	struct ruxnwddm_escape_child_ring rings[63];
+};
+
+// Kosmodrom BAR 4 bypass escapes (pvg_kosm.c / pvg_kosm_ctx.c / pvg_kosm_wait.c).
+// Fixed-width 32/64-bit fields only so ARM64, ARM64EC, and x86 WoW64 match.
+struct ruxnwddm_escape_kosm_info {
+	struct ruxnwddm_escape_header header;
+	unsigned int ready;
+	unsigned int helper_gone;
+	unsigned int helper_version;
+	unsigned int helper_epoch;
+	unsigned int bar4_length;
+	unsigned int interrupt_messages;
+	unsigned long long pool_bytes;
+	unsigned long long pool_used_bytes;
+	unsigned int contexts_open;
+	unsigned int pad0;
+	unsigned long long kring_head;
+	unsigned long long kring_tail;
+	unsigned long long irqs;
+	unsigned long long woken;
+	unsigned long long waits;
+	unsigned long long slept;
+	unsigned long long timeouts;
+	unsigned long long doorbells;
+	unsigned long long regions;
+	unsigned long long region_bytes;
+	unsigned long long region_fails;
+	unsigned long long kring_records;
+	unsigned long long kring_room_waits;
+	unsigned long long event_binds;
+	unsigned long long event_signalled;
+};
+
+struct ruxnwddm_escape_kosm_open {
+	struct ruxnwddm_escape_header header;
+	unsigned int version;		// in: caller's KOSM_VERSION; out: agreed
+	unsigned int flags;		// in: 0
+	unsigned int queues;		// in/out
+	unsigned int ring_size;		// in/out
+	unsigned int values_count;	// in/out
+	unsigned int events_count;	// in/out
+	unsigned int compl_count;	// in/out
+	unsigned int regions_count;	// out
+	unsigned int ctx_index;		// out
+	unsigned int block_size;	// out
+	unsigned long long block_va;	// out: RW user mapping of context block
+	unsigned long long device_va;	// out: RO user mapping of device page
+	unsigned long long device_size;	// out
+	unsigned long long doorbell_va;	// out: WO user mapping of doorbell (0 -> use escape)
+};
+
+struct ruxnwddm_escape_kosm_region {
+	struct ruxnwddm_escape_header header;
+	unsigned long long size;	// in (GUEST); 0 in / bytes out (SURFACE)
+	unsigned int kind;		// in: KOSM_REGION_GUEST or KOSM_REGION_SURFACE
+	unsigned int flags;		// in: KOSM_REGION_*
+	unsigned int surface_handle;	// in: SURFACE (when not IMPORTED)
+	unsigned int pad0;
+	unsigned long long surface_token;	// in: SURFACE with KOSM_REGION_IMPORTED
+	unsigned int region;		// out: 1..regions_count-1
+	unsigned int serial;		// out
+	unsigned long long user_va;	// out (GUEST only)
+	unsigned int width;		// out (SURFACE only)
+	unsigned int height;		// out (SURFACE only)
+	unsigned int pitch;		// out (SURFACE only)
+	unsigned int pad1;
+};
+
+struct ruxnwddm_escape_kosm_region_free {
+	struct ruxnwddm_escape_header header;
+	unsigned int region;
+	unsigned int serial;
+};
+
+struct ruxnwddm_escape_kosm_wait {
+	struct ruxnwddm_escape_header header;
+	unsigned int what;		// KOSM_WAIT_*
+	unsigned int index;		// queue or event index
+	unsigned long long value;
+	long long timeout_ns;		// relative; <= 0 polls once
+	unsigned long long seen;	// out
+};
+
+struct ruxnwddm_escape_kosm_event_bind {
+	struct ruxnwddm_escape_header header;
+	unsigned int what;		// KOSM_WAIT_QUEUE or KOSM_WAIT_EVENT
+	unsigned int index;
+	unsigned long long value;
+	unsigned long long event_handle;	// Win32 Event HANDLE
+};
+
+struct ruxnwddm_escape_kosm_close {
+	struct ruxnwddm_escape_header header;
+};
+
+struct ruxnwddm_escape_kosm_doorbell {
+	struct ruxnwddm_escape_header header;
 };
 
 #endif

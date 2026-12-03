@@ -11,7 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
 #include <unistd.h>
+#else
+#include "util/os_time.h"
+#endif
 
 #include "kosmickrisp/bridge/ns_process_info.h"
 #include "util/u_math.h"
@@ -163,9 +167,24 @@ kosm_cond(struct kosm_device *dev, uint32_t what, uint32_t index, uint64_t value
 static uint64_t
 kosm_now(void)
 {
+#ifdef _WIN32
+   return (uint64_t)os_time_get_nano();
+#else
    struct timespec t;
    clock_gettime(CLOCK_MONOTONIC, &t);
    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+#endif
+}
+
+static void
+kosm_sleep_ns(int64_t ns)
+{
+#ifdef _WIN32
+   os_time_sleep(ns > 1000 ? ns / 1000 : 1);
+#else
+   struct timespec t = {0, (long)ns};
+   nanosleep(&t, NULL);
+#endif
 }
 
 /* Every wait W1-W6 of PROTOCOL.md 4: publish, spin a while, then sleep in
@@ -194,7 +213,7 @@ kosm_wait(struct kosm_device *dev, uint32_t what, uint32_t index, uint64_t value
          break;
 #if defined(__aarch64__)
       __asm__ volatile("yield");
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) && !defined(__arm64ec__) && !defined(_M_ARM64EC)
       __builtin_ia32_pause();
 #endif
    }
@@ -218,8 +237,7 @@ kosm_wait(struct kosm_device *dev, uint32_t what, uint32_t index, uint64_t value
             return -EIO;
          }
       } else {
-         struct timespec t = {0, 20000};
-         nanosleep(&t, NULL);
+         kosm_sleep_ns(20000);
       }
    }
 }
@@ -540,8 +558,7 @@ drain_thread(void *data)
             }
             if (kosm_now() >= end)
                break;
-            struct timespec t = {0, drain_nap_ns};
-            nanosleep(&t, NULL);
+            kosm_sleep_ns(drain_nap_ns);
          }
       } else {
          ret = kosm_wait(dev, KOSM_WAIT_QUEUE, queue, no, 100000000ll);
@@ -551,11 +568,19 @@ drain_thread(void *data)
       kosm_device_poll(dev);
       if (ret == -EIO) {
          /* lost: poll handed every commit its error; wait for more */
-         struct timespec t = {0, 10000000};
-         nanosleep(&t, NULL);
+         kosm_sleep_ns(10000000);
       }
    }
 }
+
+#ifdef _WIN32
+static int
+drain_thread_win(void *data)
+{
+   drain_thread(data);
+   return 0;
+}
+#endif
 
 void
 kosm_drain_start(struct kosm_device *dev)
@@ -563,8 +588,13 @@ kosm_drain_start(struct kosm_device *dev)
    /* under queue_lock */
    if (dev->drain_on)
       return;
+#ifdef _WIN32
+   if (thrd_create(&dev->drain, drain_thread_win, dev) == thrd_success)
+      dev->drain_on = true;
+#else
    if (pthread_create(&dev->drain, NULL, drain_thread, dev) == 0)
       dev->drain_on = true;
+#endif
 }
 
 /* --- regions and values (W1, W2) ----------------------------------------- */
@@ -898,6 +928,26 @@ mtl_device_get_drm_fd(mtl_device *dev)
 {
    return ((struct kosm_device *)dev)->k.fd;
 }
+
+#ifdef _WIN32
+bool
+mtl_device_get_luid(mtl_device *device, uint8_t luid[8])
+{
+   struct kosm_device *dev = device;
+   return dev ? kosm_kernel_get_luid(&dev->k, luid) : false;
+}
+
+int
+mtl_device_query_my_surfaces(mtl_device *device, void *entries,
+                             uint32_t max_entries, uint32_t *total_out)
+{
+   struct kosm_device *dev = device;
+   if (!dev)
+      return -EINVAL;
+   return kosm_kernel_query_my_surfaces(&dev->k, entries, max_entries,
+                                        total_out);
+}
+#endif
 
 uint64_t
 mtl_device_timestamp_frequency(mtl_device *dev)
