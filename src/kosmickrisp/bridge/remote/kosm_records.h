@@ -22,6 +22,7 @@ KOSM_STATIC_ASSERT(sizeof(float) == 4, "float is IEEE single");
 /* kosm_create_texture.flags */
 #define KOSM_TEXTURE_LINEAR    (1u << 0) /* over region+offset, bytes shared */
 #define KOSM_TEXTURE_OPTIMIZED (1u << 1) /* allowGPUOptimizedContents */
+#define KOSM_TEXTURE_HEAP      (1u << 2) /* placed in KH_HEAP at memory.region/offset (1.4) */
 
 /* KOSM_OP_CREATE_TEXTURE. region KOSM_REGION_PRIVATE: the helper places it
  * (optimal tiling). A GUEST/WINDOW region: linear over the region's buffer
@@ -537,5 +538,76 @@ struct kosm_s_copy_texture {
    uint32_t dst_origin[3];
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_s_copy_texture) == 56, "copy texture");
+
+/* ------------------------------------------------------------------------
+ * Protocol 1.4 additions: heaps, private/placed buffers, encoder fences,
+ * threadgroup memory, textures on argument tables, fills, mipmaps,
+ * blend color, threadgroup dispatches, triangle fill mode.
+ * ------------------------------------------------------------------------ */
+
+/* KOSM_OP_CREATE_HEAP: placement MTLHeap on the host (0x80), arg 0. */
+struct kosm_create_heap {
+   uint32_t hdr;
+   uint32_t id;
+   struct kosm_u64 size;
+   uint8_t storage_mode;      /* 0 Shared, 2 Private */
+   uint8_t pad[3];
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_heap) == 20, "create heap");
+
+/* KOSM_OP_CREATE_BUFFER: host MTLBuffer standalone or placed in KH_HEAP (0x81),
+ * arg 0. GPU address is returned in values[id]. */
+struct kosm_create_buffer {
+   uint32_t hdr;
+   uint32_t id;
+   uint32_t serial;
+   uint32_t heap_id;          /* 0 standalone private, else KH_HEAP id */
+   struct kosm_u64 offset;
+   struct kosm_u64 size;
+   uint32_t options;          /* MTLResourceOptions (untracked forced) */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_buffer) == 36, "create buffer");
+
+/* KOSM_OP_S_FENCE_UPDATE (0x47), KOSM_OP_S_FENCE_WAIT (0x48), arg 0 */
+struct kosm_s_fence {
+   uint32_t hdr;
+   uint32_t fence;            /* KH_FENCE id */
+   uint32_t stages;           /* MTLStages */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_fence) == 12, "s fence");
+
+/* KOSM_OP_S_THREADGROUP_MEMORY (0x74), arg = index (0..31) */
+struct kosm_s_tg_mem {
+   uint32_t hdr;
+   uint32_t length;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_tg_mem) == 8, "s tg mem");
+
+/* KOSM_OP_S_TEXTURE (0x82), arg = binding index (0..max_textures-1) */
+struct kosm_s_texture {
+   uint32_t hdr;
+   uint32_t table;            /* KH_ARG_TABLE id */
+   uint32_t texture;          /* KH_TEXTURE id */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_texture) == 12, "s texture");
+
+/* KOSM_OP_S_FILL_BUFFER (0x83), arg = byte value (0..255) */
+struct kosm_s_fill_buffer {
+   uint32_t hdr;
+   struct kosm_ref dst;       /* region or KOSM_REF_BUFFER_BIT | buffer id */
+   uint32_t length;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_fill_buffer) == 16, "s fill buffer");
+
+/* KOSM_OP_S_BLEND_COLOR (0x85), arg 0 */
+struct kosm_s_blend_color {
+   uint32_t hdr;
+   float r, g, b, a;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_blend_color) == 20, "s blend color");
+
+/* KOSM_OP_S_GENERATE_MIPMAPS (0x84): struct kosm_s_object (id = KH_TEXTURE), arg 0.
+ * KOSM_OP_S_DISPATCH_GROUPS (0x86): struct kosm_s_dispatch (grid = threadgroups), arg 0.
+ * KOSM_OP_S_FILL_MODE (0x87): 1-word header, arg = 0 Fill | 1 Lines. */
 
 #endif /* KOSM_RECORDS_H */

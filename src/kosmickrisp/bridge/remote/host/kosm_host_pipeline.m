@@ -475,12 +475,15 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
          d.rasterSampleCount = r.raster_samples ? r.raster_samples : 1;
          d.rasterizationEnabled = r.rasterization != 0;
          d.maxVertexAmplificationCount = r.max_amplification ? r.max_amplification : 1;
+         uint32_t pl_arg = kosm_hdr_arg(r.hdr);
          for (unsigned i = 0; i < KOSM_MAX_COLOR; i++) {
             if (!r.color_format[i])
                continue;
             MTL4RenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[i];
             c.pixelFormat = (MTLPixelFormat)r.color_format[i];
             const struct kosm_blend *b = &r.blend[i];
+            if (pl_arg & 1u)
+               c.writeMask = (MTLColorWriteMask)(b->pad & 0xfu);
             c.blendingState = b->enabled ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
             if (b->enabled) {
                c.sourceRGBBlendFactor = b->src_rgb;

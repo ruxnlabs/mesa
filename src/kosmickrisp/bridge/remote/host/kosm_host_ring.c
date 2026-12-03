@@ -409,6 +409,7 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
    c->regions_count = o->regions_count;
    c->kctx = kctx;
    pthread_mutex_init(&c->compl_lock, NULL);
+   pthread_mutex_init(&c->buf_lock, NULL);
    c->block = h->cfg.map(h->cfg.user, index, 0, o->kind, kosm_u64_get(o->gpa),
                          o->size);
    c->regions = calloc(c->regions_count, sizeof(*c->regions));
@@ -510,6 +511,7 @@ ctx_close(struct kosm_host *h, struct kh_ctx *c, bool answer)
                             c->pending_free_seq, memory_order_release);
    }
    mtl_release(c->residency);
+   pthread_mutex_destroy(&c->buf_lock);
    free(c->regions);
    if (h->cfg.unmap)
       h->cfg.unmap(h->cfg.user, c->index, 0, c->block, c->block_size);

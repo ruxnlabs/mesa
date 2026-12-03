@@ -362,3 +362,136 @@ kh_x_pool_drain(void **pool)
    [(NSAutoreleasePool *)*pool drain];
    *pool = NULL;
 }
+
+/* ------------------------------------------------------------------------
+ * Protocol 1.4 Metal helpers
+ * ------------------------------------------------------------------------ */
+
+void *
+kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTLHeapDescriptor *d = [[MTLHeapDescriptor new] autorelease];
+      d.type = MTLHeapTypePlacement;
+      d.storageMode = (MTLStorageMode)storage_mode;
+      d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+      d.size = size;
+      return [dev newHeapWithDescriptor:d];
+   }
+}
+
+void *
+kh_x_new_buffer(void *device, void *heap, uint64_t offset, uint64_t size,
+                uint32_t options)
+{
+   @autoreleasepool {
+      if (heap) {
+         id<MTLHeap> h = (id<MTLHeap>)heap;
+         MTLResourceOptions o = (h.resourceOptions & ~(MTLResourceOptions)MTLResourceHazardTrackingModeMask) |
+                                MTLResourceHazardTrackingModeUntracked |
+                                (options & MTLResourceCPUCacheModeWriteCombined);
+         return [h newBufferWithLength:size options:o offset:offset];
+      }
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTLResourceOptions o = MTLResourceStorageModePrivate |
+                             MTLResourceHazardTrackingModeUntracked |
+                             (options & MTLResourceCPUCacheModeWriteCombined);
+      return [dev newBufferWithLength:size options:o];
+   }
+}
+
+void *
+kh_x_texture_heap(void *heap, uint64_t offset,
+                  const struct kosm_create_texture *t)
+{
+   @autoreleasepool {
+      id<MTLHeap> h = (id<MTLHeap>)heap;
+      MTLTextureDescriptor *d = [[MTLTextureDescriptor new] autorelease];
+      d.textureType = (MTLTextureType)t->type;
+      d.pixelFormat = (MTLPixelFormat)t->pixel_format;
+      d.width = t->width;
+      d.height = t->height;
+      d.depth = t->depth;
+      d.arrayLength = t->layers;
+      d.mipmapLevelCount = t->levels;
+      d.sampleCount = t->samples;
+      d.usage = (MTLTextureUsage)t->usage;
+      d.allowGPUOptimizedContents = (t->flags & KOSM_TEXTURE_OPTIMIZED) != 0;
+      d.resourceOptions = h.resourceOptions;
+      d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+      return [h newTextureWithDescriptor:d offset:offset];
+   }
+}
+
+void *
+kh_x_arg_table(void *device, uint32_t max_buffers, uint32_t max_textures)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTL4ArgumentTableDescriptor *d = [[MTL4ArgumentTableDescriptor new] autorelease];
+      d.maxBufferBindCount = max_buffers;
+      if (max_textures)
+         d.maxTextureBindCount = max_textures;
+      return [dev newArgumentTableWithDescriptor:d error:NULL];
+   }
+}
+
+void
+kh_x_set_texture(void *table, void *texture, uint32_t binding)
+{
+   @autoreleasepool {
+      id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
+      id<MTLTexture> tex = (id<MTLTexture>)texture;
+      [t setTexture:tex.gpuResourceID atIndex:binding];
+   }
+}
+
+void
+kh_x_fill_buffer(void *encoder, void *buffer, uint64_t offset,
+                 uint32_t length, uint8_t value)
+{
+   @autoreleasepool {
+      [(id<MTL4ComputeCommandEncoder>)encoder
+         fillBuffer:(id<MTLBuffer>)buffer
+              range:NSMakeRange((NSUInteger)offset, (NSUInteger)length)
+              value:value];
+   }
+}
+
+void
+kh_x_generate_mipmaps(void *encoder, void *texture)
+{
+   @autoreleasepool {
+      [(id<MTL4ComputeCommandEncoder>)encoder
+         generateMipmapsForTexture:(id<MTLTexture>)texture];
+   }
+}
+
+void
+kh_x_blend_color(void *encoder, float r, float g, float b, float a)
+{
+   @autoreleasepool {
+      [(id<MTL4RenderCommandEncoder>)encoder setBlendColorRed:r green:g blue:b alpha:a];
+   }
+}
+
+void
+kh_x_dispatch_groups(void *encoder, uint32_t gx, uint32_t gy, uint32_t gz,
+                     uint32_t lx, uint32_t ly, uint32_t lz)
+{
+   @autoreleasepool {
+      [(id<MTL4ComputeCommandEncoder>)encoder
+         dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
+        threadsPerThreadgroup:MTLSizeMake(lx, ly, lz)];
+   }
+}
+
+void
+kh_x_fill_mode(void *encoder, uint32_t mode)
+{
+   @autoreleasepool {
+      [(id<MTL4RenderCommandEncoder>)encoder
+         setTriangleFillMode:(MTLTriangleFillMode)mode];
+   }
+}
