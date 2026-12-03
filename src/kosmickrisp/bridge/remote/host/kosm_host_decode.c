@@ -632,6 +632,15 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
                            !(t->flags & KOSM_TEXTURE_HEAP) &&
                            !(t->memory.region & KOSM_REF_BUFFER_BIT))
                              ? kh_region_get(c, t->memory.region) : NULL;
+   if (t->memory.region != KOSM_REGION_PRIVATE && !sr) {
+      /* KOSM_ERR_REGION: the ring thread drains the kernel ring once more
+       * and decodes the record again (a region announced after this pass's
+       * drain); a region freed before the record was read stays unknown
+       * (PROTOCOL.md 3: a free never overtakes a record) */
+      kh_why(c, "region %u not known", t->memory.region);
+      free(o);
+      return KOSM_ERR_REGION;
+   }
    if (sr && sr->surface) {
       if (t->memory.offset || t->linear_stride ||
           (t->flags & KOSM_TEXTURE_LINEAR)) {

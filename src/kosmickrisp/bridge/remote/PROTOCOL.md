@@ -21,7 +21,8 @@ protocol's working name.
 before any Metal call, a `CREATE_TEXTURE` Metal asserts on: a linear texture over guest memory that
 is not 2D, a cube of more than one slice, a 1D or 1D-array texture of more than one level, a depth or
 stencil format on a 1D, 3D or texel-buffer texture, a BC format on a 1D or texel-buffer texture
-(section 6).
+(section 6). A record that names a region the helper does not know gets `KOSM_ERR_REGION`
+(section 3); a surface texture may be smaller than its surface (section 7).
 
 **1.4** (additive, backward compatible with 1.3): host-side heaps, buffers, and stream additions
 for Direct3D executors (`winemetal`):
@@ -470,6 +471,8 @@ value slot is written only after its object exists).
   by mapping id and makes the texture on it (`newTextureWithDescriptor:iosurface:plane:`); the
   pixels land in the guest's pages, no copy (9 µs Mac CPU an image at 1920x1080). Dumb buffers
   and imported dma-bufs that are surfaces take the same way (`K_REGION_NEW` with `IMPORTED`).
+  The texture may be smaller than the surface (an imported surface can be wider than the image in
+  it: a 1x1 image lies in a 4x1 surface); it starts at the surface's first texel and keeps its pitch.
 - **Fence helper to guest.** `mtl_device_get_last_fence` asks the kernel for a `sync_file` of
   (context, queue, last `commit_no`); the kernel signals it from its interrupt handler when
   `completed[queue]` reaches it. Mesa's WSI puts it on the dma-buf as today, so KMS and KWin wait for

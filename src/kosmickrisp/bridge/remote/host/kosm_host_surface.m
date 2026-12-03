@@ -157,7 +157,13 @@ kosm_host_surface_texture(struct kosm_host_surface *surface, mtl_device *device,
    const uint32_t samples = rec->samples, levels = rec->levels;
    const uint32_t flags = rec->flags, usage = rec->usage;
 
-   if (offset || width != surface->width || height != surface->height || depth > 1 || layers > 1 ||
+   /* The texture may be smaller than the surface: the guest rounds a
+    * surface's rows to 16 bytes (a 1x1 image lies in a 4x1 surface), and
+    * Metal takes a texture of fewer texels over an IOSurface (probed on the
+    * M5, also under MTL_DEBUG_LAYER); texel (x, y) is at y x the IOSurface's
+    * pitch + x x 4 either way, as the guest's image layout says. */
+   if (offset || !width || !height || width > surface->width || height > surface->height ||
+       depth > 1 || layers > 1 ||
        samples > 1 || levels > 1 || type != MTLTextureType2D || (flags & KOSM_TEXTURE_LINEAR) ||
        !texture_format_fits(surface->format, pixel_format)) {
       say(why, why_room,
