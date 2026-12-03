@@ -136,7 +136,7 @@ kk_get_blit_queue(VkDevice device)
 static PFN_vkGetPhysicalDeviceFormatProperties kk_wsi_format_properties_next;
 
 /* What the window system may make a swapchain image of: a surface, which is
- * BGRA8 unorm alone. Wayland's lists every format the compositor takes that
+ * BGRA8, unorm or sRGB. Wayland's lists every format the compositor takes that
  * can be rendered to, and vkcube took the first, RGBA16F, which the bridge
  * cannot give the compositor. */
 static VKAPI_ATTR void VKAPI_CALL
