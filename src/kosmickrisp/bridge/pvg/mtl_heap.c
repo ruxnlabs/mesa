@@ -169,6 +169,7 @@ new_backing_heap(struct pvg_device *dev, uint64_t size)
       heap->id = 0;
       goto fail;
    }
+   pvg_device_mark_resource(dev, heap->id);
 
    heap->base.destroy = heap_destroy;
    simple_mtx_lock(&dev->lock);
@@ -549,6 +550,7 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
          pvg_device_free_id(dev, heap->id);
          goto fail_free;
       }
+      pvg_device_mark_resource(dev, heap->id);
       simple_mtx_lock(&dev->lock);
       util_dynarray_append(&dev->heaps, heap);
       simple_mtx_unlock(&dev->lock);
@@ -916,6 +918,7 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
       pvg_log("object %u of kind 11: %s\n", texture->id, strerror(-ret));
       goto fail;
    }
+   pvg_device_mark_resource(dev, texture->id);
    texture->heap = mtl_retain(h);
    texture->render_id = texture->id;
    texture->base.destroy = texture_destroy;
@@ -996,6 +999,7 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
       pvg_most(&dev->spared_most,
                p_atomic_add_return(&dev->spared_bytes, bytes));
    }
+   pvg_device_mark_resource(dev, texture->id);
    texture->heap = mtl_retain(h);
    texture->render_id = texture->id;
    texture->shader_usable =

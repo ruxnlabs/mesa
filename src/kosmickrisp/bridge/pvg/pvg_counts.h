@@ -28,6 +28,9 @@
     * their submit, declared again because they are written in the submit   \
     * or ever were, and left out. */                                         \
    X(use_ro_first) X(use_ro_written) X(use_skipped)                           \
+   /* Numbers let go before they were named (a descriptor set's, or a heap's\
+    * freed by another thread), left out of the submit's list. */            \
+   X(use_gone)                                                                \
    /* Render passes dropped as no-ops, merged into the one before, and why a \
     * pass did not merge (the first check that failed). */                   \
    X(pass_noop) X(pass_merged)                                                \

@@ -243,6 +243,12 @@ encoder_add_id_to(struct pvg_encoder *e, struct util_dynarray *arr,
 {
    if (id == 0 || e->use_all)
       return;
+   /* A descriptor set's number whose image or buffer is gone: Vulkan lets
+    * the set hold it while no shader reads it. */
+   if (!pvg_device_is_resource(e->cmd->dev, id)) {
+      pvg_count(e->cmd->dev, PVG_COUNT_use_gone, 1);
+      return;
+   }
    if (*bits_ptr == NULL) {
       uint32_t *cur = arr->data;
       uint32_t n = util_dynarray_num_elements(arr, uint32_t);

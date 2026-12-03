@@ -134,8 +134,21 @@ pvg_device_free_id(struct pvg_device *dev, uint32_t id)
    simple_mtx_lock(&dev->lock);
    if (dev->ids[id / 32] & (1u << (id % 32)))
       dev->ids_in_use--;
+   /* Before the generation moves on: whoever read the new generation finds
+    * the number no resource's (pvg_command_buffer_use_batch). */
+   dev->resource_ids[id / 32] &= ~(1u << (id % 32));
    p_atomic_inc(&dev->id_gen[id]);
    dev->ids[id / 32] &= ~(1u << (id % 32));
+   simple_mtx_unlock(&dev->lock);
+}
+
+void
+pvg_device_mark_resource(struct pvg_device *dev, uint32_t id)
+{
+   if (id == 0 || id >= dev->max_objects)
+      return;
+   simple_mtx_lock(&dev->lock);
+   dev->resource_ids[id / 32] |= 1u << (id % 32);
    simple_mtx_unlock(&dev->lock);
 }
 
@@ -567,6 +580,7 @@ device_destroy(struct pvg_object *object)
    free(dev->commit_seen);
    free(dev->commit_list);
    free(dev->ids);
+   free(dev->resource_ids);
    free(dev->id_gen);
 #ifndef _WIN32
    if (dev->last_fence >= 0)
@@ -653,11 +667,14 @@ mtl_device_create(void)
       goto fail;
 
    dev->ids = calloc(DIV_ROUND_UP(dev->max_objects, 32), sizeof(uint32_t));
+   dev->resource_ids =
+      calloc(DIV_ROUND_UP(dev->max_objects, 32), sizeof(uint32_t));
    dev->id_gen = calloc(dev->max_objects, sizeof(uint32_t));
    dev->commit_list = malloc(sizeof(*dev->commit_list) * MAX2(dev->max_resources, 1));
    dev->commit_seen = malloc(DIV_ROUND_UP(dev->max_objects, 32) * sizeof(uint32_t));
    dev->commit_written_seen = malloc(DIV_ROUND_UP(dev->max_objects, 32) * sizeof(uint32_t));
-   if (dev->ids == NULL || dev->id_gen == NULL || dev->commit_list == NULL ||
+   if (dev->ids == NULL || dev->resource_ids == NULL || dev->id_gen == NULL ||
+       dev->commit_list == NULL ||
        dev->commit_seen == NULL || dev->commit_written_seen == NULL)
       goto fail;
    pvg_stats_device_init(dev);

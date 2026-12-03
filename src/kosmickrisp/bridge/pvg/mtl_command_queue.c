@@ -331,10 +331,18 @@ pvg_command_buffer_use(struct pvg_command_buffer *cmd, uint32_t id,
    struct pvg_device *dev = cmd->dev;
    if (id >= dev->max_objects)
       return;
+   /* As pvg_command_buffer_use_batch: a compute segment names every heap
+    * from a list taken under the device's lock, and another thread may let
+    * one go before this. */
+   uint32_t gen = p_atomic_read(&dev->id_gen[id]);
+   if (!pvg_device_is_resource(dev, id)) {
+      pvg_count(dev, PVG_COUNT_use_gone, 1);
+      return;
+   }
    util_dynarray_append(&cmd->uses, ((struct pvg_use){
                                        .id = id,
                                        .flags = written ? PVG_RESOURCE_WRITTEN : 0,
-                                       .gen = p_atomic_read(&dev->id_gen[id]),
+                                       .gen = gen,
                                     }));
 }
 
@@ -358,10 +366,20 @@ pvg_command_buffer_use_batch(struct pvg_command_buffer *cmd,
       uint32_t id = ids[i];
       if (id == 0 || id >= max_obj)
          continue;
+      /* The generation first: a number let go after this reads as no
+       * resource here, or as another generation when the list is made. A
+       * number let go before, which a descriptor set may still hold or a
+       * render segment took from the device's heaps a moment ago, is left
+       * out: the kernel would refuse the whole submit for it. */
+      uint32_t gen = p_atomic_read(&dev->id_gen[id]);
+      if (!pvg_device_is_resource(dev, id)) {
+         pvg_count(dev, PVG_COUNT_use_gone, 1);
+         continue;
+      }
       dst[out++] = (struct pvg_use){
          .id = id,
          .flags = flags,
-         .gen = p_atomic_read(&dev->id_gen[id]),
+         .gen = gen,
       };
    }
    cmd->uses.size = (old_n + out) * sizeof(struct pvg_use);
