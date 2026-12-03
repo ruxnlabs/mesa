@@ -7,6 +7,9 @@
 
 #include "kk_physical_device.h"
 
+#if KK_AIR
+#include "kk_air.h"
+#endif
 #include "kk_debug.h"
 #include "kk_entrypoints.h"
 #include "kk_image.h"
@@ -1041,6 +1044,13 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    _mesa_blake3_update(&blake3_ctx,
                        &instance->drirc.misc.position_always_invariant,
                        sizeof(instance->drirc.misc.position_always_invariant));
+
+#if KK_AIR
+   /* KK_AIR_CONSTANTS=0 writes other code for the same shader, and has to
+    * get it from a cache that was filled without the switch too. */
+   const uint8_t air_constants = kk_air_constants_as_array();
+   _mesa_blake3_update(&blake3_ctx, &air_constants, sizeof(air_constants));
+#endif
 
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
