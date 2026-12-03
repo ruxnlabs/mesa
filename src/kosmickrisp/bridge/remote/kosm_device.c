@@ -781,6 +781,8 @@ mtl_device_create(void)
    dev->caps = &dev->k.page->caps;
    dev->v13 = (dev->k.page->version >> 16) == KOSM_VERSION_MAJOR &&
               (dev->k.page->version & 0xffff) >= 3;
+   dev->v14 = (dev->k.page->version >> 16) == KOSM_VERSION_MAJOR &&
+              (dev->k.page->version & 0xffff) >= 4;
    if (!kosm_first_caps)
       kosm_first_caps = dev->caps;
    pthread_mutex_init(&dev->ring_lock, NULL);
@@ -914,6 +916,12 @@ mtl_device_has_pageless_heaps(mtl_device *dev)
    /* Optimal textures are the helper's alone: the private memory type is
     * always on (PROTOCOL.md 6). */
    return true;
+}
+
+bool
+mtl_device_has_private_buffers(mtl_device *dev)
+{
+   return ((struct kosm_device *)dev)->v14;
 }
 
 uint64_t

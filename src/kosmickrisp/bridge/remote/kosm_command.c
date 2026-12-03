@@ -541,12 +541,18 @@ mtl_new_compute_command_encoder(mtl_command_buffer *cmd_buffer)
 }
 
 static struct kosm_ref
-buffer_ref(struct kosm_buffer *b, uint64_t offset, bool *ok)
+buffer_ref(struct kosm_cmdbuf *cb, struct kosm_buffer *b, uint64_t offset,
+           bool *ok)
 {
    if (!b->heap->region) {
-      kosm_unsupported("a copy from or to private memory");
-      *ok = false;
-      return (struct kosm_ref){0, 0};
+      if (!kosm_heap_ensure_private_buffer(b->heap)) {
+         kosm_unsupported("a copy from or to private memory");
+         *ok = false;
+         return (struct kosm_ref){0, 0};
+      }
+      s_names(cb, &b->heap->priv_buf);
+      return (struct kosm_ref){KOSM_REF_BUFFER_BIT | b->heap->priv_buf.id,
+                             (uint32_t)(b->offset + offset)};
    }
    return (struct kosm_ref){b->heap->region->id, (uint32_t)(b->offset + offset)};
 }
@@ -564,8 +570,8 @@ mtl_copy_from_buffer_to_buffer(mtl_compute_encoder *encoder,
       struct kosm_s_copy_buffer *r = (void *)s_reserve(cb, sizeof(*r));
       r->hdr = KOSM_HDR(KOSM_OP_S_COPY_BUFFER,
                        KOSM_WORDS(struct kosm_s_copy_buffer), 0);
-      r->src = buffer_ref(src_buf, src_offset + done, &ok);
-      r->dst = buffer_ref(dst_buf, dst_offset + done, &ok);
+      r->src = buffer_ref(cb, src_buf, src_offset + done, &ok);
+      r->dst = buffer_ref(cb, dst_buf, dst_offset + done, &ok);
       r->size = (uint32_t)part;
       if (!ok)
          cb->failed = true;
@@ -588,7 +594,7 @@ s_copy_buffer_texture(struct kosm_cmdbuf *cb, uint32_t op,
    struct kosm_s_copy_buffer_texture *r = (void *)s_reserve(cb, sizeof(*r));
    r->hdr = KOSM_HDR(op, KOSM_WORDS(struct kosm_s_copy_buffer_texture),
                     data->options & 3);
-   r->buffer = buffer_ref(data->buffer, data->buffer_offset_B, &ok);
+   r->buffer = buffer_ref(cb, data->buffer, data->buffer_offset_B, &ok);
    r->stride = (uint32_t)data->buffer_stride_B;
    r->image_2d_bytes = (uint32_t)data->buffer_2d_image_size_B;
    r->texture = t->h.id;

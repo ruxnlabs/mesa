@@ -475,6 +475,12 @@ mtl_device_has_pageless_heaps(mtl_device *device)
    return dev->texture_pages_on;
 }
 
+bool
+mtl_device_has_private_buffers(mtl_device *device)
+{
+   return false;
+}
+
 uint64_t
 mtl_device_pageless_allocated_size(mtl_device *device)
 {

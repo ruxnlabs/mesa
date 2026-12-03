@@ -376,3 +376,9 @@ mtl_new_command_buffer(mtl_device *device)
       return [dev newCommandBuffer];
    }
 }
+
+bool
+mtl_device_has_private_buffers(mtl_device *device)
+{
+   return false;
+}
