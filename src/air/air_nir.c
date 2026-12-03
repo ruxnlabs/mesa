@@ -641,6 +641,69 @@ type_size_vec4(const struct glsl_type *type, bool bindless)
    return glsl_count_attribute_slots(type, false);
 }
 
+/*
+ * GLSL's packing of floats as normalized integers, packUnorm4x8 and its kin,
+ * both ways, made of shifts, masks and conversions, as NIR's algebraic rules
+ * make them for a driver that sets lower_pack_unorm_4x8 and its kin. It is
+ * done here and not by those options, as a driver's options are its own:
+ * KosmicKrisp's are nir_to_msl's, whose Metal source has these functions,
+ * and the translator writes none of them. ANGLE's shaders use them.
+ */
+static bool
+lower_norm_packing(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   unsigned bits;
+   bool is_signed, pack;
+   switch (alu->op) {
+   case nir_op_pack_unorm_4x8: pack = true, is_signed = false, bits = 8; break;
+   case nir_op_pack_snorm_4x8: pack = true, is_signed = true, bits = 8; break;
+   case nir_op_pack_unorm_2x16: pack = true, is_signed = false, bits = 16; break;
+   case nir_op_pack_snorm_2x16: pack = true, is_signed = true, bits = 16; break;
+   case nir_op_unpack_unorm_4x8: pack = false, is_signed = false, bits = 8; break;
+   case nir_op_unpack_snorm_4x8: pack = false, is_signed = true, bits = 8; break;
+   case nir_op_unpack_unorm_2x16: pack = false, is_signed = false, bits = 16; break;
+   case nir_op_unpack_snorm_2x16: pack = false, is_signed = true, bits = 16; break;
+   default:
+      return false;
+   }
+   const unsigned n = 32 / bits;
+   const uint32_t mask = (1u << bits) - 1;
+   /* 255, 127, 65535 or 32767 */
+   const float scale = (float)((1u << (bits - is_signed)) - 1);
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *result;
+   if (pack) {
+      nir_def *v = is_signed ? nir_fmin(b, nir_fmax(b, src, nir_imm_float(b, -1.0f)),
+                                        nir_imm_float(b, 1.0f))
+                             : nir_fsat(b, src);
+      v = nir_fround_even(b, nir_fmul_imm(b, v, scale));
+      v = is_signed ? nir_f2i32(b, v) : nir_f2u32(b, v);
+      result = nir_imm_int(b, 0);
+      for (unsigned i = 0; i < n; i++) {
+         nir_def *c = nir_iand_imm(b, nir_channel(b, v, i), mask);
+         result = nir_ior(b, result, nir_ishl_imm(b, c, i * bits));
+      }
+   } else {
+      nir_def *c[4];
+      for (unsigned i = 0; i < n; i++) {
+         c[i] = is_signed
+                   ? nir_ishr_imm(b, nir_ishl_imm(b, src, 32 - bits * (i + 1)),
+                                  32 - bits)
+                   : nir_iand_imm(b, nir_ushr_imm(b, src, i * bits), mask);
+      }
+      nir_def *v = nir_vec(b, c, n);
+      v = is_signed ? nir_i2f32(b, v) : nir_u2f32(b, v);
+      result = nir_fdiv(b, v, nir_imm_float(b, scale));
+      if (is_signed)
+         result = nir_fmin(b, nir_fmax(b, result, nir_imm_float(b, -1.0f)),
+                           nir_imm_float(b, 1.0f));
+   }
+   nir_def_replace(&alu->def, result);
+   return true;
+}
+
 static void
 optimize(nir_shader *nir)
 {
@@ -662,6 +725,8 @@ optimize(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_if, 0);
       NIR_PASS(progress, nir, nir_opt_loop);
       NIR_PASS(progress, nir, nir_lower_pack);
+      NIR_PASS(progress, nir, nir_shader_alu_pass, lower_norm_packing,
+               nir_metadata_control_flow, NULL);
    } while (progress);
 }
 
