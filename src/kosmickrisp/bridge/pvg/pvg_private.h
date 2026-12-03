@@ -173,6 +173,22 @@ struct pvg_device {
    struct util_dynarray heap_chunks; /* struct pvg_heap_chunk * */
    simple_mtx_t heap_pool_lock;
 
+   /* KK_PVG_TEXTURE_PAGES=1: heaps without pages (mtl_new_heap_pageless),
+    * for textures only, each of which lies over `zeroes`. Off unless set,
+    * and never on Windows. */
+   bool texture_pages_on;
+   /* The buffer object of zeroes the next texture of a heap without pages
+    * lies over, or NULL: as large as the largest such texture so far. A
+    * larger one takes its place when a larger texture comes; a texture keeps
+    * the one it was made over. Under heap_pool_lock. */
+   struct pvg_heap *zeroes;
+   /* Bytes of heaps without pages, of the textures in them (what they would
+    * have lain over in guest pages), and of the zeroes, with the most of the
+    * first two at once. Atomic. */
+   uint64_t pageless_bytes, pageless_most;
+   uint64_t spared_bytes, spared_most;
+   uint64_t zero_bytes;
+
    /* Recycled command-buffer BO chunks (mtl_command_queue.c). */
    struct util_dynarray free_cmd_chunks;
    simple_mtx_t cmd_chunk_lock;
@@ -280,6 +296,13 @@ struct pvg_heap {
     * address. A texture over it is an object of kind 11. */
    bool surface;
    uint32_t width, height, pitch;
+   /* A heap without pages (mtl_new_heap_pageless): a size and nothing else,
+    * no buffer object, no number, no address, no mapping. Only textures of
+    * kind 2 are made in it, whose content is the host's. */
+   bool pageless;
+   /* The buffer object of zeroes such textures lie over (`zeroes` of the
+    * device): no number, and nothing here writes it. */
+   bool zeroes;
 };
 
 struct pvg_buffer {
@@ -293,6 +316,10 @@ struct pvg_texture {
    struct pvg_device *dev;
    struct pvg_heap *heap; /* NULL for a texture that is another's */
    struct pvg_texture *parent;
+   /* In a heap without pages: the zeroes the object of kind 2 lies over,
+    * kept, and the bytes it would have lain over in the heap. */
+   struct pvg_heap *zeroes;
+   uint64_t spared;
    uint32_t id;
    /* What a pass or a blit names: the texture's own number, or for a view
     * that is its texture whole, the texture's. Rendering into a view of

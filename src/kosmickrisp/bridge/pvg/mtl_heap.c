@@ -102,6 +102,20 @@ heap_destroy(struct pvg_object *object)
       return;
    }
 
+   if (heap->pageless) {
+      p_atomic_add(&dev->pageless_bytes, -(int64_t)heap->size);
+      return;
+   }
+
+   if (heap->zeroes) {
+      /* The kernel keeps the pages until the last texture over them is
+       * destroyed. */
+      p_atomic_add(&dev->zero_bytes, -(int64_t)heap->size);
+      pvg_platform_bo_destroy(dev->plat, heap->handle, heap->cpu, heap->size,
+                              false);
+      return;
+   }
+
    if (heap->surface) {
       pvg_platform_bo_destroy(dev->plat, heap->handle, heap->cpu, heap->size,
                               true);
@@ -383,10 +397,101 @@ heap_with_handle(struct pvg_device *dev, uint32_t handle)
    return found;
 }
 
+static void
+pvg_most(uint64_t *most, uint64_t now)
+{
+   uint64_t was = p_atomic_read(most);
+   while (now > was) {
+      uint64_t seen = p_atomic_cmpxchg(most, was, now);
+      if (seen == was)
+         break;
+      was = seen;
+   }
+}
+
+/*
+ * A heap without pages, KK_PVG_TEXTURE_PAGES=1. A texture of kind 2 names
+ * guest memory, which the host loads it from at its first use and never
+ * reads again: from then on its content is the host's, written by blits and
+ * passes and read by them, and the guest's pages under it are zeroes that
+ * the kernel driver holds from the buffer object's making to its end. A
+ * game's textures were held twice so, by the host and as pinned guest pages,
+ * and the guest swapped.
+ *
+ * Such a heap is a size and nothing else. Every texture made in it lies
+ * over the same buffer object of zeroes (zeroes_for), from its start,
+ * whatever its offset in the heap: many textures over the same guest pages
+ * each keep their own content, and nothing writes the pages. Nothing but a
+ * texture of kind 2 is made in it: no buffer with an address, no texture
+ * over a buffer, no dma-buf.
+ */
 mtl_heap *
 mtl_new_heap_pageless(mtl_device *device, uint64_t size)
 {
-   return NULL;
+   struct pvg_device *dev = device;
+   if (!dev->texture_pages_on)
+      return NULL;
+   struct pvg_heap *heap = pvg_object_new(sizeof(*heap), PVG_TYPE_HEAP, NULL);
+   if (heap == NULL)
+      return NULL;
+   heap->dev = dev;
+   heap->size = align64(MAX2(size, 1), PVG_WIRE_PAGE);
+   heap->pageless = true;
+   heap->base.destroy = heap_destroy;
+   pvg_most(&dev->pageless_most,
+            p_atomic_add_return(&dev->pageless_bytes, heap->size));
+   pvg_log("heap without pages: %llu bytes\n", (unsigned long long)heap->size);
+   return heap;
+}
+
+/* The least the zeroes are, and they double from there: the buffer objects
+ * of zeroes a device holds at once stay under twice its largest texture,
+ * plus this. */
+#define PVG_ZEROES_LEAST (1ull << 20)
+
+/*
+ * The buffer object of zeroes a texture of `bytes` in a heap without pages
+ * lies over, kept for the caller: the device's, or a larger one that takes
+ * its place. It has no object of kind 1, and nothing in this process writes
+ * its pages.
+ */
+static struct pvg_heap *
+zeroes_for(struct pvg_device *dev, uint64_t bytes)
+{
+   struct pvg_heap *zeroes, *old = NULL;
+
+   simple_mtx_lock(&dev->heap_pool_lock);
+   zeroes = dev->zeroes;
+   if (zeroes == NULL || zeroes->size < bytes) {
+      zeroes = pvg_object_new(sizeof(*zeroes), PVG_TYPE_HEAP, NULL);
+      uint64_t size = MAX2(util_next_power_of_two64(bytes), PVG_ZEROES_LEAST);
+      struct pvg_bo_info bo = {0};
+      int ret = zeroes ? pvg_platform_bo_create(dev->plat, size, &bo) : -ENOMEM;
+      if (ret) {
+         simple_mtx_unlock(&dev->heap_pool_lock);
+         pvg_log("zeroes of %llu bytes: %s\n", (unsigned long long)size,
+                 strerror(-ret));
+         free(zeroes);
+         return NULL;
+      }
+      zeroes->dev = dev;
+      zeroes->handle = bo.handle;
+      zeroes->size = bo.size;
+      zeroes->cpu = bo.cpu;
+      zeroes->zeroes = true;
+      zeroes->base.destroy = heap_destroy;
+      p_atomic_add(&dev->zero_bytes, zeroes->size);
+      pvg_log("zeroes for textures without pages: %llu bytes, handle %u\n",
+              (unsigned long long)zeroes->size, zeroes->handle);
+      old = dev->zeroes;
+      dev->zeroes = zeroes;
+   }
+   mtl_retain(zeroes);
+   simple_mtx_unlock(&dev->heap_pool_lock);
+   /* Outside the lock: its textures keep it as long as they are. */
+   if (old)
+      mtl_release(old);
+   return zeroes;
 }
 
 mtl_heap *
@@ -466,6 +571,10 @@ int
 mtl_heap_export_dma_buf(mtl_heap *heap)
 {
    struct pvg_heap *h = heap;
+   if (h->pageless) {
+      pvg_warn_once("a dma-buf of memory without pages is not given");
+      return -1;
+   }
    int fd = pvg_platform_prime_export(h->dev->plat, h->handle);
    if (fd < 0) {
       pvg_log("a dma-buf of handle %u: %s\n", h->handle, strerror(-fd));
@@ -477,8 +586,8 @@ mtl_heap_export_dma_buf(mtl_heap *heap)
 uint64_t
 pvg_heap_gpu(struct pvg_heap *heap)
 {
-   /* A surface does not lie in the task. */
-   if (heap->surface)
+   /* A surface does not lie in the task, nor does a heap without pages. */
+   if (heap->surface || heap->pageless)
       return 0;
    uint64_t gpu = p_atomic_read(&heap->gpu);
    if (gpu == 0) {
@@ -541,6 +650,9 @@ void *
 mtl_get_contents(mtl_buffer *buffer)
 {
    struct pvg_buffer *b = buffer;
+   /* Memory without pages has no contents a program can reach. */
+   if (b->heap->cpu == NULL)
+      return NULL;
    return (uint8_t *)b->heap->cpu + b->offset;
 }
 
@@ -733,6 +845,10 @@ texture_destroy(struct pvg_object *object)
    pvg_device_destroy_object(texture->dev, texture->id);
    if (texture->stencil)
       mtl_release(texture->stencil);
+   if (texture->zeroes) {
+      p_atomic_add(&texture->dev->spared_bytes, -(int64_t)texture->spared);
+      mtl_release(texture->zeroes);
+   }
    mtl_release(texture->heap);
 }
 
@@ -832,15 +948,27 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
    uint64_t bytes = align64(MAX2(raw_bytes, 1), PVG_WIRE_PAGE);
    if (offset % PVG_WIRE_PAGE || offset + bytes > h->size)
       return NULL;
+   /* In a heap without pages: over the zeroes, from their start. */
+   struct pvg_heap *zeroes = NULL;
+   if (h->pageless) {
+      zeroes = zeroes_for(dev, bytes);
+      if (zeroes == NULL)
+         return NULL;
+   }
 
    struct pvg_texture *texture =
       pvg_object_new(sizeof(*texture), PVG_TYPE_TEXTURE, NULL);
-   if (texture == NULL)
+   if (texture == NULL) {
+      if (zeroes)
+         mtl_release(zeroes);
       return NULL;
+   }
    texture->dev = dev;
    texture->desc = desc;
    texture->id = pvg_device_new_id(dev);
    if (texture->id == 0) {
+      if (zeroes)
+         mtl_release(zeroes);
       free(texture);
       return NULL;
    }
@@ -853,12 +981,20 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
    if (length <= PVG_WIRE_HEAD_TEXTURE)
       goto fail;
    int ret = pvg_platform_object_create(
-      dev->plat, texture->id, PVG_OBJECT_TEXTURE, h->handle, 0,
-      h->parent_offset + offset, bytes, description + PVG_WIRE_HEAD_TEXTURE,
+      dev->plat, texture->id, PVG_OBJECT_TEXTURE,
+      zeroes ? zeroes->handle : h->handle, 0,
+      zeroes ? 0 : h->parent_offset + offset, bytes,
+      description + PVG_WIRE_HEAD_TEXTURE,
       (uint32_t)(length - PVG_WIRE_HEAD_TEXTURE));
    if (ret) {
       pvg_log("object %u of kind 2: %s\n", texture->id, strerror(-ret));
       goto fail;
+   }
+   if (zeroes) {
+      texture->zeroes = zeroes;
+      texture->spared = bytes;
+      pvg_most(&dev->spared_most,
+               p_atomic_add_return(&dev->spared_bytes, bytes));
    }
    texture->heap = mtl_retain(h);
    texture->render_id = texture->id;
@@ -877,6 +1013,8 @@ new_texture(struct pvg_heap *h, const struct pvg_wire_texture *wire_desc,
 
 fail:
    pvg_device_free_id(dev, texture->id);
+   if (zeroes)
+      mtl_release(zeroes);
    free(texture);
    return NULL;
 }
@@ -1279,6 +1417,8 @@ mtl_new_texture_view_with(mtl_texture *texture,
    view->base.destroy = texture_destroy;
    view->parent = mtl_retain(base);
    view->heap = NULL;
+   view->zeroes = NULL;
+   view->spared = 0;
    view->render_id = whole ? base->id : 0;
 
    /* A 2D or 2D array view of a 3D texture (2D_ARRAY_COMPATIBLE) is only an

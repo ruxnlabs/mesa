@@ -466,17 +466,20 @@ mtl_device_get_drm_fd(mtl_device *device)
    return dev ? pvg_platform_get_drm_fd(dev->plat) : -1;
 }
 
-/* No heaps without pages on PVG's wire: every heap is a buffer object. */
+/* Heaps without pages (mtl_heap.c, mtl_new_heap_pageless), with
+ * KK_PVG_TEXTURE_PAGES=1 on Linux. */
 bool
 mtl_device_has_pageless_heaps(mtl_device *device)
 {
-   return false;
+   struct pvg_device *dev = device;
+   return dev->texture_pages_on;
 }
 
 uint64_t
 mtl_device_pageless_allocated_size(mtl_device *device)
 {
-   return 0;
+   struct pvg_device *dev = device;
+   return p_atomic_read(&dev->pageless_bytes);
 }
 
 /* Device creation */
@@ -495,6 +498,14 @@ say_stats(struct pvg_device *dev)
            dev->max_resources, dev->most.submits, dev->most.refused,
            dev->most.segments, dev->most.chunks,
            (unsigned long long)dev->most.segment_bytes);
+   if (dev->texture_pages_on)
+      fprintf(stderr,
+              "kk-pvg: stats: memory without pages: most %llu bytes of it at "
+              "once, most %llu bytes of textures in it spared guest pages, "
+              "%llu bytes of zeroes at the end\n",
+              (unsigned long long)p_atomic_read(&dev->pageless_most),
+              (unsigned long long)p_atomic_read(&dev->spared_most),
+              (unsigned long long)p_atomic_read(&dev->zero_bytes));
 }
 
 static void
@@ -531,6 +542,7 @@ device_destroy(struct pvg_object *object)
       keep_for_stats(dev, false);
    }
    mtl_release(dev->scratch);
+   mtl_release(dev->zeroes);
    pvg_cmd_chunk_destroy_pool(dev);
    pvg_heap_destroy_pools(dev);
    pvg_compiler_destroy_pools(dev);
@@ -617,6 +629,11 @@ mtl_device_create(void)
    /* Version 3 takes a sync_file going in; KK_PVG_FENCE_IN=0 keeps the
     * wait on the CPU before the submit. */
    const char *fence_in = getenv("KK_PVG_FENCE_IN");
+#ifndef _WIN32
+   /* KK_PVG_TEXTURE_PAGES=1: memory without pages for textures. */
+   const char *texture_pages = getenv("KK_PVG_TEXTURE_PAGES");
+   dev->texture_pages_on = texture_pages && strcmp(texture_pages, "1") == 0;
+#endif
    dev->fence_in_ok = dev->queued && dev->uapi_version >= 3 &&
                       !(fence_in && strcmp(fence_in, "0") == 0);
    pvg_log("interface %u, %u objects, %u resources, %u buffers a submit, "
