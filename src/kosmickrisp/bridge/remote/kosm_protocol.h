@@ -67,7 +67,7 @@
 /* "KKR1" in ASCII, from the protocol's working name; the wire keeps it. */
 #define KOSM_MAGIC         0x31524b4bu
 #define KOSM_VERSION_MAJOR 1u
-#define KOSM_VERSION_MINOR 3u
+#define KOSM_VERSION_MINOR 4u
 #define KOSM_VERSION       ((KOSM_VERSION_MAJOR << 16) | KOSM_VERSION_MINOR)
 
 #define KOSM_HOST_PAGE     16384u /* regions and blocks are aligned to it */
@@ -96,8 +96,9 @@
 /* Region ids: chosen by the guest kernel, per context, 1..regions_count-1.
  * KOSM_REGION_PRIVATE stands for memory the helper owns alone (optimal
  * textures: no guest pages, no offset). */
-#define KOSM_REGION_NONE   0u
+#define KOSM_REGION_NONE    0u
 #define KOSM_REGION_PRIVATE 0xffffffffu
+#define KOSM_REF_BUFFER_BIT (1u << 31) /* kosm_ref.region names a KH_BUFFER id (1.4) */
 
 /* ------------------------------------------------------------------------
  * Scalars in records
@@ -263,7 +264,16 @@ enum kosm_op {
    KOSM_OP_S_THREADGROUP_MEMORY = 0x74,
    KOSM_OP_S_COMPUTE_TIMESTAMP = 0x79,
 
-   /* 0x80..0xbf API additions, 0xc0..0xfe reserved (1.2) */
+   /* 0x80..0xbf API additions, 0xc0..0xfe reserved (1.2); 1.4 adds 0x80..0x87 */
+   KOSM_OP_CREATE_HEAP = 0x80,
+   KOSM_OP_CREATE_BUFFER = 0x81,
+   KOSM_OP_S_TEXTURE = 0x82,
+   KOSM_OP_S_FILL_BUFFER = 0x83,
+   KOSM_OP_S_GENERATE_MIPMAPS = 0x84,
+   KOSM_OP_S_BLEND_COLOR = 0x85,
+   KOSM_OP_S_DISPATCH_GROUPS = 0x86,
+   KOSM_OP_S_FILL_MODE = 0x87,
+
    KOSM_OP_EXTENDED = 0xff,
 };
 

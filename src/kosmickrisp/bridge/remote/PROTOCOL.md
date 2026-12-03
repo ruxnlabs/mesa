@@ -8,7 +8,7 @@ shares with the Mac's helper process: command streams and a ring in guest RAM, p
 helper (`libkosm_host`, built from `bridge/remote/host/` and this tree's own `bridge/*.m`) replays
 them on Metal 4. Apple's ParavirtualizedGraphics stays for the desktop and the display only.
 
-Version 1.3 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
+Version 1.4 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
 kernel-ring records, and includes `kosm_records.h` (context-ring and stream records) outside kernel
 builds; this file holds the rules.
 A change to a final record layout is a major version step; a new record, or a planned record made
@@ -16,6 +16,26 @@ final, a minor one. The code prefix is `kosm`; the magic `KOSM_MAGIC` still spel
 protocol's working name.
 
 ## Version history
+
+**1.4** (additive, backward compatible with 1.3): host-side heaps, buffers, and stream additions
+for Direct3D executors (`winemetal`):
+- `KOSM_OP_CREATE_HEAP` (0x80): creates a placement `MTLHeap` (`storage_mode` 0 Shared or 2 Private).
+- `KOSM_OP_CREATE_BUFFER` (0x81): creates a standalone or heap-placed `MTLBuffer`, returning its
+  `gpuAddress` in `values[id]`.
+- `KOSM_TEXTURE_HEAP` (`1u << 2`) on `KOSM_OP_CREATE_TEXTURE`: places a texture in `KH_HEAP` at
+  `memory.region = heap_id`, `memory.offset = offset`.
+- `KOSM_REF_BUFFER_BIT` (`1u << 31`) on `kosm_ref.region`: allows `kosm_ref` to name a `KH_BUFFER`
+  object id in `CREATE_TEXTURE` (linear / texel-buffer), `S_RENDER_BEGIN` (visibility),
+  `S_VISIBILITY_MODE`, `S_COPY_BUFFER`, `S_COPY_BUFFER_TEXTURE`, `S_COPY_TEXTURE_BUFFER`, and
+  `S_FILL_BUFFER`. Indirect argument addresses (`addr_check`) also accept `KH_BUFFER` ranges.
+- `KOSM_OP_CREATE_ARGUMENT_TABLE`: `arg` (`0..128`) specifies `maxTextureBindCount` (`0` preserves
+  1.3 behavior).
+- `KOSM_OP_CREATE_RENDER_PIPELINE`: `arg == 1` enables `blend[i].pad` as `MTLColorWriteMask`
+  (`0..0xf`; `arg == 0` preserves 1.3 `MTLColorWriteMaskAll`).
+- New/final stream ops: `KOSM_OP_S_FENCE_UPDATE` (0x47), `KOSM_OP_S_FENCE_WAIT` (0x48),
+  `KOSM_OP_S_THREADGROUP_MEMORY` (0x74), `KOSM_OP_S_TEXTURE` (0x82), `KOSM_OP_S_FILL_BUFFER` (0x83),
+  `KOSM_OP_S_GENERATE_MIPMAPS` (0x84), `KOSM_OP_S_BLEND_COLOR` (0x85),
+  `KOSM_OP_S_DISPATCH_GROUPS` (0x86), `KOSM_OP_S_FILL_MODE` (0x87).
 
 **1.3**, later additions (no record layout change). The helper takes `CREATE_TEXTURE` type 9
 (texture buffer: linear over a region, height/depth/layers/levels/samples 1, `memory.offset % 16 ==

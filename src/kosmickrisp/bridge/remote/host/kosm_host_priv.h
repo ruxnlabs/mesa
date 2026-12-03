@@ -42,6 +42,8 @@ enum kh_kind {
    KH_FENCE,
    KH_EVENT,
    KH_SHARED_EVENT,
+   KH_HEAP,
+   KH_BUFFER,
 };
 
 /* One object; immutable once published in the table (atomic pointer), freed
@@ -63,6 +65,9 @@ struct kh_obj {
    uint32_t plane_base;
    /* argument tables */
    uint32_t max_buffers;
+   uint32_t max_textures;
+   /* heaps and buffers */
+   uint64_t gpu, size;
    /* shared events */
    uint32_t slot;
    void *listener_ctx;
@@ -143,6 +148,12 @@ struct kh_queue {
    uint64_t done_start[KH_WINDOW], done_end[KH_WINDOW];
 };
 
+struct kh_buf_range {
+   uint64_t gpu;
+   uint64_t size;
+   uint32_t id;
+};
+
 struct kh_ctx {
    struct kosm_host *host;
    uint32_t index;
@@ -175,6 +186,9 @@ struct kh_ctx {
 
    pthread_mutex_t compl_lock;        /* completions, consumed, graves */
    struct kh_grave *graves;
+   pthread_mutex_t buf_lock;          /* live KH_BUFFER gpu ranges (addr_check) */
+   struct kh_buf_range *bufs;
+   uint32_t buf_count, buf_cap;
    uint64_t encoded_pos[KOSM_MAX_QUEUES]; /* ring_end of last encoded work */
    uint64_t pending_pos[KOSM_MAX_QUEUES]; /* ring_end of last handed work */
 
@@ -279,5 +293,21 @@ void kh_x_pool_drain(void **pool);
 void *kh_x_pool_push(void);
 /* the slot a shared event mirrors into: called on the listener's queue */
 void kh_event_reached(void *target, uint64_t value);
+
+/* Protocol 1.4 Metal helpers */
+void *kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode);
+void *kh_x_new_buffer(void *device, void *heap, uint64_t offset, uint64_t size,
+                      uint32_t options);
+void *kh_x_texture_heap(void *heap, uint64_t offset,
+                        const struct kosm_create_texture *t);
+void *kh_x_arg_table(void *device, uint32_t max_buffers, uint32_t max_textures);
+void kh_x_set_texture(void *table, void *texture, uint32_t binding);
+void kh_x_fill_buffer(void *encoder, void *buffer, uint64_t offset,
+                      uint32_t length, uint8_t value);
+void kh_x_generate_mipmaps(void *encoder, void *texture);
+void kh_x_blend_color(void *encoder, float r, float g, float b, float a);
+void kh_x_dispatch_groups(void *encoder, uint32_t gx, uint32_t gy, uint32_t gz,
+                          uint32_t lx, uint32_t ly, uint32_t lz);
+void kh_x_fill_mode(void *encoder, uint32_t mode);
 
 #endif /* KOSM_HOST_PRIV_H */
