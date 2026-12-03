@@ -259,6 +259,11 @@ pvg_stats_submit(struct pvg_device *dev, uint32_t resources)
       dev->most.refused++;
 }
 
+/* How far from its heap's start the host writes a pass's visibility results:
+ * 32768 of them, Metal's bound on a visibility offset. Results were right
+ * below it and 0 from it on, in a heap of 256 KiB, 4 MiB or 8 MiB alike. */
+#define PVG_VISIBILITY_BYTES (256ull * 1024)
+
 struct pvg_heap {
    struct pvg_object base;
    struct pvg_device *dev;

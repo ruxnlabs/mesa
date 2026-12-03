@@ -81,12 +81,14 @@ static uint64_t
 kk_query_report_addr(struct kk_device *dev, struct kk_query_pool *pool,
                      uint32_t query)
 {
-   struct kk_bo *bo =
-      kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
+   if (kk_pool_is_oq(pool)) {
+      const struct kk_query_table *table = &dev->occlusion_queries;
+      uint32_t index = kk_pool_index_ptr(pool)[query];
+      return kk_query_table_page(table, index)->gpu +
+             kk_query_table_place(table, index) * sizeof(uint64_t);
+   }
 
-   uint32_t index =
-      kk_pool_is_ts(pool) ? query : kk_pool_index_ptr(pool)[query];
-   return bo->gpu + pool->query_start + (index * sizeof(uint64_t));
+   return pool->bo->gpu + pool->query_start + (query * sizeof(uint64_t));
 }
 
 static uint64_t
@@ -100,14 +102,13 @@ static struct kk_query_report *
 kk_query_report_map(struct kk_device *dev, struct kk_query_pool *pool,
                     uint32_t query)
 {
-   struct kk_bo *bo =
-      kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
+   if (kk_pool_is_oq(pool))
+      return (struct kk_query_report *)kk_query_table_map(
+         &dev->occlusion_queries, kk_pool_index_ptr(pool)[query]);
 
-   uint64_t *queries = (uint64_t *)(bo->cpu + pool->query_start);
-   uint32_t index =
-      kk_pool_is_ts(pool) ? query : kk_pool_index_ptr(pool)[query];
+   uint64_t *queries = (uint64_t *)(pool->bo->cpu + pool->query_start);
 
-   return (struct kk_query_report *)&queries[index];
+   return (struct kk_query_report *)&queries[query];
 }
 
 static void
@@ -167,6 +168,10 @@ kk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    pool->index_start = align(availability_size, sizeof(struct kk_query_report));
    uint32_t bo_size =
       align(pool->index_start + index_size, sizeof(struct kk_query_report));
+   if (kk_pool_is_oq(pool)) {
+      pool->addr_start = bo_size;
+      bo_size += sizeof(uint64_t) * pool->vk.query_count;
+   }
 
    uint32_t reports_per_query = kk_reports_per_query(pool);
    pool->query_stride = reports_per_query * sizeof(struct kk_query_report);
@@ -204,6 +209,11 @@ kk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
          /* We increment as we go so we can clean up properly if we run out */
          remap_index[pool->oq.queries++] = index;
       }
+
+      uint64_t *addr =
+         (uint64_t *)((uint8_t *)pool->bo->cpu + pool->addr_start);
+      for (unsigned i = 0; i < pool->vk.query_count; ++i)
+         addr[i] = kk_query_report_addr(dev, pool, i);
    } else if (kk_pool_is_ts(pool)) {
       if (!pdev->settings.gpu_capture_enabled) {
          /* Timestamps are sampled into a Metal counter heap (one entry per query)
@@ -270,14 +280,10 @@ emit_zero_queries(struct kk_cmd_buffer *cmd, struct kk_query_pool *pool,
                   uint32_t first_index, uint32_t num_queries,
                   bool set_available)
 {
-   struct kk_device *dev = kk_cmd_buffer_device(cmd);
-   struct kk_bo *results_bo =
-      kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
-
    struct libkk_reset_query_args info = {
       .availability = kk_pool_is_ts(pool) ? 0u : pool->bo->gpu,
-      .results = results_bo->gpu + pool->query_start,
-      .oq_index = kk_pool_is_ts(pool) ? 0u : pool->bo->gpu + pool->index_start,
+      .results = kk_pool_is_oq(pool) ? 0u : pool->bo->gpu + pool->query_start,
+      .oq_addr = kk_pool_is_oq(pool) ? pool->bo->gpu + pool->addr_start : 0u,
 
       .first_query = first_index,
       .reports_per_query = kk_reports_per_query(pool),
@@ -641,7 +647,6 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
-   struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
 #if KK_PVG
    if (copy_times_on_cpu(cmd, pool, firstQuery, queryCount, pDstRange, flags))
@@ -666,13 +671,10 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
     * for the compute job to copy results to the bo. */
    mtl_barrier_after_queue_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_DISPATCH);
 
-   struct kk_bo *results_bo =
-      kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
-
    struct libkk_copy_queries_args args = {
       .availability = kk_pool_is_ts(pool) ? 0u : pool->bo->gpu,
-      .results = results_bo->gpu + pool->query_start,
-      .oq_index = kk_pool_is_ts(pool) ? 0u : pool->bo->gpu + pool->index_start,
+      .results = kk_pool_is_oq(pool) ? 0u : pool->bo->gpu + pool->query_start,
+      .oq_addr = kk_pool_is_oq(pool) ? pool->bo->gpu + pool->addr_start : 0u,
       .dst_addr = pDstRange->address,
       .dst_stride = pDstRange->stride,
       .first_query = firstQuery,

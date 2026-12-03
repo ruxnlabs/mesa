@@ -12,71 +12,60 @@
 
 static uint32_t query_size = sizeof(uint64_t);
 
+/* A page's memory, made the first time a query in it is taken. */
 static VkResult
-kk_query_table_grow_locked(struct kk_device *dev, struct kk_query_table *table,
-                           uint32_t new_alloc)
+kk_query_table_page_locked(struct kk_device *dev, struct kk_query_table *table,
+                           uint32_t page)
 {
-   struct kk_bo *bo;
-   BITSET_WORD *new_in_use;
-   uint32_t *new_free_table;
-   VkResult result;
+   if (table->pages[page] != NULL)
+      return VK_SUCCESS;
 
-   assert(new_alloc <= table->max_alloc);
-
-   const uint32_t new_mem_size = new_alloc * query_size;
-   result = kk_alloc_bo(dev, &dev->vk.base, new_mem_size, 256, &bo);
-   if (result != VK_SUCCESS)
-      return result;
-
-   /* We don't allow resize */
-   assert(table->bo == NULL);
-   table->bo = bo;
-
-   assert((new_alloc % BITSET_WORDBITS) == 0);
-   const size_t new_in_use_size = BITSET_BYTES(new_alloc);
-   new_in_use =
-      vk_realloc(&dev->vk.alloc, table->in_use, new_in_use_size,
-                 sizeof(BITSET_WORD), VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (new_in_use == NULL) {
-      return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "Failed to allocate query in-use set");
-   }
-   memset((char *)new_in_use, 0, new_in_use_size);
-   table->in_use = new_in_use;
-
-   const size_t new_free_table_size = new_alloc * sizeof(uint32_t);
-   new_free_table =
-      vk_realloc(&dev->vk.alloc, table->free_table, new_free_table_size, 4,
-                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (new_free_table == NULL) {
-      return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "Failed to allocate query free table");
-   }
-   table->free_table = new_free_table;
-
-   return VK_SUCCESS;
+   const uint64_t size = (uint64_t)table->page_queries * query_size;
+#if KK_PVG && !KK_REMOTE
+   if (table->alone)
+      return kk_alloc_bo_alone(dev, &dev->vk.base, size, 256,
+                               &table->pages[page]);
+#endif
+   return kk_alloc_bo(dev, &dev->vk.base, size, 256, &table->pages[page]);
 }
 
 VkResult
 kk_query_table_init(struct kk_device *dev, struct kk_query_table *table,
-                    uint32_t query_count)
+                    uint32_t page_queries, uint32_t page_count, bool alone)
 {
    memset(table, 0, sizeof(*table));
    VkResult result;
 
    simple_mtx_init(&table->mutex, mtx_plain);
 
-   assert(util_is_power_of_two_nonzero(query_count));
+   assert(util_is_power_of_two_nonzero(page_queries));
+   assert((page_queries % BITSET_WORDBITS) == 0);
+   assert(page_count >= 1 && page_count <= KK_MAX_OCCLUSION_PAGES);
 
-   table->max_alloc = query_count;
+   table->page_queries = page_queries;
+   table->alone = alone;
+   table->max_alloc = page_queries * page_count;
    table->next_query = 0;
    table->free_count = 0;
 
-   result = kk_query_table_grow_locked(dev, table, query_count);
+   table->in_use = vk_zalloc(&dev->vk.alloc, BITSET_BYTES(table->max_alloc),
+                             sizeof(BITSET_WORD),
+                             VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   table->free_table =
+      vk_alloc(&dev->vk.alloc, (size_t)table->max_alloc * sizeof(uint32_t), 4,
+               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (table->in_use == NULL || table->free_table == NULL) {
+      kk_query_table_finish(dev, table);
+      return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                       "Failed to allocate the query table's free sets");
+   }
+
+   result = kk_query_table_page_locked(dev, table, 0);
    if (result != VK_SUCCESS) {
       kk_query_table_finish(dev, table);
       return result;
    }
+   table->bo = table->pages[0];
 
    return VK_SUCCESS;
 }
@@ -84,8 +73,10 @@ kk_query_table_init(struct kk_device *dev, struct kk_query_table *table,
 void
 kk_query_table_finish(struct kk_device *dev, struct kk_query_table *table)
 {
-   if (table->bo != NULL)
-      kk_destroy_bo(dev, table->bo);
+   for (unsigned i = 0; i < ARRAY_SIZE(table->pages); i++) {
+      if (table->pages[i] != NULL)
+         kk_destroy_bo(dev, table->pages[i]);
+   }
    vk_free(&dev->vk.alloc, table->in_use);
    vk_free(&dev->vk.alloc, table->free_table);
    simple_mtx_destroy(&table->mutex);
@@ -100,6 +91,10 @@ kk_query_table_alloc_locked(struct kk_device *dev, struct kk_query_table *table,
       if (table->free_count > 0) {
          index = table->free_table[--table->free_count];
       } else if (table->next_query < table->max_alloc) {
+         VkResult result = kk_query_table_page_locked(
+            dev, table, table->next_query / table->page_queries);
+         if (result != VK_SUCCESS)
+            return result;
          index = table->next_query++;
       } else {
          return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
@@ -123,6 +118,11 @@ kk_query_table_take_locked(struct kk_device *dev, struct kk_query_table *table,
                        "Query %u does not exist", index);
    }
 
+   VkResult result =
+      kk_query_table_page_locked(dev, table, index / table->page_queries);
+   if (result != VK_SUCCESS)
+      return result;
+
    if (BITSET_TEST(table->in_use, index)) {
       return vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
                        "Query %u is already in use", index);
@@ -140,7 +140,7 @@ kk_query_table_add_locked(struct kk_device *dev, struct kk_query_table *table,
    if (result != VK_SUCCESS)
       return result;
 
-   uint64_t *map = (uint64_t *)table->bo->cpu + *index_out;
+   uint64_t *map = kk_query_table_map(table, *index_out);
    *map = value;
 
    return VK_SUCCESS;
@@ -166,7 +166,7 @@ kk_query_table_insert_locked(struct kk_device *dev,
    if (result != VK_SUCCESS)
       return result;
 
-   uint64_t *map = (uint64_t *)table->bo->cpu + index;
+   uint64_t *map = kk_query_table_map(table, index);
    *map = value;
 
    return result;
@@ -217,7 +217,7 @@ kk_query_table_remove(struct kk_device *dev, struct kk_query_table *table,
 {
    simple_mtx_lock(&table->mutex);
 
-   uint64_t *map = (uint64_t *)table->bo->cpu + index;
+   uint64_t *map = kk_query_table_map(table, index);
    *map = 0u;
 
    assert(BITSET_TEST(table->in_use, index));

@@ -29,6 +29,10 @@ struct kk_query_pool {
    struct kk_bo *bo;
 
    uint32_t index_start;
+   /* An occlusion pool's queries' addresses in the device's table, 64 bits
+    * each, for the kernels that reset and copy: the table may be several
+    * buffers. */
+   uint32_t addr_start;
    uint32_t query_start;
    uint32_t query_stride;
 

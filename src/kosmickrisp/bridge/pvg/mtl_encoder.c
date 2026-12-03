@@ -91,6 +91,10 @@ struct render_op {
       struct {
          uint32_t mode;
          uint64_t offset;
+         /* Whose heap the offset is counted in: the pass's own visibility
+          * buffer, or the one mtl_set_visibility_result_buffer named. Pages
+          * of the device's table, never let go before a command buffer. */
+         struct pvg_buffer *buffer;
       } visibility;
    };
 };
@@ -100,6 +104,9 @@ struct pvg_render_encoder {
    struct pvg_render_pass pass; /* a copy, with its textures retained */
    struct util_dynarray ops;    /* struct render_op */
    struct util_dynarray lists;  /* several viewports' or scissors' numbers */
+   /* Where the visibility modes set from now on write, when it is not the
+    * pass's visibility buffer (mtl_set_visibility_result_buffer). */
+   struct pvg_buffer *visibility;
 };
 
 struct pvg_compute_encoder {
@@ -833,6 +840,36 @@ write_state(struct pvg_wire *wire, const struct pvg_render_encoder *render,
 }
 
 static bool
+op_draws(const struct render_op *op)
+{
+   return op->kind == OP_DRAW || op->kind == OP_DRAW_INDEXED ||
+          op->kind == OP_DRAW_INDIRECT ||
+          op->kind == OP_DRAW_INDEXED_INDIRECT;
+}
+
+/* A visibility mode that counts into its buffer. */
+static bool
+op_counts(const struct render_op *op)
+{
+   return op->kind == OP_VISIBILITY &&
+          op->visibility.mode != MTL_VISIBILITY_RESULT_MODE_DISABLED;
+}
+
+/* Whether a draw comes at or after command `from` before another visibility
+ * mode is set: whether the mode set before `from` still counts anything. */
+static bool
+visibility_goes_on(const struct render_op *ops, uint32_t from, uint32_t count)
+{
+   for (uint32_t i = from; i < count; i++) {
+      if (ops[i].kind == OP_VISIBILITY)
+         return false;
+      if (op_draws(&ops[i]))
+         return true;
+   }
+   return false;
+}
+
+static bool
 render_has_draw(const struct pvg_render_encoder *render)
 {
    util_dynarray_foreach(&render->ops, struct render_op, op) {
@@ -1070,7 +1107,20 @@ write_lists(struct pvg_command_buffer *cmd, const uint32_t *ids,
 
 /* Writes a render encoder's commands, as one segment or, when they are more
  * than one segment holds, as several: each after the first loads what the
- * one before it stored, and each but the last stores. */
+ * one before it stored, and each but the last stores.
+ *
+ * Each part is a pass of its own to the host, and a pass has one visibility
+ * buffer, into which the host writes a result for every offset a mode was
+ * set with, a 0 where no draw followed. So:
+ * - a part ends before a visibility mode that writes into another buffer
+ *   than the part's (the device's table of occlusion queries is pages of
+ *   32768 results, as many as the host writes from a heap's start);
+ * - the mode kept from the part before is not set again where another mode
+ *   comes before any draw: it would write 0 over a result that part wrote;
+ * - where the room ends between a query's draws the part ends before the
+ *   query's mode instead, if it can, for its second part would write over
+ *   what its first counted. A query with more draws than a segment holds
+ *   still loses those of its earlier parts. */
 static void
 write_render(struct pvg_render_encoder *render)
 {
@@ -1116,9 +1166,7 @@ write_render(struct pvg_render_encoder *render)
    pass.height = render->pass.height;
    pass.array_length = render->pass.array_length;
    /* The visibility buffer is its heap's object; the offsets of render 132
-    * are counted from the heap's start. */
-   if (render->pass.visibility)
-      pass.visibility_buffer = render->pass.visibility->heap->id;
+    * are counted from the heap's start. Each part names its own below. */
 
    const struct render_op *ops = render->ops.data;
    uint32_t op_count =
@@ -1144,6 +1192,24 @@ write_render(struct pvg_render_encoder *render)
    uint32_t next = 0;
    bool first = true;
    do {
+      if (!first && state.visibility &&
+          !visibility_goes_on(ops, next, op_count))
+         state.visibility = NULL;
+      /* The buffer the kept mode counts into, and how far the commands from
+       * `next` on count into one buffer: this part goes no further. */
+      struct pvg_buffer *kept =
+         !first && state.visibility && op_counts(state.visibility)
+            ? state.visibility->visibility.buffer
+            : NULL;
+      struct pvg_buffer *counted = kept;
+      uint32_t limit = next;
+      for (; limit < op_count; limit++) {
+         if (!op_counts(&ops[limit]))
+            continue;
+         if (counted && ops[limit].visibility.buffer != counted)
+            break;
+         counted = ops[limit].visibility.buffer;
+      }
       /* What fits: the commands from `next` on that the room here takes, or
        * a fresh buffer object's when not all of them fit here. */
       size_t start = start_base + (first ? 0 : state_size(render, &state));
@@ -1152,20 +1218,21 @@ write_render(struct pvg_render_encoder *render)
          if (!pvg_command_buffer_make_room(cmd, start + 128))
             break;
          size_t room = pvg_command_buffer_room(cmd) - start;
-         if (next == 0 &&
+         if (next == 0 && limit == op_count &&
              (uint64_t)op_count * 96ull + render->lists.size <= room) {
             n = op_count;
          } else {
             size_t used = 0;
-            for (n = 0; next + n < op_count; n++) {
+            for (n = 0; next + n < limit; n++) {
                size_t size = op_size(render, &ops[next + n]);
                if (used + size > room)
                   break;
                used += size;
             }
          }
-         /* All of them, or as many as a fresh buffer object would take. */
-         if (next + n == op_count ||
+         /* All of them, or as many as a fresh buffer object would take, or
+          * all that count into this part's visibility buffer. */
+         if (next + n == limit ||
              room + start >= pvg_command_buffer_fresh_room())
             break;
          /* Not all of them here: in the next buffer object. */
@@ -1180,8 +1247,28 @@ write_render(struct pvg_render_encoder *render)
          cmd->failed = true;
          break;
       }
+      if (next + n == limit && limit < op_count)
+         pvg_count(cmd->dev, PVG_COUNT_passes_cut_queries, 1);
+      /* The room ended between a query's draws: end before its mode. */
+      if (next + n < limit && ops[next + n].kind != OP_VISIBILITY) {
+         uint32_t at = n;
+         while (at > 0 && ops[next + at - 1].kind != OP_VISIBILITY)
+            at--;
+         if (at > 1 && op_counts(&ops[next + at - 1]))
+            n = at - 1;
+      }
+      /* What the part counts into: the kept mode's buffer, or that of the
+       * first mode in it, or the pass's own as a pass with no query has. */
+      counted = kept;
+      for (uint32_t i = next; counted == NULL && i < next + n; i++) {
+         if (op_counts(&ops[i]))
+            counted = ops[i].visibility.buffer;
+      }
+      if (counted == NULL)
+         counted = render->pass.visibility;
       bool last = next + n == op_count;
       struct pvg_wire_pass part = pass;
+      part.visibility_buffer = counted ? counted->heap->id : 0;
       struct pvg_wire_attachment *all[2 + PVG_WIRE_MOST_COLOURS];
       all[0] = &part.depth;
       all[1] = &part.stencil;
@@ -1236,8 +1323,8 @@ write_render(struct pvg_render_encoder *render)
          if (r)
             pvg_command_buffer_use(cmd, resource_of(r), true);
       }
-      if (render->pass.visibility)
-         pvg_command_buffer_use(cmd, render->pass.visibility->heap->id, true);
+      if (counted)
+         pvg_command_buffer_use(cmd, counted->heap->id, true);
       if (!first)
          write_state(wire, render, &state);
       for (uint32_t i = next; i < next + n; i++) {
@@ -2127,17 +2214,33 @@ mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
                                size_t offset)
 {
    struct pvg_render_encoder *r = encoder;
-   struct pvg_buffer *visibility = r->pass.visibility;
+   struct pvg_buffer *visibility =
+      r->visibility ? r->visibility : r->pass.visibility;
    if (visibility == NULL) {
       if (mode != MTL_VISIBILITY_RESULT_MODE_DISABLED)
          pvg_warn_once("a visibility mode with no visibility buffer");
       return;
    }
+   uint64_t at = visibility->heap->parent_offset + visibility->offset + offset;
+   /* The host writes a result only below PVG_VISIBILITY_BYTES from the
+    * heap's start, Metal's bound on the offset, and says nothing of one
+    * beyond: the query reads 0. */
+   if (mode != MTL_VISIBILITY_RESULT_MODE_DISABLED &&
+       at >= PVG_VISIBILITY_BYTES)
+      pvg_warn_once("a visibility result past 256 KiB of its heap: the "
+                    "host writes none there, the query reads 0");
    add_op(r, (struct render_op){
                 .kind = OP_VISIBILITY,
-                .visibility = {mode, visibility->heap->parent_offset +
-                                        visibility->offset + offset},
+                .visibility = {mode, at, visibility},
              });
+}
+
+void
+mtl_set_visibility_result_buffer(mtl_render_encoder *encoder,
+                                 mtl_buffer *buffer)
+{
+   struct pvg_render_encoder *r = encoder;
+   r->visibility = buffer;
 }
 
 /* Render 108 and 109, as tools/pvg-wire writes them; the helper draws with

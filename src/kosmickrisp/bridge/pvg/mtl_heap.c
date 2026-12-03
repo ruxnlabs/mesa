@@ -280,6 +280,13 @@ mtl_new_heap(mtl_device *device, uint64_t size,
 }
 
 mtl_heap *
+mtl_new_heap_alone(mtl_device *device, uint64_t size)
+{
+   struct pvg_device *dev = device;
+   return new_backing_heap(dev, align64(MAX2(size, 1), PVG_WIRE_PAGE));
+}
+
+mtl_heap *
 mtl_new_heap_surface(mtl_device *device, uint32_t width, uint32_t height,
                      uint32_t *pitch_B)
 {

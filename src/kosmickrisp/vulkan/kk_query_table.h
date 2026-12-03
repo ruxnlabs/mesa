@@ -24,7 +24,16 @@ struct kk_query_table {
    uint32_t next_query; /**< Next unallocated query */
    uint32_t free_count; /**< Size of free_table */
 
-   struct kk_bo *bo; /**< Memoery where queries are stored */
+   /* Memory where queries are stored: pages of page_queries each, made as
+    * the table fills and kept as long as the table. A query's index is its
+    * page's number times page_queries plus its place in the page. `bo` is
+    * the first page, which there always is. With `alone` each page is a heap
+    * of its own (kk_alloc_bo_alone), for the PVG bridge, whose host counts a
+    * pass's visibility results from its heap's start. */
+   struct kk_bo *bo;
+   struct kk_bo *pages[KK_MAX_OCCLUSION_PAGES];
+   uint32_t page_queries;
+   bool alone;
 
    /* Bitset of all queries currently in use.  This is the single source
     * of truth for what is and isn't free.  The free_table and next_query are
@@ -40,7 +49,28 @@ struct kk_query_table {
 
 VkResult kk_query_table_init(struct kk_device *dev,
                              struct kk_query_table *table,
-                             uint32_t query_count);
+                             uint32_t page_queries, uint32_t page_count,
+                             bool alone);
+
+/* The page a query in use lies in, and its place there. */
+static inline struct kk_bo *
+kk_query_table_page(const struct kk_query_table *table, uint32_t index)
+{
+   return table->pages[index / table->page_queries];
+}
+
+static inline uint32_t
+kk_query_table_place(const struct kk_query_table *table, uint32_t index)
+{
+   return index % table->page_queries;
+}
+
+static inline uint64_t *
+kk_query_table_map(const struct kk_query_table *table, uint32_t index)
+{
+   return (uint64_t *)kk_query_table_page(table, index)->cpu +
+          kk_query_table_place(table, index);
+}
 
 void kk_query_table_finish(struct kk_device *dev, struct kk_query_table *table);
 
