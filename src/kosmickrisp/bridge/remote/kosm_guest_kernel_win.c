@@ -186,14 +186,19 @@ take_layout(struct kosm_kernel *k)
 }
 
 static bool
-probe_kosm_adapter(PFN_ESCAPE fn, D3DKMT_HANDLE adapter)
+probe_kosm_adapter(PFN_ESCAPE fn, D3DKMT_HANDLE adapter, uint64_t *pool_bytes)
 {
    struct ruxnwddm_escape_kosm_info info;
    memset(&info, 0, sizeof(info));
    fill_header(&info.header, RUXNWDDM_ESCAPE_KOSM_INFO);
    if (send_escape(fn, adapter, 0, &info, sizeof(info)) != 0)
       return false;
-   return info.header.magic == RUXNWDDM_ESCAPE_MAGIC && info.ready == 1;
+   if (info.header.magic == RUXNWDDM_ESCAPE_MAGIC && info.ready == 1) {
+      if (pool_bytes)
+         *pool_bytes = info.pool_bytes;
+      return true;
+   }
+   return false;
 }
 
 int
@@ -233,8 +238,10 @@ kosm_kernel_open(struct kosm_kernel *k)
 
    D3DKMT_HANDLE chosen = 0;
    LUID luid = {0, 0};
+   uint64_t pool_bytes = 0;
    for (ULONG i = 0; i < en.NumAdapters; i++) {
-      if (!chosen && probe_kosm_adapter(escape_fn, adapters[i].hAdapter)) {
+      if (!chosen &&
+          probe_kosm_adapter(escape_fn, adapters[i].hAdapter, &pool_bytes)) {
          chosen = adapters[i].hAdapter;
          luid = adapters[i].AdapterLuid;
          continue;
@@ -301,6 +308,7 @@ kosm_kernel_open(struct kosm_kernel *k)
       goto fail;
 
    k->win = win;
+   k->pool_bytes = pool_bytes;
    k->page = (const struct kosm_device_page *)(uintptr_t)o.device_va;
    k->block = (uint8_t *)(uintptr_t)o.block_va;
    k->block_size = o.block_size;

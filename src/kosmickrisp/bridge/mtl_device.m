@@ -162,6 +162,12 @@ mtl_device_recommended_max_working_set_size(mtl_device *dev)
 }
 
 uint64_t
+mtl_device_sysmem_heap_size(mtl_device *dev)
+{
+   return mtl_device_recommended_max_working_set_size(dev);
+}
+
+uint64_t
 mtl_device_current_allocated_size(mtl_device *dev)
 {
    @autoreleasepool {

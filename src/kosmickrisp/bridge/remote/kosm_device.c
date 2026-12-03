@@ -886,6 +886,17 @@ mtl_device_recommended_max_working_set_size(mtl_device *dev)
 }
 
 uint64_t
+mtl_device_sysmem_heap_size(mtl_device *dev)
+{
+#ifdef _WIN32
+   uint64_t pool = ((struct kosm_device *)dev)->k.pool_bytes;
+   if (pool > 0)
+      return MIN2(CAPS(dev)->recommended_working_set, pool);
+#endif
+   return CAPS(dev)->recommended_working_set;
+}
+
+uint64_t
 mtl_device_current_allocated_size(mtl_device *dev)
 {
    /* V: all contexts together, a number that may be a frame old */
