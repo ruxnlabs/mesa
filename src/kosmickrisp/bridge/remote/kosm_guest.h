@@ -158,6 +158,8 @@ struct kosm_heap {
    bool is_surface;           /* a surface region (kosm_wsi.c) */
    struct kosm_wsi_surface surface;
    struct kosm_region surface_region;
+   struct kosm_hobj priv_buf; /* lazy Protocol 1.4 standalone private buffer */
+   uint64_t priv_gpu;
 };
 
 struct kosm_buffer {
@@ -413,6 +415,7 @@ struct kosm_device {
    uint64_t last_stamp; /* the last timestamp written, atomic */
    bool lost_said;
    bool v13; /* the helper takes protocol 1.3's records */
+   bool v14; /* the helper takes protocol 1.4's records */
    bool lost; /* ring writes go to scratch */
    uint32_t scratch[256];
 };
@@ -451,6 +454,9 @@ bool kosm_blob(struct kosm_device *dev, const void *data, size_t size,
 /* kosm_command.c */
 bool kosm_chunk_get(struct kosm_device *dev, struct kosm_chunk *chunk);
 void kosm_chunks_reclaim_locked(struct kosm_device *dev);
+
+/* kosm_resource.c */
+bool kosm_heap_ensure_private_buffer(struct kosm_heap *heap);
 
 static inline uint64_t
 kosm_device_consumed(struct kosm_device *dev)

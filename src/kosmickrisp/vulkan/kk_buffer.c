@@ -236,11 +236,14 @@ kk_GetDeviceBufferMemoryRequirements(
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
       .size = align64(pInfo->pCreateInfo->size, alignment),
       .alignment = alignment,
-      /* Memory without pages too: a buffer bound to it has pages of its
-       * own (kk_buffer_take_pages), unless that is taken back. */
+      /* Memory without pages too: Protocol 1.4 uses host-private buffers;
+       * Protocol 1.3 gives them pages of their own (kk_buffer_take_pages). */
       .memoryTypeBits =
          BITFIELD_MASK(pdev->mem_type_count) &
-         ~(pdev->pageless_buffers ? 0 : pdev->pageless_types),
+         ~((pdev->pageless_buffers ||
+            mtl_device_has_private_buffers(pdev->mtl_dev_handle))
+              ? 0
+              : pdev->pageless_types),
    };
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
@@ -319,7 +322,8 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
    VK_FROM_HANDLE(kk_device_memory, mem, info->memory);
    VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
 
-   if (mem->bo->pageless && kk_device_physical(dev)->pageless_buffers) {
+   if (mem->bo->pageless && kk_device_physical(dev)->pageless_buffers &&
+       !mtl_device_has_private_buffers(dev->mtl_handle)) {
       VkResult result = kk_buffer_take_pages(dev, buffer);
       if (result != VK_SUCCESS)
          return result;

@@ -338,7 +338,7 @@ struct ruxnwddm_escape_kosm_region {
 	unsigned int kind;		// in: KOSM_REGION_GUEST or KOSM_REGION_SURFACE
 	unsigned int flags;		// in: KOSM_REGION_*
 	unsigned int surface_handle;	// in: SURFACE (when not IMPORTED)
-	unsigned int pad0;
+	unsigned int surface_format;	// in: SURFACE optional Metal pixel format (0 = default)
 	unsigned long long surface_token;	// in: SURFACE with KOSM_REGION_IMPORTED
 	unsigned int region;		// out: 1..regions_count-1
 	unsigned int serial;		// out

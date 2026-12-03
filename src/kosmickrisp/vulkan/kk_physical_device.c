@@ -1134,9 +1134,7 @@ kk_get_sysmem_heap_size(struct kk_physical_device *pdev)
       kk_guest_heap(pdev);
    return pdev->guest_heap_B;
 #else
-   /* Report the recommended Metal working set size as the GPU heap size. This
-    * is a fixed percent of the total available system memory. */
-   return mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle);
+   return mtl_device_sysmem_heap_size(pdev->mtl_dev_handle);
 #endif
 }
 
@@ -1158,7 +1156,14 @@ kk_get_sysmem_heap_used(struct kk_physical_device *pdev)
     * We can trivially report estimated heap usage using Metal's reported
     * allocated size
     */
-   return mtl_device_current_allocated_size(pdev->mtl_dev_handle);
+   uint64_t used = mtl_device_current_allocated_size(pdev->mtl_dev_handle);
+#if KK_PVG
+   if (mtl_device_has_pageless_heaps(pdev->mtl_dev_handle)) {
+      uint64_t pageless = mtl_device_pageless_allocated_size(pdev->mtl_dev_handle);
+      used = used > pageless ? used - pageless : 0;
+   }
+#endif
+   return used;
 }
 
 static uint64_t
@@ -1223,8 +1228,14 @@ kk_get_texture_heap_size(struct kk_physical_device *pdev)
          mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle);
       const char *by_hand = getenv("KK_PVG_TEXTURE_HEAP_MB");
       const uint64_t mib = by_hand ? strtoull(by_hand, NULL, 10) : 0;
+#ifdef _WIN32
+      const uint64_t win_cap = 4096ull << 20;
+      pdev->texture_heap_B =
+         mib ? MIN2(mib << 20, task_B) : MIN2(task_B, win_cap);
+#else
       pdev->texture_heap_B =
          mib ? MIN2(mib << 20, task_B) : kk_get_sysmem_heap_size(pdev);
+#endif
    }
    return pdev->texture_heap_B;
 }

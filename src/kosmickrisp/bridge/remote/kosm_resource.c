@@ -32,6 +32,8 @@ heap_destroy(struct kosm_object *object)
    struct kosm_heap *heap = (struct kosm_heap *)object;
    struct kosm_device *dev = heap->dev;
    if (!heap->region) {
+      if (heap->priv_buf.id)
+         kosm_hobj_release(dev, &heap->priv_buf);
       __atomic_sub_fetch(&dev->private_bytes, heap->size, __ATOMIC_RELAXED);
       return;
    }
@@ -349,12 +351,58 @@ mtl_buffer_get_length(mtl_buffer *buffer)
    return ((struct kosm_buffer *)buffer)->length;
 }
 
+bool
+kosm_heap_ensure_private_buffer(struct kosm_heap *heap)
+{
+   if (LOAD_ACQ(&heap->priv_gpu))
+      return true;
+   struct kosm_device *dev = heap->dev;
+   if (!dev->v14)
+      return false;
+   pthread_mutex_lock(&dev->mem_lock);
+   if (LOAD_ACQ(&heap->priv_gpu)) {
+      pthread_mutex_unlock(&dev->mem_lock);
+      return true;
+   }
+   uint32_t id = kosm_new_id(dev, true);
+   if (!id) {
+      pthread_mutex_unlock(&dev->mem_lock);
+      return false;
+   }
+   uint32_t serial = kosm_next_serial(dev);
+   struct kosm_create_buffer r = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_BUFFER,
+                      KOSM_WORDS(struct kosm_create_buffer), 0),
+      .id = id,
+      .serial = serial,
+      .heap_id = 0,
+      .offset = kosm_u64_make(0),
+      .size = kosm_u64_make(heap->size),
+      .options = 0x20u,
+   };
+   kosm_ring_write(dev, &r, sizeof(r), true);
+   uint64_t gpu = kosm_value_wait(dev, id, serial);
+   if (!gpu) {
+      struct kosm_hobj tmp = {.id = id};
+      kosm_hobj_release(dev, &tmp);
+      pthread_mutex_unlock(&dev->mem_lock);
+      return false;
+   }
+   heap->priv_buf.id = id;
+   STORE_REL(&heap->priv_gpu, gpu);
+   pthread_mutex_unlock(&dev->mem_lock);
+   return true;
+}
+
 uint64_t
 mtl_buffer_get_gpu_address(mtl_buffer *buffer)
 {
    struct kosm_buffer *b = buffer;
-   if (!b->heap->region)
-      return 0; /* private memory has no address */
+   if (!b->heap->region) {
+      if (!kosm_heap_ensure_private_buffer(b->heap))
+         return 0;
+      return b->heap->priv_gpu + b->offset;
+   }
    uint64_t base = kosm_region_gpu(b->heap->dev, b->heap->region);
    return base ? base + b->offset : 0;
 }
@@ -427,8 +475,14 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
 {
    struct kosm_buffer *b = buffer;
    if (!b->heap->region) {
-      kosm_unsupported("a linear texture over private memory");
-      return NULL;
+      if (!kosm_heap_ensure_private_buffer(b->heap)) {
+         kosm_unsupported("a linear texture over private memory");
+         return NULL;
+      }
+      struct kosm_ref ref = {KOSM_REF_BUFFER_BIT | b->heap->priv_buf.id,
+                             (uint32_t)(b->offset + offset)};
+      return texture_new(b->heap->dev, &b->base, layout, ref,
+                         KOSM_TEXTURE_LINEAR, layout->linear_stride_B);
    }
    struct kosm_ref ref = {b->heap->region->id, (uint32_t)(b->offset + offset)};
    return texture_new(b->heap->dev, &b->base, layout, ref, KOSM_TEXTURE_LINEAR,

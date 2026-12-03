@@ -42,6 +42,7 @@ struct kosm_kernel {
    struct kosm_loopback *loop;             /* NULL unless KOSM_LOOPBACK */
 #ifdef _WIN32
    void *win;
+   uint64_t pool_bytes;
 #endif
 };
 

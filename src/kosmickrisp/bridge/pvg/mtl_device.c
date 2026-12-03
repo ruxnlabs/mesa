@@ -475,6 +475,12 @@ mtl_device_has_pageless_heaps(mtl_device *device)
    return dev->texture_pages_on;
 }
 
+bool
+mtl_device_has_private_buffers(mtl_device *device)
+{
+   return false;
+}
+
 uint64_t
 mtl_device_pageless_allocated_size(mtl_device *device)
 {
@@ -771,6 +777,12 @@ mtl_device_recommended_max_working_set_size(mtl_device *dev)
    /* A task's memory is the guest's, and the task is this large. */
    struct pvg_device *pdev = dev;
    return pdev->task_bytes;
+}
+
+uint64_t
+mtl_device_sysmem_heap_size(mtl_device *dev)
+{
+   return mtl_device_recommended_max_working_set_size(dev);
 }
 
 uint64_t
