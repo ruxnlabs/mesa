@@ -33,9 +33,17 @@
 #define PVG_ARGS_BYTES (64u * 1024u)
 #define PVG_ARGS_MOST_BYTES (1024u * 1024u)
 
-/* The most resources a submit lists, emitted in batches of PVG_USE_BATCH. */
+/* The most resources a segment names, emitted in batches of PVG_USE_BATCH;
+ * a segment may name no more than the device's submit takes either. The
+ * Linux kernel driver takes 8000 a submit, as many as a render segment of
+ * Counter-Strike 2 names on de_dust2 (every buffer object, then the
+ * textures its sets reach). Windows takes 7168. */
 #define PVG_USE_BATCH 4096
+#ifdef _WIN32
 #define PVG_MOST_USED 7168
+#else
+#define PVG_MOST_USED 8192
+#endif
 #define PVG_USE_BATCHES (((PVG_MOST_USED) + (PVG_USE_BATCH) - 1) / (PVG_USE_BATCH))
 
 /* What a render encoder keeps until its end. */
