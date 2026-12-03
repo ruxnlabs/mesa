@@ -22,7 +22,8 @@ before any Metal call, a `CREATE_TEXTURE` Metal asserts on: a linear texture ove
 is not 2D, a cube of more than one slice, a 1D or 1D-array texture of more than one level, a depth or
 stencil format on a 1D, 3D or texel-buffer texture, a BC format on a 1D or texel-buffer texture
 (section 6). A record that names a region the helper does not know gets `KOSM_ERR_REGION`
-(section 3); a surface texture may be smaller than its surface (section 7).
+(section 3); a surface texture may be smaller than its surface (section 7). Guest: a region is
+freed only after the helper read the records that name it (section 3).
 
 **1.4** (additive, backward compatible with 1.3): host-side heaps, buffers, and stream additions
 for Direct3D executors (`winemetal`):
@@ -302,6 +303,16 @@ crashes the helper.
   kernel keeps the pages until `free_done` reaches the free's `free_seq` (`KOSM_WAIT_CLOSE`), and
   never trusts the process-writable `kosm_region_slot.status` for that. A surface is thus never
   written after the guest freed it.
+- **A region's free never overtakes a record written before it.** The free goes through the
+  kernel ring, and the helper drains the kernel ring in each pass before it decodes the context
+  rings; a `CREATE_TEXTURE` that names the region and is still unread would find it gone (or, once
+  the kernel gave the id again, another region). So the guest frees a region (a surface, a dumb or
+  imported buffer, a region of its own) only after the helper's `ring_tail` passed the last record
+  that names it: it keeps that position per heap and waits for it, a pass of the helper at most,
+  ending the wait when the context is lost or the helper gone, and after 5 s anyway
+  (`kosm_ring_read_wait`). A record that names a region the helper does not know gets
+  `KOSM_ERR_REGION` ("region N not known"); the helper first drains the kernel ring once more and
+  decodes the record again, for a region announced after the pass's drain.
 - **Close.** When a process closes its device, the kernel writes `K_CTX_CLOSE` with the context's
   `open_serial`. The helper stops reading its ring, lets its commits finish, releases its objects
   and regions, writes nothing more into the block, then writes `closed = open_serial` in the kernel

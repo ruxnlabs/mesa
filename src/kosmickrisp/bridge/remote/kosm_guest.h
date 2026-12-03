@@ -156,6 +156,9 @@ struct kosm_heap {
    struct kosm_arena *arena;   /* NULL: a region of its own, or private */
    uint64_t offset, size;     /* in the region */
    bool is_surface;           /* a surface region (kosm_wsi.c) */
+   uint64_t named_pos;        /* ring position after the last record that
+                                 names its region; its free waits for it
+                                 (PROTOCOL.md 3) */
    struct kosm_wsi_surface surface;
    struct kosm_region surface_region;
 };
@@ -428,8 +431,9 @@ uint32_t kosm_new_id(struct kosm_device *dev, bool value);
 uint32_t kosm_next_serial(struct kosm_device *dev);
 void *kosm_ring_reserve(struct kosm_device *dev, uint32_t bytes);
 void kosm_ring_commit(struct kosm_device *dev, bool publish);
-void kosm_ring_write(struct kosm_device *dev, const void *rec, uint32_t bytes,
-                    bool publish);
+uint64_t kosm_ring_write(struct kosm_device *dev, const void *rec,
+                        uint32_t bytes, bool publish);
+void kosm_ring_read_wait(struct kosm_device *dev, uint64_t pos);
 void kosm_publish_locked(struct kosm_device *dev);
 void kosm_publish(struct kosm_device *dev);
 bool kosm_device_ok(struct kosm_device *dev);
