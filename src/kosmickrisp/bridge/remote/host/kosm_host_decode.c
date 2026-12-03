@@ -593,6 +593,22 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
       CHECK((t->type == MTL_TEXTURE_TYPE_CUBE ||
              t->type == MTL_TEXTURE_TYPE_CUBE_ARRAY) && t->width != t->height,
             KOSM_ERR_RANGE);
+      /* Rules Metal asserts on when the texture is made, which would abort
+       * the helper and with it the guest (probed on the M5, macOS 27.2):
+       * a cube has one slice; 1D textures one level; depth and stencil
+       * formats only 2D, cube and their arrays; BC formats not 1D or a
+       * texel buffer; a linear texture over guest memory only 2D
+       * ("Linear texture: must be of type MTLTextureType2D") or a texel
+       * buffer */
+      const bool ds = f->cls >= KH_FMT_DEPTH;
+      const bool is1d = t->type == MTL_TEXTURE_TYPE_1D ||
+                        t->type == MTL_TEXTURE_TYPE_1D_ARRAY;
+      CHECK(t->type == MTL_TEXTURE_TYPE_CUBE && t->layers != 1, KOSM_ERR_RANGE);
+      CHECK(is1d && t->levels != 1, KOSM_ERR_RANGE);
+      CHECK(ds && (is1d || is3d || tb), KOSM_ERR_RANGE);
+      CHECK(bc_block_bytes(t->pixel_format) && (is1d || tb), KOSM_ERR_RANGE);
+      CHECK((t->flags & KOSM_TEXTURE_LINEAR) && t->type != MTL_TEXTURE_TYPE_2D &&
+            !tb, KOSM_ERR_RANGE);
       if (t->levels > max_levels) {
          kh_why(c, "levels %u > %u for the size", t->levels, max_levels);
          return KOSM_ERR_RANGE;
@@ -699,10 +715,7 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
       uint8_t align_log2 = h->dp->caps.linear_align_log2[t->pixel_format];
       if (!(t->flags & KOSM_TEXTURE_LINEAR) || f->bytes == 0 ||
           align_log2 == 0xff || t->levels != 1 || t->samples != 1 ||
-          t->depth != 1 ||
-          (t->type != MTL_TEXTURE_TYPE_2D && t->type != MTL_TEXTURE_TYPE_1D &&
-           !(t->type == MTL_TEXTURE_TYPE_2D_ARRAY)) ||
-          (t->type != MTL_TEXTURE_TYPE_2D_ARRAY && t->layers != 1)) {
+          t->depth != 1 || t->type != MTL_TEXTURE_TYPE_2D || t->layers != 1) {
          kh_why(c, "linear texture: not LINEAR, block compressed, no linear "
                 "alignment, levels, samples, depth or type");
          free(o);

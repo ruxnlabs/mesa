@@ -17,6 +17,12 @@ protocol's working name.
 
 ## Version history
 
+**1.4**, later additions (no record layout change). The helper refuses, with `KOSM_ERR_RANGE`
+before any Metal call, a `CREATE_TEXTURE` Metal asserts on: a linear texture over guest memory that
+is not 2D, a cube of more than one slice, a 1D or 1D-array texture of more than one level, a depth or
+stencil format on a 1D, 3D or texel-buffer texture, a BC format on a 1D or texel-buffer texture
+(section 6).
+
 **1.4** (additive, backward compatible with 1.3): host-side heaps, buffers, and stream additions
 for Direct3D executors (`winemetal`):
 - `KOSM_OP_CREATE_HEAP` (0x80): creates a placement `MTLHeap` (`storage_mode` 0 Shared or 2 Private).
@@ -439,9 +445,11 @@ value slot is written only after its object exists).
   range gives each its own storage (correct for Vulkan's undefined-contents rule, more memory).
 - **Optimal images that need pages** (exported memory, host image transfer: the cases where
   `vulkan/kk_image.c` keeps them out of the pageless type) cannot be private. The guest makes them
-  linear over a GUEST region when Metal can place the texture over a buffer: type 2D or 2D array,
+  linear over a GUEST region when Metal can place the texture over a buffer: type 2D, one layer,
   one mip level, one sample, a colour format that is not compressed and not depth or stencil (and
-  not a format with `linear_align_log2` 0xff). Every other such image is refused: its format reports
+  not a format with `linear_align_log2` 0xff). The helper refuses a linear 1D or 2D-array texture
+  with `KOSM_ERR_RANGE` (Metal asserts on it: "Linear texture: must be of type MTLTextureType2D"),
+  so the guest's 2D-array case ends in a lost context. Every other such image is refused: its format reports
   no export or host-transfer support (`vkGetPhysicalDeviceImageFormatProperties2`), so a correct
   application never asks.
 - **`VK_IMAGE_CREATE_ALIAS_BIT` is not offered** (it needs shared contents between
