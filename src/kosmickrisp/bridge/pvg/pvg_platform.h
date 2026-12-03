@@ -69,6 +69,8 @@ struct pvg_platform *pvg_platform_open(void);
 void pvg_platform_close(struct pvg_platform *p);
 
 uint64_t pvg_platform_get_param(struct pvg_platform *p, uint32_t param);
+/* The largest buffer object the kernel driver makes, in bytes. */
+uint64_t pvg_platform_max_bo_bytes(struct pvg_platform *p);
 bool pvg_platform_get_luid(struct pvg_platform *p, uint8_t luid[8]);
 int pvg_platform_get_drm_fd(struct pvg_platform *p);
 

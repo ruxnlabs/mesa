@@ -694,7 +694,11 @@ complete(struct pvg_queue *queue, struct pvg_pending *p)
       p->failed ? MTL_COMMAND_QUEUE_ERROR_INTERNAL : MTL_COMMAND_QUEUE_ERROR_NONE;
    const char *message = p->message;
    util_dynarray_foreach(&p->stamps, uint64_t, stamp) {
-      int ret = pvg_device_wait_at(queue->dev, *stamp, PVG_WAIT_wait_complete);
+      /* The submit's own result: a wait on another thread (a command
+       * buffer begun again, a placing) may have come back first for this
+       * number or a later one, and a refusal is not to be lost with it. */
+      int ret =
+         pvg_device_wait_result_at(queue->dev, *stamp, PVG_WAIT_wait_complete);
       pvg_log("submit %llu done: %d\n", (unsigned long long)*stamp, ret);
       if (ret) {
          error = MTL_COMMAND_QUEUE_ERROR_INTERNAL;
@@ -1195,7 +1199,8 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          if (copies && (s < segment_count || c + 1 < count))
             sync_here = true;
          if (sync_here) {
-            ret = pvg_device_wait_at(dev, stamp, PVG_WAIT_wait_timestamp);
+            ret = pvg_device_wait_result_at(dev, stamp,
+                                            PVG_WAIT_wait_timestamp);
             if (ret) {
                p->failed = true;
                p->message = "a submit with a timestamp failed";

@@ -117,6 +117,16 @@ pvg_platform_get_param(struct pvg_platform *p, uint32_t param)
    return get.value;
 }
 
+/* No parameter says it: 64 MiB up to version 2 of the interface, 256 MiB
+ * since version 3 (PVG_BO_MAX_BYTES, pvg_bo.c). */
+uint64_t
+pvg_platform_max_bo_bytes(struct pvg_platform *p)
+{
+   return pvg_platform_get_param(p, PVG_PARAM_UAPI_VERSION) >= 3
+             ? 256ull << 20
+             : 64ull << 20;
+}
+
 bool
 pvg_platform_get_luid(struct pvg_platform *p, uint8_t luid[8])
 {

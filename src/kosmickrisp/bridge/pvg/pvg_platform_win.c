@@ -313,6 +313,13 @@ pvg_platform_get_param(struct pvg_platform *p, uint32_t param)
    return arg.value;
 }
 
+uint64_t
+pvg_platform_max_bo_bytes(struct pvg_platform *p)
+{
+   uint64_t most = pvg_platform_get_param(p, RUXNPVG_PARAM_MAX_BO_BYTES);
+   return most ? most : RUXNPVG_BO_MAX_BYTES;
+}
+
 bool
 pvg_platform_get_luid(struct pvg_platform *p, uint8_t luid[8])
 {
