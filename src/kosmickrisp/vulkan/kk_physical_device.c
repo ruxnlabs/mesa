@@ -1182,9 +1182,18 @@ kk_get_sysmem_heap_budget(struct kk_physical_device *pdev)
  * texture's content is the host's (mtl_new_heap_pageless), so guest pages
  * under it would be held for nothing, and a game's textures would weigh on
  * the guest and on the Mac at once. An image in optimal tiling that neither leaves the
- * device nor is a window system's takes this type and no other; buffers and
- * every other image take the other type and never this one
+ * device nor is a window system's takes this type and no other; every other
+ * image takes the other type and never this one
  * (kk_get_image_memory_requirements).
+ *
+ * A buffer may take either type. A program that looks for "video memory"
+ * finds this type, the first that is device-local, and makes its pools of
+ * it for all it has, buffers too (Counter-Strike 2 does, and ended with "out
+ * of video and system memory" while a buffer could not take the type). A
+ * buffer bound to such memory gets pages of its own, apart from the memory
+ * it was bound to (kk_buffer.c, kk_buffer_take_pages), so the textures
+ * beside it in the same memory still have none. KK_PVG_TEXTURE_HEAP_BUFFERS=0
+ * takes that back: buffers then never take this type.
  *
  * What it is told as: the textures of this heap weigh on the Mac alone,
  * whose memory a guest cannot see. All a guest knows of the Mac is its own
@@ -1476,6 +1485,8 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
          .used = kk_get_texture_heap_used,
       };
       pdev->pageless_types = BITFIELD_BIT(pdev->mem_type_count);
+      const char *buffers = getenv("KK_PVG_TEXTURE_HEAP_BUFFERS");
+      pdev->pageless_buffers = !(buffers && strcmp(buffers, "0") == 0);
       pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
          .heapIndex = texture_heap_idx,

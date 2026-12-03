@@ -7,11 +7,16 @@
 
 #include "kk_buffer.h"
 
+#include "kk_bo.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+
+#include "util/list.h"
+#include "util/u_memory.h"
+#include "util/vma.h"
 
 static uint64_t
 kk_get_buffer_alignment(const struct kk_physical_device *pdev, uint64_t size,
@@ -28,6 +33,153 @@ kk_get_buffer_alignment(const struct kk_physical_device *pdev, uint64_t size,
     * need to request all supported format alignments and take the largest one.
     */
    return alignment;
+}
+
+/*
+ * Pages for a buffer bound to memory without pages (Kosmodrom's first
+ * memory type, kk_physical_device.c). Such memory is a size: its textures' content is the
+ * host's, and it has nothing a buffer could be a range of. A program that
+ * makes its pools of the first device-local type puts buffers there beside
+ * its textures, in one block or in blocks of their own. Giving the whole
+ * block pages at its first buffer would give them back to every texture in
+ * a block that holds both, so the pages are the buffer's instead: where in
+ * the memory it was bound says nothing, and what the memory's textures are
+ * spared stays spared however the program mixes the two.
+ *
+ * A small buffer is a range of a chunk that such buffers share, at the
+ * alignment a buffer is told, so that a thousand buffers of sixteen bytes
+ * do not take a page each; a larger one has a bo of its own. What is lost:
+ * two buffers bound over the same range of such memory do not see each
+ * other's bytes. The memory cannot be mapped, so no program reads it past
+ * a buffer either.
+ */
+#define KK_BUFFER_CHUNK_B      (1ull << 20)
+#define KK_BUFFER_CHUNK_MOST_B (256ull << 10)
+
+struct kk_buffer_chunk {
+   struct list_head link;
+   struct kk_bo *bo;
+   /* From KK_BUFFER_CHUNK_B on: util_vma_heap has no address 0. */
+   struct util_vma_heap free;
+   uint32_t buffers;
+};
+
+void
+kk_device_init_buffer_pages(struct kk_device *dev)
+{
+   simple_mtx_init(&dev->buffer_pages.mutex, mtx_plain);
+   list_inithead(&dev->buffer_pages.chunks);
+}
+
+static void
+kk_buffer_chunk_destroy(struct kk_device *dev, struct kk_buffer_chunk *chunk)
+{
+   util_vma_heap_finish(&chunk->free);
+   kk_destroy_bo(dev, chunk->bo);
+   FREE(chunk);
+}
+
+void
+kk_device_finish_buffer_pages(struct kk_device *dev)
+{
+   list_for_each_entry_safe(struct kk_buffer_chunk, chunk,
+                            &dev->buffer_pages.chunks, link) {
+      list_del(&chunk->link);
+      kk_buffer_chunk_destroy(dev, chunk);
+   }
+   simple_mtx_destroy(&dev->buffer_pages.mutex);
+}
+
+static VkResult
+kk_buffer_take_pages(struct kk_device *dev, struct kk_buffer *buffer)
+{
+   const struct kk_physical_device *pdev = kk_device_physical(dev);
+   const uint64_t align_B = kk_get_buffer_alignment(
+      pdev, buffer->vk.size, buffer->vk.usage, buffer->vk.create_flags);
+   const uint64_t size_B = align64(MAX2(buffer->vk.size, 1), align_B);
+   VkResult result;
+
+   if (size_B > KK_BUFFER_CHUNK_MOST_B) {
+      result = kk_alloc_bo(dev, &buffer->vk.base, size_B, align_B,
+                           &buffer->pages.bo);
+      if (result != VK_SUCCESS)
+         return result;
+      buffer->metal.handle = mtl_new_buffer_with_length(
+         buffer->pages.bo->mtl_handle, buffer->vk.size, 0u);
+      if (buffer->metal.handle == NULL) {
+         kk_destroy_bo(dev, buffer->pages.bo);
+         buffer->pages.bo = NULL;
+         return vk_error(buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      return VK_SUCCESS;
+   }
+
+   struct kk_buffer_chunk *chunk = NULL;
+   uint64_t at = 0;
+   simple_mtx_lock(&dev->buffer_pages.mutex);
+   list_for_each_entry(struct kk_buffer_chunk, c, &dev->buffer_pages.chunks,
+                       link) {
+      at = util_vma_heap_alloc(&c->free, size_B, align_B);
+      if (at) {
+         chunk = c;
+         break;
+      }
+   }
+   if (chunk == NULL) {
+      chunk = CALLOC_STRUCT(kk_buffer_chunk);
+      result = chunk ? kk_alloc_bo(dev, &buffer->vk.base, KK_BUFFER_CHUNK_B,
+                                   align_B, &chunk->bo)
+                     : vk_error(buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+      if (result != VK_SUCCESS) {
+         simple_mtx_unlock(&dev->buffer_pages.mutex);
+         FREE(chunk);
+         return result;
+      }
+      util_vma_heap_init(&chunk->free, KK_BUFFER_CHUNK_B, KK_BUFFER_CHUNK_B);
+      /* At the head: the newest chunk is the one with room. */
+      list_add(&chunk->link, &dev->buffer_pages.chunks);
+      at = util_vma_heap_alloc(&chunk->free, size_B, align_B);
+      assert(at);
+   }
+   chunk->buffers++;
+   simple_mtx_unlock(&dev->buffer_pages.mutex);
+
+   buffer->pages.chunk = chunk;
+   buffer->pages.at = at;
+   buffer->pages.size_B = size_B;
+   buffer->metal.handle = mtl_new_buffer_with_length(
+      chunk->bo->mtl_handle, buffer->vk.size, at - KK_BUFFER_CHUNK_B);
+   if (buffer->metal.handle == NULL)
+      return vk_error(buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+   return VK_SUCCESS;
+}
+
+/* After the buffer's own handle is let go. */
+static void
+kk_buffer_give_pages(struct kk_device *dev, struct kk_buffer *buffer)
+{
+   if (buffer->pages.bo) {
+      kk_destroy_bo(dev, buffer->pages.bo);
+      buffer->pages.bo = NULL;
+   }
+
+   struct kk_buffer_chunk *chunk = buffer->pages.chunk;
+   if (chunk == NULL)
+      return;
+   buffer->pages.chunk = NULL;
+
+   simple_mtx_lock(&dev->buffer_pages.mutex);
+   util_vma_heap_free(&chunk->free, buffer->pages.at, buffer->pages.size_B);
+   /* The last chunk stays, empty or not, until the device ends: a program
+    * that makes and destroys one buffer at a time makes no chunk each
+    * time. */
+   const bool empty = --chunk->buffers == 0 &&
+                      !list_is_singular(&dev->buffer_pages.chunks);
+   if (empty)
+      list_del(&chunk->link);
+   simple_mtx_unlock(&dev->buffer_pages.mutex);
+   if (empty)
+      kk_buffer_chunk_destroy(dev, chunk);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -63,6 +215,7 @@ kk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
    if (buffer->metal.handle)
       mtl_release(buffer->metal.handle);
+   kk_buffer_give_pages(dev, buffer);
 
    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
 }
@@ -82,9 +235,11 @@ kk_GetDeviceBufferMemoryRequirements(
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
       .size = align64(pInfo->pCreateInfo->size, alignment),
       .alignment = alignment,
-      /* A buffer needs pages: never memory without them. */
+      /* Memory without pages too: a buffer bound to it has pages of its
+       * own (kk_buffer_take_pages), unless that is taken back. */
       .memoryTypeBits =
-         BITFIELD_MASK(pdev->mem_type_count) & ~pdev->pageless_types,
+         BITFIELD_MASK(pdev->mem_type_count) &
+         ~(pdev->pageless_buffers ? 0 : pdev->pageless_types),
    };
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
@@ -163,7 +318,12 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
    VK_FROM_HANDLE(kk_device_memory, mem, info->memory);
    VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
 
-   if (mem->bo->mtl_handle) {
+   if (mem->bo->pageless && kk_device_physical(dev)->pageless_buffers) {
+      VkResult result = kk_buffer_take_pages(dev, buffer);
+      if (result != VK_SUCCESS)
+         return result;
+      buffer->metal.offset = 0u;
+   } else if (mem->bo->mtl_handle) {
       buffer->metal.handle = mtl_new_buffer_with_length(
          mem->bo->mtl_handle, buffer->vk.size, info->memoryOffset);
       buffer->metal.offset = 0u;
