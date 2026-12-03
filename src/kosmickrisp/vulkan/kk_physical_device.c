@@ -1177,7 +1177,8 @@ kk_get_sysmem_heap_budget(struct kk_physical_device *pdev)
 #if KK_PVG
 /*
  * Where the bridge has heaps without pages (mtl_device_has_pageless_heaps:
- * Kosmodrom's bridge/remote, not bridge/pvg): a second heap, of memory
+ * Kosmodrom's bridge/remote always, bridge/pvg with KK_PVG_TEXTURE_PAGES=1
+ * on Linux): a second heap, of memory
  * without pages, and a memory type of it that no program can map. A
  * texture's content is the host's (mtl_new_heap_pageless), so guest pages
  * under it would be held for nothing, and a game's textures would weigh on

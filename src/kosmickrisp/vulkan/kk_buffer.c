@@ -36,8 +36,9 @@ kk_get_buffer_alignment(const struct kk_physical_device *pdev, uint64_t size,
 }
 
 /*
- * Pages for a buffer bound to memory without pages (Kosmodrom's first
- * memory type, kk_physical_device.c). Such memory is a size: its textures' content is the
+ * Pages for a buffer bound to memory without pages (the first memory type
+ * on Kosmodrom, and on the PVG bridge with KK_PVG_TEXTURE_PAGES=1;
+ * kk_physical_device.c). Such memory is a size: its textures' content is the
  * host's, and it has nothing a buffer could be a range of. A program that
  * makes its pools of the first device-local type puts buffers there beside
  * its textures, in one block or in blocks of their own. Giving the whole

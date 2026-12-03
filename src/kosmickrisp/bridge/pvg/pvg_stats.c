@@ -11,6 +11,7 @@
 #include "pvg_private.h"
 
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,14 @@ pvg_count_submit(struct pvg_device *dev, uint32_t segments, uint32_t resources)
       fprintf(f, " %s=%llu", names[i],
               (unsigned long long)__atomic_load_n(&dev->counts[i],
                                                   __ATOMIC_RELAXED));
+   /* Memory now: buffer objects with pages, and with KK_PVG_TEXTURE_PAGES=1
+    * memory without pages, the bytes its textures spared and the zeroes. */
+   fprintf(f, " bo_bytes=%llu pageless_bytes=%llu spared_bytes=%llu "
+           "zero_bytes=%llu",
+           (unsigned long long)p_atomic_read(&dev->allocated),
+           (unsigned long long)p_atomic_read(&dev->pageless_bytes),
+           (unsigned long long)p_atomic_read(&dev->spared_bytes),
+           (unsigned long long)p_atomic_read(&dev->zero_bytes));
    pvg_waits_print(f);
    fprintf(f, "\n");
    fclose(f);
