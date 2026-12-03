@@ -297,7 +297,8 @@ kosm_ring_commit(struct kosm_device *dev, bool publish)
       kosm_publish_locked(dev);
 }
 
-void
+/* Returns the ring position right after the record. */
+uint64_t
 kosm_ring_write(struct kosm_device *dev, const void *rec, uint32_t bytes,
                bool publish)
 {
@@ -306,7 +307,49 @@ kosm_ring_write(struct kosm_device *dev, const void *rec, uint32_t bytes,
    void *p = kosm_ring_reserve(dev, bytes);
    memcpy(p, rec, bytes);
    kosm_ring_commit(dev, publish);
+   const uint64_t end = dev->head;
    pthread_mutex_unlock(&dev->ring_lock);
+   return end;
+}
+
+/* PROTOCOL.md 3: a region's free never overtakes a record written before it
+ * that names the region. The helper drains the kernel ring, where the free
+ * goes, before it decodes the context rings; a free that came first would
+ * leave the record a region it does not know (KWin's screen and cursor
+ * surfaces, 2026-12-03). pos is the ring position after the last such record
+ * (0: none). That record went out published (texture_new), so this waits
+ * one pass of the helper at most, and mostly not at all. A lost context or a
+ * gone helper reads nothing more: then the free goes out at once, and after
+ * 5 s anyway (said on stderr). */
+void
+kosm_ring_read_wait(struct kosm_device *dev, uint64_t pos)
+{
+   const struct kosm_ctx_header *h = dev->k.header;
+   if (!pos || LOAD_ACQ(&h->ring_tail) >= pos)
+      return;
+   kosm_publish(dev);
+   const uint64_t end = kosm_now() + 5000000000ull;
+   for (unsigned i = 0;; i++) {
+      if (LOAD_ACQ(&h->ring_tail) >= pos || !kosm_device_ok(dev))
+         return;
+      if (i < 256) {
+#if defined(__aarch64__)
+         __asm__ volatile("yield");
+#elif defined(__x86_64__)
+         __builtin_ia32_pause();
+#endif
+         continue;
+      }
+      if (kosm_now() >= end) {
+         fprintf(stderr, "kosm: the helper read the ring only to %llu of %llu "
+                 "in 5 s; a region is freed anyway\n",
+                 (unsigned long long)LOAD_ACQ(&h->ring_tail),
+                 (unsigned long long)pos);
+         return;
+      }
+      struct timespec t = {0, 20000};
+      nanosleep(&t, NULL);
+   }
 }
 
 /* DESTROY records for the ids due one, up to 250 a record; the ids are free

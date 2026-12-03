@@ -237,11 +237,6 @@ kk_get_image_format_features(struct kk_physical_device *pdev,
                                                 drm_format_mod);
    }
 
-   /* The pvg bridge writes no texture of several planes, and samples none
-    * through a conversion. */
-   if (KK_PVG)
-      return 0;
-
    /* For multi-plane, we get the feature flags of each plane separately,
     * then take their intersection as the overall format feature flags
     */
@@ -431,7 +426,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
       }
    }
 
-   if (features == 0 || (KK_PVG && ycbcr_info != NULL))
+   if (features == 0)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&

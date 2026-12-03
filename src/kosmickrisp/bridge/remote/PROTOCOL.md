@@ -17,6 +17,15 @@ protocol's working name.
 
 ## Version history
 
+**1.4**, later additions (no record layout change). The helper refuses, with `KOSM_ERR_RANGE`
+before any Metal call, a `CREATE_TEXTURE` Metal asserts on: a linear texture over guest memory that
+is not 2D, a cube of more than one slice, a 1D or 1D-array texture of more than one level, a depth or
+stencil format on a 1D, 3D or texel-buffer texture, a BC format on a 1D or texel-buffer texture
+(section 6). A record that names a region the helper does not know gets `KOSM_ERR_REGION`
+(section 3); a surface texture may be smaller than its surface (section 7). Guest: a region is
+freed only after the helper read the records that name it (section 3); an optimal image that needs
+pages is made linear only as one 2D layer, a 2D array of one layer as a 2D texture (section 6).
+
 **1.4** (additive, backward compatible with 1.3): host-side heaps, buffers, and stream additions
 for Direct3D executors (`winemetal`):
 - `KOSM_OP_CREATE_HEAP` (0x80): creates a placement `MTLHeap` (`storage_mode` 0 Shared or 2 Private).
@@ -295,6 +304,16 @@ crashes the helper.
   kernel keeps the pages until `free_done` reaches the free's `free_seq` (`KOSM_WAIT_CLOSE`), and
   never trusts the process-writable `kosm_region_slot.status` for that. A surface is thus never
   written after the guest freed it.
+- **A region's free never overtakes a record written before it.** The free goes through the
+  kernel ring, and the helper drains the kernel ring in each pass before it decodes the context
+  rings; a `CREATE_TEXTURE` that names the region and is still unread would find it gone (or, once
+  the kernel gave the id again, another region). So the guest frees a region (a surface, a dumb or
+  imported buffer, a region of its own) only after the helper's `ring_tail` passed the last record
+  that names it: it keeps that position per heap and waits for it, a pass of the helper at most,
+  ending the wait when the context is lost or the helper gone, and after 5 s anyway
+  (`kosm_ring_read_wait`). A record that names a region the helper does not know gets
+  `KOSM_ERR_REGION` ("region N not known"); the helper first drains the kernel ring once more and
+  decodes the record again, for a region announced after the pass's drain.
 - **Close.** When a process closes its device, the kernel writes `K_CTX_CLOSE` with the context's
   `open_serial`. The helper stops reading its ring, lets its commits finish, releases its objects
   and regions, writes nothing more into the block, then writes `closed = open_serial` in the kernel
@@ -439,9 +458,14 @@ value slot is written only after its object exists).
   range gives each its own storage (correct for Vulkan's undefined-contents rule, more memory).
 - **Optimal images that need pages** (exported memory, host image transfer: the cases where
   `vulkan/kk_image.c` keeps them out of the pageless type) cannot be private. The guest makes them
-  linear over a GUEST region when Metal can place the texture over a buffer: type 2D or 2D array,
+  linear over a GUEST region when Metal can place the texture over a buffer: type 2D, one layer,
   one mip level, one sample, a colour format that is not compressed and not depth or stencil (and
-  not a format with `linear_align_log2` 0xff). Every other such image is refused: its format reports
+  not a format with `linear_align_log2` 0xff). A 2D array of one layer (a 2D image that may be an
+  input attachment) is made a linear 2D texture; it is read only through views, and Metal makes
+  2D-array views of it. The helper refuses a linear 1D or 2D-array texture with `KOSM_ERR_RANGE`
+  (Metal asserts on it: "Linear texture: must be of type MTLTextureType2D"), so the guest makes
+  none: binding a 2D-array image of more layers fails with `VK_ERROR_OUT_OF_DEVICE_MEMORY` (its
+  format properties still offer it). Every other such image is refused: its format reports
   no export or host-transfer support (`vkGetPhysicalDeviceImageFormatProperties2`), so a correct
   application never asks.
 - **`VK_IMAGE_CREATE_ALIAS_BIT` is not offered** (it needs shared contents between
@@ -462,6 +486,8 @@ value slot is written only after its object exists).
   by mapping id and makes the texture on it (`newTextureWithDescriptor:iosurface:plane:`); the
   pixels land in the guest's pages, no copy (9 µs Mac CPU an image at 1920x1080). Dumb buffers
   and imported dma-bufs that are surfaces take the same way (`K_REGION_NEW` with `IMPORTED`).
+  The texture may be smaller than the surface (an imported surface can be wider than the image in
+  it: a 1x1 image lies in a 4x1 surface); it starts at the surface's first texel and keeps its pitch.
 - **Fence helper to guest.** `mtl_device_get_last_fence` asks the kernel for a `sync_file` of
   (context, queue, last `commit_no`); the kernel signals it from its interrupt handler when
   `completed[queue]` reaches it. Mesa's WSI puts it on the dma-buf as today, so KMS and KWin wait for
