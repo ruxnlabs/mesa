@@ -23,7 +23,8 @@ is not 2D, a cube of more than one slice, a 1D or 1D-array texture of more than 
 stencil format on a 1D, 3D or texel-buffer texture, a BC format on a 1D or texel-buffer texture
 (section 6). A record that names a region the helper does not know gets `KOSM_ERR_REGION`
 (section 3); a surface texture may be smaller than its surface (section 7). Guest: a region is
-freed only after the helper read the records that name it (section 3).
+freed only after the helper read the records that name it (section 3); an optimal image that needs
+pages is made linear only as one 2D layer, a 2D array of one layer as a 2D texture (section 6).
 
 **1.4** (additive, backward compatible with 1.3): host-side heaps, buffers, and stream additions
 for Direct3D executors (`winemetal`):
@@ -459,9 +460,12 @@ value slot is written only after its object exists).
   `vulkan/kk_image.c` keeps them out of the pageless type) cannot be private. The guest makes them
   linear over a GUEST region when Metal can place the texture over a buffer: type 2D, one layer,
   one mip level, one sample, a colour format that is not compressed and not depth or stencil (and
-  not a format with `linear_align_log2` 0xff). The helper refuses a linear 1D or 2D-array texture
-  with `KOSM_ERR_RANGE` (Metal asserts on it: "Linear texture: must be of type MTLTextureType2D"),
-  so the guest's 2D-array case ends in a lost context. Every other such image is refused: its format reports
+  not a format with `linear_align_log2` 0xff). A 2D array of one layer (a 2D image that may be an
+  input attachment) is made a linear 2D texture; it is read only through views, and Metal makes
+  2D-array views of it. The helper refuses a linear 1D or 2D-array texture with `KOSM_ERR_RANGE`
+  (Metal asserts on it: "Linear texture: must be of type MTLTextureType2D"), so the guest makes
+  none: binding a 2D-array image of more layers fails with `VK_ERROR_OUT_OF_DEVICE_MEMORY` (its
+  format properties still offer it). Every other such image is refused: its format reports
   no export or host-transfer support (`vkGetPhysicalDeviceImageFormatProperties2`), so a correct
   application never asks.
 - **`VK_IMAGE_CREATE_ALIAS_BIT` is not offered** (it needs shared contents between

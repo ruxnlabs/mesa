@@ -474,22 +474,29 @@ mtl_new_texture_with_descriptor(mtl_heap *heap_handle,
       return texture_new(dev, &heap->base, heap, layout, ref,
                          KOSM_TEXTURE_LINEAR, layout->linear_stride_B);
    /* An optimal image in memory with pages (exported, host transfer):
-    * linear over the region where Metal can place it (PROTOCOL.md 6). */
-   const enum pipe_format pf = layout->format.pipe;
-   const uint32_t format = layout->format.mtl;
+    * linear over the region where Metal can place it (PROTOCOL.md 6). Only
+    * 2D: Metal asserts on a linear 2D array, so the helper refuses one and
+    * the context would be lost; here the bind fails instead.
+    * A 2D array of one layer is made a 2D texture: KosmicKrisp makes a 2D
+    * image that may be an input attachment a 2D array (kk_image_layout.c),
+    * as Chromium's shared images are, and Metal makes 2D-array views of a
+    * linear 2D texture, which is all such an image is read through. */
+   struct kk_image_layout one = *layout;
+   if (one.type == MTL_TEXTURE_TYPE_2D_ARRAY && one.layers == 1)
+      one.type = MTL_TEXTURE_TYPE_2D;
+   const enum pipe_format pf = one.format.pipe;
+   const uint32_t format = one.format.mtl;
    const uint8_t align_log2 =
       format < KOSM_PIXEL_FORMATS ? dev->caps->linear_align_log2[format] : 0xff;
-   if ((layout->type != MTL_TEXTURE_TYPE_2D &&
-        layout->type != MTL_TEXTURE_TYPE_2D_ARRAY) ||
-       layout->levels != 1 || layout->sample_count_sa != 1 ||
-       util_format_is_compressed(pf) || util_format_is_depth_or_stencil(pf) ||
-       align_log2 == 0xff) {
+   if (one.type != MTL_TEXTURE_TYPE_2D || one.layers != 1 || one.levels != 1 ||
+       one.sample_count_sa != 1 || util_format_is_compressed(pf) ||
+       util_format_is_depth_or_stencil(pf) || align_log2 == 0xff) {
       kosm_unsupported("an optimal image that needs pages in this form");
       return NULL;
    }
-   uint32_t stride = align(layout->width_px * util_format_get_blocksize(pf),
-                           1u << align_log2);
-   return texture_new(dev, &heap->base, heap, layout, ref, KOSM_TEXTURE_LINEAR,
+   uint32_t stride =
+      align(one.width_px * util_format_get_blocksize(pf), 1u << align_log2);
+   return texture_new(dev, &heap->base, heap, &one, ref, KOSM_TEXTURE_LINEAR,
                       stride);
 }
 
