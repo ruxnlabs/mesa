@@ -240,6 +240,29 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cmd->committed = false;
 }
 
+/* vkFreeCommandBuffers, and a reset that asks for it, give back the buffer
+ * objects a command buffer wrote its segments in (pvg_render.h). Without
+ * this a freed command buffer, which the Vulkan pool keeps to hand out again,
+ * held the chunks of its last recording until it was begun again, which may
+ * be never. Its chunks go to the device's pool of them, as at a begin. */
+void
+pvg_command_buffer_give_back(mtl_command_buffer *cmd_buf)
+{
+   struct pvg_command_buffer *cmd = cmd_buf;
+   if (cmd == NULL)
+      return;
+   if (cmd->pending_render) {
+      mtl_release(cmd->pending_render);
+      cmd->pending_render = NULL;
+   }
+   pvg_device_wait_at(cmd->dev, cmd->last_stamp, PVG_WAIT_wait_begin);
+   release_chunks(cmd, 0);
+   cmd->chunk = 0;
+   pvg_wire_init(&cmd->wire, NULL, 0);
+   util_dynarray_clear(&cmd->segments);
+   pvg_command_buffer_release_held(cmd);
+}
+
 void
 mtl_end_command_buffer(mtl_command_buffer *command_buffer)
 {

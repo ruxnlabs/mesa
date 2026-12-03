@@ -251,6 +251,10 @@ bool pvg_encoder_has_cached_set(void *encoder, const void *set, uint32_t gen,
 void pvg_encoder_cache_set(void *encoder, const void *set, uint32_t gen,
                            uint8_t stages);
 uint32_t pvg_texture_resource_id(mtl_texture *tex, bool *is_surface);
+/* A command buffer that is reset with its resources released, or freed into
+ * the Vulkan pool's list, gives back the buffer objects it wrote its segments
+ * in and the objects it held, which a begin would have let go. */
+void pvg_command_buffer_give_back(mtl_command_buffer *cmd_buf);
 void pvg_command_buffer_note_query_range(mtl_command_buffer *cmd_buf,
                                          const void *lo, const void *hi);
 

@@ -178,12 +178,17 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
 
 static void
 kk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
-                    UNUSED VkCommandBufferResetFlags flags)
+                    VkCommandBufferResetFlags flags)
 {
    struct kk_cmd_buffer *cmd =
       container_of(vk_cmd_buffer, struct kk_cmd_buffer, vk);
 
    kk_reset_cmd_buffer_internal(cmd);
+#if KK_PVG
+   /* Also how the Vulkan pool takes back a freed command buffer. */
+   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)
+      pvg_command_buffer_give_back(cmd->metal.cmd_buf);
+#endif
    vk_command_buffer_reset(&cmd->vk);
    cmd->submitted = false;
    cmd->one_time_submit = false;

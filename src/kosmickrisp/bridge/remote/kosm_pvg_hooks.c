@@ -76,6 +76,11 @@ pvg_place_textures_batch(mtl_texture **textures, uint32_t count)
 }
 
 void
+pvg_command_buffer_give_back(mtl_command_buffer *cmd_buf)
+{
+}
+
+void
 pvg_command_buffer_note_query_range(mtl_command_buffer *cmd_buf,
                                     const void *lo, const void *hi)
 {
