@@ -765,8 +765,9 @@ void
 mtl_sampler_descriptor_set_lod_clamp(mtl_sampler_descriptor *descriptor,
                                      float min, float max)
 {
-   SD(descriptor)->lod_min = min;
-   SD(descriptor)->lod_max = max;
+   float lod_min = min < 0.0f ? 0.0f : min;
+   SD(descriptor)->lod_min = lod_min;
+   SD(descriptor)->lod_max = max < lod_min ? lod_min : max;
 }
 
 void

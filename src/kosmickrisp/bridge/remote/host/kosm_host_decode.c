@@ -19,6 +19,7 @@
 #include "kosm_host_surface.h"
 
 #include <mach/mach_time.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -955,8 +956,8 @@ create_sampler(struct kh_ctx *c, const struct kosm_create_sampler *s)
        s->address[2] > 5 || s->border > 2 || s->min_filter > 1 ||
        s->mag_filter > 1 || s->mip_filter > 2 ||
        (s->compare > 7 && s->compare != 0xff) || s->reduction > 2 ||
-       s->max_anisotropy < 1 || s->max_anisotropy > 16 ||
-       !(s->lod_min >= 0.0f) || !(s->lod_max >= s->lod_min) ||
+       !(s->max_anisotropy >= 1 && s->max_anisotropy <= 16) ||
+       !isfinite(s->lod_min) || !(s->lod_max >= s->lod_min) ||
        !(s->lod_bias >= -16.0f && s->lod_bias <= 16.0f))
       return KOSM_ERR_RANGE;
    struct kh_obj *o;
@@ -970,7 +971,10 @@ create_sampler(struct kh_ctx *c, const struct kosm_create_sampler *s)
    mtl_sampler_descriptor_set_border_color(d, s->border);
    mtl_sampler_descriptor_set_filters(d, s->min_filter, s->mag_filter,
                                       s->mip_filter);
-   mtl_sampler_descriptor_set_lod_clamp(d, s->lod_min, s->lod_max);
+   /* Vulkan allows minLod < 0 (e.g. -FLT_MAX); Metal requires lodMinClamp >= 0. */
+   float lod_min = s->lod_min < 0.0f ? 0.0f : s->lod_min;
+   float lod_max = s->lod_max < lod_min ? lod_min : s->lod_max;
+   mtl_sampler_descriptor_set_lod_clamp(d, lod_min, lod_max);
    mtl_sampler_descriptor_set_max_anisotropy(d, s->max_anisotropy);
    if (s->compare != 0xff)
       mtl_sampler_descriptor_set_compare_function(d, s->compare);
