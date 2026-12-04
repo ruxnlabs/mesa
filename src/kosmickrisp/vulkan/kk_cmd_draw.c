@@ -1425,6 +1425,14 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
          mtl_set_depth_bias(enc, 0.0f, 0.0f, 0.0f);
    }
 
+   if (IS_DIRTY(RS_POLYGON_MODE)) {
+      /* Metal supports solid Fill and wireframe Lines (no polygon-point fill mode). */
+      mtl_set_triangle_fill_mode(enc,
+                                 dyn->rs.polygon_mode == VK_POLYGON_MODE_LINE
+                                    ? MTL_TRIANGLE_FILL_MODE_LINES
+                                    : MTL_TRIANGLE_FILL_MODE_FILL);
+   }
+
    if (IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
        IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS)) {
       /* Mapping of Vulkan clamp/clip combinations to Metal:

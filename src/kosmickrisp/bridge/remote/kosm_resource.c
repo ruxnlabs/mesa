@@ -494,7 +494,7 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
       }
       struct kosm_ref ref = {KOSM_REF_BUFFER_BIT | b->heap->priv_buf.id,
                              (uint32_t)(b->offset + offset)};
-      return texture_new(b->heap->dev, &b->base, layout, ref,
+      return texture_new(b->heap->dev, &b->base, NULL, layout, ref,
                          KOSM_TEXTURE_LINEAR, layout->linear_stride_B);
    }
    struct kosm_ref ref = {b->heap->region->id, (uint32_t)(b->offset + offset)};

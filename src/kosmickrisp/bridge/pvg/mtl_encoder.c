@@ -56,6 +56,7 @@ enum render_op_kind {
    OP_SCISSOR,
    OP_CULL,
    OP_WINDING,
+   OP_FILL_MODE,
    OP_STENCIL_REFERENCE,
    OP_DRAW,
    OP_DRAW_INDEXED,
@@ -674,7 +675,8 @@ stencil_plane(struct pvg_texture *texture)
  * start of a segment that goes on with a pass. */
 struct render_state {
    const struct render_op *pipeline, *depth_stencil, *viewport, *scissor,
-      *cull, *winding, *stencil, *visibility, *depth_bias, *clip_mode;
+      *cull, *winding, *fill_mode, *stencil, *visibility, *depth_bias,
+      *clip_mode;
    const struct render_op *vertex[PVG_TABLE_BINDINGS],
       *fragment[PVG_TABLE_BINDINGS];
 };
@@ -694,6 +696,7 @@ keep_state(struct render_state *state, const struct render_op *op)
    case OP_DEPTH_CLIP_MODE: state->clip_mode = op; break;
    case OP_CULL: state->cull = op; break;
    case OP_WINDING: state->winding = op; break;
+   case OP_FILL_MODE: state->fill_mode = op; break;
    case OP_STENCIL_REFERENCE: state->stencil = op; break;
    case OP_VISIBILITY: state->visibility = op; break;
    case OP_VERTEX_BUFFER:
@@ -742,6 +745,9 @@ write_op(struct pvg_wire *wire, const struct pvg_render_encoder *render,
       break;
    case OP_WINDING:
       pvg_wire_set_front_facing(wire, op->value[0]);
+      break;
+   case OP_FILL_MODE:
+      pvg_wire_set_triangle_fill_mode(wire, op->value[0]);
       break;
    case OP_STENCIL_REFERENCE:
       pvg_wire_set_stencil_reference(wire, op->value[0], op->value[1]);
@@ -817,10 +823,10 @@ state_size(const struct pvg_render_encoder *render,
 {
    size_t size = 0;
    const struct render_op *ops[] = {
-      state->pipeline,   state->depth_stencil, state->viewport,
-      state->scissor,    state->cull,          state->winding,
-      state->stencil,    state->visibility,    state->depth_bias,
-      state->clip_mode,
+      state->pipeline,  state->depth_stencil, state->viewport,
+      state->scissor,   state->cull,          state->winding,
+      state->fill_mode, state->stencil,       state->visibility,
+      state->depth_bias, state->clip_mode,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(ops); i++)
       size += ops[i] ? op_size(render, ops[i]) : 0;
@@ -836,10 +842,10 @@ write_state(struct pvg_wire *wire, const struct pvg_render_encoder *render,
             const struct render_state *state)
 {
    const struct render_op *ops[] = {
-      state->pipeline,   state->depth_stencil, state->viewport,
-      state->scissor,    state->cull,          state->winding,
-      state->stencil,    state->visibility,    state->depth_bias,
-      state->clip_mode,
+      state->pipeline,  state->depth_stencil, state->viewport,
+      state->scissor,   state->cull,          state->winding,
+      state->fill_mode, state->stencil,       state->visibility,
+      state->depth_bias, state->clip_mode,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(ops); i++) {
       if (ops[i])
@@ -2220,6 +2226,13 @@ void
 mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode)
 {
    add_op(encoder, (struct render_op){.kind = OP_CULL, .value = {mode}});
+}
+
+void
+mtl_set_triangle_fill_mode(mtl_render_encoder *encoder,
+                           enum mtl_triangle_fill_mode mode)
+{
+   add_op(encoder, (struct render_op){.kind = OP_FILL_MODE, .value = {mode}});
 }
 
 void

@@ -465,6 +465,7 @@ encoder_new(struct kosm_cmdbuf *cb, bool render)
    cb->stencil_sent = true; /* Metal's default references: 0 and 0 */
    cb->stencil_front = cb->stencil_back = 0;
    cb->bias_sent = false;
+   cb->fill_mode = 0;
    memset(cb->index_len, 0, sizeof(cb->index_len));
    return e;
 }
@@ -950,6 +951,18 @@ mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
    cb->raster = (cb->raster & ~3u) | ((uint32_t)mode & 3);
+}
+
+void
+mtl_set_triangle_fill_mode(mtl_render_encoder *encoder,
+                           enum mtl_triangle_fill_mode mode)
+{
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   uint8_t m = mode ? 1u : 0u;
+   if (cb->fill_mode == m)
+      return;
+   cb->fill_mode = m;
+   s_word(cb, KOSM_OP_S_FILL_MODE, m);
 }
 
 void

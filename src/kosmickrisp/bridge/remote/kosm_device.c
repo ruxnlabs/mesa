@@ -333,7 +333,7 @@ kosm_ring_read_wait(struct kosm_device *dev, uint64_t pos)
       if (LOAD_ACQ(&h->ring_tail) >= pos || !kosm_device_ok(dev))
          return;
       if (i < 256) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__arm64ec__) || defined(_M_ARM64EC)
          __asm__ volatile("yield");
 #elif defined(__x86_64__)
          __builtin_ia32_pause();
@@ -347,8 +347,7 @@ kosm_ring_read_wait(struct kosm_device *dev, uint64_t pos)
                  (unsigned long long)pos);
          return;
       }
-      struct timespec t = {0, 20000};
-      nanosleep(&t, NULL);
+      kosm_sleep_ns(20000);
    }
 }
 

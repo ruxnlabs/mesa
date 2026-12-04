@@ -1027,6 +1027,152 @@ lower_driver_things(nir_shader *nir)
    return progress || retyped;
 }
 
+static bool
+lower_io_stores_to_return_block(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_block *last = nir_impl_last_block(impl);
+
+   struct {
+      unsigned loc;
+      unsigned dual;
+      unsigned bit_size;
+      nir_alu_type src_type;
+      unsigned base;
+      nir_io_semantics sem;
+      bool outside_last;
+      bool skip;
+      nir_variable *var;
+      unsigned mask;
+   } slots[64] = {0};
+   unsigned num_slots = 0;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output ||
+             !nir_src_is_const(intr->src[1]))
+            continue;
+
+         nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+         unsigned loc = sem.location + nir_src_as_uint(intr->src[1]);
+         unsigned dual = (nir->info.stage == MESA_SHADER_FRAGMENT)
+                            ? sem.dual_source_blend_index
+                            : 0;
+
+         int idx = -1;
+         for (unsigned i = 0; i < num_slots; i++) {
+            if (slots[i].loc == loc && slots[i].dual == dual) {
+               idx = (int)i;
+               break;
+            }
+         }
+         if (idx < 0) {
+            if (num_slots >= ARRAY_SIZE(slots))
+               continue;
+            idx = (int)num_slots++;
+            slots[idx].loc = loc;
+            slots[idx].dual = dual;
+            slots[idx].bit_size = intr->src[0].ssa->bit_size;
+            slots[idx].src_type = nir_intrinsic_src_type(intr);
+            slots[idx].base = nir_intrinsic_base(intr);
+            slots[idx].sem = sem;
+            slots[idx].sem.location = loc;
+            slots[idx].sem.num_slots = 1;
+         }
+
+         unsigned bit_size = intr->src[0].ssa->bit_size;
+         if ((bit_size != 16 && bit_size != 32) ||
+             slots[idx].bit_size != bit_size)
+            slots[idx].skip = true;
+         if (block != last)
+            slots[idx].outside_last = true;
+      }
+   }
+
+   bool any = false;
+   for (unsigned i = 0; i < num_slots; i++) {
+      if (slots[i].outside_last && !slots[i].skip) {
+         enum glsl_base_type base_type =
+            slots[i].bit_size == 16 ? GLSL_TYPE_UINT16 : GLSL_TYPE_UINT;
+         slots[i].var = nir_local_variable_create(
+            impl, glsl_vector_type(base_type, 4), "air_out_tmp");
+         any = true;
+      }
+   }
+   if (!any)
+      return false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output ||
+             !nir_src_is_const(intr->src[1]))
+            continue;
+
+         nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+         unsigned loc = sem.location + nir_src_as_uint(intr->src[1]);
+         unsigned dual = (nir->info.stage == MESA_SHADER_FRAGMENT)
+                            ? sem.dual_source_blend_index
+                            : 0;
+
+         int idx = -1;
+         for (unsigned i = 0; i < num_slots; i++) {
+            if (slots[i].loc == loc && slots[i].dual == dual) {
+               idx = (int)i;
+               break;
+            }
+         }
+         if (idx < 0 || !slots[idx].var)
+            continue;
+
+         unsigned first = nir_intrinsic_component(intr);
+         unsigned wmask = nir_intrinsic_write_mask(intr);
+         nir_def *src = intr->src[0].ssa;
+         nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
+
+         nir_def *ch[4];
+         for (unsigned c = 0; c < 4; c++) {
+            if (c >= first && c < first + src->num_components &&
+                (wmask & BITFIELD_BIT(c - first))) {
+               ch[c] = nir_channel(&b, src, c - first);
+            } else {
+               ch[c] = nir_undef(&b, 1, slots[idx].bit_size);
+            }
+         }
+
+         unsigned shifted = (wmask << first) & 0xfu;
+         if (shifted) {
+            nir_store_var(&b, slots[idx].var, nir_vec(&b, ch, 4), shifted);
+            slots[idx].mask |= shifted;
+         }
+         nir_instr_remove(&intr->instr);
+      }
+   }
+
+   nir_builder b = nir_builder_at(nir_after_block_before_jump(last));
+   for (unsigned i = 0; i < num_slots; i++) {
+      if (!slots[i].var || !slots[i].mask)
+         continue;
+      nir_def *val = nir_load_var(&b, slots[i].var);
+      unsigned first = ffs(slots[i].mask) - 1;
+      unsigned count = util_last_bit(slots[i].mask) - first;
+      nir_def *packed = nir_channels(&b, val, BITFIELD_RANGE(first, count));
+      nir_store_output(&b, packed, nir_imm_int(&b, 0),
+                       .base = slots[i].base,
+                       .component = first,
+                       .write_mask = slots[i].mask >> first,
+                       .src_type = slots[i].src_type,
+                       .io_semantics = slots[i].sem);
+   }
+
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 bool
 air_lower_nir(nir_shader *nir, const struct air_options *options,
               struct air_shader_info *info, char **error)
@@ -1060,6 +1206,8 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    if (!io_lowered)
       NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
                nir_shader_get_entrypoint(nir), nir_var_shader_out);
+   else
+      NIR_PASS(_, nir, lower_io_stores_to_return_block);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);

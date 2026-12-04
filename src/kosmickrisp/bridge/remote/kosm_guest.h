@@ -331,6 +331,7 @@ struct kosm_cmdbuf {
    uint32_t raster, raster_sent; /* KOSM_RASTER_ARG; sent: +1 */
    uint32_t stencil_front, stencil_back;
    bool stencil_sent, bias_sent;
+   uint8_t fill_mode;
    float bias[3];
    uint64_t index_addr[4], index_len[4];
    uint32_t index_next;
