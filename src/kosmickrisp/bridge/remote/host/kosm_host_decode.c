@@ -628,11 +628,11 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
    o->levels = t->levels;
    o->samples = t->samples;
 
-   struct kh_region *sr = (t->memory.region != KOSM_REGION_PRIVATE &&
-                           !(t->flags & KOSM_TEXTURE_HEAP) &&
-                           !(t->memory.region & KOSM_REF_BUFFER_BIT))
-                             ? kh_region_get(c, t->memory.region) : NULL;
-   if (t->memory.region != KOSM_REGION_PRIVATE && !sr) {
+   const bool want_region = t->memory.region != KOSM_REGION_PRIVATE &&
+                            !(t->flags & KOSM_TEXTURE_HEAP) &&
+                            !(t->memory.region & KOSM_REF_BUFFER_BIT);
+   struct kh_region *sr = want_region ? kh_region_get(c, t->memory.region) : NULL;
+   if (want_region && !sr) {
       /* KOSM_ERR_REGION: the ring thread drains the kernel ring once more
        * and decodes the record again (a region announced after this pass's
        * drain); a region freed before the record was read stays unknown
