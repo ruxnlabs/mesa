@@ -197,13 +197,21 @@ kosm_wait(struct kosm_device *dev, uint32_t what, uint32_t index, uint64_t value
    kosm_publish(dev);
    /* KOSM_WAIT_SPIN_US (0): spin that long before the kernel. Measured:
     * 30 us saved no interrupt in the cube or the CS2-like load (the GPU
-    * takes longer) and cost guest CPU, so the default is the short spin. */
-   static int64_t spin_ns = -1;
+    * takes longer) and cost guest CPU, so the default is the short spin.
+    * KOSM_VALUE_SPIN_US (100) for a value (W1, W2: an object's resource id,
+    * a region slot): the ring thread answers a create in ~10 us, while the
+    * kernel's sleep and the interrupt that ends it cost ~85 us. A sampled
+    * view made and written into a descriptor at once took 92-98 us, with
+    * this spin 9-12 us. */
+   static int64_t spin_ns = -1, value_spin_ns = -1;
    if (spin_ns < 0) {
       const char *e = getenv("KOSM_WAIT_SPIN_US");
+      const char *v = getenv("KOSM_VALUE_SPIN_US");
+      value_spin_ns = (v ? atoll(v) : 100) * 1000;
       spin_ns = (e ? atoll(e) : 0) * 1000;
    }
-   const uint64_t spin_end = kosm_now() + (uint64_t)spin_ns;
+   const uint64_t spin_end =
+      kosm_now() + (uint64_t)(what == KOSM_WAIT_VALUE ? value_spin_ns : spin_ns);
    for (unsigned i = 0;; i++) {
       if (kosm_cond(dev, what, index, value))
          return 0;
