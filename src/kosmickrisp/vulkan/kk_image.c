@@ -609,6 +609,12 @@ kk_GetPhysicalDeviceImageFormatProperties2(
                                  pImageFormatInfo->flags))
             return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
                              "a dma-buf is a surface of BGRA8 or RGBA8 in 2D");
+         /* A surface's texture is read and drawn to, never written by a
+          * shader (the bridge's PVG_SURFACE_USAGE, mtl_heap.c): what a
+          * shader stored into it was lost, and another task read zeros. */
+         if (pImageFormatInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT)
+            return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                             "a surface is no storage image");
          ext_mem_props = &kk_dma_buf_mem_props;
          break;
 #endif
