@@ -1126,6 +1126,7 @@ device_destroy(struct pvg_object *object)
       dev->has_reaper = false;
    }
    mtl_release(dev->pieces_target);
+   mtl_release(dev->stand_in);
    mtl_release(dev->scratch);
    mtl_release(dev->zeroes);
    if (dev->own_cpu)

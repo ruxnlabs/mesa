@@ -214,6 +214,11 @@ struct pvg_device {
    struct pvg_texture *pieces_target;
    bool pieces_tried;
 
+   /* A texture of the bridge's own that a pass with nothing attached draws
+    * into, neither loaded nor stored (pvg_device_stand_in). The newest and
+    * largest one; an encoder keeps the one it was given. */
+   struct pvg_texture *stand_in;
+
    /* Memory for commands that the bridge sends of its own: one page, so
     * one placing submit at a time writes it, sends it and waits for it,
     * under `place_lock`. That lock is the outermost but for `view_lock`:
@@ -608,5 +613,25 @@ struct pvg_heap *pvg_heap_new_alone(struct pvg_device *dev, uint64_t size);
 
 /* dev->pieces_target, made at the first call; NULL if it could not be. */
 struct pvg_texture *pvg_device_pieces_target(struct pvg_device *dev);
+
+/* The format of the stand-in, and of colour attachment 0 of a pipeline
+ * that has a fragment function and nothing to draw into: Metal's R8Unorm,
+ * a byte a pixel. */
+#define PVG_STAND_IN_FORMAT MTL_PIXEL_FORMAT_R8_UNORM
+
+/*
+ * A texture of at least width by height for a pass with nothing attached,
+ * kept for the caller; NULL if there is none to be had.
+ *
+ * The device has no such pass: render 26 has no field known for Metal's
+ * defaultRasterSampleCount, which starts as 0, and Metal fails the command
+ * buffer of a pass with no attachment and that count ("Internal Error",
+ * IOGPUCommandQueueErrorDomain 269; seen with Metal alone on a Mac too).
+ * The device then refuses the submit, and ours is lost. With one colour
+ * attachment that is not loaded, not stored and not written, the pass
+ * runs, and its fragment functions do what they do beside drawing.
+ */
+struct pvg_texture *pvg_device_stand_in(struct pvg_device *dev, uint64_t width,
+                                        uint64_t height);
 
 #endif /* PVG_PRIVATE_H */
