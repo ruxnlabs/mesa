@@ -1710,7 +1710,15 @@ held_flush(struct kh_stream *s)
  * encoded again by a Metal 4 program: kernel CPU an encoder 35.5 to 39.5 us
  * with all stages, 29.4 to 31.3 us with these, 26.5 us with no barrier.
  *
- * Off unless GUESTHOUSE_KOSM_BARRIER_STAGES=1; switch file
+ * Checked 2026-12-06 against all stages, in one boot, this and
+ * enc_barriers() off against both on: 2221 dEQP-VK cases (render pass
+ * draws, image clearing, multisample and render_to_image pipelines,
+ * occlusion queries, synchronization2 barriers and events, compute, copies
+ * and blits, fill and update, buffer markers, pipeline barriers) with the
+ * same result case by case; a scene against its reference; the game's
+ * picture and a desktop on this way (KWin, Xwayland, vkcube) the same.
+ *
+ * On unless GUESTHOUSE_KOSM_BARRIER_STAGES=0; switch file
  * GUESTHOUSE_KOSM_BARRIER_STAGES_FILE or kosm/barrier-stages (0 or 1). */
 #define KH_STAGES_RENDER  ((uint32_t)(MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT))
 #define KH_STAGES_COMPUTE ((uint32_t)(MTL_STAGE_DISPATCH | MTL_STAGE_BLIT))
@@ -1720,7 +1728,7 @@ barrier_stages(void)
 {
    static struct kh_switch sw = {"GUESTHOUSE_KOSM_BARRIER_STAGES",
                                  "GUESTHOUSE_KOSM_BARRIER_STAGES_FILE",
-                                 "barrier-stages", 0, -1};
+                                 "barrier-stages", 1, -1};
    return switch_value(&sw) > 0;
 }
 
