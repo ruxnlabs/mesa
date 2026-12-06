@@ -1215,6 +1215,8 @@ mtl_device_create(void)
    util_dynarray_init(&dev->surface_views, NULL);
    util_dynarray_init(&dev->depth_stencils, NULL);
    dev->uapi_version = get_param(fd, PVG_PARAM_UAPI_VERSION);
+   dev->surface_texture_width = (get_param(fd, PVG_PARAM_FEATURES) &
+                                 PVG_FEATURE_SURFACE_TEXTURE_WIDTH) != 0;
    dev->max_objects = get_param(fd, PVG_PARAM_MAX_OBJECTS);
    dev->max_resources = get_param(fd, PVG_PARAM_MAX_RESOURCES);
    /* A kernel driver that takes a list of some thousand says so here, and

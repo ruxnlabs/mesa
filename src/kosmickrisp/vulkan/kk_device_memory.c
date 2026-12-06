@@ -167,8 +167,9 @@ kk_alloc_surface_bo(struct kk_device *dev, struct kk_image *image,
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "a scanout image is one plane, level and layer");
 
-   /* As wide as kk_surface_pitch says; the texture over it is the whole
-    * surface, and the image uses its left part. */
+   /* As wide as kk_surface_pitch says, and the image is its left part. The
+    * texture over it is as wide as the image where the kernel driver takes
+    * that, and the whole surface elsewhere. */
    mtl_heap *heap = mtl_new_heap_surface(dev->mtl_handle,
                                          kk_surface_pitch(width) / 4, height,
                                          &pitch_B);
