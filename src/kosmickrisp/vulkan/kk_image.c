@@ -118,11 +118,28 @@ kk_surface_pitch(uint32_t width)
  * bridge when it is made. Zink
  * asks for an input attachment and a feedback loop with every render
  * target; both are reads as a texture. */
+/* Kosmodrom's helper makes a surface's texture with the usage it is asked
+ * for, so there a surface is a storage image too where its format is one
+ * (not sRGB). The window systems say a swapchain image may be a storage
+ * image whatever the driver says; mpv (libplacebo) asks for it then, and
+ * got no swapchain: no modifier for that usage, out of host memory. */
+#if KK_REMOTE
+#define KK_SURFACE_USAGE_STORAGE VK_IMAGE_USAGE_STORAGE_BIT
+#define KK_SURFACE_FEATURES_STORAGE                                           \
+   (VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |                                    \
+    VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |                      \
+    VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT)
+#else
+#define KK_SURFACE_USAGE_STORAGE    0
+#define KK_SURFACE_FEATURES_STORAGE 0
+#endif
+
 #define KK_SURFACE_USAGE                                                      \
    (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |         \
     VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |                                      \
     VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT |                          \
-    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |        \
+    KK_SURFACE_USAGE_STORAGE)
 
 #define KK_SURFACE_FEATURES                                                   \
    (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |                                    \
@@ -131,7 +148,7 @@ kk_surface_pitch(uint32_t width)
     VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |                           \
     VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |                                     \
     VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |  \
-    VK_FORMAT_FEATURE_2_BLIT_DST_BIT)
+    VK_FORMAT_FEATURE_2_BLIT_DST_BIT | KK_SURFACE_FEATURES_STORAGE)
 #endif
 
 static VkFormatFeatureFlags2
