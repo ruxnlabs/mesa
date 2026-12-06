@@ -153,6 +153,14 @@ mtl_new_heap(mtl_device *device, uint64_t size,
    return heap;
 }
 
+/* A region of its own: a buffer in it lies at the region's start, and a
+ * pass's visibility results are counted from there (PROTOCOL.md, 1.3). */
+mtl_heap *
+mtl_new_heap_alone(mtl_device *device, uint64_t size)
+{
+   return heap_alone(device, size);
+}
+
 mtl_heap *
 mtl_new_heap_pageless(mtl_device *device, uint64_t size)
 {
