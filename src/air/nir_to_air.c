@@ -3918,6 +3918,7 @@ add_results(struct air_ctx *ctx)
       struct air_io_slot *slot = &ctx->outputs[location];
       struct md_list md = {0};
       char user[32];
+      bool widened = false;
 
       if (!slot->used)
          continue;
@@ -3964,6 +3965,22 @@ add_results(struct air_ctx *ctx)
             continue;
          }
       } else {
+         /* A colour output has four components, whatever the shader's
+          * variable has: Metal makes no pipeline of a function whose output
+          * has fewer components than the attachment's format ("fragment
+          * shader color output does not have enough components for the
+          * pixel format"), which Vulkan allows, and takes one with more.
+          * What the shader does not write is zero, and one for alpha, so
+          * that blending by the source's alpha keeps what is drawn. */
+         if (((location >= FRAG_RESULT_DATA0 &&
+               location <= FRAG_RESULT_DATA7) ||
+              (location >= FRAG_RESULT_DATA0 + AIR_DUAL_SOURCE &&
+               location <= FRAG_RESULT_DATA7 + AIR_DUAL_SOURCE)) &&
+             slot->components < 4) {
+            slot->components = 4;
+            widened = true;
+         }
+
          if (location >= FRAG_RESULT_DATA0 && location <= FRAG_RESULT_DATA7) {
             /* The attachment's index, and which source of a blend. */
             md_add_string(ctx, &md, "air.render_target");
@@ -3998,7 +4015,21 @@ add_results(struct air_ctx *ctx)
             continue;
          }
       }
+      unsigned before = ctx->num_results;
       add_result(ctx, location, &md, NULL);
+      if (widened && ctx->num_results > before) {
+         struct air_result *result = &ctx->results[before];
+         struct air_type *element =
+            slot->base_type == nir_type_float
+               ? float_type(ctx, slot->bit_size)
+               : int_type(ctx, slot->bit_size);
+         struct air_value *zero = air_const_null(element);
+         struct air_value *one = slot->base_type == nir_type_float
+                                    ? air_const_float(element, 1.0)
+                                    : air_const_int(element, 1);
+         struct air_value *parts[4] = {zero, zero, zero, one};
+         result->value = air_const_vector(parts, 4);
+      }
    }
 }
 
