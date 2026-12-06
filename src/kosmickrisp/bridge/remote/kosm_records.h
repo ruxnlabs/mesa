@@ -545,18 +545,27 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_s_copy_texture) == 56, "copy texture");
  * blend color, threadgroup dispatches, triangle fill mode.
  * ------------------------------------------------------------------------ */
 
-/* KOSM_OP_CREATE_HEAP: placement MTLHeap on the host (0x80), arg 0. */
+/* KOSM_OP_CREATE_HEAP: placement MTLHeap on the host (0x80), arg 0. With
+ * kind KOSM_HEAP_RANGE (1.6) it is no MTLHeap but a range of the helper's
+ * own addresses with no bytes behind it yet: size a multiple of
+ * KOSM_HOST_PAGE, storage_mode 0. Only CREATE_BUFFER names such a heap. */
+#define KOSM_HEAP_PLACEMENT 0u
+#define KOSM_HEAP_RANGE     1u
 struct kosm_create_heap {
    uint32_t hdr;
    uint32_t id;
    struct kosm_u64 size;
    uint8_t storage_mode;      /* 0 Shared, 2 Private */
-   uint8_t pad[3];
+   uint8_t kind;              /* KOSM_HEAP_*; 0 before 1.6 */
+   uint8_t pad[2];
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_create_heap) == 20, "create heap");
 
 /* KOSM_OP_CREATE_BUFFER: host MTLBuffer standalone or placed in KH_HEAP (0x81),
- * arg 0. GPU address is returned in values[id]. */
+ * arg 0. GPU address is returned in values[id]. Over a heap of kind
+ * KOSM_HEAP_RANGE (1.6) it is a buffer over the range's pages from offset
+ * on, both multiples of KOSM_HOST_PAGE: buffers over the same pages share
+ * their bytes, and the Mac holds bytes only for pages a buffer lies over. */
 struct kosm_create_buffer {
    uint32_t hdr;
    uint32_t id;

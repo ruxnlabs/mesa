@@ -196,6 +196,25 @@ kh_x_buffer_nocopy(void *device, void *ptr, uint64_t size, bool wc)
 }
 
 void *
+kh_x_buffer_over(void *device, void *ptr, uint64_t size,
+                 void (*gone)(void *user), void *user)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTLResourceOptions o = MTLResourceStorageModeShared |
+                             MTLResourceHazardTrackingModeUntracked;
+      return [dev newBufferWithBytesNoCopy:ptr
+                                    length:size
+                                   options:o
+                               deallocator:^(void *p, NSUInteger length) {
+                                  (void)p;
+                                  (void)length;
+                                  gone(user);
+                               }];
+   }
+}
+
+void *
 kh_x_texture(void *device, void *buffer, uint64_t offset, uint32_t stride,
              const struct kosm_create_texture *t)
 {

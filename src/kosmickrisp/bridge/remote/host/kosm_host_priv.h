@@ -68,6 +68,7 @@ struct kh_obj {
    uint32_t max_textures;
    /* heaps and buffers */
    uint64_t gpu, size;
+   struct kh_range *range;            /* a heap of kind KOSM_HEAP_RANGE */
    /* shared events */
    uint32_t slot;
    void *listener_ctx;
@@ -166,6 +167,10 @@ struct kh_ctx {
                                          helper's own range (kosm_host_pieces.c) */
    uint32_t buffers_made;             /* CREATE_BUFFER outside a heap, so far */
    uint64_t buffer_bytes_made;        /* and their bytes (for the close's log) */
+   uint32_t ranges_made;              /* heaps of kind KOSM_HEAP_RANGE, so far */
+   uint64_t range_bytes_made;         /* their sizes */
+   uint32_t range_buffers_made;       /* buffers_made's part over such heaps */
+   uint64_t range_buffer_bytes_made;
    uint64_t block_size;
    /* layout from K_CTX_OPEN, checked */
    uint32_t ring_offset, ring_size;
@@ -306,6 +311,11 @@ void kh_x_pool_drain(void **pool);
 void *kh_x_pool_push(void);
 /* the slot a shared event mirrors into: called on the listener's queue */
 void kh_event_reached(void *target, uint64_t value);
+
+/* A buffer over the helper's own pages (1.6); gone(user) runs when Metal
+ * has let go of it. */
+void *kh_x_buffer_over(void *device, void *ptr, uint64_t size,
+                       void (*gone)(void *user), void *user);
 
 /* Protocol 1.4 Metal helpers */
 void *kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode);

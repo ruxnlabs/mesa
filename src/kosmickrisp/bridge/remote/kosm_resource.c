@@ -34,6 +34,8 @@ heap_destroy(struct kosm_object *object)
    if (!heap->region) {
       if (heap->priv_buf.id)
          kosm_hobj_release(dev, &heap->priv_buf);
+      if (heap->range.id)
+         kosm_hobj_release(dev, &heap->range);
       __atomic_sub_fetch(&dev->private_bytes, heap->size, __ATOMIC_RELAXED);
       return;
    }
@@ -329,30 +331,41 @@ mtl_resource_set_label(mtl_resource *resource, const char *label)
 
 /* Buffers bound to private memory. A heap of private memory is a size
  * alone; the textures in it are the helper's. A buffer bound to it needs
- * bytes and a GPU address, and protocol 1.4 gives them without guest pages:
- * a buffer the helper makes (CREATE_BUFFER). One such buffer as large as the
- * whole heap, made at the heap's first buffer, costs the Mac the heap's size
- * once any byte of it is written (Metal backs a private buffer whole), next
- * to the heap's textures, which lie elsewhere: a game that makes its pools
- * of this memory, for textures and buffers alike, then weighs twice.
- * KOSM_PRIVATE_BUFFERS=own gives each bound buffer bytes of its own size
- * instead: one up to KOSM_PCHUNK_SMALL a range of a chunk of
- * KOSM_PCHUNK_BYTES that such buffers share, a larger one a helper buffer to
- * itself. It is not the default because it breaks aliasing: two buffers
- * bound over the same range of such memory do not share their bytes, which
- * Vulkan promises (dEQP-VK.memory.binding.aliasing.suballocated.buffer_*
- * and its maintenance6 twins fail with it). The default stays one buffer a
- * heap. */
+ * bytes and a GPU address, which the helper gives without guest pages
+ * (CREATE_BUFFER), in one of three ways (dev->private_mode):
+ *
+ * KOSM_PRIVATE_HEAP, the default before 1.6: one private buffer as large as
+ * the whole heap, made at the heap's first buffer. It costs the Mac the
+ * heap's size once any byte of it is written (Metal backs a private buffer
+ * whole), next to the heap's textures, which lie elsewhere: a game that
+ * makes its pools of this memory, for textures and buffers alike, then
+ * weighs twice.
+ *
+ * KOSM_PRIVATE_PAGES, the default from 1.6: the heap is a range of the
+ * helper's addresses with nothing behind it (a heap of kind
+ * KOSM_HEAP_RANGE), and each bound buffer a helper buffer over the pages it
+ * covers. A buffer costs its own pages, and all that Vulkan promises of a
+ * memory holds as with one buffer a heap: the bytes are the memory's.
+ *
+ * KOSM_PRIVATE_OWN (KOSM_PRIVATE_BUFFERS=own): each bound buffer gets bytes
+ * of its own size apart from the memory, one up to KOSM_PCHUNK_SMALL a
+ * range of a chunk of KOSM_PCHUNK_BYTES that such buffers share, a larger
+ * one a helper buffer to itself. As light as pages and on a 1.4 helper,
+ * but it breaks aliasing: two buffers bound over the same range of such
+ * memory do not share their bytes, which Vulkan promises
+ * (dEQP-VK.memory.binding.aliasing.suballocated.buffer_* and its
+ * maintenance6 twins fail with it). */
 #define KOSM_PCHUNK_BYTES (4ull * 1024 * 1024)
 #define KOSM_PCHUNK_SMALL (KOSM_PCHUNK_BYTES / 4)
 #define KOSM_PCHUNK_BASE  (1ull << 32) /* vma offsets: 0 means none */
 #define KOSM_PBUF_ALIGN   256u
 
-/* A helper buffer of size bytes, private storage; waits for its address.
- * priv_lock held. */
+/* A helper buffer of size bytes; waits for its address. With range 0 it is
+ * one of private storage, else one over the pages from offset on of that
+ * heap of kind KOSM_HEAP_RANGE. priv_lock held. */
 static bool
-private_buffer_new(struct kosm_device *dev, uint64_t size,
-                   struct kosm_hobj *out, uint64_t *gpu_out)
+private_buffer_new(struct kosm_device *dev, uint32_t range, uint64_t offset,
+                   uint64_t size, struct kosm_hobj *out, uint64_t *gpu_out)
 {
    uint32_t id = kosm_new_id(dev, true);
    if (!id)
@@ -363,10 +376,10 @@ private_buffer_new(struct kosm_device *dev, uint64_t size,
                       KOSM_WORDS(struct kosm_create_buffer), 0),
       .id = id,
       .serial = serial,
-      .heap_id = 0,
-      .offset = kosm_u64_make(0),
+      .heap_id = range,
+      .offset = kosm_u64_make(offset),
       .size = kosm_u64_make(size),
-      .options = 0x20u,
+      .options = range ? 0 : 0x20u,
    };
    kosm_ring_write(dev, &r, sizeof(r), true);
    uint64_t gpu = kosm_value_wait(dev, id, serial);
@@ -386,7 +399,7 @@ pchunk_new(struct kosm_device *dev, uint64_t size, bool shared)
    struct kosm_pchunk *c = calloc(1, sizeof(*c));
    if (!c)
       return NULL;
-   if (!private_buffer_new(dev, size, &c->buf, &c->gpu)) {
+   if (!private_buffer_new(dev, 0, 0, size, &c->buf, &c->gpu)) {
       free(c);
       return NULL;
    }
@@ -395,6 +408,48 @@ pchunk_new(struct kosm_device *dev, uint64_t size, bool shared)
    if (shared)
       util_vma_heap_init(&c->vma, KOSM_PCHUNK_BASE, size);
    return c;
+}
+
+/* KOSM_PRIVATE_PAGES: the buffer's bytes are the memory's own, at the
+ * buffer's offset in it. The memory is a range of the helper's addresses
+ * (a heap of kind KOSM_HEAP_RANGE, made at the memory's first such buffer)
+ * with nothing behind it; the buffer is a helper buffer over the pages it
+ * covers. So buffers bound over the same bytes of a memory share them,
+ * whichever is bound first and however they overlap, bytes stay when a
+ * buffer goes, and the Mac holds only pages a buffer lay over. priv_lock
+ * held. */
+static bool
+buffer_place_pages(struct kosm_device *dev, struct kosm_buffer *b)
+{
+   struct kosm_heap *heap = b->heap;
+   if (!heap->range.id) {
+      uint32_t id = kosm_new_id(dev, false);
+      if (!id)
+         return false;
+      struct kosm_create_heap r = {
+         .hdr = KOSM_HDR(KOSM_OP_CREATE_HEAP,
+                         KOSM_WORDS(struct kosm_create_heap), 0),
+         .id = id,
+         .size = kosm_u64_make(align64(heap->size, KOSM_HOST_PAGE)),
+         .kind = KOSM_HEAP_RANGE,
+      };
+      kosm_ring_write(dev, &r, sizeof(r), true);
+      heap->range.id = id;
+   }
+   const uint64_t lo = b->offset & ~(uint64_t)(KOSM_HOST_PAGE - 1);
+   const uint64_t hi = align64(b->offset + MAX2(b->length, 1), KOSM_HOST_PAGE);
+   struct kosm_pchunk *chunk = calloc(1, sizeof(*chunk));
+   if (!chunk)
+      return false;
+   if (!private_buffer_new(dev, heap->range.id, lo, hi - lo, &chunk->buf,
+                           &chunk->gpu)) {
+      free(chunk);
+      return false;
+   }
+   chunk->size = chunk->used = b->priv_size = hi - lo;
+   b->priv_offset = b->offset - lo;
+   STORE_REL(&b->priv, chunk);
+   return true;
 }
 
 /* priv_lock held. */
@@ -505,7 +560,7 @@ heap_ensure_private_buffer(struct kosm_heap *heap)
    pthread_mutex_lock(&dev->priv_lock);
    if (!LOAD_ACQ(&heap->priv_gpu)) {
       uint64_t gpu = 0;
-      if (!private_buffer_new(dev, heap->size, &heap->priv_buf, &gpu)) {
+      if (!private_buffer_new(dev, 0, 0, heap->size, &heap->priv_buf, &gpu)) {
          pthread_mutex_unlock(&dev->priv_lock);
          return false;
       }
@@ -526,7 +581,7 @@ kosm_buffer_private(struct kosm_buffer *b, struct kosm_hobj **named,
    struct kosm_device *dev = heap->dev;
    if (!dev->v14)
       return false;
-   if (!dev->private_own) {
+   if (dev->private_mode == KOSM_PRIVATE_HEAP) {
       if (!heap_ensure_private_buffer(heap))
          return false;
       if (named)
@@ -540,7 +595,9 @@ kosm_buffer_private(struct kosm_buffer *b, struct kosm_hobj **named,
    struct kosm_pchunk *chunk = LOAD_ACQ(&b->priv);
    if (!chunk) {
       pthread_mutex_lock(&dev->priv_lock);
-      if (!b->priv && !buffer_place(dev, b)) {
+      if (!b->priv && !(dev->private_mode == KOSM_PRIVATE_PAGES
+                           ? buffer_place_pages(dev, b)
+                           : buffer_place(dev, b))) {
          pthread_mutex_unlock(&dev->priv_lock);
          return false;
       }

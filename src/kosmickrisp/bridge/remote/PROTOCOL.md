@@ -8,7 +8,7 @@ shares with the Mac's helper process: command streams and a ring in guest RAM, p
 helper (`libkosm_host`, built from `bridge/remote/host/` and this tree's own `bridge/*.m`) replays
 them on Metal 4. Apple's ParavirtualizedGraphics stays for the desktop and the display only.
 
-Version 1.5 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
+Version 1.6 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
 kernel-ring records, and includes `kosm_records.h` (context-ring and stream records) outside kernel
 builds; this file holds the rules.
 A change to a final record layout is a major version step; a new record, or a planned record made
@@ -16,6 +16,18 @@ final, a minor one. The code prefix is `kosm`; the magic `KOSM_MAGIC` still spel
 protocol's working name.
 
 ## Version history
+
+**1.6** (additive; no layout change of an existing record): a heap of kind `KOSM_HEAP_RANGE`.
+`CREATE_HEAP` with `kind` 1 (the byte after `storage_mode`, 0 until now) makes no `MTLHeap` but a
+range of the helper's own addresses, `size` bytes (a multiple of 16 KiB, at most the device's
+longest buffer, `storage_mode` 0), with nothing behind them. `CREATE_BUFFER` with such a heap's id
+makes a buffer over the range's pages from `offset` on (`offset` and `size` multiples of 16 KiB;
+shared storage, no copy), counted as a buffer of the helper's own. Metal holds the pages of each such
+buffer from its first use; pages no buffer lay over cost nothing. Buffers over the same pages are the
+same bytes to the GPU, each at its own address, and a page keeps its bytes until the heap and every
+buffer over it are gone. Only `CREATE_BUFFER` may name such a heap (a texture placed in it is
+refused with `KOSM_ERR_ID`). A guest sends the kind only to a helper whose device page says 1.6 or
+later; the guest kernel is not involved. Use: buffers bound to private memory (section 6).
 
 **1.5** (additive; no layout change of an existing record): a region of kind `KOSM_REGION_PAGES`
 (4), guest RAM in pieces. `K_REGION_NEW` then carries in `where` the guest physical address of a
@@ -500,19 +512,30 @@ value slot is written only after its object exists).
   `gpuAddress` into the region slot. Buffers are `region + offset`; their GPU address is base +
   offset; their CPU pointer is the process's mapping (`mmap` of the region through the DRM node) +
   offset. Coherent both ways without flushes.
-- **Buffers in private memory** (1.4 records). A buffer bound to memory of the pageless type has no
-  region. The guest gives it bytes the helper owns (`CREATE_BUFFER`, private storage): by default one
-  buffer as large as the whole memory, made at the first buffer bound to it, each bound buffer at its
-  offset in it; its GPU address and its place in copies and linear textures (`KOSM_REF_BUFFER_BIT`)
-  are that buffer's. Metal backs a private buffer (and a private placement heap) whole once one byte
-  of it is used (8 buffers of 256 MiB with 16 MiB written in each: 2,077 MiB of footprint), so a game
-  that makes its pools of this type for textures and buffers alike weighs on the Mac a second time
-  (Counter-Strike 2: 2.1-2.4 GB in 12-13 such buffers). `KOSM_PRIVATE_BUFFERS=own` in the guest's
-  environment gives each bound buffer bytes of its own size instead (up to 1 MiB a range of a 4 MiB
-  buffer that such buffers share, above that a buffer to itself; Counter-Strike 2: 0.58 GB in about
-  100). It is not the default: two buffers bound over the same range of such memory then do not
-  share bytes, and bytes do not outlive the buffer bound there, which breaks Vulkan's aliasing
-  (`dEQP-VK.memory.binding.aliasing.suballocated.buffer_*` and the `maintenance6` twins fail).
+- **Buffers in private memory** (1.4 records, 1.6 heaps). A buffer bound to memory of the pageless
+  type has no region; the guest gives it bytes the helper owns, in one of three ways
+  (`KOSM_PRIVATE_BUFFERS` in the guest's environment):
+  - `pages`, the default with a 1.6 helper. The memory is a heap of kind `KOSM_HEAP_RANGE`, made at
+    the first buffer bound to it that needs an address; each bound buffer is a `CREATE_BUFFER` over
+    the 16 KiB pages its bytes cover, and lies in it at its offset within its first page. The bytes
+    are the memory's own at the buffer's offset: buffers bound over the same bytes share them
+    however they overlap and whichever came first, and bytes stay when a buffer goes, as Vulkan
+    promises. The Mac holds only the pages a buffer lay over (Counter-Strike 2: about 5,500 such
+    buffers over 12 memories of 2.1 GB, Metal's allocated size at its peak 4.0 GiB against 5.5).
+  - `heap`, the default before 1.6. One private buffer as large as the whole memory, made at the
+    first buffer bound to it, each bound buffer at its offset in it. The same promises, but Metal
+    backs a private buffer (and a private placement heap, and a buffer over untouched pages) whole
+    once one byte of it is used (8 private buffers of 256 MiB with 16 MiB written in each: 2,077 MiB
+    of footprint), so a game that makes its pools of this type for textures and buffers alike
+    weighs on the Mac a second time (Counter-Strike 2: 2.1-2.4 GB in 12-13 such buffers).
+  - `own`. Each bound buffer gets bytes of its own size apart from the memory (up to 1 MiB a range
+    of a 4 MiB private buffer that such buffers share, above that a buffer to itself). As light as
+    `pages`, on a 1.4 helper too, but two buffers bound over the same range do not share bytes and
+    bytes do not outlive the buffer bound there
+    (`dEQP-VK.memory.binding.aliasing.suballocated.buffer_*` and the `maintenance6` twins fail).
+
+  In each way the buffer's GPU address and its place in copies and linear textures
+  (`KOSM_REF_BUFFER_BIT`) are those of the helper buffer it lies in.
 - **Arenas.** The guest driver asks the kernel for regions in arena sizes (64 MiB suggested, larger
   ones on demand), keeps one spare, and places `mtl_new_heap` inside them (its own sub-allocator, as
   `bridge/pvg`'s slabs). Only a heap bigger than an arena gets a region of its own.
