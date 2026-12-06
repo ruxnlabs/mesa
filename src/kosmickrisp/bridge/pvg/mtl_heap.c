@@ -942,9 +942,14 @@ texture_destroy(struct pvg_object *object)
  * MTLStorageModeShared, from Metal's public headers: the cube's picture on
  * the display, the one form of kind 11 the helper has taken. A surface an
  * image of BGRA8 sRGB lies over has its texture in MTLPixelFormatBGRA8Unorm_
- * sRGB: the same bytes, written and read through the sRGB curve. */
+ * sRGB: the same bytes, written and read through the sRGB curve. One of
+ * RGBA8 (MTLPixelFormatRGBA8Unorm and its sRGB form) has its texture in that
+ * format: Metal lays a texture of any format of four bytes a pixel over an
+ * IOSurface and writes the bytes in the texture's order. */
 #define PVG_SURFACE_FORMAT 80
 #define PVG_SURFACE_FORMAT_SRGB 81
+#define PVG_SURFACE_FORMAT_RGBA 70
+#define PVG_SURFACE_FORMAT_RGBA_SRGB 71
 #define PVG_SURFACE_USAGE 5
 #define PVG_SURFACE_STORAGE 0
 
@@ -965,11 +970,13 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
        align(layout->width_px, 4) != h->width ||
        layout->height_px != h->height || offset != 0 ||
        (layout->format.mtl != PVG_SURFACE_FORMAT &&
-        layout->format.mtl != PVG_SURFACE_FORMAT_SRGB)) {
+        layout->format.mtl != PVG_SURFACE_FORMAT_SRGB &&
+        layout->format.mtl != PVG_SURFACE_FORMAT_RGBA &&
+        layout->format.mtl != PVG_SURFACE_FORMAT_RGBA_SRGB)) {
       pvg_fault(dev, PVG_E_surface_texture_shape,
                 PVG_NUMS(h->width, h->height, layout->width_px,
                          layout->height_px, layout->format.mtl),
-                "a surface's texture is one level of %ux%u in BGRA8, "
+                "a surface's texture is one level of %ux%u in BGRA8 or RGBA8, "
                 "and this is %ux%u format %u with %u levels",
                 h->width, h->height, layout->width_px, layout->height_px,
                 layout->format.mtl, layout->levels);
