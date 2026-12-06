@@ -123,6 +123,10 @@ struct kosm_host_pipeline_stats {
    uint64_t archive_open_ns;    /* 0: no archive file at start */
    uint64_t archive_bytes;      /* at open, then after each save */
    uint64_t saves;
+   uint64_t build_ns;           /* builds, from handed to Metal to ended, summed */
+   uint64_t build_max_ns;
+   uint64_t archive_hits;       /* built pipelines an opened archive had */
+   uint64_t archived;           /* built pipelines none had: into this process's */
 };
 void kosm_host_pipelines_stats(struct kosm_host_pipelines *p,
                               struct kosm_host_pipeline_stats *out);

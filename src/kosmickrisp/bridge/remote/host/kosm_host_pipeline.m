@@ -38,6 +38,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#import <objc/runtime.h>
+
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <stdatomic.h>
@@ -90,9 +92,13 @@ struct kosm_host_pipelines {
    struct {
       _Atomic uint64_t libraries, library_hits, library_refused, queued,
          built, refused, waits, wait_ns, wait_max_ns, saves, archive_bytes,
-         hurried;
+         hurried, build_ns, build_max_ns, archive_hits, archived;
    } st;
    uint64_t archive_open_ns;
+   dispatch_source_t reporter;   /* GUESTHOUSE_KOSM_STATS_MS: a line of the counters */
+   FILE *dump;                   /* GUESTHOUSE_KOSM_PIPELINE_DUMP: what was asked for */
+   NSString *dump_dir;
+   os_unfair_lock dump_lock;
 };
 
 struct kosm_host_pipeline {
@@ -105,6 +111,7 @@ struct kosm_host_pipeline {
    _Atomic int started;
    bool slot;                     /* it holds one of the queue's slots */
    dispatch_block_t start;        /* hands the build to Metal's compiler */
+   uint64_t start_ns;             /* when it was handed over */
    uint32_t max_threads;          /* compute: maxTotalThreadsPerThreadgroup */
 };
 
@@ -200,6 +207,88 @@ in_archives(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compu
    return false;
 }
 
+/* GUESTHOUSE_KOSM_STATS_MS: every so many ms one line of the counters on
+ * stderr, while they move (beside the helper's own stats line). */
+static void
+report_start(struct kosm_host_pipelines *p)
+{
+   const char *e = getenv("GUESTHOUSE_KOSM_STATS_MS");
+   uint64_t ms = e ? strtoull(e, NULL, 10) : 0;
+   if (!ms)
+      return;
+   p->reporter = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+      dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+   dispatch_source_set_timer(p->reporter, dispatch_time(DISPATCH_TIME_NOW, ms * NSEC_PER_MSEC),
+                             ms * NSEC_PER_MSEC, ms * NSEC_PER_MSEC / 10);
+   __block uint64_t last = 0;
+   dispatch_source_set_event_handler(p->reporter, ^{
+      uint64_t moved = p->st.queued + p->st.built + p->st.refused + p->st.waits + p->st.libraries +
+                       p->st.library_hits + p->st.archive_hits + p->st.archived + p->st.saves;
+      if (moved == last)
+         return;
+      last = moved;
+      fprintf(stderr,
+              "kosm pipelines unix=%.3f libraries %llu library_hits %llu queued %llu built %llu refused %llu "
+              "build_ms %.1f build_max_ms %.1f waits %llu hurried %llu wait_ms %.1f wait_max_ms %.1f "
+              "in_archive %llu archived %llu saves %llu archive_bytes %llu\n",
+              clock_gettime_nsec_np(CLOCK_REALTIME) / 1e9, (unsigned long long)p->st.libraries,
+              (unsigned long long)p->st.library_hits, (unsigned long long)p->st.queued,
+              (unsigned long long)p->st.built, (unsigned long long)p->st.refused, p->st.build_ns / 1e6,
+              p->st.build_max_ns / 1e6, (unsigned long long)p->st.waits, (unsigned long long)p->st.hurried,
+              p->st.wait_ns / 1e6, p->st.wait_max_ns / 1e6, (unsigned long long)p->st.archive_hits,
+              (unsigned long long)p->st.archived, (unsigned long long)p->st.saves,
+              (unsigned long long)p->st.archive_bytes);
+   });
+   dispatch_resume(p->reporter);
+}
+
+/* GUESTHOUSE_KOSM_PIPELINE_DUMP=DIR (debugging): every library's bytes as
+ * DIR/lib-<key>.bin and one line a library and a pipeline in
+ * DIR/pipelines-<pid>.txt, enough to ask for the same again without a guest. */
+static char dump_key_tag;
+
+static void
+dump_start(struct kosm_host_pipelines *p)
+{
+   const char *dir = getenv("GUESTHOUSE_KOSM_PIPELINE_DUMP");
+   if (!dir || !dir[0])
+      return;
+   p->dump_dir = @(dir);
+   [[NSFileManager defaultManager] createDirectoryAtPath:p->dump_dir withIntermediateDirectories:YES
+                                              attributes:nil error:nil];
+   p->dump = fopen([NSString stringWithFormat:@"%@/pipelines-%d.txt", p->dump_dir, getpid()].UTF8String, "a");
+   p->dump_lock = OS_UNFAIR_LOCK_INIT;
+}
+
+static NSString *
+hex(const void *bytes, size_t n)
+{
+   NSMutableString *s = [NSMutableString stringWithCapacity:n * 2];
+   for (size_t i = 0; i < n; i++)
+      [s appendFormat:@"%02x", ((const uint8_t *)bytes)[i]];
+   return s;
+}
+
+static void
+dump_line(struct kosm_host_pipelines *p, NSString *line)
+{
+   os_unfair_lock_lock(&p->dump_lock);
+   fprintf(p->dump, "%.3f %s\n", now_ns() / 1e6, line.UTF8String);
+   fflush(p->dump);
+   os_unfair_lock_unlock(&p->dump_lock);
+}
+
+/* "<library key> <name>" of a function descriptor, "- -" for none */
+static NSString *
+dump_function(MTL4FunctionDescriptor *f)
+{
+   if (![f isKindOfClass:[MTL4LibraryFunctionDescriptor class]])
+      return @"- -";
+   MTL4LibraryFunctionDescriptor *l = (MTL4LibraryFunctionDescriptor *)f;
+   NSData *k = l.library ? objc_getAssociatedObject(l.library, &dump_key_tag) : nil;
+   return [NSString stringWithFormat:@"%@ %@", k ? hex(k.bytes, k.length) : @"-", l.name ?: @"-"];
+}
+
 struct kosm_host_pipelines *
 kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
 {
@@ -247,6 +336,8 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       p->options = [MTL4CompilerTaskOptions new];
       if (p->archives.count)
          p->options.lookupArchives = p->archives;
+      dump_start(p);
+      report_start(p);
       return p;
    }
 }
@@ -303,6 +394,14 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
       else
          p->libraries[k] = lib;
       os_unfair_lock_unlock(&p->lib_lock);
+      if (p->dump && !had) {
+         objc_setAssociatedObject(lib, &dump_key_tag, k, OBJC_ASSOCIATION_RETAIN);
+         NSString *name = hex(key, sizeof(key));
+         [[NSData dataWithBytes:bytes length:rec->size]
+            writeToFile:[NSString stringWithFormat:@"%@/lib-%@.bin", p->dump_dir, name] atomically:YES];
+         dump_line(p, [NSString stringWithFormat:@"L %@ %u %u %u %u %u", name, kind, rec->size, rec->msl_version,
+                                                 rec->math_mode, rec->math_fp_functions]);
+      }
       atomic_fetch_add(had ? &p->st.library_hits : &p->st.libraries, 1);
       return (__bridge_retained void *)lib;
    }
@@ -375,13 +474,18 @@ archive_later(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool com
    dispatch_async(p->save_queue, ^{
       @autoreleasepool {
          NSError *e = nil;
-         id o = in_archives(p, d, compute) ? nil : compute
+         bool had = in_archives(p, d, compute);
+         id o = had ? nil : compute
             ? (id)[p->archiver newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d
                                                  compilerTaskOptions:p->options error:&e]
             : (id)[p->archiver newRenderPipelineStateWithDescriptor:d compilerTaskOptions:p->options
                                                                error:&e];
-         if (o)
+         if (had)
+            atomic_fetch_add(&p->st.archive_hits, 1);
+         if (o) {
             atomic_fetch_add(&p->dirty, 1);
+            atomic_fetch_add(&p->st.archived, 1);
+         }
          atomic_fetch_add(&p->generation, 1);
          bool last = atomic_fetch_sub(&p->pending, 1) == 1;
          dispatch_group_leave(p->inflight);
@@ -398,6 +502,9 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
    struct kosm_host_pipelines *p = pl->owner;
    if (pl->slot)
       dispatch_semaphore_signal(p->slots);
+   uint64_t took = now_ns() - pl->start_ns;
+   atomic_fetch_add(&p->st.build_ns, took);
+   max_store(&p->st.build_max_ns, took);
    if (object) {
       if (what[0] == 'c')
          pl->max_threads = (uint32_t)((id<MTLComputePipelineState>)object).maxTotalThreadsPerThreadgroup;
@@ -460,8 +567,12 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
    struct kosm_create_render_pipeline r = *rec;
    MTL4FunctionDescriptor *vs = (__bridge MTL4FunctionDescriptor *)vertex;
    MTL4FunctionDescriptor *fs = (__bridge MTL4FunctionDescriptor *)fragment;
+   if (p->dump)
+      dump_line(p, [NSString stringWithFormat:@"R %@ %@ %@", hex(&r, sizeof(r)), dump_function(vs),
+                                              dump_function(fs)]);
    pl->start = ^{
       @autoreleasepool {
+         pl->start_ns = now_ns();
          if (!vs) {
             pipeline_ended(pl, nil, nil, "render", nil);
             return;
@@ -513,8 +624,11 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
    struct kosm_host_pipeline *pl = pipeline_new(p);
    uint32_t max_threads = rec->max_threads;
    MTL4FunctionDescriptor *fn = (__bridge MTL4FunctionDescriptor *)function;
+   if (p->dump)
+      dump_line(p, [NSString stringWithFormat:@"C %u %@", max_threads, dump_function(fn)]);
    pl->start = ^{
       @autoreleasepool {
+         pl->start_ns = now_ns();
          if (!fn) {
             pipeline_ended(pl, nil, nil, "compute", nil);
             return;
@@ -621,6 +735,10 @@ kosm_host_pipelines_stats(struct kosm_host_pipelines *p, struct kosm_host_pipeli
    o->archive_open_ns = p->archive_open_ns;
    o->archive_bytes = p->st.archive_bytes;
    o->saves = p->st.saves;
+   o->build_ns = p->st.build_ns;
+   o->build_max_ns = p->st.build_max_ns;
+   o->archive_hits = p->st.archive_hits;
+   o->archived = p->st.archived;
 }
 
 void
@@ -628,9 +746,15 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
 {
    if (!p)
       return;
+   if (p->reporter)
+      dispatch_source_cancel(p->reporter);
    dispatch_group_wait(p->inflight, DISPATCH_TIME_FOREVER);
    kosm_host_pipelines_save(p);
+   if (p->dump)
+      fclose(p->dump);
    @autoreleasepool {
+      p->reporter = nil;
+      p->dump_dir = nil;
       p->device = nil;
       p->compiler = nil;
       p->archiver = nil;
