@@ -432,6 +432,9 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    /* Set global visibility buffer */
    mtl_render_pass_descriptor_set_visibility_buffer(
       pass_descriptor, dev->occlusion_queries.bo->map);
+#if KK_REMOTE
+   cmd->state.gfx.occlusion.page = dev->occlusion_queries.bo;
+#endif
 
    // TODO_KOSMICKRISP Fragment shading rate support goes here if Metal supports
    // it
@@ -1582,7 +1585,14 @@ kk_gfx_frag_used_tex_sets_mask(const struct kk_cmd_buffer *cmd)
  * helper accumulates now, and the pass is still ended here before its
  * 16000th query (its stores forced, as at a barrier split) and starts again
  * at the next encoder use. Counted per flush of a query, which may count one
- * twice: the pass ends early, never late. */
+ * twice: the pass ends early, never late.
+ *
+ * And Metal writes a visibility result only below 256 KiB from the start of
+ * the pass's visibility buffer, which the helper makes of the whole region
+ * the pass names: a result further in read 0, with no error. So the pass's
+ * visibility buffer is the page of the table the query lies in, a region of
+ * its own, and the pass is ended in the same way where its queries go on in
+ * another page. */
 static void
 kk_flush_occlusion_count(struct kk_cmd_buffer *cmd)
 {
@@ -1590,14 +1600,28 @@ kk_flush_occlusion_count(struct kk_cmd_buffer *cmd)
 
    if (!(gfx->dirty & KK_DIRTY_OCCLUSION) ||
        gfx->occlusion.mode == MTL_VISIBILITY_RESULT_MODE_DISABLED ||
-       !gfx->render_pass_descriptor || !cmd->metal.render)
+       !gfx->render_pass_descriptor)
       return;
 
-   if (cmd->metal.render != gfx->occlusion.enc) {
-      gfx->occlusion.enc = cmd->metal.render;
-      gfx->occlusion.enc_queries = 0;
+   const struct kk_bo *page = kk_query_table_page(
+      &kk_cmd_buffer_device(cmd)->occlusion_queries, gfx->occlusion.index);
+   bool cut = false;
+   if (page != gfx->occlusion.page) {
+      mtl_render_pass_descriptor_set_visibility_buffer(
+         gfx->render_pass_descriptor, page->map);
+      gfx->occlusion.page = page;
+      cut = cmd->metal.render != NULL;
    }
-   if (++gfx->occlusion.enc_queries <= KK_REMOTE_PASS_QUERIES)
+
+   if (cmd->metal.render) {
+      if (cmd->metal.render != gfx->occlusion.enc) {
+         gfx->occlusion.enc = cmd->metal.render;
+         gfx->occlusion.enc_queries = 0;
+      }
+      if (++gfx->occlusion.enc_queries > KK_REMOTE_PASS_QUERIES)
+         cut = true;
+   }
+   if (!cut)
       return;
 
    kk_apply_attachment_store_ops(cmd, true);

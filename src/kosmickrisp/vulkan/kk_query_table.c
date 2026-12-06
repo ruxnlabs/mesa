@@ -21,7 +21,7 @@ kk_query_table_page_locked(struct kk_device *dev, struct kk_query_table *table,
       return VK_SUCCESS;
 
    const uint64_t size = (uint64_t)table->page_queries * query_size;
-#if KK_PVG && !KK_REMOTE
+#if KK_PVG
    if (table->alone)
       return kk_alloc_bo_alone(dev, &dev->vk.base, size, 256,
                                &table->pages[page]);

@@ -72,8 +72,12 @@ sample count is its attachments'; a draw whose pipeline's sample count differs i
 count of 1 under 4-sample pipelines restarted the Mac's GPU in the CTS's renderpass group). Every
 pass with a visibility region accumulates (`visibilityResultType`): under Metal 4's default reset
 about 16,383 results of a command buffer's passes in a row are kept and later ones read 0; the guest
-zeroes queries when it resets them. Guest: a pass restarts before its 16,000th occlusion query (kept
-from before the accumulate rule); timestamps carry no record — a resolve names guest memory and the
+zeroes queries when it resets them. Metal writes a visibility result only below 256 KiB from the start
+of the pass's visibility buffer, which is the whole region (or buffer) the pass names; a result's place
+further in is taken without an error and the result is lost (the query reads 0). Guest: its occlusion
+results lie in regions of their own, pages of 32,768 results (256 KiB); a pass names the page of its
+queries as its visibility region and restarts where its queries go on in another page; a pass also
+restarts before its 16,000th occlusion query (kept from before the accumulate rule); timestamps carry no record — a resolve names guest memory and the
 guest writes the commit's `gpu_end_ns` there, rising per device, all timestamps of one commit equal,
 the clock the Mac's GPU end time; the guest asks for 262,144 value slots in `BYPASS_OPEN`; the common
 WSI's dma-buf sync check is answered yes, so present puts the queue's `BYPASS_FENCE` on the swapchain

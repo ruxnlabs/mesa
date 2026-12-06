@@ -204,6 +204,10 @@ struct kk_graphics_state {
        * is restarted before that. */
       const void *enc;
       uint32_t enc_queries;
+      /* The page of the device's table of occlusion queries that is the
+       * pass descriptor's visibility buffer: Metal writes a result only
+       * below 256 KiB from that buffer's start. */
+      const struct kk_bo *page;
 #endif
    } occlusion;
 
