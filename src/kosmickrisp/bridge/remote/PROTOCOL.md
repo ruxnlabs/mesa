@@ -348,12 +348,15 @@ Nothing else in the table of section 13 waits. Pipeline and library failures do 
 call (section 8).
 
 **Every wait ends.** Before any wait W1-W6 the guest publishes `ring_head` and rings the doorbell if
-the helper sleeps (§5), so the record it waits for is on its way. A wait spins a short while, then
-sleeps in `DRM_PVG_BYPASS_WAIT`: W1 and W2 on `KOSM_WAIT_VALUE` (the helper bumps `values_seq` after
-writing any value or region slot and interrupts if the bit is set), W5 on queue or event, W6 on
-consumed or completions. Every spin iteration and every wake checks the context's `state` and the
-device page's `helper_state` and `helper_epoch`: any change ends the wait with
-`VK_ERROR_DEVICE_LOST`. The kernel ends every sleeper when it marks a context `HELPER_GONE` or `LOST`.
+the helper sleeps (§5), so the record it waits for is on its way. A wait spins a short while (W1
+and W2 up to 100 µs, as the ring thread answers a create in a few µs and the sleep and interrupt cost
+~85 µs; the others not at all by default), then sleeps in `DRM_PVG_BYPASS_WAIT`: W1 and W2 on
+`KOSM_WAIT_VALUE` (the helper bumps `values_seq` after writing any value or region slot and
+interrupts if the bit is set), W5 on queue or event, W6 on consumed or completions (the helper
+interrupts when it moves `consumed` and the bit `KOSM_WAIT_CONSUMED` is set). Every spin iteration
+and every wake checks the context's `state` and the device page's `helper_state` and
+`helper_epoch`: any change ends the wait with `VK_ERROR_DEVICE_LOST`. The kernel ends every sleeper
+when it marks a context `HELPER_GONE` or `LOST`.
 
 **Per-image system work that is not a wait** (presentation through KMS or a compositor): one
 `BYPASS_FENCE` ioctl (present fence out), one `BYPASS_GATE` ioctl (acquire fence in, when the

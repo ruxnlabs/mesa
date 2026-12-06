@@ -139,7 +139,10 @@ kh_refuse_rec(struct kh_ctx *c, uint32_t err, uint64_t pos, const uint32_t *rec,
  * Completion (Metal's feedback thread)
  * ------------------------------------------------------------------------ */
 
-static void
+/* true when consumed moved: the caller, out of the lock, wakes a W6 waiter
+ * (kh_maybe_irq KOSM_WAIT_CONSUMED; without it a full ring slept to the end
+ * of its 100 ms slice) */
+static bool
 update_consumed(struct kh_ctx *c)
 {
    /* compl_lock held: the ring position up to which records and their
@@ -156,7 +159,9 @@ update_consumed(struct kh_ctx *c)
                             memory_order_release);
       atomic_store_explicit((_Atomic uint64_t *)&c->kctx->consumed, consumed,
                             memory_order_release);
+      return true;
    }
+   return false;
 }
 
 void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
@@ -298,8 +303,10 @@ encode_main(void *arg)
       }
       pthread_mutex_lock(&c->compl_lock);
       c->encoded_pos[q->index] = w->ring_end;
-      update_consumed(c);
+      const bool moved = update_consumed(c);
       pthread_mutex_unlock(&c->compl_lock);
+      if (moved)
+         kh_maybe_irq(c, KOSM_WAIT_CONSUMED);
       free(w);
    }
    atomic_fetch_add(&c->host->encode_cpu_retired, thread_cpu_ns(q->thread_port));
@@ -666,8 +673,10 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
    atomic_store_explicit((_Atomic uint64_t *)&c->hdr->ring_tail, c->tail,
                          memory_order_release);
    pthread_mutex_lock(&c->compl_lock);
-   update_consumed(c);
+   const bool moved = update_consumed(c);
    pthread_mutex_unlock(&c->compl_lock);
+   if (moved)
+      kh_maybe_irq(c, KOSM_WAIT_CONSUMED);
    return true;
 }
 

@@ -186,6 +186,7 @@ struct kh_ctx {
 
    pthread_mutex_t compl_lock;        /* completions, consumed, graves */
    struct kh_grave *graves;
+   struct kh_grave **graves_tail;     /* the last grave's next (NULL: &graves) */
    pthread_mutex_t buf_lock;          /* live KH_BUFFER gpu ranges (addr_check) */
    struct kh_buf_range *bufs;
    uint32_t buf_count, buf_cap;

@@ -290,11 +290,13 @@ kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
    g->region = r;
    g->free_seq = free_seq;
    pthread_mutex_lock(&c->compl_lock);
-   /* append: region frees are answered in free_seq order */
-   struct kh_grave **p = &c->graves;
-   while (*p)
-      p = &(*p)->next;
-   *p = g;
+   /* append: region frees are answered in free_seq order. At the kept
+    * tail: a walk to the end made a burst of destroys quadratic (40,000
+    * views: 31 us a destroy, most of it the walk) */
+   if (!c->graves_tail)
+      c->graves_tail = &c->graves;
+   *c->graves_tail = g;
+   c->graves_tail = &g->next;
    pthread_mutex_unlock(&c->compl_lock);
 }
 
@@ -326,6 +328,7 @@ kh_reap(struct kh_ctx *c)
       *tail = g;
       tail = &g->next;
    }
+   c->graves_tail = p; /* the next of the last grave kept, or &graves */
    pthread_mutex_unlock(&c->compl_lock);
 
    bool freed = false;
@@ -2958,6 +2961,7 @@ kh_ctx_release_all(struct kh_ctx *c)
       kh_region_release(c, atomic_load(&c->regions[r]));
       c->regions[r] = NULL;
    }
+   c->graves_tail = &c->graves;
    while (c->graves) {
       struct kh_grave *g = c->graves;
       c->graves = g->next;
