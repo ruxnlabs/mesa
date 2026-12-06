@@ -1298,10 +1298,31 @@ mtl_commit_options_add_feedback_handler(mtl_commit_options *options,
    util_dynarray_append(&o->feedback, f);
 }
 
+/* A shared event's value as its slot has it. An event that took a slot
+ * another event had (sync_new) counts from that one's highest value on. */
+static uint64_t
+sync_slot_value(const struct kosm_sync *s, uint64_t value)
+{
+   return value > UINT64_MAX - s->base ? UINT64_MAX : s->base + value;
+}
+
+static void
+sync_reaches(struct kosm_sync *s, uint64_t slot_value)
+{
+   uint64_t prev = __atomic_load_n(&s->high, __ATOMIC_RELAXED);
+   while (slot_value > prev &&
+          !__atomic_compare_exchange_n(&s->high, &prev, slot_value, false,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      ;
+}
+
 static void
 queue_event(struct kosm_queue *q, uint32_t op, struct kosm_sync *s,
             uint64_t value)
 {
+   value = sync_slot_value(s, value);
+   if (op == KOSM_OP_QUEUE_SIGNAL)
+      sync_reaches(s, value);
    struct kosm_queue_event r = {
       .hdr = KOSM_HDR(op, KOSM_WORDS(struct kosm_queue_event), q->index),
       .event = s->n.h.id,
@@ -1501,25 +1522,65 @@ mtl_device_add_fence_in(mtl_device *device, int fd)
 
 /* --- sync objects -------------------------------------------------------- */
 
+/* Event slots beyond which a slot is not used again: an event that was
+ * taken that far (a timeline's values are the program's) leaves no room
+ * above it. */
+#define KOSM_EVENT_SLOT_HIGH_MAX (1ull << 62)
+
 static void
 sync_destroy(struct kosm_object *object)
 {
    struct kosm_sync *s = (struct kosm_sync *)object;
-   kosm_hobj_release(s->n.dev, &s->n.h);
+   struct kosm_device *dev = s->n.dev;
+   kosm_hobj_release(dev, &s->n.h);
+   if (s->kind == KOSM_SYNC_SHARED_EVENT) {
+      /* No record names the event from here on. Those written before may
+       * still raise the slot, but to nothing above `high`. */
+      struct kosm_free_event_slot f = {
+         .slot = s->slot,
+         .high = MAX2(__atomic_load_n(&s->high, __ATOMIC_RELAXED),
+                      __atomic_load_n(&s->last_set, __ATOMIC_RELAXED)),
+      };
+      if (f.high < KOSM_EVENT_SLOT_HIGH_MAX) {
+         pthread_mutex_lock(&dev->id_lock);
+         util_dynarray_append(&dev->free_event_slots, f);
+         pthread_mutex_unlock(&dev->id_lock);
+      }
+   }
 }
 
 static struct kosm_sync *
 sync_new(struct kosm_device *dev, uint32_t kind)
 {
    uint32_t slot = 0;
+   uint64_t base = 0;
    if (kind == KOSM_SYNC_SHARED_EVENT) {
-      /* Event slots are not used again: the helper only ever raises one
-       * (max), so an old event's value would stay in it. */
+      /* A slot no event had yet, while there is one. Then the slot of an
+       * event that is gone: the helper only ever raises a slot (max), so
+       * the old event's value stays in it, and the new event counts from
+       * the highest value the old one was ever asked to reach (`base`,
+       * added to every value that goes out and taken from every value
+       * read). A program that makes a fence or a semaphore an image would
+       * otherwise have none after 4032 of them (every Vulkan sync object
+       * is a shared event). */
       const uint32_t ours = dev->k.events_count > KOSM_GUEST_GATE_SLOTS
                                ? dev->k.events_count - KOSM_GUEST_GATE_SLOTS
                                : 0;
-      slot = __atomic_fetch_add(&dev->next_event_slot, 1, __ATOMIC_RELAXED);
-      if (slot >= ours) {
+      bool have = false;
+      pthread_mutex_lock(&dev->id_lock);
+      if (dev->next_event_slot < ours) {
+         slot = dev->next_event_slot++;
+         have = true;
+      } else if (util_dynarray_num_elements(&dev->free_event_slots,
+                                            struct kosm_free_event_slot)) {
+         struct kosm_free_event_slot f = util_dynarray_pop(
+            &dev->free_event_slots, struct kosm_free_event_slot);
+         slot = f.slot;
+         base = f.high;
+         have = true;
+      }
+      pthread_mutex_unlock(&dev->id_lock);
+      if (!have) {
          fprintf(stderr, "kosm: no event slot left (%u)\n", ours);
          return NULL;
       }
@@ -1534,6 +1595,9 @@ sync_new(struct kosm_device *dev, uint32_t kind)
    s->n.h.id = id;
    s->kind = kind;
    s->slot = slot;
+   s->base = base;
+   s->last_set = base;
+   s->high = base;
    struct kosm_create_sync r = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(struct kosm_create_sync),
                      kind),
@@ -1568,7 +1632,8 @@ mtl_shared_event_get_signaled_value(mtl_shared_event *event_handle)
    struct kosm_sync *s = event_handle;
    uint64_t v = LOAD_ACQ(&s->n.dev->k.events[s->slot]);
    uint64_t own = __atomic_load_n(&s->last_set, __ATOMIC_RELAXED);
-   return MAX2(v, own);
+   v = MAX2(v, own);
+   return v > s->base ? v - s->base : 0;
 }
 
 void
@@ -1576,6 +1641,8 @@ mtl_shared_event_set_signaled_value(mtl_shared_event *event_handle,
                                     uint64_t value)
 {
    struct kosm_sync *s = event_handle;
+   value = sync_slot_value(s, value);
+   sync_reaches(s, value);
    uint64_t prev = __atomic_load_n(&s->last_set, __ATOMIC_RELAXED);
    while (value > prev &&
           !__atomic_compare_exchange_n(&s->last_set, &prev, value, false,
@@ -1600,7 +1667,8 @@ mtl_shared_event_wait_until_signaled_value(mtl_shared_event *event_handle,
    int64_t timeout = timeout_ms >= (uint64_t)INT64_MAX / 1000000
                         ? -1
                         : (int64_t)(timeout_ms * 1000000);
-   int ret = kosm_wait(dev, KOSM_WAIT_EVENT, s->slot, value, timeout);
+   int ret = kosm_wait(dev, KOSM_WAIT_EVENT, s->slot,
+                       sync_slot_value(s, value), timeout);
    kosm_device_poll(dev);
    return ret == 0;
 }
