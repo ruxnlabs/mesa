@@ -165,11 +165,28 @@ struct kosm_heap {
    uint64_t priv_gpu;
 };
 
+/* A buffer of the helper's own (protocol 1.4, no guest pages) that buffers
+ * bound to private memory lie in: small ones share a chunk, a large one has
+ * one to itself. */
+struct kosm_pchunk {
+   struct kosm_hobj buf;
+   uint64_t gpu;
+   uint64_t size;
+   uint64_t used;
+   bool shared;
+   struct util_vma_heap vma; /* shared chunks */
+};
+
 struct kosm_buffer {
    struct kosm_object base;
    struct kosm_heap *heap; /* retained */
    uint64_t offset;       /* in the heap's region */
    uint64_t length;
+   /* Bound to private memory: where its bytes lie on the Mac, made at the
+    * first need of an address (kosm_buffer_private). Used only with
+    * KOSM_PRIVATE_BUFFERS=own. */
+   struct kosm_pchunk *priv;
+   uint64_t priv_offset, priv_size;
 };
 
 struct kosm_texture {
@@ -415,13 +432,15 @@ struct kosm_device {
    struct util_dynarray free_event_slots; /* struct kosm_free_event_slot,
                                              under id_lock */
    struct util_dynarray surface_heaps; /* struct kosm_heap *, not retained */
-   /* A heap's private buffer (kosm_heap_ensure_private_buffer). A lock of
-    * its own, taken before ring_lock and never under it or under mem_lock:
-    * the helper's buffer is made by a ring record and waited for with the
-    * lock held, and a library takes ring_lock and then mem_lock for its
-    * bytes (kosm_blob), so making the buffer under mem_lock could stop both
-    * threads for good. */
+   /* Buffers bound to private memory (kosm_resource.c): a heap's priv_buf,
+    * a buffer's priv, the chunks. A lock of its own, taken before
+    * ring_lock and never under it or under mem_lock: the helper's buffer is
+    * made by a ring record and waited for with the lock held, and a library
+    * takes ring_lock and then mem_lock for its bytes (kosm_blob), so making
+    * these buffers under mem_lock could stop both threads for good. */
    pthread_mutex_t priv_lock;
+   struct util_dynarray pchunks; /* struct kosm_pchunk *, the shared ones */
+   bool private_own; /* KOSM_PRIVATE_BUFFERS=own: a buffer its own bytes */
 
    /* queues and completions: under queue_lock */
    pthread_mutex_t queue_lock;
@@ -482,7 +501,8 @@ bool kosm_chunk_get(struct kosm_device *dev, struct kosm_chunk *chunk);
 void kosm_chunks_reclaim_locked(struct kosm_device *dev);
 
 /* kosm_resource.c */
-bool kosm_heap_ensure_private_buffer(struct kosm_heap *heap);
+bool kosm_buffer_private(struct kosm_buffer *b, struct kosm_hobj **named,
+                         uint64_t *offset, uint64_t *gpu);
 
 static inline uint64_t
 kosm_device_consumed(struct kosm_device *dev)

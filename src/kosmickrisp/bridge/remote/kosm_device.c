@@ -847,6 +847,9 @@ mtl_device_create(void)
    util_dynarray_init(&dev->free_value_ids, NULL);
    util_dynarray_init(&dev->free_ids, NULL);
    util_dynarray_init(&dev->arenas, NULL);
+   util_dynarray_init(&dev->pchunks, NULL);
+   const char *pbufs = getenv("KOSM_PRIVATE_BUFFERS");
+   dev->private_own = pbufs && strcmp(pbufs, "own") == 0;
    util_dynarray_init(&dev->free_chunks, NULL);
    util_dynarray_init(&dev->returning_chunks, NULL);
    util_dynarray_init(&dev->returning_blobs, NULL);

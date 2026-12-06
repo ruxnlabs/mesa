@@ -500,6 +500,19 @@ value slot is written only after its object exists).
   `gpuAddress` into the region slot. Buffers are `region + offset`; their GPU address is base +
   offset; their CPU pointer is the process's mapping (`mmap` of the region through the DRM node) +
   offset. Coherent both ways without flushes.
+- **Buffers in private memory** (1.4 records). A buffer bound to memory of the pageless type has no
+  region. The guest gives it bytes the helper owns (`CREATE_BUFFER`, private storage): by default one
+  buffer as large as the whole memory, made at the first buffer bound to it, each bound buffer at its
+  offset in it; its GPU address and its place in copies and linear textures (`KOSM_REF_BUFFER_BIT`)
+  are that buffer's. Metal backs a private buffer (and a private placement heap) whole once one byte
+  of it is used (8 buffers of 256 MiB with 16 MiB written in each: 2,077 MiB of footprint), so a game
+  that makes its pools of this type for textures and buffers alike weighs on the Mac a second time
+  (Counter-Strike 2: 2.1-2.4 GB in 12-13 such buffers). `KOSM_PRIVATE_BUFFERS=own` in the guest's
+  environment gives each bound buffer bytes of its own size instead (up to 1 MiB a range of a 4 MiB
+  buffer that such buffers share, above that a buffer to itself; Counter-Strike 2: 0.58 GB in about
+  100). It is not the default: two buffers bound over the same range of such memory then do not
+  share bytes, and bytes do not outlive the buffer bound there, which breaks Vulkan's aliasing
+  (`dEQP-VK.memory.binding.aliasing.suballocated.buffer_*` and the `maintenance6` twins fail).
 - **Arenas.** The guest driver asks the kernel for regions in arena sizes (64 MiB suggested, larger
   ones on demand), keeps one spare, and places `mtl_new_heap` inside them (its own sub-allocator, as
   `bridge/pvg`'s slabs). Only a heap bigger than an arena gets a region of its own.
