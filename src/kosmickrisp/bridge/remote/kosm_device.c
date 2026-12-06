@@ -985,6 +985,16 @@ mtl_device_has_private_buffers(mtl_device *dev)
    return ((struct kosm_device *)dev)->v14;
 }
 
+bool
+mtl_device_surface_takes_rgba8(mtl_device *dev)
+{
+#ifdef _WIN32
+   return false;
+#else
+   return CAPS(dev)->features & KOSM_FEATURE_SURFACE_RGBA8;
+#endif
+}
+
 uint64_t
 mtl_device_pageless_allocated_size(mtl_device *dev)
 {
