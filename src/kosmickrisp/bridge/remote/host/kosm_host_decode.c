@@ -1691,11 +1691,53 @@ held_flush(struct kh_stream *s)
    s->held_after = s->held_before = 0;
 }
 
+/* The late barrier's stages. kk's barrier names every stage Metal has, on
+ * both sides. The helper encodes four: a render encoder has vertex and
+ * fragment work, a compute encoder dispatches and blits (copies, fills,
+ * mipmaps); no pipeline here has tile, object or mesh functions, and
+ * nothing maps sparse pages, builds acceleration structures or runs
+ * networks. With the switch on, the queue barrier waits for those four
+ * stages of the encoders before it and holds back the stages its own
+ * encoder has: the same order between all work there is, said with fewer
+ * stages. Metal's cost for the barrier follows the stages named.
+ *
+ * Measured 2026-12-06 in Counter-Strike 2 (one match, the camera fixed,
+ * three windows of each in turn): the helper's CPU an image 5.73 -> 4.97 ms
+ * (-13 %; 5.63, 5.75, 5.81 against 4.89, 5.07, 4.94), of it Metal's
+ * submission threads 2.81 -> 2.14 ms and 16.7 -> 9.4 million instructions
+ * an image; 136 -> 141 images a second. On the Mac alone, with the encoders
+ * of one second of that game (11567 render passes, 1699 compute encoders)
+ * encoded again by a Metal 4 program: kernel CPU an encoder 35.5 to 39.5 us
+ * with all stages, 29.4 to 31.3 us with these, 26.5 us with no barrier.
+ *
+ * Off unless GUESTHOUSE_KOSM_BARRIER_STAGES=1; switch file
+ * GUESTHOUSE_KOSM_BARRIER_STAGES_FILE or kosm/barrier-stages (0 or 1). */
+#define KH_STAGES_RENDER  ((uint32_t)(MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT))
+#define KH_STAGES_COMPUTE ((uint32_t)(MTL_STAGE_DISPATCH | MTL_STAGE_BLIT))
+
+static int
+barrier_stages(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_BARRIER_STAGES",
+                                 "GUESTHOUSE_KOSM_BARRIER_STAGES_FILE",
+                                 "barrier-stages", 0, -1};
+   return switch_value(&sw) > 0;
+}
+
+/* kind: 1 a render encoder, 2 a compute encoder (as s->enc_kind) */
 static void
-pend_take(struct kh_stream *s)
+pend_take(struct kh_stream *s, uint32_t kind)
 {
    if (s->q && s->q->pend_after && s->enc) {
-      mtl_barrier_after_queue_stages(s->enc, s->q->pend_after, s->q->pend_before);
+      uint32_t after = s->q->pend_after, before = s->q->pend_before;
+      const bool few = barrier_stages();
+      if (few) {
+         after &= KH_STAGES_RENDER | KH_STAGES_COMPUTE;
+         before &= kind == 1 ? KH_STAGES_RENDER : KH_STAGES_COMPUTE;
+      }
+      /* with none of its stages left there is nothing to order */
+      if (!few || (after && before))
+         mtl_barrier_after_queue_stages(s->enc, after, before);
       s->q->pend_after = s->q->pend_before = 0;
    }
 }
@@ -2049,7 +2091,7 @@ render_begin(struct kh_stream *s)
       s->enc = mtl_new_render_command_encoder_with_descriptor(s->cmd, d);
       if (!s->enc)
          err = KOSM_ERR_RANGE;
-      pend_take(s);
+      pend_take(s, 1);
       s->enc_kind = 1;
       s->vis = vr;
       s->vis_region = vis ? b->visibility.region : 0;
@@ -2198,7 +2240,7 @@ stream_record(struct kh_stream *s, bool *end)
          return arg ? KOSM_ERR_OP : KOSM_ERR_STREAM;
       s->enc = mtl_new_compute_command_encoder(s->cmd);
       s->enc_kind = 2;
-      pend_take(s);
+      pend_take(s, 2);
       return s->enc ? KOSM_ERR_NONE : KOSM_ERR_RANGE;
    case KOSM_OP_S_END_ENCODER:
       WANT(1);
