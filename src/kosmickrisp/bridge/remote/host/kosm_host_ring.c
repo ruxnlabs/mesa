@@ -389,7 +389,10 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
    if (h->ctx[index]) /* a reopen without close: the old one is gone */
       ctx_close(h, h->ctx[index], false);
    struct kosm_kernel_ctx *kctx = &h->kb->ctx[index];
-   if (o->pad || (o->kind != KOSM_REGION_GUEST && o->kind != KOSM_REGION_WINDOW) ||
+   /* a block in pieces (1.5): pad is the number of pieces in its table */
+   const bool pieces = o->kind == KOSM_REGION_PAGES;
+   if ((o->pad && !pieces) ||
+       (o->kind != KOSM_REGION_GUEST && o->kind != KOSM_REGION_WINDOW && !pieces) ||
        (o->version >> 16) != KOSM_VERSION_MAJOR || !layout_ok(o)) {
       kh_log(h, KOSM_HOST_LOG_ERROR, "K_CTX_OPEN %u: bad layout", index);
       kctx->state = KOSM_STATE_REFUSED;
@@ -417,14 +420,25 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
    c->kctx = kctx;
    pthread_mutex_init(&c->compl_lock, NULL);
    pthread_mutex_init(&c->buf_lock, NULL);
-   c->block = h->cfg.map(h->cfg.user, index, 0, o->kind, kosm_u64_get(o->gpa),
-                         o->size);
+   if (pieces) {
+      char why[160] = "";
+      c->block = kh_pieces_map(h, index, 0, kosm_u64_get(o->gpa), o->pad,
+                               o->size, why, sizeof(why));
+      c->block_pieces = c->block != NULL;
+      if (!c->block)
+         kh_log(h, KOSM_HOST_LOG_ERROR, "K_CTX_OPEN %u: %s", index, why);
+   } else {
+      c->block = h->cfg.map(h->cfg.user, index, 0, o->kind,
+                            kosm_u64_get(o->gpa), o->size);
+   }
    c->regions = calloc(c->regions_count, sizeof(*c->regions));
    c->residency = mtl_new_residency_set(h->device);
    if (!c->block || !c->regions || !c->residency) {
       kh_log(h, KOSM_HOST_LOG_ERROR, "K_CTX_OPEN %u: cannot map or allocate", index);
       kctx->state = KOSM_STATE_REFUSED;
-      if (c->block && h->cfg.unmap)
+      if (c->block_pieces)
+         kh_pieces_unmap(c->block, o->size);
+      else if (c->block && h->cfg.unmap)
          h->cfg.unmap(h->cfg.user, index, 0, c->block, o->size);
       if (c->residency)
          mtl_release(c->residency);
@@ -520,7 +534,9 @@ ctx_close(struct kosm_host *h, struct kh_ctx *c, bool answer)
    mtl_release(c->residency);
    pthread_mutex_destroy(&c->buf_lock);
    free(c->regions);
-   if (h->cfg.unmap)
+   if (c->block_pieces)
+      kh_pieces_unmap(c->block, c->block_size);
+   else if (h->cfg.unmap)
       h->cfg.unmap(h->cfg.user, c->index, 0, c->block, c->block_size);
    if (answer)
       atomic_store_explicit((_Atomic uint32_t *)&c->kctx->closed,
@@ -532,7 +548,10 @@ ctx_close(struct kosm_host *h, struct kh_ctx *c, bool answer)
          break;
       }
    kh_maybe_irq(c, KOSM_WAIT_CLOSE);
-   kh_log(h, KOSM_HOST_LOG_INFO, "ctx %u closed", c->index);
+   kh_log(h, KOSM_HOST_LOG_INFO,
+          "ctx %u closed (pid %u; buffers of its own made: %u, %llu bytes)",
+          c->index, c->pid, c->buffers_made,
+          (unsigned long long)c->buffer_bytes_made);
    free(c);
 }
 

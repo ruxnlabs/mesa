@@ -268,7 +268,9 @@ kh_region_release(struct kh_ctx *c, struct kh_region *r)
       c->residency_dirty = true;
       mtl_release(r->buffer);
    }
-   if (r->ptr && c->host->cfg.unmap)
+   if (r->pieces)
+      kh_pieces_unmap(r->ptr, r->size);
+   else if (r->ptr && c->host->cfg.unmap)
       c->host->cfg.unmap(c->host->cfg.user, c->index, r->id, r->ptr, r->size);
    free(r);
 }
@@ -395,7 +397,7 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
    if (rn->pad || rn->size == 0 || rn->size % KOSM_HOST_PAGE ||
        rn->size > h->dp->caps.max_region_size ||
        (rn->kind != KOSM_REGION_GUEST && rn->kind != KOSM_REGION_WINDOW &&
-        rn->kind != KOSM_REGION_SURFACE) ||
+        rn->kind != KOSM_REGION_SURFACE && rn->kind != KOSM_REGION_PAGES) ||
        (rn->flags & ~(KOSM_REGION_WRITE_COMBINED | KOSM_REGION_STREAMS |
                       KOSM_REGION_IMPORTED))) {
       status = KOSM_ERR_RANGE;
@@ -427,8 +429,19 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
       atomic_store_explicit(&c->regions[id], r, memory_order_release);
       goto answer;
    }
-   r->ptr = h->cfg.map(h->cfg.user, c->index, id, rn->kind,
-                       kosm_u64_get(rn->where), rn->size);
+   if (rn->kind == KOSM_REGION_PAGES) {
+      /* pieces of guest RAM, shown here in a row (kosm_host_pieces.c) */
+      char why[160] = "";
+      r->ptr = kh_pieces_map(h, c->index, id, kosm_u64_get(rn->where),
+                             rn->mapping_id, rn->size, why, sizeof(why));
+      r->pieces = r->ptr != NULL;
+      if (!r->ptr)
+         kh_log(h, KOSM_HOST_LOG_WARN, "ctx %u: region %u refused: %s",
+                c->index, id, why);
+   } else {
+      r->ptr = h->cfg.map(h->cfg.user, c->index, id, rn->kind,
+                          kosm_u64_get(rn->where), rn->size);
+   }
    if (!r->ptr || ((uintptr_t)r->ptr & (KOSM_HOST_PAGE - 1))) {
       status = KOSM_ERR_REGION;
       goto answer;
@@ -450,7 +463,9 @@ answer:
          kosm_host_surface_close(r->surface);
       if (r->buffer)
          mtl_release(r->buffer);
-      if (r->ptr && h->cfg.unmap)
+      if (r->pieces)
+         kh_pieces_unmap(r->ptr, r->size);
+      else if (r->ptr && h->cfg.unmap)
          h->cfg.unmap(h->cfg.user, c->index, id, r->ptr, r->size);
       free(r);
       r = NULL;
@@ -1258,6 +1273,8 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
          return KOSM_ERR_NO_MEMORY;
       }
       if (!hp) {
+         c->buffers_made++;
+         c->buffer_bytes_made += size;
          o->resident = 1;
          mtl_residency_set_add_allocation(c->residency, o->mtl);
          c->residency_dirty = true;

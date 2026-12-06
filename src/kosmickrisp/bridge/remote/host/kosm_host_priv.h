@@ -80,7 +80,8 @@ struct kh_obj {
 struct kh_region {
    uint32_t id, serial, kind, flags;
    uint64_t size;
-   uint8_t *ptr;                      /* host mapping (GUEST/WINDOW) */
+   uint8_t *ptr;                      /* host mapping (GUEST/WINDOW/PAGES) */
+   bool pieces;                       /* PAGES: ptr is the helper's own range */
    void *buffer;                      /* id<MTLBuffer> over ptr */
    uint64_t gpu;
    struct kosm_host_surface *surface;  /* SURFACE regions (module) */
@@ -161,6 +162,10 @@ struct kh_ctx {
    uint32_t pid;
    uint32_t queues;
    uint8_t *block;                    /* host mapping of the context block */
+   bool block_pieces;                 /* the block is in pieces: block is the
+                                         helper's own range (kosm_host_pieces.c) */
+   uint32_t buffers_made;             /* CREATE_BUFFER outside a heap, so far */
+   uint64_t buffer_bytes_made;        /* and their bytes (for the close's log) */
    uint64_t block_size;
    /* layout from K_CTX_OPEN, checked */
    uint32_t ring_offset, ring_size;
@@ -281,6 +286,13 @@ const struct kh_format *kh_format(uint32_t mtl_format);
 void kh_x_fill_caps(void *device, struct kosm_caps *caps);
 void kh_x_clock(void *device, struct kosm_device_page *dp, int64_t counter_offset);
 void *kh_x_buffer_nocopy(void *device, void *ptr, uint64_t size, bool wc);
+
+/* kosm_host_pieces.c: a PAGES region's pieces as one range, or NULL with a
+ * reason; and the range given back. */
+uint8_t *kh_pieces_map(struct kosm_host *h, uint32_t ctx, uint32_t region,
+                       uint64_t table_gpa, uint32_t count, uint64_t size,
+                       char *why, size_t why_len);
+void kh_pieces_unmap(uint8_t *ptr, uint64_t size);
 void *kh_x_texture(void *device, void *buffer, uint64_t offset, uint32_t stride,
                    const struct kosm_create_texture *t);
 void *kh_x_library(void *device, uint32_t kind, const void *bytes, uint64_t size);
