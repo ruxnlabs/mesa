@@ -466,6 +466,8 @@ encoder_new(struct kosm_cmdbuf *cb, bool render)
    cb->stencil_front = cb->stencil_back = 0;
    cb->bias_sent = false;
    cb->fill_mode = 0;
+   cb->amp_count = 1; /* Metal's default: one layer, offset 0 */
+   cb->amp_ids[0] = 0;
    memset(cb->index_len, 0, sizeof(cb->index_len));
    return e;
 }
@@ -1045,9 +1047,15 @@ mtl_set_vertex_amplification_count(mtl_render_encoder *encoder,
                                    uint32_t *layer_ids, uint32_t id_count)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
-   if (id_count == 1 && layer_ids[0] == 0)
-      return; /* the default of one layer */
    id_count = MIN2(id_count, 8);
+   /* Dropped while it is what the encoder has: a new one has one layer, 0.
+    * Not "one layer 0 is the default": a clear in the middle of a pass of
+    * several views sets that, and must get it. */
+   if (id_count == cb->amp_count &&
+       !memcmp(layer_ids, cb->amp_ids, 4 * id_count))
+      return;
+   cb->amp_count = (uint8_t)id_count;
+   memcpy(cb->amp_ids, layer_ids, 4 * id_count);
    uint32_t *p = s_reserve(cb, 4 + 4 * id_count);
    p[0] = KOSM_HDR(KOSM_OP_S_AMPLIFICATION, 1 + id_count, id_count);
    memcpy(p + 1, layer_ids, 4 * id_count);

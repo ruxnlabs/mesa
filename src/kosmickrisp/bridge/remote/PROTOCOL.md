@@ -251,7 +251,7 @@ record names them by `kosm_ref` and size; they may be reused once `consumed` pas
   begins (`S_RENDER_BEGIN` with all attachments, clear values and sample positions).
 - Drop what does not change: the guest keeps the encoder's state and sends a state record only when
   the value differs (pipeline, depth-stencil, raster word, stencil refs, bias, viewports, scissors,
-  tables, store actions, amplification of one layer).
+  tables, store actions, amplification; a new encoder has one layer with offset 0).
 - Short forms: `S_DRAW_SHORT` (12 B), `S_DRAW_INDEXED_SHORT` (16 B: count, first byte from an index
   base slot, base vertex; 4 slots set by `S_INDEX_BASE`), `S_ADDR_DELTA` (4 B: the root table's new
   address as a 14-bit step of 16 B from that binding's last address), object ids below 65,536 in the
@@ -846,7 +846,7 @@ tree's `bridge/mtl_*.h` and `bridge/ns_process_info.h` (static inline functions 
 | 111 | `mtl_set_depth_bias` | encoder | S | S_DEPTH_BIAS | yes |
 | 112 | `mtl_set_depth_clip_mode` | encoder | S | S_RASTER | yes |
 | 113 | `mtl_set_depth_test_bounds` | encoder | S | S_DEPTH_BOUNDS (1.3) |  |
-| 114 | `mtl_set_vertex_amplification_count` | encoder | S | S_AMPLIFICATION (guest drops the default of one layer) | yes |
+| 114 | `mtl_set_vertex_amplification_count` | encoder | S | S_AMPLIFICATION (guest drops it while it is what the encoder has) | yes |
 | 115 | `mtl_render_set_argument_table` | encoder | S | S_RENDER_TABLE | yes |
 | 116 | `mtl_draw_primitives` | encoder | S | S_DRAW_SHORT or S_DRAW | yes |
 | 117 | `mtl_draw_indexed_primitives` | encoder | S | S_DRAW_INDEXED_SHORT (+ S_INDEX_BASE on change) or S_DRAW_INDEXED | yes |

@@ -344,6 +344,8 @@ struct kosm_cmdbuf {
    uint32_t stencil_front, stencil_back;
    bool stencil_sent, bias_sent;
    uint8_t fill_mode;
+   uint8_t amp_count;           /* vertex amplification: layers, and each */
+   uint32_t amp_ids[8];         /* one's render target array index offset */
    float bias[3];
    uint64_t index_addr[4], index_len[4];
    uint32_t index_next;
