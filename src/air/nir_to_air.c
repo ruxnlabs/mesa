@@ -2477,6 +2477,20 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_sample_mask_in:
       *def = sysval(ctx, AIR_SYSVAL_SAMPLE_MASK_IN);
       break;
+   case nir_intrinsic_load_sample_pos:
+   case nir_intrinsic_load_sample_pos_from_id: {
+      /* Metal's get_sample_position(index), as Apple's compiler writes it:
+       * the sample's number and a zero. gl_SamplePosition is that of the
+       * sample the function runs for. */
+      struct air_value *args[] = {
+         intr->intrinsic == nir_intrinsic_load_sample_pos
+            ? sysval(ctx, AIR_SYSVAL_SAMPLE_ID)
+            : to_int(ctx, get_src(ctx, intr->src[0])),
+         const_i32(ctx, 0)};
+      *def = air_call(ctx, "air.get_sample_position.v2f32",
+                      type_for(ctx, nir_type_float, 32, 2), args, 2);
+      break;
+   }
    case nir_intrinsic_load_primitive_id:
       *def = sysval(ctx, AIR_SYSVAL_PRIMITIVE_ID);
       break;
@@ -3628,6 +3642,7 @@ sysvals_of(const nir_intrinsic_instr *intr, bool need[AIR_NUM_SYSVALS])
       need[AIR_SYSVAL_POINT_COORD] = true;
       break;
    case nir_intrinsic_load_sample_id:
+   case nir_intrinsic_load_sample_pos:
       need[AIR_SYSVAL_SAMPLE_ID] = true;
       break;
    case nir_intrinsic_load_sample_mask_in:
