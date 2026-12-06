@@ -1622,47 +1622,65 @@ struct kh_stream {
  * When such a barrier is an encoder's last record, it is held and put on the
  * queue's next encoder as barrierAfterQueueStages with the same stages; the
  * consumer barrier adds no encoder. Same order: every later encoder of the
- * queue waits for this one through the chain.
- *
- * On unless GUESTHOUSE_KOSM_LATE_BARRIER=0. A switch file holding 0 or 1
- * overrides that and is read again at most every 250 ms, for an A/B inside
- * one running game: GUESTHOUSE_KOSM_LATE_BARRIER_FILE, or, when neither
- * variable is set (the app passes no environment to its helper),
- * ~/Library/Application Support/Guesthouse/kosm/late-barrier. */
+ * queue waits for this one through the chain. The switch: late_barrier(). */
+
+/* A switch of the helper: an environment variable (else deflt), which a
+ * switch file holding a number overrides, read again at most every 250 ms,
+ * for an A/B inside one running game: the variable file_env names it, or,
+ * when neither variable is set (the app passes no environment to its
+ * helper), ~/Library/Application Support/Guesthouse/kosm/<name>. */
+struct kh_switch {
+   const char *env, *file_env, *name;
+   int deflt;
+   _Atomic int v;                     /* -1: not read yet */
+   _Atomic uint64_t next_ns;
+   const char *file;
+   char path[1024];
+};
+
 static int
-late_barrier(void)
+switch_value(struct kh_switch *sw)
 {
-   static _Atomic int v = -1;
-   static _Atomic uint64_t next_ns;
-   static const char *file;
-   static char deflt[1024];
-   int now = atomic_load_explicit(&v, memory_order_relaxed);
+   int now = atomic_load_explicit(&sw->v, memory_order_relaxed);
    if (now < 0) {
-      const char *e = getenv("GUESTHOUSE_KOSM_LATE_BARRIER");
-      file = getenv("GUESTHOUSE_KOSM_LATE_BARRIER_FILE");
-      if (!e && !file && getenv("HOME")) {
-         snprintf(deflt, sizeof(deflt),
-                  "%s/Library/Application Support/Guesthouse/kosm/late-barrier",
-                  getenv("HOME"));
-         file = deflt;
+      const char *e = getenv(sw->env);
+      sw->file = getenv(sw->file_env);
+      if (!e && !sw->file && getenv("HOME")) {
+         snprintf(sw->path, sizeof(sw->path),
+                  "%s/Library/Application Support/Guesthouse/kosm/%s",
+                  getenv("HOME"), sw->name);
+         sw->file = sw->path;
       }
-      now = e ? atoi(e) > 0 : 1;
-      atomic_store(&v, now);
+      now = e ? atoi(e) : sw->deflt;
+      if (now < 0)
+         now = 0;
+      atomic_store(&sw->v, now);
    }
-   if (file && *file) {
+   if (sw->file && *sw->file) {
       uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-      if (t >= atomic_load_explicit(&next_ns, memory_order_relaxed)) {
-         atomic_store(&next_ns, t + 250000000ull);
-         FILE *f = fopen(file, "r");
+      if (t >= atomic_load_explicit(&sw->next_ns, memory_order_relaxed)) {
+         atomic_store(&sw->next_ns, t + 250000000ull);
+         FILE *f = fopen(sw->file, "r");
          if (f) {
             int x = 0;
             if (fscanf(f, "%d", &x) == 1)
-               atomic_store(&v, now = x > 0);
+               atomic_store(&sw->v, now = x > 0 ? x : 0);
             fclose(f);
          }
       }
    }
    return now;
+}
+
+/* On unless GUESTHOUSE_KOSM_LATE_BARRIER=0; switch file
+ * GUESTHOUSE_KOSM_LATE_BARRIER_FILE or kosm/late-barrier (0 or 1). */
+static int
+late_barrier(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_LATE_BARRIER",
+                                 "GUESTHOUSE_KOSM_LATE_BARRIER_FILE",
+                                 "late-barrier", 1, -1};
+   return switch_value(&sw) > 0;
 }
 
 static void
