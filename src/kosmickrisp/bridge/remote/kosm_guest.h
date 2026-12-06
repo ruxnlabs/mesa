@@ -415,6 +415,13 @@ struct kosm_device {
    struct util_dynarray free_event_slots; /* struct kosm_free_event_slot,
                                              under id_lock */
    struct util_dynarray surface_heaps; /* struct kosm_heap *, not retained */
+   /* A heap's private buffer (kosm_heap_ensure_private_buffer). A lock of
+    * its own, taken before ring_lock and never under it or under mem_lock:
+    * the helper's buffer is made by a ring record and waited for with the
+    * lock held, and a library takes ring_lock and then mem_lock for its
+    * bytes (kosm_blob), so making the buffer under mem_lock could stop both
+    * threads for good. */
+   pthread_mutex_t priv_lock;
 
    /* queues and completions: under queue_lock */
    pthread_mutex_t queue_lock;
