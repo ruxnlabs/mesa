@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "kk_image_layout.h"
 #include "mtl_argument_table.h"
@@ -233,6 +234,47 @@ tex_slices(const struct kh_obj *t)
    return n;
 }
 
+/* A heap of kind KOSM_HEAP_RANGE (1.6): addresses of the helper's own, as
+ * many as a memory of the guest's that has no pages there. Nothing lies
+ * behind them until a buffer is made over a part (CREATE_BUFFER): Metal
+ * then holds that buffer's pages, and no more. Two buffers over the same
+ * pages are the same bytes to the GPU, each at its own address. The heap
+ * and every buffer over it hold the range; a buffer until Metal lets go of
+ * it. */
+struct kh_range {
+   uint8_t *ptr;
+   uint64_t size;
+   _Atomic uint32_t refs;
+};
+
+static struct kh_range *
+kh_range_new(uint64_t size)
+{
+   struct kh_range *r = calloc(1, sizeof(*r));
+   if (!r)
+      return NULL;
+   void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE,
+                  -1, 0);
+   if (p == MAP_FAILED) {
+      free(r);
+      return NULL;
+   }
+   r->ptr = p;
+   r->size = size;
+   atomic_init(&r->refs, 1);
+   return r;
+}
+
+static void
+kh_range_unref(void *range)
+{
+   struct kh_range *r = range;
+   if (atomic_fetch_sub(&r->refs, 1) != 1)
+      return;
+   munmap(r->ptr, r->size);
+   free(r);
+}
+
 void
 kh_obj_release(struct kh_obj *o)
 {
@@ -250,6 +292,8 @@ kh_obj_release(struct kh_obj *o)
    }
    if (o->mtl)
       mtl_release(o->mtl);
+   if (o->range)
+      kh_range_unref(o->range);
    if (o->surface_region)
       kh_region_release(o->ctx, o->surface_region);
    free(o);
@@ -1213,9 +1257,25 @@ create_argument_table(struct kh_ctx *c,
 static uint32_t
 create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
 {
-   if (arg || hp->pad[0] || hp->pad[1] || hp->pad[2])
+   if (arg || hp->kind > KOSM_HEAP_RANGE || hp->pad[0] || hp->pad[1])
       return KOSM_ERR_OP;
    uint64_t size = kosm_u64_get(hp->size);
+   if (hp->kind == KOSM_HEAP_RANGE) {
+      if (size == 0 || size > c->host->dp->caps.max_buffer_length ||
+          (size & (KOSM_HOST_PAGE - 1)) || hp->storage_mode != 0)
+         return KOSM_ERR_RANGE;
+      struct kh_obj *o;
+      uint32_t err = new_obj(c, hp->id, KH_HEAP, &o);
+      if (err)
+         return err;
+      /* without addresses the heap still stands: a buffer over it then
+       * answers KOSM_ERR_NO_MEMORY in its value */
+      o->range = kh_range_new(size);
+      o->size = size;
+      c->ranges_made++;
+      c->range_bytes_made += size;
+      return publish(c, o);
+   }
    if (size == 0 || size > (1ull << 30) ||
        (hp->storage_mode != 0 && hp->storage_mode != 2))
       return KOSM_ERR_RANGE;
@@ -1248,12 +1308,16 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
        (b->options & ~0x121u))
       return KOSM_ERR_RANGE;
    struct kh_obj *hp = NULL;
+   bool over_range = false;
    if (b->heap_id) {
       hp = kh_obj_get(c, b->heap_id, KH_HEAP);
-      if (!hp || !hp->mtl)
+      if (!hp)
          return KOSM_ERR_ID;
+      over_range = !hp->mtl;
       if (offset > hp->size || size > hp->size - offset)
          return KOSM_ERR_REGION;
+      if (over_range && ((offset | size) & (KOSM_HOST_PAGE - 1)))
+         return KOSM_ERR_RANGE;
    } else if (offset) {
       return KOSM_ERR_RANGE;
    }
@@ -1261,8 +1325,19 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
    uint32_t err = new_obj(c, b->id, KH_BUFFER, &o);
    if (err)
       return err;
-   o->mtl = kh_x_new_buffer(c->host->device, hp ? hp->mtl : NULL,
-                            offset, size, b->options);
+   if (over_range) {
+      struct kh_range *r = hp->range;
+      if (r) {
+         atomic_fetch_add(&r->refs, 1);
+         o->mtl = kh_x_buffer_over(c->host->device, r->ptr + offset, size,
+                                   kh_range_unref, r);
+         if (!o->mtl)
+            kh_range_unref(r);
+      }
+   } else {
+      o->mtl = kh_x_new_buffer(c->host->device, hp ? hp->mtl : NULL,
+                               offset, size, b->options);
+   }
    uint64_t gpu = o->mtl ? mtl_buffer_get_gpu_address(o->mtl) : 0;
    uint32_t status = o->mtl ? KOSM_ERR_NONE : KOSM_ERR_NO_MEMORY;
    if (o->mtl) {
@@ -1272,9 +1347,13 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
          kh_obj_release(o);
          return KOSM_ERR_NO_MEMORY;
       }
-      if (!hp) {
+      if (!hp || over_range) {
          c->buffers_made++;
          c->buffer_bytes_made += size;
+         if (over_range) {
+            c->range_buffers_made++;
+            c->range_buffer_bytes_made += size;
+         }
          o->resident = 1;
          mtl_residency_set_add_allocation(c->residency, o->mtl);
          c->residency_dirty = true;

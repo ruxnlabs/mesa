@@ -67,7 +67,7 @@
 /* "KKR1" in ASCII, from the protocol's working name; the wire keeps it. */
 #define KOSM_MAGIC         0x31524b4bu
 #define KOSM_VERSION_MAJOR 1u
-#define KOSM_VERSION_MINOR 5u
+#define KOSM_VERSION_MINOR 6u
 #define KOSM_VERSION       ((KOSM_VERSION_MAJOR << 16) | KOSM_VERSION_MINOR)
 
 #define KOSM_HOST_PAGE     16384u /* regions and blocks are aligned to it */

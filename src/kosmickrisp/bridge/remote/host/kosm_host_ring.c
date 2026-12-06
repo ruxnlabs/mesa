@@ -549,9 +549,12 @@ ctx_close(struct kosm_host *h, struct kh_ctx *c, bool answer)
       }
    kh_maybe_irq(c, KOSM_WAIT_CLOSE);
    kh_log(h, KOSM_HOST_LOG_INFO,
-          "ctx %u closed (pid %u; buffers of its own made: %u, %llu bytes)",
+          "ctx %u closed (pid %u; buffers of its own made: %u, %llu bytes; "
+          "of them over ranges: %u, %llu bytes; ranges: %u, %llu bytes)",
           c->index, c->pid, c->buffers_made,
-          (unsigned long long)c->buffer_bytes_made);
+          (unsigned long long)c->buffer_bytes_made, c->range_buffers_made,
+          (unsigned long long)c->range_buffer_bytes_made, c->ranges_made,
+          (unsigned long long)c->range_bytes_made);
    free(c);
 }
 
