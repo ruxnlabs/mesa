@@ -2897,16 +2897,99 @@ feedback(struct mtl_feedback_data *d)
    free(f);
 }
 
+/* Encoding ahead. A commit was encoded only when the commit eight before
+ * it had completed (eight allocators in turn, each reset for its commit),
+ * and the encode thread asked for that every 20 us. A program that hands a
+ * frame's commits in one burst (23 in the CS2-like load) had most of them
+ * wait for the GPU that way, and the naps cost CPU. Now the thread goes on:
+ * allocators are shared by commits (allocator_take) and it waits only when
+ * kh_ahead() commits are in flight.
+ *
+ * Measured 2026-12-06 in the CS2-like load, old pace against this in one
+ * boot, 13 pairs: the helper's CPU an image 3.52 -> 3.08 ms (-12 %, from
+ * -2 to -25 %; the encode thread alone 0.87 -> 0.71 ms), the same images a
+ * second (-0.4 %). Counter-Strike 2 itself makes about 4 commits an image
+ * and does not meet the old limit: no change there.
+ *
+ * GUESTHOUSE_KOSM_AHEAD is how many commits a queue may have in flight
+ * (default and most KH_AHEAD; 8 is the old pace). Switch file
+ * GUESTHOUSE_KOSM_AHEAD_FILE or kosm/ahead. */
+uint32_t
+kh_ahead(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_AHEAD",
+                                 "GUESTHOUSE_KOSM_AHEAD_FILE", "ahead",
+                                 KH_AHEAD, -1};
+   int v = switch_value(&sw);
+   return v < 1 ? 1 : v > (int)KH_AHEAD ? KH_AHEAD : (uint32_t)v;
+}
+
+/* The allocator for the next commit (encode thread): the one in use, reset
+ * if all its commits completed (done_upto reached its last), else as it is
+ * while it has served fewer than KH_ALLOCATOR_COMMITS; then another that is
+ * free, or a new one; with none, the one in use goes on. At the old pace
+ * (ahead <= 8) every commit has a reset allocator, as before. Allocators
+ * hold their memory: a light queue stays with one, a frame's burst of 23
+ * commits takes three, and one not used for 4096 commits is released. */
+static uint32_t
+allocator_take(struct kh_queue *q, uint64_t no, uint64_t done, uint32_t ahead)
+{
+   uint32_t a = q->cur_allocator;
+   const uint32_t share = ahead <= 8 ? 1 : KH_ALLOCATOR_COMMITS;
+   if (q->allocator[a] && q->allocator_commit[a] > done &&
+       q->allocator_used[a] >= share) {
+      /* the free one used last (its memory is warm), else an empty slot */
+      uint32_t best = UINT32_MAX, empty = UINT32_MAX;
+      for (uint32_t i = 0; i < KH_ALLOCATORS; i++) {
+         if (!q->allocator[i]) {
+            if (empty == UINT32_MAX)
+               empty = i;
+         } else if (q->allocator_commit[i] <= done) {
+            if (no - q->allocator_commit[i] > 4096) {
+               /* free and long unused (a burst's): its memory goes back */
+               mtl_release(q->allocator[i]);
+               q->allocator[i] = NULL;
+               if (empty == UINT32_MAX)
+                  empty = i;
+            } else if (best == UINT32_MAX ||
+                       q->allocator_commit[i] > q->allocator_commit[best]) {
+               best = i;
+            }
+         }
+      }
+      if (best != UINT32_MAX)
+         a = best;
+      else if (empty != UINT32_MAX)
+         a = empty;
+   }
+   if (!q->allocator[a]) {
+      q->allocator[a] = mtl_new_command_allocator(q->ctx->host->device);
+      q->allocator_commit[a] = 0;
+      q->allocator_used[a] = 0;
+      if (!q->allocator[a])
+         a = q->cur_allocator; /* go on with the one in use, if any */
+   }
+   if (q->allocator[a] && q->allocator_commit[a] <= done &&
+       q->allocator_used[a]) {
+      mtl_command_allocator_reset(q->allocator[a]);
+      q->allocator_used[a] = 0;
+   }
+   q->cur_allocator = a;
+   return a;
+}
+
 void
 kh_encode_commit(struct kh_queue *q, struct kh_work *w)
 {
    struct kh_ctx *c = q->ctx;
-   /* an allocator whose last commit completed */
-   uint32_t a = q->next_allocator;
-   q->next_allocator = (a + 1) % KH_ALLOCATORS;
-   while (q->allocator_commit[a] &&
-          atomic_load_explicit((_Atomic uint64_t *)&q->done_upto,
-                               memory_order_acquire) < q->allocator_commit[a]) {
+   /* Not more than kh_ahead() commits in flight. This wait is the queue's
+    * back pressure (the ring fills behind it) and keeps completions inside
+    * KH_WINDOW; a frame's commits do not reach it. */
+   const uint32_t ahead = kh_ahead();
+   uint64_t done;
+   while (w->commit_no - (done = atomic_load_explicit(
+                             (_Atomic uint64_t *)&q->done_upto,
+                             memory_order_acquire)) > ahead) {
       if (atomic_load(&c->refused) || q->stop) {
          kh_commit_skipped(q, w);
          return;
@@ -2914,10 +2997,15 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       struct timespec ts = {0, 20000};
       nanosleep(&ts, NULL);
    }
-   if (!q->allocator[a])
-      q->allocator[a] = mtl_new_command_allocator(c->host->device);
-   mtl_command_allocator_reset(q->allocator[a]);
+   const uint32_t a = allocator_take(q, w->commit_no, done, ahead);
+   if (!q->allocator[a]) {
+      kh_refuse_text(c, KOSM_ERR_NO_MEMORY, w->ring_end, KOSM_OP_COMMIT, "",
+                     "no command allocator");
+      kh_commit_skipped(q, w);
+      return;
+   }
    q->allocator_commit[a] = w->commit_no;
+   q->allocator_used[a]++;
 
    void *pool = kh_x_pool_push();
    uint32_t err = KOSM_ERR_NONE;

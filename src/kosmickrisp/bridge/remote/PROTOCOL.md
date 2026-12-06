@@ -458,6 +458,8 @@ queue records carry the queue index; `completed[]` has one word per queue. The h
 thread for all contexts and one encode thread per context queue: the ring thread reads records,
 makes objects and hands `COMMIT`s and queue records to the queue's encode thread in order; encoding
 (Metal's own CPU work, ~90 % of the cost) runs there, so a slow encode never stops the ring.
+An encode thread encodes ahead of Metal: it waits only when 128 of its queue's commits have not
+completed (it was 8); behind that wait the ring fills, which is the queue's back pressure (W6).
 The helper may also make objects on a creation worker per context (so one process's library-heavy
 load does not delay another's commits); that is the helper's choice, as long as a context's records
 take effect in ring order (a `COMMIT` is handed on only after the creates before it are done, a

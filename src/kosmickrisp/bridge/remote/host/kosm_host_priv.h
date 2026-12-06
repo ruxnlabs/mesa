@@ -114,8 +114,15 @@ struct kh_work {
    struct kosm_ref chunk[16];
 };
 
-#define KH_ALLOCATORS 8u
-#define KH_WINDOW 64u                 /* commits in flight a queue, >= ALLOCATORS */
+/* Command allocators, a queue. An allocator is reset only when every commit
+ * encoded with it has completed. The encode thread does not wait for that:
+ * it goes on with the allocator in use for up to KH_ALLOCATOR_COMMITS
+ * commits, then takes another that is free, or makes one (kh_encode_commit).
+ * It waits only when KH_AHEAD commits are in flight (kh_ahead()). */
+#define KH_ALLOCATORS 16u
+#define KH_ALLOCATOR_COMMITS 8u
+#define KH_AHEAD 128u                 /* commits in flight a queue, at most */
+#define KH_WINDOW 256u                /* completions held out of order, > AHEAD */
 
 struct kh_ctx;
 
@@ -134,9 +141,10 @@ struct kh_queue {
    uint64_t handed;                   /* last commit_no handed */
    /* encode thread only */
    void *allocator[KH_ALLOCATORS];
-   uint64_t allocator_commit[KH_ALLOCATORS];
+   uint64_t allocator_commit[KH_ALLOCATORS]; /* the last commit encoded with it */
+   uint32_t allocator_used[KH_ALLOCATORS];   /* commits since its reset */
+   uint32_t cur_allocator;
    void *cmdbuf[16];
-   uint32_t next_allocator;
    /* late barriers: an encoder's last barrierAfterStages, moved to the
     * next encoder of this queue as barrierAfterQueueStages */
    uint32_t pend_after, pend_before;
@@ -256,6 +264,9 @@ void kh_region_release(struct kh_ctx *c, struct kh_region *r);
 void kh_ctx_release_all(struct kh_ctx *c);
 /* an encode thread's commit */
 void kh_encode_commit(struct kh_queue *q, struct kh_work *w);
+/* how many commits a queue's encode thread may be ahead of Metal's
+ * completions (1..KH_AHEAD) */
+uint32_t kh_ahead(void);
 void kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
              uint32_t free_seq);
 void kh_reap(struct kh_ctx *c);
