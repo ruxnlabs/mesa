@@ -568,11 +568,29 @@ value slot is written only after its object exists).
   counted; the context stays `OK` (Vulkan has no way back to a create call that returned).
 - **Cache and archive:** the helper runs with one fixed app identity so that Metal's own shader
   cache persists (30-37x on the second run). The identity comes from an Info.plist embedded in
-  the helper binary; a code-signature identifier alone is not enough. The archive is Metal 4's
-  `MTL4Archive`, kept in generations: at start the helper opens every generation (2-3 ms in all, not
-  at a map load) and keeps the newest 16; each process writes a new generation with only the
-  pipelines its opened archives lack, through `MTL4PipelineDataSetSerializer` on a separate archiver
-  compiler, one build at a time (the serializer crashes with several async builds in flight).
+  the helper binary; a code-signature identifier alone is not enough, and a program in an app's
+  `Helpers` folder has none (its compiled functions then lie in the cache every program without an
+  identity shares). The archive is Metal 4's `MTL4Archive`, kept in generations in a store: the
+  folder named after the archive path without its extension, and in it one folder a macOS build
+  and GPU (`<build>-<GPU architecture>-1`; the folders of others are removed at start). Each
+  process writes a generation with only the pipelines its opened archives lack, through
+  `MTL4PipelineDataSetSerializer` on a separate archiver compiler, one build at a time (the
+  serializer crashes with several async builds in flight).
+  - **A generation's name is the SHA-256 of its bytes** (the first 16 bytes, hex). At start the
+    helper opens every generation, in the background (builds wait for it; 80-100 ms for the
+    80 MB of three Counter-Strike 2 sessions), after it hashed the file: one whose bytes are not what was written is
+    removed unopened, because `newArchiveWithURL` crashes on some damaged files (random bytes, a
+    damaged header: SIGSEGV; others it refuses or opens). While it opens a file a marker lies
+    beside it (`<name>.opening`, the process's number); a file whose marker is still there at
+    the next start (and whose process is gone) is removed, so a file Metal dies on costs one
+    start, not every one.
+  - **The store cleans itself:** a generation that serves a pipeline gets that moment as its
+    time, once a process; beyond 32 files or 512 MiB (`GUESTHOUSE_KOSM_ARCHIVE_MB`) the least
+    recently used go, at start and after each save. Their pipelines are built again once and land
+    in a new generation. Entries are found by what they are made of (library bytes, entry
+    points, the pipeline's descriptor), so those of different games, guests and guest driver
+    versions lie in one store and never serve one another.
+  - Archives of the layout before the store (`ARCHIVE`, `ARCHIVE.<n>`) move into it at start.
   **Never** an async build together with `MTLPipelineOptionFailOnBinaryArchiveMiss` (crashes in
   Apple's driver).
 - Depth-stencil states and samplers are made at once by the ring thread (no compiler).
