@@ -954,7 +954,8 @@ texture_destroy(struct pvg_object *object)
 #define PVG_SURFACE_STORAGE 0
 
 /* The texture that is a surface heap's picture: an object of kind 11, made
- * as the cube makes it. The kernel writes the head, the surface's mapping. */
+ * as the cube makes it, but for its width. The kernel writes the head, the
+ * surface's mapping. */
 static mtl_texture *
 surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
                 uint64_t offset)
@@ -991,7 +992,13 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
    texture->surface = true;
    pvg_wire_texture_init(&texture->desc);
    texture->desc.format = layout->format.mtl;
-   texture->desc.width = h->width;
+   /* As wide as the image, not as the surface, where the kernel driver
+    * takes that: a shader's coordinates count in the texture's width, and
+    * over the whole of a wider surface a sample of the image reads up to
+    * three pixels right of its place. A window system that copies by
+    * sampling moves the picture left with every copy. */
+   texture->desc.width =
+      dev->surface_texture_width ? layout->width_px : h->width;
    texture->desc.height = h->height;
    texture->desc.usage = PVG_SURFACE_USAGE;
    texture->desc.storage = PVG_SURFACE_STORAGE;
@@ -1031,8 +1038,8 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
    pvg_move(dev, surface_textures, 1);
    simple_mtx_unlock(&dev->lock);
    /* It has no resource id: a shader reads it through a view. */
-   pvg_log("surface texture %u: %ux%u over handle %u\n", texture->id, h->width,
-           h->height, h->handle);
+   pvg_log("surface texture %u: %ux%u over handle %u (%u wide)\n",
+           texture->id, texture->desc.width, h->height, h->handle, h->width);
    return texture;
 
 fail:

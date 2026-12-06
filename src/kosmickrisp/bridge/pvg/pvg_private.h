@@ -148,6 +148,9 @@ struct pvg_device {
    struct pvg_object base;
    int fd;
    uint32_t uapi_version;
+   /* The kernel driver takes a surface's texture narrower than the surface
+    * (PVG_FEATURE_SURFACE_TEXTURE_WIDTH). */
+   bool surface_texture_width;
    uint32_t max_objects, max_resources, max_buffers;
    uint64_t task_bytes;
 
