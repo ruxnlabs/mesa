@@ -510,6 +510,19 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
                       KOSM_TEXTURE_LINEAR, layout->linear_stride_B);
 }
 
+/* Whether a surface's texture is made as wide as its image
+ * (KOSM_FEATURE_SURFACE_TEXTURE_WIDTH). Not on Windows, where it is not
+ * tried: there the texture stays the whole surface. */
+static bool
+kosm_surface_texture_as_wide_as_image(const struct kosm_device *dev)
+{
+#ifdef _WIN32
+   return false;
+#else
+   return dev->caps->features & KOSM_FEATURE_SURFACE_TEXTURE_WIDTH;
+#endif
+}
+
 mtl_texture *
 mtl_new_texture_with_descriptor(mtl_heap *heap_handle,
                                 const struct kk_image_layout *layout,
@@ -524,10 +537,20 @@ mtl_new_texture_with_descriptor(mtl_heap *heap_handle,
    }
    struct kosm_ref ref = {heap->region->id, (uint32_t)(heap->offset + offset)};
    if (heap->is_surface) {
-      /* The surface's own texture covers the full IOSurface (PROTOCOL.md 7),
-       * even when DXGI/WM widened pitch so surface->width > image width. */
+      /* The surface's own texture, at the surface's first texel
+       * (PROTOCOL.md 7). A surface can be wider than the image in it: the
+       * kernel rounds its rows to 16 bytes, DXGI/WM widen the pitch. Where
+       * the helper says that it takes a texture narrower than its surface,
+       * the texture is as wide as the image: a shader's coordinates count in
+       * the texture's width, and over the whole of a wider surface a sample
+       * of the image reads up to three pixels right of its place. A window
+       * system that copies by sampling moves the picture left with every
+       * copy. Elsewhere the texture covers the full IOSurface, as a helper
+       * without the bit may take no other. */
       struct kk_image_layout surf_layout = *layout;
-      surf_layout.width_px = heap->surface.width;
+      if (!kosm_surface_texture_as_wide_as_image(dev) ||
+          layout->width_px > heap->surface.width)
+         surf_layout.width_px = heap->surface.width;
       surf_layout.height_px = heap->surface.height;
       ref.offset = 0;
       return texture_new(dev, &heap->base, heap, &surf_layout, ref, 0, 0);
