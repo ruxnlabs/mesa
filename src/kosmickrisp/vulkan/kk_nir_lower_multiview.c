@@ -64,6 +64,26 @@ kk_nir_lower_vs_multiview(nir_shader *nir, uint32_t view_mask)
                                         nir_imm_int(&b, 0u));
    }
 
+   /* One view: its index is a constant, and the amplification id is not
+    * asked for. A pipeline of at most one view is not amplified, and the id
+    * was seen to be of no use there: the read of the array below by it gave
+    * 0 for view 3 (Metal's compiler, function memory without lifetime marks
+    * around it). */
+   if (view_count == 1u) {
+      nir_def *view_index = nir_imm_int(&b, util_last_bit(view_mask) - 1u);
+      nir_shader_intrinsics_pass(nir, replace_view_id_with_value,
+                                 nir_metadata_control_flow, view_index);
+
+      /* With a single view index, Metal's vertex amplification will disregard
+       * the render target offset. We need to apply it ourselves in shader */
+      nir_variable *layer_id = nir_create_variable_with_location(
+         nir, nir_var_shader_out, VARYING_SLOT_LAYER, glsl_uint_type());
+      nir_store_deref(&b, nir_build_deref_var(&b, layer_id), view_index,
+                      0xFFFFFFFF);
+      nir->info.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_LAYER);
+      return true;
+   }
+
    /* Create array and initialize */
    nir_variable *view_indices = nir_local_variable_create(
       entrypoint, glsl_array_type(glsl_uint_type(), view_count, 0),
@@ -87,19 +107,6 @@ kk_nir_lower_vs_multiview(nir_shader *nir, uint32_t view_mask)
    if (progress) {
       BITSET_SET(nir->info.system_values_read,
                  SYSTEM_VALUE_AMPLIFICATION_ID_KK);
-   }
-
-   /* With a single view index, Metal's vertex amplification will disregard the
-    * render target offset. We need to apply it ourselves in shader */
-   if (view_count == 1u) {
-      nir_variable *layer_id = nir_create_variable_with_location(
-         nir, nir_var_shader_out, VARYING_SLOT_LAYER, glsl_uint_type());
-      nir_deref_instr *layer_id_deref = nir_build_deref_var(&b, layer_id);
-      nir_def *view_index = nir_imm_int(&b, util_last_bit(view_mask) - 1u);
-      nir_store_deref(&b, layer_id_deref, view_index, 0xFFFFFFFF);
-
-      nir->info.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_LAYER);
-      progress = true;
    }
 
    return progress;
