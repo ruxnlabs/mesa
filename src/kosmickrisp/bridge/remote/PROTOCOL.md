@@ -41,6 +41,11 @@ and wraps that as the region's one `MTLBuffer`, so everything above the kernel i
 with `kind` `KOSM_REGION_PAGES`, `gpa` the table's address and `pad` the number of entries (the one
 case where `pad` is not 0).
 
+**1.4**, guest only (no record or helper change): the guest asks `DRM_PVG_BYPASS_OPEN` for 65,536
+event slots (was the kernel's default, 4,096), so a program may have 65,472 fences and semaphores
+alive at once (was 4,032). The kernel takes up to 1M and the helper only checks the area lies in
+the block; a kernel that refuses gets the defaults again (section 5).
+
 **1.4**, guest only (no record or helper change): event slots are used again after their event is
 destroyed, each new event counting from the old one's highest value (section 5).
 
@@ -454,9 +459,9 @@ for that value (`MTLSharedEvent notifyListener:atValue:block:`); the block write
 `slot = max(slot, signaledValue)` (store-release), bumps `events_seq` in both copies and, if
 `ctx_wait` has `KOSM_WAIT_EVENT`, raises the interrupt.
 
-**An event slot is used again.** A context has `events_count` slots (4,096 by default, the last 64
-the kernel's), and every Vulkan fence and semaphore is a shared event, so a program that makes one
-an image would run out. The guest hands a slot to a new event once the event that had it is
+**An event slot is used again.** A context has `events_count` slots (4,096 by the kernel's default,
+65,536 as the Linux guest library asks; the last 64 the kernel's), and every Vulkan fence and
+semaphore is a shared event, so a program that makes one an image would run out. The guest hands a slot to a new event once the event that had it is
 destroyed. Because the helper only ever raises a slot, the old event's value stays in it; the new
 event therefore counts from `base`, the highest value the old one was ever set or signalled to
 (which bounds what records still on their way can write): the guest adds `base` to every value it

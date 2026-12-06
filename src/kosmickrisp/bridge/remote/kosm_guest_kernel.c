@@ -1181,12 +1181,24 @@ kosm_kernel_open(struct kosm_kernel *k)
    unsigned values = vs && vs[0] ? (unsigned)strtoul(vs, NULL, 0) : 262144u;
    if (values > KOSM_ID_MAX + 1u)
       values = KOSM_ID_MAX + 1u;
+   /* Event slots: every Vulkan fence and semaphore takes one while it
+    * lives, and the kernel's default (4096, the last 64 its own) let a
+    * program have only 4032 alive at once. 65536 (512 KiB of the context
+    * block); the kernel takes up to 1M. KOSM_EVENTS: another count. */
+   const char *es = getenv("KOSM_EVENTS");
+   unsigned events = es && es[0] ? (unsigned)strtoul(es, NULL, 0) : 65536u;
+   if (events > (1u << 20))
+      events = 1u << 20;
+   if (events && events <= KOSM_GATE_SLOTS)
+      events = 0;
    struct drm_pvg_bypass_open o = {
-      .version = KOSM_VERSION, .queues = queues, .values_count = values};
+      .version = KOSM_VERSION, .queues = queues, .values_count = values,
+      .events_count = events};
    int ret = kosm_ioctl(k->fd, DRM_IOCTL_PVG_BYPASS_OPEN, &o);
-   if (ret && values && values != KOSM_VALUES_DEFAULT) {
-      fprintf(stderr, "kosm: BYPASS_OPEN with %u value slots: %s; again with "
-                      "the default\n", values, strerror(-ret));
+   if (ret && ((values && values != KOSM_VALUES_DEFAULT) || events)) {
+      fprintf(stderr, "kosm: BYPASS_OPEN with %u value and %u event slots: %s; "
+                      "again with the defaults\n", values, events,
+              strerror(-ret));
       o = (struct drm_pvg_bypass_open){.version = KOSM_VERSION,
                                        .queues = queues};
       ret = kosm_ioctl(k->fd, DRM_IOCTL_PVG_BYPASS_OPEN, &o);
