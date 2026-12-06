@@ -3982,6 +3982,12 @@ add_results(struct air_ctx *ctx)
          } else if (location == FRAG_RESULT_SAMPLE_MASK) {
             slot->base_type = nir_type_uint;
             md_add_string(ctx, &md, "air.sample_mask");
+         } else if (location == FRAG_RESULT_STENCIL) {
+            /* gl_FragStencilRefARB (VK_EXT_shader_stencil_export): a uint
+             * with [[stencil]], as the public compiler writes it. ANGLE
+             * copies stencil with it, for WebGL in Chromium. */
+            slot->base_type = nir_type_uint;
+            md_add_string(ctx, &md, "air.stencil");
          } else {
             fail(ctx, "the fragment output %s",
                  gl_frag_result_name(location));
