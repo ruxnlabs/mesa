@@ -546,14 +546,16 @@ buffer_ref(struct kosm_cmdbuf *cb, struct kosm_buffer *b, uint64_t offset,
            bool *ok)
 {
    if (!b->heap->region) {
-      if (!kosm_heap_ensure_private_buffer(b->heap)) {
+      struct kosm_hobj *named;
+      uint64_t at;
+      if (!kosm_buffer_private(b, &named, &at, NULL)) {
          kosm_unsupported("a copy from or to private memory");
          *ok = false;
          return (struct kosm_ref){0, 0};
       }
-      s_names(cb, &b->heap->priv_buf);
-      return (struct kosm_ref){KOSM_REF_BUFFER_BIT | b->heap->priv_buf.id,
-                             (uint32_t)(b->offset + offset)};
+      s_names(cb, named);
+      return (struct kosm_ref){KOSM_REF_BUFFER_BIT | named->id,
+                             (uint32_t)(at + offset)};
    }
    return (struct kosm_ref){b->heap->region->id, (uint32_t)(b->offset + offset)};
 }
