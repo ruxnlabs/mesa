@@ -57,6 +57,13 @@ dma-buf (`DRM_FORMAT_ABGR8888`, the one modifier LINEAR) only when the bit is se
 it refuses such a texture with `KOSM_ERR_RANGE` as before, and a guest that does not know the bit
 never asks.
 
+**1.4**, a further addition (no record layout change): `KOSM_FEATURE_SURFACE_TEXTURE_WIDTH`
+(`caps.features` bit 7). A helper that sets it takes a `CREATE_TEXTURE` over a `SURFACE` region
+that is narrower than the surface, and the guest then makes the texture as wide as its image, not as
+the surface the kernel made wider for its rows (section 7). A helper without the bit gets the
+surface's width as before, and a guest that does not know the bit sends the surface's width to
+either.
+
 **1.4**, later additions (no record layout change). The helper refuses, with `KOSM_ERR_RANGE`
 before any Metal call, a `CREATE_TEXTURE` Metal asserts on: a linear texture over guest memory that
 is not 2D, a cube of more than one slice, a 1D or 1D-array texture of more than one level, a depth or
@@ -584,8 +591,13 @@ value slot is written only after its object exists).
   by mapping id and makes the texture on it (`newTextureWithDescriptor:iosurface:plane:`); the
   pixels land in the guest's pages, no copy (9 µs Mac CPU an image at 1920x1080). Dumb buffers
   and imported dma-bufs that are surfaces take the same way (`K_REGION_NEW` with `IMPORTED`).
-  The texture may be smaller than the surface (an imported surface can be wider than the image in
-  it: a 1x1 image lies in a 4x1 surface); it starts at the surface's first texel and keeps its pitch.
+  The texture may be smaller than the surface (a surface is as wide as the next multiple of four
+  pixels, so a 1x1 image lies in a 4x1 surface and one of 1249 in 1252); it starts at the surface's
+  first texel and keeps its pitch. With `KOSM_FEATURE_SURFACE_TEXTURE_WIDTH` the guest makes the
+  texture as wide as the image: a sample counts in the texture's width, so over the whole surface
+  the image's column x is read at x * surface width / image width, up to three pixels right of its
+  place, and an X server that copies by sampling (glamor) moves the picture with every copy. Without
+  the bit the guest makes it the surface's width, which every helper takes.
   The texture's format is the surface's or its sRGB twin; with `KOSM_FEATURE_SURFACE_RGBA8` it may
   also be RGBA8 over a BGRA8 surface (every surface the kernel makes is BGRA8). Metal lays a texture
   of any format of four bytes an element over an IOSurface and writes its bytes in the texture's
