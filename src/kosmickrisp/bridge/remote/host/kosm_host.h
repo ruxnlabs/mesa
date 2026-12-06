@@ -45,7 +45,9 @@ extern "C" {
  *  kind   KOSM_REGION_GUEST (where = guest physical address) or
  *         KOSM_REGION_WINDOW (where = offset in BAR 4's window), for regions
  *         and context blocks alike (K_CTX_OPEN's kind, protocol 1.2);
- *         KOSM_REGION_SURFACE is not asked here (surface module)
+ *         KOSM_REGION_SURFACE is not asked here (surface module); for a
+ *         KOSM_REGION_PAGES region the dylib asks for its table and for each
+ *         piece as GUEST and maps the pieces in a row itself
  *  where  see kind
  *  size   bytes, a multiple of KOSM_HOST_PAGE
  * The pointer must stay valid until the matching unmap (or kosm_host_stop()).

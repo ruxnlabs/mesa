@@ -8,7 +8,7 @@ shares with the Mac's helper process: command streams and a ring in guest RAM, p
 helper (`libkosm_host`, built from `bridge/remote/host/` and this tree's own `bridge/*.m`) replays
 them on Metal 4. Apple's ParavirtualizedGraphics stays for the desktop and the display only.
 
-Version 1.4 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
+Version 1.5 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
 kernel-ring records, and includes `kosm_records.h` (context-ring and stream records) outside kernel
 builds; this file holds the rules.
 A change to a final record layout is a major version step; a new record, or a planned record made
@@ -16,6 +16,18 @@ final, a minor one. The code prefix is `kosm`; the magic `KOSM_MAGIC` still spel
 protocol's working name.
 
 ## Version history
+
+**1.5** (additive; no layout change of an existing record): a region of kind `KOSM_REGION_PAGES`
+(4), guest RAM in pieces. `K_REGION_NEW` then carries in `where` the guest physical address of a
+table of `kosm_region_piece` (guest physical address and a count of 16 KiB pages, 16 bytes each) and
+in `mapping_id` the number of entries (1..65,536); the table is contiguous guest RAM that only the
+kernel writes and that it keeps until the region is freed. The pieces in table order are the
+region's bytes; their pages sum to `size`. The helper shows them as one range of its own addresses
+and wraps that as the region's one `MTLBuffer`, so everything above the kernel is as for `GUEST`
+(section 6). A guest kernel sends the kind only to a helper whose device page says 1.5 or later; a
+1.5 helper takes `GUEST` regions as before. A context block may be in pieces too: `K_CTX_OPEN`
+with `kind` `KOSM_REGION_PAGES`, `gpa` the table's address and `pad` the number of entries (the one
+case where `pad` is not 0).
 
 **1.4**, guest only (no record or helper change): event slots are used again after their event is
 destroyed, each new event counting from the old one's highest value (section 5).
@@ -178,7 +190,7 @@ caps (§2, §5); estimate with 7 commits and re-sent encoder state (§11).
 | Ring | One ring per process (context), single consumer (the helper's ring thread), producers behind a guest mutex; release/acquire on head and tail; records never wrap; doorbell only when the helper says it sleeps. |
 | Doorbell | A write to a page of a new BAR of `pvg-fwd` that QEMU turns into an eventfd (`memory_region_add_eventfd`), the guest never waits on it. |
 | Completion | Helper writes `completed[queue]` (commit numbers) into the process's page and the kernel's page, plus a completion record when asked; shared-event values from Metal's own event notification; an MSI on a new vector only when the kernel says a thread or a fence waits. Exported fences fail after 30 s. |
-| Memory | Regions: contiguous guest RAM (pattern 1) or helper memory shown through the BAR (pattern 2), both `region id + offset`; one `MTLBuffer` per region over the same bytes. Optimal textures are the helper's alone (private memory type, no guest pages). |
+| Memory | Regions: guest RAM, contiguous or in pieces listed in a table (pattern 1), or helper memory shown through the BAR (pattern 2), all `region id + offset`; one `MTLBuffer` per region over the same bytes. Optimal textures are the helper's alone (private memory type, no guest pages). |
 | Display | Swapchain images are textures over **surface regions** named by the mapper's mapping id; the helper renders into the guest's surface through its IOSurface; the fence back is `completed[]` turned into a `sync_file` by the kernel. |
 | Shaders | The guest compiler's AIR in a metallib via `newLibraryWithData` (MSL text allowed as a second form). Pipelines build async on the helper's own queue at QoS utility, ids usable at once, a missing one holds its command buffer on the encode thread, never the ring. |
 | Discovery | New ioctls on the guest's pvg DRM node (`linux-pvg`), a kernel ring to the helper, one device page with caps. No new PCI device: `pvg-fwd` gets BAR 4 and MSI vector 2. |
@@ -467,10 +479,23 @@ value slot is written only after its object exists).
 
 - A **region** is a range of memory both sides see: `K_REGION_NEW` with `kind`
   `GUEST` (contiguous guest RAM at a guest physical address, 16 KiB aligned, pattern 1),
-  `WINDOW` (memory the helper made and QEMU shows through BAR 4, pattern 2), or `SURFACE` (a mapper
-  surface, section 7). Size a multiple of 16 KiB, at most 4 GiB - 16 KiB. Only pattern 1 is built; nothing
-  above the kernel would change with pattern 2.
-- The helper wraps a GUEST or WINDOW region as one `MTLBuffer` over the same bytes
+  `WINDOW` (memory the helper made and QEMU shows through BAR 4, pattern 2), `SURFACE` (a mapper
+  surface, section 7), or `PAGES` (1.5: guest RAM in pieces, below). Size a multiple of 16 KiB, at
+  most 4 GiB - 16 KiB. Only pattern 1 is built; nothing above the kernel would change with pattern 2.
+- **Regions in pieces (`PAGES`).** Contiguous guest RAM in a game's sizes is to be had only from a
+  reservation made at boot (Linux: CMA, `cma=` on the kernel's command line), which is lost to the
+  rest of the guest, too small for one game and too large for the next. A `PAGES` region is made of
+  whatever runs of pages the guest's allocator has (Linux: 2 MiB where there are such, down to
+  16 KiB), so it needs no reservation and its pages go back to the guest when it is freed. The
+  kernel lists the runs in a table (`kosm_region_piece`: guest physical address, pages of 16 KiB;
+  `K_REGION_NEW.where` the table's address, `.mapping_id` its entries). The helper copies the
+  table, checks every piece (16 KiB aligned, guest RAM, pages summing to the size), and maps the
+  pieces a second time, one after the other in a range of its own (`mach_vm_remap`, shared, no
+  copy: 0.9 µs a piece, 3.5 ms for 64 MiB in 16 KiB pieces); a table or piece it cannot take gets
+  `KOSM_ERR_REGION` in the region slot. From there the region is as a `GUEST` one: one `MTLBuffer`
+  over the range, one GPU address, streams and blobs read in place. The process maps the same
+  pieces in a row through the DRM node.
+- The helper wraps a GUEST, WINDOW or PAGES region as one `MTLBuffer` over the same bytes
   (`newBufferWithBytesNoCopy`, storage shared, default cache, untracked) and writes its
   `gpuAddress` into the region slot. Buffers are `region + offset`; their GPU address is base +
   offset; their CPU pointer is the process's mapping (`mmap` of the region through the DRM node) +
@@ -503,9 +528,10 @@ value slot is written only after its object exists).
   contexts together (Metal's `currentAllocatedSize` of the helper's device, which includes the
   private textures), so KosmicKrisp's 95 % rule (`vulkan/kk_bo.c`) holds across processes.
 - **Not offered:** `mtl_new_buffer_with_bytes_no_copy` on process memory (`VK_EXT_external_memory_host`):
-  a process's pages are not contiguous.
+  a process's pages are not the kernel's to pin and list (a `PAGES` region of pinned process pages
+  would be the way).
 - Guest physical addresses come only from the kernel, never from a process: a process can name only
-  regions its kernel made for it.
+  regions its kernel made for it. A `PAGES` region's table is the kernel's memory too.
 
 ## 7. Display
 
@@ -646,7 +672,9 @@ contexts.
   (`K_CTX_CLOSE` with `open_serial`; block and regions freed when `closed` answers).
 - **`K_CTX_OPEN`** carries the context block's layout (offsets and counts), `open_serial` and the
   block's memory kind (`GUEST`: `gpa` is guest physical; `WINDOW`: an offset in the BAR window, so
-  with pattern 2 the block can live there too); the kernel also writes the same layout into header
+  with pattern 2 the block can live there too; `PAGES`, 1.5: `gpa` is that of a table of pieces
+  and `pad` their number, section 6, as a block of 4 MiB and more is no easier to find in one
+  stretch than a region); the kernel also writes the same layout into header
   line 0 for the process. The kernel's block header (640 bytes since 1.2) comes first in the block.
 - **Device page** lines the helper keeps current: `allocated_bytes` and `private_bytes` (at each
   create and release), the clock line (every few seconds, seqlock; `counter_offset` is QEMU's vtimer
