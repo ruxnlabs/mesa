@@ -759,8 +759,9 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
    image->wsi = wsi_info != NULL;
 
 #if KK_PVG
-   /* An image of the LINEAR modifier, or one that goes out as a dma-buf,
-    * has a surface as its memory when it has a surface's form. */
+   /* An image of the LINEAR modifier, or one that goes out as a dma-buf or
+    * an opaque fd, has a surface as its memory when it has a surface's
+    * form. */
    bool surface_form = kk_is_surface_form(
       pCreateInfo->format, pCreateInfo->imageType, pCreateInfo->mipLevels,
       pCreateInfo->arrayLayers, pCreateInfo->samples, pCreateInfo->flags);
@@ -791,8 +792,14 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
                           "with four bytes a pixel");
       image->vk.drm_format_mod = KK_DRM_FORMAT_MOD_LINEAR;
       image->scanout = true;
-   } else if (surface_form && (image->vk.external_handle_types &
-                               VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
+   } else if (surface_form &&
+              (image->vk.external_handle_types &
+               (VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT))) {
+      /* An opaque fd too: it is the same dma-buf (kk_GetMemoryFdKHR), and
+       * an image that is no surface lies in memory of the task that made
+       * it, laid out for its GPU: another task that takes the dma-buf in
+       * reads none of what was drawn (zeros). */
       image->scanout = true;
    }
 #endif
