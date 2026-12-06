@@ -1170,6 +1170,66 @@ pvg_device_pieces_target(struct pvg_device *dev)
    return dev->pieces_target;
 }
 
+/* Without heaps that have no pages the stand-in takes the guest's memory,
+ * a byte a pixel: none is made above this, and the pass goes as it is. */
+#define PVG_STAND_IN_MOST_PAGED (64ull * 1024 * 1024)
+
+struct pvg_texture *
+pvg_device_stand_in(struct pvg_device *dev, uint64_t width, uint64_t height)
+{
+   static simple_mtx_t making = SIMPLE_MTX_INITIALIZER;
+   struct pvg_texture *texture = NULL;
+
+   if (!width || !height || width > 16384 || height > 16384)
+      return NULL;
+   simple_mtx_lock(&making);
+   simple_mtx_lock(&dev->lock);
+   if (dev->stand_in) {
+      /* One that is too small gives way to one that holds both. */
+      if (dev->stand_in->desc.width >= width &&
+          dev->stand_in->desc.height >= height)
+         texture = mtl_retain(dev->stand_in);
+      width = MAX2(width, dev->stand_in->desc.width);
+      height = MAX2(height, dev->stand_in->desc.height);
+   }
+   simple_mtx_unlock(&dev->lock);
+
+   if (texture == NULL) {
+      const struct pvg_texel texel = {1, 1, 1};
+      struct pvg_wire_texture desc;
+      pvg_wire_texture_init(&desc);
+      desc.format = PVG_STAND_IN_FORMAT;
+      desc.width = width;
+      desc.height = height;
+      /* As a program's render target is, which the helper takes. */
+      desc.usage =
+         MTL_TEXTURE_USAGE_SHADER_READ | MTL_TEXTURE_USAGE_RENDER_TARGET;
+      uint64_t bytes = texture_room(&desc, texel);
+      struct pvg_heap *heap = NULL;
+      if (dev->texture_pages_on)
+         heap = mtl_new_heap_pageless(dev, bytes);
+      else if (bytes <= PVG_STAND_IN_MOST_PAGED)
+         heap = pvg_heap_new_alone(dev, bytes);
+      if (heap)
+         texture = new_texture(heap, &desc, texel, 0);
+      /* The texture holds its heap. */
+      mtl_release(heap);
+      if (texture) {
+         simple_mtx_lock(&dev->lock);
+         struct pvg_texture *old = dev->stand_in;
+         dev->stand_in = mtl_retain(texture);
+         simple_mtx_unlock(&dev->lock);
+         mtl_release(old);
+      } else {
+         pvg_log("no stand-in of %llux%llu for a pass with nothing "
+                 "attached\n",
+                 (unsigned long long)width, (unsigned long long)height);
+      }
+   }
+   simple_mtx_unlock(&making);
+   return texture;
+}
+
 mtl_texture *
 mtl_new_texture_with_descriptor(mtl_heap *heap,
                                 const struct kk_image_layout *layout,
