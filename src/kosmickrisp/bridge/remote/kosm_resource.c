@@ -372,14 +372,14 @@ kosm_heap_ensure_private_buffer(struct kosm_heap *heap)
    struct kosm_device *dev = heap->dev;
    if (!dev->v14)
       return false;
-   pthread_mutex_lock(&dev->mem_lock);
+   pthread_mutex_lock(&dev->priv_lock);
    if (LOAD_ACQ(&heap->priv_gpu)) {
-      pthread_mutex_unlock(&dev->mem_lock);
+      pthread_mutex_unlock(&dev->priv_lock);
       return true;
    }
    uint32_t id = kosm_new_id(dev, true);
    if (!id) {
-      pthread_mutex_unlock(&dev->mem_lock);
+      pthread_mutex_unlock(&dev->priv_lock);
       return false;
    }
    uint32_t serial = kosm_next_serial(dev);
@@ -398,12 +398,12 @@ kosm_heap_ensure_private_buffer(struct kosm_heap *heap)
    if (!gpu) {
       struct kosm_hobj tmp = {.id = id};
       kosm_hobj_release(dev, &tmp);
-      pthread_mutex_unlock(&dev->mem_lock);
+      pthread_mutex_unlock(&dev->priv_lock);
       return false;
    }
    heap->priv_buf.id = id;
    STORE_REL(&heap->priv_gpu, gpu);
-   pthread_mutex_unlock(&dev->mem_lock);
+   pthread_mutex_unlock(&dev->priv_lock);
    return true;
 }
 

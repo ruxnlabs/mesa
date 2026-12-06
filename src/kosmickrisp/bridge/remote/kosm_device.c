@@ -839,6 +839,7 @@ mtl_device_create(void)
    pthread_mutex_init(&dev->id_lock, NULL);
    pthread_mutex_init(&dev->life_lock, NULL);
    pthread_mutex_init(&dev->mem_lock, NULL);
+   pthread_mutex_init(&dev->priv_lock, NULL);
    pthread_mutex_init(&dev->queue_lock, NULL);
    pthread_mutex_init(&dev->ds_lock, NULL);
    pthread_cond_init(&dev->queue_cond, NULL);
