@@ -282,6 +282,12 @@ main(int argc, char **argv)
                    air_const_cast(AIR_OP_BITCAST,
                                   air_const_int(i64, 0x100000002ull), v2i32));
    air_build_icmp(&b, AIR_ICMP_EQ, air_const_int(i1, 1), lt);
+   /* A vector of i1 is no DATA record: LLVM reads none of that element. */
+   struct air_value *yes = air_const_int(i1, 1);
+   air_build_binop(&b, AIR_OP_AND,
+                   air_const_vector((struct air_value *[]){yes, yes, yes, yes}, 4),
+                   air_const_vector((struct air_value *[]){yes, air_const_int(i1, 0),
+                                                           yes, yes}, 4));
 
    /* Metadata: strings, constants, the function, nodes, a null. */
    struct air_md *node = air_md_node(
