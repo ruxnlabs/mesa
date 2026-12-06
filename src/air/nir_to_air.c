@@ -73,6 +73,7 @@ enum air_sysval {
    AIR_SYSVAL_SAMPLE_MASK_IN,
    AIR_SYSVAL_PRIMITIVE_ID,
    AIR_SYSVAL_LAYER,
+   AIR_SYSVAL_AMPLIFICATION_ID,
    AIR_SYSVAL_THREAD_POSITION_IN_GRID,
    AIR_SYSVAL_THREAD_POSITION_IN_THREADGROUP,
    AIR_SYSVAL_THREADGROUP_POSITION_IN_GRID,
@@ -114,6 +115,10 @@ static const struct {
                                 1},
    [AIR_SYSVAL_LAYER] = {"air.render_target_array_index", "uint", "gl_Layer",
                          1},
+   /* Which of a multiview draw's views this run of the function is for,
+    * Metal's [[amplification_id]]. */
+   [AIR_SYSVAL_AMPLIFICATION_ID] = {"air.amplification_id", "uint",
+                                    "mtl_AmplificationID", 1},
    [AIR_SYSVAL_THREAD_POSITION_IN_GRID] = {"air.thread_position_in_grid",
                                            "uint3", "gl_GlobalInvocationID",
                                            3},
@@ -2496,6 +2501,9 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_layer_id:
       *def = sysval(ctx, AIR_SYSVAL_LAYER);
       break;
+   case nir_intrinsic_load_amplification_id_kk:
+      *def = sysval(ctx, AIR_SYSVAL_AMPLIFICATION_ID);
+      break;
    case nir_intrinsic_load_global_invocation_id:
       *def = sysval(ctx, AIR_SYSVAL_THREAD_POSITION_IN_GRID);
       break;
@@ -3627,6 +3635,9 @@ sysvals_of(const nir_intrinsic_instr *intr, bool need[AIR_NUM_SYSVALS])
       break;
    case nir_intrinsic_load_layer_id:
       need[AIR_SYSVAL_LAYER] = true;
+      break;
+   case nir_intrinsic_load_amplification_id_kk:
+      need[AIR_SYSVAL_AMPLIFICATION_ID] = true;
       break;
    case nir_intrinsic_load_global_invocation_id:
       need[AIR_SYSVAL_THREAD_POSITION_IN_GRID] = true;
