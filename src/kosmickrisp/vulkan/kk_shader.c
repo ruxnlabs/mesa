@@ -115,73 +115,6 @@ has_static_depth_stencil_state(const struct vk_graphics_pipeline_state *state)
       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK));
 }
 
-struct kk_vs_key {
-   bool is_points;
-   struct vk_vertex_input_state vi;
-};
-
-static void
-kk_populate_vs_key(struct kk_vs_key *key,
-                   const struct vk_graphics_pipeline_state *state)
-{
-   memset(key, 0, sizeof(*key));
-   key->is_points =
-      (state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
-   key->vi = *state->vi;
-}
-
-struct kk_fs_key {
-   VkFormat color_formats[MESA_VK_MAX_COLOR_ATTACHMENTS];
-   struct vk_color_blend_state color_blend;
-   struct vk_depth_stencil_state ds;
-   uint32_t rasterization_samples;
-   uint16_t static_sample_mask;
-   bool sample_shading_enable;
-   bool has_depth;
-   bool has_stencil;
-   bool dynamic_input_attachment_map;
-   uint8_t depth_input_att;
-   uint8_t stencil_input_att;
-};
-
-static void
-kk_populate_fs_key(struct kk_fs_key *key,
-                   const struct vk_graphics_pipeline_state *state)
-{
-   memset(key, 0, sizeof(*key));
-
-   /* Required since we [de]serialize blend, and render target swizzle for
-    * non-native formats */
-   memcpy(key->color_formats, state->rp->color_attachment_formats,
-          sizeof(key->color_formats));
-
-   if (has_static_depth_stencil_state(state))
-      key->ds = *(state->ds);
-
-   /* Blend state gets [de]serialized, so we need to hash it */
-   if (state->cb)
-      key->color_blend = *(state->cb);
-
-   if (state->ms) {
-      key->rasterization_samples = state->ms->rasterization_samples;
-      key->static_sample_mask = state->ms->sample_mask;
-      key->sample_shading_enable = state->ms->sample_shading_enable;
-   }
-
-   /* Depth writes are removed unless there's an actual attachment */
-   key->has_depth = state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED;
-   key->has_stencil =
-      state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED;
-
-   /* Values that modify if a forced depth is present or not */
-   key->depth_input_att =
-      state->ial ? state->ial->depth_att : MESA_VK_ATTACHMENT_NO_INDEX;
-   key->stencil_input_att =
-      state->ial ? state->ial->stencil_att : MESA_VK_ATTACHMENT_NO_INDEX;
-   key->dynamic_input_attachment_map =
-      BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP);
-}
-
 enum kk_feature_key {
    KK_FEAT_CUSTOM_BORDER = BITFIELD_BIT(0),
    KK_FEAT_NULL_DESCRIPTOR = BITFIELD_BIT(1),
@@ -203,6 +136,29 @@ kk_make_feature_key(const struct vk_features *feats,
    return key;
 }
 
+/* Adds one value to the key. A copy of a scalar, so no padding byte of a
+ * struct and nothing of the stack around it gets in. */
+#define KK_HASH(ctx, v)                                                        \
+   do {                                                                        \
+      __typeof__(v) _kk_hash_v = (v);                                          \
+      _mesa_blake3_update((ctx), &_kk_hash_v, sizeof(_kk_hash_v));             \
+   } while (0)
+
+/* Everything a graphics pipeline's shaders and its Metal pipeline are made
+ * from, value by value.
+ *
+ * Two reasons it is not a copy of the common state structs:
+ * - Those structs have padding, and the common code fills them on the stack
+ *   with designated initializers, which need not clear it. A key with those
+ *   bytes in it differs from one run of a program to the next, so a shader
+ *   on disk is never found again, and two equal pipelines in one run need
+ *   not share one.
+ * - The vertex shader holds the whole Metal pipeline (attachment formats,
+ *   blending, depth and stencil, sample count, topology class), and a
+ *   pipeline with no fragment shader gets one made from this state. So all
+ *   of it belongs in the key whichever stages the pipeline has, and every
+ *   value the Metal pipeline or the lowering reads is here.
+ */
 static void
 kk_hash_graphics_state(struct vk_physical_device *device,
                        const struct vk_graphics_pipeline_state *state,
@@ -214,28 +170,141 @@ kk_hash_graphics_state(struct vk_physical_device *device,
 
    struct mesa_blake3 blake3_ctx;
    _mesa_blake3_init(&blake3_ctx);
+   struct mesa_blake3 *c = &blake3_ctx;
 
-   if (stages & VK_SHADER_STAGE_VERTEX_BIT) {
-      struct kk_vs_key key;
-      kk_populate_vs_key(&key, state);
-      _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
+   KK_HASH(c, (uint32_t)stages);
+
+   if (state != NULL) {
+      KK_HASH(c, state->ia != NULL);
+      if (state->ia)
+         KK_HASH(c, (uint32_t)state->ia->primitive_topology);
+
+      KK_HASH(c, state->vi != NULL);
+      if (state->vi) {
+         const struct vk_vertex_input_state *vi = state->vi;
+         KK_HASH(c, vi->bindings_valid);
+         KK_HASH(c, vi->attributes_valid);
+         u_foreach_bit(b, vi->bindings_valid) {
+            KK_HASH(c, vi->bindings[b].stride);
+            KK_HASH(c, vi->bindings[b].input_rate);
+            KK_HASH(c, vi->bindings[b].divisor);
+         }
+         u_foreach_bit(a, vi->attributes_valid) {
+            KK_HASH(c, vi->attributes[a].binding);
+            KK_HASH(c, (uint32_t)vi->attributes[a].format);
+            KK_HASH(c, vi->attributes[a].offset);
+         }
+      }
+
+      KK_HASH(c, state->rp != NULL);
+      if (state->rp) {
+         const struct vk_render_pass_state *rp = state->rp;
+         KK_HASH(c, rp->color_attachment_count);
+         for (uint32_t i = 0; i < MESA_VK_MAX_COLOR_ATTACHMENTS; i++)
+            KK_HASH(c, (uint32_t)rp->color_attachment_formats[i]);
+         KK_HASH(c, (uint32_t)rp->depth_attachment_format);
+         KK_HASH(c, (uint32_t)rp->stencil_attachment_format);
+      }
+
+      KK_HASH(c, state->cal != NULL);
+      if (state->cal) {
+         for (uint32_t i = 0; i < MESA_VK_MAX_COLOR_ATTACHMENTS; i++)
+            KK_HASH(c, state->cal->color_map[i]);
+      }
+
+      KK_HASH(c, state->ial != NULL);
+      if (state->ial) {
+         for (uint32_t i = 0; i < MESA_VK_MAX_COLOR_ATTACHMENTS; i++)
+            KK_HASH(c, state->ial->color_map[i]);
+         KK_HASH(c, state->ial->color_attachment_count);
+         KK_HASH(c, state->ial->depth_att);
+         KK_HASH(c, state->ial->stencil_att);
+      }
+      KK_HASH(c, (bool)BITSET_TEST(state->dynamic,
+                                   MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP));
+
+      const bool static_ds = has_static_depth_stencil_state(state);
+      KK_HASH(c, static_ds);
+      KK_HASH(c, state->ds != NULL);
+      if (state->ds) {
+         const struct vk_depth_stencil_state *ds = state->ds;
+         KK_HASH(c, ds->depth.test_enable);
+         KK_HASH(c, ds->depth.write_enable);
+         KK_HASH(c, (uint32_t)ds->depth.compare_op);
+         KK_HASH(c, ds->depth.bounds_test.enable);
+         KK_HASH(c, ds->stencil.test_enable);
+         KK_HASH(c, ds->stencil.write_enable);
+         const struct vk_stencil_test_face_state *faces[2] = {
+            &ds->stencil.front, &ds->stencil.back};
+         for (uint32_t f = 0; f < 2; f++) {
+            KK_HASH(c, faces[f]->op.fail);
+            KK_HASH(c, faces[f]->op.pass);
+            KK_HASH(c, faces[f]->op.depth_fail);
+            KK_HASH(c, faces[f]->op.compare);
+            KK_HASH(c, faces[f]->compare_mask);
+            KK_HASH(c, faces[f]->write_mask);
+         }
+      }
+
+      KK_HASH(c, state->cb != NULL);
+      if (state->cb) {
+         const struct vk_color_blend_state *cb = state->cb;
+         KK_HASH(c, cb->logic_op_enable);
+         KK_HASH(c, cb->logic_op);
+         KK_HASH(c, cb->attachment_count);
+         KK_HASH(c, cb->color_write_enables);
+         for (uint32_t i = 0; i < cb->attachment_count; i++) {
+            const struct vk_color_blend_attachment_state *att =
+               &cb->attachments[i];
+            KK_HASH(c, att->blend_enable);
+            KK_HASH(c, att->src_color_blend_factor);
+            KK_HASH(c, att->dst_color_blend_factor);
+            KK_HASH(c, att->src_alpha_blend_factor);
+            KK_HASH(c, att->dst_alpha_blend_factor);
+            KK_HASH(c, att->write_mask);
+            KK_HASH(c, (uint32_t)att->color_blend_op);
+            KK_HASH(c, (uint32_t)att->alpha_blend_op);
+            KK_HASH(c, att->src_premultiplied);
+            KK_HASH(c, att->dst_premultiplied);
+            KK_HASH(c, (uint32_t)att->blend_overlap);
+            KK_HASH(c, att->clamp_results);
+         }
+         for (uint32_t i = 0; i < 4; i++)
+            KK_HASH(c, cb->blend_constants[i]);
+      }
+
+      KK_HASH(c, state->ms != NULL);
+      if (state->ms) {
+         const struct vk_multisample_state *ms = state->ms;
+         KK_HASH(c, ms->rasterization_samples);
+         KK_HASH(c, ms->sample_shading_enable);
+         KK_HASH(c, ms->min_sample_shading);
+         KK_HASH(c, ms->sample_mask);
+         KK_HASH(c, ms->alpha_to_coverage_enable);
+         KK_HASH(c, ms->alpha_to_one_enable);
+      }
+
+      KK_HASH(c, state->rs != NULL);
+      if (state->rs) {
+         KK_HASH(c, state->rs->depth_clamp_enable);
+         KK_HASH(c, (uint32_t)state->rs->depth_clip_enable);
+      }
+      KK_HASH(c, (bool)BITSET_TEST(state->dynamic,
+                                   MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE));
+      KK_HASH(c, (bool)BITSET_TEST(state->dynamic,
+                                   MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE));
+
+      KK_HASH(c, state->mv != NULL);
+      if (state->mv)
+         KK_HASH(c, state->mv->view_mask);
    }
 
-   if (stages & VK_SHADER_STAGE_FRAGMENT_BIT) {
-      struct kk_fs_key key;
-      kk_populate_fs_key(&key, state);
-      _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
-
-      _mesa_blake3_update(&blake3_ctx, &state->mv->view_mask,
-                          sizeof(state->mv->view_mask));
-   }
-
-   enum kk_feature_key feature_key =
-      kk_make_feature_key(enabled_features, pdev);
-   _mesa_blake3_update(&blake3_ctx, &feature_key, sizeof(feature_key));
+   KK_HASH(c, (uint32_t)kk_make_feature_key(enabled_features, pdev));
 
    _mesa_blake3_final(&blake3_ctx, blake3_out);
 }
+
+#undef KK_HASH
 
 static void
 shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
