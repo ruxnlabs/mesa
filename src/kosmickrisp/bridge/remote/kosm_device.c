@@ -850,6 +850,7 @@ mtl_device_create(void)
    util_dynarray_init(&dev->returning_chunks, NULL);
    util_dynarray_init(&dev->returning_blobs, NULL);
    util_dynarray_init(&dev->surface_heaps, NULL);
+   util_dynarray_init(&dev->free_event_slots, NULL);
    dev->recs = _mesa_hash_table_u64_create(NULL);
    dev->next_value_id = 1;
    dev->next_id = MAX2(dev->k.values_count, 1);

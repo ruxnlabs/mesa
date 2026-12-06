@@ -17,6 +17,9 @@ protocol's working name.
 
 ## Version history
 
+**1.4**, guest only (no record or helper change): event slots are used again after their event is
+destroyed, each new event counting from the old one's highest value (section 5).
+
 **1.4**, a further addition (no record layout change): `KOSM_FEATURE_SURFACE_RGBA8`
 (`caps.features` bit 6). A helper that sets it takes a `CREATE_TEXTURE` of RGBA8 (unorm or sRGB)
 over a `SURFACE` region whose format is BGRA8, and the other way round; the texture's bytes lie in
@@ -422,6 +425,17 @@ signals has none, and a queue wait between commit and signal would make the copy
 for that value (`MTLSharedEvent notifyListener:atValue:block:`); the block writes
 `slot = max(slot, signaledValue)` (store-release), bumps `events_seq` in both copies and, if
 `ctx_wait` has `KOSM_WAIT_EVENT`, raises the interrupt.
+
+**An event slot is used again.** A context has `events_count` slots (4,096 by default, the last 64
+the kernel's), and every Vulkan fence and semaphore is a shared event, so a program that makes one
+an image would run out. The guest hands a slot to a new event once the event that had it is
+destroyed. Because the helper only ever raises a slot, the old event's value stays in it; the new
+event therefore counts from `base`, the highest value the old one was ever set or signalled to
+(which bounds what records still on their way can write): the guest adds `base` to every value it
+sends for the event (`EVENT_SET`, `QUEUE_SIGNAL`, `QUEUE_WAIT`, `DRM_PVG_BYPASS_WAIT`) and takes it
+from every value it reads. Two events may so name one slot for a while (the old one's `DESTROY` is
+delayed, section 3); the helper needs no change for that. A slot whose event was taken beyond 2^62
+is not used again.
 
 The guest runs KosmicKrisp's feedback callbacks (device-lost check, release of re-recorded command
 buffers) from the completion ring: at each submit, at each wait, and in a drain thread that sleeps in
