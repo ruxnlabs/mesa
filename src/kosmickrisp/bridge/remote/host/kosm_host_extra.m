@@ -124,7 +124,7 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
          if ([dev supportsTextureSampleCount:s])
             caps->sample_counts |= 1u << s;
       caps->features = KOSM_FEATURE_PRIVATE_TEXTURES | KOSM_FEATURE_METALLIB |
-                       KOSM_FEATURE_MSL;
+                       KOSM_FEATURE_MSL | KOSM_FEATURE_SURFACE_RGBA8;
       if (dev.supportsBCTextureCompression)
          caps->features |= KOSM_FEATURE_BC | KOSM_FEATURE_BC_3D;
       if (dev.supports32BitFloatFiltering)

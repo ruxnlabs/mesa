@@ -17,6 +17,14 @@ protocol's working name.
 
 ## Version history
 
+**1.4**, a further addition (no record layout change): `KOSM_FEATURE_SURFACE_RGBA8`
+(`caps.features` bit 6). A helper that sets it takes a `CREATE_TEXTURE` of RGBA8 (unorm or sRGB)
+over a `SURFACE` region whose format is BGRA8, and the other way round; the texture's bytes lie in
+the guest's pages in the texture's own order (section 7). The guest offers an RGBA8 image as a
+dma-buf (`DRM_FORMAT_ABGR8888`, the one modifier LINEAR) only when the bit is set; a helper without
+it refuses such a texture with `KOSM_ERR_RANGE` as before, and a guest that does not know the bit
+never asks.
+
 **1.4**, later additions (no record layout change). The helper refuses, with `KOSM_ERR_RANGE`
 before any Metal call, a `CREATE_TEXTURE` Metal asserts on: a linear texture over guest memory that
 is not 2D, a cube of more than one slice, a 1D or 1D-array texture of more than one level, a depth or
@@ -491,6 +499,12 @@ value slot is written only after its object exists).
   and imported dma-bufs that are surfaces take the same way (`K_REGION_NEW` with `IMPORTED`).
   The texture may be smaller than the surface (an imported surface can be wider than the image in
   it: a 1x1 image lies in a 4x1 surface); it starts at the surface's first texel and keeps its pitch.
+  The texture's format is the surface's or its sRGB twin; with `KOSM_FEATURE_SURFACE_RGBA8` it may
+  also be RGBA8 over a BGRA8 surface (every surface the kernel makes is BGRA8). Metal lays a texture
+  of any format of four bytes an element over an IOSurface and writes its bytes in the texture's
+  order, so such a surface holds R, G, B, A: a dma-buf of `DRM_FORMAT_ABGR8888` to whoever maps it or
+  takes it in (GBM's buffers for Chromium's canvases). The display takes a surface as BGRA8, so a
+  swapchain image stays BGRA8.
 - **Fence helper to guest.** `mtl_device_get_last_fence` asks the kernel for a `sync_file` of
   (context, queue, last `commit_no`); the kernel signals it from its interrupt handler when
   `completed[queue]` reaches it. Mesa's WSI puts it on the dma-buf as today, so KMS and KWin wait for

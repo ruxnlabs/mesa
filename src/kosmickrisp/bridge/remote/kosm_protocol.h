@@ -296,6 +296,7 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 #define KOSM_FEATURE_PRIVATE_TEXTURES  (1u << 3) /* pageless memory type */
 #define KOSM_FEATURE_METALLIB          (1u << 4) /* libraries as AIR/metallib */
 #define KOSM_FEATURE_MSL               (1u << 5) /* libraries as MSL text */
+#define KOSM_FEATURE_SURFACE_RGBA8     (1u << 6) /* an RGBA8 texture over a surface */
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
