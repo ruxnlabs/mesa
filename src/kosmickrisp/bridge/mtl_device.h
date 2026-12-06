@@ -57,6 +57,11 @@ bool mtl_device_add_fence_in(mtl_device *dev, int fd);
 /* Whether mtl_new_heap_pageless makes heaps, and the bytes of those there
  * are. Only the bridges of the Linux guest: Kosmodrom's has them, PVG's not. */
 bool mtl_device_has_pageless_heaps(mtl_device *dev);
+/* Whether a surface (mtl_new_heap_surface, mtl_new_heap_from_dma_buf) takes a
+ * texture of RGBA8 as well as BGRA8, its bytes then in the order R, G, B, A.
+ * Only the bridges of the Linux guest: Kosmodrom's when its helper says so,
+ * PVG's not. */
+bool mtl_device_surface_takes_rgba8(mtl_device *dev);
 uint64_t mtl_device_pageless_allocated_size(mtl_device *dev);
 
 /* Timestamp query */

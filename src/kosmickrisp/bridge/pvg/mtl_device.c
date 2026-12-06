@@ -488,6 +488,13 @@ mtl_device_has_pageless_heaps(mtl_device *device)
    return dev->texture_pages_on;
 }
 
+/* The device makes a surface's texture of the surface's own format. */
+bool
+mtl_device_surface_takes_rgba8(mtl_device *device)
+{
+   return false;
+}
+
 bool
 mtl_device_has_private_buffers(mtl_device *device)
 {

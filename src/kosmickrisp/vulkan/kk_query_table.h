@@ -28,8 +28,8 @@ struct kk_query_table {
     * the table fills and kept as long as the table. A query's index is its
     * page's number times page_queries plus its place in the page. `bo` is
     * the first page, which there always is. With `alone` each page is a heap
-    * of its own (kk_alloc_bo_alone), for the PVG bridge, whose host counts a
-    * pass's visibility results from its heap's start. */
+    * of its own (kk_alloc_bo_alone), for the guest's bridges, whose host
+    * counts a pass's visibility results from its heap's start. */
    struct kk_bo *bo;
    struct kk_bo *pages[KK_MAX_OCCLUSION_PAGES];
    uint32_t page_queries;

@@ -30,6 +30,8 @@ kk_timeline_init(struct vk_device *device, struct vk_sync *sync,
 
    struct kk_device *dev = container_of(device, struct kk_device, vk);
    timeline->mtl_handle = mtl_new_shared_event(dev->mtl_handle);
+   if (timeline->mtl_handle == NULL)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    mtl_shared_event_set_signaled_value(timeline->mtl_handle, initial_value);
 
    return VK_SUCCESS;

@@ -34,8 +34,9 @@ mtl_heap *mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
                                     uint32_t *width, uint32_t *height);
 
 /* A heap that is a buffer object of its own, never a piece of a larger one,
- * so that offsets into it count from its start: as the host of the PVG
- * bridge counts a pass's visibility results. Only the PVG bridge. */
+ * so that offsets into it count from its start: as the host of the guest's
+ * bridges counts a pass's visibility results (with Kosmodrom a region of
+ * its own). Only the guest's bridges. */
 mtl_heap *mtl_new_heap_alone(mtl_device *device, uint64_t size);
 
 /* A heap without pages, for textures alone, whose content is the host's:

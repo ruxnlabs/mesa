@@ -294,7 +294,11 @@ kk_GetPhysicalDeviceExternalBufferProperties(
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT:
       pExternalBufferProperties->externalMemoryProperties = kk_host_mem_props;
       return;
-#if KK_PVG
+#if KK_PVG && !KK_REMOTE
+   /* A buffer object of the kernel driver goes out as a dma-buf. Kosmodrom's
+    * memory is a region, which has none (only a surface has, and a buffer
+    * is not laid over one): vkGetMemoryFdKHR failed there with
+    * VK_ERROR_TOO_MANY_OBJECTS for what this said could go out. */
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
       pExternalBufferProperties->externalMemoryProperties = kk_dma_buf_mem_props;

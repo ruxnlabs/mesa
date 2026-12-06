@@ -337,7 +337,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    result = kk_query_table_init(dev, &dev->occlusion_queries,
                                 KK_OCCLUSION_PAGE_QUERIES,
-                                KK_MAX_OCCLUSION_PAGES, KK_PVG && !KK_REMOTE);
+                                KK_MAX_OCCLUSION_PAGES, KK_PVG);
    if (result != VK_SUCCESS)
       goto fail_meta;
 

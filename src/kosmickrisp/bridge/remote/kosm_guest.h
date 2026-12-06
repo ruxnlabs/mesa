@@ -280,7 +280,19 @@ struct kosm_sync {
    struct kosm_named n;
    uint32_t kind; /* KOSM_SYNC_* */
    uint32_t slot; /* SHARED_EVENT */
+   /* SHARED_EVENT, in the slot's terms (the event's own value plus base):
+    * what the slot's last event reached, the last value set here, and the
+    * highest value this event was ever set or signalled to. */
+   uint64_t base;
    uint64_t last_set;
+   uint64_t high;
+};
+
+/* An event slot whose event is gone, and the highest value that event was
+ * ever asked to reach: the next event in the slot starts there. */
+struct kosm_free_event_slot {
+   uint32_t slot;
+   uint64_t high;
 };
 
 /* A chunk of a stream. */
@@ -400,6 +412,8 @@ struct kosm_device {
    struct util_dynarray returning_blobs;  /* struct kosm_returning */
    uint64_t private_bytes;
    uint32_t next_event_slot;
+   struct util_dynarray free_event_slots; /* struct kosm_free_event_slot,
+                                             under id_lock */
    struct util_dynarray surface_heaps; /* struct kosm_heap *, not retained */
 
    /* queues and completions: under queue_lock */
