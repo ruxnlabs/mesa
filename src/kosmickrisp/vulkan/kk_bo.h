@@ -40,8 +40,8 @@ VkResult kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
                      uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out);
 
 /* Memory that is a heap of its own, at the start of its buffer object and
- * not a piece of a larger one (mtl_new_heap_alone). Only with the PVG
- * bridge. */
+ * not a piece of a larger one (mtl_new_heap_alone). Only with the guest's
+ * bridges. */
 VkResult kk_alloc_bo_alone(struct kk_device *dev,
                            struct vk_object_base *log_obj, uint64_t size_B,
                            uint64_t align_B, struct kk_bo **bo_out);

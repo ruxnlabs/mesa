@@ -36,12 +36,12 @@
 #define KK_TEXTURE_BUFFER_WIDTH        (1u << 14)
 #define KK_MAX_OCCLUSION_QUERIES       (262144)
 /* The device's table of occlusion queries is pages of this many results.
- * With the PVG bridge the host writes a pass's visibility results only below
- * 256 KiB from the start of the heap the pass names, Metal's bound on a
- * visibility offset: there a page is 32768 results and a heap of its own,
+ * With the guest's bridges the host writes a pass's visibility results only
+ * below 256 KiB from the start of the heap the pass names, Metal's bound on
+ * a visibility offset: there a page is 32768 results and a heap of its own,
  * and a pass is cut where its queries go on in another page. Elsewhere the
  * table is one page, as it was. */
-#if KK_PVG && !KK_REMOTE
+#if KK_PVG
 #define KK_OCCLUSION_PAGE_QUERIES      (32768)
 #else
 #define KK_OCCLUSION_PAGE_QUERIES      KK_MAX_OCCLUSION_QUERIES

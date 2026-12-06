@@ -17,6 +17,17 @@ protocol's working name.
 
 ## Version history
 
+**1.4**, guest only (no record or helper change): event slots are used again after their event is
+destroyed, each new event counting from the old one's highest value (section 5).
+
+**1.4**, a further addition (no record layout change): `KOSM_FEATURE_SURFACE_RGBA8`
+(`caps.features` bit 6). A helper that sets it takes a `CREATE_TEXTURE` of RGBA8 (unorm or sRGB)
+over a `SURFACE` region whose format is BGRA8, and the other way round; the texture's bytes lie in
+the guest's pages in the texture's own order (section 7). The guest offers an RGBA8 image as a
+dma-buf (`DRM_FORMAT_ABGR8888`, the one modifier LINEAR) only when the bit is set; a helper without
+it refuses such a texture with `KOSM_ERR_RANGE` as before, and a guest that does not know the bit
+never asks.
+
 **1.4**, later additions (no record layout change). The helper refuses, with `KOSM_ERR_RANGE`
 before any Metal call, a `CREATE_TEXTURE` Metal asserts on: a linear texture over guest memory that
 is not 2D, a cube of more than one slice, a 1D or 1D-array texture of more than one level, a depth or
@@ -61,8 +72,12 @@ sample count is its attachments'; a draw whose pipeline's sample count differs i
 count of 1 under 4-sample pipelines restarted the Mac's GPU in the CTS's renderpass group). Every
 pass with a visibility region accumulates (`visibilityResultType`): under Metal 4's default reset
 about 16,383 results of a command buffer's passes in a row are kept and later ones read 0; the guest
-zeroes queries when it resets them. Guest: a pass restarts before its 16,000th occlusion query (kept
-from before the accumulate rule); timestamps carry no record — a resolve names guest memory and the
+zeroes queries when it resets them. Metal writes a visibility result only below 256 KiB from the start
+of the pass's visibility buffer, which is the whole region (or buffer) the pass names; a result's place
+further in is taken without an error and the result is lost (the query reads 0). Guest: its occlusion
+results lie in regions of their own, pages of 32,768 results (256 KiB); a pass names the page of its
+queries as its visibility region and restarts where its queries go on in another page; a pass also
+restarts before its 16,000th occlusion query (kept from before the accumulate rule); timestamps carry no record — a resolve names guest memory and the
 guest writes the commit's `gpu_end_ns` there, rising per device, all timestamps of one commit equal,
 the clock the Mac's GPU end time; the guest asks for 262,144 value slots in `BYPASS_OPEN`; the common
 WSI's dma-buf sync check is answered yes, so present puts the queue's `BYPASS_FENCE` on the swapchain
@@ -415,6 +430,17 @@ for that value (`MTLSharedEvent notifyListener:atValue:block:`); the block write
 `slot = max(slot, signaledValue)` (store-release), bumps `events_seq` in both copies and, if
 `ctx_wait` has `KOSM_WAIT_EVENT`, raises the interrupt.
 
+**An event slot is used again.** A context has `events_count` slots (4,096 by default, the last 64
+the kernel's), and every Vulkan fence and semaphore is a shared event, so a program that makes one
+an image would run out. The guest hands a slot to a new event once the event that had it is
+destroyed. Because the helper only ever raises a slot, the old event's value stays in it; the new
+event therefore counts from `base`, the highest value the old one was ever set or signalled to
+(which bounds what records still on their way can write): the guest adds `base` to every value it
+sends for the event (`EVENT_SET`, `QUEUE_SIGNAL`, `QUEUE_WAIT`, `DRM_PVG_BYPASS_WAIT`) and takes it
+from every value it reads. Two events may so name one slot for a while (the old one's `DESTROY` is
+delayed, section 3); the helper needs no change for that. A slot whose event was taken beyond 2^62
+is not used again.
+
 The guest runs KosmicKrisp's feedback callbacks (device-lost check, release of re-recorded command
 buffers) from the completion ring: at each submit, at each wait, and in a drain thread that sleeps in
 `DRM_PVG_BYPASS_WAIT` (`KOSM_WAIT_COMPL`) only while callbacks that must run in time are outstanding.
@@ -491,6 +517,12 @@ value slot is written only after its object exists).
   and imported dma-bufs that are surfaces take the same way (`K_REGION_NEW` with `IMPORTED`).
   The texture may be smaller than the surface (an imported surface can be wider than the image in
   it: a 1x1 image lies in a 4x1 surface); it starts at the surface's first texel and keeps its pitch.
+  The texture's format is the surface's or its sRGB twin; with `KOSM_FEATURE_SURFACE_RGBA8` it may
+  also be RGBA8 over a BGRA8 surface (every surface the kernel makes is BGRA8). Metal lays a texture
+  of any format of four bytes an element over an IOSurface and writes its bytes in the texture's
+  order, so such a surface holds R, G, B, A: a dma-buf of `DRM_FORMAT_ABGR8888` to whoever maps it or
+  takes it in (GBM's buffers for Chromium's canvases). The display takes a surface as BGRA8, so a
+  swapchain image stays BGRA8.
 - **Fence helper to guest.** `mtl_device_get_last_fence` asks the kernel for a `sync_file` of
   (context, queue, last `commit_no`); the kernel signals it from its interrupt handler when
   `completed[queue]` reaches it. Mesa's WSI puts it on the dma-buf as today, so KMS and KWin wait for

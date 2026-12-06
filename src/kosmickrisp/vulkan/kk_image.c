@@ -66,25 +66,34 @@ format_is_32bit_float(enum pipe_format p_format)
  * the same, so whoever takes the surface in reads it as unorm whatever the
  * one who drew it called it. X11's swapchain offers both whatever the driver
  * says, and a game that took sRGB (Counter-Strike 2) got no swapchain: the
- * common code found no modifier for it and said out of host memory. */
+ * common code found no modifier for it and said out of host memory.
+ *
+ * Where the bridge says so, RGBA8 too: the same surface with a texture whose
+ * bytes lie as R, G, B, A, which is DRM_FORMAT_ABGR8888 to whoever maps the
+ * dma-buf or takes it in. Chromium makes its canvases' and tiles' buffers of
+ * that format through GBM and had none: gbm_bo_create gave an image that
+ * could not go out as a dma-buf. A swapchain stays BGRA8 (kk_wsi.c). */
 static bool
-kk_is_surface_format(VkFormat format)
+kk_is_surface_format(struct kk_physical_device *pdev, VkFormat format)
 {
-   return format == VK_FORMAT_B8G8R8A8_UNORM ||
-          format == VK_FORMAT_B8G8R8A8_SRGB;
+   if (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB)
+      return true;
+   return (format == VK_FORMAT_R8G8B8A8_UNORM ||
+           format == VK_FORMAT_R8G8B8A8_SRGB) &&
+          mtl_device_surface_takes_rgba8(pdev->mtl_dev_handle);
 }
 
 /* What the bridge of the Linux guest makes a surface of the kernel driver:
- * one plane, level, layer and sample of BGRA8 in 2D, four bytes a
- * pixel from one row to the next. A surface's texture is of kind 11. It is
+ * one plane, level, layer and sample of BGRA8 (or RGBA8, see above) in 2D,
+ * four bytes a pixel from one row to the next. A surface's texture is of kind 11. It is
  * the one picture the display and other files take, so it is what an
  * exported image and the LINEAR modifier are. */
 static bool
-kk_is_surface_form(VkFormat format, VkImageType type, uint32_t levels,
-                   uint32_t layers, VkSampleCountFlagBits samples,
-                   VkImageCreateFlags flags)
+kk_is_surface_form(struct kk_physical_device *pdev, VkFormat format,
+                   VkImageType type, uint32_t levels, uint32_t layers,
+                   VkSampleCountFlagBits samples, VkImageCreateFlags flags)
 {
-   return kk_is_surface_format(format) && type == VK_IMAGE_TYPE_2D &&
+   return kk_is_surface_format(pdev, format) && type == VK_IMAGE_TYPE_2D &&
           levels == 1 && layers == 1 && samples == VK_SAMPLE_COUNT_1_BIT &&
           !(flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
@@ -109,11 +118,28 @@ kk_surface_pitch(uint32_t width)
  * bridge when it is made. Zink
  * asks for an input attachment and a feedback loop with every render
  * target; both are reads as a texture. */
+/* Kosmodrom's helper makes a surface's texture with the usage it is asked
+ * for, so there a surface is a storage image too where its format is one
+ * (not sRGB). The window systems say a swapchain image may be a storage
+ * image whatever the driver says; mpv (libplacebo) asks for it then, and
+ * got no swapchain: no modifier for that usage, out of host memory. */
+#if KK_REMOTE
+#define KK_SURFACE_USAGE_STORAGE VK_IMAGE_USAGE_STORAGE_BIT
+#define KK_SURFACE_FEATURES_STORAGE                                           \
+   (VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |                                    \
+    VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |                      \
+    VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT)
+#else
+#define KK_SURFACE_USAGE_STORAGE    0
+#define KK_SURFACE_FEATURES_STORAGE 0
+#endif
+
 #define KK_SURFACE_USAGE                                                      \
    (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |         \
     VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |                                      \
     VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT |                          \
-    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |        \
+    KK_SURFACE_USAGE_STORAGE)
 
 #define KK_SURFACE_FEATURES                                                   \
    (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |                                    \
@@ -122,7 +148,7 @@ kk_surface_pitch(uint32_t width)
     VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |                           \
     VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |                                     \
     VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |  \
-    VK_FORMAT_FEATURE_2_BLIT_DST_BIT)
+    VK_FORMAT_FEATURE_2_BLIT_DST_BIT | KK_SURFACE_FEATURES_STORAGE)
 #endif
 
 static VkFormatFeatureFlags2
@@ -299,7 +325,7 @@ VkFormatFeatureFlags2
 kk_get_linear_modifier_features(struct kk_physical_device *pdev,
                                 VkFormat vk_format)
 {
-   if (!kk_is_surface_format(vk_format))
+   if (!kk_is_surface_format(pdev, vk_format))
       return 0;
    return kk_get_image_plane_format_features(pdev, vk_format,
                                              VK_IMAGE_TILING_OPTIMAL, 0) &
@@ -383,8 +409,9 @@ kk_GetPhysicalDeviceImageFormatProperties2(
             PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
       if (mod_info == NULL ||
           mod_info->drmFormatModifier != KK_DRM_FORMAT_MOD_LINEAR ||
-          !kk_is_surface_form(pImageFormatInfo->format, pImageFormatInfo->type,
-                              1, 1, VK_SAMPLE_COUNT_1_BIT,
+          !kk_is_surface_form(pdev, pImageFormatInfo->format,
+                              pImageFormatInfo->type, 1, 1,
+                              VK_SAMPLE_COUNT_1_BIT,
                               pImageFormatInfo->flags) ||
           (all_usage & ~(VkImageUsageFlags2KHR)KK_SURFACE_USAGE))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -567,12 +594,12 @@ kk_GetPhysicalDeviceImageFormatProperties2(
           * of another format would go out as memory laid out for the GPU,
           * and a client that picked one (es2gears took a 10-bit config)
           * got no dma-buf. */
-         if (!kk_is_surface_form(pImageFormatInfo->format,
+         if (!kk_is_surface_form(pdev, pImageFormatInfo->format,
                                  pImageFormatInfo->type, 1, 1,
                                  VK_SAMPLE_COUNT_1_BIT,
                                  pImageFormatInfo->flags))
             return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
-                             "a dma-buf is a surface of BGRA8 in 2D");
+                             "a dma-buf is a surface: BGRA8 in 2D");
          ext_mem_props = &kk_dma_buf_mem_props;
          break;
 #endif
@@ -725,8 +752,9 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
    /* An image of the LINEAR modifier, or one that goes out as a dma-buf,
     * has a surface as its memory when it has a surface's form. */
    bool surface_form = kk_is_surface_form(
-      pCreateInfo->format, pCreateInfo->imageType, pCreateInfo->mipLevels,
-      pCreateInfo->arrayLayers, pCreateInfo->samples, pCreateInfo->flags);
+      kk_device_physical(dev), pCreateInfo->format, pCreateInfo->imageType,
+      pCreateInfo->mipLevels, pCreateInfo->arrayLayers, pCreateInfo->samples,
+      pCreateInfo->flags);
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       const VkImageDrmFormatModifierListCreateInfoEXT *mod_list =
          vk_find_struct_const(pCreateInfo->pNext,

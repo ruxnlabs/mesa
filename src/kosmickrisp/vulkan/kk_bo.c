@@ -54,7 +54,7 @@ kk_alloc_bo_heap(struct kk_device *dev, struct vk_object_base *log_obj,
             "Allocation could potentially trigger a known kernel panic");
    }
 
-#if KK_PVG && !KK_REMOTE
+#if KK_PVG
    mtl_heap *handle =
       alone ? mtl_new_heap_alone(dev->mtl_handle, size_B)
             : mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS);
@@ -107,7 +107,7 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
    return kk_alloc_bo_heap(dev, log_obj, size_B, align_B, false, bo_out);
 }
 
-#if KK_PVG && !KK_REMOTE
+#if KK_PVG
 VkResult
 kk_alloc_bo_alone(struct kk_device *dev, struct vk_object_base *log_obj,
                   uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out)

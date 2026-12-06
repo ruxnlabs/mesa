@@ -225,7 +225,10 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_depth_clip_enable = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_metal = true,
-      .EXT_external_memory_host = true,
+      /* Neither bridge of the guest can make a buffer over a program's own
+       * pages (mtl_new_buffer_with_bytes_no_copy): the import failed with
+       * VK_ERROR_INVALID_EXTERNAL_HANDLE. */
+      .EXT_external_memory_host = !KK_PVG,
       .EXT_hdr_metadata = true,
       /* A 2D view of a 3D image is a second texture on its memory, which the
        * pvg bridge cannot alias (kk_image.c). */

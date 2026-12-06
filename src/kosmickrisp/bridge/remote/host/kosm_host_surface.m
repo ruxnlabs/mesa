@@ -56,19 +56,25 @@ known_format(uint32_t format)
 }
 
 /* The format a texture over a surface of format `surface` may take: the
- * same, or its sRGB/non-sRGB twin (same bytes, another read). */
+ * surface's own, its sRGB or unorm twin, and RGBA8 over BGRA8 and the other
+ * way round (KOSM_FEATURE_SURFACE_RGBA8). Metal lays a texture of any format
+ * of four bytes an element over an IOSurface and writes its bytes in the
+ * texture's order (probed on the M5, also under MTL_DEBUG_LAYER), so an RGBA8
+ * texture's pixels lie in the guest's pages as R, G, B, A: what a dma-buf of
+ * DRM_FORMAT_ABGR8888 is to whoever maps or imports it. */
+static bool
+is_rgba8_or_bgra8(uint32_t format)
+{
+   return format == MTLPixelFormatBGRA8Unorm || format == MTLPixelFormatBGRA8Unorm_sRGB ||
+          format == MTLPixelFormatRGBA8Unorm || format == MTLPixelFormatRGBA8Unorm_sRGB;
+}
+
 static bool
 texture_format_fits(uint32_t surface, uint32_t texture)
 {
    if (surface == texture)
       return true;
-   switch (surface) {
-   case MTLPixelFormatBGRA8Unorm: return texture == MTLPixelFormatBGRA8Unorm_sRGB;
-   case MTLPixelFormatBGRA8Unorm_sRGB: return texture == MTLPixelFormatBGRA8Unorm;
-   case MTLPixelFormatRGBA8Unorm: return texture == MTLPixelFormatRGBA8Unorm_sRGB;
-   case MTLPixelFormatRGBA8Unorm_sRGB: return texture == MTLPixelFormatRGBA8Unorm;
-   default: return false;
-   }
+   return is_rgba8_or_bgra8(surface) && is_rgba8_or_bgra8(texture);
 }
 
 struct kosm_host_surface *

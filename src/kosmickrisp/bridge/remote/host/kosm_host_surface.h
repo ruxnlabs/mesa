@@ -62,7 +62,8 @@ kosm_host_surface_open(const struct kosm_k_region_new *rec,
 /* At CREATE_TEXTURE whose memory names a SURFACE region (offset must be 0).
  * Makes a texture over the surface's IOSurface, plane 0: type 2D, one level,
  * one sample, one layer, width and height the surface's; rec->pixel_format
- * may be the surface's format or its sRGB/non-sRGB twin (same bytes);
+ * may be the surface's format or its sRGB/non-sRGB twin (same bytes), or
+ * RGBA8 over BGRA8 (the texture's bytes lie in its own order);
  * rec->usage is kept as far as Metal knows it (render target is added).
  * Several textures over one surface are allowed (a view's twin). Returns a
  * retained mtl_texture (mtl_release() it; its resource id comes from
