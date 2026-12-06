@@ -416,6 +416,15 @@ kk_GetPhysicalDeviceImageFormatProperties2(
           (all_usage & ~(VkImageUsageFlags2KHR)KK_SURFACE_USAGE))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
+
+   /* A view of a compressed image in an uncompressed format is a second
+    * texture laid over the image's memory (kk_image_view.c). A guest's
+    * texture has its content on the host, each in memory of its own, so the
+    * two would not be one picture. */
+   if (vk_format_is_compressed(pImageFormatInfo->format) &&
+       (pImageFormatInfo->flags &
+        VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
 #endif
 
    /* Metal does not support depth/stencil textures that are not 2D (we make 1D
