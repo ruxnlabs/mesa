@@ -59,6 +59,24 @@ kosm_host_surface_open(const struct kosm_k_region_new *rec,
                       kosm_host_surface_retain_fn retain, void *user,
                       char *why, size_t why_room);
 
+/* The same for a surface of the helper's own keeping (protocol 1.9, the
+ * record's mapping id has KOSM_SURFACE_OWN): no IOSurface, but `buffer`, an
+ * id<MTLBuffer> over the surface's pages that the caller made for this
+ * region and keeps until after kosm_host_surface_close(). The caller has
+ * held the record against the surface (kh_own_region_buffer()); the record's
+ * own words are checked here as above. Textures are then linear textures
+ * over the buffer, at offset 0 with the surface's pitch. */
+struct kosm_host_surface *
+kosm_host_surface_open_over(const struct kosm_k_region_new *rec, void *buffer,
+                           char *why, size_t why_room);
+
+/* A texture to read a surface of the helper's own through, for the display:
+ * 2D, one level, shader read, over `buffer` (an id<MTLBuffer> over the
+ * surface's pages) with `pitch` bytes a row. Retained (+1), or NULL. */
+void *kosm_host_surface_read_texture(void *buffer, uint32_t format,
+                                    uint32_t width, uint32_t height,
+                                    uint32_t pitch);
+
 /* At CREATE_TEXTURE whose memory names a SURFACE region (offset must be 0).
  * Makes a texture over the surface's IOSurface, plane 0: type 2D, one level,
  * one sample, one layer, width and height the surface's; rec->pixel_format
@@ -86,7 +104,7 @@ void kosm_host_surface_close(struct kosm_host_surface *surface);
 /* What the surface is, for logs, the scope tool and tests. */
 struct kosm_host_surface_info {
    uint32_t mapping_id;
-   uint32_t iosurface_id;     /* IOSurfaceGetID */
+   uint32_t iosurface_id;     /* IOSurfaceGetID; 0 for one of the helper's own */
    uint32_t width, height;
    uint32_t pitch;            /* bytes a row */
    uint32_t format;           /* MTLPixelFormat */

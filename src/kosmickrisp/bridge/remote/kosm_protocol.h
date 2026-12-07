@@ -8,7 +8,7 @@
  * guesthouse-pvg-host). PROTOCOL.md beside this file is the text; this
  * header is the bytes.
  *
- * Version 1.7: changelog at the top of PROTOCOL.md.
+ * Version 1.9: changelog at the top of PROTOCOL.md.
  *
  * The zero rule (1.2): every pad field, every reserved word and every arg
  * bit an op does not define is written as 0; the helper refuses a record
@@ -67,7 +67,7 @@
 /* "KKR1" in ASCII, from the protocol's working name; the wire keeps it. */
 #define KOSM_MAGIC         0x31524b4bu
 #define KOSM_VERSION_MAJOR 1u
-#define KOSM_VERSION_MINOR 8u
+#define KOSM_VERSION_MINOR 9u
 #define KOSM_VERSION       ((KOSM_VERSION_MAJOR << 16) | KOSM_VERSION_MINOR)
 
 #define KOSM_HOST_PAGE     16384u /* regions and blocks are aligned to it */
@@ -208,6 +208,9 @@ enum kosm_op {
    KOSM_OP_K_DISPLAY = 0x35,
    KOSM_OP_K_CURSOR = 0x36,
    KOSM_OP_K_UNSHOW = 0x37,
+   /* kernel ring (final in 1.9) */
+   KOSM_OP_K_SURFACE_NEW = 0x38,
+   KOSM_OP_K_SURFACE_FREE = 0x39,
 
    /* streams: command buffer level (final) */
    KOSM_OP_S_BEGIN = 0x40,
@@ -310,6 +313,10 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 /* the helper is the whole display (1.8): K_SHOW of any surface and size,
  * K_DISPLAY, K_CURSOR, K_UNSHOW, and the mode list in the kernel block */
 #define KOSM_FEATURE_DISPLAY_ALL       (1u << 9)
+/* the helper keeps surfaces over guest pages itself (1.9): K_SURFACE_NEW and
+ * K_SURFACE_FREE, and a mapping id with KOSM_SURFACE_OWN names such a surface
+ * wherever a mapper's may stand */
+#define KOSM_FEATURE_SURFACES          (1u << 10)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
@@ -460,6 +467,21 @@ KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, modes) == 288, "kb");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, ctx_wait) == 384, "kb");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, ctx) == 1408, "kb");
 KOSM_STATIC_ASSERT(sizeof(struct kosm_kernel_block) == 1408 + 256 * 256, "kb");
+
+/* The line after the contexts' lines (1.9, KOSM_FEATURE_SURFACES), at
+ * sizeof(struct kosm_kernel_block) from the block's start: helper-written.
+ * A kernel that sends K_SURFACE_NEW has laid its ring behind this line; the
+ * helper offers the feature only to a block whose ring starts behind it and
+ * writes the line only after it took such a record. */
+struct kosm_kernel_surfaces {
+   uint64_t free_done;        /* highest K_SURFACE_FREE free_seq up to which
+                                 every surface's pages are let go of */
+   uint64_t pad[15];
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_kernel_surfaces) == KOSM_LINE, "ks line");
+#define KOSM_KERNEL_SURFACES_OFFSET sizeof(struct kosm_kernel_block)
+#define KOSM_KERNEL_BLOCK_MOST \
+   (KOSM_KERNEL_SURFACES_OFFSET + sizeof(struct kosm_kernel_surfaces))
 
 /* ------------------------------------------------------------------------
  * Shared page 3: the context block. One per process with a device open,
@@ -645,7 +667,9 @@ struct kosm_k_region_new {
    uint32_t size;             /* bytes, multiple of KOSM_HOST_PAGE */
    struct kosm_u64 where;      /* GUEST: gpa. WINDOW: offset in the BAR.
                                  PAGES: gpa of the table of pieces. */
-   uint32_t mapping_id;       /* SURFACE: the mapper's mapping id.
+   uint32_t mapping_id;       /* SURFACE: the mapper's mapping id, or with
+                                 KOSM_SURFACE_OWN a surface of the
+                                 helper's own keeping (1.9).
                                  PAGES: the number of pieces in the table */
    uint32_t width;            /* SURFACE: pixels */
    uint32_t height;
@@ -738,6 +762,56 @@ struct kosm_k_unshow {
    uint32_t mapping_id;
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_k_unshow) == 8, "k unshow");
+
+/* A surface of the helper's own keeping (1.9): its id, 1..KOSM_SURFACES_MOST
+ * - 1, chosen by the guest kernel, with KOSM_SURFACE_OWN set stands where a
+ * mapper's mapping id may: kosm_k_region_new.mapping_id of a SURFACE region,
+ * kosm_k_show.mapping_id, kosm_k_unshow.mapping_id. A mapper's ids never have
+ * the bit. */
+#define KOSM_SURFACE_OWN   0x80000000u
+#define KOSM_SURFACES_MOST 16384u
+
+/* KOSM_OP_K_SURFACE_NEW, arg = 0 (1.9): a surface the helper keeps itself,
+ * with no device's mapper: width by height pixels of four bytes, pitch bytes
+ * a row, in size bytes of guest RAM in pieces. The table is as a
+ * KOSM_REGION_PAGES region's: `pieces` entries of kosm_region_piece at guest
+ * physical address `table`, contiguous memory only the kernel writes and
+ * keeps until the surface's free is answered; the pieces' pages sum to size.
+ * The helper shows them to Metal as one range and lays its textures over
+ * that: a SURFACE region's (whose record names the surface with
+ * KOSM_SURFACE_OWN and repeats its size, pitch and format) and the display's
+ * at K_SHOW. Sent only to a helper with KOSM_FEATURE_SURFACES. No answer: a
+ * surface the helper could not take is unknown to it, and a region or a show
+ * that names it is refused. */
+struct kosm_k_surface_new {
+   uint32_t hdr;
+   uint32_t surface;          /* 1..KOSM_SURFACES_MOST - 1, without the bit */
+   uint32_t width;            /* pixels, 1..16384 */
+   uint32_t height;
+   uint32_t pitch;            /* bytes a row: at least 4 * width, a multiple
+                                 of the format's linear alignment */
+   uint32_t format;           /* MTLPixelFormat: BGRA8Unorm (80) */
+   uint32_t size;             /* bytes, a multiple of KOSM_HOST_PAGE, at least
+                                 pitch * height */
+   uint32_t pieces;           /* entries in the table, 1..KOSM_REGION_PIECES_MOST */
+   struct kosm_u64 table;      /* guest physical, KOSM_HOST_PAGE aligned */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_k_surface_new) == 40, "k surface new");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_k_surface_new, table) == 32, "ksn");
+
+/* KOSM_OP_K_SURFACE_FREE, arg = 0 (1.9): the guest gives the surface up.
+ * free_seq counts these records from 1, one more each. The kernel has freed
+ * every region over the surface first (their free_done); it keeps the pages
+ * and the id until kosm_kernel_surfaces.free_done reaches free_seq, which the
+ * helper writes, with vector 2, once Metal has let go of everything it laid
+ * over the surface: the display's texture too, and a copy of a frame on its
+ * way. A record for a surface the helper does not know is answered as well. */
+struct kosm_k_surface_free {
+   uint32_t hdr;
+   uint32_t surface;          /* without the bit */
+   struct kosm_u64 free_seq;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_k_surface_free) == 16, "k surface free");
 
 #if !defined(__KERNEL__) && !defined(_KERNEL_MODE)
 #include "kosm_records.h"

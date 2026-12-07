@@ -608,6 +608,16 @@ show(struct kosm_host *h, const struct kosm_k_show *rec)
       kosm_host_shown(h, seq, 0);
       return;
    }
+   /* A surface of the helper's own is checked here, where it is kept. */
+   if ((mapping_id & KOSM_SURFACE_OWN) &&
+       !kh_own_shows(h, mapping_id, width, height, pitch)) {
+      if (h->show_complaints++ < 8)
+         kh_log(h, KOSM_HOST_LOG_WARN,
+                "K_SHOW %llu: no surface %#x of %ux%u pitch %u is kept here",
+                (unsigned long long)seq, mapping_id, width, height, pitch);
+      kosm_host_shown(h, seq, 0);
+      return;
+   }
    h->cfg.show(h->cfg.user, mapping_id, width, height, pitch, format, seq);
 }
 
@@ -780,6 +790,14 @@ kring_drain(struct kosm_host *h)
       case KOSM_OP_K_UNSHOW:
          if (arg == 0)
             display(h, op, rec, words);
+         break;
+      case KOSM_OP_K_SURFACE_NEW:
+         if (words == KOSM_WORDS(struct kosm_k_surface_new) && arg == 0)
+            kh_own_new(h, (const void *)rec);
+         break;
+      case KOSM_OP_K_SURFACE_FREE:
+         if (words == KOSM_WORDS(struct kosm_k_surface_free) && arg == 0)
+            kh_own_free(h, (const void *)rec);
          break;
       default:
          kh_log(h, KOSM_HOST_LOG_WARN, "kernel ring: op 0x%02x", op);
@@ -1057,6 +1075,10 @@ kosm_host_start(const struct kosm_host_config *config)
       dp->caps.features |= KOSM_FEATURE_DISPLAY;
    if (h->cfg.show && h->cfg.display)
       dp->caps.features |= KOSM_FEATURE_DISPLAY_ALL;
+   /* Surfaces of the helper's own keeping, where the kernel's block has the
+    * line their frees are answered in. */
+   if (kh_own_init(h, config->kernel_block_size))
+      dp->caps.features |= KOSM_FEATURE_SURFACES;
    kh_x_clock(h->device, dp, config->counter_offset);
    dp->allocated_bytes = h->mem_last = kh_x_allocated(h->device);
    dp->helper_epoch = config->helper_epoch;
@@ -1099,6 +1121,7 @@ kosm_host_stop(struct kosm_host *h)
       if (h->ctx[i])
          ctx_close(h, h->ctx[i], false);
    h->dp->helper_state = KOSM_HELPER_GONE;
+   kh_own_stop(h);
    kosm_host_pipelines_destroy(h->pipelines);
    mtl_release(h->device);
    if (h->ring_port)

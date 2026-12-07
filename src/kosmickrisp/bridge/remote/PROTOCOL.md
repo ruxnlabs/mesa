@@ -6,9 +6,10 @@ Apple's ParavirtualizedGraphics wire, which Apple's GPU task on the Mac decodes 
 Kosmodrom (`bridge/remote/`) instead writes them, folded and compact, as records into memory the guest
 shares with the Mac's helper process: command streams and a ring in guest RAM, plus a doorbell. The
 helper (`libkosm_host`, built from `bridge/remote/host/` and this tree's own `bridge/*.m`) replays
-them on Metal 4. Apple's ParavirtualizedGraphics stays for the desktop and the display only.
+them on Metal 4. Apple's ParavirtualizedGraphics stays for the display of a guest that still uses it;
+since 1.9 a guest whose kernel sends its surfaces itself needs none of it (sections 7 and 10).
 
-Version 1.8 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
+Version 1.9 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
 kernel-ring records, and includes `kosm_records.h` (context-ring and stream records) outside kernel
 builds; this file holds the rules.
 A change to a final record layout is a major version step; a new record, or a planned record made
@@ -16,6 +17,25 @@ final, a minor one. The code prefix is `kosm`; the magic `KOSM_MAGIC` still spel
 protocol's working name.
 
 ## Version history
+
+**1.9** (additive; no layout change of an existing record): surfaces without a device. A helper
+that keeps surfaces itself sets `KOSM_FEATURE_SURFACES` (`caps.features` bit 10); it does so only
+for a kernel block whose ring starts behind one more helper-written line after the contexts' lines
+(`kosm_kernel_surfaces`, at `sizeof(struct kosm_kernel_block)`), which holds `free_done`. To such a
+helper the guest kernel may send two more kernel ring records (`arg` 0): `K_SURFACE_NEW` (0x38)
+names a surface by an id of the kernel's choosing (1..16,383), its width, height, pitch, format
+(BGRA8) and size, and a table of pieces of guest RAM as a `PAGES` region has; `K_SURFACE_FREE`
+(0x39) gives it up, with `free_seq` counting these records from 1. The helper shows the pieces as
+one range of its own and lays every texture over the surface on a buffer over that range, as a
+linear texture with the surface's pitch. The id with `KOSM_SURFACE_OWN` (bit 31) then stands where
+the mapper's mapping id stood: in `K_REGION_NEW` of kind `SURFACE`, in `K_SHOW` and in `K_UNSHOW`
+(which such a surface does not need). Nothing above the kernel changes: a process asks for a
+`SURFACE` region and makes its texture over it as before. The free is answered: `free_done`
+reaches `free_seq`, with vector 2, once Metal has let go of every buffer over the surface, and the
+kernel keeps the pages and the id until then. With this a guest's display and its shared buffers
+need no surface mapper, so no ParavirtualizedGraphics device at all (section 7, and section 10 for
+the device with Kosmodrom's part alone). A helper without the bit never gets the records, and a
+guest kernel that does not send them keeps the mapper's surfaces, at any helper.
 
 **1.8** (additive; no layout change of an existing record): the whole display. A helper that can be
 all of a guest's display sets `KOSM_FEATURE_DISPLAY_ALL` (`caps.features` bit 9, only together with
@@ -684,6 +704,42 @@ value slot is written only after its object exists).
   What is still Apple's device then: the mapper (a surface is mapped once when it is made and
   unmapped once when it is freed, on the mapper's own ring), the firmware's picture before the
   kernel driver, and the device object in the helper that both hang on.
+- **Surfaces of the helper's own keeping (1.9, `KOSM_FEATURE_SURFACES`).** The mapper is the last
+  of these that a running guest needs, and it is only a way to name pages. With the feature the
+  guest kernel names them itself: `K_SURFACE_NEW` carries the surface's id, size, pitch and format
+  and a table of its pieces (the kernel's own contiguous memory, kept until the free is answered).
+  The helper copies the table, checks every word (an id not in use, 1..16384 a side, BGRA8, a pitch
+  that holds the width and is a multiple of the format's linear alignment, rows within the size,
+  pieces that are guest RAM and sum to the size) and maps the pieces in a row
+  (`mach_vm_remap`, as for a `PAGES` region: about 1.8 µs a 16 KiB piece on an M5, 0.9 ms for
+  1920x1080). A surface it cannot take stays unknown, and whatever names it later is refused.
+  - A `SURFACE` region whose `mapping_id` has `KOSM_SURFACE_OWN` is held against the surface (same
+    width, height, pitch, format and size). The helper makes a buffer of that region's over the
+    surface's range and lays the region's textures on it
+    (`newTextureWithDescriptor:offset:bytesPerRow:`, offset 0, the surface's pitch): render target,
+    sampled, the source or target of a copy, in BGRA8, RGBA8 or their sRGB forms, narrower than the
+    surface if the guest says so, as over an IOSurface. Probed on an M5 with macOS 27.2 from 1x1
+    to 16384 a side and under Metal's debug layer: what one buffer's texture renders, the guest
+    reads in its pages and a texture over another buffer of the same pages samples, with no copy
+    and no flush. Two contexts that hold the same surface (a client and the compositor) each have
+    a region, a buffer and textures of their own over the same pages. The buffer is not the
+    region's `MTLBuffer` in the sense of section 6: a ref into a surface region is still refused.
+  - `K_SHOW` with such an id is checked by the helper itself (the surface is kept, and has the
+    record's width, height and pitch); the display's copy reads it through a texture of its own
+    over a third buffer, made at the surface's first show and kept until its free.
+  - Each buffer holds the surface's range until Metal has let go of it, which is after every
+    texture over it is released and every command buffer that used one is done. A residency set
+    holds what was taken out of it until it is committed, so the helper commits a context's set
+    when it releases what the context destroyed, not only at that context's next `COMMIT`: a
+    context that goes quiet would otherwise keep a surface's pages from the guest for as long as
+    it is quiet. `K_SURFACE_FREE`
+    takes the helper's own hold away; when the last hold goes the range is given back and
+    `free_done` is written, in the records' order. The kernel frees a surface only after every
+    region over it was freed and answered, so what can still hold it then is the display's copy
+    of a frame on its way.
+  What is still Apple's device then is nothing a running guest uses: on the ParavirtualizedGraphics
+  device a kernel with a switch for it (`pvg.kosm_surfaces=1` in Guesthouse's driver) sends the
+  mapper no command, and the device with Kosmodrom's part alone (section 10) has no mapper.
 - **Fence helper to guest.** `mtl_device_get_last_fence` asks the kernel for a `sync_file` of
   (context, queue, last `commit_no`); the kernel signals it from its interrupt handler when
   `completed[queue]` reaches it. Mesa's WSI puts it on the dma-buf as today, so KMS and KWin wait for
@@ -810,6 +866,19 @@ contexts.
   block's and device page's guest addresses, `STATUS` with the helper-gone bit). MSI grows from 2 to
   4 vectors; vector 2 is Kosmodrom's (since 1.7 it also says that `shown_seq` moved). The doorbell eventfd's read end goes to the helper with its greeting
   (SCM_RIGHTS).
+- **The device with Kosmodrom's part alone (with 1.9).** A guest whose kernel sends the helper its
+  surfaces itself and has taken the whole display needs nothing of the paravirtualized graphics
+  device, so `pvg-fwd` can be made without it (`kosm-only=on`, for a helper that was started for
+  it and says so in its READY): a PCI function of another identity (1af4:10f1, from the range
+  QEMU keeps for devices without a registered id) with BAR 4 and the four MSI vectors and no other
+  BAR. Page 0 and the registers of page 1 are as above. Page 1 also holds, from 0x100, the eight
+  32-bit registers of the paravirtualized graphics device's early framebuffer, in its order and
+  meaning, for the firmware's picture: QEMU keeps them, offers one mode, and tells the helper
+  where the framebuffer is in guest memory when the firmware shows it and when that ends (a socket
+  message, `EARLY_FB`); the helper copies that memory for whoever shows the screen until the
+  guest's first `K_SHOW`. A guest kernel driver on this device has no other display to fall back
+  to: it takes the display at once, shows every frame with `K_SHOW`, and turns the firmware's
+  framebuffer off when it starts.
 - **`CLOCK`:** a socket message from QEMU to the helper, sent after each `SETUP`, with the guest's
   vtimer offset; the helper keeps the device page's `counter_offset` from it.
 - **Header in the kernel:** `kosm_protocol.h` builds unchanged in the guest kernel: under
