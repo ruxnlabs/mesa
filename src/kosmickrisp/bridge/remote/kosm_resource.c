@@ -60,6 +60,7 @@ heap_destroy(struct kosm_object *object)
       kosm_region_free(dev, heap->region);
    }
    pthread_mutex_unlock(&dev->mem_lock);
+   __atomic_sub_fetch(&dev->paged_bytes, heap->size, __ATOMIC_RELAXED);
 }
 
 static struct kosm_arena *
@@ -107,6 +108,7 @@ heap_alone(struct kosm_device *dev, uint64_t size)
       free(heap);
       return NULL;
    }
+   __atomic_add_fetch(&dev->paged_bytes, heap->size, __ATOMIC_RELAXED);
    return heap;
 }
 
@@ -152,6 +154,7 @@ mtl_new_heap(mtl_device *device, uint64_t size,
    if (spare)
       arena_new(dev);
    pthread_mutex_unlock(&dev->mem_lock);
+   __atomic_add_fetch(&dev->paged_bytes, heap->size, __ATOMIC_RELAXED);
    return heap;
 }
 
