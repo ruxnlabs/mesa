@@ -306,6 +306,18 @@ kh_region_release(struct kh_ctx *c, struct kh_region *r)
       return;
    if (r->surface)
       kosm_host_surface_close(r->surface);
+   if (r->over) {
+      /* The set holds what was taken out of it until it is committed, and
+       * this context may commit nothing more for a long time: committed
+       * here (the ring thread, as at a COMMIT), so that the buffer goes
+       * and the surface's free can be answered. */
+      if (c->residency) {
+         mtl_residency_set_remove_allocation(c->residency, r->over);
+         mtl_residency_set_commit(c->residency);
+         c->residency_dirty = false;
+      }
+      mtl_release(r->over);
+   }
    if (r->buffer) {
       if (c->residency)
          mtl_residency_set_remove_allocation(c->residency, r->buffer);
@@ -378,6 +390,7 @@ kh_reap(struct kh_ctx *c)
    pthread_mutex_unlock(&c->compl_lock);
 
    bool freed = false;
+   const bool released = ready != NULL;
    while (ready) {
       struct kh_grave *g = ready;
       ready = g->next;
@@ -389,6 +402,15 @@ kh_reap(struct kh_ctx *c)
          freed = true;
       }
       free(g);
+   }
+   /* The residency set holds what was taken out of it until it is committed,
+    * and a context may hand over no commit for a long time: a texture over a
+    * surface would keep the surface's pages from going back to the guest
+    * (a surface of the helper's own is answered free only when Metal has
+    * let go of everything over it). Committed here, as at a COMMIT. */
+   if (released && c->residency_dirty && c->residency) {
+      mtl_residency_set_commit(c->residency);
+      c->residency_dirty = false;
    }
    if (freed) {
       atomic_store_explicit((_Atomic uint64_t *)&c->kctx->free_done,
@@ -462,6 +484,24 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
       /* the mapper's IOSurface by mapping id (module checks the
        * record against it); no buffer, no GPU address */
       char why[160] = "";
+      if (rn->mapping_id & KOSM_SURFACE_OWN) {
+         /* one of the helper's own keeping (1.9): a buffer of this region's
+          * over the surface's pages, which the region's textures are laid
+          * over; the buffer holds the pages until Metal lets go of it */
+         r->over = kh_own_region_buffer(h, rn, why, sizeof(why));
+         if (r->over)
+            r->surface = kosm_host_surface_open_over(rn, r->over, why, sizeof(why));
+         if (!r->surface) {
+            kh_log(h, KOSM_HOST_LOG_WARN, "ctx %u: surface region %u refused: %s",
+                   c->index, id, why);
+            status = KOSM_ERR_REGION;
+            goto answer;
+         }
+         mtl_residency_set_add_allocation(c->residency, r->over);
+         c->residency_dirty = true;
+         atomic_store_explicit(&c->regions[id], r, memory_order_release);
+         goto answer;
+      }
       if (!h->cfg.retain_surface ||
           !(r->surface = kosm_host_surface_open(rn, h->cfg.retain_surface,
                                                h->cfg.user, why, sizeof(why)))) {
@@ -505,6 +545,8 @@ answer:
    if (status != KOSM_ERR_NONE && r) {
       if (r->surface)
          kosm_host_surface_close(r->surface);
+      if (r->over)
+         mtl_release(r->over);
       if (r->buffer)
          mtl_release(r->buffer);
       if (r->pieces)

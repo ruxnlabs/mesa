@@ -86,6 +86,11 @@ struct kh_region {
    void *buffer;                      /* id<MTLBuffer> over ptr */
    uint64_t gpu;
    struct kosm_host_surface *surface;  /* SURFACE regions (module) */
+   void *over;                        /* SURFACE over one of the helper's own
+                                         keeping: this region's id<MTLBuffer>
+                                         over the surface's pages, for its
+                                         textures only (never `buffer`: a ref
+                                         into a surface is no place for data) */
    uint32_t refs;                     /* the table's + one a texture on it */
 };
 
@@ -123,6 +128,7 @@ struct kh_work {
  * It waits only when KH_AHEAD commits are in flight (kh_ahead()). */
 #define KH_ALLOCATORS 16u
 #define KH_ALLOCATOR_COMMITS 8u
+#define KH_SHOW_FORMAT 80u            /* MTLPixelFormatBGRA8Unorm: what a display takes */
 #define KH_AHEAD 128u                 /* commits in flight a queue, at most */
 #define KH_WINDOW 256u                /* completions held out of order, > AHEAD */
 
@@ -240,6 +246,19 @@ struct kosm_host {
       _Atomic uint64_t passes, sleeps, doorbells, records, kernel_records,
          stream_records, commits, completed, irqs, refused, refusals;
    } st;
+   uint64_t show_seq;                    /* ring thread: the last K_SHOW's seq */
+   /* surfaces of the helper's own keeping (kosm_host_own.c); own is NULL
+    * where the kernel block has no line for their frees */
+   struct kosm_kernel_surfaces *ks;
+   pthread_mutex_t own_lock;             /* own[], the display's textures, counts */
+   struct kh_own **own;                  /* by id, KOSM_SURFACES_MOST entries */
+   struct kh_own *own_all;               /* every one not yet gone (own_end_lock) */
+   uint8_t *own_done;                    /* frees done out of order (own_end_lock) */
+   uint64_t own_free_done;               /* as written to the block (own_end_lock) */
+   uint64_t own_free_seq;                /* ring thread: the last K_SURFACE_FREE's */
+   uint32_t own_live;
+   uint64_t own_made;
+   uint32_t show_complaints;             /* ring thread: refusals logged */
    _Atomic uint64_t encode_cpu_retired;  /* CPU of encode threads that ended */
 };
 
@@ -302,6 +321,24 @@ const struct kh_format *kh_format(uint32_t mtl_format);
 void kh_x_fill_caps(void *device, struct kosm_caps *caps);
 void kh_x_clock(void *device, struct kosm_device_page *dp, int64_t counter_offset);
 void *kh_x_buffer_nocopy(void *device, void *ptr, uint64_t size, bool wc);
+
+/* kosm_host_own.c: surfaces of the helper's own keeping (1.9) */
+struct kh_own;
+bool kh_own_init(struct kosm_host *h, uint64_t kernel_block_size);
+void kh_own_stop(struct kosm_host *h);
+void kh_own_new(struct kosm_host *h, const struct kosm_k_surface_new *rec);
+void kh_own_free(struct kosm_host *h, const struct kosm_k_surface_free *rec);
+/* a buffer (+1) over the surface a SURFACE region's record names with
+ * KOSM_SURFACE_OWN, after the record was held against the surface; NULL with
+ * a reason */
+void *kh_own_region_buffer(struct kosm_host *h,
+                           const struct kosm_k_region_new *rec, char *why,
+                           size_t why_len);
+/* whether a K_SHOW's words are those of a live surface of the helper's own */
+bool kh_own_shows(struct kosm_host *h, uint32_t mapping_id, uint32_t width,
+                  uint32_t height, uint32_t pitch);
+void kh_own_counts(struct kosm_host *h, uint32_t *live, uint64_t *made,
+                   uint64_t *freed, uint64_t *answered);
 
 /* kosm_host_pieces.c: a PAGES region's pieces as one range, or NULL with a
  * reason; and the range given back. */

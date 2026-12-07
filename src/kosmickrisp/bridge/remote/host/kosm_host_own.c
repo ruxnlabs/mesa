@@ -1,0 +1,377 @@
+/*
+ * Copyright 2026 the Guesthouse authors
+ * SPDX-License-Identifier: MIT
+ *
+ * libkosm_host: surfaces of the helper's own keeping (PROTOCOL.md section
+ * 7, protocol 1.9). Until 1.9 a surface was the IOSurface that the mapper of
+ * Apple's paravirtualized graphics device makes over the guest's pages. Here
+ * the guest's kernel names the pages itself (K_SURFACE_NEW, a table of
+ * pieces as a PAGES region has), the helper shows them as one range of its
+ * own addresses (kosm_host_pieces.c), and every texture over the surface is
+ * a linear texture over a buffer over that range: a SURFACE region's
+ * (kosm_host_surface.m) and the display's at K_SHOW. No device is needed.
+ *
+ * A surface's range is held by the table, by each buffer made over it (a
+ * region's, the display's) until Metal has let go of that buffer, and so by
+ * every texture and every command buffer that uses one. K_SURFACE_FREE takes
+ * the table's hold away; when the last hold goes the range is given back and
+ * the free is answered (kosm_kernel_surfaces.free_done, in the records'
+ * order, vector 2), so the guest reuses the pages only after the GPU can no
+ * longer read or write them.
+ *
+ * Threads: K_SURFACE_NEW, K_SURFACE_FREE, a region's open and K_SHOW's check
+ * on the ring thread; the display's texture from whoever shows the frames
+ * (kosm_host_own_surface_texture()); a buffer's end on a thread of Metal's.
+ * The table is under own_lock; a surface's way back to the host under a lock
+ * of the process, as a buffer may end after kosm_host_stop().
+ *
+ * Trust: both records are the kernel's and are copies; every word is checked
+ * before use, and the table of pieces by kh_pieces_map().
+ */
+#include "kosm_host_priv.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kosm_host_surface.h"
+#include "mtl_bridge.h"
+
+struct kh_own {
+   struct kh_own *next, **prev;       /* every surface not yet gone, the host's */
+   struct kosm_host *host;            /* NULL once the host has stopped */
+   uint32_t id;                       /* without the bit */
+   uint32_t width, height, pitch, format;
+   uint64_t size;
+   uint8_t *ptr;                      /* the helper's range over the pieces */
+   _Atomic uint32_t refs;
+   uint64_t free_seq;                 /* 0 until K_SURFACE_FREE */
+   /* the display's: made at the first K_SHOW, under own_lock */
+   void *show_buffer;
+   void *show_texture;
+};
+
+/* A surface's way back to its host, and the hosts' lists of surfaces. */
+static pthread_mutex_t own_end_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* free_seq is answered: free_done goes as far as the frees are done in a row. */
+static void
+own_answer(struct kosm_host *h, uint64_t free_seq)
+{
+   if (free_seq <= h->own_free_done || free_seq - h->own_free_done > KOSM_SURFACES_MOST)
+      return;
+   h->own_done[free_seq % KOSM_SURFACES_MOST] = 1;
+   uint64_t upto = h->own_free_done;
+   while (h->own_done[(upto + 1) % KOSM_SURFACES_MOST]) {
+      upto++;
+      h->own_done[upto % KOSM_SURFACES_MOST] = 0;
+   }
+   if (upto == h->own_free_done)
+      return;
+   h->own_free_done = upto;
+   atomic_store_explicit((_Atomic uint64_t *)&h->ks->free_done, upto,
+                         memory_order_release);
+   atomic_fetch_add(&h->st.irqs, 1);
+   if (h->cfg.raise_irq)
+      h->cfg.raise_irq(h->cfg.user);
+}
+
+/* A hold on the surface's range goes; with the last the range does. */
+static void
+own_unref(void *user)
+{
+   struct kh_own *s = user;
+   if (atomic_fetch_sub(&s->refs, 1) != 1)
+      return;
+   kh_pieces_unmap(s->ptr, s->size);
+   pthread_mutex_lock(&own_end_lock);
+   if (s->host) {
+      *s->prev = s->next;
+      if (s->next)
+         s->next->prev = s->prev;
+      if (s->free_seq)
+         own_answer(s->host, s->free_seq);
+   }
+   pthread_mutex_unlock(&own_end_lock);
+   free(s);
+}
+
+bool
+kh_own_init(struct kosm_host *h, uint64_t kernel_block_size)
+{
+   const uint32_t ko = h->kb->kring_offset;
+   /* the line the frees are answered in must lie before the kernel's ring */
+   if (ko < KOSM_KERNEL_BLOCK_MOST || kernel_block_size < KOSM_KERNEL_BLOCK_MOST)
+      return false;
+   h->own = calloc(KOSM_SURFACES_MOST, sizeof(*h->own));
+   h->own_done = calloc(KOSM_SURFACES_MOST, 1);
+   if (!h->own || !h->own_done) {
+      free(h->own);
+      free(h->own_done);
+      h->own = NULL;
+      h->own_done = NULL;
+      return false;
+   }
+   pthread_mutex_init(&h->own_lock, NULL);
+   h->ks = (struct kosm_kernel_surfaces *)((uint8_t *)h->kb + KOSM_KERNEL_SURFACES_OFFSET);
+   return true;
+}
+
+/* Lets the display's hold on a surface go. Under own_lock. */
+static void
+own_drop_show(struct kh_own *s)
+{
+   if (s->show_texture)
+      mtl_release(s->show_texture);
+   if (s->show_buffer)
+      mtl_release(s->show_buffer);
+   s->show_texture = NULL;
+   s->show_buffer = NULL;
+}
+
+void
+kh_own_stop(struct kosm_host *h)
+{
+   if (!h->own)
+      return;
+   /* nobody is told any more: the kernel block may go */
+   pthread_mutex_lock(&own_end_lock);
+   for (struct kh_own *s = h->own_all; s; s = s->next)
+      s->host = NULL;
+   h->own_all = NULL;
+   pthread_mutex_unlock(&own_end_lock);
+   pthread_mutex_lock(&h->own_lock);
+   for (uint32_t i = 1; i < KOSM_SURFACES_MOST; i++) {
+      struct kh_own *s = h->own[i];
+      if (!s)
+         continue;
+      h->own[i] = NULL;
+      own_drop_show(s);
+      own_unref(s);
+   }
+   pthread_mutex_unlock(&h->own_lock);
+   pthread_mutex_destroy(&h->own_lock);
+   free(h->own);
+   free(h->own_done);
+   h->own = NULL;
+   h->own_done = NULL;
+}
+
+void
+kh_own_new(struct kosm_host *h, const struct kosm_k_surface_new *rec)
+{
+   /* one copy of the record's words */
+   const uint32_t id = rec->surface, width = rec->width, height = rec->height;
+   const uint32_t pitch = rec->pitch, format = rec->format, size = rec->size;
+   const uint32_t pieces = rec->pieces;
+   const uint64_t table = kosm_u64_get(rec->table);
+   char why[160] = "";
+
+   if (!h->own)
+      return;
+   const uint8_t align_log2 = h->dp->caps.linear_align_log2[KH_SHOW_FORMAT];
+   const uint32_t align = align_log2 == 0xff ? 0 : 1u << align_log2;
+   if (!id || id >= KOSM_SURFACES_MOST || !width || !height || width > 16384 ||
+       height > 16384 || format != KH_SHOW_FORMAT || pitch / 4 < width ||
+       pitch > 4 * 16384 + 64 || !align || pitch % align || !size ||
+       size % KOSM_HOST_PAGE || (uint64_t)pitch * height > size ||
+       size > h->dp->caps.max_region_size) {
+      kh_log(h, KOSM_HOST_LOG_WARN,
+             "K_SURFACE_NEW %u: %ux%u pitch %u format %u in %u bytes is not taken",
+             id, width, height, pitch, format, size);
+      return;
+   }
+   pthread_mutex_lock(&h->own_lock);
+   const bool live = h->own[id] != NULL;
+   pthread_mutex_unlock(&h->own_lock);
+   if (live) {
+      kh_log(h, KOSM_HOST_LOG_WARN, "K_SURFACE_NEW %u: the id is in use", id);
+      return;
+   }
+   struct kh_own *s = calloc(1, sizeof(*s));
+   if (!s)
+      return;
+   s->ptr = kh_pieces_map(h, 0, 0, table, pieces, size, why, sizeof(why));
+   if (!s->ptr) {
+      kh_log(h, KOSM_HOST_LOG_WARN, "K_SURFACE_NEW %u: %s", id, why);
+      free(s);
+      return;
+   }
+   s->id = id;
+   s->width = width;
+   s->height = height;
+   s->pitch = pitch;
+   s->format = format;
+   s->size = size;
+   atomic_init(&s->refs, 1);
+   pthread_mutex_lock(&own_end_lock);
+   s->host = h;
+   s->next = h->own_all;
+   s->prev = &h->own_all;
+   if (s->next)
+      s->next->prev = &s->next;
+   h->own_all = s;
+   pthread_mutex_unlock(&own_end_lock);
+   pthread_mutex_lock(&h->own_lock);
+   h->own[id] = s;
+   h->own_live++;
+   h->own_made++;
+   pthread_mutex_unlock(&h->own_lock);
+}
+
+void
+kh_own_free(struct kosm_host *h, const struct kosm_k_surface_free *rec)
+{
+   const uint32_t id = rec->surface;
+   const uint64_t free_seq = kosm_u64_get(rec->free_seq);
+
+   if (!h->own)
+      return;
+   /* the kernel counts them one by one */
+   if (free_seq != h->own_free_seq + 1) {
+      kh_log(h, KOSM_HOST_LOG_WARN, "K_SURFACE_FREE %u: seq %llu after %llu", id,
+             (unsigned long long)free_seq, (unsigned long long)h->own_free_seq);
+      return;
+   }
+   h->own_free_seq = free_seq;
+   struct kh_own *s = NULL;
+   if (id && id < KOSM_SURFACES_MOST) {
+      pthread_mutex_lock(&h->own_lock);
+      s = h->own[id];
+      h->own[id] = NULL;
+      if (s) {
+         h->own_live--;
+         own_drop_show(s);
+      }
+      pthread_mutex_unlock(&h->own_lock);
+   }
+   /* whoever shows the frames lets go of the texture it was handed */
+   if (s && h->cfg.display) {
+      const struct kosm_host_display_event ev = {
+         .kind = KOSM_HOST_DISPLAY_UNSHOW,
+         .mapping_id = id | KOSM_SURFACE_OWN,
+      };
+      h->cfg.display(h->cfg.user, &ev);
+   }
+   if (!s) {
+      /* never taken: nothing of it is held */
+      pthread_mutex_lock(&own_end_lock);
+      own_answer(h, free_seq);
+      pthread_mutex_unlock(&own_end_lock);
+      return;
+   }
+   pthread_mutex_lock(&own_end_lock);
+   s->free_seq = free_seq;
+   pthread_mutex_unlock(&own_end_lock);
+   own_unref(s);
+}
+
+/* A buffer over the surface's range, which holds the range until Metal has
+ * let go of the buffer. */
+static void *
+own_buffer(struct kosm_host *h, struct kh_own *s)
+{
+   atomic_fetch_add(&s->refs, 1);
+   void *buffer = kh_x_buffer_over(h->device, s->ptr, s->size, own_unref, s);
+   if (!buffer)
+      own_unref(s);
+   return buffer;
+}
+
+void *
+kh_own_region_buffer(struct kosm_host *h, const struct kosm_k_region_new *rec,
+                     char *why, size_t why_len)
+{
+   const uint32_t id = rec->mapping_id & ~KOSM_SURFACE_OWN;
+   void *buffer = NULL;
+
+   if (!h->own || !id || id >= KOSM_SURFACES_MOST) {
+      snprintf(why, why_len, "surface %u of the helper's own: no such id", id);
+      return NULL;
+   }
+   pthread_mutex_lock(&h->own_lock);
+   struct kh_own *s = h->own[id];
+   if (!s)
+      snprintf(why, why_len, "surface %u of the helper's own is not known", id);
+   else if (rec->width != s->width || rec->height != s->height ||
+            rec->pitch != s->pitch || rec->format != s->format ||
+            rec->size != s->size)
+      snprintf(why, why_len,
+               "surface %u is %ux%u pitch %u format %u in %llu bytes, the region "
+               "says %ux%u pitch %u format %u in %u",
+               id, s->width, s->height, s->pitch, s->format,
+               (unsigned long long)s->size, rec->width, rec->height, rec->pitch,
+               rec->format, rec->size);
+   else if (!(buffer = own_buffer(h, s)))
+      snprintf(why, why_len, "surface %u: Metal made no buffer over it", id);
+   pthread_mutex_unlock(&h->own_lock);
+   return buffer;
+}
+
+bool
+kh_own_shows(struct kosm_host *h, uint32_t mapping_id, uint32_t width,
+             uint32_t height, uint32_t pitch)
+{
+   const uint32_t id = mapping_id & ~KOSM_SURFACE_OWN;
+   bool fits = false;
+
+   if (!h->own || !id || id >= KOSM_SURFACES_MOST)
+      return false;
+   pthread_mutex_lock(&h->own_lock);
+   const struct kh_own *s = h->own[id];
+   fits = s && s->width == width && s->height == height && s->pitch == pitch;
+   pthread_mutex_unlock(&h->own_lock);
+   return fits;
+}
+
+__attribute__((visibility("default"))) void *
+kosm_host_own_surface_texture(struct kosm_host *h, uint32_t mapping_id,
+                              uint32_t width, uint32_t height, uint32_t pitch)
+{
+   const uint32_t id = mapping_id & ~KOSM_SURFACE_OWN;
+   void *texture = NULL;
+
+   if (!h || !h->own || !(mapping_id & KOSM_SURFACE_OWN) || !id ||
+       id >= KOSM_SURFACES_MOST)
+      return NULL;
+   pthread_mutex_lock(&h->own_lock);
+   struct kh_own *s = h->own[id];
+   if (s && s->width == width && s->height == height && s->pitch == pitch) {
+      if (!s->show_texture) {
+         s->show_buffer = own_buffer(h, s);
+         if (s->show_buffer)
+            s->show_texture = kosm_host_surface_read_texture(
+               s->show_buffer, s->format, s->width, s->height, s->pitch);
+         if (!s->show_texture)
+            own_drop_show(s);
+      }
+      if (s->show_texture)
+         texture = mtl_retain(s->show_texture);
+   }
+   pthread_mutex_unlock(&h->own_lock);
+   return texture;
+}
+
+__attribute__((visibility("default"))) void *
+kosm_host_metal_device(struct kosm_host *h)
+{
+   return h ? h->device : NULL;
+}
+
+void
+kh_own_counts(struct kosm_host *h, uint32_t *live, uint64_t *made,
+              uint64_t *freed, uint64_t *answered)
+{
+   *live = 0;
+   *made = *freed = *answered = 0;
+   if (!h->own)
+      return;
+   pthread_mutex_lock(&h->own_lock);
+   *live = h->own_live;
+   *made = h->own_made;
+   pthread_mutex_unlock(&h->own_lock);
+   *freed = h->own_free_seq;
+   pthread_mutex_lock(&own_end_lock);
+   *answered = h->own_free_done;
+   pthread_mutex_unlock(&own_end_lock);
+}

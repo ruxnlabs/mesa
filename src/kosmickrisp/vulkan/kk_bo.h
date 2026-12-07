@@ -53,6 +53,10 @@ VkResult kk_alloc_bo_pageless(struct kk_device *dev,
                               struct vk_object_base *log_obj, uint64_t size_B,
                               struct kk_bo **bo_out);
 
+/* What counts against the task when memory without pages is asked for,
+ * every byte once. Only with the guest's bridges. */
+uint64_t kk_device_memory_held(mtl_device *dev);
+
 void kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo);
 
 VkResult kk_bo_map_placed(struct kk_device *dev, struct kk_bo *bo, void **addr);
