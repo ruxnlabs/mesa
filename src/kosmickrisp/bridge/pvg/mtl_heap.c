@@ -942,14 +942,20 @@ texture_destroy(struct pvg_object *object)
  * MTLStorageModeShared, from Metal's public headers: the cube's picture on
  * the display, the one form of kind 11 the helper has taken. A surface an
  * image of BGRA8 sRGB lies over has its texture in MTLPixelFormatBGRA8Unorm_
- * sRGB: the same bytes, written and read through the sRGB curve. */
+ * sRGB: the same bytes, written and read through the sRGB curve. One of
+ * RGBA8 (MTLPixelFormatRGBA8Unorm and its sRGB form) has its texture in that
+ * format: Metal lays a texture of any format of four bytes a pixel over an
+ * IOSurface and writes the bytes in the texture's order. */
 #define PVG_SURFACE_FORMAT 80
 #define PVG_SURFACE_FORMAT_SRGB 81
+#define PVG_SURFACE_FORMAT_RGBA 70
+#define PVG_SURFACE_FORMAT_RGBA_SRGB 71
 #define PVG_SURFACE_USAGE 5
 #define PVG_SURFACE_STORAGE 0
 
 /* The texture that is a surface heap's picture: an object of kind 11, made
- * as the cube makes it. The kernel writes the head, the surface's mapping. */
+ * as the cube makes it, but for its width. The kernel writes the head, the
+ * surface's mapping. */
 static mtl_texture *
 surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
                 uint64_t offset)
@@ -965,11 +971,13 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
        align(layout->width_px, 4) != h->width ||
        layout->height_px != h->height || offset != 0 ||
        (layout->format.mtl != PVG_SURFACE_FORMAT &&
-        layout->format.mtl != PVG_SURFACE_FORMAT_SRGB)) {
+        layout->format.mtl != PVG_SURFACE_FORMAT_SRGB &&
+        layout->format.mtl != PVG_SURFACE_FORMAT_RGBA &&
+        layout->format.mtl != PVG_SURFACE_FORMAT_RGBA_SRGB)) {
       pvg_fault(dev, PVG_E_surface_texture_shape,
                 PVG_NUMS(h->width, h->height, layout->width_px,
                          layout->height_px, layout->format.mtl),
-                "a surface's texture is one level of %ux%u in BGRA8, "
+                "a surface's texture is one level of %ux%u in BGRA8 or RGBA8, "
                 "and this is %ux%u format %u with %u levels",
                 h->width, h->height, layout->width_px, layout->height_px,
                 layout->format.mtl, layout->levels);
@@ -984,7 +992,13 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
    texture->surface = true;
    pvg_wire_texture_init(&texture->desc);
    texture->desc.format = layout->format.mtl;
-   texture->desc.width = h->width;
+   /* As wide as the image, not as the surface, where the kernel driver
+    * takes that: a shader's coordinates count in the texture's width, and
+    * over the whole of a wider surface a sample of the image reads up to
+    * three pixels right of its place. A window system that copies by
+    * sampling moves the picture left with every copy. */
+   texture->desc.width =
+      dev->surface_texture_width ? layout->width_px : h->width;
    texture->desc.height = h->height;
    texture->desc.usage = PVG_SURFACE_USAGE;
    texture->desc.storage = PVG_SURFACE_STORAGE;
@@ -1024,8 +1038,8 @@ surface_texture(struct pvg_heap *h, const struct kk_image_layout *layout,
    pvg_move(dev, surface_textures, 1);
    simple_mtx_unlock(&dev->lock);
    /* It has no resource id: a shader reads it through a view. */
-   pvg_log("surface texture %u: %ux%u over handle %u\n", texture->id, h->width,
-           h->height, h->handle);
+   pvg_log("surface texture %u: %ux%u over handle %u (%u wide)\n",
+           texture->id, texture->desc.width, h->height, h->handle, h->width);
    return texture;
 
 fail:
@@ -1161,6 +1175,66 @@ pvg_device_pieces_target(struct pvg_device *dev)
    }
    simple_mtx_unlock(&once);
    return dev->pieces_target;
+}
+
+/* Without heaps that have no pages the stand-in takes the guest's memory,
+ * a byte a pixel: none is made above this, and the pass goes as it is. */
+#define PVG_STAND_IN_MOST_PAGED (64ull * 1024 * 1024)
+
+struct pvg_texture *
+pvg_device_stand_in(struct pvg_device *dev, uint64_t width, uint64_t height)
+{
+   static simple_mtx_t making = SIMPLE_MTX_INITIALIZER;
+   struct pvg_texture *texture = NULL;
+
+   if (!width || !height || width > 16384 || height > 16384)
+      return NULL;
+   simple_mtx_lock(&making);
+   simple_mtx_lock(&dev->lock);
+   if (dev->stand_in) {
+      /* One that is too small gives way to one that holds both. */
+      if (dev->stand_in->desc.width >= width &&
+          dev->stand_in->desc.height >= height)
+         texture = mtl_retain(dev->stand_in);
+      width = MAX2(width, dev->stand_in->desc.width);
+      height = MAX2(height, dev->stand_in->desc.height);
+   }
+   simple_mtx_unlock(&dev->lock);
+
+   if (texture == NULL) {
+      const struct pvg_texel texel = {1, 1, 1};
+      struct pvg_wire_texture desc;
+      pvg_wire_texture_init(&desc);
+      desc.format = PVG_STAND_IN_FORMAT;
+      desc.width = width;
+      desc.height = height;
+      /* As a program's render target is, which the helper takes. */
+      desc.usage =
+         MTL_TEXTURE_USAGE_SHADER_READ | MTL_TEXTURE_USAGE_RENDER_TARGET;
+      uint64_t bytes = texture_room(&desc, texel);
+      struct pvg_heap *heap = NULL;
+      if (dev->texture_pages_on)
+         heap = mtl_new_heap_pageless(dev, bytes);
+      else if (bytes <= PVG_STAND_IN_MOST_PAGED)
+         heap = pvg_heap_new_alone(dev, bytes);
+      if (heap)
+         texture = new_texture(heap, &desc, texel, 0);
+      /* The texture holds its heap. */
+      mtl_release(heap);
+      if (texture) {
+         simple_mtx_lock(&dev->lock);
+         struct pvg_texture *old = dev->stand_in;
+         dev->stand_in = mtl_retain(texture);
+         simple_mtx_unlock(&dev->lock);
+         mtl_release(old);
+      } else {
+         pvg_log("no stand-in of %llux%llu for a pass with nothing "
+                 "attached\n",
+                 (unsigned long long)width, (unsigned long long)height);
+      }
+   }
+   simple_mtx_unlock(&making);
+   return texture;
 }
 
 mtl_texture *

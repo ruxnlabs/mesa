@@ -17,7 +17,8 @@
  * strings) and a field that is filled in later (the offset of the symbol
  * table). Constants are numbered once each: the writer finds equal ones. A
  * vector of integers or floats is written element by element, as a DATA
- * record, never as one element under the vector's type.
+ * record, never as one element under the vector's type; a vector of i1 is an
+ * AGGREGATE of its elements, as LLVM reads no DATA record of that element.
  */
 
 #include "air_ir.h"
@@ -486,21 +487,26 @@ is_simple_element(const struct air_value *v)
  * other: a vector of integers or floats, and an array of them, which is how
  * Apple's public compiler writes a shader's constant table (`constant uint
  * table[1024]` is one record of 1024 numbers). An array of vectors is an
- * AGGREGATE of such records there, and here. */
+ * AGGREGATE of such records there, and here. So is a vector of i1, the
+ * constant mask of a select or of a comparison's result: LLVM has it as
+ * elements, and its reader refuses a DATA record of them ("Invalid type for
+ * value"), which Metal tells of only when a pipeline is built from the
+ * library. */
 static bool
 is_data_record(const struct air_value *v)
 {
    if (v->kind == AIR_VALUE_CONST_AGGREGATE) {
-      /* LLVM reads such a record for these elements and no others. */
-      const struct air_type *e = v->type->element;
-      if (v->type->kind != AIR_TYPE_ARRAY ||
-          !(air_type_is_float(e) ||
-            (e->kind == AIR_TYPE_INT &&
-             (e->n == 8 || e->n == 16 || e->n == 32 || e->n == 64))))
+      if (v->type->kind != AIR_TYPE_ARRAY)
          return false;
    } else if (v->kind != AIR_VALUE_CONST_VECTOR) {
       return false;
    }
+   /* LLVM reads such a record for these elements and no others. */
+   const struct air_type *e = v->type->element;
+   if (!(air_type_is_float(e) ||
+         (e->kind == AIR_TYPE_INT &&
+          (e->n == 8 || e->n == 16 || e->n == 32 || e->n == 64))))
+      return false;
    for (unsigned i = 0; i < v->aggregate.count; i++) {
       if (!is_simple_element(v->aggregate.elements[i]))
          return false;

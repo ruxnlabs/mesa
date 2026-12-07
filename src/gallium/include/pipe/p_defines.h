@@ -1237,6 +1237,7 @@ struct pipe_caps {
    float max_conservative_raster_dilate;
    float conservative_raster_dilate_granularity;
 
+   bool allow_gl_without_xfb;
    struct pipe_mesh_caps mesh;
 };
 

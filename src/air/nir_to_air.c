@@ -2477,6 +2477,20 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_sample_mask_in:
       *def = sysval(ctx, AIR_SYSVAL_SAMPLE_MASK_IN);
       break;
+   case nir_intrinsic_load_sample_pos:
+   case nir_intrinsic_load_sample_pos_from_id: {
+      /* Metal's get_sample_position(index), as Apple's compiler writes it:
+       * the sample's number and a zero. gl_SamplePosition is that of the
+       * sample the function runs for. */
+      struct air_value *args[] = {
+         intr->intrinsic == nir_intrinsic_load_sample_pos
+            ? sysval(ctx, AIR_SYSVAL_SAMPLE_ID)
+            : to_int(ctx, get_src(ctx, intr->src[0])),
+         const_i32(ctx, 0)};
+      *def = air_call(ctx, "air.get_sample_position.v2f32",
+                      type_for(ctx, nir_type_float, 32, 2), args, 2);
+      break;
+   }
    case nir_intrinsic_load_primitive_id:
       *def = sysval(ctx, AIR_SYSVAL_PRIMITIVE_ID);
       break;
@@ -3628,6 +3642,7 @@ sysvals_of(const nir_intrinsic_instr *intr, bool need[AIR_NUM_SYSVALS])
       need[AIR_SYSVAL_POINT_COORD] = true;
       break;
    case nir_intrinsic_load_sample_id:
+   case nir_intrinsic_load_sample_pos:
       need[AIR_SYSVAL_SAMPLE_ID] = true;
       break;
    case nir_intrinsic_load_sample_mask_in:
@@ -3914,6 +3929,7 @@ add_results(struct air_ctx *ctx)
       struct air_io_slot *slot = &ctx->outputs[location];
       struct md_list md = {0};
       char user[32];
+      bool widened = false;
 
       if (!slot->used)
          continue;
@@ -3960,6 +3976,22 @@ add_results(struct air_ctx *ctx)
             continue;
          }
       } else {
+         /* A colour output has four components, whatever the shader's
+          * variable has: Metal makes no pipeline of a function whose output
+          * has fewer components than the attachment's format ("fragment
+          * shader color output does not have enough components for the
+          * pixel format"), which Vulkan allows, and takes one with more.
+          * What the shader does not write is zero, and one for alpha, so
+          * that blending by the source's alpha keeps what is drawn. */
+         if (((location >= FRAG_RESULT_DATA0 &&
+               location <= FRAG_RESULT_DATA7) ||
+              (location >= FRAG_RESULT_DATA0 + AIR_DUAL_SOURCE &&
+               location <= FRAG_RESULT_DATA7 + AIR_DUAL_SOURCE)) &&
+             slot->components < 4) {
+            slot->components = 4;
+            widened = true;
+         }
+
          if (location >= FRAG_RESULT_DATA0 && location <= FRAG_RESULT_DATA7) {
             /* The attachment's index, and which source of a blend. */
             md_add_string(ctx, &md, "air.render_target");
@@ -3982,13 +4014,33 @@ add_results(struct air_ctx *ctx)
          } else if (location == FRAG_RESULT_SAMPLE_MASK) {
             slot->base_type = nir_type_uint;
             md_add_string(ctx, &md, "air.sample_mask");
+         } else if (location == FRAG_RESULT_STENCIL) {
+            /* gl_FragStencilRefARB (VK_EXT_shader_stencil_export): a uint
+             * with [[stencil]], as the public compiler writes it. ANGLE
+             * copies stencil with it, for WebGL in Chromium. */
+            slot->base_type = nir_type_uint;
+            md_add_string(ctx, &md, "air.stencil");
          } else {
             fail(ctx, "the fragment output %s",
                  gl_frag_result_name(location));
             continue;
          }
       }
+      unsigned before = ctx->num_results;
       add_result(ctx, location, &md, NULL);
+      if (widened && ctx->num_results > before) {
+         struct air_result *result = &ctx->results[before];
+         struct air_type *element =
+            slot->base_type == nir_type_float
+               ? float_type(ctx, slot->bit_size)
+               : int_type(ctx, slot->bit_size);
+         struct air_value *zero = air_const_null(element);
+         struct air_value *one = slot->base_type == nir_type_float
+                                    ? air_const_float(element, 1.0)
+                                    : air_const_int(element, 1);
+         struct air_value *parts[4] = {zero, zero, zero, one};
+         result->value = air_const_vector(parts, 4);
+      }
    }
 }
 

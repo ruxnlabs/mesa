@@ -18,6 +18,8 @@
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 
 #include "vk_enum_defines.h"
+
+#include "util/u_debug.h"
 #include "vk_enum_to_str.h"
 #include "vk_format.h"
 #include "wsi_common_private.h"
@@ -67,16 +69,28 @@ format_is_32bit_float(enum pipe_format p_format)
  * are the same, so whoever takes the surface in reads it as unorm whatever
  * the one who drew it called it. X11's swapchain offers both whatever the
  * driver says, and a game that took sRGB (Counter-Strike 2) got no swapchain:
- * the common code found no modifier for it and said out of host memory. */
+ * the common code found no modifier for it and said out of host memory.
+ *
+ * RGBA8 too: the same surface with a texture of RGBA8 over it, whose bytes
+ * lie as R, G, B, A, which is DRM_FORMAT_ABGR8888 to whoever maps the
+ * dma-buf or takes it in. Chromium on Wayland makes its buffers of that
+ * format through GBM, and without it gbm_bo_create gave an image that could
+ * not go out as a dma-buf: no GPU compositing. A swapchain stays BGRA8
+ * (kk_wsi.c). KK_PVG_SURFACE_RGBA8=0: BGRA8 alone, as before. */
+DEBUG_GET_ONCE_BOOL_OPTION(kk_pvg_surface_rgba8, "KK_PVG_SURFACE_RGBA8", true)
+
 bool
 kk_is_surface_format(VkFormat format)
 {
-   return format == VK_FORMAT_B8G8R8A8_UNORM ||
-          format == VK_FORMAT_B8G8R8A8_SRGB;
+   if (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB)
+      return true;
+   return (format == VK_FORMAT_R8G8B8A8_UNORM ||
+           format == VK_FORMAT_R8G8B8A8_SRGB) &&
+          debug_get_option_kk_pvg_surface_rgba8();
 }
 
 /* What the bridge of the Linux guest makes a surface of the kernel driver:
- * one plane, level, layer and sample of BGRA8 in 2D, four bytes a
+ * one plane, level, layer and sample of BGRA8 (or RGBA8) in 2D, four bytes a
  * pixel from one row to the next. A surface's texture is of kind 11. It is
  * the one picture the display and other files take, so it is what an
  * exported image and the LINEAR modifier are. */
@@ -301,8 +315,8 @@ kk_get_image_format_features(struct kk_physical_device *pdev,
 }
 
 #if KK_PVG
-/* The features of the one modifier, LINEAR, for a format: only BGRA8 unorm
- * has it, as a surface. */
+/* The features of the one modifier, LINEAR, for a format: only a surface's
+ * formats have it (kk_is_surface_format). */
 VkFormatFeatureFlags2
 kk_get_linear_modifier_features(struct kk_physical_device *pdev,
                                 VkFormat vk_format)
@@ -585,7 +599,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
 #if KK_PVG
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
-         /* What another file takes is a surface: BGRA8 in 2D. An image
+         /* What another file takes is a surface: BGRA8 or RGBA8 in 2D. An image
           * of another format would go out as memory laid out for the GPU,
           * and a client that picked one (es2gears took a 10-bit config)
           * got no dma-buf. */
@@ -594,7 +608,13 @@ kk_GetPhysicalDeviceImageFormatProperties2(
                                  VK_SAMPLE_COUNT_1_BIT,
                                  pImageFormatInfo->flags))
             return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
-                             "a dma-buf is a surface of BGRA8 in 2D");
+                             "a dma-buf is a surface of BGRA8 or RGBA8 in 2D");
+         /* A surface's texture is read and drawn to, never written by a
+          * shader (the bridge's PVG_SURFACE_USAGE, mtl_heap.c): what a
+          * shader stored into it was lost, and another task read zeros. */
+         if (pImageFormatInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT)
+            return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                             "a surface is no storage image");
          ext_mem_props = &kk_dma_buf_mem_props;
          break;
 #endif
@@ -745,8 +765,9 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
    image->wsi = wsi_info != NULL;
 
 #if KK_PVG
-   /* An image of the LINEAR modifier, or one that goes out as a dma-buf,
-    * has a surface as its memory when it has a surface's form. */
+   /* An image of the LINEAR modifier, or one that goes out as a dma-buf or
+    * an opaque fd, has a surface as its memory when it has a surface's
+    * form. */
    bool surface_form = kk_is_surface_form(
       pCreateInfo->format, pCreateInfo->imageType, pCreateInfo->mipLevels,
       pCreateInfo->arrayLayers, pCreateInfo->samples, pCreateInfo->flags);
@@ -773,12 +794,18 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
       }
       if (!linear || !surface_form)
          return vk_errorf(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
-                          "the one modifier is LINEAR, a surface of BGRA8 "
+                          "the one modifier is LINEAR, a surface of BGRA8 or RGBA8 "
                           "with four bytes a pixel");
       image->vk.drm_format_mod = KK_DRM_FORMAT_MOD_LINEAR;
       image->scanout = true;
-   } else if (surface_form && (image->vk.external_handle_types &
-                               VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
+   } else if (surface_form &&
+              (image->vk.external_handle_types &
+               (VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT))) {
+      /* An opaque fd too: it is the same dma-buf (kk_GetMemoryFdKHR), and
+       * an image that is no surface lies in memory of the task that made
+       * it, laid out for its GPU: another task that takes the dma-buf in
+       * reads none of what was drawn (zeros). */
       image->scanout = true;
    }
 #endif

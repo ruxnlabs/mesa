@@ -1644,6 +1644,24 @@ mtl_new_render_command_encoder_with_descriptor(
    r->e.cmd = mtl_retain(command_buffer);
    r->e.open = PVG_OPEN_RENDER;
    r->pass = *(struct pvg_render_pass *)descriptor;
+   /* A pass with nothing attached draws into the device's stand-in: the
+    * device refuses it otherwise (pvg_device_stand_in). The pipelines of
+    * such a pass name the stand-in's format (mtl_compiler.c). */
+   struct pvg_texture *stand_in = NULL;
+   bool attached = false;
+   for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++)
+      attached |= r->pass.attachments[i].texture != NULL;
+   if (!attached)
+      stand_in =
+         pvg_device_stand_in(r->e.cmd->dev, r->pass.width, r->pass.height);
+   if (stand_in) {
+      struct pvg_pass_attachment *a = &r->pass.attachments[PVG_PASS_COLOUR];
+      memset(&a->wire, 0, sizeof(a->wire));
+      a->wire.load = MTL_LOAD_ACTION_DONT_CARE;
+      a->wire.store = MTL_STORE_ACTION_DONT_CARE;
+      a->texture = stand_in;
+      a->resolve = NULL;
+   }
    for (unsigned i = 0; i < PVG_PASS_ATTACHMENTS; i++) {
       mtl_retain(r->pass.attachments[i].texture);
       mtl_retain(r->pass.attachments[i].resolve);
@@ -1665,6 +1683,8 @@ mtl_new_render_command_encoder_with_descriptor(
          r->e.cmd->failed = true;
       }
    }
+   /* The pass keeps the stand-in from here. */
+   mtl_release(stand_in);
    mtl_retain(r->pass.visibility);
    util_dynarray_init(&r->ops, NULL);
    util_dynarray_init(&r->lists, NULL);

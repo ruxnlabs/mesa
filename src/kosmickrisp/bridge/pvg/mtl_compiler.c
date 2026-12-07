@@ -471,6 +471,17 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
        (!desc->fragment || desc->fragment->id)) {
       desc->wire.vertex_function = desc->vertex->id;
       desc->wire.fragment_function = desc->fragment ? desc->fragment->id : 0;
+      /* A pipeline that has a fragment function and nothing to draw into
+       * is for a pass with nothing attached, which draws into the device's
+       * stand-in (pvg_device_stand_in): the pipeline names that format, as
+       * Metal asks of a pipeline and its pass, and writes none of it. */
+      bool draws_into = desc->wire.depth_format || desc->wire.stencil_format;
+      for (unsigned i = 0; i < PVG_WIRE_MOST_COLOURS; i++)
+         draws_into |= desc->wire.colours[i].format != 0;
+      if (desc->fragment && !draws_into) {
+         desc->wire.colours[0].format = PVG_STAND_IN_FORMAT;
+         desc->wire.colours[0].write_mask = 0;
+      }
       id = pvg_device_new_id(dev, PVG_ID_PIPELINE);
       if (id)
          length = pvg_wire_render_pipeline(operation, sizeof(operation), id,
