@@ -611,6 +611,103 @@ show(struct kosm_host *h, const struct kosm_k_show *rec)
    h->cfg.show(h->cfg.user, mapping_id, width, height, pitch, format, seq);
 }
 
+/* The mode list (1.8): the seq is odd while the list is written, so a guest
+ * that reads meanwhile reads again. */
+__attribute__((visibility("default"))) void
+kosm_host_modes(struct kosm_host *h, const uint64_t *modes, uint32_t count)
+{
+   if (!h || !modes)
+      return;
+   if (count > KOSM_MODES_MOST)
+      count = KOSM_MODES_MOST;
+   _Atomic uint32_t *seq = (_Atomic uint32_t *)&h->kb->modes_seq;
+   uint32_t at = atomic_load_explicit(seq, memory_order_relaxed) | 1u;
+   atomic_store_explicit(seq, at, memory_order_release);
+   for (uint32_t i = 0; i < KOSM_MODES_MOST; i++)
+      atomic_store_explicit((_Atomic uint64_t *)&h->kb->modes[i],
+                            i < count ? modes[i] : 0, memory_order_relaxed);
+   atomic_store_explicit((_Atomic uint32_t *)&h->kb->modes_count, count,
+                         memory_order_relaxed);
+   atomic_store_explicit(seq, at + 1, memory_order_release);
+   atomic_fetch_add(&h->st.irqs, 1);
+   if (h->cfg.raise_irq)
+      h->cfg.raise_irq(h->cfg.user);
+}
+
+/* K_DISPLAY, K_CURSOR, K_UNSHOW (1.8): the record's own words are checked
+ * here; a record that fails is dropped, as none of them has an answer. */
+static void
+display(struct kosm_host *h, uint32_t op, const uint32_t *rec, uint32_t words)
+{
+   struct kosm_host_display_event ev = {0};
+   uint8_t *glyph = NULL;
+
+   if (!h->cfg.display)
+      return;
+   switch (op) {
+   case KOSM_OP_K_DISPLAY: {
+      const struct kosm_k_display *d = (const void *)rec;
+      if (words != KOSM_WORDS(*d) || d->take > 1)
+         return;
+      ev.kind = KOSM_HOST_DISPLAY_TAKE;
+      ev.flags = d->take;
+      break;
+   }
+   case KOSM_OP_K_CURSOR: {
+      const struct kosm_k_cursor *c = (const void *)rec;
+      if (words != KOSM_WORDS(*c) ||
+          (c->flags & ~(KOSM_CURSOR_SHOWN | KOSM_CURSOR_GLYPH)))
+         return;
+      ev.kind = KOSM_HOST_DISPLAY_CURSOR;
+      ev.flags = c->flags;
+      ev.x = c->x;
+      ev.y = c->y;
+      if (c->flags & KOSM_CURSOR_GLYPH) {
+         const uint64_t gpa = kosm_u64_get(c->glyph);
+         const uint8_t *from = NULL;
+         size_t bytes = 0;
+         if (c->width && c->height && c->width <= KOSM_CURSOR_MOST_SIDE &&
+             c->height <= KOSM_CURSOR_MOST_SIDE && c->hot_x < c->width &&
+             c->hot_y < c->height && !(gpa & (KOSM_HOST_PAGE - 1))) {
+            bytes = (size_t)c->width * c->height * 4;
+            from = h->cfg.map(h->cfg.user, 0, 0, KOSM_REGION_GUEST, gpa,
+                              (bytes + KOSM_HOST_PAGE - 1) &
+                                 ~(uint64_t)(KOSM_HOST_PAGE - 1));
+         }
+         /* The guest may write the memory meanwhile: a copy, never a pointer. */
+         if (from)
+            glyph = malloc(bytes);
+         if (!glyph) {
+            if (h->show_complaints++ < 8)
+               kh_log(h, KOSM_HOST_LOG_WARN,
+                      "K_CURSOR: a glyph of %ux%u at %#llx is not taken",
+                      c->width, c->height, (unsigned long long)gpa);
+            return;
+         }
+         memcpy(glyph, from, bytes);
+         ev.width = c->width;
+         ev.height = c->height;
+         ev.hot_x = c->hot_x;
+         ev.hot_y = c->hot_y;
+         ev.glyph = glyph;
+      }
+      break;
+   }
+   case KOSM_OP_K_UNSHOW: {
+      const struct kosm_k_unshow *u = (const void *)rec;
+      if (words != KOSM_WORDS(*u) || !u->mapping_id)
+         return;
+      ev.kind = KOSM_HOST_DISPLAY_UNSHOW;
+      ev.mapping_id = u->mapping_id;
+      break;
+   }
+   default:
+      return;
+   }
+   h->cfg.display(h->cfg.user, &ev);
+   free(glyph);
+}
+
 /* Drain the kernel ring. The kernel is trusted for its numbers, but its
  * ring is still checked: a broken record ends the drain, never the helper. */
 static bool
@@ -677,6 +774,12 @@ kring_drain(struct kosm_host *h)
       case KOSM_OP_K_SHOW:
          if (words == KOSM_WORDS(struct kosm_k_show) && arg == 0)
             show(h, (const void *)rec);
+         break;
+      case KOSM_OP_K_DISPLAY:
+      case KOSM_OP_K_CURSOR:
+      case KOSM_OP_K_UNSHOW:
+         if (arg == 0)
+            display(h, op, rec, words);
          break;
       default:
          kh_log(h, KOSM_HOST_LOG_WARN, "kernel ring: op 0x%02x", op);
@@ -916,6 +1019,9 @@ kosm_host_start(const struct kosm_host_config *config)
    /* A guest that set up again counts its shows from 1 again. */
    h->kb->shown_seq = 0;
    h->kb->show_refused = 0;
+   /* And has no mode list from here yet. */
+   h->kb->modes_seq = 0;
+   h->kb->modes_count = 0;
 
    void *pool = kh_x_pool_push();
    h->device = mtl_device_create();
@@ -949,6 +1055,8 @@ kosm_host_start(const struct kosm_host_config *config)
    kh_x_fill_caps(h->device, &dp->caps);
    if (h->cfg.show)
       dp->caps.features |= KOSM_FEATURE_DISPLAY;
+   if (h->cfg.show && h->cfg.display)
+      dp->caps.features |= KOSM_FEATURE_DISPLAY_ALL;
    kh_x_clock(h->device, dp, config->counter_offset);
    dp->allocated_bytes = h->mem_last = kh_x_allocated(h->device);
    dp->helper_epoch = config->helper_epoch;

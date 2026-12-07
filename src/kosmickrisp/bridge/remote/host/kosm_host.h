@@ -18,6 +18,9 @@
  *
  *  - optionally (protocol 1.7) a callback that shows a mapper surface on the
  *    display, where the helper's frames for the screen go.
+ *  - optionally (protocol 1.8) a callback for the rest of the display: whose
+ *    it is, the cursor, a surface given up; the mode list goes the other way
+ *    through kosm_host_modes().
  *
  * The dylib then fills the device page (caps, magic last), runs one ring
  * thread (polls every context and the kernel ring, sleeps on the doorbell as
@@ -87,6 +90,31 @@ typedef void (*kosm_host_show_fn)(void *user, uint32_t mapping_id,
                                  uint32_t pitch, uint32_t format,
                                  uint64_t seq);
 
+/* The rest of the display (protocol 1.8): what the guest's kernel says of it
+ * besides its frames, in the kernel ring's order, on the ring thread; must
+ * not block for long. The dylib has checked each record's own words. */
+#define KOSM_HOST_DISPLAY_TAKE 1u   /* K_DISPLAY: flags 1 the display is
+                                       Kosmodrom's from now on, 0 the device's
+                                       again (a guest that set up anew has
+                                       taken nothing: the caller's to know) */
+#define KOSM_HOST_DISPLAY_CURSOR 2u /* K_CURSOR: flags KOSM_CURSOR_*, x, y;
+                                       with a glyph also width, height, hot_x,
+                                       hot_y and glyph */
+#define KOSM_HOST_DISPLAY_UNSHOW 3u /* K_UNSHOW: mapping_id is given up */
+struct kosm_host_display_event {
+   uint32_t kind;               /* KOSM_HOST_DISPLAY_* */
+   uint32_t flags;
+   int32_t x, y;
+   uint32_t width, height;
+   uint32_t hot_x, hot_y;
+   uint32_t mapping_id;
+   uint32_t pad;
+   const void *glyph;           /* width * height * 4 bytes, BGRA, rows with no
+                                   gap: the dylib's copy, valid for the call */
+};
+typedef void (*kosm_host_display_fn)(void *user,
+                                    const struct kosm_host_display_event *event);
+
 /* A log line (no newline at its end), optional; NULL logs to stderr. */
 typedef void (*kosm_host_log_fn)(void *user, int level, const char *line);
 
@@ -127,6 +155,9 @@ struct kosm_host_config {
     * its structure goes, and what lies past it counts as 0. */
    kosm_host_show_fn show;      /* NULL: no display, the device page does not
                                    offer KOSM_FEATURE_DISPLAY */
+   kosm_host_display_fn display; /* NULL (or no show): the device page does not
+                                   offer KOSM_FEATURE_DISPLAY_ALL. With it,
+                                   show takes a surface of any size. */
 };
 
 /* struct_size of a caller that knows nothing after retain_surface. */
@@ -154,6 +185,14 @@ void kosm_host_kick(struct kosm_host *host);
  * and raises vector 2. Any thread, but not after kosm_host_stop() began. A
  * dylib without this symbol has no display: leave `show` NULL. */
 void kosm_host_shown(struct kosm_host *host, uint64_t seq, int shown);
+
+/* The display's mode list for a guest that took the display (protocol 1.8):
+ * written into the kernel block, vector 2 raised. A mode is width | height
+ * << 16 | hertz << 32, the first the window's size; at most KOSM_MODES_MOST
+ * are taken. One caller at a time, not after kosm_host_stop() began. A dylib
+ * without this symbol has no such display: leave `display` NULL. */
+void kosm_host_modes(struct kosm_host *host, const uint64_t *modes,
+                     uint32_t count);
 
 /* Stops the threads, lets running commits finish, releases every Metal
  * object, sets helper_state to KOSM_HELPER_GONE in the device page, calls
