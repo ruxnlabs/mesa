@@ -63,6 +63,11 @@ bool mtl_device_has_pageless_heaps(mtl_device *dev);
  * PVG's not. */
 bool mtl_device_surface_takes_rgba8(mtl_device *dev);
 uint64_t mtl_device_pageless_allocated_size(mtl_device *dev);
+/* The bytes of this process's heaps that have pages (mtl_new_heap,
+ * mtl_new_heap_alone). Only Kosmodrom's bridge, where
+ * mtl_device_current_allocated_size is the Mac's figure for every process
+ * together and so says nothing of one. */
+uint64_t mtl_device_paged_allocated_size(mtl_device *dev);
 
 /* Timestamp query */
 uint64_t mtl_device_get_gpu_timestamp(mtl_device *dev);

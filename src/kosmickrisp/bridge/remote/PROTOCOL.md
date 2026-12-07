@@ -628,7 +628,14 @@ value slot is written only after its object exists).
   aliased images, which separate private storage cannot give).
 - **Budget.** `mtl_device_current_allocated_size` reads the device page's `allocated_bytes`, all
   contexts together (Metal's `currentAllocatedSize` of the helper's device, which includes the
-  private textures), so KosmicKrisp's 95 % rule (`vulkan/kk_bo.c`) holds across processes.
+  private textures), so KosmicKrisp's 95 % rule (`vulkan/kk_bo.c`) holds across processes. What a
+  process has placed in its private memory is therefore in that figure already: the guest counts
+  the larger of `allocated_bytes` and its own private memory, not their sum
+  (`kk_device_memory_held`; the sum refused a game at a third of the working set). The device
+  page's `private_bytes` is not written by the helper so far and reads 0. What a Linux guest is
+  told: the heap of guest pages by the guest's own memory (a quarter of it), the private heap as
+  what the working set has beyond the guest's memory and no less than the other heap
+  (`vulkan/kk_physical_device.c`, `kk_guest_heap` and `kk_get_texture_heap_size`).
 - **Not offered:** `mtl_new_buffer_with_bytes_no_copy` on process memory (`VK_EXT_external_memory_host`):
   a process's pages are not the kernel's to pin and list (a `PAGES` region of pinned process pages
   would be the way).
@@ -902,8 +909,8 @@ contexts.
   and `pad` their number, section 6, as a block of 4 MiB and more is no easier to find in one
   stretch than a region); the kernel also writes the same layout into header
   line 0 for the process. The kernel's block header (640 bytes since 1.2) comes first in the block.
-- **Device page** lines the helper keeps current: `allocated_bytes` and `private_bytes` (at each
-  create and release), the clock line (every few seconds, seqlock; `counter_offset` is QEMU's vtimer
+- **Device page** lines the helper keeps current: `allocated_bytes` (at each create and release;
+  `private_bytes` is not written so far, section 6), the clock line (every few seconds, seqlock; `counter_offset` is QEMU's vtimer
   offset of the guest, from QEMU's `CLOCK` message after each `SETUP`).
 - **Version handshake:** `BYPASS_OPEN` carries the process's `KOSM_VERSION`; the kernel refuses
   another major than the helper's (`device_page.version`); a higher minor on either side only uses
