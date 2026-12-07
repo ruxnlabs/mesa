@@ -8,7 +8,7 @@
  * guesthouse-pvg-host). PROTOCOL.md beside this file is the text; this
  * header is the bytes.
  *
- * Version 1.3: changelog at the top of PROTOCOL.md.
+ * Version 1.7: changelog at the top of PROTOCOL.md.
  *
  * The zero rule (1.2): every pad field, every reserved word and every arg
  * bit an op does not define is written as 0; the helper refuses a record
@@ -67,7 +67,7 @@
 /* "KKR1" in ASCII, from the protocol's working name; the wire keeps it. */
 #define KOSM_MAGIC         0x31524b4bu
 #define KOSM_VERSION_MAJOR 1u
-#define KOSM_VERSION_MINOR 6u
+#define KOSM_VERSION_MINOR 7u
 #define KOSM_VERSION       ((KOSM_VERSION_MAJOR << 16) | KOSM_VERSION_MINOR)
 
 #define KOSM_HOST_PAGE     16384u /* regions and blocks are aligned to it */
@@ -202,6 +202,8 @@ enum kosm_op {
    KOSM_OP_K_CTX_CLOSE = 0x31,
    KOSM_OP_K_REGION_NEW = 0x32,
    KOSM_OP_K_REGION_FREE = 0x33,
+   /* kernel ring (final in 1.7) */
+   KOSM_OP_K_SHOW = 0x34,
 
    /* streams: command buffer level (final) */
    KOSM_OP_S_BEGIN = 0x40,
@@ -299,6 +301,8 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 #define KOSM_FEATURE_SURFACE_RGBA8     (1u << 6) /* an RGBA8 texture over a surface */
 /* a texture narrower than its surface: the image in a surface made wider */
 #define KOSM_FEATURE_SURFACE_TEXTURE_WIDTH (1u << 7)
+/* the helper shows a surface at K_SHOW and answers in the kernel block (1.7) */
+#define KOSM_FEATURE_DISPLAY           (1u << 8)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
@@ -422,7 +426,9 @@ struct kosm_kernel_block {
    uint64_t pad1[15];
    /* line 2: helper-written */
    uint64_t kring_tail;
-   uint64_t pad2[15];
+   uint64_t shown_seq;        /* highest K_SHOW seq the helper is done with (1.7) */
+   uint64_t show_refused;     /* K_SHOW records it did not show, counted (1.7) */
+   uint64_t pad2[13];
    /* lines 3..10: kernel-written, one word a context */
    uint32_t ctx_wait[KOSM_MAX_CONTEXTS];
    /* from 1408: helper-written, two lines a context */
@@ -431,6 +437,8 @@ struct kosm_kernel_block {
 };
 KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, kring_head) == 128, "kb");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, kring_tail) == 256, "kb");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, shown_seq) == 264, "kb");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, show_refused) == 272, "kb");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, ctx_wait) == 384, "kb");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, ctx) == 1408, "kb");
 KOSM_STATIC_ASSERT(sizeof(struct kosm_kernel_block) == 1408 + 256 * 256, "kb");
@@ -640,6 +648,26 @@ struct kosm_k_region_free {
    uint32_t free_seq;
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_k_region_free) == 16, "k region free");
+
+/* KOSM_OP_K_SHOW, arg = 0 (1.7): the display shows this mapper surface from
+ * now on, all of it. Sent only to a helper with KOSM_FEATURE_DISPLAY. seq
+ * counts the guest's shows from 1 and only grows. The helper answers every
+ * record: kosm_kernel_block.shown_seq reaches seq once the picture is on its
+ * way to the screen or the record was not shown (show_refused is then one
+ * more), and vector 2 is raised. Of records that pile up the helper may show
+ * the newest only. The surface's pages must hold the picture until the next
+ * record's answer. */
+struct kosm_k_show {
+   uint32_t hdr;
+   uint32_t mapping_id;       /* the mapper's mapping id */
+   uint32_t width;            /* pixels, as the surface was mapped */
+   uint32_t height;
+   uint32_t pitch;            /* bytes a row */
+   uint32_t format;           /* MTLPixelFormat: BGRA8Unorm (80) */
+   struct kosm_u64 seq;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_k_show) == 32, "k show");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show, seq) == 24, "ks");
 
 #if !defined(__KERNEL__) && !defined(_KERNEL_MODE)
 #include "kosm_records.h"

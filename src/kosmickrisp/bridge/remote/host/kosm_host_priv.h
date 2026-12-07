@@ -123,6 +123,7 @@ struct kh_work {
  * It waits only when KH_AHEAD commits are in flight (kh_ahead()). */
 #define KH_ALLOCATORS 16u
 #define KH_ALLOCATOR_COMMITS 8u
+#define KH_SHOW_FORMAT 80u            /* MTLPixelFormatBGRA8Unorm: what a display takes */
 #define KH_AHEAD 128u                 /* commits in flight a queue, at most */
 #define KH_WINDOW 256u                /* completions held out of order, > AHEAD */
 
@@ -240,6 +241,8 @@ struct kosm_host {
       _Atomic uint64_t passes, sleeps, doorbells, records, kernel_records,
          stream_records, commits, completed, irqs, refused, refusals;
    } st;
+   uint64_t show_seq;                    /* ring thread: the last K_SHOW's seq */
+   uint32_t show_complaints;             /* ring thread: refusals logged */
    _Atomic uint64_t encode_cpu_retired;  /* CPU of encode threads that ended */
 };
 

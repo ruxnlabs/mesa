@@ -558,6 +558,59 @@ ctx_close(struct kosm_host *h, struct kh_ctx *c, bool answer)
    free(c);
 }
 
+/* The answer to a K_SHOW: shown_seq only grows, show_refused counts the
+ * records nothing was shown for, and vector 2 says that the words moved. */
+__attribute__((visibility("default"))) void
+kosm_host_shown(struct kosm_host *h, uint64_t seq, int shown)
+{
+   if (!h)
+      return;
+   _Atomic uint64_t *word = (_Atomic uint64_t *)&h->kb->shown_seq;
+   if (!shown)
+      atomic_fetch_add_explicit((_Atomic uint64_t *)&h->kb->show_refused, 1,
+                                memory_order_release);
+   uint64_t old = atomic_load_explicit(word, memory_order_relaxed);
+   while (old < seq &&
+          !atomic_compare_exchange_weak_explicit(word, &old, seq,
+                                                 memory_order_release,
+                                                 memory_order_relaxed))
+      ;
+   atomic_fetch_add(&h->st.irqs, 1);
+   if (h->cfg.raise_irq)
+      h->cfg.raise_irq(h->cfg.user);
+}
+
+/* K_SHOW: the record's own words are checked here, the surface behind the
+ * mapping id by the callee, which holds the mapper. A record that is not
+ * handed on is answered here, so the guest's flip never waits for nothing. */
+static void
+show(struct kosm_host *h, const struct kosm_k_show *rec)
+{
+   const uint32_t mapping_id = rec->mapping_id;
+   const uint32_t width = rec->width, height = rec->height;
+   const uint32_t pitch = rec->pitch, format = rec->format;
+   const uint64_t seq = kosm_u64_get(rec->seq);
+
+   /* An old seq would be an answer nobody waits for: not shown, not told. */
+   if (seq <= h->show_seq) {
+      kh_log(h, KOSM_HOST_LOG_WARN, "K_SHOW: seq %llu after %llu",
+             (unsigned long long)seq, (unsigned long long)h->show_seq);
+      return;
+   }
+   h->show_seq = seq;
+   if (!h->cfg.show || !mapping_id || !width || !height || width > 16384 ||
+       height > 16384 || pitch / 4 < width || pitch > 4 * 16384 + 64 ||
+       format != KH_SHOW_FORMAT) {
+      if (h->show_complaints++ < 8)
+         kh_log(h, KOSM_HOST_LOG_WARN,
+                "K_SHOW %llu: surface %u, %ux%u pitch %u format %u is not shown",
+                (unsigned long long)seq, mapping_id, width, height, pitch, format);
+      kosm_host_shown(h, seq, 0);
+      return;
+   }
+   h->cfg.show(h->cfg.user, mapping_id, width, height, pitch, format, seq);
+}
+
 /* Drain the kernel ring. The kernel is trusted for its numbers, but its
  * ring is still checked: a broken record ends the drain, never the helper. */
 static bool
@@ -620,6 +673,10 @@ kring_drain(struct kosm_host *h)
          if (words == KOSM_WORDS(struct kosm_k_region_free) &&
              arg < KOSM_MAX_CONTEXTS && h->ctx[arg])
             kh_region_free(h->ctx[arg], (const void *)rec);
+         break;
+      case KOSM_OP_K_SHOW:
+         if (words == KOSM_WORDS(struct kosm_k_show) && arg == 0)
+            show(h, (const void *)rec);
          break;
       default:
          kh_log(h, KOSM_HOST_LOG_WARN, "kernel ring: op 0x%02x", op);
@@ -827,7 +884,8 @@ kosm_host_abi(void)
 __attribute__((visibility("default"))) struct kosm_host *
 kosm_host_start(const struct kosm_host_config *config)
 {
-   if (!config || config->struct_size < sizeof(struct kosm_host_config) ||
+   /* A caller built before a field was added says so by struct_size. */
+   if (!config || config->struct_size < KOSM_HOST_CONFIG_SIZE_2 ||
        config->abi != KOSM_HOST_ABI || !config->device_page ||
        !config->kernel_block || !config->map ||
        config->kernel_block_size < sizeof(struct kosm_kernel_block))
@@ -836,7 +894,8 @@ kosm_host_start(const struct kosm_host_config *config)
    struct kosm_host *h = calloc(1, sizeof(*h));
    if (!h)
       return NULL;
-   h->cfg = *config;
+   memcpy(&h->cfg, config,
+          config->struct_size < sizeof(h->cfg) ? config->struct_size : sizeof(h->cfg));
    h->dp = config->device_page;
    h->kb = config->kernel_block;
    pthread_mutex_init(&h->irq_lock, NULL);
@@ -854,6 +913,9 @@ kosm_host_start(const struct kosm_host_config *config)
    h->kring_size = ks;
    h->ktail = atomic_load((_Atomic uint64_t *)&h->kb->kring_head);
    h->kb->kring_tail = h->ktail;
+   /* A guest that set up again counts its shows from 1 again. */
+   h->kb->shown_seq = 0;
+   h->kb->show_refused = 0;
 
    void *pool = kh_x_pool_push();
    h->device = mtl_device_create();
@@ -885,6 +947,8 @@ kosm_host_start(const struct kosm_host_config *config)
    struct kosm_device_page *dp = h->dp;
    memset(dp, 0, sizeof(*dp));
    kh_x_fill_caps(h->device, &dp->caps);
+   if (h->cfg.show)
+      dp->caps.features |= KOSM_FEATURE_DISPLAY;
    kh_x_clock(h->device, dp, config->counter_offset);
    dp->allocated_bytes = h->mem_last = kh_x_allocated(h->device);
    dp->helper_epoch = config->helper_epoch;
