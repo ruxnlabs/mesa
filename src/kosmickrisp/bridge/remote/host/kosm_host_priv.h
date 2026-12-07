@@ -68,6 +68,7 @@ struct kh_obj {
    uint32_t max_textures;
    /* heaps and buffers */
    uint64_t gpu, size;
+   struct kh_range *range;            /* a heap of kind KOSM_HEAP_RANGE */
    /* shared events */
    uint32_t slot;
    void *listener_ctx;
@@ -80,7 +81,8 @@ struct kh_obj {
 struct kh_region {
    uint32_t id, serial, kind, flags;
    uint64_t size;
-   uint8_t *ptr;                      /* host mapping (GUEST/WINDOW) */
+   uint8_t *ptr;                      /* host mapping (GUEST/WINDOW/PAGES) */
+   bool pieces;                       /* PAGES: ptr is the helper's own range */
    void *buffer;                      /* id<MTLBuffer> over ptr */
    uint64_t gpu;
    struct kosm_host_surface *surface;  /* SURFACE regions (module) */
@@ -114,8 +116,15 @@ struct kh_work {
    struct kosm_ref chunk[16];
 };
 
-#define KH_ALLOCATORS 8u
-#define KH_WINDOW 64u                 /* commits in flight a queue, >= ALLOCATORS */
+/* Command allocators, a queue. An allocator is reset only when every commit
+ * encoded with it has completed. The encode thread does not wait for that:
+ * it goes on with the allocator in use for up to KH_ALLOCATOR_COMMITS
+ * commits, then takes another that is free, or makes one (kh_encode_commit).
+ * It waits only when KH_AHEAD commits are in flight (kh_ahead()). */
+#define KH_ALLOCATORS 16u
+#define KH_ALLOCATOR_COMMITS 8u
+#define KH_AHEAD 128u                 /* commits in flight a queue, at most */
+#define KH_WINDOW 256u                /* completions held out of order, > AHEAD */
 
 struct kh_ctx;
 
@@ -134,9 +143,10 @@ struct kh_queue {
    uint64_t handed;                   /* last commit_no handed */
    /* encode thread only */
    void *allocator[KH_ALLOCATORS];
-   uint64_t allocator_commit[KH_ALLOCATORS];
+   uint64_t allocator_commit[KH_ALLOCATORS]; /* the last commit encoded with it */
+   uint32_t allocator_used[KH_ALLOCATORS];   /* commits since its reset */
+   uint32_t cur_allocator;
    void *cmdbuf[16];
-   uint32_t next_allocator;
    /* late barriers: an encoder's last barrierAfterStages, moved to the
     * next encoder of this queue as barrierAfterQueueStages */
    uint32_t pend_after, pend_before;
@@ -161,6 +171,14 @@ struct kh_ctx {
    uint32_t pid;
    uint32_t queues;
    uint8_t *block;                    /* host mapping of the context block */
+   bool block_pieces;                 /* the block is in pieces: block is the
+                                         helper's own range (kosm_host_pieces.c) */
+   uint32_t buffers_made;             /* CREATE_BUFFER outside a heap, so far */
+   uint64_t buffer_bytes_made;        /* and their bytes (for the close's log) */
+   uint32_t ranges_made;              /* heaps of kind KOSM_HEAP_RANGE, so far */
+   uint64_t range_bytes_made;         /* their sizes */
+   uint32_t range_buffers_made;       /* buffers_made's part over such heaps */
+   uint64_t range_buffer_bytes_made;
    uint64_t block_size;
    /* layout from K_CTX_OPEN, checked */
    uint32_t ring_offset, ring_size;
@@ -256,6 +274,9 @@ void kh_region_release(struct kh_ctx *c, struct kh_region *r);
 void kh_ctx_release_all(struct kh_ctx *c);
 /* an encode thread's commit */
 void kh_encode_commit(struct kh_queue *q, struct kh_work *w);
+/* how many commits a queue's encode thread may be ahead of Metal's
+ * completions (1..KH_AHEAD) */
+uint32_t kh_ahead(void);
 void kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
              uint32_t free_seq);
 void kh_reap(struct kh_ctx *c);
@@ -281,6 +302,13 @@ const struct kh_format *kh_format(uint32_t mtl_format);
 void kh_x_fill_caps(void *device, struct kosm_caps *caps);
 void kh_x_clock(void *device, struct kosm_device_page *dp, int64_t counter_offset);
 void *kh_x_buffer_nocopy(void *device, void *ptr, uint64_t size, bool wc);
+
+/* kosm_host_pieces.c: a PAGES region's pieces as one range, or NULL with a
+ * reason; and the range given back. */
+uint8_t *kh_pieces_map(struct kosm_host *h, uint32_t ctx, uint32_t region,
+                       uint64_t table_gpa, uint32_t count, uint64_t size,
+                       char *why, size_t why_len);
+void kh_pieces_unmap(uint8_t *ptr, uint64_t size);
 void *kh_x_texture(void *device, void *buffer, uint64_t offset, uint32_t stride,
                    const struct kosm_create_texture *t);
 void *kh_x_library(void *device, uint32_t kind, const void *bytes, uint64_t size);
@@ -294,6 +322,11 @@ void kh_x_pool_drain(void **pool);
 void *kh_x_pool_push(void);
 /* the slot a shared event mirrors into: called on the listener's queue */
 void kh_event_reached(void *target, uint64_t value);
+
+/* A buffer over the helper's own pages (1.6); gone(user) runs when Metal
+ * has let go of it. */
+void *kh_x_buffer_over(void *device, void *ptr, uint64_t size,
+                       void (*gone)(void *user), void *user);
 
 /* Protocol 1.4 Metal helpers */
 void *kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode);

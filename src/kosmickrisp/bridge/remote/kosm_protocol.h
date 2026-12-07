@@ -67,7 +67,7 @@
 /* "KKR1" in ASCII, from the protocol's working name; the wire keeps it. */
 #define KOSM_MAGIC         0x31524b4bu
 #define KOSM_VERSION_MAJOR 1u
-#define KOSM_VERSION_MINOR 4u
+#define KOSM_VERSION_MINOR 6u
 #define KOSM_VERSION       ((KOSM_VERSION_MAJOR << 16) | KOSM_VERSION_MINOR)
 
 #define KOSM_HOST_PAGE     16384u /* regions and blocks are aligned to it */
@@ -297,6 +297,8 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 #define KOSM_FEATURE_METALLIB          (1u << 4) /* libraries as AIR/metallib */
 #define KOSM_FEATURE_MSL               (1u << 5) /* libraries as MSL text */
 #define KOSM_FEATURE_SURFACE_RGBA8     (1u << 6) /* an RGBA8 texture over a surface */
+/* a texture narrower than its surface: the image in a surface made wider */
+#define KOSM_FEATURE_SURFACE_TEXTURE_WIDTH (1u << 7)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
@@ -564,8 +566,9 @@ struct kosm_k_ctx_open {
    uint32_t regions_offset, regions_count;
    uint32_t kind;             /* KOSM_REGION_GUEST: gpa is a guest physical
                                  address; KOSM_REGION_WINDOW: gpa is an offset
-                                 in the BAR window (1.2) */
-   uint32_t pad;
+                                 in the BAR window (1.2); KOSM_REGION_PAGES:
+                                 gpa is that of a table of pieces (1.5) */
+   uint32_t pad;              /* PAGES: the number of pieces in the table */
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_k_ctx_open) == 80, "k ctx open");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_k_ctx_open, kind) == 72, "kco");
@@ -585,6 +588,21 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_k_ctx_close) == 8, "k ctx close");
 #define KOSM_REGION_GUEST  1u /* contiguous guest RAM at gpa */
 #define KOSM_REGION_WINDOW 2u /* helper memory shown as BAR (pattern 2) */
 #define KOSM_REGION_SURFACE 3u /* a mapper surface (display), by mapping id */
+#define KOSM_REGION_PAGES  4u /* guest RAM in pieces, listed in a table (1.5) */
+
+/* A KOSM_REGION_PAGES region's bytes, in order, are pieces of contiguous
+ * guest RAM: the kernel need not find the whole region in one stretch. The
+ * table is kosm_k_region_new.mapping_id entries at the guest physical
+ * address `where`, in contiguous guest RAM that only the kernel writes and
+ * keeps until the region is freed. The pieces' pages sum to the region's
+ * size. The helper shows them to Metal as one range (1.5). */
+struct kosm_region_piece {
+   struct kosm_u64 gpa;       /* guest physical, KOSM_HOST_PAGE aligned */
+   uint32_t pages;            /* of KOSM_HOST_PAGE, 1 or more */
+   uint32_t pad;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_region_piece) == 16, "region piece");
+#define KOSM_REGION_PIECES_MOST 65536u
 
 /* kosm_k_region_new.flags */
 #define KOSM_REGION_WRITE_COMBINED (1u << 0)
@@ -596,11 +614,13 @@ struct kosm_k_region_new {
    uint32_t hdr;
    uint32_t region;           /* id in the context */
    uint32_t serial;           /* echoed in kosm_region_slot */
-   uint32_t kind;             /* KOSM_REGION_GUEST .. SURFACE */
+   uint32_t kind;             /* KOSM_REGION_GUEST .. PAGES */
    uint32_t flags;
    uint32_t size;             /* bytes, multiple of KOSM_HOST_PAGE */
-   struct kosm_u64 where;      /* GUEST: gpa. WINDOW: offset in the BAR. */
-   uint32_t mapping_id;       /* SURFACE: the mapper's mapping id */
+   struct kosm_u64 where;      /* GUEST: gpa. WINDOW: offset in the BAR.
+                                 PAGES: gpa of the table of pieces. */
+   uint32_t mapping_id;       /* SURFACE: the mapper's mapping id.
+                                 PAGES: the number of pieces in the table */
    uint32_t width;            /* SURFACE: pixels */
    uint32_t height;
    uint32_t pitch;            /* SURFACE: bytes a row */

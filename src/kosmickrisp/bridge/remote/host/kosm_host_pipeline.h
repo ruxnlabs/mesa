@@ -41,9 +41,11 @@ struct kosm_host_pipeline;
 
 /* Archive path: archive_path if not NULL, else $GUESTHOUSE_KOSM_ARCHIVE, else
  * ~/Library/Caches/<main bundle id, or "com.ruxn.guesthouse.pvg-host">/
- * kosm-pipelines.mtl4archive. An empty string turns the archive off. Opens the
- * archive (if the file is there) before returning. NULL if Metal refuses a
- * compiler. */
+ * kosm-pipelines.mtl4archive. An empty string turns the archive off. The
+ * archives lie in a store, the folder named after the path without its
+ * extension (PROTOCOL.md section 8): checked and opened in the background,
+ * builds wait for it; capped at 512 MiB (GUESTHOUSE_KOSM_ARCHIVE_MB) and 32
+ * files, least recently used first out. NULL if Metal refuses a compiler. */
 struct kosm_host_pipelines *
 kosm_host_pipelines_create(mtl_device *device, const char *archive_path);
 
@@ -120,9 +122,13 @@ struct kosm_host_pipeline_stats {
                                    user-initiated QoS ahead of the queue */
    uint64_t wait_ns;            /* their summed wait */
    uint64_t wait_max_ns;
-   uint64_t archive_open_ns;    /* 0: no archive file at start */
+   uint64_t archive_open_ns;    /* checking and opening the store */
    uint64_t archive_bytes;      /* at open, then after each save */
    uint64_t saves;
+   uint64_t build_ns;           /* builds, from handed to Metal to ended, summed */
+   uint64_t build_max_ns;
+   uint64_t archive_hits;       /* built pipelines an opened archive had */
+   uint64_t archived;           /* built pipelines none had: into this process's */
 };
 void kosm_host_pipelines_stats(struct kosm_host_pipelines *p,
                               struct kosm_host_pipeline_stats *out);

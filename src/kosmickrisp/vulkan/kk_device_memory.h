@@ -29,6 +29,7 @@ extern const VkExternalMemoryProperties kk_mtlheap_mem_props;
 extern const VkExternalMemoryProperties kk_host_mem_props;
 /* With the bridge for the Linux guest: memory goes out as a dma-buf. */
 extern const VkExternalMemoryProperties kk_dma_buf_mem_props;
+extern const VkExternalMemoryProperties kk_surface_mem_props;
 
 void kk_device_memory_set_label(struct kk_device_memory *dev_mem,
                                 const char *label);

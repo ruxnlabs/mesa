@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "kk_image_layout.h"
 #include "mtl_argument_table.h"
@@ -233,6 +234,47 @@ tex_slices(const struct kh_obj *t)
    return n;
 }
 
+/* A heap of kind KOSM_HEAP_RANGE (1.6): addresses of the helper's own, as
+ * many as a memory of the guest's that has no pages there. Nothing lies
+ * behind them until a buffer is made over a part (CREATE_BUFFER): Metal
+ * then holds that buffer's pages, and no more. Two buffers over the same
+ * pages are the same bytes to the GPU, each at its own address. The heap
+ * and every buffer over it hold the range; a buffer until Metal lets go of
+ * it. */
+struct kh_range {
+   uint8_t *ptr;
+   uint64_t size;
+   _Atomic uint32_t refs;
+};
+
+static struct kh_range *
+kh_range_new(uint64_t size)
+{
+   struct kh_range *r = calloc(1, sizeof(*r));
+   if (!r)
+      return NULL;
+   void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE,
+                  -1, 0);
+   if (p == MAP_FAILED) {
+      free(r);
+      return NULL;
+   }
+   r->ptr = p;
+   r->size = size;
+   atomic_init(&r->refs, 1);
+   return r;
+}
+
+static void
+kh_range_unref(void *range)
+{
+   struct kh_range *r = range;
+   if (atomic_fetch_sub(&r->refs, 1) != 1)
+      return;
+   munmap(r->ptr, r->size);
+   free(r);
+}
+
 void
 kh_obj_release(struct kh_obj *o)
 {
@@ -250,6 +292,8 @@ kh_obj_release(struct kh_obj *o)
    }
    if (o->mtl)
       mtl_release(o->mtl);
+   if (o->range)
+      kh_range_unref(o->range);
    if (o->surface_region)
       kh_region_release(o->ctx, o->surface_region);
    free(o);
@@ -268,7 +312,9 @@ kh_region_release(struct kh_ctx *c, struct kh_region *r)
       c->residency_dirty = true;
       mtl_release(r->buffer);
    }
-   if (r->ptr && c->host->cfg.unmap)
+   if (r->pieces)
+      kh_pieces_unmap(r->ptr, r->size);
+   else if (r->ptr && c->host->cfg.unmap)
       c->host->cfg.unmap(c->host->cfg.user, c->index, r->id, r->ptr, r->size);
    free(r);
 }
@@ -395,7 +441,7 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
    if (rn->pad || rn->size == 0 || rn->size % KOSM_HOST_PAGE ||
        rn->size > h->dp->caps.max_region_size ||
        (rn->kind != KOSM_REGION_GUEST && rn->kind != KOSM_REGION_WINDOW &&
-        rn->kind != KOSM_REGION_SURFACE) ||
+        rn->kind != KOSM_REGION_SURFACE && rn->kind != KOSM_REGION_PAGES) ||
        (rn->flags & ~(KOSM_REGION_WRITE_COMBINED | KOSM_REGION_STREAMS |
                       KOSM_REGION_IMPORTED))) {
       status = KOSM_ERR_RANGE;
@@ -427,8 +473,19 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
       atomic_store_explicit(&c->regions[id], r, memory_order_release);
       goto answer;
    }
-   r->ptr = h->cfg.map(h->cfg.user, c->index, id, rn->kind,
-                       kosm_u64_get(rn->where), rn->size);
+   if (rn->kind == KOSM_REGION_PAGES) {
+      /* pieces of guest RAM, shown here in a row (kosm_host_pieces.c) */
+      char why[160] = "";
+      r->ptr = kh_pieces_map(h, c->index, id, kosm_u64_get(rn->where),
+                             rn->mapping_id, rn->size, why, sizeof(why));
+      r->pieces = r->ptr != NULL;
+      if (!r->ptr)
+         kh_log(h, KOSM_HOST_LOG_WARN, "ctx %u: region %u refused: %s",
+                c->index, id, why);
+   } else {
+      r->ptr = h->cfg.map(h->cfg.user, c->index, id, rn->kind,
+                          kosm_u64_get(rn->where), rn->size);
+   }
    if (!r->ptr || ((uintptr_t)r->ptr & (KOSM_HOST_PAGE - 1))) {
       status = KOSM_ERR_REGION;
       goto answer;
@@ -450,7 +507,9 @@ answer:
          kosm_host_surface_close(r->surface);
       if (r->buffer)
          mtl_release(r->buffer);
-      if (r->ptr && h->cfg.unmap)
+      if (r->pieces)
+         kh_pieces_unmap(r->ptr, r->size);
+      else if (r->ptr && h->cfg.unmap)
          h->cfg.unmap(h->cfg.user, c->index, id, r->ptr, r->size);
       free(r);
       r = NULL;
@@ -1198,9 +1257,25 @@ create_argument_table(struct kh_ctx *c,
 static uint32_t
 create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
 {
-   if (arg || hp->pad[0] || hp->pad[1] || hp->pad[2])
+   if (arg || hp->kind > KOSM_HEAP_RANGE || hp->pad[0] || hp->pad[1])
       return KOSM_ERR_OP;
    uint64_t size = kosm_u64_get(hp->size);
+   if (hp->kind == KOSM_HEAP_RANGE) {
+      if (size == 0 || size > c->host->dp->caps.max_buffer_length ||
+          (size & (KOSM_HOST_PAGE - 1)) || hp->storage_mode != 0)
+         return KOSM_ERR_RANGE;
+      struct kh_obj *o;
+      uint32_t err = new_obj(c, hp->id, KH_HEAP, &o);
+      if (err)
+         return err;
+      /* without addresses the heap still stands: a buffer over it then
+       * answers KOSM_ERR_NO_MEMORY in its value */
+      o->range = kh_range_new(size);
+      o->size = size;
+      c->ranges_made++;
+      c->range_bytes_made += size;
+      return publish(c, o);
+   }
    if (size == 0 || size > (1ull << 30) ||
        (hp->storage_mode != 0 && hp->storage_mode != 2))
       return KOSM_ERR_RANGE;
@@ -1233,12 +1308,16 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
        (b->options & ~0x121u))
       return KOSM_ERR_RANGE;
    struct kh_obj *hp = NULL;
+   bool over_range = false;
    if (b->heap_id) {
       hp = kh_obj_get(c, b->heap_id, KH_HEAP);
-      if (!hp || !hp->mtl)
+      if (!hp)
          return KOSM_ERR_ID;
+      over_range = !hp->mtl;
       if (offset > hp->size || size > hp->size - offset)
          return KOSM_ERR_REGION;
+      if (over_range && ((offset | size) & (KOSM_HOST_PAGE - 1)))
+         return KOSM_ERR_RANGE;
    } else if (offset) {
       return KOSM_ERR_RANGE;
    }
@@ -1246,8 +1325,19 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
    uint32_t err = new_obj(c, b->id, KH_BUFFER, &o);
    if (err)
       return err;
-   o->mtl = kh_x_new_buffer(c->host->device, hp ? hp->mtl : NULL,
-                            offset, size, b->options);
+   if (over_range) {
+      struct kh_range *r = hp->range;
+      if (r) {
+         atomic_fetch_add(&r->refs, 1);
+         o->mtl = kh_x_buffer_over(c->host->device, r->ptr + offset, size,
+                                   kh_range_unref, r);
+         if (!o->mtl)
+            kh_range_unref(r);
+      }
+   } else {
+      o->mtl = kh_x_new_buffer(c->host->device, hp ? hp->mtl : NULL,
+                               offset, size, b->options);
+   }
    uint64_t gpu = o->mtl ? mtl_buffer_get_gpu_address(o->mtl) : 0;
    uint32_t status = o->mtl ? KOSM_ERR_NONE : KOSM_ERR_NO_MEMORY;
    if (o->mtl) {
@@ -1257,7 +1347,13 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
          kh_obj_release(o);
          return KOSM_ERR_NO_MEMORY;
       }
-      if (!hp) {
+      if (!hp || over_range) {
+         c->buffers_made++;
+         c->buffer_bytes_made += size;
+         if (over_range) {
+            c->range_buffers_made++;
+            c->range_buffer_bytes_made += size;
+         }
          o->resident = 1;
          mtl_residency_set_add_allocation(c->residency, o->mtl);
          c->residency_dirty = true;
@@ -1622,47 +1718,65 @@ struct kh_stream {
  * When such a barrier is an encoder's last record, it is held and put on the
  * queue's next encoder as barrierAfterQueueStages with the same stages; the
  * consumer barrier adds no encoder. Same order: every later encoder of the
- * queue waits for this one through the chain.
- *
- * On unless GUESTHOUSE_KOSM_LATE_BARRIER=0. A switch file holding 0 or 1
- * overrides that and is read again at most every 250 ms, for an A/B inside
- * one running game: GUESTHOUSE_KOSM_LATE_BARRIER_FILE, or, when neither
- * variable is set (the app passes no environment to its helper),
- * ~/Library/Application Support/Guesthouse/kosm/late-barrier. */
+ * queue waits for this one through the chain. The switch: late_barrier(). */
+
+/* A switch of the helper: an environment variable (else deflt), which a
+ * switch file holding a number overrides, read again at most every 250 ms,
+ * for an A/B inside one running game: the variable file_env names it, or,
+ * when neither variable is set (the app passes no environment to its
+ * helper), ~/Library/Application Support/Guesthouse/kosm/<name>. */
+struct kh_switch {
+   const char *env, *file_env, *name;
+   int deflt;
+   _Atomic int v;                     /* -1: not read yet */
+   _Atomic uint64_t next_ns;
+   const char *file;
+   char path[1024];
+};
+
 static int
-late_barrier(void)
+switch_value(struct kh_switch *sw)
 {
-   static _Atomic int v = -1;
-   static _Atomic uint64_t next_ns;
-   static const char *file;
-   static char deflt[1024];
-   int now = atomic_load_explicit(&v, memory_order_relaxed);
+   int now = atomic_load_explicit(&sw->v, memory_order_relaxed);
    if (now < 0) {
-      const char *e = getenv("GUESTHOUSE_KOSM_LATE_BARRIER");
-      file = getenv("GUESTHOUSE_KOSM_LATE_BARRIER_FILE");
-      if (!e && !file && getenv("HOME")) {
-         snprintf(deflt, sizeof(deflt),
-                  "%s/Library/Application Support/Guesthouse/kosm/late-barrier",
-                  getenv("HOME"));
-         file = deflt;
+      const char *e = getenv(sw->env);
+      sw->file = getenv(sw->file_env);
+      if (!e && !sw->file && getenv("HOME")) {
+         snprintf(sw->path, sizeof(sw->path),
+                  "%s/Library/Application Support/Guesthouse/kosm/%s",
+                  getenv("HOME"), sw->name);
+         sw->file = sw->path;
       }
-      now = e ? atoi(e) > 0 : 1;
-      atomic_store(&v, now);
+      now = e ? atoi(e) : sw->deflt;
+      if (now < 0)
+         now = 0;
+      atomic_store(&sw->v, now);
    }
-   if (file && *file) {
+   if (sw->file && *sw->file) {
       uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-      if (t >= atomic_load_explicit(&next_ns, memory_order_relaxed)) {
-         atomic_store(&next_ns, t + 250000000ull);
-         FILE *f = fopen(file, "r");
+      if (t >= atomic_load_explicit(&sw->next_ns, memory_order_relaxed)) {
+         atomic_store(&sw->next_ns, t + 250000000ull);
+         FILE *f = fopen(sw->file, "r");
          if (f) {
             int x = 0;
             if (fscanf(f, "%d", &x) == 1)
-               atomic_store(&v, now = x > 0);
+               atomic_store(&sw->v, now = x > 0 ? x : 0);
             fclose(f);
          }
       }
    }
    return now;
+}
+
+/* On unless GUESTHOUSE_KOSM_LATE_BARRIER=0; switch file
+ * GUESTHOUSE_KOSM_LATE_BARRIER_FILE or kosm/late-barrier (0 or 1). */
+static int
+late_barrier(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_LATE_BARRIER",
+                                 "GUESTHOUSE_KOSM_LATE_BARRIER_FILE",
+                                 "late-barrier", 1, -1};
+   return switch_value(&sw) > 0;
 }
 
 static void
@@ -1673,11 +1787,61 @@ held_flush(struct kh_stream *s)
    s->held_after = s->held_before = 0;
 }
 
+/* The late barrier's stages. kk's barrier names every stage Metal has, on
+ * both sides. The helper encodes four: a render encoder has vertex and
+ * fragment work, a compute encoder dispatches and blits (copies, fills,
+ * mipmaps); no pipeline here has tile, object or mesh functions, and
+ * nothing maps sparse pages, builds acceleration structures or runs
+ * networks. With the switch on, the queue barrier waits for those four
+ * stages of the encoders before it and holds back the stages its own
+ * encoder has: the same order between all work there is, said with fewer
+ * stages. Metal's cost for the barrier follows the stages named.
+ *
+ * Measured 2026-12-06 in Counter-Strike 2 (one match, the camera fixed,
+ * three windows of each in turn): the helper's CPU an image 5.73 -> 4.97 ms
+ * (-13 %; 5.63, 5.75, 5.81 against 4.89, 5.07, 4.94), of it Metal's
+ * submission threads 2.81 -> 2.14 ms and 16.7 -> 9.4 million instructions
+ * an image; 136 -> 141 images a second. On the Mac alone, with the encoders
+ * of one second of that game (11567 render passes, 1699 compute encoders)
+ * encoded again by a Metal 4 program: kernel CPU an encoder 35.5 to 39.5 us
+ * with all stages, 29.4 to 31.3 us with these, 26.5 us with no barrier.
+ *
+ * Checked 2026-12-06 against all stages, in one boot, this and
+ * enc_barriers() off against both on: 2221 dEQP-VK cases (render pass
+ * draws, image clearing, multisample and render_to_image pipelines,
+ * occlusion queries, synchronization2 barriers and events, compute, copies
+ * and blits, fill and update, buffer markers, pipeline barriers) with the
+ * same result case by case; a scene against its reference; the game's
+ * picture and a desktop on this way (KWin, Xwayland, vkcube) the same.
+ *
+ * On unless GUESTHOUSE_KOSM_BARRIER_STAGES=0; switch file
+ * GUESTHOUSE_KOSM_BARRIER_STAGES_FILE or kosm/barrier-stages (0 or 1). */
+#define KH_STAGES_RENDER  ((uint32_t)(MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT))
+#define KH_STAGES_COMPUTE ((uint32_t)(MTL_STAGE_DISPATCH | MTL_STAGE_BLIT))
+
+static int
+barrier_stages(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_BARRIER_STAGES",
+                                 "GUESTHOUSE_KOSM_BARRIER_STAGES_FILE",
+                                 "barrier-stages", 1, -1};
+   return switch_value(&sw) > 0;
+}
+
+/* kind: 1 a render encoder, 2 a compute encoder (as s->enc_kind) */
 static void
-pend_take(struct kh_stream *s)
+pend_take(struct kh_stream *s, uint32_t kind)
 {
    if (s->q && s->q->pend_after && s->enc) {
-      mtl_barrier_after_queue_stages(s->enc, s->q->pend_after, s->q->pend_before);
+      uint32_t after = s->q->pend_after, before = s->q->pend_before;
+      const bool few = barrier_stages();
+      if (few) {
+         after &= KH_STAGES_RENDER | KH_STAGES_COMPUTE;
+         before &= kind == 1 ? KH_STAGES_RENDER : KH_STAGES_COMPUTE;
+      }
+      /* with none of its stages left there is nothing to order */
+      if (!few || (after && before))
+         mtl_barrier_after_queue_stages(s->enc, after, before);
       s->q->pend_after = s->q->pend_before = 0;
    }
 }
@@ -2031,7 +2195,7 @@ render_begin(struct kh_stream *s)
       s->enc = mtl_new_render_command_encoder_with_descriptor(s->cmd, d);
       if (!s->enc)
          err = KOSM_ERR_RANGE;
-      pend_take(s);
+      pend_take(s, 1);
       s->enc_kind = 1;
       s->vis = vr;
       s->vis_region = vis ? b->visibility.region : 0;
@@ -2180,7 +2344,7 @@ stream_record(struct kh_stream *s, bool *end)
          return arg ? KOSM_ERR_OP : KOSM_ERR_STREAM;
       s->enc = mtl_new_compute_command_encoder(s->cmd);
       s->enc_kind = 2;
-      pend_take(s);
+      pend_take(s, 2);
       return s->enc ? KOSM_ERR_NONE : KOSM_ERR_RANGE;
    case KOSM_OP_S_END_ENCODER:
       WANT(1);
@@ -2879,16 +3043,99 @@ feedback(struct mtl_feedback_data *d)
    free(f);
 }
 
+/* Encoding ahead. A commit was encoded only when the commit eight before
+ * it had completed (eight allocators in turn, each reset for its commit),
+ * and the encode thread asked for that every 20 us. A program that hands a
+ * frame's commits in one burst (23 in the CS2-like load) had most of them
+ * wait for the GPU that way, and the naps cost CPU. Now the thread goes on:
+ * allocators are shared by commits (allocator_take) and it waits only when
+ * kh_ahead() commits are in flight.
+ *
+ * Measured 2026-12-06 in the CS2-like load, old pace against this in one
+ * boot, 13 pairs: the helper's CPU an image 3.52 -> 3.08 ms (-12 %, from
+ * -2 to -25 %; the encode thread alone 0.87 -> 0.71 ms), the same images a
+ * second (-0.4 %). Counter-Strike 2 itself makes about 4 commits an image
+ * and does not meet the old limit: no change there.
+ *
+ * GUESTHOUSE_KOSM_AHEAD is how many commits a queue may have in flight
+ * (default and most KH_AHEAD; 8 is the old pace). Switch file
+ * GUESTHOUSE_KOSM_AHEAD_FILE or kosm/ahead. */
+uint32_t
+kh_ahead(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_AHEAD",
+                                 "GUESTHOUSE_KOSM_AHEAD_FILE", "ahead",
+                                 KH_AHEAD, -1};
+   int v = switch_value(&sw);
+   return v < 1 ? 1 : v > (int)KH_AHEAD ? KH_AHEAD : (uint32_t)v;
+}
+
+/* The allocator for the next commit (encode thread): the one in use, reset
+ * if all its commits completed (done_upto reached its last), else as it is
+ * while it has served fewer than KH_ALLOCATOR_COMMITS; then another that is
+ * free, or a new one; with none, the one in use goes on. At the old pace
+ * (ahead <= 8) every commit has a reset allocator, as before. Allocators
+ * hold their memory: a light queue stays with one, a frame's burst of 23
+ * commits takes three, and one not used for 4096 commits is released. */
+static uint32_t
+allocator_take(struct kh_queue *q, uint64_t no, uint64_t done, uint32_t ahead)
+{
+   uint32_t a = q->cur_allocator;
+   const uint32_t share = ahead <= 8 ? 1 : KH_ALLOCATOR_COMMITS;
+   if (q->allocator[a] && q->allocator_commit[a] > done &&
+       q->allocator_used[a] >= share) {
+      /* the free one used last (its memory is warm), else an empty slot */
+      uint32_t best = UINT32_MAX, empty = UINT32_MAX;
+      for (uint32_t i = 0; i < KH_ALLOCATORS; i++) {
+         if (!q->allocator[i]) {
+            if (empty == UINT32_MAX)
+               empty = i;
+         } else if (q->allocator_commit[i] <= done) {
+            if (no - q->allocator_commit[i] > 4096) {
+               /* free and long unused (a burst's): its memory goes back */
+               mtl_release(q->allocator[i]);
+               q->allocator[i] = NULL;
+               if (empty == UINT32_MAX)
+                  empty = i;
+            } else if (best == UINT32_MAX ||
+                       q->allocator_commit[i] > q->allocator_commit[best]) {
+               best = i;
+            }
+         }
+      }
+      if (best != UINT32_MAX)
+         a = best;
+      else if (empty != UINT32_MAX)
+         a = empty;
+   }
+   if (!q->allocator[a]) {
+      q->allocator[a] = mtl_new_command_allocator(q->ctx->host->device);
+      q->allocator_commit[a] = 0;
+      q->allocator_used[a] = 0;
+      if (!q->allocator[a])
+         a = q->cur_allocator; /* go on with the one in use, if any */
+   }
+   if (q->allocator[a] && q->allocator_commit[a] <= done &&
+       q->allocator_used[a]) {
+      mtl_command_allocator_reset(q->allocator[a]);
+      q->allocator_used[a] = 0;
+   }
+   q->cur_allocator = a;
+   return a;
+}
+
 void
 kh_encode_commit(struct kh_queue *q, struct kh_work *w)
 {
    struct kh_ctx *c = q->ctx;
-   /* an allocator whose last commit completed */
-   uint32_t a = q->next_allocator;
-   q->next_allocator = (a + 1) % KH_ALLOCATORS;
-   while (q->allocator_commit[a] &&
-          atomic_load_explicit((_Atomic uint64_t *)&q->done_upto,
-                               memory_order_acquire) < q->allocator_commit[a]) {
+   /* Not more than kh_ahead() commits in flight. This wait is the queue's
+    * back pressure (the ring fills behind it) and keeps completions inside
+    * KH_WINDOW; a frame's commits do not reach it. */
+   const uint32_t ahead = kh_ahead();
+   uint64_t done;
+   while (w->commit_no - (done = atomic_load_explicit(
+                             (_Atomic uint64_t *)&q->done_upto,
+                             memory_order_acquire)) > ahead) {
       if (atomic_load(&c->refused) || q->stop) {
          kh_commit_skipped(q, w);
          return;
@@ -2896,10 +3143,15 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       struct timespec ts = {0, 20000};
       nanosleep(&ts, NULL);
    }
-   if (!q->allocator[a])
-      q->allocator[a] = mtl_new_command_allocator(c->host->device);
-   mtl_command_allocator_reset(q->allocator[a]);
+   const uint32_t a = allocator_take(q, w->commit_no, done, ahead);
+   if (!q->allocator[a]) {
+      kh_refuse_text(c, KOSM_ERR_NO_MEMORY, w->ring_end, KOSM_OP_COMMIT, "",
+                     "no command allocator");
+      kh_commit_skipped(q, w);
+      return;
+   }
    q->allocator_commit[a] = w->commit_no;
+   q->allocator_used[a]++;
 
    void *pool = kh_x_pool_push();
    uint32_t err = KOSM_ERR_NONE;

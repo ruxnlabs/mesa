@@ -163,6 +163,27 @@ struct kosm_heap {
    struct kosm_region surface_region;
    struct kosm_hobj priv_buf; /* lazy Protocol 1.4 standalone private buffer */
    uint64_t priv_gpu;
+   struct kosm_hobj range;    /* lazy 1.6 heap of kind KOSM_HEAP_RANGE: the
+                                 helper's addresses for this memory */
+};
+
+/* A buffer of the helper's own (protocol 1.4, no guest pages) that buffers
+ * bound to private memory lie in: small ones share a chunk, a large one has
+ * one to itself. With KOSM_PRIVATE_PAGES it is the helper's buffer over the
+ * pages of the memory that one bound buffer covers (never shared). */
+struct kosm_pchunk {
+   struct kosm_hobj buf;
+   uint64_t gpu;
+   uint64_t size;
+   uint64_t used;
+   bool shared;
+   struct util_vma_heap vma; /* shared chunks */
+};
+
+enum {
+   KOSM_PRIVATE_HEAP,  /* one private buffer as large as the memory */
+   KOSM_PRIVATE_OWN,   /* bytes of the buffer's own size, apart from the memory */
+   KOSM_PRIVATE_PAGES, /* the memory's own pages under the buffer (1.6) */
 };
 
 struct kosm_buffer {
@@ -170,6 +191,11 @@ struct kosm_buffer {
    struct kosm_heap *heap; /* retained */
    uint64_t offset;       /* in the heap's region */
    uint64_t length;
+   /* Bound to private memory: where its bytes lie on the Mac, made at the
+    * first need of an address (kosm_buffer_private). Not used with
+    * KOSM_PRIVATE_HEAP. */
+   struct kosm_pchunk *priv;
+   uint64_t priv_offset, priv_size;
 };
 
 struct kosm_texture {
@@ -344,6 +370,8 @@ struct kosm_cmdbuf {
    uint32_t stencil_front, stencil_back;
    bool stencil_sent, bias_sent;
    uint8_t fill_mode;
+   uint8_t amp_count;           /* vertex amplification: layers, and each */
+   uint32_t amp_ids[8];         /* one's render target array index offset */
    float bias[3];
    uint64_t index_addr[4], index_len[4];
    uint32_t index_next;
@@ -415,6 +443,16 @@ struct kosm_device {
    struct util_dynarray free_event_slots; /* struct kosm_free_event_slot,
                                              under id_lock */
    struct util_dynarray surface_heaps; /* struct kosm_heap *, not retained */
+   /* Buffers bound to private memory (kosm_resource.c): a heap's priv_buf
+    * and range, a buffer's priv, the chunks. A lock of its own, taken before
+    * ring_lock and never under it or under mem_lock: the helper's buffer is
+    * made by a ring record and waited for with the lock held, and a library
+    * takes ring_lock and then mem_lock for its bytes (kosm_blob), so making
+    * these buffers under mem_lock could stop both threads for good. */
+   pthread_mutex_t priv_lock;
+   struct util_dynarray pchunks; /* struct kosm_pchunk *, the shared ones */
+   uint8_t private_mode; /* KOSM_PRIVATE_*: where a buffer bound to private
+                            memory has its bytes (kosm_resource.c) */
 
    /* queues and completions: under queue_lock */
    pthread_mutex_t queue_lock;
@@ -434,6 +472,7 @@ struct kosm_device {
    bool lost_said;
    bool v13; /* the helper takes protocol 1.3's records */
    bool v14; /* the helper takes protocol 1.4's records */
+   bool v16; /* and 1.6's heaps of kind KOSM_HEAP_RANGE */
    bool lost; /* ring writes go to scratch */
    uint32_t scratch[256];
 };
@@ -475,7 +514,8 @@ bool kosm_chunk_get(struct kosm_device *dev, struct kosm_chunk *chunk);
 void kosm_chunks_reclaim_locked(struct kosm_device *dev);
 
 /* kosm_resource.c */
-bool kosm_heap_ensure_private_buffer(struct kosm_heap *heap);
+bool kosm_buffer_private(struct kosm_buffer *b, struct kosm_hobj **named,
+                         uint64_t *offset, uint64_t *gpu);
 
 static inline uint64_t
 kosm_device_consumed(struct kosm_device *dev)

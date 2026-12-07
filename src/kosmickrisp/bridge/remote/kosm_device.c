@@ -833,12 +833,15 @@ mtl_device_create(void)
               (dev->k.page->version & 0xffff) >= 3;
    dev->v14 = (dev->k.page->version >> 16) == KOSM_VERSION_MAJOR &&
               (dev->k.page->version & 0xffff) >= 4;
+   dev->v16 = (dev->k.page->version >> 16) == KOSM_VERSION_MAJOR &&
+              (dev->k.page->version & 0xffff) >= 6;
    if (!kosm_first_caps)
       kosm_first_caps = dev->caps;
    pthread_mutex_init(&dev->ring_lock, NULL);
    pthread_mutex_init(&dev->id_lock, NULL);
    pthread_mutex_init(&dev->life_lock, NULL);
    pthread_mutex_init(&dev->mem_lock, NULL);
+   pthread_mutex_init(&dev->priv_lock, NULL);
    pthread_mutex_init(&dev->queue_lock, NULL);
    pthread_mutex_init(&dev->ds_lock, NULL);
    pthread_cond_init(&dev->queue_cond, NULL);
@@ -846,6 +849,15 @@ mtl_device_create(void)
    util_dynarray_init(&dev->free_value_ids, NULL);
    util_dynarray_init(&dev->free_ids, NULL);
    util_dynarray_init(&dev->arenas, NULL);
+   util_dynarray_init(&dev->pchunks, NULL);
+   /* pages where the helper has them (1.6), else one buffer a memory;
+    * KOSM_PRIVATE_BUFFERS=heap, own or pages says otherwise */
+   const char *pbufs = getenv("KOSM_PRIVATE_BUFFERS");
+   dev->private_mode = dev->v16 ? KOSM_PRIVATE_PAGES : KOSM_PRIVATE_HEAP;
+   if (pbufs && strcmp(pbufs, "heap") == 0)
+      dev->private_mode = KOSM_PRIVATE_HEAP;
+   else if (pbufs && strcmp(pbufs, "own") == 0)
+      dev->private_mode = KOSM_PRIVATE_OWN;
    util_dynarray_init(&dev->free_chunks, NULL);
    util_dynarray_init(&dev->returning_chunks, NULL);
    util_dynarray_init(&dev->returning_blobs, NULL);

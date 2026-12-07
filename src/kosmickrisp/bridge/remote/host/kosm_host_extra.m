@@ -124,7 +124,8 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
          if ([dev supportsTextureSampleCount:s])
             caps->sample_counts |= 1u << s;
       caps->features = KOSM_FEATURE_PRIVATE_TEXTURES | KOSM_FEATURE_METALLIB |
-                       KOSM_FEATURE_MSL | KOSM_FEATURE_SURFACE_RGBA8;
+                       KOSM_FEATURE_MSL | KOSM_FEATURE_SURFACE_RGBA8 |
+                       KOSM_FEATURE_SURFACE_TEXTURE_WIDTH;
       if (dev.supportsBCTextureCompression)
          caps->features |= KOSM_FEATURE_BC | KOSM_FEATURE_BC_3D;
       if (dev.supports32BitFloatFiltering)
@@ -192,6 +193,25 @@ kh_x_buffer_nocopy(void *device, void *ptr, uint64_t size, bool wc)
                                     length:size
                                    options:o
                                deallocator:nil];
+   }
+}
+
+void *
+kh_x_buffer_over(void *device, void *ptr, uint64_t size,
+                 void (*gone)(void *user), void *user)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTLResourceOptions o = MTLResourceStorageModeShared |
+                             MTLResourceHazardTrackingModeUntracked;
+      return [dev newBufferWithBytesNoCopy:ptr
+                                    length:size
+                                   options:o
+                               deallocator:^(void *p, NSUInteger length) {
+                                  (void)p;
+                                  (void)length;
+                                  gone(user);
+                               }];
    }
 }
 

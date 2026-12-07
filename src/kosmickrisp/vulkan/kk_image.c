@@ -62,6 +62,19 @@ format_is_32bit_float(enum pipe_format p_format)
 /* DRM_FORMAT_MOD_LINEAR, from drm_fourcc.h. */
 #define KK_DRM_FORMAT_MOD_LINEAR 0ull
 
+/* The handle types an image of a surface's form goes out as, so that it is
+ * a surface. On Kosmodrom an opaque fd is one too: memory there is a region
+ * or a surface, and only a surface has a file descriptor. An image made for
+ * an opaque fd that was not a surface had memory that could not go out
+ * (vkGetMemoryFdKHR said VK_ERROR_TOO_MANY_OBJECTS). */
+#if KK_REMOTE
+#define KK_SURFACE_HANDLE_TYPES                                                \
+   (VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |                           \
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+#else
+#define KK_SURFACE_HANDLE_TYPES VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+#endif
+
 /* The formats of a surface: BGRA8, read as it lies or as sRGB. The bytes are
  * the same, so whoever takes the surface in reads it as unorm whatever the
  * one who drew it called it. X11's swapchain offers both whatever the driver
@@ -416,6 +429,15 @@ kk_GetPhysicalDeviceImageFormatProperties2(
           (all_usage & ~(VkImageUsageFlags2KHR)KK_SURFACE_USAGE))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
+
+   /* A view of a compressed image in an uncompressed format is a second
+    * texture laid over the image's memory (kk_image_view.c). A guest's
+    * texture has its content on the host, each in memory of its own, so the
+    * two would not be one picture. */
+   if (vk_format_is_compressed(pImageFormatInfo->format) &&
+       (pImageFormatInfo->flags &
+        VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
 #endif
 
    /* Metal does not support depth/stencil textures that are not 2D (we make 1D
@@ -600,7 +622,13 @@ kk_GetPhysicalDeviceImageFormatProperties2(
                                  pImageFormatInfo->flags))
             return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
                              "a dma-buf is a surface: BGRA8 in 2D");
+#if KK_REMOTE
+         /* On Kosmodrom only a surface goes out (a region has no dma-buf),
+          * and an image is a surface only with memory of its own. */
+         ext_mem_props = &kk_surface_mem_props;
+#else
          ext_mem_props = &kk_dma_buf_mem_props;
+#endif
          break;
 #endif
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
@@ -783,7 +811,7 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
       image->vk.drm_format_mod = KK_DRM_FORMAT_MOD_LINEAR;
       image->scanout = true;
    } else if (surface_form && (image->vk.external_handle_types &
-                               VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
+                               KK_SURFACE_HANDLE_TYPES)) {
       image->scanout = true;
    }
 #endif
