@@ -8,7 +8,7 @@ shares with the Mac's helper process: command streams and a ring in guest RAM, p
 helper (`libkosm_host`, built from `bridge/remote/host/` and this tree's own `bridge/*.m`) replays
 them on Metal 4. Apple's ParavirtualizedGraphics stays for the desktop and the display only.
 
-Version 1.6 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
+Version 1.7 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
 kernel-ring records, and includes `kosm_records.h` (context-ring and stream records) outside kernel
 builds; this file holds the rules.
 A change to a final record layout is a major version step; a new record, or a planned record made
@@ -16,6 +16,20 @@ final, a minor one. The code prefix is `kosm`; the magic `KOSM_MAGIC` still spel
 protocol's working name.
 
 ## Version history
+
+**1.7** (additive; no layout change of an existing record): the display's flip over the kernel
+ring. A helper that can show a surface sets `KOSM_FEATURE_DISPLAY` (`caps.features` bit 8). To such
+a helper the guest kernel may send `K_SHOW` (0x34, kernel ring, `arg` 0): the mapper's mapping id of
+a surface, its width, height, pitch and format (BGRA8), and `seq`, which counts the guest's shows
+from 1. The helper puts that surface's picture where it puts the device's own frames and answers in
+the kernel block: `shown_seq` (line 2, after `kring_tail`; 0 until now) reaches `seq`, `show_refused`
+(the word after it) is one more if it showed nothing for the record, and vector 2 is raised either
+way. No register is read or written for a frame and the guest waits for nothing but that word. The
+device's display stays as it is: the boot screen, copied frames, the mode list, a change of size and
+the cursor still go through it, and a guest may go back to its swap command at any frame
+(section 7). A helper without the bit never gets the record (it would skip it as an op it does not
+know), and a guest kernel that does not know the bit never sends it; both then show through the
+device as before.
 
 **1.6** (additive; no layout change of an existing record): a heap of kind `KOSM_HEAP_RANGE`.
 `CREATE_HEAP` with `kind` 1 (the byte after `storage_mode`, 0 until now) makes no `MTLHeap` but a
@@ -262,7 +276,7 @@ with Metal's or Vulkan's values as the seam already uses them (`mtl_*` enums, `M
 key offset; it has no implicit padding (`-Wpadded` is silent on aarch64 and x86_64).
 
 **The context ring** (ops 0x01-0x2f) carries: object creation, `DESTROY`, `COMMIT`, queue-level
-signal and waits, CPU event sets. **The kernel ring** (0x30-0x3f) carries contexts and regions.
+signal and waits, CPU event sets. **The kernel ring** (0x30-0x3f) carries contexts and regions, and since 1.7 the display's flips (`K_SHOW`).
 **Streams** (0x40-0xbf) carry everything recorded into a command buffer.
 
 **Streams.** A Vulkan command buffer's `mtl_*` encoder calls append records to its own stream: a
@@ -604,6 +618,24 @@ value slot is written only after its object exists).
   order, so such a surface holds R, G, B, A: a dma-buf of `DRM_FORMAT_ABGR8888` to whoever maps it or
   takes it in (GBM's buffers for Chromium's canvases). The display takes a surface as BGRA8, so a
   swapchain image stays BGRA8.
+- **The flip (1.7, `KOSM_FEATURE_DISPLAY`).** Rendering lands in the surface without a copy, and
+  what was left on the device was the flip itself: a swap command on its first ring that waits for
+  the device, and the device's interrupt with its register reads. With the feature the guest kernel
+  writes `K_SHOW` for a frame whose buffer is a surface and rings the doorbell if the helper sleeps;
+  it waits for nothing. The helper checks the record (a mapping id the mapper knows, the size and
+  pitch the mapper's IOSurface has, BGRA8, the size of the picture it publishes now) and copies the
+  surface on the GPU into the frame it hands to whoever shows the guest's screen, exactly where the
+  device's own frames go. Then `shown_seq` reaches the record's `seq` and vector 2 is raised: the
+  guest's flip logic takes that as the device's "frame shown" word. A record that fails a check
+  shows nothing, counts in `show_refused` and is answered the same way; the guest then sends its
+  next frame through the device's swap command, which also tells the helper the picture's size
+  again. Of records that pile up only the newest is shown, and only the newest `seq` is answered.
+  Rules for the guest: `K_SHOW` only for a surface of the size the device's display last swapped
+  to (a change of size, and the first surface after a copied frame, go through the device, so the
+  mode and the helper's frames follow as before); when it stops using `K_SHOW` it swaps the
+  device's display to the surface on show, so the device's own picture is current again. The
+  helper never reads a `K_SHOW` surface after a later frame of either kind was shown. The cursor,
+  the mode list and copied frames (the console) are the device's as before.
 - **Fence helper to guest.** `mtl_device_get_last_fence` asks the kernel for a `sync_file` of
   (context, queue, last `commit_no`); the kernel signals it from its interrupt handler when
   `completed[queue]` reaches it. Mesa's WSI puts it on the dma-buf as today, so KMS and KWin wait for
@@ -695,7 +727,10 @@ Non-fatal: `refusals` (failed pipelines), the helper's log.
 - in the kernel block: `kring_tail` (checked to be between the kernel's tail and head, else
   `HELPER_GONE`); per context `completed[]`, `events_seq`, `values_seq`, `consumed` (compared with
   values a sleeper or a fence waits for), `free_done` (compared with `free_seq` before pages are
-  freed), `closed` (compared with `open_serial` before the block is freed), `state`;
+  freed), `closed` (compared with `open_serial` before the block is freed), `state`; since 1.7
+  `shown_seq` (compared for equality with the last `seq` it sent, which ends that flip) and
+  `show_refused` (compared with the count it last saw: a change sends the next frame through the
+  device);
 - event slots in the context block, compared only (for waits on events; a process can fool only its
   own waits there);
 - in the device page: `helper_state`, `helper_epoch`, `magic`, `version` (the processes read the
@@ -703,7 +738,8 @@ Non-fatal: `refusals` (failed pipelines), the helper's log.
 
 None of them is used as an index, a size, a pointer or a length to copy; `free_done` and `closed`
 only decide *when* the kernel frees what it allocated itself. The interrupt carries no data: the
-handler wakes the contexts with `ctx_wait` bits. A helper that stops answering costs sleepers their
+handler wakes the contexts with `ctx_wait` bits and looks at `shown_seq`. A helper that never
+answers a `K_SHOW` costs that flip its 100 ms limit, after which it ends without the word. A helper that stops answering costs sleepers their
 timeout and exported fences their 30 s, never the kernel; a helper that never answers a close or a
 free leaks those pages until it is gone (then they are freed).
 
@@ -724,7 +760,7 @@ contexts.
   comes later as its own part of the BAR if it is needed): page 0 the doorbell (ioeventfd, any
   write), page 1 control registers (handled by QEMU: `SETUP` forwarded to the helper with the kernel
   block's and device page's guest addresses, `STATUS` with the helper-gone bit). MSI grows from 2 to
-  4 vectors; vector 2 is Kosmodrom's. The doorbell eventfd's read end goes to the helper with its greeting
+  4 vectors; vector 2 is Kosmodrom's (since 1.7 it also says that `shown_seq` moved). The doorbell eventfd's read end goes to the helper with its greeting
   (SCM_RIGHTS).
 - **`CLOCK`:** a socket message from QEMU to the helper, sent after each `SETUP`, with the guest's
   vtimer offset; the helper keeps the device page's `counter_offset` from it.
