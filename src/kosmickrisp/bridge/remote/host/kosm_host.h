@@ -16,6 +16,15 @@
  *    host pointer;
  *  - a callback that raises MSI vector 2.
  *
+ *  - optionally (protocol 1.7) a callback that shows a mapper surface on the
+ *    display, where the helper's frames for the screen go.
+ *    Since protocol 1.9 the surface may be one the dylib keeps itself, over
+ *    pages the guest's kernel named, with no mapper: the callee then asks
+ *    for its texture with kosm_host_own_surface_texture().
+ *  - optionally (protocol 1.8) a callback for the rest of the display: whose
+ *    it is, the cursor, a surface given up; the mode list goes the other way
+ *    through kosm_host_modes().
+ *
  * The dylib then fills the device page (caps, magic last), runs one ring
  * thread (polls every context and the kernel ring, sleeps on the doorbell as
  * PROTOCOL.md section 5 says) and one encode thread per context queue, and
@@ -28,6 +37,7 @@
 #ifndef KOSM_HOST_H
 #define KOSM_HOST_H 1
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -70,6 +80,44 @@ typedef void (*kosm_host_irq_fn)(void *user);
  * Called from the dylib's ring thread at K_REGION_NEW of kind SURFACE. */
 typedef void *(*kosm_host_retain_surface_fn)(void *user, uint32_t mapping_id);
 
+/* K_SHOW (protocol 1.7): the display shows the mapper's surface under this
+ * mapping id from now on. The dylib has checked the record's own words (a
+ * mapping id, a size within 16384, a pitch that holds the width, BGRA8); what
+ * the mapper has under the id is the callee's to check, as it holds the
+ * mapper. Called on the ring thread, in the kernel ring's order; must not
+ * block for long. Every call is answered with kosm_host_shown(seq), at once
+ * or later, from any thread; of several calls not yet answered the callee may
+ * show the last only and answer its seq alone. */
+typedef void (*kosm_host_show_fn)(void *user, uint32_t mapping_id,
+                                 uint32_t width, uint32_t height,
+                                 uint32_t pitch, uint32_t format,
+                                 uint64_t seq);
+
+/* The rest of the display (protocol 1.8): what the guest's kernel says of it
+ * besides its frames, in the kernel ring's order, on the ring thread; must
+ * not block for long. The dylib has checked each record's own words. */
+#define KOSM_HOST_DISPLAY_TAKE 1u   /* K_DISPLAY: flags 1 the display is
+                                       Kosmodrom's from now on, 0 the device's
+                                       again (a guest that set up anew has
+                                       taken nothing: the caller's to know) */
+#define KOSM_HOST_DISPLAY_CURSOR 2u /* K_CURSOR: flags KOSM_CURSOR_*, x, y;
+                                       with a glyph also width, height, hot_x,
+                                       hot_y and glyph */
+#define KOSM_HOST_DISPLAY_UNSHOW 3u /* K_UNSHOW: mapping_id is given up */
+struct kosm_host_display_event {
+   uint32_t kind;               /* KOSM_HOST_DISPLAY_* */
+   uint32_t flags;
+   int32_t x, y;
+   uint32_t width, height;
+   uint32_t hot_x, hot_y;
+   uint32_t mapping_id;
+   uint32_t pad;
+   const void *glyph;           /* width * height * 4 bytes, BGRA, rows with no
+                                   gap: the dylib's copy, valid for the call */
+};
+typedef void (*kosm_host_display_fn)(void *user,
+                                    const struct kosm_host_display_event *event);
+
 /* A log line (no newline at its end), optional; NULL logs to stderr. */
 typedef void (*kosm_host_log_fn)(void *user, int level, const char *line);
 
@@ -106,7 +154,18 @@ struct kosm_host_config {
                                    NULL: its default, "": none */
    kosm_host_retain_surface_fn retain_surface; /* NULL: SURFACE regions are
                                    refused (ABI 2) */
+   /* From here on a caller may leave fields out: struct_size says how far
+    * its structure goes, and what lies past it counts as 0. */
+   kosm_host_show_fn show;      /* NULL: no display, the device page does not
+                                   offer KOSM_FEATURE_DISPLAY */
+   kosm_host_display_fn display; /* NULL (or no show): the device page does not
+                                   offer KOSM_FEATURE_DISPLAY_ALL. With it,
+                                   show takes a surface of any size. */
 };
+
+/* struct_size of a caller that knows nothing after retain_surface. */
+#define KOSM_HOST_CONFIG_SIZE_2 \
+   (offsetof(struct kosm_host_config, retain_surface) + sizeof(void *))
 
 struct kosm_host;
 
@@ -122,6 +181,37 @@ struct kosm_host *kosm_host_start(const struct kosm_host_config *config);
 /* Wakes the ring thread at once (as the doorbell would), e.g. after the
  * guest kernel resent SETUP. Safe from any thread. */
 void kosm_host_kick(struct kosm_host *host);
+
+/* The answer to a show callback: the surface's picture is on its way to the
+ * screen (shown != 0) or nothing was shown for the record (shown == 0).
+ * Writes the kernel block's shown_seq (it never goes back) and show_refused
+ * and raises vector 2. Any thread, but not after kosm_host_stop() began. A
+ * dylib without this symbol has no display: leave `show` NULL. */
+void kosm_host_shown(struct kosm_host *host, uint64_t seq, int shown);
+
+/* The display's mode list for a guest that took the display (protocol 1.8):
+ * written into the kernel block, vector 2 raised. A mode is width | height
+ * << 16 | hertz << 32, the first the window's size; at most KOSM_MODES_MOST
+ * are taken. One caller at a time, not after kosm_host_stop() began. A dylib
+ * without this symbol has no such display: leave `display` NULL. */
+void kosm_host_modes(struct kosm_host *host, const uint64_t *modes,
+                     uint32_t count);
+
+/* A texture over a surface of the helper's own keeping (protocol 1.9: the
+ * mapping id of a show callback has KOSM_SURFACE_OWN, bit 31), to read the
+ * surface's picture through: BGRA8, 2D, shader read, on the dylib's Metal
+ * device (the system's default device). An id<MTLTexture> retained for the
+ * caller (+1), or NULL if no such surface of that width, height and pitch is
+ * kept. Any thread, between kosm_host_start() and kosm_host_stop(). The
+ * texture holds the surface's pages: the guest's free of the surface is
+ * answered only after the caller released it and Metal is done with every
+ * command buffer that used it. A dylib without this symbol keeps no surfaces. */
+void *kosm_host_own_surface_texture(struct kosm_host *host, uint32_t mapping_id,
+                                    uint32_t width, uint32_t height,
+                                    uint32_t pitch);
+
+/* The dylib's id<MTLDevice>, not retained: valid until kosm_host_stop(). */
+void *kosm_host_metal_device(struct kosm_host *host);
 
 /* Stops the threads, lets running commits finish, releases every Metal
  * object, sets helper_state to KOSM_HELPER_GONE in the device page, calls

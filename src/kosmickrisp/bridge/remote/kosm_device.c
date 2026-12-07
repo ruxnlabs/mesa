@@ -1015,6 +1015,13 @@ mtl_device_pageless_allocated_size(mtl_device *dev)
                           __ATOMIC_RELAXED);
 }
 
+uint64_t
+mtl_device_paged_allocated_size(mtl_device *dev)
+{
+   return __atomic_load_n(&((struct kosm_device *)dev)->paged_bytes,
+                          __ATOMIC_RELAXED);
+}
+
 int
 mtl_device_get_drm_fd(mtl_device *dev)
 {

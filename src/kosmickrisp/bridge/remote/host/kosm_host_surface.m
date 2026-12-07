@@ -18,7 +18,9 @@
 #import <Metal/Metal.h>
 
 struct kosm_host_surface {
-   IOSurfaceRef iosurface;      /* +1, released at close */
+   IOSurfaceRef iosurface;      /* +1, released at close; NULL with a buffer */
+   void *buffer;                /* id<MTLBuffer> over the pages, the caller's:
+                                   a surface of the helper's own keeping */
    uint32_t mapping_id;
    uint32_t width, height, pitch;
    uint32_t format;             /* MTLPixelFormat */
@@ -146,6 +148,93 @@ kosm_host_surface_open(const struct kosm_k_region_new *rec,
    return surface;
 }
 
+/* The words of a region's record that say what its surface is, checked by
+ * themselves. */
+static bool
+record_fits(uint32_t mapping_id, uint32_t width, uint32_t height, uint32_t pitch,
+            uint32_t format, uint64_t size, char *why, size_t why_room)
+{
+   if (!mapping_id || !width || !height || width > 16384 || height > 16384) {
+      say(why, why_room, "surface %u: size %ux%u out of range", mapping_id, width, height);
+      return false;
+   }
+   if (!known_format(format)) {
+      say(why, why_room, "surface %u: format %u not known", mapping_id, format);
+      return false;
+   }
+   if (pitch < width * 4u || (uint64_t)pitch * height > size) {
+      say(why, why_room, "surface %u: pitch %u for %ux%u does not fit %llu bytes", mapping_id, pitch,
+          width, height, (unsigned long long)size);
+      return false;
+   }
+   return true;
+}
+
+struct kosm_host_surface *
+kosm_host_surface_open_over(const struct kosm_k_region_new *rec, void *buffer,
+                           char *why, size_t why_room)
+{
+   /* One copy of the record's fields; the caller's copy is not read again. */
+   const uint32_t kind = rec->kind, mapping_id = rec->mapping_id;
+   const uint32_t width = rec->width, height = rec->height;
+   const uint32_t pitch = rec->pitch, format = rec->format;
+   const uint64_t size = rec->size;
+
+   if (kind != KOSM_REGION_SURFACE || !(mapping_id & KOSM_SURFACE_OWN) || !buffer) {
+      say(why, why_room, "region kind %u, id %#x: not a surface of the helper's own", kind, mapping_id);
+      return NULL;
+   }
+   if (!record_fits(mapping_id, width, height, pitch, format, size, why, why_room))
+      return NULL;
+   if ((uint64_t)pitch * height > [(id<MTLBuffer>)buffer length]) {
+      say(why, why_room, "surface %#x: %u rows of %u bytes do not fit its buffer", mapping_id, height,
+          pitch);
+      return NULL;
+   }
+   struct kosm_host_surface *surface = calloc(1, sizeof(*surface));
+   if (!surface) {
+      say(why, why_room, "out of memory");
+      return NULL;
+   }
+   surface->buffer = buffer;
+   surface->mapping_id = mapping_id;
+   surface->width = width;
+   surface->height = height;
+   surface->pitch = pitch;
+   surface->format = format;
+   atomic_fetch_add_explicit(&open_surfaces, 1, memory_order_relaxed);
+   return surface;
+}
+
+void *
+kosm_host_surface_read_texture(void *buffer, uint32_t format, uint32_t width,
+                              uint32_t height, uint32_t pitch)
+{
+   id<MTLTexture> texture = nil;
+   if (!buffer || !known_format(format) || !width || !height || pitch < width * 4u ||
+       (uint64_t)pitch * height > [(id<MTLBuffer>)buffer length])
+      return NULL;
+   @autoreleasepool {
+      @try {
+         MTLTextureDescriptor *d =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)format
+                                                               width:width
+                                                              height:height
+                                                           mipmapped:NO];
+         d.usage = MTLTextureUsageShaderRead;
+         d.storageMode = MTLStorageModeShared;
+         texture = [(id<MTLBuffer>)buffer newTextureWithDescriptor:d offset:0 bytesPerRow:pitch];
+      } @catch (id thrown) {
+         texture = nil;
+      }
+   }
+#if __has_feature(objc_arc)
+   return (__bridge_retained void *)texture;
+#else
+   return (void *)texture;
+#endif
+}
+
 mtl_texture *
 kosm_host_surface_texture(struct kosm_host_surface *surface, mtl_device *device,
                          const struct kosm_create_texture *rec,
@@ -195,11 +284,27 @@ kosm_host_surface_texture(struct kosm_host_surface *surface, mtl_device *device,
                           MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)) |
                 MTLTextureUsageRenderTarget;
       d.storageMode = MTLStorageModeShared;
-      texture = [(__bridge id<MTLDevice>)device newTextureWithDescriptor:d iosurface:surface->iosurface plane:0];
+      if (surface->buffer) {
+         /* A surface of the helper's own: a linear texture over its pages.
+          * Texel (x, y) is at y x pitch + x x 4, as over an IOSurface, and a
+          * texture narrower than the surface keeps the surface's pitch. */
+         @try {
+            texture = [(__bridge id<MTLBuffer>)surface->buffer newTextureWithDescriptor:d
+                                                                                   offset:0
+                                                                              bytesPerRow:surface->pitch];
+         } @catch (id thrown) {
+            texture = nil;
+         }
+      } else {
+         texture = [(__bridge id<MTLDevice>)device newTextureWithDescriptor:d iosurface:surface->iosurface plane:0];
+      }
    }
    if (!texture) {
-      say(why, why_room, "surface %u: Metal made no texture over IOSurface %u", surface->mapping_id,
-          IOSurfaceGetID(surface->iosurface));
+      if (surface->buffer)
+         say(why, why_room, "surface %#x: Metal made no texture over its pages", surface->mapping_id);
+      else
+         say(why, why_room, "surface %u: Metal made no texture over IOSurface %u", surface->mapping_id,
+             IOSurfaceGetID(surface->iosurface));
       return NULL;
    }
    atomic_fetch_add_explicit(&surface->textures, 1, memory_order_relaxed);
@@ -215,7 +320,8 @@ kosm_host_surface_close(struct kosm_host_surface *surface)
 {
    if (!surface)
       return;
-   CFRelease(surface->iosurface);
+   if (surface->iosurface)
+      CFRelease(surface->iosurface);
    free(surface);
    atomic_fetch_sub_explicit(&open_surfaces, 1, memory_order_relaxed);
 }
@@ -228,7 +334,7 @@ kosm_host_surface_get_info(const struct kosm_host_surface *surface,
    if (!surface)
       return;
    out->mapping_id = surface->mapping_id;
-   out->iosurface_id = IOSurfaceGetID(surface->iosurface);
+   out->iosurface_id = surface->iosurface ? IOSurfaceGetID(surface->iosurface) : 0;
    out->width = surface->width;
    out->height = surface->height;
    out->pitch = surface->pitch;

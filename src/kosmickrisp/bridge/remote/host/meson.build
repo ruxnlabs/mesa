@@ -17,6 +17,7 @@
 kosm_host_files = files(
   'kosm_host_decode.c',
   'kosm_host_extra.m',
+  'kosm_host_own.c',
   'kosm_host_pieces.c',
   'kosm_host_ring.c',
   'kosm_host_surface.m',

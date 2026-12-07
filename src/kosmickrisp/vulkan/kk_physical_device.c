@@ -9,6 +9,7 @@
 
 #if KK_AIR
 #include "kk_air.h"
+#include "kk_bo.h"
 #endif
 #include "kk_debug.h"
 #include "kk_entrypoints.h"
@@ -40,9 +41,10 @@
 #include <xf86drm.h>
 #endif
 
-/* The bridge for the Linux guest (bridge/pvg): every byte of a buffer
- * object is a page of the guest's own memory, see kk_guest_heap. */
-#if KK_PVG && !KK_REMOTE && !defined(_WIN32)
+/* The bridges for the Linux guest (bridge/pvg, and Kosmodrom's
+ * bridge/remote): every byte of memory with pages is a page of the guest's
+ * own memory, see kk_guest_heap. */
+#if KK_PVG && !defined(_WIN32)
 #define KK_GUEST_HEAP 1
 #else
 #define KK_GUEST_HEAP 0
@@ -1130,7 +1132,16 @@ kk_physical_device_free_disk_cache(struct kk_physical_device *pdev)
  *
  * KK_PVG_HEAP_MB=N says the heap's size by hand, in MiB, and the budget is
  * then Mesa's own under it (nine tenths of what is free); KK_PVG_HEAP_MB=0
- * is the whole task, as it was before there was a rule. */
+ * is the whole task, as it was before there was a rule.
+ *
+ * Kosmodrom's bridge has the same rule since a game filled a guest there
+ * too. Its memory with pages is regions, pages of the guest's memory that
+ * the kernel driver holds as long as the region lives, and its task is the
+ * Mac's working set, of which the guest itself is a part: told as the heap,
+ * it was more than the guest has (11.84 GiB to a guest of 10). What this
+ * process holds of the heap is there the bytes of its own regions' heaps
+ * (mtl_device_paged_allocated_size): the bridge's figure of what is
+ * allocated is the Mac's, of every process together. */
 #define KK_GUEST_HEAP_SHARE   4
 #define KK_GUEST_HEAP_LEAST_B (256ull << 20)
 #define KK_GUEST_BUDGET_SHARE 2
@@ -1189,6 +1200,11 @@ kk_get_sysmem_heap_used(struct kk_physical_device *pdev)
     * We can trivially report estimated heap usage using Metal's reported
     * allocated size
     */
+#if KK_GUEST_HEAP && KK_REMOTE
+   /* Kosmodrom: the figure below is the Mac's, of all processes and with
+    * their private memory in it. This process's own, see kk_guest_heap. */
+   return mtl_device_paged_allocated_size(pdev->mtl_dev_handle);
+#endif
    uint64_t used = mtl_device_current_allocated_size(pdev->mtl_dev_handle);
 #if KK_PVG
    if (mtl_device_has_pageless_heaps(pdev->mtl_dev_handle)) {
@@ -1249,9 +1265,25 @@ kk_get_sysmem_heap_budget(struct kk_physical_device *pdev)
  * size, a part of the Mac's. So this heap is told as large as the heap of
  * guest pages (kk_get_sysmem_heap_size): a program that keeps to what it is told then has no more textures on the
  * host than it could have before there was such memory, and the Mac no more
- * to carry. KK_PVG_TEXTURE_HEAP_MB=N says it by hand, in MiB. The budget is
- * what is left of it: nothing of the guest's memory goes into it. Where
+ * to carry. KK_PVG_TEXTURE_HEAP_MB=N says it by hand, in MiB. Where
  * memory of it is refused is in kk_alloc_bo_pageless.
+ *
+ * With Kosmodrom a guest does know one thing more of the Mac: the task is
+ * the Mac's working set, what Metal says that Mac should hold. This heap's
+ * memory is the Mac's alone, textures and buffers the helper places, and
+ * the guest's own memory lies in the same Mac. So the heap is told as what
+ * the working set has beyond the guest's whole memory, and never less than
+ * the heap of guest pages, which is what the PVG bridge tells: 2.4 GiB to a
+ * guest of 10 GiB on a Mac whose working set is 11.84 GiB, 4.1 GiB to one
+ * of 8. Before, it was told as the working set itself, 11.84 GiB to either,
+ * and a game laid its textures out for that. KK_PVG_HEAP_MB=0 tells both
+ * heaps as the working set again.
+ *
+ * The budget is the heap, as long as the Mac has room for it: no more than
+ * what this process holds and what kk_alloc_bo_pageless would still give.
+ * A budget is the whole a process may hold, what it holds already included
+ * (VK_EXT_memory_budget); it was told as what is left, so it fell as a
+ * program filled the heap and met the usage at half of it.
  */
 static uint64_t
 kk_get_texture_heap_size(struct kk_physical_device *pdev)
@@ -1266,8 +1298,14 @@ kk_get_texture_heap_size(struct kk_physical_device *pdev)
       pdev->texture_heap_B =
          mib ? MIN2(mib << 20, task_B) : MIN2(task_B, win_cap);
 #else
-      pdev->texture_heap_B =
-         mib ? MIN2(mib << 20, task_B) : kk_get_sysmem_heap_size(pdev);
+      uint64_t heap_B = kk_get_sysmem_heap_size(pdev);
+#if KK_REMOTE
+      uint64_t total_B;
+      if (pdev->guest_heap_by_rule && os_get_total_physical_memory(&total_B) &&
+          total_B < task_B)
+         heap_B = MAX2(heap_B, ROUND_DOWN_TO(task_B - total_B, 1 << 20));
+#endif
+      pdev->texture_heap_B = mib ? MIN2(mib << 20, task_B) : heap_B;
 #endif
    }
    return pdev->texture_heap_B;
@@ -1284,8 +1322,13 @@ kk_get_texture_heap_budget(struct kk_physical_device *pdev)
 {
    const uint64_t size = kk_get_texture_heap_size(pdev);
    const uint64_t used = kk_get_texture_heap_used(pdev);
+   const uint64_t limit =
+      (mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle) /
+       100) * 95;
+   const uint64_t held = kk_device_memory_held(pdev->mtl_dev_handle);
+   const uint64_t room = held < limit ? limit - held : 0;
    /* A budget is never zero. */
-   return used < size ? MAX2(size - used, 1ull << 20) : 1ull << 20;
+   return MAX2(MIN2(size, used + room), 1ull << 20);
 }
 #endif
 

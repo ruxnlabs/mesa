@@ -439,6 +439,7 @@ struct kosm_device {
    uint64_t blob_used, blob_pos;
    struct util_dynarray returning_blobs;  /* struct kosm_returning */
    uint64_t private_bytes;
+   uint64_t paged_bytes; /* heaps in regions: pages of the guest's memory */
    uint32_t next_event_slot;
    struct util_dynarray free_event_slots; /* struct kosm_free_event_slot,
                                              under id_lock */

@@ -117,6 +117,38 @@ kk_alloc_bo_alone(struct kk_device *dev, struct vk_object_base *log_obj,
 #endif
 
 #if KK_PVG
+/*
+ * What the device holds, for the refusal in kk_alloc_bo_pageless and for
+ * the budget told of such memory (kk_physical_device.c).
+ *
+ * With the PVG bridge mtl_device_current_allocated_size is this process's
+ * memory with pages and nothing else, so memory without pages comes on top.
+ *
+ * With Kosmodrom it is Metal's currentAllocatedSize of the helper's device:
+ * every process of the guest together, and in it the private textures and
+ * buffers the helper placed for memory without pages (PROTOCOL.md 6,
+ * "Budget"). Adding this process's memory without pages to it counted what
+ * was placed a second time, and a game was refused at about a third of the
+ * task: 7.66 GiB held by the Mac, 3.94 GiB of them the game's own, were
+ * taken for 11.6 GiB of 11.25. The Mac's figure lacks only what a process
+ * has asked for and not yet filled, which no number of the guest's tells
+ * apart from what is filled. So the larger of the two: the Mac's figure
+ * once memory is filled, this process's own while it is not. Many processes
+ * with much memory asked for and nothing in it are counted too low until
+ * they fill it; the next allocation then meets the Mac's figure.
+ */
+uint64_t
+kk_device_memory_held(mtl_device *dev)
+{
+   const uint64_t allocated = mtl_device_current_allocated_size(dev);
+   const uint64_t pageless = mtl_device_pageless_allocated_size(dev);
+#if KK_REMOTE
+   return MAX2(allocated, pageless);
+#else
+   return allocated + pageless;
+#endif
+}
+
 VkResult
 kk_alloc_bo_pageless(struct kk_device *dev, struct vk_object_base *log_obj,
                      uint64_t size_B, struct kk_bo **bo_out)
@@ -125,11 +157,11 @@ kk_alloc_bo_pageless(struct kk_device *dev, struct vk_object_base *log_obj,
     * no longer ends what a program can put on the host, and the heap's size
     * is only told. What the device could hold before there was such memory
     * was the task, with pages or not, and that stays the most: 95 % of it,
-    * as KK_WORKAROUND_20 has it for memory with pages. */
+    * as KK_WORKAROUND_20 has it for memory with pages. What is held is
+    * counted in kk_device_memory_held. */
    const uint64_t task =
       mtl_device_recommended_max_working_set_size(dev->mtl_handle);
-   const uint64_t used = mtl_device_current_allocated_size(dev->mtl_handle) +
-                         mtl_device_pageless_allocated_size(dev->mtl_handle);
+   const uint64_t used = kk_device_memory_held(dev->mtl_handle);
    const uint64_t limit = (task / 100) * 95;
    if (used > limit || size_B > limit - used)
       return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
