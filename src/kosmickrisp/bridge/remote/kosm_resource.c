@@ -34,6 +34,8 @@ heap_destroy(struct kosm_object *object)
    if (!heap->region) {
       if (heap->priv_buf.id)
          kosm_hobj_release(dev, &heap->priv_buf);
+      if (heap->range.id)
+         kosm_hobj_release(dev, &heap->range);
       __atomic_sub_fetch(&dev->private_bytes, heap->size, __ATOMIC_RELAXED);
       return;
    }
@@ -327,10 +329,193 @@ mtl_resource_set_label(mtl_resource *resource, const char *label)
 
 /* --- buffers ------------------------------------------------------------- */
 
+/* Buffers bound to private memory. A heap of private memory is a size
+ * alone; the textures in it are the helper's. A buffer bound to it needs
+ * bytes and a GPU address, which the helper gives without guest pages
+ * (CREATE_BUFFER), in one of three ways (dev->private_mode):
+ *
+ * KOSM_PRIVATE_HEAP, the default before 1.6: one private buffer as large as
+ * the whole heap, made at the heap's first buffer. It costs the Mac the
+ * heap's size once any byte of it is written (Metal backs a private buffer
+ * whole), next to the heap's textures, which lie elsewhere: a game that
+ * makes its pools of this memory, for textures and buffers alike, then
+ * weighs twice.
+ *
+ * KOSM_PRIVATE_PAGES, the default from 1.6: the heap is a range of the
+ * helper's addresses with nothing behind it (a heap of kind
+ * KOSM_HEAP_RANGE), and each bound buffer a helper buffer over the pages it
+ * covers. A buffer costs its own pages, and all that Vulkan promises of a
+ * memory holds as with one buffer a heap: the bytes are the memory's.
+ *
+ * KOSM_PRIVATE_OWN (KOSM_PRIVATE_BUFFERS=own): each bound buffer gets bytes
+ * of its own size apart from the memory, one up to KOSM_PCHUNK_SMALL a
+ * range of a chunk of KOSM_PCHUNK_BYTES that such buffers share, a larger
+ * one a helper buffer to itself. As light as pages and on a 1.4 helper,
+ * but it breaks aliasing: two buffers bound over the same range of such
+ * memory do not share their bytes, which Vulkan promises
+ * (dEQP-VK.memory.binding.aliasing.suballocated.buffer_* and its
+ * maintenance6 twins fail with it). */
+#define KOSM_PCHUNK_BYTES (4ull * 1024 * 1024)
+#define KOSM_PCHUNK_SMALL (KOSM_PCHUNK_BYTES / 4)
+#define KOSM_PCHUNK_BASE  (1ull << 32) /* vma offsets: 0 means none */
+#define KOSM_PBUF_ALIGN   256u
+
+/* A helper buffer of size bytes; waits for its address. With range 0 it is
+ * one of private storage, else one over the pages from offset on of that
+ * heap of kind KOSM_HEAP_RANGE. priv_lock held. */
+static bool
+private_buffer_new(struct kosm_device *dev, uint32_t range, uint64_t offset,
+                   uint64_t size, struct kosm_hobj *out, uint64_t *gpu_out)
+{
+   uint32_t id = kosm_new_id(dev, true);
+   if (!id)
+      return false;
+   uint32_t serial = kosm_next_serial(dev);
+   struct kosm_create_buffer r = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_BUFFER,
+                      KOSM_WORDS(struct kosm_create_buffer), 0),
+      .id = id,
+      .serial = serial,
+      .heap_id = range,
+      .offset = kosm_u64_make(offset),
+      .size = kosm_u64_make(size),
+      .options = range ? 0 : 0x20u,
+   };
+   kosm_ring_write(dev, &r, sizeof(r), true);
+   uint64_t gpu = kosm_value_wait(dev, id, serial);
+   if (!gpu) {
+      struct kosm_hobj tmp = {.id = id};
+      kosm_hobj_release(dev, &tmp);
+      return false;
+   }
+   out->id = id;
+   *gpu_out = gpu;
+   return true;
+}
+
+static struct kosm_pchunk *
+pchunk_new(struct kosm_device *dev, uint64_t size, bool shared)
+{
+   struct kosm_pchunk *c = calloc(1, sizeof(*c));
+   if (!c)
+      return NULL;
+   if (!private_buffer_new(dev, 0, 0, size, &c->buf, &c->gpu)) {
+      free(c);
+      return NULL;
+   }
+   c->size = size;
+   c->shared = shared;
+   if (shared)
+      util_vma_heap_init(&c->vma, KOSM_PCHUNK_BASE, size);
+   return c;
+}
+
+/* KOSM_PRIVATE_PAGES: the buffer's bytes are the memory's own, at the
+ * buffer's offset in it. The memory is a range of the helper's addresses
+ * (a heap of kind KOSM_HEAP_RANGE, made at the memory's first such buffer)
+ * with nothing behind it; the buffer is a helper buffer over the pages it
+ * covers. So buffers bound over the same bytes of a memory share them,
+ * whichever is bound first and however they overlap, bytes stay when a
+ * buffer goes, and the Mac holds only pages a buffer lay over. priv_lock
+ * held. */
+static bool
+buffer_place_pages(struct kosm_device *dev, struct kosm_buffer *b)
+{
+   struct kosm_heap *heap = b->heap;
+   if (!heap->range.id) {
+      uint32_t id = kosm_new_id(dev, false);
+      if (!id)
+         return false;
+      struct kosm_create_heap r = {
+         .hdr = KOSM_HDR(KOSM_OP_CREATE_HEAP,
+                         KOSM_WORDS(struct kosm_create_heap), 0),
+         .id = id,
+         .size = kosm_u64_make(align64(heap->size, KOSM_HOST_PAGE)),
+         .kind = KOSM_HEAP_RANGE,
+      };
+      kosm_ring_write(dev, &r, sizeof(r), true);
+      heap->range.id = id;
+   }
+   const uint64_t lo = b->offset & ~(uint64_t)(KOSM_HOST_PAGE - 1);
+   const uint64_t hi = align64(b->offset + MAX2(b->length, 1), KOSM_HOST_PAGE);
+   struct kosm_pchunk *chunk = calloc(1, sizeof(*chunk));
+   if (!chunk)
+      return false;
+   if (!private_buffer_new(dev, heap->range.id, lo, hi - lo, &chunk->buf,
+                           &chunk->gpu)) {
+      free(chunk);
+      return false;
+   }
+   chunk->size = chunk->used = b->priv_size = hi - lo;
+   b->priv_offset = b->offset - lo;
+   STORE_REL(&b->priv, chunk);
+   return true;
+}
+
+/* priv_lock held. */
+static bool
+buffer_place(struct kosm_device *dev, struct kosm_buffer *b)
+{
+   const uint64_t size = align64(MAX2(b->length, 1), KOSM_PBUF_ALIGN);
+   struct kosm_pchunk *chunk = NULL;
+   uint64_t at = 0;
+   if (size > KOSM_PCHUNK_SMALL) {
+      chunk = pchunk_new(dev, align64(size, KOSM_HOST_PAGE), false);
+      if (!chunk)
+         return false;
+   } else {
+      util_dynarray_foreach(&dev->pchunks, struct kosm_pchunk *, c) {
+         at = util_vma_heap_alloc(&(*c)->vma, size, KOSM_PBUF_ALIGN);
+         if (at) {
+            chunk = *c;
+            break;
+         }
+      }
+      if (!chunk) {
+         chunk = pchunk_new(dev, KOSM_PCHUNK_BYTES, true);
+         if (!chunk)
+            return false;
+         at = util_vma_heap_alloc(&chunk->vma, size, KOSM_PBUF_ALIGN);
+         util_dynarray_append(&dev->pchunks, chunk);
+      }
+      at -= KOSM_PCHUNK_BASE;
+   }
+   chunk->used += size;
+   b->priv_offset = at;
+   b->priv_size = size;
+   STORE_REL(&b->priv, chunk);
+   return true;
+}
+
 static void
 buffer_destroy(struct kosm_object *object)
 {
-   mtl_release(((struct kosm_buffer *)object)->heap);
+   struct kosm_buffer *b = (struct kosm_buffer *)object;
+   struct kosm_pchunk *chunk = b->priv;
+   if (chunk) {
+      struct kosm_device *dev = b->heap->dev;
+      pthread_mutex_lock(&dev->priv_lock);
+      chunk->used -= b->priv_size;
+      if (chunk->shared)
+         util_vma_heap_free(&chunk->vma, KOSM_PCHUNK_BASE + b->priv_offset,
+                            b->priv_size);
+      /* an empty chunk goes, but for one that is kept for the next buffer */
+      const bool gone =
+         chunk->used == 0 &&
+         (!chunk->shared ||
+          util_dynarray_num_elements(&dev->pchunks, struct kosm_pchunk *) > 1);
+      if (gone && chunk->shared) {
+         util_dynarray_delete_unordered(&dev->pchunks, struct kosm_pchunk *,
+                                        chunk);
+         util_vma_heap_finish(&chunk->vma);
+      }
+      pthread_mutex_unlock(&dev->priv_lock);
+      if (gone) {
+         kosm_hobj_release(dev, &chunk->buf);
+         free(chunk);
+      }
+   }
+   mtl_release(b->heap);
 }
 
 mtl_buffer *
@@ -364,46 +549,67 @@ mtl_buffer_get_length(mtl_buffer *buffer)
    return ((struct kosm_buffer *)buffer)->length;
 }
 
-bool
-kosm_heap_ensure_private_buffer(struct kosm_heap *heap)
+/* One buffer as large as the heap, for all that is bound to it (the
+ * default). */
+static bool
+heap_ensure_private_buffer(struct kosm_heap *heap)
 {
    if (LOAD_ACQ(&heap->priv_gpu))
       return true;
    struct kosm_device *dev = heap->dev;
+   pthread_mutex_lock(&dev->priv_lock);
+   if (!LOAD_ACQ(&heap->priv_gpu)) {
+      uint64_t gpu = 0;
+      if (!private_buffer_new(dev, 0, 0, heap->size, &heap->priv_buf, &gpu)) {
+         pthread_mutex_unlock(&dev->priv_lock);
+         return false;
+      }
+      STORE_REL(&heap->priv_gpu, gpu);
+   }
+   pthread_mutex_unlock(&dev->priv_lock);
+   return true;
+}
+
+/* Where a buffer bound to private memory has its bytes: the helper's
+ * buffer to name in records, the offset in it and the GPU address. Made at
+ * the first call. False where the helper has no such buffers (before 1.4). */
+bool
+kosm_buffer_private(struct kosm_buffer *b, struct kosm_hobj **named,
+                    uint64_t *offset, uint64_t *gpu)
+{
+   struct kosm_heap *heap = b->heap;
+   struct kosm_device *dev = heap->dev;
    if (!dev->v14)
       return false;
-   pthread_mutex_lock(&dev->mem_lock);
-   if (LOAD_ACQ(&heap->priv_gpu)) {
-      pthread_mutex_unlock(&dev->mem_lock);
+   if (dev->private_mode == KOSM_PRIVATE_HEAP) {
+      if (!heap_ensure_private_buffer(heap))
+         return false;
+      if (named)
+         *named = &heap->priv_buf;
+      if (offset)
+         *offset = b->offset;
+      if (gpu)
+         *gpu = heap->priv_gpu + b->offset;
       return true;
    }
-   uint32_t id = kosm_new_id(dev, true);
-   if (!id) {
-      pthread_mutex_unlock(&dev->mem_lock);
-      return false;
+   struct kosm_pchunk *chunk = LOAD_ACQ(&b->priv);
+   if (!chunk) {
+      pthread_mutex_lock(&dev->priv_lock);
+      if (!b->priv && !(dev->private_mode == KOSM_PRIVATE_PAGES
+                           ? buffer_place_pages(dev, b)
+                           : buffer_place(dev, b))) {
+         pthread_mutex_unlock(&dev->priv_lock);
+         return false;
+      }
+      chunk = b->priv;
+      pthread_mutex_unlock(&dev->priv_lock);
    }
-   uint32_t serial = kosm_next_serial(dev);
-   struct kosm_create_buffer r = {
-      .hdr = KOSM_HDR(KOSM_OP_CREATE_BUFFER,
-                      KOSM_WORDS(struct kosm_create_buffer), 0),
-      .id = id,
-      .serial = serial,
-      .heap_id = 0,
-      .offset = kosm_u64_make(0),
-      .size = kosm_u64_make(heap->size),
-      .options = 0x20u,
-   };
-   kosm_ring_write(dev, &r, sizeof(r), true);
-   uint64_t gpu = kosm_value_wait(dev, id, serial);
-   if (!gpu) {
-      struct kosm_hobj tmp = {.id = id};
-      kosm_hobj_release(dev, &tmp);
-      pthread_mutex_unlock(&dev->mem_lock);
-      return false;
-   }
-   heap->priv_buf.id = id;
-   STORE_REL(&heap->priv_gpu, gpu);
-   pthread_mutex_unlock(&dev->mem_lock);
+   if (named)
+      *named = &chunk->buf;
+   if (offset)
+      *offset = b->priv_offset;
+   if (gpu)
+      *gpu = chunk->gpu + b->priv_offset;
    return true;
 }
 
@@ -412,9 +618,8 @@ mtl_buffer_get_gpu_address(mtl_buffer *buffer)
 {
    struct kosm_buffer *b = buffer;
    if (!b->heap->region) {
-      if (!kosm_heap_ensure_private_buffer(b->heap))
-         return 0;
-      return b->heap->priv_gpu + b->offset;
+      uint64_t gpu;
+      return kosm_buffer_private(b, NULL, NULL, &gpu) ? gpu : 0;
    }
    uint64_t base = kosm_region_gpu(b->heap->dev, b->heap->region);
    return base ? base + b->offset : 0;
@@ -496,18 +701,33 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
 {
    struct kosm_buffer *b = buffer;
    if (!b->heap->region) {
-      if (!kosm_heap_ensure_private_buffer(b->heap)) {
+      struct kosm_hobj *named;
+      uint64_t at;
+      if (!kosm_buffer_private(b, &named, &at, NULL)) {
          kosm_unsupported("a linear texture over private memory");
          return NULL;
       }
-      struct kosm_ref ref = {KOSM_REF_BUFFER_BIT | b->heap->priv_buf.id,
-                             (uint32_t)(b->offset + offset)};
+      struct kosm_ref ref = {KOSM_REF_BUFFER_BIT | named->id,
+                             (uint32_t)(at + offset)};
       return texture_new(b->heap->dev, &b->base, NULL, layout, ref,
                          KOSM_TEXTURE_LINEAR, layout->linear_stride_B);
    }
    struct kosm_ref ref = {b->heap->region->id, (uint32_t)(b->offset + offset)};
    return texture_new(b->heap->dev, &b->base, b->heap, layout, ref,
                       KOSM_TEXTURE_LINEAR, layout->linear_stride_B);
+}
+
+/* Whether a surface's texture is made as wide as its image
+ * (KOSM_FEATURE_SURFACE_TEXTURE_WIDTH). Not on Windows, where it is not
+ * tried: there the texture stays the whole surface. */
+static bool
+kosm_surface_texture_as_wide_as_image(const struct kosm_device *dev)
+{
+#ifdef _WIN32
+   return false;
+#else
+   return dev->caps->features & KOSM_FEATURE_SURFACE_TEXTURE_WIDTH;
+#endif
 }
 
 mtl_texture *
@@ -524,10 +744,20 @@ mtl_new_texture_with_descriptor(mtl_heap *heap_handle,
    }
    struct kosm_ref ref = {heap->region->id, (uint32_t)(heap->offset + offset)};
    if (heap->is_surface) {
-      /* The surface's own texture covers the full IOSurface (PROTOCOL.md 7),
-       * even when DXGI/WM widened pitch so surface->width > image width. */
+      /* The surface's own texture, at the surface's first texel
+       * (PROTOCOL.md 7). A surface can be wider than the image in it: the
+       * kernel rounds its rows to 16 bytes, DXGI/WM widen the pitch. Where
+       * the helper says that it takes a texture narrower than its surface,
+       * the texture is as wide as the image: a shader's coordinates count in
+       * the texture's width, and over the whole of a wider surface a sample
+       * of the image reads up to three pixels right of its place. A window
+       * system that copies by sampling moves the picture left with every
+       * copy. Elsewhere the texture covers the full IOSurface, as a helper
+       * without the bit may take no other. */
       struct kk_image_layout surf_layout = *layout;
-      surf_layout.width_px = heap->surface.width;
+      if (!kosm_surface_texture_as_wide_as_image(dev) ||
+          layout->width_px > heap->surface.width)
+         surf_layout.width_px = heap->surface.width;
       surf_layout.height_px = heap->surface.height;
       ref.offset = 0;
       return texture_new(dev, &heap->base, heap, &surf_layout, ref, 0, 0);

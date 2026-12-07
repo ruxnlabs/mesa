@@ -167,7 +167,11 @@ kosm_host_surface_texture(struct kosm_host_surface *surface, mtl_device *device,
     * surface's rows to 16 bytes (a 1x1 image lies in a 4x1 surface), and
     * Metal takes a texture of fewer texels over an IOSurface (probed on the
     * M5, also under MTL_DEBUG_LAYER); texel (x, y) is at y x the IOSurface's
-    * pitch + x x 4 either way, as the guest's image layout says. */
+    * pitch + x x 4 either way, as the guest's image layout says. The caps
+    * say so (KOSM_FEATURE_SURFACE_TEXTURE_WIDTH), and a guest that reads the
+    * bit makes the texture as wide as its image: a sample counts in the
+    * texture's width, so over the whole of a wider surface it reads the
+    * image up to three pixels right of its place. */
    if (offset || !width || !height || width > surface->width || height > surface->height ||
        depth > 1 || layers > 1 ||
        samples > 1 || levels > 1 || type != MTLTextureType2D || (flags & KOSM_TEXTURE_LINEAR) ||
