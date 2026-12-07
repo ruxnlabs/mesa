@@ -18,6 +18,9 @@
  *
  *  - optionally (protocol 1.7) a callback that shows a mapper surface on the
  *    display, where the helper's frames for the screen go.
+ *    Since protocol 1.9 the surface may be one the dylib keeps itself, over
+ *    pages the guest's kernel named, with no mapper: the callee then asks
+ *    for its texture with kosm_host_own_surface_texture().
  *  - optionally (protocol 1.8) a callback for the rest of the display: whose
  *    it is, the cursor, a surface given up; the mode list goes the other way
  *    through kosm_host_modes().
@@ -193,6 +196,22 @@ void kosm_host_shown(struct kosm_host *host, uint64_t seq, int shown);
  * without this symbol has no such display: leave `display` NULL. */
 void kosm_host_modes(struct kosm_host *host, const uint64_t *modes,
                      uint32_t count);
+
+/* A texture over a surface of the helper's own keeping (protocol 1.9: the
+ * mapping id of a show callback has KOSM_SURFACE_OWN, bit 31), to read the
+ * surface's picture through: BGRA8, 2D, shader read, on the dylib's Metal
+ * device (the system's default device). An id<MTLTexture> retained for the
+ * caller (+1), or NULL if no such surface of that width, height and pitch is
+ * kept. Any thread, between kosm_host_start() and kosm_host_stop(). The
+ * texture holds the surface's pages: the guest's free of the surface is
+ * answered only after the caller released it and Metal is done with every
+ * command buffer that used it. A dylib without this symbol keeps no surfaces. */
+void *kosm_host_own_surface_texture(struct kosm_host *host, uint32_t mapping_id,
+                                    uint32_t width, uint32_t height,
+                                    uint32_t pitch);
+
+/* The dylib's id<MTLDevice>, not retained: valid until kosm_host_stop(). */
+void *kosm_host_metal_device(struct kosm_host *host);
 
 /* Stops the threads, lets running commits finish, releases every Metal
  * object, sets helper_state to KOSM_HELPER_GONE in the device page, calls
