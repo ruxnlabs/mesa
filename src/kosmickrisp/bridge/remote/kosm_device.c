@@ -875,6 +875,12 @@ mtl_device_create(void)
    return dev;
 }
 
+bool
+mtl_device_is_lost(mtl_device *device)
+{
+   return !kosm_device_ok(device);
+}
+
 void
 mtl_start_gpu_capture(mtl_device *mtl_dev_handle, const char *directory)
 {
