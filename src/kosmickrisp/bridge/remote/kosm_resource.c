@@ -703,6 +703,14 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
                                        uint64_t offset)
 {
    struct kosm_buffer *b = buffer;
+   /* The helper refuses a linear texture over guest memory that is neither
+    * 2D nor a texel buffer (Metal asserts on it, PROTOCOL.md 6); the bind
+    * fails here instead. */
+   if (layout->type != MTL_TEXTURE_TYPE_2D &&
+       layout->type != MTL_TEXTURE_TYPE_TEXTURE_BUFFER) {
+      kosm_unsupported("a linear texture that is not 2D");
+      return NULL;
+   }
    if (!b->heap->region) {
       struct kosm_hobj *named;
       uint64_t at;
