@@ -113,12 +113,13 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
        * the validation layer). The 56 GPU restarts once seen in 4-sample
        * passes came from the pass's raster sample count (fixed in
        * render_begin); after it the renderpass group ran with 2 and 4
-       * samples without a restart and as PVG. So 2 and 4 are offered
-       * unless GUESTHOUSE_KOSM_MSAA=0; 8 only with GUESTHOUSE_KOSM_SAMPLES8=1
-       * (one 8-sample restart was never run again). */
+       * samples without a restart and as PVG, and the multisample group's
+       * 8-sample cases ran without one too. So 2, 4 and 8 are offered;
+       * GUESTHOUSE_KOSM_MSAA=0 offers one only, GUESTHOUSE_KOSM_SAMPLES8=0
+       * up to 4. */
       const char *ms = getenv("GUESTHOUSE_KOSM_MSAA");
       const char *s8 = getenv("GUESTHOUSE_KOSM_SAMPLES8");
-      const uint32_t top = ms && ms[0] == '0' ? 1 : s8 && s8[0] == '1' ? 8 : 4;
+      const uint32_t top = ms && ms[0] == '0' ? 1 : s8 && s8[0] == '0' ? 4 : 8;
       caps->sample_counts = 0;
       for (uint32_t s = 1; s <= top; s *= 2)
          if ([dev supportsTextureSampleCount:s])
