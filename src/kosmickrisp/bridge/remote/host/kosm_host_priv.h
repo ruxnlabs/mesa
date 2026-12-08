@@ -280,6 +280,11 @@ uint64_t kh_now_ns(void);
 void kh_maybe_irq(struct kh_ctx *c, uint32_t bits);
 bool kh_queue_start(struct kh_ctx *c, uint32_t index);
 
+/* the record dump (kosm_host_dump.h), kosm_host_ring.c */
+bool kh_dump_on(void);
+void kh_dump(uint32_t type, uint32_t ctx, uint32_t region, uint64_t where,
+             const void *bytes, uint32_t len);
+
 /* kosm_host_decode.c */
 struct kh_obj *kh_obj_get(struct kh_ctx *c, uint32_t id, uint32_t kind);
 struct kh_region *kh_region_get(struct kh_ctx *c, uint32_t id);
