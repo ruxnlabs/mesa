@@ -836,13 +836,27 @@ kk_calculate_vbo_clamp(uint64_t vbuf, uint64_t sink, enum pipe_format format,
    }
 }
 
-/* The GS output primitive if one is bound, otherwise the input topology */
+/* The GS a draw goes through: the one that is bound, or the one the pipeline
+ * was given to capture transform feedback from its last stage. NULL with
+ * neither. */
+static const struct poly_gs_info *
+kk_gs_info(const struct kk_cmd_buffer *cmd)
+{
+   const struct kk_shader *gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+   if (gs)
+      return &gs->info.gs;
+
+   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+   return vs && vs->info.vs.passthrough_gs ? &vs->info.vs.gs : NULL;
+}
+
+/* The GS output primitive if there is one, otherwise the input topology */
 static enum mesa_prim
 kk_rast_prim(struct kk_cmd_buffer *cmd)
 {
-   struct kk_shader *gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+   const struct poly_gs_info *gs = kk_gs_info(cmd);
    if (gs)
-      return gs->info.gs.mode;
+      return gs->mode;
 
    return vk_topology_to_mesa(
       cmd->vk.dynamic_graphics_state.ia.primitive_topology);
@@ -1283,14 +1297,81 @@ kk_upload_tess_params(struct kk_cmd_buffer *cmd, struct poly_tess_params *out,
    memcpy(out, &args, sizeof(args));
 }
 
+/* Whether the draw goes through a GS made to capture transform feedback
+ * from the pipeline's last stage, and no GS of the application's. */
+static bool
+kk_gs_is_passthrough(const struct kk_cmd_buffer *cmd)
+{
+   return !cmd->state.shaders[MESA_SHADER_GEOMETRY] && kk_gs_info(cmd) != NULL;
+}
+
 static enum mesa_prim
 kk_gs_in_prim(struct kk_cmd_buffer *cmd)
 {
    if (cmd->state.shaders[MESA_SHADER_TESS_EVAL])
       return cmd->state.gfx.tess.prim;
 
-   return vk_topology_to_mesa(
+   enum mesa_prim prim = vk_topology_to_mesa(
       cmd->vk.dynamic_graphics_state.ia.primitive_topology);
+
+   /* kk_draw rewrote the draw to the lines or triangles themselves */
+   if (kk_gs_is_passthrough(cmd) && mesa_prim_has_adjacency(prim))
+      return u_reduced_prim(prim);
+
+   return prim;
+}
+
+/* The words transform feedback's passes need where no buffer or query is:
+ * zeros to read as offsets, and a place for counters nothing asks for. */
+static void
+kk_xfb_scratch(struct kk_cmd_buffer *cmd)
+{
+   struct kk_graphics_state *gfx = &cmd->state.gfx;
+   if (gfx->xfb.zeros)
+      return;
+
+   struct kk_ptr scratch =
+      kk_pool_alloc(cmd, (KK_MAX_XFB_BUFFERS + 2u) * sizeof(uint32_t), 8u);
+   if (scratch.cpu)
+      memset(scratch.cpu, 0, (KK_MAX_XFB_BUFFERS + 2u) * sizeof(uint32_t));
+   gfx->xfb.zeros = scratch.gpu;
+   gfx->xfb.sink = scratch.gpu + KK_MAX_XFB_BUFFERS * sizeof(uint32_t);
+}
+
+/* Dispatches one of the kernels of kk_nir_xfb.c over `threads` threads, the
+ * way kk_dispatch_precomp does libkk's. */
+static void
+kk_dispatch_xfb_kernel(struct kk_cmd_buffer *cmd, enum kk_xfb_kernel kernel,
+                       uint32_t threads, const void *args, size_t args_size)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   mtl_compute_pipeline_state *pipeline = kk_device_xfb_kernel(dev, kernel);
+   if (unlikely(pipeline == NULL)) {
+      mesa_loge("kk: transform feedback's kernel %u has no pipeline", kernel);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   struct kk_ptr data = kk_pool_upload(cmd, args, args_size, 8u);
+   if (unlikely(!data.gpu))
+      return;
+
+   mtl_compute_encoder *enc = cs_get_compute(cmd);
+   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                    MTL_STAGE_DISPATCH);
+#if KK_PVG
+   pvg_encoder_set_bound_tracking(enc);
+#endif
+
+   mtl_set_address(cmd->argument_table, data.gpu, 0u);
+   mtl_compute_set_pipeline_state(enc, pipeline);
+   mtl_dispatch_threads(enc, (struct mtl_size){threads, 1u, 1u},
+                        (struct mtl_size){1u, 1u, 1u});
+   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                    MTL_STAGE_DISPATCH);
+
+   /* Rebind the existing root. */
+   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
 }
 
 static uint64_t
@@ -1301,9 +1382,9 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
    bool indirect = kk_grid_is_indirect(draw->grid) ||
                    cmd->state.shaders[MESA_SHADER_TESS_EVAL];
    struct kk_graphics_state *gfx = &cmd->state.gfx;
-   struct kk_shader *gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
-   enum poly_gs_shape shape = gs->info.gs.shape;
-   uint32_t max_indices = gs->info.gs.max_indices;
+   const struct poly_gs_info *gs = kk_gs_info(cmd);
+   enum poly_gs_shape shape = gs->shape;
+   uint32_t max_indices = gs->max_indices;
 
    enum mesa_prim mode = kk_gs_in_prim(cmd);
    if (restart)
@@ -1313,6 +1394,36 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
 
    struct poly_geometry_params params;
    poly_geometry_params_init(&params, mode, wg_size);
+
+   if (gs->xfb) {
+      /* What the pre-GS kernel and the capture read and write. Without
+       * vkCmdBeginTransformFeedbackEXT the buffers have no room, so nothing
+       * is written and only the primitives needed are counted. */
+      kk_xfb_scratch(cmd);
+      for (uint32_t i = 0u; i < KK_MAX_XFB_BUFFERS; ++i) {
+         bool bound = gfx->xfb.active && gfx->xfb.buffers[i].range != 0u;
+         params.xfb_base_original[i] = bound ? gfx->xfb.buffers[i].addr : 0u;
+         params.xfb_size[i] = bound ? gfx->xfb.buffers[i].range : 0u;
+         params.xfb_offs_ptrs[i] =
+            (bound ? gfx->xfb.offsets : gfx->xfb.zeros) + i * sizeof(uint32_t);
+
+         uint64_t query = gfx->xfb.query[i];
+         params.xfb_prims_generated_counter[i] = query ? query : gfx->xfb.sink;
+         params.prims_generated_counter[i] =
+            query ? query + sizeof(uint64_t) : gfx->xfb.sink;
+         params.xfb_overflow[i] = gfx->xfb.sink;
+      }
+      params.xfb_any_overflow = gfx->xfb.sink;
+
+      /* Counts that are not summed are added up in one place */
+      params.count_buffer_stride = gs->count_words * sizeof(uint32_t);
+      if (!gs->prefix_sum && params.count_buffer_stride) {
+         struct kk_ptr counts = kk_pool_alloc(cmd, 16u, 4u);
+         if (counts.cpu)
+            memset(counts.cpu, 0, 16u);
+         params.count_buffer = counts.gpu;
+      }
+   }
 
    if (indirect) {
       /* The indirect setup kernel writes the draw and allocates from the
@@ -1332,19 +1443,25 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
          gfx->gs.index.addr = params.output_index_buffer;
          gfx->gs.index.range = size_B;
       }
+
+      uint32_t counts_B = params.input_primitives * params.count_buffer_stride;
+      if (gs->xfb && gs->prefix_sum && counts_B)
+         params.count_buffer = kk_pool_alloc(cmd, counts_B, 4).gpu;
    }
 
    if (shape == POLY_GS_SHAPE_STATIC_INDEXED) {
       /* Metal has no 8-bit indices and restarts 16-bit ones at 0xFFFF */
-      uint16_t indices[ARRAY_SIZE(gs->info.gs.topology)];
+      uint16_t indices[ARRAY_SIZE(gs->topology)];
       for (uint32_t i = 0u; i < max_indices; ++i) {
-         uint8_t index = gs->info.gs.topology[i];
+         uint8_t index = gs->topology[i];
          indices[i] = index == UINT8_MAX ? UINT16_MAX : index;
       }
 
       uint32_t size_B = max_indices * sizeof(uint16_t);
       gfx->gs.index.addr = kk_pool_upload(cmd, indices, size_B, 4).gpu;
       gfx->gs.index.range = size_B;
+      /* The capture of transform feedback reads them there */
+      params.output_index_buffer = gfx->gs.index.addr;
    }
 
    return kk_pool_upload(cmd, &params, sizeof(params), 8).gpu;
@@ -1378,7 +1495,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
    }
 
    if (IS_DIRTY(RS_CULL_MODE) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
-       IS_SHADER_DIRTY(GEOMETRY)) {
+       IS_SHADER_DIRTY(GEOMETRY) || IS_SHADER_DIRTY(VERTEX)) {
       /* Only disable rendering if primitive type is culled. */
       gfx->is_cull_front_and_back =
          dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK &&
@@ -1879,7 +1996,7 @@ build_per_draw_upload_mask(struct kk_cmd_buffer *cmd)
    }
 
    /* So does a GS */
-   if (cmd->state.shaders[MESA_SHADER_GEOMETRY]) {
+   if (kk_gs_info(cmd)) {
       mask |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
    }
 
@@ -2099,7 +2216,7 @@ requires_unroll(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
     * topology through poly's bounds-checked input assembly, and
     * kk_draw_without_restart unrolls restart before it runs. */
    bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
-   bool geom = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+   bool geom = kk_gs_info(cmd) != NULL;
    if (tess || geom)
       return false;
 
@@ -2184,6 +2301,8 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
          &cmd->vk.dynamic_graphics_state;
       gfx->per_draw_data.provoking_last =
          dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+      gfx->per_draw_data.rasterization_stream = dyn->rs.rasterization_stream;
+      gfx->per_draw_data.stat_sink = gfx->xfb.sink;
    }
 
    struct kk_ptr shader_data_gpu =
@@ -2342,11 +2461,19 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
    struct kk_graphics_state *gfx = &cmd->state.gfx;
    struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
    struct kk_shader *tes = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
-   struct kk_shader *gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+   const struct poly_gs_info *gs = kk_gs_info(cmd);
    uint64_t vertex_params = gfx->per_draw_data.vertex_params;
    uint64_t geometry_params = gfx->per_draw_data.geometry_params;
-   enum poly_gs_shape shape = gs->info.gs.shape;
-   struct kk_grid grid_vs, grid_gs;
+   enum poly_gs_shape shape = gs->shape;
+   struct kk_grid grid_vs, grid_gs, grid_capture;
+
+   /* The passes of transform feedback: the counts and where the primitives
+    * go whenever something reads them, the capture between
+    * vkCmdBeginTransformFeedbackEXT and its end. */
+   bool capture = gs->xfb && gfx->xfb.active;
+   bool xfb_counts = capture;
+   for (uint32_t i = 0u; gs->xfb && i < KK_MAX_XFB_BUFFERS; ++i)
+      xfb_counts |= gfx->xfb.query[i] != 0u;
 
    enum mesa_prim mode = kk_gs_in_prim(cmd);
 
@@ -2364,7 +2491,7 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
          .heap = kk_heap(cmd),
          .vs_outputs = (tes ? tes : vs)->info.outputs_written,
          .prim = mode,
-         .max_indices = gs->info.gs.max_indices,
+         .max_indices = gs->max_indices,
          .shape = shape,
       };
 
@@ -2380,6 +2507,21 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
          vertex_params + offsetof(struct poly_vertex_params, grid));
       grid_gs = kk_grid_indirect_local(
          geometry_params + offsetof(struct poly_geometry_params, grid));
+
+      if (xfb_counts) {
+         /* What that kernel leaves out: the buffer of the counts, and the
+          * grid of the capture, which is the rasterization draw it wrote */
+         struct kk_ptr grid = kk_pool_alloc(cmd, 6u * sizeof(uint32_t), 4u);
+         struct kk_xfb_setup_args setup = {
+            .params[0] = geometry_params,
+            .heap[0] = args.heap,
+            .grid[0] = grid.gpu,
+            .alloc_counts[0] = gs->prefix_sum,
+         };
+         kk_dispatch_xfb_kernel(cmd, KK_XFB_KERNEL_SETUP, 1u, &setup,
+                                sizeof(setup));
+         grid_capture = kk_grid_indirect_local(grid.gpu);
+      }
    } else {
       grid_vs = grid_gs = kk_grid_2d(draw.grid.size.x, draw.grid.size.y);
       grid_gs.size.x = u_decomposed_prims_for_vertices(mode, draw.grid.size.x);
@@ -2387,6 +2529,10 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
       /* Avoid Metal validation errors from empty dispatches and draws */
       if (grid_gs.size.x == 0u)
          return (struct kk_draw_data){.grid = kk_grid_1d(0u)};
+
+      grid_capture = kk_grid_2d(gfx->gs.index_count, gfx->gs.instance_count);
+      if (gfx->gs.index_count == 0u || gfx->gs.instance_count == 0u)
+         capture = false;
    }
 
    /* The stage feeding the GS and its compute pass are the last two pre-render
@@ -2410,14 +2556,53 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
       enc, vs->pipeline.gfx.pre_render[pre_render_count - 2u]);
    kk_dispatch_compute(enc, grid_vs, local_size);
 
+   if (xfb_counts) {
+      /* What each input primitive emits, where that is not known from the
+       * shader alone, summed over the primitives before it for the capture
+       * to know where its own go */
+      if (gs->count_words) {
+         mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                          MTL_STAGE_DISPATCH);
+         mtl_compute_set_pipeline_state(
+            enc, vs->pipeline.gfx.xfb[KK_XFB_PASS_COUNT]);
+         kk_dispatch_compute(enc, grid_gs, local_size);
+      }
+
+      if (gs->prefix_sum) {
+         struct kk_xfb_sum_args sum = {
+            .params[0] = geometry_params,
+            .words[0] = gs->count_words,
+         };
+         kk_dispatch_xfb_kernel(cmd, KK_XFB_KERNEL_PREFIX_SUM, 1u, &sum,
+                                sizeof(sum));
+      }
+
+      /* How many primitives fit, where the buffers go on, the counters */
+      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH);
+      mtl_compute_set_pipeline_state(enc,
+                                     vs->pipeline.gfx.xfb[KK_XFB_PASS_PRE_GS]);
+      mtl_dispatch_threads(enc, (struct mtl_size){1u, 1u, 1u},
+                           (struct mtl_size){1u, 1u, 1u});
+   }
+
    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
                                     MTL_STAGE_DISPATCH);
    mtl_compute_set_pipeline_state(
       enc, vs->pipeline.gfx.pre_render[pre_render_count - 1u]);
    kk_dispatch_compute(enc, grid_gs, local_size);
 
+   if (capture) {
+      /* After the GS's own pass, which writes the indices it reads */
+      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH);
+      mtl_compute_set_pipeline_state(
+         enc, vs->pipeline.gfx.xfb[KK_XFB_PASS_CAPTURE]);
+      kk_dispatch_compute(enc, grid_capture, local_size);
+   }
+
    struct kk_draw_data rast = {
-      .primitive_type = mesa_prim_to_mtl_primitive_type(gs->info.gs.mode),
+      .primitive_type = mesa_prim_to_mtl_primitive_type(gs->mode),
    };
 
    if (poly_gs_indexed(shape)) {
@@ -2443,8 +2628,8 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
                 uint32_t draw_id)
 {
    /* Emulated stages rasterize a primitive of their own */
-   bool emulated = cmd->state.shaders[MESA_SHADER_TESS_EVAL] ||
-                   cmd->state.shaders[MESA_SHADER_GEOMETRY];
+   bool emulated =
+      cmd->state.shaders[MESA_SHADER_TESS_EVAL] || kk_gs_info(cmd) != NULL;
    struct kk_draw_data draw = {
       .index.gpu = data->index_buffer,
       .index.el_size_B = data->index_buffer_el_size_B,
@@ -2495,14 +2680,22 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
       return;
 
    bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
-   bool geom = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+   bool geom = kk_gs_info(cmd) != NULL;
 
    /* Unroll geometry. Skip draw if we fail. */
    if (requires_unroll(cmd, data) && !kk_unroll_geometry(cmd, data))
       return;
 
-   if (!geom && mesa_prim_has_adjacency(data->prim) &&
-       !kk_unroll_adjacency(cmd, data))
+   /* A GS reads primitives with adjacency itself. The one made to capture
+    * transform feedback does not, like a draw with none: the pipeline may
+    * draw with and without adjacency, by dynamic state. */
+   bool adjacency = (!geom || kk_gs_is_passthrough(cmd)) && !tess &&
+                    mesa_prim_has_adjacency(data->prim);
+   if (adjacency && geom && requires_unroll_restart(cmd, data) &&
+       !kk_unroll_geometry(cmd, data))
+      return;
+
+   if (adjacency && !kk_unroll_adjacency(cmd, data))
       return;
 
    /* Patch lists do not restart, so only a GS fed by the input assembly needs
@@ -2839,6 +3032,149 @@ kk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
       .predicate_addr[1] = cmd->state.cond_render.address,
       .indirect_command.addr = pInfo->addressRange.address,
       .indirect_command.stride = pInfo->addressRange.stride,
+   };
+
+   kk_draw(cmd, &data);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdBindTransformFeedbackBuffers2EXT(
+   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pBindingInfos)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   struct kk_graphics_state *gfx = &cmd->state.gfx;
+
+   for (uint32_t i = 0u; i < bindingCount; ++i) {
+      const VkDeviceAddressRangeKHR range = pBindingInfos[i].addressRange;
+      assert(firstBinding + i < KK_MAX_XFB_BUFFERS);
+      gfx->xfb.buffers[firstBinding + i] = (struct kk_addr_range){
+         .addr = range.address,
+         /* poly's sizes are 32 bits wide */
+         .range = MIN2(range.size, (uint64_t)UINT32_MAX),
+      };
+   }
+}
+
+/*
+ * Transform feedback begins and ends. While it is active the draws' pre-GS
+ * kernels keep, for each buffer, how many bytes of it are written, in words
+ * of the command buffer's own. A counter buffer of the application's is where
+ * such a word comes from at the begin (a resume) and goes to at the end (a
+ * pause), copied by a kernel, which like every kernel of a draw here runs
+ * between render passes of Metal's.
+ */
+static void
+kk_xfb_counters(struct kk_cmd_buffer *cmd, bool begin, uint32_t first,
+                uint32_t count,
+                const VkBindTransformFeedbackBuffer2InfoEXT *infos)
+{
+   struct kk_graphics_state *gfx = &cmd->state.gfx;
+   struct kk_xfb_copy_args args = {0};
+   uint32_t copies = 0u;
+
+   for (uint32_t i = 0u; infos != NULL && i < count; ++i) {
+      uint64_t counter = infos[i].addressRange.address;
+      uint64_t offset = gfx->xfb.offsets + (first + i) * sizeof(uint32_t);
+      if (counter == 0u || first + i >= KK_MAX_XFB_BUFFERS)
+         continue;
+
+      args.dst[copies] = begin ? offset : counter;
+      args.src[copies] = begin ? counter : offset;
+      args.div[copies] = 1u;
+      ++copies;
+   }
+
+   if (copies)
+      kk_dispatch_xfb_kernel(cmd, KK_XFB_KERNEL_COPY, copies, &args,
+                             sizeof(args));
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdBeginTransformFeedback2EXT(
+   VkCommandBuffer commandBuffer, uint32_t firstCounterRange,
+   uint32_t counterRangeCount,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   struct kk_graphics_state *gfx = &cmd->state.gfx;
+
+   /* Every buffer starts at 0 unless a counter says where it goes on */
+   struct kk_ptr offsets =
+      kk_pool_alloc(cmd, KK_MAX_XFB_BUFFERS * sizeof(uint32_t), 4u);
+   if (unlikely(!offsets.gpu))
+      return;
+   memset(offsets.cpu, 0, KK_MAX_XFB_BUFFERS * sizeof(uint32_t));
+
+   gfx->xfb.offsets = offsets.gpu;
+   gfx->xfb.active = true;
+   kk_xfb_counters(cmd, true, firstCounterRange, counterRangeCount,
+                   pCounterInfos);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdEndTransformFeedback2EXT(
+   VkCommandBuffer commandBuffer, uint32_t firstCounterRange,
+   uint32_t counterRangeCount,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   struct kk_graphics_state *gfx = &cmd->state.gfx;
+
+   if (!gfx->xfb.active)
+      return;
+
+   kk_xfb_counters(cmd, false, firstCounterRange, counterRangeCount,
+                   pCounterInfos);
+   gfx->xfb.active = false;
+   gfx->xfb.offsets = 0u;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdDrawIndirectByteCount2EXT(
+   VkCommandBuffer commandBuffer, uint32_t instanceCount,
+   uint32_t firstInstance,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfo,
+   uint32_t counterOffset, uint32_t vertexStride)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+
+   if (instanceCount == 0u || vertexStride == 0u)
+      return;
+
+   /* An indirect draw whose vertex count a kernel fills in: the bytes the
+    * counter tells, less counterOffset, in vertices. */
+   const VkDrawIndirectCommand draw = {
+      .instanceCount = instanceCount,
+      .firstInstance = firstInstance,
+   };
+   struct kk_ptr indirect = kk_pool_upload(cmd, &draw, sizeof(draw), 4u);
+   if (unlikely(!indirect.gpu))
+      return;
+
+   const struct kk_xfb_copy_args args = {
+      .dst[0] = indirect.gpu + offsetof(VkDrawIndirectCommand, vertexCount),
+      .src[0] = pCounterInfo->addressRange.address,
+      .sub[0] = counterOffset,
+      .div[0] = vertexStride,
+   };
+   kk_dispatch_xfb_kernel(cmd, KK_XFB_KERNEL_COPY, 1u, &args, sizeof(args));
+
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+
+   struct kk_draw_command data = {
+      .prim = vk_topology_to_mesa(dyn->ia.primitive_topology),
+      .upload_mask = build_per_draw_upload_mask(cmd),
+      .indirect = true,
+      .predicate_count = cmd->state.cond_render.enabled ? 1u : 0u,
+      .predicate_op[0] = cmd->state.cond_render.inverted
+                            ? KK_PREDICATE_EQ_ZERO
+                            : KK_PREDICATE_NEQ_ZERO,
+      .draw_count = 1u,
+      .predicate_addr[0] = cmd->state.cond_render.address,
+      .indirect_command.addr = indirect.gpu,
+      .indirect_command.stride = sizeof(VkDrawIndirectCommand),
    };
 
    kk_draw(cmd, &data);

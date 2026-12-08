@@ -875,6 +875,12 @@ mtl_device_create(void)
    return dev;
 }
 
+bool
+mtl_device_is_lost(mtl_device *device)
+{
+   return !kosm_device_ok(device);
+}
+
 void
 mtl_start_gpu_capture(mtl_device *mtl_dev_handle, const char *directory)
 {
@@ -1006,6 +1012,31 @@ mtl_device_surface_takes_rgba8(mtl_device *dev)
 #else
    return CAPS(dev)->features & KOSM_FEATURE_SURFACE_RGBA8;
 #endif
+}
+
+bool
+mtl_device_supports_etc2_texture_compression(mtl_device *dev)
+{
+   return CAPS(dev)->features & KOSM_FEATURE_ETC2;
+}
+
+bool
+mtl_device_supports_astc_texture_compression(mtl_device *dev)
+{
+   return CAPS(dev)->features & KOSM_FEATURE_ASTC;
+}
+
+bool
+mtl_device_takes_linear_texture(mtl_device *dev, enum mtl_pixel_format format)
+{
+   return (uint32_t)format < KOSM_PIXEL_FORMATS &&
+          CAPS(dev)->linear_align_log2[format] != 0xff;
+}
+
+bool
+mtl_device_takes_depth_bounds(mtl_device *dev)
+{
+   return ((struct kosm_device *)dev)->v13;
 }
 
 uint64_t

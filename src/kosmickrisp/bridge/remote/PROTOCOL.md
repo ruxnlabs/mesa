@@ -18,6 +18,14 @@ protocol's working name.
 
 ## Version history
 
+**1.9**, a further addition (no record, no layout and no feature bit changes): a helper that takes
+the place of one that died while the guest runs. Section 9's "Helper restart" says how; it needs a
+helper process that was handed the first one's connection to QEMU and the SETUP it was sent, and a
+guest kernel that sets up anew when it finds the helper gone but QEMU's `STATUS` without the gone
+bit. Either side without the other is what it was: a kernel that does not set up anew stays
+without Kosmodrom, as when QEMU says the helper has gone; a helper that was not handed the
+connection never comes, and QEMU says so.
+
 **1.9** (additive; no layout change of an existing record): surfaces without a device. A helper
 that keeps surfaces itself sets `KOSM_FEATURE_SURFACES` (`caps.features` bit 10); it does so only
 for a kernel block whose ring starts behind one more helper-written line after the contexts' lines
@@ -36,6 +44,16 @@ kernel keeps the pages and the id until then. With this a guest's display and it
 need no surface mapper, so no ParavirtualizedGraphics device at all (section 7, and section 10 for
 the device with Kosmodrom's part alone). A helper without the bit never gets the records, and a
 guest kernel that does not send them keeps the mapper's surfaces, at any helper.
+
+**1.9**, a further addition (no record layout change): `KOSM_FEATURE_ETC2` (`caps.features` bit 11)
+and `KOSM_FEATURE_ASTC` (bit 12). A helper that sets the first takes a `CREATE_TEXTURE` of the ETC2
+and EAC formats (never 3D), one that sets the second of the ASTC formats, LDR (unorm, sRGB) and
+HDR; their views and their copies are checked as BC's are, on the format's blocks (4x4 for ETC2 and
+EAC, 4x4 to 12x12 for ASTC): origins on blocks, sizes in whole blocks that may run to the end of the
+edge block, buffer rows as rows of blocks; a texture copy only between formats of the same block. The
+guest offers the formats (`textureCompressionETC2`, `textureCompressionASTC_LDR` and `_HDR`) only
+when the bit is set; a helper without them refuses such a texture with `KOSM_ERR_RANGE` as before,
+and a guest that does not know the bits never asks.
 
 **1.8** (additive; no layout change of an existing record): the whole display. A helper that can be
 all of a guest's display sets `KOSM_FEATURE_DISPLAY_ALL` (`caps.features` bit 9, only together with
@@ -144,6 +162,9 @@ for Direct3D executors (`winemetal`):
   `KOSM_OP_S_THREADGROUP_MEMORY` (0x74), `KOSM_OP_S_TEXTURE` (0x82), `KOSM_OP_S_FILL_BUFFER` (0x83),
   `KOSM_OP_S_GENERATE_MIPMAPS` (0x84), `KOSM_OP_S_BLEND_COLOR` (0x85),
   `KOSM_OP_S_DISPATCH_GROUPS` (0x86), `KOSM_OP_S_FILL_MODE` (0x87).
+- Guest: `S_THREADGROUP_MEMORY` (`arg` the index, `length` in bytes) goes only to a helper of 1.4 or
+  later (KosmicKrisp's KK_WORKAROUND_19 sets 16 bytes at index 0 before a geometry or tessellation
+  draw's compute work on M1 and M2); towards an older helper the command buffer still fails there.
 
 **1.3**, later additions (no record layout change). The helper takes `CREATE_TEXTURE` type 9
 (texture buffer: linear over a region, height/depth/layers/levels/samples 1, `memory.offset % 16 ==
@@ -184,8 +205,9 @@ helper would read on into a chunk's stale bytes). The helper checks what Metal t
 Metal: sample counts against the caps, multisampled textures only 2D (array) of one level, no buffer
 copies or blits of multisampled textures, a resolve only from several samples into one of the same
 format, attachments of one sample count whose levels hold the render area and layers, BC copies on
-4x4 blocks, 2D sizes up to 32768 from Apple10 on. `caps.sample_counts` offers 1, 2 and 4 samples
-(`GUESTHOUSE_KOSM_MSAA=0`: one only; 8 only with `GUESTHOUSE_KOSM_SAMPLES8=1`). A context offers 16
+4x4 blocks, 2D sizes up to 32768 from Apple10 on. `caps.sample_counts` offers 1, 2, 4 and 8 samples
+(`GUESTHOUSE_KOSM_MSAA=0`: one only; `GUESTHOUSE_KOSM_SAMPLES8=0`: up to 4; 8 was offered only
+with `GUESTHOUSE_KOSM_SAMPLES8=1` until 1.9). A context offers 16
 queues (the guest's `KOSM_QUEUES`), the helper starts a queue at its first work. A guest uses the 1.3
 records only when the device page's version is 1.3 or later.
 
@@ -829,7 +851,7 @@ value slot is written only after its object exists).
 | `REFUSED` | helper | a record broke a rule of section 2 (`error`: `KOSM_ERR_*`, `error_pos`, `error_op`); or a per-context limit (objects, regions, bytes) | `VK_ERROR_DEVICE_LOST`; the helper reads nothing more of that context |
 | `LOST` | helper | Metal reported a command buffer error (`error_detail`: the `MTLCommandBufferError`; out of memory, page fault, timeout, access revoked) | `VK_ERROR_DEVICE_LOST`; the completion record carries the error too |
 | `LOST` | kernel | an exported fence of the context ran past 30 s (`KOSM_ERR_TIMEOUT`, §7) | `VK_ERROR_DEVICE_LOST`; the kernel signals the context's fences with an error and wakes every sleeper |
-| `HELPER_GONE` | kernel | QEMU tells the kernel the helper's socket closed (BAR 4 status bit and vector 2), or `helper_epoch` changed | `VK_ERROR_DEVICE_LOST`; the kernel signals every fence of the context with an error and wakes every sleeper |
+| `HELPER_GONE` | kernel | QEMU tells the kernel the helper's socket closed (BAR 4 status bit and vector 2), a helper that took the dead one's place says so (`helper_state` `GONE` and vector 2, "Helper restart" below), or `helper_epoch` changed | `VK_ERROR_DEVICE_LOST`; the kernel signals every fence of the context with an error and wakes every sleeper |
 | `CLOSED` | kernel | the process closed its device | |
 
 Non-fatal: `refusals` (failed pipelines), the helper's log.
@@ -854,9 +876,31 @@ answers a `K_SHOW` costs that flip its 100 ms limit, after which it ends without
 timeout and exported fences their 30 s, never the kernel; a helper that never answers a close or a
 free leaks those pages until it is gone (then they are freed).
 
-**Helper restart:** the new helper bumps `helper_epoch` and finds no contexts; the kernel resends its
-setup (section 10), marks old contexts `HELPER_GONE`, keeps their regions until the processes close.
-New devices work.
+**Helper restart:** a helper process that takes the place of one that died is handed that one's
+connection to QEMU, which therefore never closed, and the last `SETUP` it was sent (Guesthouse:
+`mac/pvg-host`'s keeper). QEMU has noticed nothing, so the new helper tells the guest's kernel what
+QEMU tells it when the connection closes: it writes `helper_state` `GONE` into the device page
+that `SETUP` names and raises vector 2. It reads nothing else of the two pages, which are in the
+state the dead helper left them in, and serves nothing until a new `SETUP` comes.
+
+The kernel marks every context `HELPER_GONE`, signals their fences with an error and wakes every
+sleeper, as for a helper that has gone for good. Then it reads `STATUS`: with the gone bit there is
+no helper any more. Without it, it makes the device page and the kernel block what they were at
+probe (zeroed, its own words written, the kernel ring empty) and writes `SETUP` again; the helper's
+answer is the device page filled anew, with `helper_epoch` one more than the one it found there,
+`magic` last. A helper of another major version, or without a display feature the one before had,
+is not taken. The new helper finds no contexts. The contexts of before stay `HELPER_GONE` until
+their processes close them (their regions are kept until then and freed without a word to the
+helper), and no record of theirs enters the kernel ring again: the kernel keeps the epoch a context
+was opened with. What the kernel itself had told the helper it tells again, before any other
+record: every surface of the helper's keeping that still lives, with `K_SURFACE_NEW` under its old
+id (surfaces given up and not yet answered are freed, and `free_seq` counts from 1 again), then
+`K_DISPLAY` if the display was taken, which brings the mode list, and a `K_SHOW` of the surface
+shown last, with `seq` from 1 again. New devices work. Programs see `VK_ERROR_DEVICE_LOST` on what
+they had and can make a new device (the guest library opens a new context for a `VkDevice` made
+after its physical device's context was lost; devices of before keep the old one until destroyed); a compositor that cannot is started again by the guest's
+session (Guesthouse: the kernel's change event `KOSM=restarted`). A kernel that has set up anew
+five times in a minute leaves the next helper alone until its vector 2 comes again.
 
 **Between processes:** each context has its own ids and regions; a record naming another context's
 region is refused. GPU addresses are not checked by anyone: a shader of one process can reach any
@@ -1091,7 +1135,7 @@ tree's `bridge/mtl_*.h` and `bridge/ns_process_info.h` (static inline functions 
 | 95 | `mtl_copy_from_texture_to_texture` | encoder | S | S_COPY_TEXTURE (1.3) |  |
 | 96 | `mtl_compute_set_pipeline_state` | encoder | S | S_COMPUTE_PIPELINE | yes |
 | 97 | `mtl_compute_set_argument_table` | encoder | S | S_COMPUTE_TABLE | yes |
-| 98 | `mtl_set_threadgroup_memory_length` | encoder | S | S_THREADGROUP_MEMORY (planned) |  |
+| 98 | `mtl_set_threadgroup_memory_length` | encoder | S | S_THREADGROUP_MEMORY (1.4); the guest sends it to a 1.4 helper or later |  |
 | 99 | `mtl_dispatch_threads` | encoder | S | S_DISPATCH | yes |
 | 100 | `mtl_dispatch_threadgroups_with_indirect_buffer` | encoder | S | S_DISPATCH_INDIRECT (1.3) |  |
 | 101 | `mtl_dispatch_threads_with_indirect_buffer` | encoder | S | S_DISPATCH_THREADS_INDIRECT (1.3) |  |
