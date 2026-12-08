@@ -144,6 +144,9 @@ for Direct3D executors (`winemetal`):
   `KOSM_OP_S_THREADGROUP_MEMORY` (0x74), `KOSM_OP_S_TEXTURE` (0x82), `KOSM_OP_S_FILL_BUFFER` (0x83),
   `KOSM_OP_S_GENERATE_MIPMAPS` (0x84), `KOSM_OP_S_BLEND_COLOR` (0x85),
   `KOSM_OP_S_DISPATCH_GROUPS` (0x86), `KOSM_OP_S_FILL_MODE` (0x87).
+- Guest: `S_THREADGROUP_MEMORY` (`arg` the index, `length` in bytes) goes only to a helper of 1.4 or
+  later (KosmicKrisp's KK_WORKAROUND_19 sets 16 bytes at index 0 before a geometry or tessellation
+  draw's compute work on M1 and M2); towards an older helper the command buffer still fails there.
 
 **1.3**, later additions (no record layout change). The helper takes `CREATE_TEXTURE` type 9
 (texture buffer: linear over a region, height/depth/layers/levels/samples 1, `memory.offset % 16 ==
@@ -1091,7 +1094,7 @@ tree's `bridge/mtl_*.h` and `bridge/ns_process_info.h` (static inline functions 
 | 95 | `mtl_copy_from_texture_to_texture` | encoder | S | S_COPY_TEXTURE (1.3) |  |
 | 96 | `mtl_compute_set_pipeline_state` | encoder | S | S_COMPUTE_PIPELINE | yes |
 | 97 | `mtl_compute_set_argument_table` | encoder | S | S_COMPUTE_TABLE | yes |
-| 98 | `mtl_set_threadgroup_memory_length` | encoder | S | S_THREADGROUP_MEMORY (planned) |  |
+| 98 | `mtl_set_threadgroup_memory_length` | encoder | S | S_THREADGROUP_MEMORY (1.4); the guest sends it to a 1.4 helper or later |  |
 | 99 | `mtl_dispatch_threads` | encoder | S | S_DISPATCH | yes |
 | 100 | `mtl_dispatch_threadgroups_with_indirect_buffer` | encoder | S | S_DISPATCH_INDIRECT (1.3) |  |
 | 101 | `mtl_dispatch_threads_with_indirect_buffer` | encoder | S | S_DISPATCH_THREADS_INDIRECT (1.3) |  |

@@ -703,8 +703,16 @@ void
 mtl_set_threadgroup_memory_length(mtl_compute_encoder *encoder,
                                   uint32_t length, uint32_t index)
 {
-   kosm_unsupported("threadgroup memory (S_THREADGROUP_MEMORY, planned)");
-   CB_OF(encoder)->failed = true;
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   if (!cb->dev->v14 || index >= 32) {
+      kosm_unsupported("threadgroup memory (S_THREADGROUP_MEMORY, 1.4)");
+      cb->failed = true;
+      return;
+   }
+   struct kosm_s_tg_mem *r = (void *)s_reserve(cb, sizeof(*r));
+   r->hdr = KOSM_HDR(KOSM_OP_S_THREADGROUP_MEMORY,
+                    KOSM_WORDS(struct kosm_s_tg_mem), index);
+   r->length = length;
 }
 
 void
