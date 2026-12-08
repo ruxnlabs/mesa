@@ -211,6 +211,9 @@ struct air_ctx {
    /* Which argument a stage input, a system value or a binding is. */
    int input_arg[AIR_IO_SLOTS];
    struct air_io_slot inputs[AIR_IO_SLOTS];
+   /* A fragment input read by load_interpolated_input: an argument of
+    * Metal's interpolant<T, P>, read by calls. */
+   bool interpolant[AIR_IO_SLOTS];
    /* A fragment function's colour attachment read, load_output, as an
     * argument of its own: Metal's [[color(n)]]. -1 where none is read. */
    int fetch_arg[8];
@@ -1630,6 +1633,90 @@ emit_load_input(struct air_ctx *ctx, nir_intrinsic_instr *intr)
               intr->def.num_components);
 }
 
+/*
+ * A fragment input read where the shader says, at an offset or at a sample
+ * by its number (interpolateAtOffset, interpolateAtSample): load_interpolated_input
+ * on Metal's interpolant<T, P>, as Apple's public compiler writes
+ *
+ *   in.a.interpolate_at_offset(o)  air.interpolate_offset_perspective.v4f32(
+ *                                     %struct._interpolant_t addrspace(1)*,
+ *                                     <2 x float>)
+ *   in.a.interpolate_at_sample(s)  air.interpolate_sample_perspective.v4f32(
+ *                                     ..., i32)
+ *
+ * and _center_ and _centroid_ with no operand (probes p1.metal). Every read
+ * of such an input goes through the interpolant, at the centre, the centroid
+ * or the shader's sample too.
+ */
+static void
+emit_load_interpolated_input(struct air_ctx *ctx, nir_intrinsic_instr *intr)
+{
+   nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
+   unsigned location = nir_intrinsic_io_semantics(intr).location;
+   if (!nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1])) {
+      fail(ctx, "an interpolated input indexed by a variable");
+      return;
+   }
+   if (location >= AIR_IO_SLOTS || ctx->input_arg[location] < 0 ||
+       !ctx->interpolant[location] || bary == NULL) {
+      fail(ctx, "interpolated input %u, which no interpolant declares",
+           location);
+      return;
+   }
+   const struct air_io_slot *slot = &ctx->inputs[location];
+   struct air_type *type =
+      type_for(ctx, nir_type_float, slot->bit_size, slot->components);
+   struct air_value *args[2] = {arg(ctx, ctx->input_arg[location]), NULL};
+   unsigned count = 1;
+   const char *where;
+   switch (bary->intrinsic) {
+   case nir_intrinsic_load_barycentric_pixel:
+      where = "center";
+      break;
+   case nir_intrinsic_load_barycentric_centroid:
+      where = "centroid";
+      break;
+   case nir_intrinsic_load_barycentric_sample:
+      where = "sample";
+      args[count++] = sysval(ctx, AIR_SYSVAL_SAMPLE_ID);
+      break;
+   case nir_intrinsic_load_barycentric_at_sample:
+      where = "sample";
+      args[count++] =
+         resize_int(ctx, to_int(ctx, get_src(ctx, bary->src[0])), 32, true);
+      break;
+   case nir_intrinsic_load_barycentric_at_offset: {
+      /* Vulkan's offset is from the pixel's centre, Metal's from its
+       * corner, as nir_to_msl writes it. */
+      struct air_value *offset = to_float(ctx, get_src(ctx, bary->src[0]));
+      where = "offset";
+      args[count++] = fbinop(
+         ctx, AIR_OP_FADD, offset,
+         splat(ctx, air_const_float(element_type_of(offset), 0.5),
+               components_of(offset)));
+      break;
+   }
+   default:
+      fail(ctx, "an input interpolated by %s",
+           nir_intrinsic_infos[bary->intrinsic].name);
+      return;
+   }
+   char suffix[16], name[80];
+   type_suffix(suffix, sizeof(suffix), type);
+   snprintf(name, sizeof(name), "air.interpolate_%s_%s.%s", where,
+            slot->interpolation == INTERP_MODE_NOPERSPECTIVE
+               ? "no_perspective"
+               : "perspective",
+            suffix);
+   struct air_value *value = air_call(ctx, name, type, args, count);
+   uint8_t components[4];
+   unsigned first = nir_intrinsic_component(intr);
+   for (unsigned i = 0; i < intr->def.num_components; i++)
+      components[i] = first + i;
+   ctx->defs[intr->def.index] =
+      swizzle(ctx, value, components, intr->def.num_components);
+}
+
 static void
 emit_load_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 {
@@ -2436,6 +2523,16 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    switch (intr->intrinsic) {
    case nir_intrinsic_load_input:
       emit_load_input(ctx, intr);
+      break;
+   case nir_intrinsic_load_interpolated_input:
+      emit_load_interpolated_input(ctx, intr);
+      break;
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_at_sample:
+   case nir_intrinsic_load_barycentric_at_offset:
+      /* Read where load_interpolated_input reads them. */
       break;
    case nir_intrinsic_store_output:
       emit_store_output(ctx, intr);
@@ -3576,6 +3673,21 @@ add_stage_inputs(struct air_ctx *ctx)
       return;
 
    air_gather_io(ctx->nir, nir_var_shader_in, ctx->inputs);
+   if (fragment) {
+      nir_foreach_function_impl(impl, ctx->nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               unsigned location = nir_intrinsic_io_semantics(intr).location;
+               if (intr->intrinsic == nir_intrinsic_load_interpolated_input &&
+                   location < AIR_IO_SLOTS)
+                  ctx->interpolant[location] = true;
+            }
+         }
+      }
+   }
    for (unsigned location = 0; location < AIR_IO_SLOTS; location++) {
       const struct air_io_slot *slot = &ctx->inputs[location];
       struct md_list md = {.count = 1};
@@ -3614,7 +3726,25 @@ add_stage_inputs(struct air_ctx *ctx)
          md_add_string(ctx, &md, "air.fragment_input");
          md_add_string(ctx, &md, user);
          bool is_int = slot->base_type != nir_type_float;
-         if (slot->interpolation == INTERP_MODE_FLAT || is_int) {
+         if (ctx->interpolant[location]) {
+            if (is_int || slot->interpolation == INTERP_MODE_FLAT) {
+               fail(ctx, "a flat input interpolated");
+               continue;
+            }
+            md_add_string(ctx, &md, "air.interpolation_function");
+            md_add_string(ctx, &md,
+                          slot->interpolation == INTERP_MODE_NOPERSPECTIVE
+                             ? "air.no_perspective"
+                             : "air.perspective");
+            md_add_type_and_name(ctx, &md, type_name, slot->name);
+            ctx->input_arg[location] = add_arg(
+               ctx,
+               air_type_typed_pointer(
+                  ctx->m, air_type_opaque_struct(ctx->m, "struct._interpolant_t"),
+                  AIR_AS_DEVICE),
+               &md);
+            continue;
+         } else if (slot->interpolation == INTERP_MODE_FLAT || is_int) {
             md_add_string(ctx, &md, "air.flat");
          } else {
             md_add_string(ctx, &md, slot->sample     ? "air.sample"
@@ -3670,6 +3800,7 @@ sysvals_of(const nir_intrinsic_instr *intr, bool need[AIR_NUM_SYSVALS])
       break;
    case nir_intrinsic_load_sample_id:
    case nir_intrinsic_load_sample_pos:
+   case nir_intrinsic_load_barycentric_sample:
       need[AIR_SYSVAL_SAMPLE_ID] = true;
       break;
    case nir_intrinsic_load_sample_mask_in:
