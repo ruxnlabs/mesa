@@ -18,6 +18,9 @@ struct kk_image_layout;
 
 /* Device creation */
 mtl_device *mtl_device_create(void);
+/* Whether the device can never work again (Kosmodrom: its context was lost,
+ * or the Mac's helper that served it died); a new mtl_device_create may. */
+bool mtl_device_is_lost(mtl_device *dev);
 
 /* Device operations */
 void mtl_start_gpu_capture(mtl_device *mtl_dev_handle, const char *directory);
