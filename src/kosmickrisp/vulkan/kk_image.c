@@ -171,17 +171,15 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
 {
    VkFormatFeatureFlags2 features = 0;
 
-#if KK_PVG
-   /* A linear texture is a texture over a buffer, which the guest's bridge
-    * does not make yet. Programs then take the staging path. */
+#if KK_PVG && !KK_REMOTE
+   /* A linear texture is a texture over a buffer, which the pvg bridge does
+    * not make yet. Programs then take the staging path. */
    if (tiling == VK_IMAGE_TILING_LINEAR)
       return 0;
-#if !KK_REMOTE
    /* Nor does the pvg bridge write non-BC compressed textures. Mesa's state
     * tracker then decompresses on the CPU. */
    if (vk_format_is_compressed(vk_format) && !vk_format_is_bc(vk_format))
       return 0;
-#endif
 #endif
 
    if (!pdev->info.supports_bc_texture_compression &&
@@ -216,6 +214,16 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
    if (pdev->info.gpu_apple_family < va_format->gpu_family ||
        va_format->image_feats == 0)
       return 0;
+
+#if KK_REMOTE
+   /* Kosmodrom's helper makes a linear texture over guest memory only of a
+    * format Metal gives a linear alignment for (caps.linear_align_log2):
+    * colour formats, not depth or stencil. */
+   if (tiling == VK_IMAGE_TILING_LINEAR &&
+       !mtl_device_takes_linear_texture(pdev->mtl_dev_handle,
+                                        va_format->mtl_pixel_format))
+      return 0;
+#endif
 
    // Textures can at least be sampled
    features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
