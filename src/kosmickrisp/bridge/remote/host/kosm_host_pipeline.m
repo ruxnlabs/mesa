@@ -720,7 +720,10 @@ static struct kosm_host_pipeline *
 pipeline_new(struct kosm_host_pipelines *p)
 {
    struct kosm_host_pipeline *pl = calloc(1, sizeof(*pl));
-   pl->refs = 2; /* the caller's and the build's */
+   /* the caller's, the build's and the queue's turn's: a waiter may start
+    * the build ahead of the queue (kosm_host_pipeline_wait), it may end and
+    * the caller let go before the turn comes, which then looks at pl */
+   pl->refs = 3;
    pl->owner = p;
    pl->done = dispatch_group_create();
    dispatch_group_enter(pl->done);
@@ -785,7 +788,10 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
                                          }];
       }
    };
-   dispatch_async(p->queue, ^{ queue_start(p, pl); });
+   dispatch_async(p->queue, ^{
+      queue_start(p, pl);
+      kosm_host_pipeline_release(pl);
+   });
    return pl;
 }
 
@@ -817,7 +823,10 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
                                           }];
       }
    };
-   dispatch_async(p->queue, ^{ queue_start(p, pl); });
+   dispatch_async(p->queue, ^{
+      queue_start(p, pl);
+      kosm_host_pipeline_release(pl);
+   });
    return pl;
 }
 
