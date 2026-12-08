@@ -30,6 +30,9 @@ struct lower_descriptors_ctx {
    bool clamp_desc_array_bounds;
    nir_address_format ubo_addr_format;
    nir_address_format ssbo_addr_format;
+
+   /* lower_rgb32_texel_buffer added control flow. */
+   bool added_control_flow;
 };
 
 static const struct kk_descriptor_set_binding_layout *
@@ -471,6 +474,71 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    }
 }
 
+/* A texel buffer fetch or size whose view may be RGB32 held as R32 (see
+ * kk_texel_buffer_descriptor): the descriptor says which, at run time. The
+ * fetch reads three texels and sets alpha to one, the size is divided by
+ * three. Called with tex already lowered to a texture handle.
+ */
+static void
+lower_rgb32_texel_buffer(nir_builder *b, nir_tex_instr *tex,
+                         nir_deref_instr *deref,
+                         struct lower_descriptors_ctx *ctx)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF ||
+       (tex->op != nir_texop_txf && tex->op != nir_texop_txs))
+      return;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *rgb32 = nir_ine_imm(
+      b,
+      load_resource_deref_desc(
+         b, 1, 32, deref, offsetof(struct kk_texel_buffer_descriptor, rgb32),
+         ctx),
+      0);
+
+   if (tex->op == nir_texop_txs) {
+      b->cursor = nir_after_instr(&tex->instr);
+      nir_def *size = &tex->def;
+      nir_def *res = nir_bcsel(b, rgb32, nir_udiv_imm(b, size, 3), size);
+      nir_def_rewrite_uses_after(size, res);
+      return;
+   }
+
+   int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   assert(coord_idx >= 0);
+   nir_def *coord = tex->src[coord_idx].src.ssa;
+   unsigned n = tex->def.num_components, bits = tex->def.bit_size;
+
+   ctx->added_control_flow = true;
+   nir_push_if(b, rgb32);
+   nir_def *comps[4];
+   {
+      /* An index past the last element stays past it after the multiply. */
+      nir_def *first =
+         nir_imul_imm(b, nir_umin_imm(b, coord, UINT32_MAX / 3 - 1), 3);
+      for (unsigned c = 0; c < 3; c++) {
+         nir_def *index = nir_iadd_imm(b, first, c);
+         nir_tex_instr *part =
+            nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+         /* Not yet inserted: its sources are in no use list. */
+         part->src[coord_idx].src = nir_src_for_ssa(index);
+         nir_builder_instr_insert(b, &part->instr);
+         comps[c] = nir_channel(b, &part->def, 0);
+      }
+      comps[3] = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float
+                    ? nir_imm_floatN_t(b, 1.0, bits)
+                    : nir_imm_intN_t(b, 1, bits);
+   }
+   nir_def *rgb = nir_vec(b, comps, n);
+   nir_push_else(b, NULL);
+   nir_tex_instr *whole =
+      nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   nir_builder_instr_insert(b, &whole->instr);
+   nir_pop_if(b, NULL);
+
+   nir_def_replace(&tex->def, nir_if_phi(b, rgb, &whole->def));
+}
+
 static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex,
           struct lower_descriptors_ctx *ctx)
@@ -605,6 +673,9 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
       nir_tex_instr_add_src(tex, nir_tex_src_min_lod, lod_min);
       nir_tex_instr_add_src(tex, nir_tex_src_max_lod_kk, lod_max);
    }
+
+   lower_rgb32_texel_buffer(b, tex, nir_src_as_deref(nir_src_for_ssa(texture)),
+                            ctx);
 
    return true;
 }
@@ -811,6 +882,11 @@ kk_nir_lower_descriptors(nir_shader *nir,
 
    bool pass_lower_ssbo = nir_shader_intrinsics_pass(
       nir, lower_ssbo_descriptor, nir_metadata_control_flow, &ctx);
+
+   if (ctx.added_control_flow) {
+      nir_foreach_function_impl(impl, nir)
+         nir_progress(true, impl, nir_metadata_none);
+   }
 
    if (used_tex_sets_mask_out != NULL)
       *used_tex_sets_mask_out = ctx.used_tex_sets_mask;

@@ -642,7 +642,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
                        const VkBufferView bufferView, uint32_t binding,
                        uint32_t elem)
 {
-   struct kk_storage_image_descriptor desc = {};
+   struct kk_texel_buffer_descriptor desc = {};
 #if KK_PVG
    uint32_t id = 0;
 #endif
@@ -650,6 +650,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
       VK_FROM_HANDLE(kk_buffer_view, view, bufferView);
 
       assert(view->mtl_texel_buffer_handle);
+      desc.rgb32 = view->rgb32;
 #if KK_PVG
       uint64_t gpu_id = pvg_get_or_place_tex_id(&view->texel_buffer_gpu_id,
                                                 view->mtl_texel_buffer_handle);
