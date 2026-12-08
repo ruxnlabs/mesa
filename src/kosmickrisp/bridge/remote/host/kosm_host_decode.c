@@ -2754,6 +2754,16 @@ stream_record(struct kh_stream *s, bool *end)
       for (uint32_t i = 0; i < arg; i++) {
          vp[i] = (struct mtl_viewport){v[i].x, v[i].y, v[i].width,
                                        v[i].height, v[i].znear, v[i].zfar};
+         /* Vulkan has no viewport of NaN or infinite numbers; Metal's
+          * validation asserts on one ("originX must not be NaN") */
+         if (!isfinite(v[i].x) || !isfinite(v[i].y) || !isfinite(v[i].width) ||
+             !isfinite(v[i].height) || !isfinite(v[i].znear) ||
+             !isfinite(v[i].zfar)) {
+            snprintf(s->why, sizeof(s->why),
+                     "viewport %u: %g %g %g %g depth %g %g", i, v[i].x, v[i].y,
+                     v[i].width, v[i].height, v[i].znear, v[i].zfar);
+            return KOSM_ERR_RANGE;
+         }
       }
       mtl_set_viewports(s->enc, vp, arg);
       return KOSM_ERR_NONE;
