@@ -100,6 +100,14 @@ struct kk_shader_info {
          bool has_ds;
          bool has_depth_write;
          bool has_stencil_test;
+
+         /* The pipeline's GS as poly lowered it, when it has one. With
+          * passthrough_gs it is no stage of the application's: the last
+          * stage before rasterization captures transform feedback, which
+          * the GS machinery does, so the pipeline got a GS that hands the
+          * primitives through. */
+         bool passthrough_gs;
+         struct poly_gs_info gs;
       } vs;
 
       struct {
@@ -127,6 +135,18 @@ struct kk_shader_info {
  * dispatched with */
 #define KK_POLY_WG_SIZE 64u
 
+/* The compute passes a GS with transform feedback has beside its own: the
+ * count of what each input primitive emits (only where that is not known
+ * when compiling), poly's pre-GS kernel, which turns the counts into where
+ * each primitive lands in the buffers, how many fit and the counters, and
+ * the capture, which writes the vertices. */
+enum kk_xfb_pass {
+   KK_XFB_PASS_COUNT,
+   KK_XFB_PASS_PRE_GS,
+   KK_XFB_PASS_CAPTURE,
+   KK_XFB_PASS_NUM,
+};
+
 /* Metal handles for binding. */
 struct kk_pipeline_handles {
    union {
@@ -135,6 +155,8 @@ struct kk_pipeline_handles {
          /* VS, TCS, TES and the GS compute pass at most run before the render
           * pipeline. */
          mtl_compute_pipeline_state *pre_render[4];
+         /* NULL where the pipeline has no such pass */
+         mtl_compute_pipeline_state *xfb[KK_XFB_PASS_NUM];
          mtl_depth_stencil_state *ds_handle;
          uint32_t pre_render_count;
       } gfx;
@@ -159,6 +181,8 @@ struct kk_shader {
    /* Compute pass of a GS. Its rasterization VS is in
     * msl_data[MESA_SHADER_GEOMETRY]. */
    struct msl_compile_data gs_main;
+   /* Transform feedback passes of a GS, code NULL where there is none. */
+   struct msl_compile_data gs_xfb[KK_XFB_PASS_NUM];
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,

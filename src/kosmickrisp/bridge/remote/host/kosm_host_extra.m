@@ -52,6 +52,17 @@ static const struct kh_format formats[] = {
    F(BC5_RGSnorm, 0, FLOAT), F(BC6H_RGBFloat, 0, FLOAT),
    F(BC6H_RGBUfloat, 0, FLOAT), F(BC7_RGBAUnorm, 0, FLOAT),
    F(BC7_RGBAUnorm_sRGB, 0, FLOAT),
+   F(EAC_R11Unorm, 0, FLOAT), F(EAC_R11Snorm, 0, FLOAT),
+   F(EAC_RG11Unorm, 0, FLOAT), F(EAC_RG11Snorm, 0, FLOAT),
+   F(EAC_RGBA8, 0, FLOAT), F(EAC_RGBA8_sRGB, 0, FLOAT),
+   F(ETC2_RGB8, 0, FLOAT), F(ETC2_RGB8_sRGB, 0, FLOAT),
+   F(ETC2_RGB8A1, 0, FLOAT), F(ETC2_RGB8A1_sRGB, 0, FLOAT),
+#define ASTC(n) F(ASTC_##n##_sRGB, 0, FLOAT), F(ASTC_##n##_LDR, 0, FLOAT), \
+                F(ASTC_##n##_HDR, 0, FLOAT)
+   ASTC(4x4), ASTC(5x4), ASTC(5x5), ASTC(6x5), ASTC(6x6), ASTC(8x5),
+   ASTC(8x6), ASTC(8x8), ASTC(10x5), ASTC(10x6), ASTC(10x8), ASTC(10x10),
+   ASTC(12x10), ASTC(12x12),
+#undef ASTC
    F(Depth16Unorm, 2, DEPTH), F(Depth32Float, 4, DEPTH),
    F(Stencil8, 1, STENCIL), F(Depth32Float_Stencil8, 0, DS),
    F(X32_Stencil8, 0, STENCIL),
@@ -113,12 +124,13 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
        * the validation layer). The 56 GPU restarts once seen in 4-sample
        * passes came from the pass's raster sample count (fixed in
        * render_begin); after it the renderpass group ran with 2 and 4
-       * samples without a restart and as PVG. So 2 and 4 are offered
-       * unless GUESTHOUSE_KOSM_MSAA=0; 8 only with GUESTHOUSE_KOSM_SAMPLES8=1
-       * (one 8-sample restart was never run again). */
+       * samples without a restart and as PVG, and the multisample group's
+       * 8-sample cases ran without one too. So 2, 4 and 8 are offered;
+       * GUESTHOUSE_KOSM_MSAA=0 offers one only, GUESTHOUSE_KOSM_SAMPLES8=0
+       * up to 4. */
       const char *ms = getenv("GUESTHOUSE_KOSM_MSAA");
       const char *s8 = getenv("GUESTHOUSE_KOSM_SAMPLES8");
-      const uint32_t top = ms && ms[0] == '0' ? 1 : s8 && s8[0] == '1' ? 8 : 4;
+      const uint32_t top = ms && ms[0] == '0' ? 1 : s8 && s8[0] == '0' ? 4 : 8;
       caps->sample_counts = 0;
       for (uint32_t s = 1; s <= top; s *= 2)
          if ([dev supportsTextureSampleCount:s])
@@ -130,6 +142,12 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
          caps->features |= KOSM_FEATURE_BC | KOSM_FEATURE_BC_3D;
       if (dev.supports32BitFloatFiltering)
          caps->features |= KOSM_FEATURE_FLOAT32_FILTERING;
+      /* ETC2, EAC and ASTC (LDR and HDR) are Apple GPU formats; every
+       * Apple silicon Mac's GPU is Apple7 or later */
+      if ([dev supportsFamily:MTLGPUFamilyApple2])
+         caps->features |= KOSM_FEATURE_ETC2;
+      if ([dev supportsFamily:MTLGPUFamilyApple6])
+         caps->features |= KOSM_FEATURE_ASTC;
       caps->sparse_tile_bytes = 0;
       caps->buffer_align = 256;
       caps->region_align = KOSM_HOST_PAGE;
@@ -263,6 +281,22 @@ kh_x_library(void *device, uint32_t kind, const void *bytes, uint64_t size)
       if (!lib && err)
          NSLog(@"kosm_host: library refused: %@", err.localizedDescription);
       return lib;
+   }
+}
+
+/* A library's function by name: its MTLFunctionType (1 vertex, 2 fragment,
+ * 3 kernel, ...), or 0 when the library has no function of that name. */
+uint32_t
+kh_x_function_type(void *library, const char *name)
+{
+   @autoreleasepool {
+      NSString *n = [NSString stringWithCString:name encoding:NSASCIIStringEncoding];
+      if (!n)
+         return 0;
+      id<MTLFunction> f = [(id<MTLLibrary>)library newFunctionWithName:n];
+      const uint32_t type = f ? (uint32_t)f.functionType : 0;
+      [f release];
+      return type;
    }
 }
 

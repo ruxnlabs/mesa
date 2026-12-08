@@ -36,6 +36,10 @@ struct kk_air_state {
    bool centroid[VARYING_SLOT_MAX];
    bool sample[VARYING_SLOT_MAX];
    bool interpolated[VARYING_SLOT_MAX];
+   /* Read at an offset or at a sample by its number somewhere: every read
+    * of the location is left a load_interpolated_input, which src/air
+    * writes as a call on Metal's interpolant<T, P>. */
+   bool interpolant[VARYING_SLOT_MAX];
    bool uses_slot[3];
    const char *error;
 };
@@ -169,12 +173,18 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       case nir_intrinsic_load_barycentric_sample:
          state->sample[io.location] = true;
          break;
+      case nir_intrinsic_load_barycentric_at_offset:
+      case nir_intrinsic_load_barycentric_at_sample:
+         break;
       default:
-         state->error = "an input interpolated at an offset or a sample";
+         state->error = "an input interpolated with barycentrics of another "
+                        "kind";
          return false;
       }
       state->interpolation[io.location] = nir_intrinsic_interp_mode(bary);
       state->interpolated[io.location] = true;
+      if (state->interpolant[io.location])
+         return false;
       nir_def *value = nir_load_input(
          b, intr->def.num_components, intr->def.bit_size, intr->src[1].ssa,
          .base = nir_intrinsic_base(intr),
@@ -212,6 +222,28 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 }
 
+/* The locations read at an offset or at a sample by its number. */
+static bool
+find_interpolants(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct kk_air_state *state = data;
+   if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
+      return false;
+   nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
+   nir_io_semantics io = nir_intrinsic_io_semantics(intr);
+   if (bary && io.location < VARYING_SLOT_MAX &&
+       (bary->intrinsic == nir_intrinsic_load_barycentric_at_offset ||
+        bary->intrinsic == nir_intrinsic_load_barycentric_at_sample)) {
+      /* src/air takes the location as the load names it. */
+      if (!nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]))
+         state->error = "an input interpolated at an offset or a sample, "
+                        "indexed by a variable";
+      else
+         state->interpolant[io.location] = true;
+   }
+   return false;
+}
+
 static const struct glsl_type *
 io_type(nir_alu_type type, unsigned components)
 {
@@ -242,18 +274,32 @@ add_io_variables(nir_shader *nir, struct kk_air_state *state)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (intr->intrinsic != nir_intrinsic_load_input &&
+             intr->intrinsic != nir_intrinsic_load_interpolated_input &&
              intr->intrinsic != nir_intrinsic_store_output)
             continue;
          nir_io_semantics io = nir_intrinsic_io_semantics(intr);
-         bool input = intr->intrinsic == nir_intrinsic_load_input;
+         bool input = intr->intrinsic != nir_intrinsic_store_output;
          unsigned components =
             nir_intrinsic_component(intr) +
             (input ? intr->def.num_components
                    : util_last_bit(nir_intrinsic_write_mask(intr)));
          nir_alu_type type = input ? nir_intrinsic_dest_type(intr)
                                    : nir_intrinsic_src_type(intr);
-         unsigned slots = MAX2(io.num_slots, 1);
-         for (unsigned s = 0; s < slots; s++) {
+         /* num_slots is the size of the variable the load or store was
+          * of, not what it reads or writes: poly's rasterization shader
+          * stores gl_Position alone with num_slots 4, which made three
+          * outputs (COL0, COL1, FOGC) that nothing wrote and that src/air
+          * refuses. A constant offset names the one slot. */
+         nir_src *offset = &intr->src[intr->intrinsic ==
+                                            nir_intrinsic_load_input
+                                         ? 0
+                                         : 1];
+         unsigned first = 0, slots = MAX2(io.num_slots, 1);
+         if (nir_src_is_const(*offset)) {
+            first = nir_src_as_uint(*offset);
+            slots = first + 1;
+         }
+         for (unsigned s = first; s < slots; s++) {
             unsigned location = io.location + s;
             if (input && location < VARYING_SLOT_MAX) {
                in[location].components =
@@ -351,8 +397,12 @@ kk_compile_air(nir_shader *nir, struct msl_compile_data *data)
       memset(&nir->info.cs, 0, sizeof(nir->info.cs));
    }
 
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_intrinsic,
-            nir_metadata_control_flow, &state);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      nir_shader_intrinsics_pass(nir, find_interpolants, nir_metadata_all,
+                                 &state);
+   if (!state.error)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_intrinsic,
+               nir_metadata_control_flow, &state);
    if (state.error) {
       fprintf(stderr, "kk: air: %s\n", state.error);
       goto out;

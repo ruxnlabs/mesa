@@ -1311,7 +1311,12 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    }
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
-   /* Memory a thread group shares: one array of bytes, with offsets. */
+   /* Memory a thread group shares: one array of bytes, with offsets.
+    * A driver that laid it out already (KosmicKrisp) leaves its variables
+    * behind with no deref left; laid out again they would be placed after
+    * info.shared_size, and the array would be twice as large as the
+    * shader's memory. */
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_shared, NULL);
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
             glsl_get_natural_size_align_bytes);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,

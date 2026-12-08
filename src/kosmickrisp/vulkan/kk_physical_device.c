@@ -155,17 +155,19 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_shader_stencil_export = true,
       .EXT_subgroup_size_control = true,
       .EXT_texel_buffer_alignment = true,
-      /* The pvg bridge writes no compressed texture. */
-      .EXT_texture_compression_astc_hdr = !KK_PVG,
+      /* The pvg bridge writes no compressed texture, a Kosmodrom helper ASTC
+       * when it says so. */
+      .EXT_texture_compression_astc_hdr =
+         pdev->info.supports_astc_texture_compression,
+      /* Seen with Kosmodrom only. */
+      .EXT_transform_feedback = KK_REMOTE,
       .EXT_tooling_info = true,
-      /* Nor one of several planes. */
-      .EXT_ycbcr_2plane_444_formats = !KK_PVG,
+      /* Nor one of several planes. Kosmodrom makes each plane a texture
+       * of its own, as for the other multi-plane formats. */
+      .EXT_ycbcr_2plane_444_formats = !KK_PVG || KK_REMOTE,
 
       /* Vulkan 1.4 */
-      /* Reads of attachments in a shader: on pvg not shown yet to compile
-       * and draw (an attachment read as a texture is a 2D array read at the
-       * layer's number). */
-      .KHR_dynamic_rendering_local_read = !KK_PVG,
+      .KHR_dynamic_rendering_local_read = KK_PVG_LOCAL_READ,
       .KHR_global_priority = true,
       .KHR_line_rasterization = true,
       .KHR_index_type_uint8 = true,
@@ -217,10 +219,13 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_attachment_feedback_loop_layout = true,
       .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_blend_operation_advanced = true,
-      .EXT_border_color_swizzle = KK_EXPERIMENTAL(CUSTOM_BORDER),
+      /* Custom borders are the shader's (kk_nir_lower_custom_border.c) and
+       * need two samplers of the bridge's, so Kosmodrom has them at any
+       * helper; upstream and the pvg bridge only behind the flag. */
+      .EXT_border_color_swizzle = KK_REMOTE || KK_EXPERIMENTAL(CUSTOM_BORDER),
       .EXT_calibrated_timestamps = true,
       .EXT_conditional_rendering = true,
-      .EXT_custom_border_color = KK_EXPERIMENTAL(CUSTOM_BORDER),
+      .EXT_custom_border_color = KK_REMOTE || KK_EXPERIMENTAL(CUSTOM_BORDER),
       .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
       .EXT_depth_clip_control = true,
@@ -250,8 +255,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_provoking_vertex = true,
       .EXT_robustness2 = true,
       /* The pvg bridge writes no sample positions: no field of render 26
-       * or command of the wire is known for them. */
-      .EXT_sample_locations = !KK_PVG,
+       * or command of the wire is known for them. Kosmodrom's
+       * S_RENDER_BEGIN carries them. */
+      .EXT_sample_locations = !KK_PVG || KK_REMOTE,
       .EXT_shader_atomic_float = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
@@ -317,9 +323,9 @@ kk_get_device_features(
       .shaderTessellationAndGeometryPointSize = true,
       .shaderUniformBufferArrayDynamicIndexing = true,
       .tessellationShader = true,
-      .textureCompressionASTC_LDR = !KK_PVG,
+      .textureCompressionASTC_LDR = info->supports_astc_texture_compression,
       .textureCompressionBC = info->supports_bc_texture_compression,
-      .textureCompressionETC2 = !KK_PVG,
+      .textureCompressionETC2 = info->supports_etc2_texture_compression,
       .vertexPipelineStoresAndAtomics = true,
 
       /* Vulkan 1.1 */
@@ -396,13 +402,13 @@ kk_get_device_features(
       .subgroupSizeControl = true,
       .synchronization2 = true,
       .texelBufferAlignment = true,
-      .textureCompressionASTC_HDR = !KK_PVG,
+      .textureCompressionASTC_HDR = info->supports_astc_texture_compression,
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
 
       /* Vulkan 1.4 */
       .bresenhamLines = true,
-      .dynamicRenderingLocalRead = !KK_PVG,
+      .dynamicRenderingLocalRead = KK_PVG_LOCAL_READ,
       .globalPriorityQuery = true,
       .hostImageCopy = !KK_PVG,
       .indexTypeUint8 = true,
@@ -524,7 +530,7 @@ kk_get_device_features(
       .extendedDynamicState3LineRasterizationMode = true,
       .extendedDynamicState3PolygonMode = true,
       .extendedDynamicState3ProvokingVertexMode = true,
-      .extendedDynamicState3SampleLocationsEnable = !KK_PVG,
+      .extendedDynamicState3SampleLocationsEnable = !KK_PVG || KK_REMOTE,
       .extendedDynamicState3TessellationDomainOrigin = true,
 
       /* EXT_image_2d_view_of_3d */
@@ -556,6 +562,10 @@ kk_get_device_features(
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexLast = true,
+
+      /* VK_EXT_transform_feedback */
+      .transformFeedback = supported_extensions->EXT_transform_feedback,
+      .geometryStreams = supported_extensions->EXT_transform_feedback,
 
       /* VK_EXT_shader_replicated_composites */
       .shaderReplicatedComposites = true,
@@ -698,9 +708,10 @@ kk_get_device_properties(
       .maxFramebufferLayers = 2048,
       .framebufferColorSampleCounts = sample_counts,
       .framebufferDepthSampleCounts = sample_counts,
-#if KK_PVG
+#if KK_PVG && !KK_REMOTE
       /* A pass with no attachment has one sample: render 26 has no field
-       * known for its default sample count. */
+       * known for its default sample count. Kosmodrom's S_RENDER_BEGIN
+       * carries it (samples). */
       .framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT,
 #else
       .framebufferNoAttachmentsSampleCounts = sample_counts,
@@ -1355,6 +1366,18 @@ get_metal_limits(struct kk_physical_device *pdev)
       mtl_device_supports_32_bit_float_filtering(pdev->mtl_dev_handle);
    pdev->info.gpu_apple_family =
       mtl_device_get_gpu_apple_family(pdev->mtl_dev_handle);
+#if KK_REMOTE
+   pdev->info.bridge_depth_bounds =
+      mtl_device_takes_depth_bounds(pdev->mtl_dev_handle);
+   pdev->info.supports_etc2_texture_compression =
+      mtl_device_supports_etc2_texture_compression(pdev->mtl_dev_handle);
+   pdev->info.supports_astc_texture_compression =
+      mtl_device_supports_astc_texture_compression(pdev->mtl_dev_handle);
+#else
+   pdev->info.bridge_depth_bounds = !KK_PVG;
+   pdev->info.supports_etc2_texture_compression = !KK_PVG;
+   pdev->info.supports_astc_texture_compression = !KK_PVG;
+#endif
 
    /* Determine the supported MSL version based on the OS. The version used to
     * compile determines what features are available. */
@@ -1438,6 +1461,15 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
    if (pdev->info.gpu_apple_family >= 9) {
       settings->disabled_workarounds |= BITFIELD64_BIT(10);
       settings->disabled_workarounds |= BITFIELD64_BIT(19);
+   }
+
+   /* Workarounds forced on whatever the GPU or the OS, to test a path this
+    * Mac does not take (e.g. 19, M1/M2 only, on an M5). */
+   list = debug_get_option("MESA_KK_FORCE_WORKAROUNDS", "");
+   for (unsigned n; n = strcspn(list, ","), *list; list += MAX2(1, n)) {
+      int index = atoi(list);
+      if (index >= 0 && index < 64)
+         settings->disabled_workarounds &= ~BITFIELD64_BIT(index);
    }
 }
 
