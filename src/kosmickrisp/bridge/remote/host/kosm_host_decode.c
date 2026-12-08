@@ -1920,6 +1920,7 @@ struct kh_stream {
    uint32_t chunks;
    uint32_t rec[256];                 /* the copy of the current record */
    uint32_t words;
+   char why[96];                      /* the check that failed, if it says */
    /* encoder state */
    void *cmd;
    void *enc;
@@ -2055,6 +2056,14 @@ held_flush(struct kh_stream *s)
  * GUESTHOUSE_KOSM_BARRIER_STAGES_FILE or kosm/barrier-stages (0 or 1). */
 #define KH_STAGES_RENDER  ((uint32_t)(MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT))
 #define KH_STAGES_COMPUTE ((uint32_t)(MTL_STAGE_DISPATCH | MTL_STAGE_BLIT))
+/* every stage of a render and of a compute encoder, as Metal's validation
+ * names them for an encoder barrier */
+#define KH_STAGES_RENDER_ALL                                                 \
+   ((uint32_t)(MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_TILE |       \
+               MTL_STAGE_OBJECTS | MTL_STAGE_MESH))
+#define KH_STAGES_COMPUTE_ALL                                                \
+   ((uint32_t)(MTL_STAGE_DISPATCH | MTL_STAGE_BLIT |                          \
+               MTL_STAGE_ACCELERATION_STRUCTURE))
 
 static int
 barrier_stages(void)
@@ -2596,6 +2605,17 @@ stream_record(struct kh_stream *s, bool *end)
           (b->after & ~(uint32_t)MTL_STAGE_ALL) ||
           (b->before & ~(uint32_t)MTL_STAGE_ALL))
          return !s->enc ? KOSM_ERR_STREAM : KOSM_ERR_RANGE;
+      /* Metal takes no barrier without stages, and an encoder barrier only
+       * with stages its encoder has (KosmicKrisp writes none other) */
+      const uint32_t mine =
+         s->enc_kind == 1 ? KH_STAGES_RENDER_ALL : KH_STAGES_COMPUTE_ALL;
+      if (!b->after || !b->before ||
+          (arg == KOSM_BARRIER_ENCODER_STAGES && ((b->after | b->before) & ~mine))) {
+         snprintf(s->why, sizeof(s->why),
+                  "barrier %u: stages 0x%x before 0x%x in a %s encoder", arg,
+                  b->after, b->before, s->enc_kind == 1 ? "render" : "compute");
+         return KOSM_ERR_RANGE;
+      }
       if (arg == KOSM_BARRIER_STAGES && late_barrier() && s->q && b->after) {
          s->held_after = b->after;
          s->held_before = b->before;
@@ -3430,7 +3450,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          kh_describe(c, s.rec, s.words, what + 15, sizeof(what) - 15);
       }
       kh_refuse_text(c, err, w->ring_end, s.words ? kosm_hdr_op(s.rec[0]) : 0,
-                     what, "");
+                     what, s.why);
       kh_x_pool_drain(&pool);
       kh_commit_skipped(q, w); /* never committed, done all the same */
       return;
