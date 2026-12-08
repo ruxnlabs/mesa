@@ -1133,6 +1133,126 @@ create_sampler(struct kh_ctx *c, const struct kosm_create_sampler *s)
    return err;
 }
 
+/* A Metal library file (src/air/air_metallib.c writes it): its header's
+ * sections inside the file, the function list's entries and the metadata
+ * groups behind it each a row of tagged fields that ends with ENDT exactly
+ * at its length, a NAME with its 0, and where a function's parts begin
+ * inside their sections. Metal reads these parts lazily, at the first
+ * pipeline that names a function, and asserts on one that ends early
+ * ("Invalid library file/data (unexpected end of file)"): in the helper,
+ * that is every context's end. Checked here, on the helper's copy. */
+static uint64_t
+le(const uint8_t *p, unsigned n)
+{
+   uint64_t v = 0;
+   for (unsigned i = 0; i < n; i++)
+      v |= (uint64_t)p[i] << (8 * i);
+   return v;
+}
+
+/* the tagged fields in [at, end), ending with ENDT at end; MDSZ's and
+ * OFFT's data to *mdsz and *offt when asked */
+static bool
+metallib_fields(const uint8_t *b, uint64_t at, uint64_t end,
+                const uint8_t **mdsz, const uint8_t **offt)
+{
+   while (at + 4 <= end) {
+      if (!memcmp(b + at, "ENDT", 4))
+         return at + 4 == end;
+      if (end - at < 6)
+         return false;
+      const uint64_t n = le(b + at + 4, 2);
+      if (n > end - at - 6)
+         return false;
+      const uint8_t *data = b + at + 6;
+      if (!memcmp(b + at, "NAME", 4) && (n == 0 || data[n - 1]))
+         return false;
+      if (mdsz && !memcmp(b + at, "MDSZ", 4) && n == 8)
+         *mdsz = data;
+      if (offt && !memcmp(b + at, "OFFT", 4) && n == 24)
+         *offt = data;
+      at += 6 + n;
+   }
+   return false;
+}
+
+/* groups of a u32 length and their fields, back to back, filling a section */
+static bool
+metallib_groups(const uint8_t *b, uint64_t at, uint64_t size)
+{
+   const uint64_t end = at + size;
+   while (at < end) {
+      if (end - at < 8)
+         return false;
+      const uint64_t n = le(b + at, 4);
+      if (n < 4 || n > end - at - 4 || !metallib_fields(b, at + 4, at + 4 + n, NULL, NULL))
+         return false;
+      at += 4 + n;
+   }
+   return true;
+}
+
+static bool
+metallib_ok(struct kh_ctx *c, const uint8_t *b, uint64_t size)
+{
+   const uint64_t head = 4 + 12 + 8 + 4 * 16;
+   if (size < head || memcmp(b, "MTLB", 4)) {
+      kh_why(c, "metallib: no MTLB header");
+      return false;
+   }
+   if (le(b + 16, 8) != size) {
+      kh_why(c, "metallib: the header says %llu bytes, the blob has %llu",
+             (unsigned long long)le(b + 16, 8), (unsigned long long)size);
+      return false;
+   }
+   uint64_t at[4], len[4];
+   for (unsigned i = 0; i < 4; i++) {
+      at[i] = le(b + 24 + 16 * i, 8);
+      len[i] = le(b + 32 + 16 * i, 8);
+      if (at[i] < head || at[i] > size || len[i] > size - at[i]) {
+         kh_why(c, "metallib: section %u at %llu+%llu of %llu bytes", i,
+                (unsigned long long)at[i], (unsigned long long)len[i],
+                (unsigned long long)size);
+         return false;
+      }
+   }
+   /* the function list: a count, the entries (each with its length word),
+    * an end mark; the header's length leaves out the count and the mark */
+   const uint64_t count = at[0] + 4 <= size ? le(b + at[0], 4) : 0;
+   uint64_t e = at[0] + 4;
+   const uint64_t list_end = at[0] + 4 + len[0];
+   if (!count || count > 65536 || list_end > size - 4 ||
+       memcmp(b + list_end, "ENDT", 4)) {
+      kh_why(c, "metallib: a function list of %llu", (unsigned long long)count);
+      return false;
+   }
+   for (uint64_t i = 0; i < count; i++) {
+      const uint64_t n = e + 4 <= list_end ? le(b + e, 4) : 0;
+      const uint8_t *mdsz = NULL, *offt = NULL;
+      if (n < 8 || n > list_end - e ||
+          !metallib_fields(b, e + 4, e + n, &mdsz, &offt)) {
+         kh_why(c, "metallib: function entry %llu of %llu", (unsigned long long)i,
+                (unsigned long long)count);
+         return false;
+      }
+      /* where its parts begin: in the two metadata sections and the code */
+      if (offt && (le(offt, 8) > len[1] || le(offt + 8, 8) > len[2] ||
+                   le(offt + 16, 8) > len[3] ||
+                   (mdsz && le(mdsz, 8) > len[3] - le(offt + 16, 8)))) {
+         kh_why(c, "metallib: function entry %llu points out of its sections",
+                (unsigned long long)i);
+         return false;
+      }
+      e += n;
+   }
+   if (e != list_end || !metallib_groups(b, at[1], len[1]) ||
+       !metallib_groups(b, at[2], len[2])) {
+      kh_why(c, "metallib: the metadata after the function list");
+      return false;
+   }
+   return true;
+}
+
 static uint32_t
 create_library(struct kh_ctx *c, const struct kosm_create_library *l,
                uint32_t arg)
@@ -1159,6 +1279,11 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
    }
    memcpy(copy, r->ptr + l->blob.offset, l->size);
    copy[l->size] = 0;
+   if (arg == KOSM_LIBRARY_METALLIB && !metallib_ok(c, copy, l->size)) {
+      free(copy);
+      free(o);
+      return KOSM_ERR_RANGE;
+   }
    if (arg == KOSM_LIBRARY_METALLIB) {
       struct kosm_create_library rec = *l;
       o->mtl = kosm_host_library_get(c->host->pipelines, &rec, copy);
