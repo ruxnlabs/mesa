@@ -184,8 +184,9 @@ helper would read on into a chunk's stale bytes). The helper checks what Metal t
 Metal: sample counts against the caps, multisampled textures only 2D (array) of one level, no buffer
 copies or blits of multisampled textures, a resolve only from several samples into one of the same
 format, attachments of one sample count whose levels hold the render area and layers, BC copies on
-4x4 blocks, 2D sizes up to 32768 from Apple10 on. `caps.sample_counts` offers 1, 2 and 4 samples
-(`GUESTHOUSE_KOSM_MSAA=0`: one only; 8 only with `GUESTHOUSE_KOSM_SAMPLES8=1`). A context offers 16
+4x4 blocks, 2D sizes up to 32768 from Apple10 on. `caps.sample_counts` offers 1, 2, 4 and 8 samples
+(`GUESTHOUSE_KOSM_MSAA=0`: one only; `GUESTHOUSE_KOSM_SAMPLES8=0`: up to 4; 8 was offered only
+with `GUESTHOUSE_KOSM_SAMPLES8=1` until 1.9). A context offers 16
 queues (the guest's `KOSM_QUEUES`), the helper starts a queue at its first work. A guest uses the 1.3
 records only when the device page's version is 1.3 or later.
 
