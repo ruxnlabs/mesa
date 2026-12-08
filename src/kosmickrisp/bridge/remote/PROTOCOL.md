@@ -18,6 +18,14 @@ protocol's working name.
 
 ## Version history
 
+**1.9**, a further addition (no record, no layout and no feature bit changes): a helper that takes
+the place of one that died while the guest runs. Section 9's "Helper restart" says how; it needs a
+helper process that was handed the first one's connection to QEMU and the SETUP it was sent, and a
+guest kernel that sets up anew when it finds the helper gone but QEMU's `STATUS` without the gone
+bit. Either side without the other is what it was: a kernel that does not set up anew stays
+without Kosmodrom, as when QEMU says the helper has gone; a helper that was not handed the
+connection never comes, and QEMU says so.
+
 **1.9** (additive; no layout change of an existing record): surfaces without a device. A helper
 that keeps surfaces itself sets `KOSM_FEATURE_SURFACES` (`caps.features` bit 10); it does so only
 for a kernel block whose ring starts behind one more helper-written line after the contexts' lines
@@ -829,7 +837,7 @@ value slot is written only after its object exists).
 | `REFUSED` | helper | a record broke a rule of section 2 (`error`: `KOSM_ERR_*`, `error_pos`, `error_op`); or a per-context limit (objects, regions, bytes) | `VK_ERROR_DEVICE_LOST`; the helper reads nothing more of that context |
 | `LOST` | helper | Metal reported a command buffer error (`error_detail`: the `MTLCommandBufferError`; out of memory, page fault, timeout, access revoked) | `VK_ERROR_DEVICE_LOST`; the completion record carries the error too |
 | `LOST` | kernel | an exported fence of the context ran past 30 s (`KOSM_ERR_TIMEOUT`, §7) | `VK_ERROR_DEVICE_LOST`; the kernel signals the context's fences with an error and wakes every sleeper |
-| `HELPER_GONE` | kernel | QEMU tells the kernel the helper's socket closed (BAR 4 status bit and vector 2), or `helper_epoch` changed | `VK_ERROR_DEVICE_LOST`; the kernel signals every fence of the context with an error and wakes every sleeper |
+| `HELPER_GONE` | kernel | QEMU tells the kernel the helper's socket closed (BAR 4 status bit and vector 2), a helper that took the dead one's place says so (`helper_state` `GONE` and vector 2, "Helper restart" below), or `helper_epoch` changed | `VK_ERROR_DEVICE_LOST`; the kernel signals every fence of the context with an error and wakes every sleeper |
 | `CLOSED` | kernel | the process closed its device | |
 
 Non-fatal: `refusals` (failed pipelines), the helper's log.
@@ -854,9 +862,30 @@ answers a `K_SHOW` costs that flip its 100 ms limit, after which it ends without
 timeout and exported fences their 30 s, never the kernel; a helper that never answers a close or a
 free leaks those pages until it is gone (then they are freed).
 
-**Helper restart:** the new helper bumps `helper_epoch` and finds no contexts; the kernel resends its
-setup (section 10), marks old contexts `HELPER_GONE`, keeps their regions until the processes close.
-New devices work.
+**Helper restart:** a helper process that takes the place of one that died is handed that one's
+connection to QEMU, which therefore never closed, and the last `SETUP` it was sent (Guesthouse:
+`mac/pvg-host`'s keeper). QEMU has noticed nothing, so the new helper tells the guest's kernel what
+QEMU tells it when the connection closes: it writes `helper_state` `GONE` into the device page
+that `SETUP` names and raises vector 2. It reads nothing else of the two pages, which are in the
+state the dead helper left them in, and serves nothing until a new `SETUP` comes.
+
+The kernel marks every context `HELPER_GONE`, signals their fences with an error and wakes every
+sleeper, as for a helper that has gone for good. Then it reads `STATUS`: with the gone bit there is
+no helper any more. Without it, it makes the device page and the kernel block what they were at
+probe (zeroed, its own words written, the kernel ring empty) and writes `SETUP` again; the helper's
+answer is the device page filled anew, with `helper_epoch` one more than the one it found there,
+`magic` last. A helper of another major version, or without a display feature the one before had,
+is not taken. The new helper finds no contexts. The contexts of before stay `HELPER_GONE` until
+their processes close them (their regions are kept until then and freed without a word to the
+helper), and no record of theirs enters the kernel ring again: the kernel keeps the epoch a context
+was opened with. What the kernel itself had told the helper it tells again, before any other
+record: every surface of the helper's keeping that still lives, with `K_SURFACE_NEW` under its old
+id (surfaces given up and not yet answered are freed, and `free_seq` counts from 1 again), then
+`K_DISPLAY` if the display was taken, which brings the mode list, and a `K_SHOW` of the surface
+shown last, with `seq` from 1 again. New devices work. Programs see `VK_ERROR_DEVICE_LOST` on what
+they had and can make a new device; a compositor that cannot is started again by the guest's
+session (Guesthouse: the kernel's change event `KOSM=restarted`). A kernel that has set up anew
+five times in a minute leaves the next helper alone until its vector 2 comes again.
 
 **Between processes:** each context has its own ids and regions; a record naming another context's
 region is refused. GPU addresses are not checked by anyone: a shader of one process can reach any
