@@ -37,6 +37,16 @@ need no surface mapper, so no ParavirtualizedGraphics device at all (section 7, 
 the device with Kosmodrom's part alone). A helper without the bit never gets the records, and a
 guest kernel that does not send them keeps the mapper's surfaces, at any helper.
 
+**1.9**, a further addition (no record layout change): `KOSM_FEATURE_ETC2` (`caps.features` bit 11)
+and `KOSM_FEATURE_ASTC` (bit 12). A helper that sets the first takes a `CREATE_TEXTURE` of the ETC2
+and EAC formats (never 3D), one that sets the second of the ASTC formats, LDR (unorm, sRGB) and
+HDR; their views and their copies are checked as BC's are, on the format's blocks (4x4 for ETC2 and
+EAC, 4x4 to 12x12 for ASTC): origins on blocks, sizes in whole blocks that may run to the end of the
+edge block, buffer rows as rows of blocks; a texture copy only between formats of the same block. The
+guest offers the formats (`textureCompressionETC2`, `textureCompressionASTC_LDR` and `_HDR`) only
+when the bit is set; a helper without them refuses such a texture with `KOSM_ERR_RANGE` as before,
+and a guest that does not know the bits never asks.
+
 **1.8** (additive; no layout change of an existing record): the whole display. A helper that can be
 all of a guest's display sets `KOSM_FEATURE_DISPLAY_ALL` (`caps.features` bit 9, only together with
 bit 8). To such a helper the guest kernel may send three more kernel ring records (`arg` 0, none has

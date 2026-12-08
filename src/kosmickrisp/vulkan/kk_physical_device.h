@@ -51,6 +51,10 @@ struct kk_device_info {
    /* The bridge carries a depth bounds test: always on the Mac, on the
     * bridges of the Linux guest when the helper takes the command. */
    bool bridge_depth_bounds;
+   /* ETC2 and EAC, ASTC (LDR and HDR): Metal's on the Mac, a Kosmodrom
+    * helper's when it says so, never the pvg bridge's. */
+   bool supports_etc2_texture_compression;
+   bool supports_astc_texture_compression;
 };
 
 struct kk_env_settings {
