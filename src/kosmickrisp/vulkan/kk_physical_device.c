@@ -162,8 +162,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
       /* Seen with Kosmodrom only. */
       .EXT_transform_feedback = KK_REMOTE,
       .EXT_tooling_info = true,
-      /* Nor one of several planes. */
-      .EXT_ycbcr_2plane_444_formats = !KK_PVG,
+      /* Nor one of several planes. Kosmodrom makes each plane a texture
+       * of its own, as for the other multi-plane formats. */
+      .EXT_ycbcr_2plane_444_formats = !KK_PVG || KK_REMOTE,
 
       /* Vulkan 1.4 */
       /* Reads of attachments in a shader: on pvg not shown yet to compile
