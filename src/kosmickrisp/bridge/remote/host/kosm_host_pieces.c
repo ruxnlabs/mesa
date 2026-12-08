@@ -9,6 +9,7 @@
  * (mach_vm_remap, shared, no copy): the same pages the guest writes.
  */
 #include "kosm_host_priv.h"
+#include "kosm_host_dump.h"
 
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -45,6 +46,8 @@ kh_pieces_map(struct kosm_host *h, uint32_t ctx, uint32_t region,
       return NULL;
    }
    memcpy(table, guest_table, table_bytes);
+   if (kh_dump_on())
+      kh_dump(KOSM_DUMP_G, ctx, region, table_gpa, table, (uint32_t)table_bytes);
    uint64_t pages = 0;
    for (uint32_t i = 0; i < count; i++) {
       if (table[i].pad || table[i].pages == 0 ||
