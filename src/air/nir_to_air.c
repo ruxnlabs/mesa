@@ -182,8 +182,13 @@ barycentric_sysval(const nir_intrinsic_instr *intr)
    return AIR_SYSVAL_BARYCENTRIC + where * 2 + linear;
 }
 
+/* A vertex function's clip distances again, as user(clip_0) and
+ * user(clip_1), four floats each, for a fragment function that reads
+ * gl_ClipDistance: Metal's [[clip_distance]] is no fragment input. */
+#define AIR_CLIP_VARYING0 (AIR_IO_SLOTS + 0)
+
 struct air_result {
-   /* VARYING_SLOT_* or FRAG_RESULT_*. */
+   /* VARYING_SLOT_*, FRAG_RESULT_* or AIR_CLIP_VARYING0 + n. */
    unsigned location;
    struct air_type *type;
    struct air_value *value;
@@ -1787,6 +1792,13 @@ emit_store_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
          struct air_value *part = swizzle(ctx, value, &component, 1);
          result->value =
             air_build_insert_value(&ctx->b, result->value, part, first + i);
+         /* And into user(clip_N) for the fragment function. */
+         for (unsigned r = 0; r < ctx->num_results; r++) {
+            struct air_result *user = &ctx->results[r];
+            if (user->location == AIR_CLIP_VARYING0 + (first + i) / 4)
+               user->value = build_insert_element(ctx, user->value, part,
+                                                  (first + i) % 4);
+         }
       }
       return;
    }
@@ -3705,6 +3717,9 @@ user_name(char *out, size_t size, unsigned location)
             location == VARYING_SLOT_CULL_PRIMITIVE + 1)
       snprintf(out, size, "user(cull_primitive_%u)",
                location - VARYING_SLOT_CULL_PRIMITIVE);
+   else if (location == VARYING_SLOT_CLIP_DIST0 ||
+            location == VARYING_SLOT_CLIP_DIST1)
+      snprintf(out, size, "user(clip_%u)", location - VARYING_SLOT_CLIP_DIST0);
    else
       return false;
    return true;
@@ -3737,12 +3752,23 @@ add_stage_inputs(struct air_ctx *ctx)
       }
    }
    for (unsigned location = 0; location < AIR_IO_SLOTS; location++) {
-      const struct air_io_slot *slot = &ctx->inputs[location];
+      struct air_io_slot *slot = &ctx->inputs[location];
       struct md_list md = {.count = 1};
       char type_name[16], user[32];
 
       if (!slot->used)
          continue;
+      /* gl_ClipDistance and gl_CullDistance: the vertex function's
+       * user(clip_N) and user(cull_N) have four, whatever the array's size
+       * on either side. */
+      if (fragment && (location == VARYING_SLOT_CLIP_DIST0 ||
+                       location == VARYING_SLOT_CLIP_DIST1 ||
+                       location == VARYING_SLOT_CULL_DIST0 ||
+                       location == VARYING_SLOT_CULL_DIST1)) {
+         slot->components = 4;
+         slot->base_type = nir_type_float;
+         slot->bit_size = 32;
+      }
       air_type_name(type_name, sizeof(type_name), slot->base_type,
                     slot->bit_size, slot->components);
 
@@ -4115,6 +4141,23 @@ add_result(struct air_ctx *ctx, unsigned location, struct md_list *md,
    result->md = md_node(ctx, md->operands, md->count);
 }
 
+/* A result of four floats that no NIR variable declares. */
+static void
+add_vec4_result(struct air_ctx *ctx, unsigned location, struct md_list *md,
+                const char *name)
+{
+   if (ctx->num_results == MAX_RESULTS) {
+      fail(ctx, "too many outputs");
+      return;
+   }
+   md_add_type_and_name(ctx, md, "float4", name);
+   struct air_result *result = &ctx->results[ctx->num_results++];
+   result->location = location;
+   result->type = type_for(ctx, nir_type_float, 32, 4);
+   result->value = air_const_null(result->type);
+   result->md = md_node(ctx, md->operands, md->count);
+}
+
 static void
 add_results(struct air_ctx *ctx)
 {
@@ -4133,6 +4176,12 @@ add_results(struct air_ctx *ctx)
       return;
    }
    if (ctx->nir->info.stage == MESA_SHADER_VERTEX) {
+      /* user(cull_N) has four floats, as the fragment function reads it. */
+      for (unsigned l = VARYING_SLOT_CULL_DIST0; l <= VARYING_SLOT_CULL_DIST1;
+           l++) {
+         if (ctx->outputs[l].used)
+            ctx->outputs[l].components = 4;
+      }
       /* A vertex function has a position, written or not. */
       struct air_io_slot *position = &ctx->outputs[VARYING_SLOT_POS];
       position->used = true;
@@ -4175,6 +4224,15 @@ add_results(struct air_ctx *ctx)
             struct air_result *clip = &ctx->results[ctx->num_results - 1];
             clip->type = air_type_array(ctx->m, ctx->f32, count);
             clip->value = air_const_null(clip->type);
+            for (unsigned n = 0; n < DIV_ROUND_UP(count, 4); n++) {
+               struct md_list user_md = {0};
+               char user_clip[32], name[16];
+               snprintf(user_clip, sizeof(user_clip), "user(clip_%u)", n);
+               snprintf(name, sizeof(name), "clip_%u", n);
+               md_add_string(ctx, &user_md, "air.vertex_output");
+               md_add_string(ctx, &user_md, user_clip);
+               add_vec4_result(ctx, AIR_CLIP_VARYING0 + n, &user_md, name);
+            }
             continue;
          } else if (location == VARYING_SLOT_CLIP_DIST1) {
             /* The rest of the clip distances' array. */
