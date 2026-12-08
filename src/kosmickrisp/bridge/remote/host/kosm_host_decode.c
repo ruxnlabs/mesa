@@ -3150,6 +3150,10 @@ feedback(struct mtl_feedback_data *d)
  * GUESTHOUSE_KOSM_AHEAD is how many commits a queue may have in flight
  * (default and most KH_AHEAD; 8 is the old pace). Switch file
  * GUESTHOUSE_KOSM_AHEAD_FILE or kosm/ahead. */
+/* Set only by the fuzz harness, before kosm_host_start(): commits are
+ * encoded as ever but not committed to Metal, and complete at once. */
+bool kh_no_gpu;
+
 uint32_t
 kh_ahead(void)
 {
@@ -3274,6 +3278,12 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
                      what, "");
       kh_x_pool_drain(&pool);
       kh_commit_skipped(q, w); /* never committed, done all the same */
+      return;
+   }
+   if (kh_no_gpu) {
+      /* the fuzz harness: encoded, never run (fuzz/kosm_host_fuzz.c) */
+      kh_x_pool_drain(&pool);
+      kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
       return;
    }
    struct kh_feedback *f = malloc(sizeof(*f));
