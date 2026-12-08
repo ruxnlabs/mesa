@@ -285,8 +285,21 @@ add_io_variables(nir_shader *nir, struct kk_air_state *state)
                    : util_last_bit(nir_intrinsic_write_mask(intr)));
          nir_alu_type type = input ? nir_intrinsic_dest_type(intr)
                                    : nir_intrinsic_src_type(intr);
-         unsigned slots = MAX2(io.num_slots, 1);
-         for (unsigned s = 0; s < slots; s++) {
+         /* num_slots is the size of the variable the load or store was
+          * of, not what it reads or writes: poly's rasterization shader
+          * stores gl_Position alone with num_slots 4, which made three
+          * outputs (COL0, COL1, FOGC) that nothing wrote and that src/air
+          * refuses. A constant offset names the one slot. */
+         nir_src *offset = &intr->src[intr->intrinsic ==
+                                            nir_intrinsic_load_input
+                                         ? 0
+                                         : 1];
+         unsigned first = 0, slots = MAX2(io.num_slots, 1);
+         if (nir_src_is_const(*offset)) {
+            first = nir_src_as_uint(*offset);
+            slots = first + 1;
+         }
+         for (unsigned s = first; s < slots; s++) {
             unsigned location = io.location + s;
             if (input && location < VARYING_SLOT_MAX) {
                in[location].components =
