@@ -1313,10 +1313,20 @@ create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words)
    struct kh_obj *lib = kh_obj_get(c, f->library, KH_LIBRARY);
    if (!lib)
       return KOSM_ERR_ID;
+   /* Metal looks the name up only when a pipeline is built, and asserts
+    * there ("vertexFunction must not be nil") on a name the library lacks:
+    * looked up here. A library Metal refused has no functions to look up;
+    * its pipelines fail as before, without a refusal. */
+   uint32_t type = 0;
+   if (lib->mtl && !(type = kh_x_function_type(lib->mtl, name))) {
+      kh_why(c, "library %u has no function \"%s\"", f->library, name);
+      return KOSM_ERR_ID;
+   }
    struct kh_obj *o;
    uint32_t err = new_obj(c, f->id, KH_FUNCTION, &o);
    if (err)
       return err;
+   o->fn_type = type;
    if (lib->mtl)
       o->mtl = mtl_new_library_function_descriptor(lib->mtl, name);
    return publish(c, o);
@@ -1334,6 +1344,14 @@ create_render_pipeline(struct kh_ctx *c,
       p->fragment ? kh_obj_get(c, p->fragment, KH_FUNCTION) : NULL;
    if ((p->vertex && !vs) || (p->fragment && !fs) || !vs)
       return KOSM_ERR_ID;
+   /* a function of another kind in a stage is no function for Metal, which
+    * asserts on it when it builds the pipeline */
+   if ((vs->fn_type && vs->fn_type != KH_FN_VERTEX) ||
+       (fs && fs->fn_type && fs->fn_type != KH_FN_FRAGMENT)) {
+      kh_why(c, "vertex %u is of function type %u, fragment %u of %u (1, 2 wanted)",
+             p->vertex, vs->fn_type, p->fragment, fs ? fs->fn_type : 0);
+      return KOSM_ERR_ID;
+   }
    if (p->topology_class > MTL_PRIMITIVE_TOPOLOGY_CLASS_TRIANGLE ||
        (p->raster_samples && !samples_ok(p->raster_samples)) ||
        p->rasterization > 1 || p->max_amplification > 8 ||
@@ -1370,6 +1388,11 @@ create_compute_pipeline(struct kh_ctx *c,
    struct kh_obj *fn = kh_obj_get(c, p->function, KH_FUNCTION);
    if (!fn)
       return KOSM_ERR_ID;
+   if (fn->fn_type && fn->fn_type != KH_FN_KERNEL) {
+      kh_why(c, "function %u is of function type %u, not a kernel (3)",
+             p->function, fn->fn_type);
+      return KOSM_ERR_ID;
+   }
    if (p->max_threads > 1024)
       return KOSM_ERR_RANGE;
    struct kh_obj *o;
