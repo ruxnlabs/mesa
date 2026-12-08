@@ -3686,6 +3686,30 @@ add_fetch_inputs(struct air_ctx *ctx)
    }
 }
 
+/* The name that ties a vertex output to the fragment input of the same
+ * name, for the slots that are passed as the user's: a generic location by
+ * the name SPIRV-Cross gives it, so a function of ours goes with one from
+ * its source, and the slots KosmicKrisp emulates cull distances with
+ * (msl_nir_lower_clip_cull_distance: the distances themselves, and the
+ * primitive's cull values the fragment shader demotes by) by the names
+ * nir_to_msl gives them. false for a slot that is no user's. */
+static bool
+user_name(char *out, size_t size, unsigned location)
+{
+   if (location >= VARYING_SLOT_VAR0)
+      snprintf(out, size, "user(locn%u)", location - VARYING_SLOT_VAR0);
+   else if (location == VARYING_SLOT_CULL_DIST0 ||
+            location == VARYING_SLOT_CULL_DIST1)
+      snprintf(out, size, "user(cull_%u)", location - VARYING_SLOT_CULL_DIST0);
+   else if (location == VARYING_SLOT_CULL_PRIMITIVE ||
+            location == VARYING_SLOT_CULL_PRIMITIVE + 1)
+      snprintf(out, size, "user(cull_primitive_%u)",
+               location - VARYING_SLOT_CULL_PRIMITIVE);
+   else
+      return false;
+   return true;
+}
+
 static void
 add_stage_inputs(struct air_ctx *ctx)
 {
@@ -3741,17 +3765,12 @@ add_stage_inputs(struct air_ctx *ctx)
          md_add_string(ctx, &md, "air.viewport_array_index");
          snprintf(type_name, sizeof(type_name), "uint");
       } else {
-         if (location < VARYING_SLOT_VAR0) {
+         if (!user_name(user, sizeof(user), location)) {
             fail(ctx, "the fragment input %s",
                  gl_varying_slot_name_for_stage(location,
                                                 MESA_SHADER_FRAGMENT));
             continue;
          }
-         /* The name ties a fragment input to the vertex output of the
-          * same name. This is the name SPIRV-Cross gives a location, so a
-          * function of ours goes with one from its source. */
-         snprintf(user, sizeof(user), "user(locn%u)",
-                  location - VARYING_SLOT_VAR0);
          md_add_string(ctx, &md, "air.fragment_input");
          md_add_string(ctx, &md, user);
          bool is_int = slot->base_type != nir_type_float;
@@ -4104,6 +4123,15 @@ add_results(struct air_ctx *ctx)
 
    air_gather_io(ctx->nir, nir_var_shader_out, ctx->outputs);
 
+   if (ctx->nir->info.stage == MESA_SHADER_VERTEX &&
+       ctx->nir->info.cull_distance_array_size &&
+       !ctx->outputs[VARYING_SLOT_CULL_PRIMITIVE].used) {
+      /* Metal has no cull distance: a driver emulates them by a value the
+       * fragment shader demotes by, as KosmicKrisp does. Without it the
+       * distances would be written and no primitive culled. */
+      fail(ctx, "cull distances with no primitive cull values beside them");
+      return;
+   }
    if (ctx->nir->info.stage == MESA_SHADER_VERTEX) {
       /* A vertex function has a position, written or not. */
       struct air_io_slot *position = &ctx->outputs[VARYING_SLOT_POS];
@@ -4139,10 +4167,6 @@ add_results(struct air_ctx *ctx)
             /* One result, an array of floats, as the public compiler
              * writes [[clip_distance]] (tools/pvg-shader/probes/t4.metal). */
             unsigned count = ctx->nir->info.clip_distance_array_size;
-            if (ctx->nir->info.cull_distance_array_size) {
-               fail(ctx, "cull distances");
-               continue;
-            }
             md_add_string(ctx, &md, "air.clip_distance");
             md_add_string(ctx, &md, "air.clip_distance_array_size");
             md_add_i32(ctx, &md, count);
@@ -4155,9 +4179,7 @@ add_results(struct air_ctx *ctx)
          } else if (location == VARYING_SLOT_CLIP_DIST1) {
             /* The rest of the clip distances' array. */
             continue;
-         } else if (location >= VARYING_SLOT_VAR0) {
-            snprintf(user, sizeof(user), "user(locn%u)",
-                     location - VARYING_SLOT_VAR0);
+         } else if (user_name(user, sizeof(user), location)) {
             md_add_string(ctx, &md, "air.vertex_output");
             md_add_string(ctx, &md, user);
          } else {
