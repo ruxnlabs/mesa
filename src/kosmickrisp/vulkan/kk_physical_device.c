@@ -217,10 +217,13 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_attachment_feedback_loop_layout = true,
       .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_blend_operation_advanced = true,
-      .EXT_border_color_swizzle = KK_EXPERIMENTAL(CUSTOM_BORDER),
+      /* Custom borders are the shader's (kk_nir_lower_custom_border.c) and
+       * need two samplers of the bridge's, so Kosmodrom has them at any
+       * helper; upstream and the pvg bridge only behind the flag. */
+      .EXT_border_color_swizzle = KK_REMOTE || KK_EXPERIMENTAL(CUSTOM_BORDER),
       .EXT_calibrated_timestamps = true,
       .EXT_conditional_rendering = true,
-      .EXT_custom_border_color = KK_EXPERIMENTAL(CUSTOM_BORDER),
+      .EXT_custom_border_color = KK_REMOTE || KK_EXPERIMENTAL(CUSTOM_BORDER),
       .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
       .EXT_depth_clip_control = true,
