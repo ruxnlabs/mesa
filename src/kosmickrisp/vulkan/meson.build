@@ -96,6 +96,7 @@ kk_files = files(
   'kk_nir_lower_textures.c',
   'kk_nir_lower_vbo.h',
   'kk_nir_lower_vbo.c',
+  'kk_nir_xfb.c',
   'kk_physical_device.h',
   'kk_physical_device.c',
   'kk_query_pool.h',
@@ -112,6 +113,7 @@ kk_files = files(
   'kk_sync.c',
   'kk_wsi.h',
   'kk_wsi.c',
+  'kk_xfb.h',
 )
 
 # With the bridge for Apple's paravirtualized graphics device the shaders go

@@ -159,6 +159,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
        * when it says so. */
       .EXT_texture_compression_astc_hdr =
          pdev->info.supports_astc_texture_compression,
+      /* Seen with Kosmodrom only. */
+      .EXT_transform_feedback = KK_REMOTE,
       .EXT_tooling_info = true,
       /* Nor one of several planes. */
       .EXT_ycbcr_2plane_444_formats = !KK_PVG,
@@ -561,6 +563,10 @@ kk_get_device_features(
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexLast = true,
+
+      /* VK_EXT_transform_feedback */
+      .transformFeedback = supported_extensions->EXT_transform_feedback,
+      .geometryStreams = supported_extensions->EXT_transform_feedback,
 
       /* VK_EXT_shader_replicated_composites */
       .shaderReplicatedComposites = true,

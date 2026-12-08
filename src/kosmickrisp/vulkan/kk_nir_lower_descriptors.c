@@ -832,6 +832,14 @@ lower_poly(struct nir_builder *b, nir_intrinsic_instr *intrin, void *data)
       return lower_sysval_to_per_draw(b, intrin, geometry_params);
    case nir_intrinsic_load_provoking_last:
       return lower_sysval_to_per_draw(b, intrin, provoking_last);
+   case nir_intrinsic_load_rasterization_stream:
+      return lower_sysval_to_per_draw(b, intrin, rasterization_stream);
+   case nir_intrinsic_load_stat_query_address_poly:
+      return lower_sysval_to_per_draw(b, intrin, stat_sink);
+   case nir_intrinsic_ro_to_rw_poly:
+      /* An address is one, to read from and to write to */
+      nir_def_replace(&intrin->def, intrin->src[0].ssa);
+      return true;
    case nir_intrinsic_load_index_size_poly:
       return lower_sysval_to_per_draw(b, intrin, index_size);
    case nir_intrinsic_load_first_vertex:
