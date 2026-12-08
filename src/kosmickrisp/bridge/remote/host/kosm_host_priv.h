@@ -99,6 +99,9 @@ struct kh_region {
 struct kh_grave {
    struct kh_grave *next;
    uint64_t after[KOSM_MAX_QUEUES];    /* handed commit_no per queue at death */
+   uint64_t pos[KOSM_MAX_QUEUES];      /* and the ring_end of the queue's last
+                                         handed work (a queue signal or wait
+                                         holds its event until encoded) */
    struct kh_obj *obj;
    struct kh_region *region;
    uint32_t free_seq;                 /* region frees: answered in order */

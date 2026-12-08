@@ -368,7 +368,8 @@ kh_region_release(struct kh_ctx *c, struct kh_region *r)
    free(r);
 }
 
-/* Bury an object or region until every commit handed so far completed. */
+/* Bury an object or region until every commit handed so far completed and
+ * every queue's encode thread is past what was handed so far. */
 void
 kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
         uint32_t free_seq)
@@ -385,6 +386,8 @@ kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
    g->region = r;
    g->free_seq = free_seq;
    pthread_mutex_lock(&c->compl_lock);
+   for (uint32_t q = 0; q < c->queues; q++)
+      g->pos[q] = c->pending_pos[q];
    /* append: region frees are answered in free_seq order. At the kept
     * tail: a walk to the end made a burst of destroys quadratic (40,000
     * views: 31 us a destroy, most of it the walk) */
@@ -406,8 +409,12 @@ kh_reap(struct kh_ctx *c)
    while (*p) {
       struct kh_grave *g = *p;
       bool done = true;
+      /* every commit handed before it completed, and every queue's encode
+       * thread past the work handed before it: a QUEUE_SIGNAL or
+       * QUEUE_WAIT names its event by pointer, and commits alone left an
+       * event destroyed behind a signal still queued free under it */
       for (uint32_t q = 0; q < c->queues; q++)
-         if (c->q[q].done_upto < g->after[q])
+         if (c->q[q].done_upto < g->after[q] || c->encoded_pos[q] < g->pos[q])
             done = false;
       /* region frees stay in order behind an earlier one still in use */
       if (g->region && blocked_free)
