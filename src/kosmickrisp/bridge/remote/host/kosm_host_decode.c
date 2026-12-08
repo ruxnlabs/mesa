@@ -2727,7 +2727,12 @@ stream_record(struct kh_stream *s, bool *end)
       if (cp->stride < row_min ||
           (cp->image_2d_bytes ? (uint64_t)cp->image_2d_bytes < one : cp->size[2] != 1))
          return KOSM_ERR_RANGE;
-      uint64_t bytes = cp->image_2d_bytes ? (uint64_t)cp->image_2d_bytes * cp->size[2] : one;
+      /* The last 2D image ends where its last row does, as Vulkan sizes
+       * the buffer (and Metal checks it): a copy of a box at the end of a
+       * tightly packed buffer has no whole image after its last row. */
+      uint64_t bytes = cp->image_2d_bytes
+                          ? (uint64_t)cp->image_2d_bytes * (cp->size[2] - 1) + one
+                          : one;
       void *buf = NULL;
       if (!buf_ref_check(c, cp->buffer, bytes, &buf))
          return KOSM_ERR_REGION;
