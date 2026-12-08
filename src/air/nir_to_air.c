@@ -1885,6 +1885,68 @@ load_value(struct air_ctx *ctx, nir_def *def, struct air_value *pointer,
    return value;
 }
 
+/*
+ * SPIR-V's OpAtomicLoad and OpAtomicStore, which NIR leaves as loads and
+ * stores with ACCESS_ATOMIC, as Metal's atomic_load_explicit and
+ * atomic_store_explicit with memory_order_relaxed (probes mm.metal):
+ *
+ *   air.atomic.local.load.i32(pointer, 0, 1, true)
+ *   air.atomic.local.store.i32(pointer, value, 0, 1, true)
+ *
+ * and global with 2, the device's scope. A plain load or store is not
+ * enough: Apple's GPU does not order a plain access to the memory a thread
+ * group shares against atomic_thread_fence at the thread group's scope, so
+ * a guard written and read plainly between two such fences can be seen
+ * set while the payload it guards is not yet (memory_model's
+ * message_passing, a fence at workgroup scope). Only words of 32 bits in
+ * the device's or the thread group's memory; the rest stays plain.
+ */
+static bool
+is_atomic_word(nir_intrinsic_instr *intr, nir_def *value,
+               struct air_value *pointer)
+{
+   unsigned space = pointer->type->n;
+   return (space == AIR_AS_DEVICE || space == AIR_AS_THREADGROUP) &&
+          nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+          value->bit_size == 32 && value->num_components == 1;
+}
+
+static struct air_value *
+atomic_word(struct air_ctx *ctx, struct air_value *pointer,
+            struct air_value *store)
+{
+   bool local = pointer->type->n == AIR_AS_THREADGROUP;
+   pointer = air_build_cast(
+      &ctx->b, AIR_OP_BITCAST, pointer,
+      air_type_typed_pointer(ctx->m, ctx->i32, pointer->type->n));
+   char name[48];
+   snprintf(name, sizeof(name), "air.atomic.%s.%s.i32",
+            local ? "local" : "global", store ? "store" : "load");
+   struct air_value *scope = const_i32(ctx, local ? 1 : 2);
+   if (store) {
+      struct air_value *args[] = {pointer, to_int(ctx, store),
+                                  const_i32(ctx, 0), scope,
+                                  const_bool(ctx, true)};
+      air_call(ctx, name, air_type_void(ctx->m), args, 5);
+      return NULL;
+   }
+   struct air_value *args[] = {pointer, const_i32(ctx, 0), scope,
+                               const_bool(ctx, true)};
+   return air_call(ctx, name, ctx->i32, args, 4);
+}
+
+/* load_value, or an atomic load where the access asks for one. */
+static struct air_value *
+load_access(struct air_ctx *ctx, nir_intrinsic_instr *intr,
+            struct air_value *pointer)
+{
+   if (!is_atomic_word(intr, &intr->def, pointer))
+      return load_value(ctx, &intr->def, pointer, nir_intrinsic_align(intr));
+   struct air_value *value = atomic_word(ctx, pointer, NULL);
+   return def_is_float(&intr->def) ? to_float(ctx, value) : value;
+}
+
 static int
 push_constants_entry(struct air_ctx *ctx)
 {
@@ -1919,8 +1981,7 @@ emit_load_buffer(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       return;
    }
    ctx->defs[intr->def.index] =
-      load_value(ctx, &intr->def, buffer_pointer(ctx, entry, offset),
-                 nir_intrinsic_align(intr));
+      load_access(ctx, intr, buffer_pointer(ctx, entry, offset));
 }
 
 /* A 64-bit number as a pointer: what Metal's source writes as a cast to a
@@ -2404,6 +2465,10 @@ emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
                                get_src(ctx, intr->src[2]));
    }
    struct air_value *value = get_src(ctx, intr->src[0]);
+   if (is_atomic_word(intr, intr->src[0].ssa, pointer)) {
+      atomic_word(ctx, pointer, value);
+      return;
+   }
    unsigned components = intr->src[0].ssa->num_components;
    unsigned mask = nir_intrinsic_write_mask(intr);
    unsigned bit_size = intr->src[0].ssa->bit_size;
@@ -2578,11 +2643,10 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       break;
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_constant:
-      *def = load_value(
-         ctx, &intr->def,
+      *def = load_access(
+         ctx, intr,
          address_pointer(ctx, intr->src[0],
-                         intr->intrinsic == nir_intrinsic_load_global_constant),
-         nir_intrinsic_align(intr));
+                         intr->intrinsic == nir_intrinsic_load_global_constant));
       break;
    case nir_intrinsic_image_load:
    case nir_intrinsic_image_store:
@@ -2747,10 +2811,9 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_load_shared:
-      *def = load_value(ctx, &intr->def,
-                        shared_pointer(ctx, intr->src[0],
-                                       nir_intrinsic_base(intr)),
-                        nir_intrinsic_align(intr));
+      *def = load_access(
+         ctx, intr,
+         shared_pointer(ctx, intr->src[0], nir_intrinsic_base(intr)));
       break;
    case nir_intrinsic_load_constant:
       *def = load_value(
