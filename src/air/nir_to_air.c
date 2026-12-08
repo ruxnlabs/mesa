@@ -1390,6 +1390,36 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
       break;
    }
 
+   case nir_op_ubitfield_extract:
+   case nir_op_ibitfield_extract: {
+      /* Metal's extract_bits, as Apple's public compiler writes it
+       * (air.extract_bits.u.i32(value, offset, bits)): 0 for no bits,
+       * undefined past the value's width, as NIR's. Its offset and count
+       * are one for the whole vector, NIR's are one a component, so a
+       * vector is extracted component by component. */
+      char name[48], suffix[16];
+      struct air_value *value = to_int(ctx, src[0]);
+      struct air_value *offset = resize_int(ctx, src[1], 32, false);
+      struct air_value *bits = resize_int(ctx, src[2], 32, false);
+      struct air_type *element = element_type_of(value);
+      type_suffix(suffix, sizeof(suffix), element);
+      snprintf(name, sizeof(name), "air.extract_bits.%c.%s",
+               alu->op == nir_op_ibitfield_extract ? 's' : 'u', suffix);
+      result = components == 1 ? NULL
+                               : air_const_poison(vec_type(ctx, element,
+                                                           components));
+      for (unsigned i = 0; i < components; i++) {
+         uint8_t c = i;
+         struct air_value *args[3] = {swizzle(ctx, value, &c, 1),
+                                      swizzle(ctx, offset, &c, 1),
+                                      swizzle(ctx, bits, &c, 1)};
+         struct air_value *part = air_call(ctx, name, element, args, 3);
+         result = components == 1 ? part
+                                  : build_insert_element(ctx, result, part, i);
+      }
+      break;
+   }
+
    case nir_op_flt:
    case nir_op_fge:
    case nir_op_feq:
