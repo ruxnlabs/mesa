@@ -3711,6 +3711,11 @@ add_stage_inputs(struct air_ctx *ctx)
          md_add_string(ctx, &md, "air.primitive_id");
       } else if (location == VARYING_SLOT_LAYER) {
          md_add_string(ctx, &md, "air.render_target_array_index");
+      } else if (location == VARYING_SLOT_VIEWPORT) {
+         /* gl_ViewportIndex: a uint with [[viewport_array_index]], as the
+          * public compiler writes it (probes p1.metal). */
+         md_add_string(ctx, &md, "air.viewport_array_index");
+         snprintf(type_name, sizeof(type_name), "uint");
       } else {
          if (location < VARYING_SLOT_VAR0) {
             fail(ctx, "the fragment input %s",
