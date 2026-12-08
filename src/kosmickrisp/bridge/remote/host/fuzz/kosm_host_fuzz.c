@@ -1,0 +1,1388 @@
+/*
+ * Copyright 2026 the Guesthouse authors
+ * SPDX-License-Identifier: MIT
+ *
+ * usage: kosm_host_fuzz run [--gpu] FILE.kdmp...      play dumps, one after another
+ *        kosm_host_fuzz split DUMP.kdmp OUTDIR         one seed a context's life
+ *        kosm_host_fuzz fuzz --seed N --seconds S --out DIR SEED.kdmp...
+ *        kosm_host_fuzz one --seed N --iter I --out FILE SEED.kdmp...  (the input of a finding)
+ *        kosm_host_fuzz min IN.kdmp OUT.kdmp          the smallest input that still fails alike
+ *
+ * libkosm_host's decode path fed from files instead of a guest: the helper's
+ * own code (kosm_host_start() and its ring thread, encode threads, decode)
+ * with a real Metal device, the harness in the places of QEMU and the guest:
+ *
+ *  - guest RAM: one anonymous range of 5 GiB, guest physical address = offset
+ *    in it (the map callback; GUEST regions and blocks, and the pieces of
+ *    PAGES ones, as guest_ram.rs gives them); the guest's kernel: it writes
+ *    the kernel ring of a kernel block of its own; the guest's processes: it
+ *    writes their context rings, and the stream chunks and blobs a dump holds
+ *    into their regions (through the helper's own mapping of the region);
+ *    the gate slots a QUEUE_WAIT_GATE names are set at once;
+ *  - the display: show answers at once (and takes the texture of a surface of
+ *    the helper's own as the app would), display does nothing, no mapper;
+ *  - commits are encoded but not committed (kh_no_gpu) unless --gpu: no
+ *    damaged stream reaches the Mac's GPU.
+ *
+ * A dump comes from a helper with GUESTHOUSE_KOSM_DUMP set (kosm_host_dump.h).
+ * After each input every context it opened is closed, and a context the
+ * harness keeps open beside them all along (index 255, the sentinel) must
+ * still commit: the helper and every other context carry on.
+ *
+ * fuzz runs a child (this program, "child") that plays inputs made from the
+ * seeds by mutate() with the given seed, iteration by iteration; a crash,
+ * sanitizer report, Metal assertion, a wait of more than 10 s (a hang) or a
+ * sentinel that does not answer ends the child: the parent keeps the input
+ * (find-I.kdmp) and the child's log of it (find-I.log), and starts the next
+ * child at the iteration after. `one` remakes an iteration's input.
+ *
+ * Built by build.sh (address sanitizer), not by Mesa's meson.
+ */
+#include "../kosm_host_priv.h"
+#include "../kosm_host_dump.h"
+
+#include <errno.h>
+#include <mach-o/dyld.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "mtl_bridge.h"
+
+#define RAM_SIZE      (5ull << 30)
+#define RAM_INPUTS    (4ull << 30)       /* inputs' guest memory; above it the sentinel */
+#define SENT          255u               /* the sentinel's context index */
+#define SENT_GPA      RAM_INPUTS
+#define WAIT_NS       10000000000ull     /* a wait longer than this is a hang */
+#define CHILD_INPUTS  400u               /* a child plays this many, then a new one */
+
+/* ------------------------------------------------------------------------
+ * Inputs
+ * ------------------------------------------------------------------------ */
+
+struct ev {
+   uint32_t type, ctx, region, bytes;
+   uint64_t where;
+   uint8_t *p;
+};
+
+struct input {
+   struct ev *e;
+   uint32_t n, cap;
+   uint32_t kring_size;
+   uint8_t **owned;                     /* payloads this input made */
+   uint32_t nowned, capowned;
+};
+
+static void
+fail(const char *what)
+{
+   fprintf(stderr, "kosm_host_fuzz: %s\n", what);
+   exit(2);
+}
+
+static void
+in_push(struct input *in, const struct ev *e)
+{
+   if (in->n == in->cap) {
+      in->cap = in->cap ? in->cap * 2 : 1024;
+      in->e = realloc(in->e, in->cap * sizeof(*in->e));
+      if (!in->e)
+         fail("out of memory");
+   }
+   in->e[in->n++] = *e;
+}
+
+static uint8_t *
+in_own(struct input *in, uint32_t bytes)
+{
+   if (in->nowned == in->capowned) {
+      in->capowned = in->capowned ? in->capowned * 2 : 16;
+      in->owned = realloc(in->owned, in->capowned * sizeof(*in->owned));
+   }
+   uint8_t *p = calloc(1, bytes + 4);
+   if (!p || !in->owned)
+      fail("out of memory");
+   in->owned[in->nowned++] = p;
+   return p;
+}
+
+static void
+in_free(struct input *in)
+{
+   for (uint32_t i = 0; i < in->nowned; i++)
+      free(in->owned[i]);
+   free(in->owned);
+   free(in->e);
+   memset(in, 0, sizeof(*in));
+}
+
+/* The whole file stays in memory: events point into it. */
+static bool
+load(const char *path, struct input *in)
+{
+   memset(in, 0, sizeof(*in));
+   int fd = open(path, O_RDONLY);
+   struct stat st;
+   if (fd < 0 || fstat(fd, &st) || st.st_size < (off_t)sizeof(struct kosm_dump_file)) {
+      if (fd >= 0)
+         close(fd);
+      return false;
+   }
+   uint8_t *b = malloc(st.st_size);
+   if (!b || read(fd, b, st.st_size) != st.st_size) {
+      close(fd);
+      free(b);
+      return false;
+   }
+   close(fd);
+   struct kosm_dump_file f;
+   memcpy(&f, b, sizeof(f));
+   if (f.magic != KOSM_DUMP_MAGIC || f.version != KOSM_DUMP_VERSION) {
+      free(b);
+      return false;
+   }
+   in->kring_size = f.kring_size;
+   uint64_t o = sizeof(f);
+   while (o + sizeof(struct kosm_dump_event) <= (uint64_t)st.st_size) {
+      struct kosm_dump_event d;
+      memcpy(&d, b + o, sizeof(d));
+      o += sizeof(d);
+      if (d.bytes > st.st_size - o)
+         break;
+      struct ev e = {d.type, d.ctx, d.region, d.bytes, d.where, b + o};
+      in_push(in, &e);
+      o += (d.bytes + 3u) & ~3u;
+   }
+   /* the file's bytes are freed with the program */
+   return true;
+}
+
+static bool
+save(const char *path, const struct input *in, uint32_t from, uint32_t to)
+{
+   FILE *f = fopen(path, "wb");
+   if (!f)
+      return false;
+   struct kosm_dump_file h = {KOSM_DUMP_MAGIC, KOSM_DUMP_VERSION, KOSM_VERSION,
+                              in->kring_size};
+   fwrite(&h, sizeof(h), 1, f);
+   static const uint8_t zeros[4];
+   for (uint32_t i = from; i < to && i < in->n; i++) {
+      const struct ev *e = &in->e[i];
+      struct kosm_dump_event d = {e->type, e->ctx, e->region, e->bytes, e->where};
+      fwrite(&d, sizeof(d), 1, f);
+      fwrite(e->p, 1, e->bytes, f);
+      fwrite(zeros, 1, (4 - (e->bytes & 3)) & 3, f);
+   }
+   return fclose(f) == 0;
+}
+
+/* ------------------------------------------------------------------------
+ * The stand-ins: guest RAM, kernel block, callbacks
+ * ------------------------------------------------------------------------ */
+
+static uint8_t *ram;
+static struct kosm_host *H;
+static struct kosm_kernel_block *kb;
+static uint8_t *kring;
+static uint32_t kring_size;
+static uint64_t khead;
+static int progress_fd = -1;            /* child: lines to the parent */
+static const char *waiting_for = "";
+static uint64_t show_seq, surface_free_seq;
+
+struct hctx {
+   uint64_t head;                       /* bytes the harness wrote to the ring */
+   bool dirty;                          /* written since the last wait */
+};
+static struct hctx hc[KOSM_MAX_CONTEXTS];
+
+static void *
+map_cb(void *user, uint32_t ctx, uint32_t region, uint32_t kind, uint64_t where,
+       uint64_t size)
+{
+   (void)user;
+   (void)region;
+   if (kind != KOSM_REGION_GUEST || (where & (KOSM_HOST_PAGE - 1)) || !size ||
+       where >= RAM_SIZE || size > RAM_SIZE - where)
+      return NULL;
+   /* inputs' contexts never reach the sentinel's memory, as two processes
+    * never reach each other's */
+   if (ctx != SENT && where + size > RAM_INPUTS)
+      return NULL;
+   return ram + where;
+}
+
+static void
+irq_cb(void *user)
+{
+   (void)user;
+}
+
+static int log_level = KOSM_HOST_LOG_WARN;
+static uint64_t log_lines;
+
+static void
+log_cb(void *user, int level, const char *line)
+{
+   (void)user;
+   log_lines++;
+   fprintf(stderr, "helper[%d]: %s\n", level, line);
+}
+
+static void
+show_cb(void *user, uint32_t mapping_id, uint32_t width, uint32_t height,
+        uint32_t pitch, uint32_t format, uint64_t seq)
+{
+   (void)user;
+   (void)format;
+   int shown = 1;
+   if (mapping_id & KOSM_SURFACE_OWN) {
+      void *t = kosm_host_own_surface_texture(H, mapping_id, width, height, pitch);
+      if (t)
+         mtl_release(t);
+      else
+         shown = 0;
+   }
+   kosm_host_shown(H, seq, shown);
+}
+
+static void
+display_cb(void *user, const struct kosm_host_display_event *ev)
+{
+   (void)user;
+   (void)ev;
+}
+
+static uint64_t
+now_ns(void)
+{
+   return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+}
+
+static void
+hang(void)
+{
+   fprintf(stderr, "FUZZ HANG: waited 10 s for %s\n", waiting_for);
+   fflush(stderr);
+   if (progress_fd >= 0) {
+      dprintf(progress_fd, "H\n");
+      for (;;)
+         pause(); /* the parent takes the stacks, then kills */
+   }
+   abort();
+}
+
+/* Waits until cond holds; kicks the helper now and then as a doorbell. */
+#define WAIT(what, cond)                                                     \
+   do {                                                                      \
+      waiting_for = (what);                                                  \
+      uint64_t t0_ = 0;                                                      \
+      for (uint32_t n_ = 0; !(cond); n_++) {                                 \
+         if (n_ < 64)                                                        \
+            continue;                                                        \
+         if (!t0_)                                                           \
+            t0_ = now_ns();                                                  \
+         if (now_ns() - t0_ > WAIT_NS)                                       \
+            hang();                                                          \
+         if (n_ % 32 == 0)                                                   \
+            kosm_host_kick(H);                                               \
+         struct timespec ts_ = {0, 20000};                                   \
+         nanosleep(&ts_, NULL);                                              \
+      }                                                                      \
+   } while (0)
+
+static uint64_t
+ld(const uint64_t *p)
+{
+   return atomic_load_explicit((_Atomic uint64_t *)p, memory_order_acquire);
+}
+
+static uint32_t
+ld32(const uint32_t *p)
+{
+   return atomic_load_explicit((_Atomic uint32_t *)p, memory_order_acquire);
+}
+
+/* ------------------------------------------------------------------------
+ * The kernel ring and the context rings
+ * ------------------------------------------------------------------------ */
+
+static void
+kput_raw(const void *rec, uint32_t len)
+{
+   uint32_t idx = (uint32_t)(khead & (kring_size - 1));
+   if (len > kring_size - idx) {
+      WAIT("kernel ring room", khead - ld(&kb->kring_tail) + (kring_size - idx) <= kring_size);
+      *(uint32_t *)(kring + idx) = 0; /* PAD to the end */
+      khead += kring_size - idx;
+      idx = 0;
+   }
+   WAIT("kernel ring room", khead - ld(&kb->kring_tail) + len <= kring_size);
+   memcpy(kring + idx, rec, len);
+   khead += len;
+   atomic_store_explicit((_Atomic uint64_t *)&kb->kring_head, khead,
+                         memory_order_release);
+   kosm_host_kick(H);
+   WAIT("kernel ring drained", ld(&kb->kring_tail) == khead);
+}
+
+static struct kh_ctx *
+ctx_of(uint32_t i)
+{
+   return i < KOSM_MAX_CONTEXTS ? H->ctx[i] : NULL;
+}
+
+static bool
+ctx_dead(struct kh_ctx *c)
+{
+   return !c || atomic_load(&c->refused);
+}
+
+/* every record written so far decoded (ring_tail), or the context refused */
+static void
+ctx_read(uint32_t i)
+{
+   struct kh_ctx *c = ctx_of(i);
+   if (!c || !hc[i].dirty)
+      return;
+   WAIT("ring_tail", ctx_dead(c) || ld(&c->hdr->ring_tail) == hc[i].head);
+}
+
+/* and its streams encoded (consumed) */
+static void
+ctx_consumed(uint32_t i)
+{
+   struct kh_ctx *c = ctx_of(i);
+   if (!c || !hc[i].dirty)
+      return;
+   WAIT("consumed", ctx_dead(c) || ld(&c->hdr->consumed) == hc[i].head);
+   hc[i].dirty = false;
+}
+
+static void
+all_quiet(void)
+{
+   for (uint32_t i = 0; i < KOSM_MAX_CONTEXTS; i++)
+      ctx_consumed(i);
+}
+
+/* A ring record as the process writes it: PAD to the end when it does not
+ * fit, wait for room, publish the head. */
+static void
+rput(uint32_t i, const void *rec, uint32_t len)
+{
+   struct kh_ctx *c = ctx_of(i);
+   if (ctx_dead(c) || len > c->ring_size)
+      return;
+   uint8_t *ring = c->block + c->ring_offset;
+   const uint32_t rs = c->ring_size;
+   uint64_t head = hc[i].head;
+   uint32_t idx = (uint32_t)(head & (rs - 1));
+   if (len > rs - idx) {
+      WAIT("ring room", ctx_dead(c) || head - ld(&c->hdr->ring_tail) + (rs - idx) <= rs);
+      if (ctx_dead(c))
+         return;
+      *(uint32_t *)(ring + idx) = 0;
+      head += rs - idx;
+      idx = 0;
+   }
+   WAIT("ring room", ctx_dead(c) || head - ld(&c->hdr->ring_tail) + len <= rs);
+   if (ctx_dead(c))
+      return;
+   memcpy(ring + idx, rec, len);
+   head += len;
+   hc[i].head = head;
+   hc[i].dirty = true;
+   atomic_store_explicit((_Atomic uint64_t *)&c->hdr->ring_head, head,
+                         memory_order_release);
+   kosm_host_kick(H);
+   /* the kernel's gate, set at once: no encode thread waits on it for good */
+   const uint32_t *w = rec;
+   if (len >= 16 && kosm_hdr_op(w[0]) == KOSM_OP_QUEUE_WAIT_GATE &&
+       w[1] < c->events_count) {
+      _Atomic uint64_t *slot = (_Atomic uint64_t *)(c->block + c->events_offset) + w[1];
+      const uint64_t v = (uint64_t)w[2] | (uint64_t)w[3] << 32;
+      uint64_t old = atomic_load(slot);
+      while (old < v && !atomic_compare_exchange_weak(slot, &old, v))
+         ;
+   }
+}
+
+/* bytes into a context's region, through the helper's mapping of it */
+static void
+region_write(uint32_t i, uint32_t region, uint64_t offset, const void *p,
+             uint32_t bytes)
+{
+   struct kh_ctx *c = ctx_of(i);
+   if (ctx_dead(c))
+      return;
+   struct kh_region *r = kh_region_get(c, region);
+   if (!r || !r->ptr || offset > r->size || bytes > r->size - offset)
+      return;
+   memcpy(r->ptr + offset, p, bytes);
+}
+
+static uint32_t surfaces[64], nsurfaces;
+
+static void
+kput(const struct ev *e)
+{
+   if (e->bytes < 4 || e->bytes > 1020 || (e->bytes & 3))
+      return;
+   uint32_t rec[256];
+   memcpy(rec, e->p, e->bytes);
+   const uint32_t op = kosm_hdr_op(rec[0]), arg = kosm_hdr_arg(rec[0]);
+   /* the kernel's own numbers are the kernel's: its header and lengths, the
+    * sentinel's index, and the seqs it counts from 1 since the helper
+    * started, are kept right */
+   if (kosm_hdr_words(rec[0]) * 4 != e->bytes)
+      return;
+   if (op >= KOSM_OP_K_CTX_OPEN && op <= KOSM_OP_K_REGION_FREE && arg == SENT)
+      return;
+   if (op == KOSM_OP_K_SHOW && e->bytes == sizeof(struct kosm_k_show)) {
+      struct kosm_k_show *s = (void *)rec;
+      s->seq.lo = (uint32_t)++show_seq;
+      s->seq.hi = (uint32_t)(show_seq >> 32);
+   }
+   if (op == KOSM_OP_K_SURFACE_FREE && e->bytes == sizeof(struct kosm_k_surface_free)) {
+      struct kosm_k_surface_free *s = (void *)rec;
+      s->free_seq.lo = (uint32_t)++surface_free_seq;
+      s->free_seq.hi = (uint32_t)(surface_free_seq >> 32);
+      for (uint32_t k = 0; k < nsurfaces; k++)
+         if (surfaces[k] == s->surface)
+            surfaces[k] = surfaces[--nsurfaces];
+   }
+   if (op == KOSM_OP_K_SURFACE_NEW && e->bytes == sizeof(struct kosm_k_surface_new) &&
+       nsurfaces < 64)
+      surfaces[nsurfaces++] = ((struct kosm_k_surface_new *)rec)->surface;
+   /* a region is freed only after the records that name it were read */
+   for (uint32_t i = 0; i < KOSM_MAX_CONTEXTS; i++)
+      ctx_read(i);
+   if (op == KOSM_OP_K_CTX_OPEN && arg < KOSM_MAX_CONTEXTS) {
+      all_quiet();
+      hc[arg].head = 0;
+      hc[arg].dirty = false;
+   }
+   kput_raw(rec, e->bytes);
+}
+
+/* ------------------------------------------------------------------------
+ * The sentinel: a context of its own, open all along
+ * ------------------------------------------------------------------------ */
+
+static uint64_t sent_commits;
+
+static void
+sentinel_open(void)
+{
+   struct kosm_k_ctx_open o = {0};
+   o.hdr = KOSM_OP_K_CTX_OPEN | KOSM_WORDS(o) << 8 | SENT << 16;
+   o.version = KOSM_VERSION;
+   o.gpa.lo = (uint32_t)SENT_GPA;
+   o.gpa.hi = (uint32_t)(SENT_GPA >> 32);
+   o.size = 1u << 20;
+   o.pid = 1;
+   o.open_serial = 1;
+   o.queues = 1;
+   o.ring_offset = 64u << 10;
+   o.ring_size = 64u << 10;
+   o.compl_offset = 128u << 10;
+   o.compl_count = 64;
+   o.values_offset = 192u << 10;
+   o.values_count = 1024;
+   o.events_offset = 448u << 10;
+   o.events_count = 64;
+   o.regions_offset = 512u << 10;
+   o.regions_count = 16;
+   o.kind = KOSM_REGION_GUEST;
+   kput_raw(&o, sizeof(o));
+   if (!H->ctx[SENT])
+      fail("the sentinel's context was refused");
+   struct kosm_k_region_new r = {0};
+   r.hdr = KOSM_OP_K_REGION_NEW | KOSM_WORDS(r) << 8 | SENT << 16;
+   r.region = 1;
+   r.serial = 1;
+   r.kind = KOSM_REGION_GUEST;
+   r.flags = KOSM_REGION_STREAMS;
+   r.size = 64u << 10;
+   r.where.lo = (uint32_t)(SENT_GPA + (1u << 20));
+   r.where.hi = (uint32_t)((SENT_GPA + (1u << 20)) >> 32);
+   kput_raw(&r, sizeof(r));
+   uint32_t stream[3] = {KOSM_OP_S_BEGIN | 2u << 8, 0, KOSM_OP_S_END | 1u << 8};
+   region_write(SENT, 1, 0, stream, sizeof(stream));
+   if (!kh_region_get(H->ctx[SENT], 1))
+      fail("the sentinel's region was refused");
+}
+
+/* One empty command buffer through the sentinel: false if it is refused or
+ * does not complete. */
+static bool
+sentinel_ok(void)
+{
+   struct kh_ctx *c = H->ctx[SENT];
+   if (ctx_dead(c))
+      return false;
+   sent_commits++;
+   uint32_t rec[6] = {KOSM_OP_COMMIT | 6u << 8, 0, (uint32_t)sent_commits,
+                      (uint32_t)(sent_commits >> 32), 1, 0};
+   rput(SENT, rec, sizeof(rec));
+   waiting_for = "the sentinel's commit";
+   WAIT("the sentinel's commit",
+        ctx_dead(c) || ld(&c->hdr->completed[0]) >= sent_commits);
+   ctx_consumed(SENT);
+   return !ctx_dead(c) && ld32(&c->hdr->state) == KOSM_STATE_OK;
+}
+
+/* ------------------------------------------------------------------------
+ * Playing an input
+ * ------------------------------------------------------------------------ */
+
+static void
+start_helper(bool gpu)
+{
+   ram = mmap(NULL, RAM_SIZE, PROT_READ | PROT_WRITE,
+              MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+   if (ram == MAP_FAILED)
+      fail("no room for guest RAM");
+   const uint64_t kb_size = 1u << 20;
+   void *dp = NULL, *k = NULL;
+   if (posix_memalign(&dp, KOSM_HOST_PAGE, KOSM_HOST_PAGE) ||
+       posix_memalign(&k, KOSM_HOST_PAGE, kb_size))
+      fail("out of memory");
+   memset(dp, 0, KOSM_HOST_PAGE);
+   memset(k, 0, kb_size);
+   kb = k;
+   kring_size = 64u << 10;
+   kb->kring_offset = (uint32_t)(kb_size - kring_size);
+   kb->kring_size = kring_size;
+   kring = (uint8_t *)kb + kb->kring_offset;
+
+   /* the switches from the environment, never a file of the user's */
+   setenv("GUESTHOUSE_KOSM_LATE_BARRIER", "1", 0);
+   setenv("GUESTHOUSE_KOSM_BARRIER_STAGES", "1", 0);
+   setenv("GUESTHOUSE_KOSM_AHEAD", "128", 0);
+   unsetenv("GUESTHOUSE_KOSM_DUMP");
+   kh_no_gpu = !gpu;
+
+   struct kosm_host_config cfg = {0};
+   cfg.struct_size = sizeof(cfg);
+   cfg.abi = KOSM_HOST_ABI;
+   cfg.device_page = dp;
+   cfg.kernel_block = kb;
+   cfg.kernel_block_size = kb_size;
+   cfg.doorbell_fd = -1;
+   cfg.helper_epoch = 1;
+   cfg.map = map_cb;
+   cfg.raise_irq = irq_cb;
+   cfg.log = log_cb;
+   cfg.log_level = log_level;
+   cfg.archive_path = "";
+   cfg.show = show_cb;
+   cfg.display = display_cb;
+   H = kosm_host_start(&cfg);
+   if (!H)
+      fail("kosm_host_start failed");
+   sentinel_open();
+   if (!sentinel_ok())
+      fail("the sentinel does not commit");
+}
+
+struct outcome {
+   uint32_t contexts, refused, records;
+   bool sentinel;
+};
+
+static struct outcome
+play(const struct input *in, uint32_t from, uint32_t to)
+{
+   struct outcome out = {0};
+   uint64_t refused0 = atomic_load(&H->st.refused);
+   for (uint32_t k = from; k < to && k < in->n; k++) {
+      const struct ev *e = &in->e[k];
+      switch (e->type) {
+      case KOSM_DUMP_G:
+         if (e->where < RAM_INPUTS && e->bytes <= RAM_INPUTS - e->where)
+            memcpy(ram + e->where, e->p, e->bytes);
+         break;
+      case KOSM_DUMP_K:
+         if (e->bytes >= 4 && kosm_hdr_op(*(uint32_t *)e->p) == KOSM_OP_K_CTX_OPEN)
+            out.contexts++;
+         kput(e);
+         break;
+      case KOSM_DUMP_S:
+      case KOSM_DUMP_B:
+         /* the guest writes a chunk again only after consumed passed it */
+         ctx_consumed(e->ctx);
+         region_write(e->ctx, e->region, e->where, e->p, e->bytes);
+         break;
+      case KOSM_DUMP_W:
+         ctx_consumed(e->ctx);
+         break;
+      case KOSM_DUMP_R:
+         if (e->bytes >= 4 && e->bytes <= 1020 && !(e->bytes & 3) &&
+             e->ctx < KOSM_MAX_CONTEXTS && e->ctx != SENT) {
+            rput(e->ctx, e->p, e->bytes);
+            out.records++;
+            /* a few records a batch, as the guest publishes */
+            if (out.records % 16 == 0)
+               ctx_read(e->ctx);
+         }
+         break;
+      }
+   }
+   /* the end: every context the input opened is closed, its surfaces freed */
+   all_quiet();
+   for (uint32_t i = 0; i < KOSM_MAX_CONTEXTS; i++) {
+      if (i == SENT || !H->ctx[i])
+         continue;
+      struct kosm_k_ctx_close cl = {KOSM_OP_K_CTX_CLOSE | 2u << 8 | i << 16,
+                                    H->ctx[i]->open_serial};
+      kput_raw(&cl, sizeof(cl));
+      WAIT("closed", !H->ctx[i] && ld32(&kb->ctx[i].closed) == cl.open_serial);
+   }
+   while (nsurfaces) {
+      struct kosm_k_surface_free f = {KOSM_OP_K_SURFACE_FREE | 4u << 8,
+                                      surfaces[--nsurfaces]};
+      f.free_seq.lo = (uint32_t)++surface_free_seq;
+      f.free_seq.hi = (uint32_t)(surface_free_seq >> 32);
+      kput_raw(&f, sizeof(f));
+   }
+   out.refused = (uint32_t)(atomic_load(&H->st.refused) - refused0);
+   out.sentinel = sentinel_ok();
+   /* the inputs' guest memory as new: nothing of one input in the next */
+   if (mmap(ram, RAM_INPUTS, PROT_READ | PROT_WRITE,
+            MAP_ANON | MAP_PRIVATE | MAP_NORESERVE | MAP_FIXED, -1, 0) != ram)
+      fail("guest RAM not renewed");
+   return out;
+}
+
+/* ------------------------------------------------------------------------
+ * The mutator: knows records, streams and the dump's events
+ * ------------------------------------------------------------------------ */
+
+static uint64_t
+rnd(uint64_t *s)
+{
+   uint64_t z = (*s += 0x9e3779b97f4a7c15ull);
+   z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+   z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+   return z ^ (z >> 31);
+}
+
+static uint32_t
+below(uint64_t *s, uint32_t n)
+{
+   return n ? (uint32_t)(rnd(s) % n) : 0;
+}
+
+static const uint32_t interesting[] = {
+   0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 63, 64, 127, 128, 255, 256, 1023,
+   1024, 2048, 4095, 4096, 16383, 16384, 16385, 65535, 65536, 65537,
+   (1u << 20) - 1, 1u << 20, (1u << 20) + 1, 0x7fffffffu, 0x80000000u,
+   0xfffffff0u, 0xfffffffeu, 0xffffffffu,
+};
+
+struct pool {
+   uint32_t live[4096], nlive;          /* ids made */
+   uint32_t dead[4096], ndead;          /* ids destroyed */
+};
+
+static void
+pool_scan(struct pool *pl, const struct input *in, uint32_t to)
+{
+   memset(pl, 0, sizeof(*pl));
+   for (uint32_t k = 0; k < to && k < in->n; k++) {
+      const struct ev *e = &in->e[k];
+      if (e->type != KOSM_DUMP_R || e->bytes < 8)
+         continue;
+      const uint32_t *w = (const uint32_t *)e->p;
+      const uint32_t op = kosm_hdr_op(w[0]);
+      if (op >= KOSM_OP_CREATE_TEXTURE && op <= KOSM_OP_CREATE_COUNTER_HEAP &&
+          pl->nlive < 4096)
+         pl->live[pl->nlive++] = w[1];
+      if (op == KOSM_OP_DESTROY)
+         for (uint32_t i = 1; i < e->bytes / 4 && pl->ndead < 4096; i++)
+            pl->dead[pl->ndead++] = w[i];
+   }
+}
+
+static uint32_t
+word_value(uint64_t *s, const struct pool *pl, uint32_t old)
+{
+   switch (below(s, 8)) {
+   case 0:
+   case 1:
+      return interesting[below(s, sizeof(interesting) / 4)];
+   case 2:
+      return old + 1;
+   case 3:
+      return old - 1;
+   case 4:
+      return pl->nlive ? pl->live[below(s, pl->nlive)] : old ^ 1;
+   case 5:
+      return pl->ndead ? pl->dead[below(s, pl->ndead)] : 0xfffff;
+   case 6:
+      return old ^ (1u << below(s, 32));
+   default:
+      return (uint32_t)rnd(s);
+   }
+}
+
+/* a copy of event k's payload, room for extra more bytes */
+static uint8_t *
+own_payload(struct input *in, uint32_t k, uint32_t extra)
+{
+   struct ev *e = &in->e[k];
+   uint8_t *p = in_own(in, e->bytes + extra);
+   memcpy(p, e->p, e->bytes);
+   e->p = p;
+   return p;
+}
+
+static const uint8_t stream_ops[] = {
+   0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x50, 0x51, 0x52,
+   0x53, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62,
+   0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x70, 0x71, 0x72, 0x73, 0x74,
+   0x75, 0x76, 0x77, 0x78, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+};
+
+/* One record at p (words of it): a field, its header, or bits. */
+static void
+mutate_record(uint64_t *s, const struct pool *pl, uint32_t *w, uint32_t words,
+              bool stream)
+{
+   switch (below(s, 10)) {
+   case 0: { /* arg */
+      static const uint16_t args[] = {0, 1, 2, 3, 4, 15, 16, 17, 250, 251, 255,
+                                      256, 0x7fff, 0x8000, 0xffff};
+      uint32_t a = below(s, 2) ? args[below(s, sizeof(args) / 2)]
+                               : (uint32_t)below(s, 65536);
+      w[0] = (w[0] & 0xffffu) | a << 16;
+      break;
+   }
+   case 1: /* op */
+      w[0] = (w[0] & ~0xffu) |
+             (stream ? stream_ops[below(s, sizeof(stream_ops))] : below(s, 0x20));
+      break;
+   case 2: { /* length word against the bytes */
+      static const int d[] = {-2, -1, 1, 2, 8};
+      int nw = below(s, 4) ? (int)words + d[below(s, 5)] : (int)below(s, 256);
+      if (nw < 0)
+         nw = 0;
+      if (nw > 255)
+         nw = 255;
+      w[0] = (w[0] & ~0xff00u) | (uint32_t)nw << 8;
+      break;
+   }
+   case 3:
+   case 4: /* bits */
+      for (uint32_t n = 1 + below(s, 4); n; n--)
+         w[below(s, words)] ^= 1u << below(s, 32);
+      break;
+   default: /* a field */
+      if (words > 1) {
+         uint32_t i = 1 + below(s, words - 1);
+         w[i] = word_value(s, pl, w[i]);
+      } else {
+         w[0] ^= 1u << (16 + below(s, 16));
+      }
+   }
+}
+
+/* the records of a stream chunk: their word offsets */
+static uint32_t
+chunk_records(const uint8_t *p, uint32_t bytes, uint32_t *at, uint32_t most)
+{
+   uint32_t n = 0, o = 0;
+   while (o + 4 <= bytes && n < most) {
+      uint32_t h;
+      memcpy(&h, p + o, 4);
+      uint32_t words = kosm_hdr_words(h);
+      if (!words || o + words * 4 > bytes)
+         break;
+      at[n++] = o;
+      o += words * 4;
+   }
+   return n;
+}
+
+static void
+mutate_chunk(uint64_t *s, const struct pool *pl, struct input *in, uint32_t k)
+{
+   struct ev *e = &in->e[k];
+   static uint32_t at[16384];
+   const uint32_t n = chunk_records(e->p, e->bytes, at, 16384);
+   if (!n)
+      return;
+   const uint32_t j = below(s, n);
+   const uint32_t o = at[j];
+   uint32_t h;
+   memcpy(&h, e->p + o, 4);
+   const uint32_t words = kosm_hdr_words(h);
+   switch (below(s, 12)) {
+   case 0: /* cut: the rest of the chunk is whatever the region held */
+      e->bytes = o + 4 * below(s, words + 1);
+      break;
+   case 1: { /* a record out */
+      uint8_t *p = own_payload(in, k, 0);
+      memmove(p + o, p + o + words * 4, e->bytes - o - words * 4);
+      e->bytes -= words * 4;
+      break;
+   }
+   case 2: { /* a record twice */
+      uint8_t *p = own_payload(in, k, words * 4);
+      memmove(p + o + words * 4, p + o, e->bytes - o);
+      e->bytes += words * 4;
+      break;
+   }
+   case 3: { /* a jump: to the chunk's start, out of the region, nowhere */
+      if (words < 3)
+         break;
+      uint32_t *w = (uint32_t *)(own_payload(in, k, 0) + o);
+      w[0] = KOSM_OP_S_JUMP | 3u << 8;
+      w[1] = below(s, 2) ? e->region : word_value(s, pl, e->region);
+      w[2] = below(s, 2) ? (uint32_t)e->where : word_value(s, pl, (uint32_t)e->where);
+      break;
+   }
+   case 4: { /* an early end */
+      uint32_t *w = (uint32_t *)(own_payload(in, k, 0) + o);
+      w[0] = (below(s, 2) ? KOSM_OP_S_END : KOSM_OP_S_END_ENCODER) | 1u << 8;
+      for (uint32_t i = 1; i < words; i++)
+         w[i] = 0;
+      if (words > 1)
+         w[1] = KOSM_OP_PAD | (words - 1) << 8;
+      break;
+   }
+   case 5: { /* two records change places */
+      const uint32_t j2 = below(s, n);
+      uint32_t h2;
+      memcpy(&h2, e->p + at[j2], 4);
+      if (j2 == j || kosm_hdr_words(h2) != words)
+         break;
+      uint8_t *p = own_payload(in, k, 0);
+      uint32_t tmp[256];
+      memcpy(tmp, p + o, words * 4);
+      memcpy(p + o, p + at[j2], words * 4);
+      memcpy(p + at[j2], tmp, words * 4);
+      break;
+   }
+   default:
+      mutate_record(s, pl, (uint32_t *)(own_payload(in, k, 0) + o), words, true);
+   }
+}
+
+/* The input of iteration iter: a seed's events up to a point, mutated there,
+ * and a few hundred events after it. */
+static void
+mutate(struct input *out, const struct input *seeds, uint32_t nseeds,
+       uint64_t seed, uint64_t iter)
+{
+   uint64_t s = seed * 0x2545f4914f6cdd1dull ^ (iter + 1) * 0x9e3779b97f4a7c15ull;
+   rnd(&s);
+   const struct input *in = &seeds[below(&s, nseeds)];
+   memset(out, 0, sizeof(*out));
+   out->kring_size = in->kring_size;
+   if (!in->n)
+      return;
+   /* the point: mostly a ring record or a chunk */
+   uint32_t p = below(&s, in->n);
+   const uint32_t want = below(&s, 100);
+   const uint32_t type = want < 50 ? KOSM_DUMP_R : want < 90 ? KOSM_DUMP_S
+                       : want < 97 ? KOSM_DUMP_K : KOSM_DUMP_B;
+   for (uint32_t t = 0; t < in->n && in->e[p].type != type; t++)
+      p = (p + 1) % in->n;
+   const uint32_t tail = 20 + below(&s, 400);
+   uint32_t end = p + tail < in->n ? p + tail : in->n;
+   for (uint32_t k = 0; k < end; k++)
+      in_push(out, &in->e[k]);
+   struct pool *pl = malloc(sizeof(*pl));
+   pool_scan(pl, in, end);
+
+   for (uint32_t m = 1 + below(&s, 3); m; m--) {
+      if (p >= out->n)
+         break;
+      struct ev *e = &out->e[p];
+      const uint32_t how = below(&s, 100);
+      if (how < 8 && out->n > p + 1) { /* out of order: with one of the next */
+         uint32_t q = p + 1 + below(&s, out->n - p - 1 < 30 ? out->n - p - 1 : 30);
+         struct ev t = out->e[p];
+         out->e[p] = out->e[q];
+         out->e[q] = t;
+      } else if (how < 12) { /* this event left out */
+         memmove(&out->e[p], &out->e[p + 1], (out->n - p - 1) * sizeof(*e));
+         out->n--;
+      } else if (how < 16) { /* twice */
+         struct ev t = *e;
+         in_push(out, &t);
+         memmove(&out->e[p + 1], &out->e[p], (out->n - p - 1) * sizeof(*e));
+      } else if (how < 19) { /* the end comes here */
+         out->n = p + 1;
+      } else if (e->type == KOSM_DUMP_S) {
+         mutate_chunk(&s, pl, out, p);
+      } else if (e->type == KOSM_DUMP_R && e->bytes >= 4) {
+         const uint32_t words = e->bytes / 4;
+         const uint32_t how2 = below(&s, 10);
+         if (how2 == 0 && words > 1) { /* shorter, header to match */
+            e->bytes -= 4 * (1 + below(&s, words - 1));
+            uint32_t *w = (uint32_t *)own_payload(out, p, 0);
+            w[0] = (w[0] & ~0xff00u) | (e->bytes / 4) << 8;
+         } else if (how2 == 1 && words < 250) { /* longer, header to match */
+            const uint32_t add = 1 + below(&s, 4);
+            uint32_t *w = (uint32_t *)own_payload(out, p, add * 4);
+            for (uint32_t i = 0; i < add; i++)
+               w[words + i] = word_value(&s, pl, 0);
+            e->bytes += add * 4;
+            w[0] = (w[0] & ~0xff00u) | (e->bytes / 4) << 8;
+         } else {
+            mutate_record(&s, pl, (uint32_t *)own_payload(out, p, 0), words, false);
+         }
+      } else if (e->type == KOSM_DUMP_K && e->bytes > 4) {
+         uint32_t *w = (uint32_t *)own_payload(out, p, 0);
+         uint32_t i = 1 + below(&s, e->bytes / 4 - 1);
+         w[i] = word_value(&s, pl, w[i]);
+      } else if (e->type == KOSM_DUMP_B && e->bytes) {
+         uint8_t *b = own_payload(out, p, 0);
+         if (below(&s, 4) == 0)
+            e->bytes = below(&s, e->bytes);
+         else
+            for (uint32_t n = 1 + below(&s, 16); n; n--)
+               b[below(&s, e->bytes)] ^= 1u << below(&s, 8);
+      }
+      /* the next mutation near this one */
+      p += below(&s, 4);
+   }
+   free(pl);
+}
+
+/* ------------------------------------------------------------------------
+ * Commands
+ * ------------------------------------------------------------------------ */
+
+static int
+cmd_run(int argc, char **argv)
+{
+   bool gpu = false;
+   int i = 0;
+   if (i < argc && !strcmp(argv[i], "--gpu")) {
+      gpu = true;
+      i++;
+   }
+   start_helper(gpu);
+   int bad = 0;
+   for (; i < argc; i++) {
+      struct input in;
+      if (!load(argv[i], &in)) {
+         fprintf(stderr, "%s: not a dump\n", argv[i]);
+         bad = 1;
+         continue;
+      }
+      uint64_t t0 = now_ns();
+      struct outcome o = play(&in, 0, in.n);
+      printf("%s: %u events, %u ring records, %u contexts, %u refused, "
+             "sentinel %s, %.2f s\n", argv[i], in.n, o.records, o.contexts,
+             o.refused, o.sentinel ? "ok" : "LOST", (now_ns() - t0) / 1e9);
+      fflush(stdout);
+      if (!o.sentinel)
+         bad = 1;
+   }
+   kosm_host_stop(H);
+   return bad;
+}
+
+/* the seeds: each context's life in a file of its own (its kernel records,
+ * the G events before them, its ring records and memory, a W before each
+ * DESTROY and K_REGION_FREE); the display's
+ * kernel records (shows, surfaces, cursor) go with every seed's life they
+ * fall into */
+static int
+cmd_split(int argc, char **argv)
+{
+   if (argc != 2)
+      fail("split DUMP OUTDIR");
+   struct input in;
+   if (!load(argv[0], &in))
+      fail("not a dump");
+   mkdir(argv[1], 0755);
+   int64_t open_at[KOSM_MAX_CONTEXTS];
+   uint32_t lives = 0;
+   for (uint32_t i = 0; i < KOSM_MAX_CONTEXTS; i++)
+      open_at[i] = -1;
+   for (uint32_t k = 0; k < in.n; k++) {
+      const struct ev *e = &in.e[k];
+      if (e->type != KOSM_DUMP_K || e->bytes < 4)
+         continue;
+      const uint32_t h = *(const uint32_t *)e->p;
+      const uint32_t op = kosm_hdr_op(h), arg = kosm_hdr_arg(h);
+      if (op == KOSM_OP_K_CTX_OPEN && arg < KOSM_MAX_CONTEXTS) {
+         open_at[arg] = k;
+         /* its G events lie just before it */
+         while (open_at[arg] > 0 && in.e[open_at[arg] - 1].type == KOSM_DUMP_G)
+            open_at[arg]--;
+      }
+      if (op != KOSM_OP_K_CTX_CLOSE || arg >= KOSM_MAX_CONTEXTS || open_at[arg] < 0)
+         continue;
+      /* the life [open_at, k] of context arg */
+      struct input life = {0};
+      life.kring_size = in.kring_size;
+      uint32_t records = 0;
+      for (uint32_t j = (uint32_t)open_at[arg]; j <= k; j++) {
+         const struct ev *x = &in.e[j];
+         bool mine = false;
+         if (x->type == KOSM_DUMP_K && x->bytes >= 4) {
+            const uint32_t xh = *(const uint32_t *)x->p;
+            const uint32_t xop = kosm_hdr_op(xh);
+            mine = xop > KOSM_OP_K_REGION_FREE || kosm_hdr_arg(xh) == arg;
+         } else if (x->type == KOSM_DUMP_G) {
+            /* with the kernel record after it */
+            uint32_t y = j;
+            while (y <= k && in.e[y].type == KOSM_DUMP_G)
+               y++;
+            if (y <= k && in.e[y].bytes >= 4) {
+               const uint32_t yh = *(const uint32_t *)in.e[y].p;
+               mine = kosm_hdr_op(yh) > KOSM_OP_K_REGION_FREE || kosm_hdr_arg(yh) == arg;
+            }
+         } else {
+            mine = x->ctx == arg;
+            records += mine && x->type == KOSM_DUMP_R;
+         }
+         /* the guest destroys and frees what its completed work used */
+         if (mine && (x->type == KOSM_DUMP_R || x->type == KOSM_DUMP_K) &&
+             x->bytes >= 4 &&
+             kosm_hdr_op(*(const uint32_t *)x->p) ==
+                (x->type == KOSM_DUMP_R ? KOSM_OP_DESTROY : KOSM_OP_K_REGION_FREE)) {
+            struct ev w = {KOSM_DUMP_W, arg, 0, 0, 0, x->p};
+            in_push(&life, &w);
+         }
+         if (mine)
+            in_push(&life, x);
+      }
+      if (records) {
+         char path[1024];
+         snprintf(path, sizeof(path), "%s/ctx%u-%u.kdmp", argv[1], arg, lives++);
+         save(path, &life, 0, life.n);
+         printf("%s: %u events, %u ring records\n", path, life.n, records);
+      }
+      in_free(&life);
+      open_at[arg] = -1;
+   }
+   return 0;
+}
+
+static void
+load_seeds(int argc, char **argv, struct input **seeds, uint32_t *nseeds)
+{
+   *seeds = calloc(argc, sizeof(**seeds));
+   *nseeds = 0;
+   for (int i = 0; i < argc; i++)
+      if (load(argv[i], &(*seeds)[*nseeds]))
+         (*nseeds)++;
+   if (!*nseeds)
+      fail("no seeds");
+}
+
+/* the child: iterations from..from+count, a line to the parent before and
+ * after each */
+static int
+cmd_child(int argc, char **argv)
+{
+   if (argc < 4)
+      fail("child SEED FROM COUNT SEEDS...");
+   const uint64_t seed = strtoull(argv[0], NULL, 0);
+   const uint64_t from = strtoull(argv[1], NULL, 0);
+   const uint64_t count = strtoull(argv[2], NULL, 0);
+   struct input *seeds;
+   uint32_t nseeds;
+   load_seeds(argc - 3, argv + 3, &seeds, &nseeds);
+   progress_fd = 3;
+   start_helper(false);
+   for (uint64_t i = from; i < from + count; i++) {
+      struct input in;
+      mutate(&in, seeds, nseeds, seed, i);
+      fprintf(stderr, "INPUT %llu\n", (unsigned long long)i);
+      dprintf(progress_fd, "B %llu\n", (unsigned long long)i);
+      struct outcome o = play(&in, 0, in.n);
+      if (!o.sentinel) {
+         fprintf(stderr, "FUZZ SENTINEL: the sentinel context does not commit\n");
+         dprintf(progress_fd, "S %llu\n", (unsigned long long)i);
+         fflush(stderr);
+         _exit(3);
+      }
+      dprintf(progress_fd, "E %llu %u\n", (unsigned long long)i, o.refused);
+      in_free(&in);
+   }
+   kosm_host_stop(H);
+   return 0;
+}
+
+static int
+cmd_one(int argc, char **argv)
+{
+   uint64_t seed = 1, iter = 0;
+   const char *out = NULL;
+   int i = 0;
+   for (; i + 1 < argc && argv[i][0] == '-'; i += 2) {
+      if (!strcmp(argv[i], "--seed"))
+         seed = strtoull(argv[i + 1], NULL, 0);
+      else if (!strcmp(argv[i], "--iter"))
+         iter = strtoull(argv[i + 1], NULL, 0);
+      else if (!strcmp(argv[i], "--out"))
+         out = argv[i + 1];
+   }
+   if (!out)
+      fail("one --seed N --iter I --out FILE SEEDS...");
+   struct input *seeds, in;
+   uint32_t nseeds;
+   load_seeds(argc - i, argv + i, &seeds, &nseeds);
+   mutate(&in, seeds, nseeds, seed, iter);
+   return save(out, &in, 0, in.n) ? 0 : 1;
+}
+
+static char self[1024];
+
+/* the parent: children one after another until the time is up */
+static int
+cmd_fuzz(int argc, char **argv)
+{
+   uint64_t seed = 1, seconds = 60;
+   const char *out = NULL;
+   int i = 0;
+   for (; i + 1 < argc && argv[i][0] == '-'; i += 2) {
+      if (!strcmp(argv[i], "--seed"))
+         seed = strtoull(argv[i + 1], NULL, 0);
+      else if (!strcmp(argv[i], "--seconds"))
+         seconds = strtoull(argv[i + 1], NULL, 0);
+      else if (!strcmp(argv[i], "--out"))
+         out = argv[i + 1];
+   }
+   if (!out || i >= argc)
+      fail("fuzz --seed N --seconds S --out DIR SEEDS...");
+   mkdir(out, 0755);
+   struct input *seeds;
+   uint32_t nseeds;
+   load_seeds(argc - i, argv + i, &seeds, &nseeds);
+   char path[2048];
+   snprintf(path, sizeof(path), "%s/findings.txt", out);
+   FILE *findings = fopen(path, "a");
+   const uint64_t t_end = now_ns() + seconds * 1000000000ull;
+   uint64_t next = 0, ran = 0, refused = 0, found = 0;
+   uint32_t gen = 0;
+
+   while (now_ns() < t_end) {
+      int pfd[2];
+      if (pipe(pfd))
+         fail("pipe");
+      snprintf(path, sizeof(path), "%s/child-%u.log", out, gen);
+      int logfd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      char a_seed[32], a_from[32], a_count[32];
+      snprintf(a_seed, sizeof(a_seed), "%llu", (unsigned long long)seed);
+      snprintf(a_from, sizeof(a_from), "%llu", (unsigned long long)next);
+      snprintf(a_count, sizeof(a_count), "%u", CHILD_INPUTS);
+      pid_t pid = fork();
+      if (pid == 0) {
+         dup2(logfd, 2);
+         dup2(logfd, 1);
+         dup2(pfd[1], 3);
+         char **av = calloc(argc - i + 6, sizeof(char *));
+         int n = 0;
+         av[n++] = self;
+         av[n++] = "child";
+         av[n++] = a_seed;
+         av[n++] = a_from;
+         av[n++] = a_count;
+         for (int k = i; k < argc; k++)
+            av[n++] = argv[k];
+         execv(self, av);
+         _exit(127);
+      }
+      close(pfd[1]);
+      close(logfd);
+      FILE *pr = fdopen(pfd[0], "r");
+      int64_t cur = -1;
+      bool hung = false;
+      char line[256];
+      for (;;) {
+         struct pollfd p = {pfd[0], POLLIN, 0};
+         int r = poll(&p, 1, 30000);
+         if (r == 0) {
+            hung = true;
+            break;
+         }
+         if (!fgets(line, sizeof(line), pr))
+            break;
+         unsigned long long it = 0;
+         unsigned nref = 0;
+         if (line[0] == 'B' && sscanf(line + 2, "%llu", &it) == 1)
+            cur = (int64_t)it;
+         else if (line[0] == 'E' && sscanf(line + 2, "%llu %u", &it, &nref) >= 1) {
+            ran++;
+            refused += nref;
+            next = it + 1;
+            cur = -1;
+         } else if (line[0] == 'H') {
+            hung = true;
+            break;
+         }
+         if (now_ns() >= t_end)
+            break;
+      }
+      if (hung && cur >= 0) {
+         snprintf(path, sizeof(path), "/usr/bin/sample %d 2 -file %s/find-%lld.stacks > /dev/null 2>&1",
+                  pid, out, (long long)cur);
+         (void)!system(path);
+      }
+      kill(pid, SIGKILL);
+      int status = 0;
+      waitpid(pid, &status, 0);
+      fclose(pr);
+      if (cur >= 0) {
+         /* the child died, hung or lost the sentinel inside iteration cur */
+         found++;
+         snprintf(path, sizeof(path), "%s/find-%lld.kdmp", out, (long long)cur);
+         struct input in;
+         mutate(&in, seeds, nseeds, seed, (uint64_t)cur);
+         save(path, &in, 0, in.n);
+         in_free(&in);
+         /* its part of the child's log */
+         char logp[2048], cut[2048];
+         snprintf(logp, sizeof(logp), "%s/child-%u.log", out, gen);
+         snprintf(cut, sizeof(cut),
+                  "sed -n '/^INPUT %lld$/,$p' %s > %s/find-%lld.log", (long long)cur,
+                  logp, out, (long long)cur);
+         (void)!system(cut);
+         fprintf(findings, "%lld %s status %d%s\n", (long long)cur,
+                 hung ? "hang" : "died", status, WIFSIGNALED(status) ? " (signal)" : "");
+         fflush(findings);
+         next = (uint64_t)cur + 1;
+         gen++;
+      } else if (next == 0) {
+         fail("the first child ran nothing (see child-0.log)");
+      } else {
+         /* the child ended its iterations: its log goes */
+         char logp[2048];
+         snprintf(logp, sizeof(logp), "%s/child-%u.log", out, gen);
+         unlink(logp);
+      }
+   }
+   printf("seed %llu: %llu inputs played to the end, %llu findings, %llu contexts refused; next iteration %llu\n",
+          (unsigned long long)seed, (unsigned long long)ran, (unsigned long long)found,
+          (unsigned long long)refused, (unsigned long long)next);
+   fclose(findings);
+   return 0;
+}
+
+/* Does the input fail, and how: the first line of a sanitizer report and
+ * its first frame in the helper, a hang, a lost sentinel; "" if not. */
+static void
+failure_of(const char *file, char *sig, size_t len)
+{
+   char cmd[4096];
+   snprintf(cmd, sizeof(cmd),
+            "'%s' run '%s' > '%s.log' 2>&1; echo $? >> '%s.log'", self, file, file, file);
+   (void)!system(cmd);
+   snprintf(cmd, sizeof(cmd), "%s.log", file);
+   FILE *f = fopen(cmd, "r");
+   sig[0] = 0;
+   if (!f)
+      return;
+   char line[2048], kind[256] = "", frame[512] = "";
+   while (fgets(line, sizeof(line), f)) {
+      char *x;
+      if (!kind[0] && (x = strstr(line, "ERROR: AddressSanitizer: ")))
+         snprintf(kind, sizeof(kind), "%.*s", (int)strcspn(x + 25, " \n"), x + 25);
+      else if (!kind[0] && strstr(line, "FUZZ HANG"))
+         snprintf(kind, sizeof(kind), "hang");
+      else if (!kind[0] && strstr(line, "sentinel LOST"))
+         snprintf(kind, sizeof(kind), "sentinel");
+      else if (!kind[0] && strstr(line, "failed assertion"))
+         snprintf(kind, sizeof(kind), "metal-assertion");
+      if (kind[0] && !frame[0] && strstr(line, " in ") && strstr(line, "kosm_host_") &&
+          !strstr(line, "kosm_host_fuzz"))
+         snprintf(frame, sizeof(frame), "%.*s", (int)strcspn(strstr(line, " in ") + 4, " \n"),
+                  strstr(line, " in ") + 4);
+   }
+   fclose(f);
+   if (kind[0])
+      snprintf(sig, len, "%s %s", kind, frame);
+}
+
+/* Leaves events out while it fails alike: halves, quarters, ... one by one. */
+static int
+cmd_min(int argc, char **argv)
+{
+   if (argc != 2)
+      fail("min IN OUT");
+   struct input in;
+   if (!load(argv[0], &in))
+      fail("not a dump");
+   char want[1024], got[1024], tmp[1100];
+   snprintf(tmp, sizeof(tmp), "%s.try", argv[1]);
+   save(tmp, &in, 0, in.n);
+   failure_of(tmp, want, sizeof(want));
+   if (!want[0])
+      fail("the input does not fail");
+   printf("fails as: %s (%u events)\n", want, in.n);
+   for (uint32_t chunk = in.n / 2; chunk >= 1; chunk /= 2) {
+      for (uint32_t at = 0; at < in.n;) {
+         uint32_t cut = in.n - at < chunk ? in.n - at : chunk;
+         struct input t = in;
+         t.e = malloc(in.n * sizeof(*t.e));
+         memcpy(t.e, in.e, at * sizeof(*t.e));
+         memcpy(t.e + at, in.e + at + cut, (in.n - at - cut) * sizeof(*t.e));
+         t.n = in.n - cut;
+         save(tmp, &t, 0, t.n);
+         failure_of(tmp, got, sizeof(got));
+         if (!strcmp(got, want)) {
+            free(in.e);
+            in.e = t.e;
+            in.n = t.n;
+            printf("  %u events\n", in.n);
+            fflush(stdout);
+         } else {
+            free(t.e);
+            at += cut;
+         }
+      }
+      if (chunk == 1)
+         break;
+   }
+   save(argv[1], &in, 0, in.n);
+   unlink(tmp);
+   printf("%s: %u events, fails as: %s\n", argv[1], in.n, want);
+   return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc < 2)
+      fail("run|split|fuzz|child|one|min ... (see the file's head)");
+   uint32_t n = sizeof(self);
+   if (_NSGetExecutablePath(self, &n))
+      fail("no path to self");
+   const char *lv = getenv("KOSM_FUZZ_LOG");
+   if (lv)
+      log_level = atoi(lv);
+   if (!strcmp(argv[1], "run"))
+      return cmd_run(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "split"))
+      return cmd_split(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "fuzz"))
+      return cmd_fuzz(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "child"))
+      return cmd_child(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "one"))
+      return cmd_one(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "min"))
+      return cmd_min(argc - 2, argv + 2);
+   fail("unknown command");
+}

@@ -296,6 +296,8 @@ void kh_region_free(struct kh_ctx *c, const struct kosm_k_region_free *r);
 void kh_obj_release(struct kh_obj *o);
 void kh_region_release(struct kh_ctx *c, struct kh_region *r);
 void kh_ctx_release_all(struct kh_ctx *c);
+/* the fuzz harness's: encode commits, never commit them (default false) */
+extern bool kh_no_gpu;
 /* an encode thread's commit */
 void kh_encode_commit(struct kh_queue *q, struct kh_work *w);
 /* how many commits a queue's encode thread may be ahead of Metal's
