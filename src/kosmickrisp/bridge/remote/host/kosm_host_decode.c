@@ -1167,14 +1167,16 @@ le(const uint8_t *p, unsigned n)
 }
 
 /* the tagged fields in [at, end), ending with ENDT at end; MDSZ's and
- * OFFT's data to *mdsz and *offt when asked */
+ * OFFT's data to *mdsz and *offt when asked, which also asks for a NAME
+ * and a TYPE (a function's entry) */
 static bool
 metallib_fields(const uint8_t *b, uint64_t at, uint64_t end,
                 const uint8_t **mdsz, const uint8_t **offt)
 {
+   bool name = false, type = false;
    while (at + 4 <= end) {
       if (!memcmp(b + at, "ENDT", 4))
-         return at + 4 == end;
+         return at + 4 == end && (!offt || (name && type));
       if (end - at < 6)
          return false;
       const uint64_t n = le(b + at + 4, 2);
@@ -1182,6 +1184,13 @@ metallib_fields(const uint8_t *b, uint64_t at, uint64_t end,
          return false;
       const uint8_t *data = b + at + 6;
       if (!memcmp(b + at, "NAME", 4) && (n == 0 || data[n - 1]))
+         return false;
+      name |= !memcmp(b + at, "NAME", 4);
+      type |= !memcmp(b + at, "TYPE", 4);
+      /* the function's kind: 0 vertex, 1 fragment, 2 kernel, all that
+       * src/air writes; Metal's validation asserts on a kind it does not
+       * know when the function's type is asked for */
+      if (!memcmp(b + at, "TYPE", 4) && (n != 1 || data[0] > 2))
          return false;
       if (mdsz && !memcmp(b + at, "MDSZ", 4) && n == 8)
          *mdsz = data;
