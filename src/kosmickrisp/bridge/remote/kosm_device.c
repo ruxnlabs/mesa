@@ -1021,6 +1021,13 @@ mtl_device_supports_astc_texture_compression(mtl_device *dev)
 }
 
 bool
+mtl_device_takes_linear_texture(mtl_device *dev, enum mtl_pixel_format format)
+{
+   return (uint32_t)format < KOSM_PIXEL_FORMATS &&
+          CAPS(dev)->linear_align_log2[format] != 0xff;
+}
+
+bool
 mtl_device_takes_depth_bounds(mtl_device *dev)
 {
    return ((struct kosm_device *)dev)->v13;
