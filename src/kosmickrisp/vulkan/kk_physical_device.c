@@ -1355,6 +1355,12 @@ get_metal_limits(struct kk_physical_device *pdev)
       mtl_device_supports_32_bit_float_filtering(pdev->mtl_dev_handle);
    pdev->info.gpu_apple_family =
       mtl_device_get_gpu_apple_family(pdev->mtl_dev_handle);
+#if KK_REMOTE
+   pdev->info.bridge_depth_bounds =
+      mtl_device_takes_depth_bounds(pdev->mtl_dev_handle);
+#else
+   pdev->info.bridge_depth_bounds = !KK_PVG;
+#endif
 
    /* Determine the supported MSL version based on the OS. The version used to
     * compile determines what features are available. */
