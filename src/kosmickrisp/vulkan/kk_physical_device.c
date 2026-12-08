@@ -257,8 +257,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_provoking_vertex = true,
       .EXT_robustness2 = true,
       /* The pvg bridge writes no sample positions: no field of render 26
-       * or command of the wire is known for them. */
-      .EXT_sample_locations = !KK_PVG,
+       * or command of the wire is known for them. Kosmodrom's
+       * S_RENDER_BEGIN carries them. */
+      .EXT_sample_locations = !KK_PVG || KK_REMOTE,
       .EXT_shader_atomic_float = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
@@ -531,7 +532,7 @@ kk_get_device_features(
       .extendedDynamicState3LineRasterizationMode = true,
       .extendedDynamicState3PolygonMode = true,
       .extendedDynamicState3ProvokingVertexMode = true,
-      .extendedDynamicState3SampleLocationsEnable = !KK_PVG,
+      .extendedDynamicState3SampleLocationsEnable = !KK_PVG || KK_REMOTE,
       .extendedDynamicState3TessellationDomainOrigin = true,
 
       /* EXT_image_2d_view_of_3d */
