@@ -1008,6 +1008,12 @@ mtl_device_surface_takes_rgba8(mtl_device *dev)
 #endif
 }
 
+bool
+mtl_device_takes_depth_bounds(mtl_device *dev)
+{
+   return ((struct kosm_device *)dev)->v13;
+}
+
 uint64_t
 mtl_device_pageless_allocated_size(mtl_device *dev)
 {
