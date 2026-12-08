@@ -53,6 +53,7 @@ struct kh_obj {
    uint32_t id;
    void *mtl;                         /* retained Metal object, or NULL */
    struct kosm_host_pipeline *pl;      /* pipelines */
+   uint32_t fn_type;                  /* functions: KH_FN_*, 0 with no library */
    /* textures */
    uint32_t width, height, depth, layers;
    uint16_t format;
@@ -356,6 +357,10 @@ void kh_pieces_unmap(uint8_t *ptr, uint64_t size);
 void *kh_x_texture(void *device, void *buffer, uint64_t offset, uint32_t stride,
                    const struct kosm_create_texture *t);
 void *kh_x_library(void *device, uint32_t kind, const void *bytes, uint64_t size);
+uint32_t kh_x_function_type(void *library, const char *name);
+#define KH_FN_VERTEX   1u  /* MTLFunctionType */
+#define KH_FN_FRAGMENT 2u
+#define KH_FN_KERNEL   3u
 void kh_x_depth_store(void *encoder, uint32_t action);
 void kh_x_stencil_store(void *encoder, uint32_t action);
 void *kh_x_listen(void *shared_event, void *ctx_slot_target);
