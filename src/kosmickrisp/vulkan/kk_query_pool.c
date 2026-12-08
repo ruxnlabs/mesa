@@ -46,6 +46,9 @@ kk_reports_per_query(struct kk_query_pool *pool)
    case VK_QUERY_TYPE_OCCLUSION:
    case VK_QUERY_TYPE_TIMESTAMP:
       return 1;
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+      /* Primitives written, then primitives needed */
+      return 2;
    default:
       UNREACHABLE("Unsupported query type");
    }
@@ -88,7 +91,7 @@ kk_query_report_addr(struct kk_device *dev, struct kk_query_pool *pool,
              kk_query_table_place(table, index) * sizeof(uint64_t);
    }
 
-   return pool->bo->gpu + pool->query_start + (query * sizeof(uint64_t));
+   return pool->bo->gpu + pool->query_start + (query * pool->query_stride);
 }
 
 static uint64_t
@@ -106,9 +109,9 @@ kk_query_report_map(struct kk_device *dev, struct kk_query_pool *pool,
       return (struct kk_query_report *)kk_query_table_map(
          &dev->occlusion_queries, kk_pool_index_ptr(pool)[query]);
 
-   uint64_t *queries = (uint64_t *)(pool->bo->cpu + pool->query_start);
-
-   return (struct kk_query_report *)&queries[query];
+   return (struct kk_query_report *)((uint8_t *)pool->bo->cpu +
+                                     pool->query_start +
+                                     query * pool->query_stride);
 }
 
 static void
@@ -454,12 +457,29 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    }
 }
 
+static inline bool
+kk_pool_is_xfb(struct kk_query_pool *pool)
+{
+   return pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+}
+
 VKAPI_ATTR void VKAPI_CALL
-kk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
-                 uint32_t query, VkQueryControlFlags flags)
+kk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+                           uint32_t query, VkQueryControlFlags flags,
+                           uint32_t index)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+
+   if (kk_pool_is_xfb(pool)) {
+      /* The pre-GS kernel of each draw that captures adds to the reports,
+       * which the reset left at 0 */
+      assert(index < KK_MAX_XFB_BUFFERS);
+      cmd->state.gfx.xfb.query[index] =
+         kk_query_report_addr(kk_cmd_buffer_device(cmd), pool, query);
+      return;
+   }
+
    cmd->state.gfx.occlusion.mode = flags & VK_QUERY_CONTROL_PRECISE_BIT
                                       ? MTL_VISIBILITY_RESULT_MODE_COUNTING
                                       : MTL_VISIBILITY_RESULT_MODE_BOOLEAN;
@@ -469,13 +489,19 @@ kk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
 }
 
 VKAPI_ATTR void VKAPI_CALL
-kk_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
-               uint32_t query)
+kk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+                         uint32_t query, uint32_t index)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
-   cmd->state.gfx.occlusion.mode = MTL_VISIBILITY_RESULT_MODE_DISABLED;
-   cmd->state.gfx.dirty |= KK_DIRTY_OCCLUSION;
+
+   if (kk_pool_is_xfb(pool)) {
+      assert(index < KK_MAX_XFB_BUFFERS);
+      cmd->state.gfx.xfb.query[index] = 0u;
+   } else {
+      cmd->state.gfx.occlusion.mode = MTL_VISIBILITY_RESULT_MODE_DISABLED;
+      cmd->state.gfx.dirty |= KK_DIRTY_OCCLUSION;
+   }
 
    /* Make the query available. The Vulkan spec states:
     * If queries are used while executing a render pass instance that has

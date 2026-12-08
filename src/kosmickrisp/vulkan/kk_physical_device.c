@@ -155,6 +155,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_shader_stencil_export = true,
       .EXT_subgroup_size_control = true,
       .EXT_texel_buffer_alignment = true,
+      /* Seen with Kosmodrom only. */
+      .EXT_transform_feedback = KK_REMOTE,
       /* The pvg bridge writes no compressed texture. */
       .EXT_texture_compression_astc_hdr = !KK_PVG,
       .EXT_tooling_info = true,
@@ -556,6 +558,10 @@ kk_get_device_features(
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexLast = true,
+
+      /* VK_EXT_transform_feedback */
+      .transformFeedback = supported_extensions->EXT_transform_feedback,
+      .geometryStreams = supported_extensions->EXT_transform_feedback,
 
       /* VK_EXT_shader_replicated_composites */
       .shaderReplicatedComposites = true,
