@@ -76,6 +76,11 @@ bool mtl_device_takes_depth_bounds(mtl_device *dev);
  * KOSM_FEATURE_ASTC). */
 bool mtl_device_supports_etc2_texture_compression(mtl_device *dev);
 bool mtl_device_supports_astc_texture_compression(mtl_device *dev);
+/* Whether a linear texture (over a buffer) of the format can be made. Only
+ * Kosmodrom's bridge: where its helper gives a linear alignment for the
+ * format (caps.linear_align_log2). */
+bool mtl_device_takes_linear_texture(mtl_device *dev,
+                                     enum mtl_pixel_format format);
 
 /* Timestamp query */
 uint64_t mtl_device_get_gpu_timestamp(mtl_device *dev);
