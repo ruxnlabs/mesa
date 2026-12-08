@@ -1439,6 +1439,15 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
       settings->disabled_workarounds |= BITFIELD64_BIT(10);
       settings->disabled_workarounds |= BITFIELD64_BIT(19);
    }
+
+   /* Workarounds forced on whatever the GPU or the OS, to test a path this
+    * Mac does not take (e.g. 19, M1/M2 only, on an M5). */
+   list = debug_get_option("MESA_KK_FORCE_WORKAROUNDS", "");
+   for (unsigned n; n = strcspn(list, ","), *list; list += MAX2(1, n)) {
+      int index = atoi(list);
+      if (index >= 0 && index < 64)
+         settings->disabled_workarounds &= ~BITFIELD64_BIT(index);
+   }
 }
 
 #if KK_PVG && defined(VK_USE_PLATFORM_DISPLAY_KHR)
