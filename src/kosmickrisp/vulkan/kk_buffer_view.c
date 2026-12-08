@@ -20,6 +20,29 @@
 
 #include "vk_format.h"
 
+/* The R32 format an RGB32 texel buffer is held in on a GPU without the 96-bit
+ * texel buffer formats, or PIPE_FORMAT_NONE.
+ */
+static enum pipe_format
+kk_rgb32_texel_buffer_format(const struct kk_physical_device *pdev,
+                             enum pipe_format p_format)
+{
+   const struct kk_va_format *format = kk_get_va_format(p_format);
+   if (!format || pdev->info.gpu_apple_family >= format->gpu_family)
+      return PIPE_FORMAT_NONE;
+
+   switch (p_format) {
+   case PIPE_FORMAT_R32G32B32_FLOAT:
+      return PIPE_FORMAT_R32_FLOAT;
+   case PIPE_FORMAT_R32G32B32_UINT:
+      return PIPE_FORMAT_R32_UINT;
+   case PIPE_FORMAT_R32G32B32_SINT:
+      return PIPE_FORMAT_R32_SINT;
+   default:
+      return PIPE_FORMAT_NONE;
+   }
+}
+
 VkFormatFeatureFlags2
 kk_get_buffer_format_features(struct kk_physical_device *pdev,
                               VkFormat vk_format)
@@ -48,6 +71,13 @@ kk_get_buffer_format_features(struct kk_physical_device *pdev,
          features |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
    }
 
+   /* RGB32 for reading only, three R32 texels an element (GL's
+    * ARB_texture_buffer_object_rgb32 and OES_texture_buffer ask for it).
+    */
+   if (KK_PVG_TEXEL_BUFFERS &&
+       kk_rgb32_texel_buffer_format(pdev, p_format) != PIPE_FORMAT_NONE)
+      features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
+
    if (kk_vbo_supports_format(p_format))
       features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
 
@@ -60,12 +90,20 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
                     VkBufferView *pBufferView)
 {
    VK_FROM_HANDLE(kk_device, dev, _device);
+   struct kk_physical_device *pdev = kk_device_physical(dev);
    struct kk_buffer_view *view =
       vk_buffer_view_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*view));
    if (!view)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    enum pipe_format p_format = vk_format_to_pipe_format(view->vk.format);
+   uint32_t width_px = view->vk.elements;
+   enum pipe_format rgb32_as = kk_rgb32_texel_buffer_format(pdev, p_format);
+   if (rgb32_as != PIPE_FORMAT_NONE) {
+      p_format = rgb32_as;
+      width_px *= 3u;
+      view->rgb32 = true;
+   }
    const struct kk_va_format *supported_format = kk_get_va_format(p_format);
 
    /* If we reached here, we support reading at least */
@@ -79,7 +117,7 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       usage |= MTL_TEXTURE_USAGE_SHADER_ATOMIC;
 
    struct kk_image_layout layout = {
-      .width_px = view->vk.elements,
+      .width_px = width_px,
       .height_px = 1u,
       .depth_px = 1u,
       .layers = 1u,
