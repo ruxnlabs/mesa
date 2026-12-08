@@ -2284,6 +2284,9 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       {nir_atomic_op_umax, "max.u"}, {nir_atomic_op_iand, "and.u"},
       {nir_atomic_op_ior, "or.u"},   {nir_atomic_op_ixor, "xor.u"},
       {nir_atomic_op_xchg, "xchg"},  {nir_atomic_op_cmpxchg, "cmpxchg.weak"},
+      /* VK_EXT_shader_atomic_float's add: Metal's atomic<float>,
+       * air.atomic.global.add.f32 on a float pointer (probes p3.metal). */
+      {nir_atomic_op_fadd, "add"},
    };
    nir_atomic_op op = nir_intrinsic_atomic_op(intr);
    const char *op_name = NULL;
@@ -2325,13 +2328,25 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       data = 1;
       break;
    }
-   /* As the public compiler types them: pointers to the i32. */
+   /* As the public compiler types them: pointers to the i32, or to the
+    * float for a float's add. */
+   bool real = op == nir_atomic_op_fadd;
+   struct air_type *word = real ? ctx->f32 : ctx->i32;
    pointer = air_build_cast(
       &ctx->b, AIR_OP_BITCAST, pointer,
-      air_type_typed_pointer(ctx->m, ctx->i32, pointer->type->n));
+      air_type_typed_pointer(ctx->m, word, pointer->type->n));
    char name[64];
-   snprintf(name, sizeof(name), "air.atomic.%s.%s.i32",
-            local ? "local" : "global", op_name);
+   snprintf(name, sizeof(name), "air.atomic.%s.%s.%s",
+            local ? "local" : "global", op_name, real ? "f32" : "i32");
+   if (real) {
+      struct air_value *args[] = {
+         pointer, to_float(ctx, get_src(ctx, intr->src[data])),
+         const_i32(ctx, 0), const_i32(ctx, local ? 1 : 2), const_i32(ctx, 0),
+         const_bool(ctx, false),
+      };
+      ctx->defs[intr->def.index] = air_call(ctx, name, word, args, 6);
+      return;
+   }
    if (op == nir_atomic_op_cmpxchg) {
       /* The value to write comes after the expected one. */
       nir_src desired = intr->src[data + 1];
