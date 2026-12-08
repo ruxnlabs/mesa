@@ -162,14 +162,16 @@ kk_get_device_extensions(const struct kk_instance *instance,
       /* Seen with Kosmodrom only. */
       .EXT_transform_feedback = KK_REMOTE,
       .EXT_tooling_info = true,
-      /* Nor one of several planes. */
-      .EXT_ycbcr_2plane_444_formats = !KK_PVG,
+      /* Nor one of several planes. Kosmodrom makes each plane a texture
+       * of its own, as for the other multi-plane formats. */
+      .EXT_ycbcr_2plane_444_formats = !KK_PVG || KK_REMOTE,
 
       /* Vulkan 1.4 */
       /* Reads of attachments in a shader: on pvg not shown yet to compile
        * and draw (an attachment read as a texture is a 2D array read at the
-       * layer's number). */
-      .KHR_dynamic_rendering_local_read = !KK_PVG,
+       * layer's number). Kosmodrom makes 2D arrays, and src/air reads a
+       * colour attachment as Metal's [[color(n)]]. */
+      .KHR_dynamic_rendering_local_read = !KK_PVG || KK_REMOTE,
       .KHR_global_priority = true,
       .KHR_line_rasterization = true,
       .KHR_index_type_uint8 = true,
@@ -257,8 +259,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_provoking_vertex = true,
       .EXT_robustness2 = true,
       /* The pvg bridge writes no sample positions: no field of render 26
-       * or command of the wire is known for them. */
-      .EXT_sample_locations = !KK_PVG,
+       * or command of the wire is known for them. Kosmodrom's
+       * S_RENDER_BEGIN carries them. */
+      .EXT_sample_locations = !KK_PVG || KK_REMOTE,
       .EXT_shader_atomic_float = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
@@ -409,7 +412,7 @@ kk_get_device_features(
 
       /* Vulkan 1.4 */
       .bresenhamLines = true,
-      .dynamicRenderingLocalRead = !KK_PVG,
+      .dynamicRenderingLocalRead = !KK_PVG || KK_REMOTE,
       .globalPriorityQuery = true,
       .hostImageCopy = !KK_PVG,
       .indexTypeUint8 = true,
@@ -531,7 +534,7 @@ kk_get_device_features(
       .extendedDynamicState3LineRasterizationMode = true,
       .extendedDynamicState3PolygonMode = true,
       .extendedDynamicState3ProvokingVertexMode = true,
-      .extendedDynamicState3SampleLocationsEnable = !KK_PVG,
+      .extendedDynamicState3SampleLocationsEnable = !KK_PVG || KK_REMOTE,
       .extendedDynamicState3TessellationDomainOrigin = true,
 
       /* EXT_image_2d_view_of_3d */
@@ -709,9 +712,10 @@ kk_get_device_properties(
       .maxFramebufferLayers = 2048,
       .framebufferColorSampleCounts = sample_counts,
       .framebufferDepthSampleCounts = sample_counts,
-#if KK_PVG
+#if KK_PVG && !KK_REMOTE
       /* A pass with no attachment has one sample: render 26 has no field
-       * known for its default sample count. */
+       * known for its default sample count. Kosmodrom's S_RENDER_BEGIN
+       * carries it (samples). */
       .framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT,
 #else
       .framebufferNoAttachmentsSampleCounts = sample_counts,
