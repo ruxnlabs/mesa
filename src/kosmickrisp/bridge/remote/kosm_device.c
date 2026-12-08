@@ -1009,6 +1009,18 @@ mtl_device_surface_takes_rgba8(mtl_device *dev)
 }
 
 bool
+mtl_device_supports_etc2_texture_compression(mtl_device *dev)
+{
+   return CAPS(dev)->features & KOSM_FEATURE_ETC2;
+}
+
+bool
+mtl_device_supports_astc_texture_compression(mtl_device *dev)
+{
+   return CAPS(dev)->features & KOSM_FEATURE_ASTC;
+}
+
+bool
 mtl_device_takes_depth_bounds(mtl_device *dev)
 {
    return ((struct kosm_device *)dev)->v13;

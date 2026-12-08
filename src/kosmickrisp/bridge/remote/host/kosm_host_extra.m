@@ -52,6 +52,17 @@ static const struct kh_format formats[] = {
    F(BC5_RGSnorm, 0, FLOAT), F(BC6H_RGBFloat, 0, FLOAT),
    F(BC6H_RGBUfloat, 0, FLOAT), F(BC7_RGBAUnorm, 0, FLOAT),
    F(BC7_RGBAUnorm_sRGB, 0, FLOAT),
+   F(EAC_R11Unorm, 0, FLOAT), F(EAC_R11Snorm, 0, FLOAT),
+   F(EAC_RG11Unorm, 0, FLOAT), F(EAC_RG11Snorm, 0, FLOAT),
+   F(EAC_RGBA8, 0, FLOAT), F(EAC_RGBA8_sRGB, 0, FLOAT),
+   F(ETC2_RGB8, 0, FLOAT), F(ETC2_RGB8_sRGB, 0, FLOAT),
+   F(ETC2_RGB8A1, 0, FLOAT), F(ETC2_RGB8A1_sRGB, 0, FLOAT),
+#define ASTC(n) F(ASTC_##n##_sRGB, 0, FLOAT), F(ASTC_##n##_LDR, 0, FLOAT), \
+                F(ASTC_##n##_HDR, 0, FLOAT)
+   ASTC(4x4), ASTC(5x4), ASTC(5x5), ASTC(6x5), ASTC(6x6), ASTC(8x5),
+   ASTC(8x6), ASTC(8x8), ASTC(10x5), ASTC(10x6), ASTC(10x8), ASTC(10x10),
+   ASTC(12x10), ASTC(12x12),
+#undef ASTC
    F(Depth16Unorm, 2, DEPTH), F(Depth32Float, 4, DEPTH),
    F(Stencil8, 1, STENCIL), F(Depth32Float_Stencil8, 0, DS),
    F(X32_Stencil8, 0, STENCIL),
@@ -131,6 +142,12 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
          caps->features |= KOSM_FEATURE_BC | KOSM_FEATURE_BC_3D;
       if (dev.supports32BitFloatFiltering)
          caps->features |= KOSM_FEATURE_FLOAT32_FILTERING;
+      /* ETC2, EAC and ASTC (LDR and HDR) are Apple GPU formats; every
+       * Apple silicon Mac's GPU is Apple7 or later */
+      if ([dev supportsFamily:MTLGPUFamilyApple2])
+         caps->features |= KOSM_FEATURE_ETC2;
+      if ([dev supportsFamily:MTLGPUFamilyApple6])
+         caps->features |= KOSM_FEATURE_ASTC;
       caps->sparse_tile_bytes = 0;
       caps->buffer_align = 256;
       caps->region_align = KOSM_HOST_PAGE;

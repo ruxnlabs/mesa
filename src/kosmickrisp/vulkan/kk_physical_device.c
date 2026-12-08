@@ -155,8 +155,10 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_shader_stencil_export = true,
       .EXT_subgroup_size_control = true,
       .EXT_texel_buffer_alignment = true,
-      /* The pvg bridge writes no compressed texture. */
-      .EXT_texture_compression_astc_hdr = !KK_PVG,
+      /* The pvg bridge writes no compressed texture, a Kosmodrom helper ASTC
+       * when it says so. */
+      .EXT_texture_compression_astc_hdr =
+         pdev->info.supports_astc_texture_compression,
       .EXT_tooling_info = true,
       /* Nor one of several planes. */
       .EXT_ycbcr_2plane_444_formats = !KK_PVG,
@@ -320,9 +322,9 @@ kk_get_device_features(
       .shaderTessellationAndGeometryPointSize = true,
       .shaderUniformBufferArrayDynamicIndexing = true,
       .tessellationShader = true,
-      .textureCompressionASTC_LDR = !KK_PVG,
+      .textureCompressionASTC_LDR = info->supports_astc_texture_compression,
       .textureCompressionBC = info->supports_bc_texture_compression,
-      .textureCompressionETC2 = !KK_PVG,
+      .textureCompressionETC2 = info->supports_etc2_texture_compression,
       .vertexPipelineStoresAndAtomics = true,
 
       /* Vulkan 1.1 */
@@ -399,7 +401,7 @@ kk_get_device_features(
       .subgroupSizeControl = true,
       .synchronization2 = true,
       .texelBufferAlignment = true,
-      .textureCompressionASTC_HDR = !KK_PVG,
+      .textureCompressionASTC_HDR = info->supports_astc_texture_compression,
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
 
@@ -1361,8 +1363,14 @@ get_metal_limits(struct kk_physical_device *pdev)
 #if KK_REMOTE
    pdev->info.bridge_depth_bounds =
       mtl_device_takes_depth_bounds(pdev->mtl_dev_handle);
+   pdev->info.supports_etc2_texture_compression =
+      mtl_device_supports_etc2_texture_compression(pdev->mtl_dev_handle);
+   pdev->info.supports_astc_texture_compression =
+      mtl_device_supports_astc_texture_compression(pdev->mtl_dev_handle);
 #else
    pdev->info.bridge_depth_bounds = !KK_PVG;
+   pdev->info.supports_etc2_texture_compression = !KK_PVG;
+   pdev->info.supports_astc_texture_compression = !KK_PVG;
 #endif
 
    /* Determine the supported MSL version based on the OS. The version used to
