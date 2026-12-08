@@ -11,6 +11,7 @@
  * helper_sleeping, re-reads every head and sleeps in poll() on the doorbell.
  */
 #include "kosm_host_priv.h"
+#include "kosm_host_dump.h"
 #include "kosm_host_pipeline.h"
 
 #include <errno.h>
@@ -23,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include "mtl_bridge.h"
@@ -69,6 +71,128 @@ thread_cpu_ns(mach_port_t t)
              1000000000ull +
           (uint64_t)(info.user_time.microseconds +
                      info.system_time.microseconds) * 1000ull;
+}
+
+
+/* ------------------------------------------------------------------------
+ * The record dump (kosm_host_dump.h): off unless GUESTHOUSE_KOSM_DUMP is
+ * set. Written by the ring thread (and a cursor's glyph, also there).
+ * ------------------------------------------------------------------------ */
+
+static struct {
+   int fd;                            /* -1: off */
+   uint64_t bytes, most;
+   pthread_mutex_t lock;
+} dump = {-1, 0, 0, PTHREAD_MUTEX_INITIALIZER};
+
+bool
+kh_dump_on(void)
+{
+   return dump.fd >= 0;
+}
+
+static void
+dump_open(const struct kosm_host *h)
+{
+   const char *prefix = getenv("GUESTHOUSE_KOSM_DUMP");
+   if (!prefix || !*prefix || dump.fd >= 0)
+      return;
+   char path[1024];
+   snprintf(path, sizeof(path), "%s.%d.kdmp", prefix, (int)getpid());
+   const char *mb = getenv("GUESTHOUSE_KOSM_DUMP_MB");
+   dump.most = (uint64_t)(mb && atoi(mb) > 0 ? atoi(mb) : 512) << 20;
+   int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+   if (fd < 0) {
+      kh_log((struct kosm_host *)h, KOSM_HOST_LOG_ERROR, "dump: cannot open %s", path);
+      return;
+   }
+   struct kosm_dump_file f = {KOSM_DUMP_MAGIC, KOSM_DUMP_VERSION, KOSM_VERSION,
+                              h->kring_size};
+   if (write(fd, &f, sizeof(f)) != sizeof(f)) {
+      close(fd);
+      return;
+   }
+   dump.bytes = sizeof(f);
+   dump.fd = fd;
+   kh_log((struct kosm_host *)h, KOSM_HOST_LOG_WARN,
+          "dump: every record goes to %s (at most %llu MB)", path,
+          (unsigned long long)(dump.most >> 20));
+}
+
+void
+kh_dump(uint32_t type, uint32_t ctx, uint32_t region, uint64_t where,
+        const void *bytes, uint32_t len)
+{
+   if (dump.fd < 0)
+      return;
+   static const uint8_t zeros[4];
+   struct kosm_dump_event e = {type, ctx, region, len, where};
+   struct iovec v[3] = {{&e, sizeof(e)}, {(void *)bytes, len},
+                        {(void *)zeros, (4 - (len & 3)) & 3}};
+   const uint64_t n = sizeof(e) + len + v[2].iov_len;
+   pthread_mutex_lock(&dump.lock);
+   if (dump.fd >= 0 && dump.bytes + n > dump.most) {
+      close(dump.fd);
+      dump.fd = -1;
+   }
+   if (dump.fd >= 0 && writev(dump.fd, v, 3) == (ssize_t)n)
+      dump.bytes += n;
+   pthread_mutex_unlock(&dump.lock);
+}
+
+/* The chunks of a stream from its first record to S_END, each as far as its
+ * records go; what cannot be walked ends the walk (the decode says why). */
+static void
+dump_stream(struct kh_ctx *c, struct kosm_ref ref)
+{
+   for (uint32_t chunk = 0; chunk < KOSM_MAX_STREAM_CHUNKS; chunk++) {
+      struct kh_region *r = kh_region_get(c, ref.region);
+      if (!r || !r->ptr || (ref.offset & 3) || ref.offset >= r->size)
+         return;
+      const uint64_t start = ref.offset;
+      uint64_t pos = start;
+      bool next = false, end = false;
+      while (!next && !end && pos + 4 <= r->size) {
+         uint32_t hdr = *(volatile uint32_t *)(r->ptr + pos);
+         uint32_t words = kosm_hdr_words(hdr), op = kosm_hdr_op(hdr);
+         if (!words || pos + words * 4ull > r->size)
+            break;
+         if (op == KOSM_OP_S_JUMP && words == KOSM_WORDS(struct kosm_s_jump)) {
+            memcpy(&ref, r->ptr + pos + 4, sizeof(ref));
+            next = true;
+         }
+         end = op == KOSM_OP_S_END;
+         pos += words * 4ull;
+      }
+      if (pos > start)
+         kh_dump(KOSM_DUMP_S, c->index, r->id, start, r->ptr + start,
+                 (uint32_t)(pos - start));
+      if (!next)
+         return;
+   }
+}
+
+/* What a context ring record made the helper read from the guest's regions,
+ * then the record (ring thread, after the decode). */
+static void
+dump_ring_record(struct kh_ctx *c, const uint32_t *rec, uint32_t words)
+{
+   const uint32_t op = kosm_hdr_op(rec[0]);
+   if (op == KOSM_OP_COMMIT && words >= KOSM_WORDS(struct kosm_commit)) {
+      const struct kosm_ref *refs =
+         (const struct kosm_ref *)(rec + KOSM_WORDS(struct kosm_commit));
+      for (uint32_t i = 0; i < (words - KOSM_WORDS(struct kosm_commit)) / 2; i++)
+         dump_stream(c, refs[i]);
+   } else if (op == KOSM_OP_CREATE_LIBRARY &&
+              words == KOSM_WORDS(struct kosm_create_library)) {
+      const struct kosm_create_library *l = (const void *)rec;
+      struct kh_region *r = kh_region_get(c, l->blob.region);
+      if (r && r->ptr && l->blob.offset <= r->size &&
+          l->size <= r->size - l->blob.offset && l->size <= (256u << 20))
+         kh_dump(KOSM_DUMP_B, c->index, r->id, l->blob.offset,
+                 r->ptr + l->blob.offset, l->size);
+   }
+   kh_dump(KOSM_DUMP_R, c->index, 0, 0, rec, words * 4);
 }
 
 /* Raise vector 2 if the kernel says someone waits for one of bits. */
@@ -695,6 +819,7 @@ display(struct kosm_host *h, uint32_t op, const uint32_t *rec, uint32_t words)
             return;
          }
          memcpy(glyph, from, bytes);
+         kh_dump(KOSM_DUMP_G, 0, 0, gpa, glyph, (uint32_t)bytes);
          ev.width = c->width;
          ev.height = c->height;
          ev.hot_x = c->hot_x;
@@ -802,6 +927,8 @@ kring_drain(struct kosm_host *h)
       default:
          kh_log(h, KOSM_HOST_LOG_WARN, "kernel ring: op 0x%02x", op);
       }
+      if (kh_dump_on())
+         kh_dump(KOSM_DUMP_K, 0, 0, 0, rec, len < sizeof(rec) ? len : sizeof(rec));
    }
 out:
    atomic_store_explicit((_Atomic uint64_t *)&h->kb->kring_tail, h->ktail,
@@ -862,6 +989,8 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
             err = kh_decode_ring(c, rec, words, c->tail);
          }
       }
+      if (kh_dump_on())
+         dump_ring_record(c, rec, words);
       if (err) {
          kh_refuse_rec(c, err, c->tail, rec, words);
          return true;
@@ -1032,6 +1161,7 @@ kosm_host_start(const struct kosm_host_config *config)
    }
    h->kring = (uint8_t *)h->kb + ko;
    h->kring_size = ks;
+   dump_open(h);
    h->ktail = atomic_load((_Atomic uint64_t *)&h->kb->kring_head);
    h->kb->kring_tail = h->ktail;
    /* A guest that set up again counts its shows from 1 again. */
