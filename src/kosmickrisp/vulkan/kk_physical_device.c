@@ -709,9 +709,10 @@ kk_get_device_properties(
       .maxFramebufferLayers = 2048,
       .framebufferColorSampleCounts = sample_counts,
       .framebufferDepthSampleCounts = sample_counts,
-#if KK_PVG
+#if KK_PVG && !KK_REMOTE
       /* A pass with no attachment has one sample: render 26 has no field
-       * known for its default sample count. */
+       * known for its default sample count. Kosmodrom's S_RENDER_BEGIN
+       * carries it (samples). */
       .framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT,
 #else
       .framebufferNoAttachmentsSampleCounts = sample_counts,
