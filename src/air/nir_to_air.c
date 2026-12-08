@@ -2299,8 +2299,8 @@ scratch_pointer(struct air_ctx *ctx, nir_src offset, unsigned base)
  * (tools/pvg-shader/probes/t4.metal and SPIRV-Cross's source for the
  * set's compute shaders):
  *
- *   air.wg.barrier(flags, 5, 1)       flags: 1 device, 2 threadgroup,
- *   air.atomic.fence(flags, 5, 1)     4 texture, or'ed
+ *   air.wg.barrier(flags, 5, scope)   flags: 1 device, 2 threadgroup,
+ *   air.atomic.fence(flags, 5, scope) 4 texture, or'ed
  *   air.atomic.global.OP.T(pointer, value, 0, 2, 0, false)
  *   air.atomic.local.OP.T(pointer, value, 0, 1, 0, false)
  *
@@ -2337,8 +2337,15 @@ emit_barrier(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       name = "air.atomic.fence";
    else
       return;
+   /* Metal's thread_scope: 1 the thread group, 2 the device (probes
+    * mm.metal). A fence at the thread group's scope does not make a write
+    * to a buffer or a texture seen by another thread group, nor by another
+    * vertex or fragment; Vulkan's queue family and device scopes ask for
+    * that. */
+   unsigned scope =
+      nir_intrinsic_memory_scope(intr) >= SCOPE_QUEUE_FAMILY ? 2 : 1;
    struct air_value *args[] = {const_i32(ctx, flags), const_i32(ctx, 5),
-                               const_i32(ctx, 1)};
+                               const_i32(ctx, scope)};
    if (!strcmp(name, "air.wg.barrier"))
       convergent_call(ctx, name, air_type_void(ctx->m), args, 3);
    else
