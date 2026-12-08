@@ -182,8 +182,13 @@ barycentric_sysval(const nir_intrinsic_instr *intr)
    return AIR_SYSVAL_BARYCENTRIC + where * 2 + linear;
 }
 
+/* A vertex function's clip distances again, as user(clip_0) and
+ * user(clip_1), four floats each, for a fragment function that reads
+ * gl_ClipDistance: Metal's [[clip_distance]] is no fragment input. */
+#define AIR_CLIP_VARYING0 (AIR_IO_SLOTS + 0)
+
 struct air_result {
-   /* VARYING_SLOT_* or FRAG_RESULT_*. */
+   /* VARYING_SLOT_*, FRAG_RESULT_* or AIR_CLIP_VARYING0 + n. */
    unsigned location;
    struct air_type *type;
    struct air_value *value;
@@ -211,6 +216,9 @@ struct air_ctx {
    /* Which argument a stage input, a system value or a binding is. */
    int input_arg[AIR_IO_SLOTS];
    struct air_io_slot inputs[AIR_IO_SLOTS];
+   /* A fragment input read by load_interpolated_input: an argument of
+    * Metal's interpolant<T, P>, read by calls. */
+   bool interpolant[AIR_IO_SLOTS];
    /* A fragment function's colour attachment read, load_output, as an
     * argument of its own: Metal's [[color(n)]]. -1 where none is read. */
    int fetch_arg[8];
@@ -1390,6 +1398,36 @@ emit_alu(struct air_ctx *ctx, nir_alu_instr *alu)
       break;
    }
 
+   case nir_op_ubitfield_extract:
+   case nir_op_ibitfield_extract: {
+      /* Metal's extract_bits, as Apple's public compiler writes it
+       * (air.extract_bits.u.i32(value, offset, bits)): 0 for no bits,
+       * undefined past the value's width, as NIR's. Its offset and count
+       * are one for the whole vector, NIR's are one a component, so a
+       * vector is extracted component by component. */
+      char name[48], suffix[16];
+      struct air_value *value = to_int(ctx, src[0]);
+      struct air_value *offset = resize_int(ctx, src[1], 32, false);
+      struct air_value *bits = resize_int(ctx, src[2], 32, false);
+      struct air_type *element = element_type_of(value);
+      type_suffix(suffix, sizeof(suffix), element);
+      snprintf(name, sizeof(name), "air.extract_bits.%c.%s",
+               alu->op == nir_op_ibitfield_extract ? 's' : 'u', suffix);
+      result = components == 1 ? NULL
+                               : air_const_poison(vec_type(ctx, element,
+                                                           components));
+      for (unsigned i = 0; i < components; i++) {
+         uint8_t c = i;
+         struct air_value *args[3] = {swizzle(ctx, value, &c, 1),
+                                      swizzle(ctx, offset, &c, 1),
+                                      swizzle(ctx, bits, &c, 1)};
+         struct air_value *part = air_call(ctx, name, element, args, 3);
+         result = components == 1 ? part
+                                  : build_insert_element(ctx, result, part, i);
+      }
+      break;
+   }
+
    case nir_op_flt:
    case nir_op_fge:
    case nir_op_feq:
@@ -1600,6 +1638,90 @@ emit_load_input(struct air_ctx *ctx, nir_intrinsic_instr *intr)
               intr->def.num_components);
 }
 
+/*
+ * A fragment input read where the shader says, at an offset or at a sample
+ * by its number (interpolateAtOffset, interpolateAtSample): load_interpolated_input
+ * on Metal's interpolant<T, P>, as Apple's public compiler writes
+ *
+ *   in.a.interpolate_at_offset(o)  air.interpolate_offset_perspective.v4f32(
+ *                                     %struct._interpolant_t addrspace(1)*,
+ *                                     <2 x float>)
+ *   in.a.interpolate_at_sample(s)  air.interpolate_sample_perspective.v4f32(
+ *                                     ..., i32)
+ *
+ * and _center_ and _centroid_ with no operand (probes p1.metal). Every read
+ * of such an input goes through the interpolant, at the centre, the centroid
+ * or the shader's sample too.
+ */
+static void
+emit_load_interpolated_input(struct air_ctx *ctx, nir_intrinsic_instr *intr)
+{
+   nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
+   unsigned location = nir_intrinsic_io_semantics(intr).location;
+   if (!nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1])) {
+      fail(ctx, "an interpolated input indexed by a variable");
+      return;
+   }
+   if (location >= AIR_IO_SLOTS || ctx->input_arg[location] < 0 ||
+       !ctx->interpolant[location] || bary == NULL) {
+      fail(ctx, "interpolated input %u, which no interpolant declares",
+           location);
+      return;
+   }
+   const struct air_io_slot *slot = &ctx->inputs[location];
+   struct air_type *type =
+      type_for(ctx, nir_type_float, slot->bit_size, slot->components);
+   struct air_value *args[2] = {arg(ctx, ctx->input_arg[location]), NULL};
+   unsigned count = 1;
+   const char *where;
+   switch (bary->intrinsic) {
+   case nir_intrinsic_load_barycentric_pixel:
+      where = "center";
+      break;
+   case nir_intrinsic_load_barycentric_centroid:
+      where = "centroid";
+      break;
+   case nir_intrinsic_load_barycentric_sample:
+      where = "sample";
+      args[count++] = sysval(ctx, AIR_SYSVAL_SAMPLE_ID);
+      break;
+   case nir_intrinsic_load_barycentric_at_sample:
+      where = "sample";
+      args[count++] =
+         resize_int(ctx, to_int(ctx, get_src(ctx, bary->src[0])), 32, true);
+      break;
+   case nir_intrinsic_load_barycentric_at_offset: {
+      /* Vulkan's offset is from the pixel's centre, Metal's from its
+       * corner, as nir_to_msl writes it. */
+      struct air_value *offset = to_float(ctx, get_src(ctx, bary->src[0]));
+      where = "offset";
+      args[count++] = fbinop(
+         ctx, AIR_OP_FADD, offset,
+         splat(ctx, air_const_float(element_type_of(offset), 0.5),
+               components_of(offset)));
+      break;
+   }
+   default:
+      fail(ctx, "an input interpolated by %s",
+           nir_intrinsic_infos[bary->intrinsic].name);
+      return;
+   }
+   char suffix[16], name[80];
+   type_suffix(suffix, sizeof(suffix), type);
+   snprintf(name, sizeof(name), "air.interpolate_%s_%s.%s", where,
+            slot->interpolation == INTERP_MODE_NOPERSPECTIVE
+               ? "no_perspective"
+               : "perspective",
+            suffix);
+   struct air_value *value = air_call(ctx, name, type, args, count);
+   uint8_t components[4];
+   unsigned first = nir_intrinsic_component(intr);
+   for (unsigned i = 0; i < intr->def.num_components; i++)
+      components[i] = first + i;
+   ctx->defs[intr->def.index] =
+      swizzle(ctx, value, components, intr->def.num_components);
+}
+
 static void
 emit_load_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 {
@@ -1670,6 +1792,13 @@ emit_store_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
          struct air_value *part = swizzle(ctx, value, &component, 1);
          result->value =
             air_build_insert_value(&ctx->b, result->value, part, first + i);
+         /* And into user(clip_N) for the fragment function. */
+         for (unsigned r = 0; r < ctx->num_results; r++) {
+            struct air_result *user = &ctx->results[r];
+            if (user->location == AIR_CLIP_VARYING0 + (first + i) / 4)
+               user->value = build_insert_element(ctx, user->value, part,
+                                                  (first + i) % 4);
+         }
       }
       return;
    }
@@ -1756,6 +1885,68 @@ load_value(struct air_ctx *ctx, nir_def *def, struct air_value *pointer,
    return value;
 }
 
+/*
+ * SPIR-V's OpAtomicLoad and OpAtomicStore, which NIR leaves as loads and
+ * stores with ACCESS_ATOMIC, as Metal's atomic_load_explicit and
+ * atomic_store_explicit with memory_order_relaxed (probes mm.metal):
+ *
+ *   air.atomic.local.load.i32(pointer, 0, 1, true)
+ *   air.atomic.local.store.i32(pointer, value, 0, 1, true)
+ *
+ * and global with 2, the device's scope. A plain load or store is not
+ * enough: Apple's GPU does not order a plain access to the memory a thread
+ * group shares against atomic_thread_fence at the thread group's scope, so
+ * a guard written and read plainly between two such fences can be seen
+ * set while the payload it guards is not yet (memory_model's
+ * message_passing, a fence at workgroup scope). Only words of 32 bits in
+ * the device's or the thread group's memory; the rest stays plain.
+ */
+static bool
+is_atomic_word(nir_intrinsic_instr *intr, nir_def *value,
+               struct air_value *pointer)
+{
+   unsigned space = pointer->type->n;
+   return (space == AIR_AS_DEVICE || space == AIR_AS_THREADGROUP) &&
+          nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+          value->bit_size == 32 && value->num_components == 1;
+}
+
+static struct air_value *
+atomic_word(struct air_ctx *ctx, struct air_value *pointer,
+            struct air_value *store)
+{
+   bool local = pointer->type->n == AIR_AS_THREADGROUP;
+   pointer = air_build_cast(
+      &ctx->b, AIR_OP_BITCAST, pointer,
+      air_type_typed_pointer(ctx->m, ctx->i32, pointer->type->n));
+   char name[48];
+   snprintf(name, sizeof(name), "air.atomic.%s.%s.i32",
+            local ? "local" : "global", store ? "store" : "load");
+   struct air_value *scope = const_i32(ctx, local ? 1 : 2);
+   if (store) {
+      struct air_value *args[] = {pointer, to_int(ctx, store),
+                                  const_i32(ctx, 0), scope,
+                                  const_bool(ctx, true)};
+      air_call(ctx, name, air_type_void(ctx->m), args, 5);
+      return NULL;
+   }
+   struct air_value *args[] = {pointer, const_i32(ctx, 0), scope,
+                               const_bool(ctx, true)};
+   return air_call(ctx, name, ctx->i32, args, 4);
+}
+
+/* load_value, or an atomic load where the access asks for one. */
+static struct air_value *
+load_access(struct air_ctx *ctx, nir_intrinsic_instr *intr,
+            struct air_value *pointer)
+{
+   if (!is_atomic_word(intr, &intr->def, pointer))
+      return load_value(ctx, &intr->def, pointer, nir_intrinsic_align(intr));
+   struct air_value *value = atomic_word(ctx, pointer, NULL);
+   return def_is_float(&intr->def) ? to_float(ctx, value) : value;
+}
+
 static int
 push_constants_entry(struct air_ctx *ctx)
 {
@@ -1790,8 +1981,7 @@ emit_load_buffer(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       return;
    }
    ctx->defs[intr->def.index] =
-      load_value(ctx, &intr->def, buffer_pointer(ctx, entry, offset),
-                 nir_intrinsic_align(intr));
+      load_access(ctx, intr, buffer_pointer(ctx, entry, offset));
 }
 
 /* A 64-bit number as a pointer: what Metal's source writes as a cast to a
@@ -2109,8 +2299,8 @@ scratch_pointer(struct air_ctx *ctx, nir_src offset, unsigned base)
  * (tools/pvg-shader/probes/t4.metal and SPIRV-Cross's source for the
  * set's compute shaders):
  *
- *   air.wg.barrier(flags, 5, 1)       flags: 1 device, 2 threadgroup,
- *   air.atomic.fence(flags, 5, 1)     4 texture, or'ed
+ *   air.wg.barrier(flags, 5, scope)   flags: 1 device, 2 threadgroup,
+ *   air.atomic.fence(flags, 5, scope) 4 texture, or'ed
  *   air.atomic.global.OP.T(pointer, value, 0, 2, 0, false)
  *   air.atomic.local.OP.T(pointer, value, 0, 1, 0, false)
  *
@@ -2147,8 +2337,15 @@ emit_barrier(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       name = "air.atomic.fence";
    else
       return;
+   /* Metal's thread_scope: 1 the thread group, 2 the device (probes
+    * mm.metal). A fence at the thread group's scope does not make a write
+    * to a buffer or a texture seen by another thread group, nor by another
+    * vertex or fragment; Vulkan's queue family and device scopes ask for
+    * that. */
+   unsigned scope =
+      nir_intrinsic_memory_scope(intr) >= SCOPE_QUEUE_FAMILY ? 2 : 1;
    struct air_value *args[] = {const_i32(ctx, flags), const_i32(ctx, 5),
-                               const_i32(ctx, 1)};
+                               const_i32(ctx, scope)};
    if (!strcmp(name, "air.wg.barrier"))
       convergent_call(ctx, name, air_type_void(ctx->m), args, 3);
    else
@@ -2167,6 +2364,9 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       {nir_atomic_op_umax, "max.u"}, {nir_atomic_op_iand, "and.u"},
       {nir_atomic_op_ior, "or.u"},   {nir_atomic_op_ixor, "xor.u"},
       {nir_atomic_op_xchg, "xchg"},  {nir_atomic_op_cmpxchg, "cmpxchg.weak"},
+      /* VK_EXT_shader_atomic_float's add: Metal's atomic<float>,
+       * air.atomic.global.add.f32 on a float pointer (probes p3.metal). */
+      {nir_atomic_op_fadd, "add"},
    };
    nir_atomic_op op = nir_intrinsic_atomic_op(intr);
    const char *op_name = NULL;
@@ -2208,13 +2408,25 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       data = 1;
       break;
    }
-   /* As the public compiler types them: pointers to the i32. */
+   /* As the public compiler types them: pointers to the i32, or to the
+    * float for a float's add. */
+   bool real = op == nir_atomic_op_fadd;
+   struct air_type *word = real ? ctx->f32 : ctx->i32;
    pointer = air_build_cast(
       &ctx->b, AIR_OP_BITCAST, pointer,
-      air_type_typed_pointer(ctx->m, ctx->i32, pointer->type->n));
+      air_type_typed_pointer(ctx->m, word, pointer->type->n));
    char name[64];
-   snprintf(name, sizeof(name), "air.atomic.%s.%s.i32",
-            local ? "local" : "global", op_name);
+   snprintf(name, sizeof(name), "air.atomic.%s.%s.%s",
+            local ? "local" : "global", op_name, real ? "f32" : "i32");
+   if (real) {
+      struct air_value *args[] = {
+         pointer, to_float(ctx, get_src(ctx, intr->src[data])),
+         const_i32(ctx, 0), const_i32(ctx, local ? 1 : 2), const_i32(ctx, 0),
+         const_bool(ctx, false),
+      };
+      ctx->defs[intr->def.index] = air_call(ctx, name, word, args, 6);
+      return;
+   }
    if (op == nir_atomic_op_cmpxchg) {
       /* The value to write comes after the expected one. */
       nir_src desired = intr->src[data + 1];
@@ -2260,6 +2472,10 @@ emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
                                get_src(ctx, intr->src[2]));
    }
    struct air_value *value = get_src(ctx, intr->src[0]);
+   if (is_atomic_word(intr, intr->src[0].ssa, pointer)) {
+      atomic_word(ctx, pointer, value);
+      return;
+   }
    unsigned components = intr->src[0].ssa->num_components;
    unsigned mask = nir_intrinsic_write_mask(intr);
    unsigned bit_size = intr->src[0].ssa->bit_size;
@@ -2407,6 +2623,16 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_input:
       emit_load_input(ctx, intr);
       break;
+   case nir_intrinsic_load_interpolated_input:
+      emit_load_interpolated_input(ctx, intr);
+      break;
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_at_sample:
+   case nir_intrinsic_load_barycentric_at_offset:
+      /* Read where load_interpolated_input reads them. */
+      break;
    case nir_intrinsic_store_output:
       emit_store_output(ctx, intr);
       break;
@@ -2424,11 +2650,10 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       break;
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_constant:
-      *def = load_value(
-         ctx, &intr->def,
+      *def = load_access(
+         ctx, intr,
          address_pointer(ctx, intr->src[0],
-                         intr->intrinsic == nir_intrinsic_load_global_constant),
-         nir_intrinsic_align(intr));
+                         intr->intrinsic == nir_intrinsic_load_global_constant));
       break;
    case nir_intrinsic_image_load:
    case nir_intrinsic_image_store:
@@ -2494,6 +2719,15 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       break;
    case nir_intrinsic_load_sample_mask_in:
       *def = sysval(ctx, AIR_SYSVAL_SAMPLE_MASK_IN);
+      break;
+   case nir_intrinsic_load_helper_invocation:
+   case nir_intrinsic_is_helper_invocation:
+      /* Metal's simd_is_helper_thread(), as nir_to_msl writes both and as
+       * Apple's public compiler writes it: a convergent call of no operand
+       * (probes p3.metal). KosmicKrisp's nir_lower_helper_writes asks it
+       * around every store of a fragment shader. */
+      *def = convergent_call(ctx, "air.simd_is_helper_thread", ctx->i1, NULL,
+                             0);
       break;
    case nir_intrinsic_load_sample_pos:
    case nir_intrinsic_load_sample_pos_from_id: {
@@ -2584,10 +2818,9 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_load_shared:
-      *def = load_value(ctx, &intr->def,
-                        shared_pointer(ctx, intr->src[0],
-                                       nir_intrinsic_base(intr)),
-                        nir_intrinsic_align(intr));
+      *def = load_access(
+         ctx, intr,
+         shared_pointer(ctx, intr->src[0], nir_intrinsic_base(intr)));
       break;
    case nir_intrinsic_load_constant:
       *def = load_value(
@@ -3535,6 +3768,33 @@ add_fetch_inputs(struct air_ctx *ctx)
    }
 }
 
+/* The name that ties a vertex output to the fragment input of the same
+ * name, for the slots that are passed as the user's: a generic location by
+ * the name SPIRV-Cross gives it, so a function of ours goes with one from
+ * its source, and the slots KosmicKrisp emulates cull distances with
+ * (msl_nir_lower_clip_cull_distance: the distances themselves, and the
+ * primitive's cull values the fragment shader demotes by) by the names
+ * nir_to_msl gives them. false for a slot that is no user's. */
+static bool
+user_name(char *out, size_t size, unsigned location)
+{
+   if (location >= VARYING_SLOT_VAR0)
+      snprintf(out, size, "user(locn%u)", location - VARYING_SLOT_VAR0);
+   else if (location == VARYING_SLOT_CULL_DIST0 ||
+            location == VARYING_SLOT_CULL_DIST1)
+      snprintf(out, size, "user(cull_%u)", location - VARYING_SLOT_CULL_DIST0);
+   else if (location == VARYING_SLOT_CULL_PRIMITIVE ||
+            location == VARYING_SLOT_CULL_PRIMITIVE + 1)
+      snprintf(out, size, "user(cull_primitive_%u)",
+               location - VARYING_SLOT_CULL_PRIMITIVE);
+   else if (location == VARYING_SLOT_CLIP_DIST0 ||
+            location == VARYING_SLOT_CLIP_DIST1)
+      snprintf(out, size, "user(clip_%u)", location - VARYING_SLOT_CLIP_DIST0);
+   else
+      return false;
+   return true;
+}
+
 static void
 add_stage_inputs(struct air_ctx *ctx)
 {
@@ -3546,13 +3806,39 @@ add_stage_inputs(struct air_ctx *ctx)
       return;
 
    air_gather_io(ctx->nir, nir_var_shader_in, ctx->inputs);
+   if (fragment) {
+      nir_foreach_function_impl(impl, ctx->nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               unsigned location = nir_intrinsic_io_semantics(intr).location;
+               if (intr->intrinsic == nir_intrinsic_load_interpolated_input &&
+                   location < AIR_IO_SLOTS)
+                  ctx->interpolant[location] = true;
+            }
+         }
+      }
+   }
    for (unsigned location = 0; location < AIR_IO_SLOTS; location++) {
-      const struct air_io_slot *slot = &ctx->inputs[location];
+      struct air_io_slot *slot = &ctx->inputs[location];
       struct md_list md = {.count = 1};
       char type_name[16], user[32];
 
       if (!slot->used)
          continue;
+      /* gl_ClipDistance and gl_CullDistance: the vertex function's
+       * user(clip_N) and user(cull_N) have four, whatever the array's size
+       * on either side. */
+      if (fragment && (location == VARYING_SLOT_CLIP_DIST0 ||
+                       location == VARYING_SLOT_CLIP_DIST1 ||
+                       location == VARYING_SLOT_CULL_DIST0 ||
+                       location == VARYING_SLOT_CULL_DIST1)) {
+         slot->components = 4;
+         slot->base_type = nir_type_float;
+         slot->bit_size = 32;
+      }
       air_type_name(type_name, sizeof(type_name), slot->base_type,
                     slot->bit_size, slot->components);
 
@@ -3569,22 +3855,40 @@ add_stage_inputs(struct air_ctx *ctx)
          md_add_string(ctx, &md, "air.primitive_id");
       } else if (location == VARYING_SLOT_LAYER) {
          md_add_string(ctx, &md, "air.render_target_array_index");
+      } else if (location == VARYING_SLOT_VIEWPORT) {
+         /* gl_ViewportIndex: a uint with [[viewport_array_index]], as the
+          * public compiler writes it (probes p1.metal). */
+         md_add_string(ctx, &md, "air.viewport_array_index");
+         snprintf(type_name, sizeof(type_name), "uint");
       } else {
-         if (location < VARYING_SLOT_VAR0) {
+         if (!user_name(user, sizeof(user), location)) {
             fail(ctx, "the fragment input %s",
                  gl_varying_slot_name_for_stage(location,
                                                 MESA_SHADER_FRAGMENT));
             continue;
          }
-         /* The name ties a fragment input to the vertex output of the
-          * same name. This is the name SPIRV-Cross gives a location, so a
-          * function of ours goes with one from its source. */
-         snprintf(user, sizeof(user), "user(locn%u)",
-                  location - VARYING_SLOT_VAR0);
          md_add_string(ctx, &md, "air.fragment_input");
          md_add_string(ctx, &md, user);
          bool is_int = slot->base_type != nir_type_float;
-         if (slot->interpolation == INTERP_MODE_FLAT || is_int) {
+         if (ctx->interpolant[location]) {
+            if (is_int || slot->interpolation == INTERP_MODE_FLAT) {
+               fail(ctx, "a flat input interpolated");
+               continue;
+            }
+            md_add_string(ctx, &md, "air.interpolation_function");
+            md_add_string(ctx, &md,
+                          slot->interpolation == INTERP_MODE_NOPERSPECTIVE
+                             ? "air.no_perspective"
+                             : "air.perspective");
+            md_add_type_and_name(ctx, &md, type_name, slot->name);
+            ctx->input_arg[location] = add_arg(
+               ctx,
+               air_type_typed_pointer(
+                  ctx->m, air_type_opaque_struct(ctx->m, "struct._interpolant_t"),
+                  AIR_AS_DEVICE),
+               &md);
+            continue;
+         } else if (slot->interpolation == INTERP_MODE_FLAT || is_int) {
             md_add_string(ctx, &md, "air.flat");
          } else {
             md_add_string(ctx, &md, slot->sample     ? "air.sample"
@@ -3640,6 +3944,7 @@ sysvals_of(const nir_intrinsic_instr *intr, bool need[AIR_NUM_SYSVALS])
       break;
    case nir_intrinsic_load_sample_id:
    case nir_intrinsic_load_sample_pos:
+   case nir_intrinsic_load_barycentric_sample:
       need[AIR_SYSVAL_SAMPLE_ID] = true;
       break;
    case nir_intrinsic_load_sample_mask_in:
@@ -3906,6 +4211,23 @@ add_result(struct air_ctx *ctx, unsigned location, struct md_list *md,
    result->md = md_node(ctx, md->operands, md->count);
 }
 
+/* A result of four floats that no NIR variable declares. */
+static void
+add_vec4_result(struct air_ctx *ctx, unsigned location, struct md_list *md,
+                const char *name)
+{
+   if (ctx->num_results == MAX_RESULTS) {
+      fail(ctx, "too many outputs");
+      return;
+   }
+   md_add_type_and_name(ctx, md, "float4", name);
+   struct air_result *result = &ctx->results[ctx->num_results++];
+   result->location = location;
+   result->type = type_for(ctx, nir_type_float, 32, 4);
+   result->value = air_const_null(result->type);
+   result->md = md_node(ctx, md->operands, md->count);
+}
+
 static void
 add_results(struct air_ctx *ctx)
 {
@@ -3914,7 +4236,22 @@ add_results(struct air_ctx *ctx)
 
    air_gather_io(ctx->nir, nir_var_shader_out, ctx->outputs);
 
+   if (ctx->nir->info.stage == MESA_SHADER_VERTEX &&
+       ctx->nir->info.cull_distance_array_size &&
+       !ctx->outputs[VARYING_SLOT_CULL_PRIMITIVE].used) {
+      /* Metal has no cull distance: a driver emulates them by a value the
+       * fragment shader demotes by, as KosmicKrisp does. Without it the
+       * distances would be written and no primitive culled. */
+      fail(ctx, "cull distances with no primitive cull values beside them");
+      return;
+   }
    if (ctx->nir->info.stage == MESA_SHADER_VERTEX) {
+      /* user(cull_N) has four floats, as the fragment function reads it. */
+      for (unsigned l = VARYING_SLOT_CULL_DIST0; l <= VARYING_SLOT_CULL_DIST1;
+           l++) {
+         if (ctx->outputs[l].used)
+            ctx->outputs[l].components = 4;
+      }
       /* A vertex function has a position, written or not. */
       struct air_io_slot *position = &ctx->outputs[VARYING_SLOT_POS];
       position->used = true;
@@ -3949,10 +4286,6 @@ add_results(struct air_ctx *ctx)
             /* One result, an array of floats, as the public compiler
              * writes [[clip_distance]] (tools/pvg-shader/probes/t4.metal). */
             unsigned count = ctx->nir->info.clip_distance_array_size;
-            if (ctx->nir->info.cull_distance_array_size) {
-               fail(ctx, "cull distances");
-               continue;
-            }
             md_add_string(ctx, &md, "air.clip_distance");
             md_add_string(ctx, &md, "air.clip_distance_array_size");
             md_add_i32(ctx, &md, count);
@@ -3961,13 +4294,20 @@ add_results(struct air_ctx *ctx)
             struct air_result *clip = &ctx->results[ctx->num_results - 1];
             clip->type = air_type_array(ctx->m, ctx->f32, count);
             clip->value = air_const_null(clip->type);
+            for (unsigned n = 0; n < DIV_ROUND_UP(count, 4); n++) {
+               struct md_list user_md = {0};
+               char user_clip[32], name[16];
+               snprintf(user_clip, sizeof(user_clip), "user(clip_%u)", n);
+               snprintf(name, sizeof(name), "clip_%u", n);
+               md_add_string(ctx, &user_md, "air.vertex_output");
+               md_add_string(ctx, &user_md, user_clip);
+               add_vec4_result(ctx, AIR_CLIP_VARYING0 + n, &user_md, name);
+            }
             continue;
          } else if (location == VARYING_SLOT_CLIP_DIST1) {
             /* The rest of the clip distances' array. */
             continue;
-         } else if (location >= VARYING_SLOT_VAR0) {
-            snprintf(user, sizeof(user), "user(locn%u)",
-                     location - VARYING_SLOT_VAR0);
+         } else if (user_name(user, sizeof(user), location)) {
             md_add_string(ctx, &md, "air.vertex_output");
             md_add_string(ctx, &md, user);
          } else {

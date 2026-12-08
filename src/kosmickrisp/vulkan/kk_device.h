@@ -12,6 +12,7 @@
 
 #include "kk_query_table.h"
 #include "kk_queue.h"
+#include "kk_xfb.h"
 
 #include "kosmickrisp/bridge/mtl_types.h"
 
@@ -115,6 +116,14 @@ struct kk_device {
    /* Geomtry heap */
    struct kk_bo *heap;
    util_once_flag heap_init_once;
+
+   /* Transform feedback's kernels, each made on its first use; under the
+    * lock. */
+   struct {
+      simple_mtx_t lock;
+      mtl_compute_pipeline_state *pipeline[KK_XFB_KERNEL_NUM];
+      bool tried[KK_XFB_KERNEL_NUM];
+   } xfb_kernels;
 
 #if KK_PVG && defined(_WIN32)
    void *d3d11_device;

@@ -74,6 +74,7 @@ kk_device_init_lib(struct kk_device *dev)
    struct kk_precompiled_cache *cache = &dev->precompiled_cache;
 
    simple_mtx_init(&cache->lock, mtx_plain);
+   simple_mtx_init(&dev->xfb_kernels.lock, mtx_plain);
    for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i) {
       memcpy(&cache->shaders[i].info, libkk_AppleSilicon[i],
              sizeof(cache->shaders[i].info));
@@ -89,6 +90,7 @@ kk_device_init_lib(struct kk_device *dev)
       if (!cache->shaders[i].pipeline) {
          finish_precompiled_shaders(dev);
          simple_mtx_destroy(&cache->lock);
+         simple_mtx_destroy(&dev->xfb_kernels.lock);
          return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
       }
    }
@@ -122,4 +124,11 @@ kk_device_finish_lib(struct kk_device *dev)
 {
    finish_precompiled_shaders(dev);
    simple_mtx_destroy(&dev->precompiled_cache.lock);
+
+   for (uint32_t i = 0; i < KK_XFB_KERNEL_NUM; ++i) {
+      if (dev->xfb_kernels.pipeline[i])
+         mtl_release(dev->xfb_kernels.pipeline[i]);
+      dev->xfb_kernels.pipeline[i] = NULL;
+   }
+   simple_mtx_destroy(&dev->xfb_kernels.lock);
 }

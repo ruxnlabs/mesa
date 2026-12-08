@@ -47,3 +47,21 @@ libkosm_host = shared_library(
   gnu_symbol_visibility : 'hidden',
   install : false,
 )
+
+# The fuzz harness (fuzz/kosm_host_fuzz.c): the helper's sources and the
+# harness in one program. fuzz/build.sh builds it with the address sanitizer,
+# which is how it is run (its head says how).
+kosm_host_fuzz = executable(
+  'kosm_host_fuzz',
+  [kosm_host_files, kosm_host_bridge_m, files('fuzz/kosm_host_fuzz.c')],
+  include_directories : kosm_host_inc,
+  dependencies : [kosm_host_deps,
+                  dependency('appleframeworks',
+                             modules : ['Foundation', 'Metal', 'QuartzCore',
+                                        'IOSurface'])],
+  link_with : libkosm_host_pipeline,
+  c_args : ['-DNDEBUG'],
+  objc_args : ['-Wno-unguarded-availability-new', '-DNDEBUG'],
+  build_by_default : false,
+  install : false,
+)
