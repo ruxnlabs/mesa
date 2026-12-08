@@ -1010,6 +1010,15 @@ view_check(struct kh_ctx *c, const struct kh_obj *p, const struct kosm_create_vi
       break;
    }
    CHECK(*planes && vt == MTL_TEXTURE_TYPE_2D && v->num_layers != 1, KOSM_ERR_RANGE);
+   /* a view's minimum LOD: none but 0 where the GPU has no such views
+    * (KosmicKrisp sends one from Apple family 11 on, kk_image_view.c), and
+    * a number within the view's levels; Metal's validation asserts on
+    * others ("minLOD must be 0.0 because the device does not support
+    * TextureViewMinLOD", "minLOD (nan) should be greater than or equal to 0.0") */
+   CHECK(v->min_lod_clamp != 0.0f && c->host->dp->caps.apple_family < 11,
+         KOSM_ERR_RANGE);
+   CHECK(!(v->min_lod_clamp >= 0.0f && v->min_lod_clamp <= (float)v->num_levels),
+         KOSM_ERR_RANGE);
    return KOSM_ERR_NONE;
 }
 

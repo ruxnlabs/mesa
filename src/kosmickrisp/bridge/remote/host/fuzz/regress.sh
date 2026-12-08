@@ -4,9 +4,11 @@
 # PROGRAM is kosm_host_fuzz as build.sh made it (default /tmp/kfz/kosm_host_fuzz).
 # Every input must leave the helper running and the sentinel committing; an
 # input named *-refused.kdmp must have its context refused, any other none.
+# Played under Metal's validation layer (MTL_DEBUG_LAYER=1): its assertions
+# end the program, and some inputs are bad only by its rules.
 P=${1:-/tmp/kfz/kosm_host_fuzz}
 D=$(cd "$(dirname "$0")" && pwd)/regress
-export ASAN_OPTIONS=${ASAN_OPTIONS:-handle_abort=1:detect_leaks=0}
+export ASAN_OPTIONS=${ASAN_OPTIONS:-handle_abort=1:detect_leaks=0} MTL_DEBUG_LAYER=${MTL_DEBUG_LAYER:-1}
 out=$("$P" run "$D"/*.kdmp 2>&1); st=$?
 echo "$out" | grep -E 'refused,|kdmp:' | cut -c1-240
 bad=0
