@@ -317,6 +317,12 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
  * K_SURFACE_FREE, and a mapping id with KOSM_SURFACE_OWN names such a surface
  * wherever a mapper's may stand */
 #define KOSM_FEATURE_SURFACES          (1u << 10)
+/* textures of ETC2 and EAC formats (1.9 addition): CREATE_TEXTURE and the
+ * copies take them, 4x4 blocks; never 3D */
+#define KOSM_FEATURE_ETC2              (1u << 11)
+/* textures of ASTC formats, LDR (unorm, sRGB) and HDR (1.9 addition), blocks
+ * of 4x4 to 12x12 */
+#define KOSM_FEATURE_ASTC              (1u << 12)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */

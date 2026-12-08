@@ -176,10 +176,12 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
     * does not make yet. Programs then take the staging path. */
    if (tiling == VK_IMAGE_TILING_LINEAR)
       return 0;
-   /* Nor does it write non-BC compressed textures. Mesa's state tracker then
-    * decompresses on the CPU. */
+#if !KK_REMOTE
+   /* Nor does the pvg bridge write non-BC compressed textures. Mesa's state
+    * tracker then decompresses on the CPU. */
    if (vk_format_is_compressed(vk_format) && !vk_format_is_bc(vk_format))
       return 0;
+#endif
 #endif
 
    if (!pdev->info.supports_bc_texture_compression &&
@@ -192,6 +194,14 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
 
    enum pipe_format p_format = vk_format_to_pipe_format(vk_format);
    if (p_format == PIPE_FORMAT_NONE)
+      return 0;
+
+   /* ETC2, EAC and ASTC: a Kosmodrom helper takes them only when it says
+    * so (kk_device_info) */
+   if ((util_format_is_etc(p_format) &&
+        !pdev->info.supports_etc2_texture_compression) ||
+       (util_format_description(p_format)->layout == UTIL_FORMAT_LAYOUT_ASTC &&
+        !pdev->info.supports_astc_texture_compression))
       return 0;
 
    /* You can't tile a non-power-of-two */
