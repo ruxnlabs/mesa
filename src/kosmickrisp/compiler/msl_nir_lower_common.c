@@ -402,12 +402,12 @@ msl_ensure_vertex_position_output(nir_shader *nir)
 
       struct nir_io_semantics io_semantics = {
          .location = VARYING_SLOT_POS,
-         .num_slots = 4u,
+         .num_slots = 1u,
       };
       nir_def *zero = nir_imm_float(&b, 0.0f);
       nir_store_output(
          &b, nir_vec4(&b, zero, zero, zero, zero), nir_imm_int(&b, 0u),
-         .base = 0u, .range = 4u, .write_mask = 0xf, .component = 0u,
+         .base = 0u, .range = 1u, .write_mask = 0xf, .component = 0u,
          .src_type = nir_type_float32, .io_semantics = io_semantics);
 
       nir->info.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_POS);
