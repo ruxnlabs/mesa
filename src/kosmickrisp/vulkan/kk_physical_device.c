@@ -167,11 +167,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_ycbcr_2plane_444_formats = !KK_PVG || KK_REMOTE,
 
       /* Vulkan 1.4 */
-      /* Reads of attachments in a shader: on pvg not shown yet to compile
-       * and draw (an attachment read as a texture is a 2D array read at the
-       * layer's number). Kosmodrom makes 2D arrays, and src/air reads a
-       * colour attachment as Metal's [[color(n)]]. */
-      .KHR_dynamic_rendering_local_read = !KK_PVG || KK_REMOTE,
+      .KHR_dynamic_rendering_local_read = KK_PVG_LOCAL_READ,
       .KHR_global_priority = true,
       .KHR_line_rasterization = true,
       .KHR_index_type_uint8 = true,
@@ -412,7 +408,7 @@ kk_get_device_features(
 
       /* Vulkan 1.4 */
       .bresenhamLines = true,
-      .dynamicRenderingLocalRead = !KK_PVG || KK_REMOTE,
+      .dynamicRenderingLocalRead = KK_PVG_LOCAL_READ,
       .globalPriorityQuery = true,
       .hostImageCopy = !KK_PVG,
       .indexTypeUint8 = true,

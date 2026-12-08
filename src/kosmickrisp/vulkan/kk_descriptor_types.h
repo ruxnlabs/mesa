@@ -41,6 +41,23 @@ struct kk_storage_image_descriptor {
 static_assert(sizeof(struct kk_storage_image_descriptor) == 8,
               "kk_storage_image_descriptor has no holes");
 
+/* Uniform and storage texel buffers. The texture comes first, as in the
+ * image descriptors.
+ */
+struct kk_texel_buffer_descriptor {
+   uint64_t image_gpu_resource_id;
+
+   /* Non-zero for an RGB32 view on a GPU without the 96-bit texel buffer
+    * formats (before Apple 11): the texture is the R32 format of the same
+    * type, three texels an element. See kk_nir_lower_descriptors.c.
+    */
+   uint32_t rgb32;
+   uint32_t pad;
+};
+
+static_assert(sizeof(struct kk_texel_buffer_descriptor) == 16,
+              "kk_texel_buffer_descriptor has no holes");
+
 /* This has to match nir_address_format_64bit_bounded_global */
 struct kk_buffer_address {
    uint64_t base_addr;

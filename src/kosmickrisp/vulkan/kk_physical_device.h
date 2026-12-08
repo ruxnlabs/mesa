@@ -147,12 +147,18 @@ void kk_physical_device_destroy(struct vk_physical_device *vk_device);
 /* Depth bounds: no command of the pvg wire; Kosmodrom's S_DEPTH_BOUNDS
  * (1.3), offered only when the helper takes it (info.bridge_depth_bounds). */
 #define KK_PVG_DEPTH_BOUNDS KK_REMOTE
+/* Reads of attachments in a shader (VK_KHR_dynamic_rendering_local_read):
+ * Kosmodrom compiles a colour attachment read as Metal's [[color(n)]] (src/air
+ * load_output) and other reads as 2D array texture reads; on pvg they were
+ * never shown to compile and draw. Zink's framebuffer fetch rides on it. */
+#define KK_PVG_LOCAL_READ KK_REMOTE
 #else
 #define KK_PVG_TEXEL_BUFFERS 1
 #define KK_PVG_VIEWPORTS 1
 #define KK_PVG_SAMPLER_LOD_BIAS 1
 #define KK_PVG_SAMPLER_REDUCTION 1
 #define KK_PVG_DEPTH_BOUNDS 1
+#define KK_PVG_LOCAL_READ 1
 #endif
 
 static inline bool
