@@ -127,6 +127,13 @@ struct kk_per_draw_data {
 
    /* Whether the last vertex of a primitive is its provoking vertex */
    uint32_t provoking_last;
+
+   /* The vertex stream of a GS that is rasterized */
+   uint32_t rasterization_stream;
+
+   /* Where poly's pre-GS kernel adds to the counters of pipeline statistics,
+    * which KK has none of: words nothing reads */
+   uint64_t stat_sink;
 };
 
 struct kk_attachment {
@@ -238,6 +245,23 @@ struct kk_graphics_state {
       uint32_t index_count;
       uint32_t instance_count;
    } gs;
+
+   /* Transform feedback */
+   struct {
+      /* Between vkCmdBeginTransformFeedbackEXT and its end */
+      bool active;
+      struct kk_addr_range buffers[KK_MAX_XFB_BUFFERS];
+      /* While active: a word for each buffer, how many bytes of it are
+       * written. The pre-GS kernel of each draw reads and advances them. */
+      uint64_t offsets;
+      /* Four words of zero, in the place of the offsets while not active,
+       * and words nothing reads, for counters no query asks for */
+      uint64_t zeros;
+      uint64_t sink;
+      /* For each vertex stream the reports of the query that is active on
+       * it: primitives written, then primitives needed. 0 with none. */
+      uint64_t query[KK_MAX_XFB_BUFFERS];
+   } xfb;
 
    /* Needed by vk_command_buffer::dynamic_graphics_state */
    struct vk_vertex_input_state _dynamic_vi;
