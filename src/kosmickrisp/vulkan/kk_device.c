@@ -117,6 +117,45 @@ kk_release_compiler(struct kk_device *dev)
    simple_mtx_unlock(&compilers_ht_lock);
 }
 
+/* The bridge's device a new VkDevice works on. With Kosmodrom it is a
+ * context of the guest kernel's, and one that was lost (the Mac's helper
+ * died and another took its place, or Metal lost the context) never works
+ * again: the physical device takes a new context for this and every later
+ * VkDevice, so a program that makes a new device after VK_ERROR_DEVICE_LOST
+ * gets one that works. Devices made before keep the old context until they
+ * are destroyed (each holds a reference). */
+static mtl_device *
+kk_take_mtl_device(struct kk_physical_device *pdev)
+{
+#if KK_REMOTE
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   simple_mtx_lock(&lock);
+   if (mtl_device_is_lost(pdev->mtl_dev_handle)) {
+      mtl_device *fresh = mtl_device_create();
+      if (fresh) {
+         mesa_logw("kk: the device's context was lost; a new one for the "
+                   "devices made from now on");
+         mtl_device *old = pdev->mtl_dev_handle;
+         pdev->mtl_dev_handle = fresh;
+         mtl_release(old);
+      }
+   }
+   mtl_device *mtl = mtl_retain(pdev->mtl_dev_handle);
+   simple_mtx_unlock(&lock);
+   return mtl;
+#else
+   return pdev->mtl_dev_handle;
+#endif
+}
+
+static void
+kk_put_mtl_device(struct kk_device *dev)
+{
+#if KK_REMOTE
+   mtl_release(dev->mtl_handle);
+#endif
+}
+
 DERIVE_HASH_TABLE(mtl_sampler_packed);
 
 static VkResult
@@ -303,7 +342,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_alloc;
 
    dev->vk.shader_ops = &kk_device_shader_ops;
-   dev->mtl_handle = pdev->mtl_dev_handle;
+   dev->mtl_handle = kk_take_mtl_device(pdev);
 #if KK_PVG && defined(_WIN32)
    simple_mtx_init(&dev->d3d11_lock, mtx_plain);
 #endif
@@ -390,6 +429,7 @@ fail_vab_memory:
 fail_compiler:
    kk_release_compiler(dev);
 fail_init:
+   kk_put_mtl_device(dev);
    vk_device_finish(&dev->vk);
 fail_alloc:
    vk_free(&dev->vk.alloc, dev);
@@ -433,6 +473,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->residency_set.mutex);
 
    kk_release_compiler(dev);
+   kk_put_mtl_device(dev);
 
 #if KK_PVG && defined(_WIN32)
    kk_wsi_device_finish(dev);
