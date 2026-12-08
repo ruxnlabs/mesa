@@ -897,7 +897,8 @@ record: every surface of the helper's keeping that still lives, with `K_SURFACE_
 id (surfaces given up and not yet answered are freed, and `free_seq` counts from 1 again), then
 `K_DISPLAY` if the display was taken, which brings the mode list, and a `K_SHOW` of the surface
 shown last, with `seq` from 1 again. New devices work. Programs see `VK_ERROR_DEVICE_LOST` on what
-they had and can make a new device; a compositor that cannot is started again by the guest's
+they had and can make a new device (the guest library opens a new context for a `VkDevice` made
+after its physical device's context was lost; devices of before keep the old one until destroyed); a compositor that cannot is started again by the guest's
 session (Guesthouse: the kernel's change event `KOSM=restarted`). A kernel that has set up anew
 five times in a minute leaves the next helper alone until its vector 2 comes again.
 
