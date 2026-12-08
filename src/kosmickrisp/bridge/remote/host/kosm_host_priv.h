@@ -53,6 +53,7 @@ struct kh_obj {
    uint32_t id;
    void *mtl;                         /* retained Metal object, or NULL */
    struct kosm_host_pipeline *pl;      /* pipelines */
+   uint32_t fn_type;                  /* functions: KH_FN_*, 0 with no library */
    /* textures */
    uint32_t width, height, depth, layers;
    uint16_t format;
@@ -98,6 +99,9 @@ struct kh_region {
 struct kh_grave {
    struct kh_grave *next;
    uint64_t after[KOSM_MAX_QUEUES];    /* handed commit_no per queue at death */
+   uint64_t pos[KOSM_MAX_QUEUES];      /* and the ring_end of the queue's last
+                                         handed work (a queue signal or wait
+                                         holds its event until encoded) */
    struct kh_obj *obj;
    struct kh_region *region;
    uint32_t free_seq;                 /* region frees: answered in order */
@@ -280,6 +284,11 @@ uint64_t kh_now_ns(void);
 void kh_maybe_irq(struct kh_ctx *c, uint32_t bits);
 bool kh_queue_start(struct kh_ctx *c, uint32_t index);
 
+/* the record dump (kosm_host_dump.h), kosm_host_ring.c */
+bool kh_dump_on(void);
+void kh_dump(uint32_t type, uint32_t ctx, uint32_t region, uint64_t where,
+             const void *bytes, uint32_t len);
+
 /* kosm_host_decode.c */
 struct kh_obj *kh_obj_get(struct kh_ctx *c, uint32_t id, uint32_t kind);
 struct kh_region *kh_region_get(struct kh_ctx *c, uint32_t id);
@@ -291,6 +300,8 @@ void kh_region_free(struct kh_ctx *c, const struct kosm_k_region_free *r);
 void kh_obj_release(struct kh_obj *o);
 void kh_region_release(struct kh_ctx *c, struct kh_region *r);
 void kh_ctx_release_all(struct kh_ctx *c);
+/* the fuzz harness's: encode commits, never commit them (default false) */
+extern bool kh_no_gpu;
 /* an encode thread's commit */
 void kh_encode_commit(struct kh_queue *q, struct kh_work *w);
 /* how many commits a queue's encode thread may be ahead of Metal's
@@ -349,6 +360,10 @@ void kh_pieces_unmap(uint8_t *ptr, uint64_t size);
 void *kh_x_texture(void *device, void *buffer, uint64_t offset, uint32_t stride,
                    const struct kosm_create_texture *t);
 void *kh_x_library(void *device, uint32_t kind, const void *bytes, uint64_t size);
+uint32_t kh_x_function_type(void *library, const char *name);
+#define KH_FN_VERTEX   1u  /* MTLFunctionType */
+#define KH_FN_FRAGMENT 2u
+#define KH_FN_KERNEL   3u
 void kh_x_depth_store(void *encoder, uint32_t action);
 void kh_x_stencil_store(void *encoder, uint32_t action);
 void *kh_x_listen(void *shared_event, void *ctx_slot_target);

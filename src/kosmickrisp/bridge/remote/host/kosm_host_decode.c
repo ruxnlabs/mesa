@@ -368,7 +368,8 @@ kh_region_release(struct kh_ctx *c, struct kh_region *r)
    free(r);
 }
 
-/* Bury an object or region until every commit handed so far completed. */
+/* Bury an object or region until every commit handed so far completed and
+ * every queue's encode thread is past what was handed so far. */
 void
 kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
         uint32_t free_seq)
@@ -385,6 +386,8 @@ kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
    g->region = r;
    g->free_seq = free_seq;
    pthread_mutex_lock(&c->compl_lock);
+   for (uint32_t q = 0; q < c->queues; q++)
+      g->pos[q] = c->pending_pos[q];
    /* append: region frees are answered in free_seq order. At the kept
     * tail: a walk to the end made a burst of destroys quadratic (40,000
     * views: 31 us a destroy, most of it the walk) */
@@ -406,8 +409,12 @@ kh_reap(struct kh_ctx *c)
    while (*p) {
       struct kh_grave *g = *p;
       bool done = true;
+      /* every commit handed before it completed, and every queue's encode
+       * thread past the work handed before it: a QUEUE_SIGNAL or
+       * QUEUE_WAIT names its event by pointer, and commits alone left an
+       * event destroyed behind a signal still queued free under it */
       for (uint32_t q = 0; q < c->queues; q++)
-         if (c->q[q].done_upto < g->after[q])
+         if (c->q[q].done_upto < g->after[q] || c->encoded_pos[q] < g->pos[q])
             done = false;
       /* region frees stay in order behind an earlier one still in use */
       if (g->region && blocked_free)
@@ -1003,6 +1010,15 @@ view_check(struct kh_ctx *c, const struct kh_obj *p, const struct kosm_create_vi
       break;
    }
    CHECK(*planes && vt == MTL_TEXTURE_TYPE_2D && v->num_layers != 1, KOSM_ERR_RANGE);
+   /* a view's minimum LOD: none but 0 where the GPU has no such views
+    * (KosmicKrisp sends one from Apple family 11 on, kk_image_view.c), and
+    * a number within the view's levels; Metal's validation asserts on
+    * others ("minLOD must be 0.0 because the device does not support
+    * TextureViewMinLOD", "minLOD (nan) should be greater than or equal to 0.0") */
+   CHECK(v->min_lod_clamp != 0.0f && c->host->dp->caps.apple_family < 11,
+         KOSM_ERR_RANGE);
+   CHECK(!(v->min_lod_clamp >= 0.0f && v->min_lod_clamp <= (float)v->num_levels),
+         KOSM_ERR_RANGE);
    return KOSM_ERR_NONE;
 }
 
@@ -1133,6 +1149,135 @@ create_sampler(struct kh_ctx *c, const struct kosm_create_sampler *s)
    return err;
 }
 
+/* A Metal library file (src/air/air_metallib.c writes it): its header's
+ * sections inside the file, the function list's entries and the metadata
+ * groups behind it each a row of tagged fields that ends with ENDT exactly
+ * at its length, a NAME with its 0, and where a function's parts begin
+ * inside their sections. Metal reads these parts lazily, at the first
+ * pipeline that names a function, and asserts on one that ends early
+ * ("Invalid library file/data (unexpected end of file)"): in the helper,
+ * that is every context's end. Checked here, on the helper's copy. */
+static uint64_t
+le(const uint8_t *p, unsigned n)
+{
+   uint64_t v = 0;
+   for (unsigned i = 0; i < n; i++)
+      v |= (uint64_t)p[i] << (8 * i);
+   return v;
+}
+
+/* the tagged fields in [at, end), ending with ENDT at end; MDSZ's and
+ * OFFT's data to *mdsz and *offt when asked, which also asks for a NAME
+ * and a TYPE (a function's entry) */
+static bool
+metallib_fields(const uint8_t *b, uint64_t at, uint64_t end,
+                const uint8_t **mdsz, const uint8_t **offt)
+{
+   bool name = false, type = false;
+   while (at + 4 <= end) {
+      if (!memcmp(b + at, "ENDT", 4))
+         return at + 4 == end && (!offt || (name && type));
+      if (end - at < 6)
+         return false;
+      const uint64_t n = le(b + at + 4, 2);
+      if (n > end - at - 6)
+         return false;
+      const uint8_t *data = b + at + 6;
+      if (!memcmp(b + at, "NAME", 4) && (n == 0 || data[n - 1]))
+         return false;
+      name |= !memcmp(b + at, "NAME", 4);
+      type |= !memcmp(b + at, "TYPE", 4);
+      /* the function's kind: 0 vertex, 1 fragment, 2 kernel, all that
+       * src/air writes; Metal's validation asserts on a kind it does not
+       * know when the function's type is asked for */
+      if (!memcmp(b + at, "TYPE", 4) && (n != 1 || data[0] > 2))
+         return false;
+      if (mdsz && !memcmp(b + at, "MDSZ", 4) && n == 8)
+         *mdsz = data;
+      if (offt && !memcmp(b + at, "OFFT", 4) && n == 24)
+         *offt = data;
+      at += 6 + n;
+   }
+   return false;
+}
+
+/* groups of a u32 length and their fields, back to back, filling a section */
+static bool
+metallib_groups(const uint8_t *b, uint64_t at, uint64_t size)
+{
+   const uint64_t end = at + size;
+   while (at < end) {
+      if (end - at < 8)
+         return false;
+      const uint64_t n = le(b + at, 4);
+      if (n < 4 || n > end - at - 4 || !metallib_fields(b, at + 4, at + 4 + n, NULL, NULL))
+         return false;
+      at += 4 + n;
+   }
+   return true;
+}
+
+static bool
+metallib_ok(struct kh_ctx *c, const uint8_t *b, uint64_t size)
+{
+   const uint64_t head = 4 + 12 + 8 + 4 * 16;
+   if (size < head || memcmp(b, "MTLB", 4)) {
+      kh_why(c, "metallib: no MTLB header");
+      return false;
+   }
+   if (le(b + 16, 8) != size) {
+      kh_why(c, "metallib: the header says %llu bytes, the blob has %llu",
+             (unsigned long long)le(b + 16, 8), (unsigned long long)size);
+      return false;
+   }
+   uint64_t at[4], len[4];
+   for (unsigned i = 0; i < 4; i++) {
+      at[i] = le(b + 24 + 16 * i, 8);
+      len[i] = le(b + 32 + 16 * i, 8);
+      if (at[i] < head || at[i] > size || len[i] > size - at[i]) {
+         kh_why(c, "metallib: section %u at %llu+%llu of %llu bytes", i,
+                (unsigned long long)at[i], (unsigned long long)len[i],
+                (unsigned long long)size);
+         return false;
+      }
+   }
+   /* the function list: a count, the entries (each with its length word),
+    * an end mark; the header's length leaves out the count and the mark */
+   const uint64_t count = at[0] + 4 <= size ? le(b + at[0], 4) : 0;
+   uint64_t e = at[0] + 4;
+   const uint64_t list_end = at[0] + 4 + len[0];
+   if (!count || count > 65536 || list_end > size - 4 ||
+       memcmp(b + list_end, "ENDT", 4)) {
+      kh_why(c, "metallib: a function list of %llu", (unsigned long long)count);
+      return false;
+   }
+   for (uint64_t i = 0; i < count; i++) {
+      const uint64_t n = e + 4 <= list_end ? le(b + e, 4) : 0;
+      const uint8_t *mdsz = NULL, *offt = NULL;
+      if (n < 8 || n > list_end - e ||
+          !metallib_fields(b, e + 4, e + n, &mdsz, &offt)) {
+         kh_why(c, "metallib: function entry %llu of %llu", (unsigned long long)i,
+                (unsigned long long)count);
+         return false;
+      }
+      /* where its parts begin: in the two metadata sections and the code */
+      if (offt && (le(offt, 8) > len[1] || le(offt + 8, 8) > len[2] ||
+                   le(offt + 16, 8) > len[3] ||
+                   (mdsz && le(mdsz, 8) > len[3] - le(offt + 16, 8)))) {
+         kh_why(c, "metallib: function entry %llu points out of its sections",
+                (unsigned long long)i);
+         return false;
+      }
+      e += n;
+   }
+   if (e != list_end || !metallib_groups(b, at[1], len[1]) ||
+       !metallib_groups(b, at[2], len[2])) {
+      kh_why(c, "metallib: the metadata after the function list");
+      return false;
+   }
+   return true;
+}
+
 static uint32_t
 create_library(struct kh_ctx *c, const struct kosm_create_library *l,
                uint32_t arg)
@@ -1159,6 +1304,11 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
    }
    memcpy(copy, r->ptr + l->blob.offset, l->size);
    copy[l->size] = 0;
+   if (arg == KOSM_LIBRARY_METALLIB && !metallib_ok(c, copy, l->size)) {
+      free(copy);
+      free(o);
+      return KOSM_ERR_RANGE;
+   }
    if (arg == KOSM_LIBRARY_METALLIB) {
       struct kosm_create_library rec = *l;
       o->mtl = kosm_host_library_get(c->host->pipelines, &rec, copy);
@@ -1188,10 +1338,20 @@ create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words)
    struct kh_obj *lib = kh_obj_get(c, f->library, KH_LIBRARY);
    if (!lib)
       return KOSM_ERR_ID;
+   /* Metal looks the name up only when a pipeline is built, and asserts
+    * there ("vertexFunction must not be nil") on a name the library lacks:
+    * looked up here. A library Metal refused has no functions to look up;
+    * its pipelines fail as before, without a refusal. */
+   uint32_t type = 0;
+   if (lib->mtl && !(type = kh_x_function_type(lib->mtl, name))) {
+      kh_why(c, "library %u has no function \"%s\"", f->library, name);
+      return KOSM_ERR_ID;
+   }
    struct kh_obj *o;
    uint32_t err = new_obj(c, f->id, KH_FUNCTION, &o);
    if (err)
       return err;
+   o->fn_type = type;
    if (lib->mtl)
       o->mtl = mtl_new_library_function_descriptor(lib->mtl, name);
    return publish(c, o);
@@ -1209,6 +1369,14 @@ create_render_pipeline(struct kh_ctx *c,
       p->fragment ? kh_obj_get(c, p->fragment, KH_FUNCTION) : NULL;
    if ((p->vertex && !vs) || (p->fragment && !fs) || !vs)
       return KOSM_ERR_ID;
+   /* a function of another kind in a stage is no function for Metal, which
+    * asserts on it when it builds the pipeline */
+   if ((vs->fn_type && vs->fn_type != KH_FN_VERTEX) ||
+       (fs && fs->fn_type && fs->fn_type != KH_FN_FRAGMENT)) {
+      kh_why(c, "vertex %u is of function type %u, fragment %u of %u (1, 2 wanted)",
+             p->vertex, vs->fn_type, p->fragment, fs ? fs->fn_type : 0);
+      return KOSM_ERR_ID;
+   }
    if (p->topology_class > MTL_PRIMITIVE_TOPOLOGY_CLASS_TRIANGLE ||
        (p->raster_samples && !samples_ok(p->raster_samples)) ||
        p->rasterization > 1 || p->max_amplification > 8 ||
@@ -1245,6 +1413,11 @@ create_compute_pipeline(struct kh_ctx *c,
    struct kh_obj *fn = kh_obj_get(c, p->function, KH_FUNCTION);
    if (!fn)
       return KOSM_ERR_ID;
+   if (fn->fn_type && fn->fn_type != KH_FN_KERNEL) {
+      kh_why(c, "function %u is of function type %u, not a kernel (3)",
+             p->function, fn->fn_type);
+      return KOSM_ERR_ID;
+   }
    if (p->max_threads > 1024)
       return KOSM_ERR_RANGE;
    struct kh_obj *o;
@@ -1765,6 +1938,7 @@ struct kh_stream {
    uint32_t chunks;
    uint32_t rec[256];                 /* the copy of the current record */
    uint32_t words;
+   char why[96];                      /* the check that failed, if it says */
    /* encoder state */
    void *cmd;
    void *enc;
@@ -1900,6 +2074,14 @@ held_flush(struct kh_stream *s)
  * GUESTHOUSE_KOSM_BARRIER_STAGES_FILE or kosm/barrier-stages (0 or 1). */
 #define KH_STAGES_RENDER  ((uint32_t)(MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT))
 #define KH_STAGES_COMPUTE ((uint32_t)(MTL_STAGE_DISPATCH | MTL_STAGE_BLIT))
+/* every stage of a render and of a compute encoder, as Metal's validation
+ * names them for an encoder barrier */
+#define KH_STAGES_RENDER_ALL                                                 \
+   ((uint32_t)(MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_TILE |       \
+               MTL_STAGE_OBJECTS | MTL_STAGE_MESH))
+#define KH_STAGES_COMPUTE_ALL                                                \
+   ((uint32_t)(MTL_STAGE_DISPATCH | MTL_STAGE_BLIT |                          \
+               MTL_STAGE_ACCELERATION_STRUCTURE))
 
 static int
 barrier_stages(void)
@@ -2441,6 +2623,17 @@ stream_record(struct kh_stream *s, bool *end)
           (b->after & ~(uint32_t)MTL_STAGE_ALL) ||
           (b->before & ~(uint32_t)MTL_STAGE_ALL))
          return !s->enc ? KOSM_ERR_STREAM : KOSM_ERR_RANGE;
+      /* Metal takes no barrier without stages, and an encoder barrier only
+       * with stages its encoder has (KosmicKrisp writes none other) */
+      const uint32_t mine =
+         s->enc_kind == 1 ? KH_STAGES_RENDER_ALL : KH_STAGES_COMPUTE_ALL;
+      if (!b->after || !b->before ||
+          (arg == KOSM_BARRIER_ENCODER_STAGES && ((b->after | b->before) & ~mine))) {
+         snprintf(s->why, sizeof(s->why),
+                  "barrier %u: stages 0x%x before 0x%x in a %s encoder", arg,
+                  b->after, b->before, s->enc_kind == 1 ? "render" : "compute");
+         return KOSM_ERR_RANGE;
+      }
       if (arg == KOSM_BARRIER_STAGES && late_barrier() && s->q && b->after) {
          s->held_after = b->after;
          s->held_before = b->before;
@@ -2579,6 +2772,16 @@ stream_record(struct kh_stream *s, bool *end)
       for (uint32_t i = 0; i < arg; i++) {
          vp[i] = (struct mtl_viewport){v[i].x, v[i].y, v[i].width,
                                        v[i].height, v[i].znear, v[i].zfar};
+         /* Vulkan has no viewport of NaN or infinite numbers; Metal's
+          * validation asserts on one ("originX must not be NaN") */
+         if (!isfinite(v[i].x) || !isfinite(v[i].y) || !isfinite(v[i].width) ||
+             !isfinite(v[i].height) || !isfinite(v[i].znear) ||
+             !isfinite(v[i].zfar)) {
+            snprintf(s->why, sizeof(s->why),
+                     "viewport %u: %g %g %g %g depth %g %g", i, v[i].x, v[i].y,
+                     v[i].width, v[i].height, v[i].znear, v[i].zfar);
+            return KOSM_ERR_RANGE;
+         }
       }
       mtl_set_viewports(s->enc, vp, arg);
       return KOSM_ERR_NONE;
@@ -3150,6 +3353,10 @@ feedback(struct mtl_feedback_data *d)
  * GUESTHOUSE_KOSM_AHEAD is how many commits a queue may have in flight
  * (default and most KH_AHEAD; 8 is the old pace). Switch file
  * GUESTHOUSE_KOSM_AHEAD_FILE or kosm/ahead. */
+/* Set only by the fuzz harness, before kosm_host_start(): commits are
+ * encoded as ever but not committed to Metal, and complete at once. */
+bool kh_no_gpu;
+
 uint32_t
 kh_ahead(void)
 {
@@ -3271,9 +3478,15 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          kh_describe(c, s.rec, s.words, what + 15, sizeof(what) - 15);
       }
       kh_refuse_text(c, err, w->ring_end, s.words ? kosm_hdr_op(s.rec[0]) : 0,
-                     what, "");
+                     what, s.why);
       kh_x_pool_drain(&pool);
       kh_commit_skipped(q, w); /* never committed, done all the same */
+      return;
+   }
+   if (kh_no_gpu) {
+      /* the fuzz harness: encoded, never run (fuzz/kosm_host_fuzz.c) */
+      kh_x_pool_drain(&pool);
+      kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
       return;
    }
    struct kh_feedback *f = malloc(sizeof(*f));

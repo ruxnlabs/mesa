@@ -284,6 +284,22 @@ kh_x_library(void *device, uint32_t kind, const void *bytes, uint64_t size)
    }
 }
 
+/* A library's function by name: its MTLFunctionType (1 vertex, 2 fragment,
+ * 3 kernel, ...), or 0 when the library has no function of that name. */
+uint32_t
+kh_x_function_type(void *library, const char *name)
+{
+   @autoreleasepool {
+      NSString *n = [NSString stringWithCString:name encoding:NSASCIIStringEncoding];
+      if (!n)
+         return 0;
+      id<MTLFunction> f = [(id<MTLLibrary>)library newFunctionWithName:n];
+      const uint32_t type = f ? (uint32_t)f.functionType : 0;
+      [f release];
+      return type;
+   }
+}
+
 /* The fork's depth and stencil store actions (upstream .m lack them). */
 void
 kh_x_depth_store(void *encoder, uint32_t action)
