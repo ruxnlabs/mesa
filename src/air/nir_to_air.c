@@ -2637,6 +2637,15 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_sample_mask_in:
       *def = sysval(ctx, AIR_SYSVAL_SAMPLE_MASK_IN);
       break;
+   case nir_intrinsic_load_helper_invocation:
+   case nir_intrinsic_is_helper_invocation:
+      /* Metal's simd_is_helper_thread(), as nir_to_msl writes both and as
+       * Apple's public compiler writes it: a convergent call of no operand
+       * (probes p3.metal). KosmicKrisp's nir_lower_helper_writes asks it
+       * around every store of a fragment shader. */
+      *def = convergent_call(ctx, "air.simd_is_helper_thread", ctx->i1, NULL,
+                             0);
+      break;
    case nir_intrinsic_load_sample_pos:
    case nir_intrinsic_load_sample_pos_from_id: {
       /* Metal's get_sample_position(index), as Apple's compiler writes it:
