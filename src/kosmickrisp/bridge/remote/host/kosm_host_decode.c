@@ -213,16 +213,53 @@ minify(uint32_t v, uint32_t level)
    return v ? v : 1;
 }
 
-/* BC formats: 4x4 blocks of 8 (BC1, BC4) or 16 bytes; 0 for others */
+/* Block-compressed formats: the bytes of a block, 0 for others, and with
+ * block_size its width and height. BC: 4x4 blocks of 8 (BC1, BC4) or 16
+ * bytes; ETC2 and EAC (protocol 1.9, KOSM_FEATURE_ETC2): 4x4 blocks of 8
+ * (RGB8, RGB8A1, R11) or 16 (RGBA8, RG11); ASTC (1.9, KOSM_FEATURE_ASTC):
+ * 16 bytes, 4x4 to 12x12, in three runs of fifteen values (sRGB, LDR,
+ * HDR), the sixth of each unused. */
 static uint32_t
-bc_block_bytes(uint32_t mtl_format)
+block_size(uint32_t mtl_format, uint32_t *bw, uint32_t *bh)
 {
-   if (mtl_format < 130 || mtl_format > 153)
-      return 0;
+   static const uint8_t astc[15][2] = {
+      {4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {0, 0}, {8, 5}, {8, 6},
+      {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12},
+   };
+   *bw = *bh = 1;
    const struct kh_format *f = kh_format(mtl_format);
-   if (!f || f->bytes)
+   if (!f || f->bytes || f->cls != KH_FMT_FLOAT)
       return 0;
-   return mtl_format <= 131 || mtl_format == 140 || mtl_format == 141 ? 8 : 16;
+   if (mtl_format >= 130 && mtl_format <= 153) {
+      *bw = *bh = 4;
+      return mtl_format <= 131 || mtl_format == 140 || mtl_format == 141 ? 8 : 16;
+   }
+   if (mtl_format >= 170 && mtl_format <= 183) {
+      *bw = *bh = 4;
+      return mtl_format <= 172 || mtl_format >= 180 ? 8 : 16;
+   }
+   for (uint32_t first = 186; first <= 222; first += 18) {
+      if (mtl_format >= first && mtl_format < first + 15 &&
+          astc[mtl_format - first][0]) {
+         *bw = astc[mtl_format - first][0];
+         *bh = astc[mtl_format - first][1];
+         return 16;
+      }
+   }
+   return 0;
+}
+
+static uint32_t
+block_bytes(uint32_t mtl_format)
+{
+   uint32_t bw, bh;
+   return block_size(mtl_format, &bw, &bh);
+}
+
+static uint32_t
+round_up(uint32_t v, uint32_t to)
+{
+   return (v + to - 1) / to * to;
 }
 
 static uint32_t
@@ -685,7 +722,7 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          big = t->depth;
       const uint32_t max_levels = 32u - (uint32_t)__builtin_clz(big);
       CHECK((t->samples > 1) != ms, KOSM_ERR_RANGE);
-      CHECK(ms && (t->levels != 1 || bc_block_bytes(t->pixel_format) ||
+      CHECK(ms && (t->levels != 1 || block_bytes(t->pixel_format) ||
                    (t->memory.region != KOSM_REGION_PRIVATE && !(t->flags & KOSM_TEXTURE_HEAP))), KOSM_ERR_RANGE);
       CHECK((t->type == MTL_TEXTURE_TYPE_1D || t->type == MTL_TEXTURE_TYPE_2D ||
              t->type == MTL_TEXTURE_TYPE_2D_MULTISAMPLE || is3d) &&
@@ -711,7 +748,10 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
       CHECK(t->type == MTL_TEXTURE_TYPE_CUBE && t->layers != 1, KOSM_ERR_RANGE);
       CHECK(is1d && t->levels != 1, KOSM_ERR_RANGE);
       CHECK(ds && (is1d || is3d || tb), KOSM_ERR_RANGE);
-      CHECK(bc_block_bytes(t->pixel_format) && (is1d || tb), KOSM_ERR_RANGE);
+      CHECK(block_bytes(t->pixel_format) && (is1d || tb), KOSM_ERR_RANGE);
+      /* Metal has no 3D texture of ETC2 or EAC */
+      CHECK(t->pixel_format >= 170 && t->pixel_format <= 183 && is3d,
+            KOSM_ERR_RANGE);
       CHECK((t->flags & KOSM_TEXTURE_LINEAR) && t->type != MTL_TEXTURE_TYPE_2D &&
             !tb, KOSM_ERR_RANGE);
       if (t->levels > max_levels) {
@@ -2700,16 +2740,17 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t lw = minify(t->width, cp->level);
       uint32_t lh = minify(t->height, cp->level);
       uint32_t ld = t->type == MTL_TEXTURE_TYPE_3D ? minify(t->depth, cp->level) : 1;
-      /* BC: origins on 4x4 blocks, sizes whole blocks that may run
+      /* Compressed: origins on blocks, sizes whole blocks that may run
        * past the level's edge to the block's end (Metal: clamp to the edge,
        * done below); rows of the buffer are rows of blocks */
-      const uint32_t bcb = bc_block_bytes(t->format);
-      const uint32_t aw = bcb ? (lw + 3) & ~3u : lw, ah = bcb ? (lh + 3) & ~3u : lh;
+      uint32_t bw, bh;
+      const uint32_t bcb = block_size(t->format, &bw, &bh);
+      const uint32_t aw = round_up(lw, bw), ah = round_up(lh, bh);
       if (!cp->size[0] || !cp->size[1] || !cp->size[2] ||
           cp->origin[0] > aw || cp->size[0] > aw - cp->origin[0] ||
           cp->origin[1] > ah || cp->size[1] > ah - cp->origin[1] ||
           cp->origin[2] > ld || cp->size[2] > ld - cp->origin[2] ||
-          (bcb && ((cp->origin[0] | cp->origin[1]) & 3)) ||
+          cp->origin[0] % bw || cp->origin[1] % bh ||
           cp->origin[0] >= lw || cp->origin[1] >= lh)
          return KOSM_ERR_RANGE;
       uint32_t size_x = cp->size[0], size_y = cp->size[1];
@@ -2718,9 +2759,9 @@ stream_record(struct kh_stream *s, bool *end)
       if (size_y > lh - cp->origin[1])
          size_y = lh - cp->origin[1];
       const struct kh_format *f = kh_format(t->format);
-      uint64_t row_min = bcb ? (uint64_t)((size_x + 3) / 4) * bcb
+      uint64_t row_min = bcb ? (uint64_t)((size_x + bw - 1) / bw) * bcb
                        : f && f->bytes ? (uint64_t)size_x * f->bytes : 1;
-      uint64_t rows = bcb ? (size_y + 3) / 4 : size_y;
+      uint64_t rows = (size_y + bh - 1) / bh;
       /* image_2d_bytes is 0 for a single 2D image, as Metal wants it
        * (KosmicKrisp writes 0 when the image's depth is 1) */
       uint64_t one = (uint64_t)cp->stride * (rows - 1) + row_min;
@@ -2886,11 +2927,13 @@ stream_record(struct kh_stream *s, bool *end)
       if (err)
          return err;
       /* one sample (no blits of multisampled textures), formats of one
-       * size class (Metal copies bytes), BC alike on both sides */
+       * size class (Metal copies bytes), blocks alike on both sides */
       const struct kh_format *sf = kh_format(st->format), *df = kh_format(dt->format);
-      const uint32_t sb = bc_block_bytes(st->format), db = bc_block_bytes(dt->format);
+      uint32_t bw, bh, dbw, dbh;
+      const uint32_t sb = block_size(st->format, &bw, &bh);
+      const uint32_t db = block_size(dt->format, &dbw, &dbh);
       if (st->samples != 1 || dt->samples != 1 || !sf || !df ||
-          sf->bytes != df->bytes || sb != db ||
+          sf->bytes != df->bytes || sb != db || bw != dbw || bh != dbh ||
           (!sf->bytes && !sb && st->format != dt->format))
          return KOSM_ERR_RANGE;
       const struct kh_obj *tt[2] = {st, dt};
@@ -2900,12 +2943,12 @@ stream_record(struct kh_stream *s, bool *end)
          const struct kh_obj *t = tt[i];
          uint32_t lw = minify(t->width, lvl[i]), lh = minify(t->height, lvl[i]);
          uint32_t ld = t->type == MTL_TEXTURE_TYPE_3D ? minify(t->depth, lvl[i]) : 1;
-         uint32_t aw = sb ? (lw + 3) & ~3u : lw, ah = sb ? (lh + 3) & ~3u : lh;
+         uint32_t aw = round_up(lw, bw), ah = round_up(lh, bh);
          if (!cp->size[0] || !cp->size[1] || !cp->size[2] ||
              org[i][0] >= lw || cp->size[0] > aw - org[i][0] ||
              org[i][1] >= lh || cp->size[1] > ah - org[i][1] ||
              org[i][2] >= ld || cp->size[2] > ld - org[i][2] ||
-             (sb && ((org[i][0] | org[i][1]) & 3)) ||
+             org[i][0] % bw || org[i][1] % bh ||
              (t->type == MTL_TEXTURE_TYPE_3D &&
               (i ? cp->dst_slice : cp->src_slice)))
             return KOSM_ERR_RANGE;
@@ -2993,7 +3036,7 @@ stream_record(struct kh_stream *s, bool *end)
       if (!t || !t->mtl)
          return KOSM_ERR_ID;
       const struct kh_format *f = kh_format(t->format);
-      if (t->levels <= 1 || bc_block_bytes(t->format) || !f || f->cls >= KH_FMT_DEPTH)
+      if (t->levels <= 1 || block_bytes(t->format) || !f || f->cls >= KH_FMT_DEPTH)
          return KOSM_ERR_RANGE;
       kh_x_generate_mipmaps(s->enc, t->mtl);
       return KOSM_ERR_NONE;

@@ -48,6 +48,13 @@ struct kk_device_info {
    VkSampleCountFlags supported_sample_counts;
    bool supports_bc_texture_compression;
    bool supports_32_bit_float_filtering;
+   /* The bridge carries a depth bounds test: always on the Mac, on the
+    * bridges of the Linux guest when the helper takes the command. */
+   bool bridge_depth_bounds;
+   /* ETC2 and EAC, ASTC (LDR and HDR): Metal's on the Mac, a Kosmodrom
+    * helper's when it says so, never the pvg bridge's. */
+   bool supports_etc2_texture_compression;
+   bool supports_astc_texture_compression;
 };
 
 struct kk_env_settings {
@@ -132,11 +139,14 @@ void kk_physical_device_destroy(struct vk_physical_device *vk_device);
 #define KK_PVG_TEXEL_BUFFERS 1
 /* More than one viewport and scissor: render 131 and 118, track X's. */
 #define KK_PVG_VIEWPORTS 1
-/* A sampler's bias on the level of detail and its reduction mode. */
-#define KK_PVG_SAMPLER_LOD_BIAS 0
-#define KK_PVG_SAMPLER_REDUCTION 0
-/* Depth bounds: no command of the wire. */
-#define KK_PVG_DEPTH_BOUNDS 0
+/* A sampler's bias on the level of detail and its reduction mode: the pvg
+ * wire has neither, Kosmodrom's CREATE_SAMPLER carries both (protocol 1.0,
+ * bridge/remote/kosm_records.h). */
+#define KK_PVG_SAMPLER_LOD_BIAS KK_REMOTE
+#define KK_PVG_SAMPLER_REDUCTION KK_REMOTE
+/* Depth bounds: no command of the pvg wire; Kosmodrom's S_DEPTH_BOUNDS
+ * (1.3), offered only when the helper takes it (info.bridge_depth_bounds). */
+#define KK_PVG_DEPTH_BOUNDS KK_REMOTE
 #else
 #define KK_PVG_TEXEL_BUFFERS 1
 #define KK_PVG_VIEWPORTS 1
@@ -148,7 +158,7 @@ void kk_physical_device_destroy(struct vk_physical_device *vk_device);
 static inline bool
 kk_gpu_supports_depth_bounds(const struct kk_device_info *info)
 {
-   return info->gpu_apple_family >= 10;
+   return info->gpu_apple_family >= 10 && info->bridge_depth_bounds;
 }
 
 #if defined(VK_USE_PLATFORM_WAYLAND_KHR) ||                                    \
