@@ -681,7 +681,7 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
          pl->max_threads = (uint32_t)((id<MTLComputePipelineState>)object).maxTotalThreadsPerThreadgroup;
       pl->object = (__bridge_retained void *)object;
       atomic_fetch_add(&p->st.built, 1);
-      if (p->archiver)
+      if (p->archiver && d)
          archive_later(p, d, what[0] == 'c');
       atomic_store_explicit(&pl->state, PL_BUILT, memory_order_release);
    } else {
@@ -733,6 +733,40 @@ pipeline_new(struct kosm_host_pipelines *p)
    return pl;
 }
 
+static void
+pipeline_submit(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl)
+{
+   dispatch_async(p->queue, ^{
+      queue_start(p, pl);
+      kosm_host_pipeline_release(pl);
+   });
+}
+
+static void
+fill_color_attachments(MTL4RenderPipelineColorAttachmentDescriptorArray *arr,
+                       const uint16_t color_format[KOSM_MAX_COLOR],
+                       const struct kosm_blend blend[KOSM_MAX_COLOR], uint32_t arg)
+{
+   for (unsigned i = 0; i < KOSM_MAX_COLOR; i++) {
+      if (!color_format[i])
+         continue;
+      MTL4RenderPipelineColorAttachmentDescriptor *c = arr[i];
+      c.pixelFormat = (MTLPixelFormat)color_format[i];
+      const struct kosm_blend *b = &blend[i];
+      if (arg & 1u)
+         c.writeMask = (MTLColorWriteMask)(b->pad & 0xfu);
+      c.blendingState = b->enabled ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+      if (b->enabled) {
+         c.sourceRGBBlendFactor = b->src_rgb;
+         c.destinationRGBBlendFactor = b->dst_rgb;
+         c.rgbBlendOperation = b->op_rgb;
+         c.sourceAlphaBlendFactor = b->src_alpha;
+         c.destinationAlphaBlendFactor = b->dst_alpha;
+         c.alphaBlendOperation = b->op_alpha;
+      }
+   }
+}
+
 struct kosm_host_pipeline *
 kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_create_render_pipeline *rec,
                          mtl_function_descriptor *vertex, mtl_function_descriptor *fragment)
@@ -761,25 +795,7 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
          d.rasterSampleCount = r.raster_samples ? r.raster_samples : 1;
          d.rasterizationEnabled = r.rasterization != 0;
          d.maxVertexAmplificationCount = r.max_amplification ? r.max_amplification : 1;
-         uint32_t pl_arg = kosm_hdr_arg(r.hdr);
-         for (unsigned i = 0; i < KOSM_MAX_COLOR; i++) {
-            if (!r.color_format[i])
-               continue;
-            MTL4RenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[i];
-            c.pixelFormat = (MTLPixelFormat)r.color_format[i];
-            const struct kosm_blend *b = &r.blend[i];
-            if (pl_arg & 1u)
-               c.writeMask = (MTLColorWriteMask)(b->pad & 0xfu);
-            c.blendingState = b->enabled ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
-            if (b->enabled) {
-               c.sourceRGBBlendFactor = b->src_rgb;
-               c.destinationRGBBlendFactor = b->dst_rgb;
-               c.rgbBlendOperation = b->op_rgb;
-               c.sourceAlphaBlendFactor = b->src_alpha;
-               c.destinationAlphaBlendFactor = b->dst_alpha;
-               c.alphaBlendOperation = b->op_alpha;
-            }
-         }
+         fill_color_attachments(d.colorAttachments, r.color_format, r.blend, kosm_hdr_arg(r.hdr));
          /* depth_format, stencil_format: MTL4RenderPipelineDescriptor has none. */
          [p->compiler newRenderPipelineStateWithDescriptor:d
                                        compilerTaskOptions:p->options
@@ -788,10 +804,50 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
                                          }];
       }
    };
-   dispatch_async(p->queue, ^{
-      queue_start(p, pl);
-      kosm_host_pipeline_release(pl);
-   });
+   pipeline_submit(p, pl);
+   return pl;
+}
+
+struct kosm_host_pipeline *
+kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_mesh_pipeline *rec,
+                       mtl_function_descriptor *object_fn, mtl_function_descriptor *mesh_fn,
+                       mtl_function_descriptor *fragment_fn)
+{
+   struct kosm_host_pipeline *pl = pipeline_new(p);
+   struct kosm_create_mesh_pipeline r = *rec;
+   MTL4FunctionDescriptor *os = (__bridge MTL4FunctionDescriptor *)object_fn;
+   MTL4FunctionDescriptor *ms = (__bridge MTL4FunctionDescriptor *)mesh_fn;
+   MTL4FunctionDescriptor *fs = (__bridge MTL4FunctionDescriptor *)fragment_fn;
+   pl->start = ^{
+      @autoreleasepool {
+         dispatch_group_wait(p->opened, DISPATCH_TIME_FOREVER);
+         pl->start_ns = now_ns();
+         if (!ms) {
+            pipeline_ended(pl, nil, nil, "mesh", nil);
+            return;
+         }
+         MTL4MeshRenderPipelineDescriptor *d = [MTL4MeshRenderPipelineDescriptor new];
+         uint32_t pl_arg = kosm_hdr_arg(r.hdr);
+         d.objectFunctionDescriptor = os;
+         d.meshFunctionDescriptor = ms;
+         d.fragmentFunctionDescriptor = fs;
+         d.payloadMemoryLength = r.payload_bytes;
+         d.rasterSampleCount = r.raster_samples ? r.raster_samples : 1;
+         d.rasterizationEnabled = r.rasterization != 0;
+         d.maxVertexAmplificationCount = r.max_amplification ? r.max_amplification : 1;
+         d.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = (pl_arg & 2u) != 0;
+         d.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = (pl_arg & 4u) != 0;
+         d.alphaToCoverageState = (pl_arg & 8u) ? MTL4AlphaToCoverageStateEnabled
+                                                : MTL4AlphaToCoverageStateDisabled;
+         fill_color_attachments(d.colorAttachments, r.color_format, r.blend, pl_arg);
+         [p->compiler newRenderPipelineStateWithDescriptor:d
+                                       compilerTaskOptions:p->options
+                                         completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
+                                            pipeline_ended(pl, s, e, "mesh", nil);
+                                         }];
+      }
+   };
+   pipeline_submit(p, pl);
    return pl;
 }
 
@@ -823,10 +879,7 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
                                           }];
       }
    };
-   dispatch_async(p->queue, ^{
-      queue_start(p, pl);
-      kosm_host_pipeline_release(pl);
-   });
+   pipeline_submit(p, pl);
    return pl;
 }
 
@@ -904,23 +957,15 @@ kosm_host_pipeline_release(struct kosm_host_pipeline *pl)
 void
 kosm_host_pipelines_stats(struct kosm_host_pipelines *p, struct kosm_host_pipeline_stats *o)
 {
-   o->libraries = p->st.libraries;
-   o->library_hits = p->st.library_hits;
-   o->library_refused = p->st.library_refused;
-   o->queued = p->st.queued;
-   o->built = p->st.built;
-   o->refused = p->st.refused;
-   o->waits = p->st.waits;
-   o->wait_ns = p->st.wait_ns;
-   o->wait_max_ns = p->st.wait_max_ns;
-   o->hurried = p->st.hurried;
-   o->archive_open_ns = p->archive_open_ns;
-   o->archive_bytes = p->st.archive_bytes;
-   o->saves = p->st.saves;
-   o->build_ns = p->st.build_ns;
+   o->libraries = p->st.libraries; o->library_hits = p->st.library_hits;
+   o->library_refused = p->st.library_refused; o->queued = p->st.queued;
+   o->built = p->st.built; o->refused = p->st.refused;
+   o->waits = p->st.waits; o->wait_ns = p->st.wait_ns;
+   o->wait_max_ns = p->st.wait_max_ns; o->hurried = p->st.hurried;
+   o->archive_open_ns = p->archive_open_ns; o->archive_bytes = p->st.archive_bytes;
+   o->saves = p->st.saves; o->build_ns = p->st.build_ns;
    o->build_max_ns = p->st.build_max_ns;
-   o->archive_hits = p->st.archive_hits;
-   o->archived = p->st.archived;
+   o->archive_hits = p->st.archive_hits; o->archived = p->st.archived;
 }
 
 void
@@ -936,25 +981,12 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
    if (p->dump)
       fclose(p->dump);
    @autoreleasepool {
-      p->reporter = nil;
-      p->dump_dir = nil;
-      p->device = nil;
-      p->compiler = nil;
-      p->archiver = nil;
-      p->serializer = nil;
-      p->archives = nil;
-      p->archive_urls = nil;
-      p->store = nil;
-      p->opened = nil;
-      p->own = nil;
-      p->options = nil;
-      p->url = nil;
-      p->queue = nil;
-      p->urgent = nil;
-      p->slots = nil;
-      p->save_queue = nil;
-      p->inflight = nil;
-      p->libraries = nil;
+      p->reporter = nil; p->dump_dir = nil; p->device = nil;
+      p->compiler = nil; p->archiver = nil; p->serializer = nil;
+      p->archives = nil; p->archive_urls = nil; p->store = nil;
+      p->opened = nil; p->own = nil; p->options = nil; p->url = nil;
+      p->queue = nil; p->urgent = nil; p->slots = nil;
+      p->save_queue = nil; p->inflight = nil; p->libraries = nil;
    }
    free(p->archive_used);
    free(p);
