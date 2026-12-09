@@ -282,11 +282,18 @@ kosm_kernel_open(struct kosm_kernel *k)
    win->luid = luid;
 
    const char *qs = getenv("KOSM_QUEUES");
-   unsigned queues = qs && qs[0] ? (unsigned)atoi(qs) : KOSM_MAX_QUEUES;
+#if defined(_WIN32) && !defined(_WIN64)
+   unsigned def_queues = 2u;
+   unsigned def_values = 65536u;
+#else
+   unsigned def_queues = KOSM_MAX_QUEUES;
+   unsigned def_values = 262144u;
+#endif
+   unsigned queues = qs && qs[0] ? (unsigned)atoi(qs) : def_queues;
    if (queues < 1 || queues > KOSM_MAX_QUEUES)
-      queues = KOSM_MAX_QUEUES;
+      queues = def_queues;
    const char *vs = getenv("KOSM_VALUES");
-   unsigned values = vs && vs[0] ? (unsigned)strtoul(vs, NULL, 0) : 262144u;
+   unsigned values = vs && vs[0] ? (unsigned)strtoul(vs, NULL, 0) : def_values;
    if (values > KOSM_ID_MAX + 1u)
       values = KOSM_ID_MAX + 1u;
 

@@ -52,6 +52,8 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    kk_cmd_pool_free_bo_list(pool, &cmd->uploader.bos);
 
    /* Release all BOs used as descriptor buffers for submissions */
+   cmd->gpu_bo = NULL;
+   cmd->gpu_offset = 0u;
    util_dynarray_foreach(&cmd->large_bos, struct kk_bo *, bo) {
       kk_destroy_bo(dev, *bo);
    }
@@ -762,6 +764,51 @@ kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B, uint32_t alignment_B)
       .buffer = bo->bo->map,
       .offset = 0u,
    };
+}
+
+struct kk_ptr
+kk_pool_alloc_gpu(struct kk_cmd_buffer *cmd, uint32_t size_B,
+                  uint32_t alignment_B)
+{
+#if KK_REMOTE
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   if (mtl_device_has_private_buffers(dev->mtl_handle)) {
+      const uint32_t align_B = alignment_B ? alignment_B : 1u;
+      if (cmd->gpu_bo != NULL) {
+         const uint32_t off = align(cmd->gpu_offset, align_B);
+         if (off <= cmd->gpu_bo->size_B && size_B <= cmd->gpu_bo->size_B - off) {
+            cmd->gpu_offset = off + size_B;
+            return (struct kk_ptr){
+               .gpu = cmd->gpu_bo->gpu + off,
+               .cpu = NULL,
+               .buffer = cmd->gpu_bo->map,
+               .offset = off,
+            };
+         }
+      }
+      const uint32_t chunk_B = 2u << 20;
+      const uint32_t alloc_B = MAX2(chunk_B, size_B);
+      struct kk_bo *buffer = NULL;
+      const VkResult result =
+         kk_alloc_bo_private(dev, &cmd->vk.base, alloc_B, align_B, &buffer);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return (struct kk_ptr){0};
+      }
+      util_dynarray_append(&cmd->large_bos, buffer);
+      if (size_B <= chunk_B) {
+         cmd->gpu_bo = buffer;
+         cmd->gpu_offset = size_B;
+      }
+      return (struct kk_ptr){
+         .gpu = buffer->gpu,
+         .cpu = NULL,
+         .buffer = buffer->map,
+         .offset = 0u,
+      };
+   }
+#endif
+   return kk_pool_alloc(cmd, size_B, alignment_B);
 }
 
 struct kk_ptr

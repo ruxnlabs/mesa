@@ -44,6 +44,7 @@ enum kh_kind {
    KH_SHARED_EVENT,
    KH_HEAP,
    KH_BUFFER,
+   KH_COUNTER_HEAP,
 };
 
 /* One object; immutable once published in the table (atomic pointer), freed
@@ -372,6 +373,8 @@ uint32_t kh_x_function_type(void *library, const char *name);
 #define KH_FN_VERTEX   1u  /* MTLFunctionType */
 #define KH_FN_FRAGMENT 2u
 #define KH_FN_KERNEL   3u
+#define KH_FN_MESH     7u
+#define KH_FN_OBJECT   8u
 void kh_x_depth_store(void *encoder, uint32_t action);
 void kh_x_stencil_store(void *encoder, uint32_t action);
 void *kh_x_listen(void *shared_event, void *ctx_slot_target);
@@ -407,5 +410,20 @@ void kh_x_blend_color(void *encoder, float r, float g, float b, float a);
 void kh_x_dispatch_groups(void *encoder, uint32_t gx, uint32_t gy, uint32_t gz,
                           uint32_t lx, uint32_t ly, uint32_t lz);
 void kh_x_fill_mode(void *encoder, uint32_t mode);
+
+/* Protocol 1.10 Metal helpers */
+void *kh_x_new_counter_heap(void *device, uint32_t count);
+void kh_x_render_timestamp(void *encoder, uint32_t granularity, uint32_t stages,
+                           void *heap, uint32_t index);
+void kh_x_compute_timestamp(void *encoder, uint32_t granularity,
+                            void *heap, uint32_t index);
+void kh_x_cb_timestamp(void *cmdbuf, void *heap, uint32_t index);
+void kh_x_resolve_counters(void *cmdbuf, void *heap, uint32_t start, uint32_t count,
+                           uint64_t dst_addr, uint64_t dst_len,
+                           void *wait_fence, void *update_fence);
+void kh_x_draw_mesh(void *encoder, const uint32_t grid[3],
+                    const uint32_t object_tg[3], const uint32_t mesh_tg[3]);
+void kh_x_draw_mesh_indirect(void *encoder, uint64_t indirect_addr,
+                             const uint32_t object_tg[3], const uint32_t mesh_tg[3]);
 
 #endif /* KOSM_HOST_PRIV_H */

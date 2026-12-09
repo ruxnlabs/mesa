@@ -148,6 +148,7 @@ struct kosm_arena {
    struct kosm_region region;
    struct util_vma_heap vma;
    uint64_t used;
+   uint64_t named_pos;
 };
 
 struct kosm_heap {

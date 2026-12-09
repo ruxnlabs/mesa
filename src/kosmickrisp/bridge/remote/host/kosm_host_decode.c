@@ -1199,10 +1199,11 @@ metallib_fields(const uint8_t *b, uint64_t at, uint64_t end,
          return false;
       name |= !memcmp(b + at, "NAME", 4);
       type |= !memcmp(b + at, "TYPE", 4);
-      /* the function's kind: 0 vertex, 1 fragment, 2 kernel, all that
-       * src/air writes; Metal's validation asserts on a kind it does not
+      /* the function's kind: 0 vertex, 1 fragment, 2 kernel (and 7 mesh, 8
+       * object for 1.10); Metal's validation asserts on a kind it does not
        * know when the function's type is asked for */
-      if (!memcmp(b + at, "TYPE", 4) && (n != 1 || data[0] > 2))
+      if (!memcmp(b + at, "TYPE", 4) &&
+          (n != 1 || (data[0] > 2 && data[0] != 7 && data[0] != 8)))
          return false;
       if (mdsz && !memcmp(b + at, "MDSZ", 4) && n == 8)
          *mdsz = data;
@@ -1370,6 +1371,24 @@ create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words)
 }
 
 static uint32_t
+pipeline_color_check(const uint16_t color_format[KOSM_MAX_COLOR],
+                     const struct kosm_blend blend[KOSM_MAX_COLOR],
+                     uint32_t write_mask_allowed)
+{
+   for (uint32_t i = 0; i < KOSM_MAX_COLOR; i++) {
+      const struct kosm_blend *b = &blend[i];
+      if (color_format[i] && !kh_format(color_format[i]))
+         return KOSM_ERR_RANGE;
+      if ((!write_mask_allowed && b->pad) || (write_mask_allowed && b->pad > 0xf) ||
+          b->enabled > 1 || b->src_rgb > 18 || b->dst_rgb > 18 ||
+          b->src_alpha > 18 || b->dst_alpha > 18 || b->op_rgb > 4 ||
+          b->op_alpha > 4)
+         return (!write_mask_allowed && b->pad) ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+   }
+   return KOSM_ERR_NONE;
+}
+
+static uint32_t
 create_render_pipeline(struct kh_ctx *c,
                        const struct kosm_create_render_pipeline *p,
                        uint32_t arg)
@@ -1395,18 +1414,11 @@ create_render_pipeline(struct kh_ctx *c,
        (p->depth_format && !kh_format(p->depth_format)) ||
        (p->stencil_format && !kh_format(p->stencil_format)))
       return KOSM_ERR_RANGE;
-   for (uint32_t i = 0; i < KOSM_MAX_COLOR; i++) {
-      const struct kosm_blend *b = &p->blend[i];
-      if (p->color_format[i] && !kh_format(p->color_format[i]))
-         return KOSM_ERR_RANGE;
-      if ((arg == 0 && b->pad) || (arg == 1 && b->pad > 0xf) ||
-          b->enabled > 1 || b->src_rgb > 18 || b->dst_rgb > 18 ||
-          b->src_alpha > 18 || b->dst_alpha > 18 || b->op_rgb > 4 ||
-          b->op_alpha > 4)
-         return (!arg && b->pad) ? KOSM_ERR_OP : KOSM_ERR_RANGE;
-   }
+   uint32_t err = pipeline_color_check(p->color_format, p->blend, arg == 1);
+   if (err)
+      return err;
    struct kh_obj *o;
-   uint32_t err = new_obj(c, p->id, KH_RENDER_PIPELINE, &o);
+   err = new_obj(c, p->id, KH_RENDER_PIPELINE, &o);
    if (err)
       return err;
    struct kosm_create_render_pipeline rec = *p;
@@ -1415,6 +1427,44 @@ create_render_pipeline(struct kh_ctx *c,
    o->samples = p->raster_samples ? p->raster_samples : 1;
    o->pl = kosm_host_pipeline_render(c->host->pipelines, &rec, vs->mtl,
                                     fs ? fs->mtl : NULL);
+   return publish(c, o);
+}
+
+static uint32_t
+create_mesh_pipeline(struct kh_ctx *c,
+                     const struct kosm_create_mesh_pipeline *p,
+                     uint32_t arg)
+{
+   if ((arg & ~0xfu) || !zero(p->pad, sizeof(p->pad)))
+      return KOSM_ERR_OP;
+   struct kh_obj *of = p->object_fn ? kh_obj_get(c, p->object_fn, KH_FUNCTION) : NULL;
+   struct kh_obj *mf = p->mesh_fn ? kh_obj_get(c, p->mesh_fn, KH_FUNCTION) : NULL;
+   struct kh_obj *ff = p->fragment_fn ? kh_obj_get(c, p->fragment_fn, KH_FUNCTION) : NULL;
+   if ((p->object_fn && !of) || !mf || (p->fragment_fn && !ff))
+      return KOSM_ERR_ID;
+   if ((of && of->fn_type && of->fn_type != KH_FN_OBJECT) ||
+       (mf->fn_type && mf->fn_type != KH_FN_MESH) ||
+       (ff && ff->fn_type && ff->fn_type != KH_FN_FRAGMENT)) {
+      kh_why(c, "mesh pipeline fn types object %u mesh %u frag %u (8, 7, 2 wanted)",
+             of ? of->fn_type : 0, mf->fn_type, ff ? ff->fn_type : 0);
+      return KOSM_ERR_ID;
+   }
+   if ((p->raster_samples && !samples_ok(p->raster_samples)) ||
+       p->rasterization > 1 || p->max_amplification > 8 ||
+       p->payload_bytes > 16384u)
+      return KOSM_ERR_RANGE;
+   uint32_t err = pipeline_color_check(p->color_format, p->blend, (arg & 1u) != 0);
+   if (err)
+      return err;
+   struct kh_obj *o;
+   err = new_obj(c, p->id, KH_RENDER_PIPELINE, &o);
+   if (err)
+      return err;
+   struct kosm_create_mesh_pipeline rec = *p;
+   o->samples = p->raster_samples ? p->raster_samples : 1;
+   o->pl = kosm_host_pipeline_mesh(c->host->pipelines, &rec,
+                                   of ? of->mtl : NULL, mf->mtl,
+                                   ff ? ff->mtl : NULL);
    return publish(c, o);
 }
 
@@ -1714,6 +1764,27 @@ create_sync(struct kh_ctx *c, const struct kosm_create_sync *s, uint32_t arg)
 }
 
 static uint32_t
+create_counter_heap(struct kh_ctx *c, const struct kosm_create_counter_heap *p,
+                    uint32_t arg)
+{
+   if (arg || p->pad)
+      return KOSM_ERR_OP;
+   if (p->count == 0 || p->count > 65536u)
+      return KOSM_ERR_RANGE;
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, p->id, KH_COUNTER_HEAP, &o);
+   if (err)
+      return err;
+   o->mtl = kh_x_new_counter_heap(c->host->device, p->count);
+   if (!o->mtl) {
+      kh_obj_release(o);
+      return KOSM_ERR_NO_MEMORY;
+   }
+   o->width = p->count;
+   return publish(c, o);
+}
+
+static uint32_t
 destroy(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg)
 {
    if (arg == 0 || arg > 250 || words != 1 + arg)
@@ -1938,6 +2009,12 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
    case KOSM_OP_CREATE_RENDER_PIPELINE:
       FIXED(struct kosm_create_render_pipeline);
       return create_render_pipeline(c, (const void *)rec, arg);
+   case KOSM_OP_CREATE_MESH_PIPELINE:
+      FIXED(struct kosm_create_mesh_pipeline);
+      return create_mesh_pipeline(c, (const void *)rec, arg);
+   case KOSM_OP_CREATE_COUNTER_HEAP:
+      FIXED(struct kosm_create_counter_heap);
+      return create_counter_heap(c, (const void *)rec, arg);
    case KOSM_OP_CREATE_COMPUTE_PIPELINE:
       FIXED(struct kosm_create_compute_pipeline);
       if (arg)
@@ -1981,7 +2058,7 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
  * Streams (encode threads)
  * ------------------------------------------------------------------------ */
 
-#define MAX_TABLES 4u
+#define MAX_TABLES 8u
 
 struct kh_stream {
    struct kh_ctx *c;
@@ -2124,7 +2201,8 @@ held_flush(struct kh_stream *s)
  *
  * On unless GUESTHOUSE_KOSM_BARRIER_STAGES=0; switch file
  * GUESTHOUSE_KOSM_BARRIER_STAGES_FILE or kosm/barrier-stages (0 or 1). */
-#define KH_STAGES_RENDER  ((uint32_t)(MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT))
+#define KH_STAGES_RENDER  ((uint32_t)(MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT |   \
+                                      MTL_STAGE_OBJECTS | MTL_STAGE_MESH))
 #define KH_STAGES_COMPUTE ((uint32_t)(MTL_STAGE_DISPATCH | MTL_STAGE_BLIT))
 /* every stage of a render and of a compute encoder, as Metal's validation
  * names them for an encoder barrier */
@@ -3332,6 +3410,108 @@ stream_record(struct kh_stream *s, bool *end)
       if (arg > 1)
          return KOSM_ERR_RANGE;
       kh_x_fill_mode(s->enc, arg);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_DRAW_MESH: { /* 1.10 */
+      WANT(KOSM_WORDS(struct kosm_s_draw_mesh));
+      RENDER();
+      if (arg)
+         return KOSM_ERR_OP;
+      const struct kosm_s_draw_mesh *d = (const void *)rec;
+      uint64_t otg = (uint64_t)d->object_tg[0] * d->object_tg[1] * d->object_tg[2];
+      uint64_t mtg = (uint64_t)d->mesh_tg[0] * d->mesh_tg[1] * d->mesh_tg[2];
+      if (otg > 1024 || !mtg || mtg > 1024)
+         return KOSM_ERR_RANGE;
+      if (draw_ready(s))
+         kh_x_draw_mesh(s->enc, d->grid, d->object_tg, d->mesh_tg);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_DRAW_MESH_INDIRECT: { /* 1.10 */
+      WANT(KOSM_WORDS(struct kosm_s_draw_mesh_indirect));
+      RENDER();
+      if (arg)
+         return KOSM_ERR_OP;
+      const struct kosm_s_draw_mesh_indirect *d = (const void *)rec;
+      uint64_t otg = (uint64_t)d->object_tg[0] * d->object_tg[1] * d->object_tg[2];
+      uint64_t mtg = (uint64_t)d->mesh_tg[0] * d->mesh_tg[1] * d->mesh_tg[2];
+      if (otg > 1024 || !mtg || mtg > 1024)
+         return KOSM_ERR_RANGE;
+      uint64_t ind = kosm_u64_get(d->indirect);
+      uint32_t err = addr_check(s, ind, 12);
+      if (err)
+         return err;
+      if (draw_ready(s))
+         kh_x_draw_mesh_indirect(s->enc, ind, d->object_tg, d->mesh_tg);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_RENDER_TIMESTAMP: { /* 1.10 */
+      WANT(KOSM_WORDS(struct kosm_s_timestamp));
+      RENDER();
+      if (arg & ~0x11fu)
+         return KOSM_ERR_OP;
+      uint32_t stages = arg & 0x1fu;
+      if (!stages)
+         return KOSM_ERR_RANGE;
+      const struct kosm_s_timestamp *ts = (const void *)rec;
+      struct kh_obj *ch = kh_obj_get(c, ts->heap, KH_COUNTER_HEAP);
+      if (!ch || !ch->mtl)
+         return KOSM_ERR_ID;
+      if (ts->index >= ch->width)
+         return KOSM_ERR_RANGE;
+      kh_x_render_timestamp(s->enc, (arg >> 8) & 1u, stages, ch->mtl, ts->index);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_COMPUTE_TIMESTAMP: { /* 1.10 */
+      WANT(KOSM_WORDS(struct kosm_s_timestamp));
+      COMPUTE();
+      if (arg & ~0x100u)
+         return KOSM_ERR_OP;
+      const struct kosm_s_timestamp *ts = (const void *)rec;
+      struct kh_obj *ch = kh_obj_get(c, ts->heap, KH_COUNTER_HEAP);
+      if (!ch || !ch->mtl)
+         return KOSM_ERR_ID;
+      if (ts->index >= ch->width)
+         return KOSM_ERR_RANGE;
+      kh_x_compute_timestamp(s->enc, (arg >> 8) & 1u, ch->mtl, ts->index);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_CB_TIMESTAMP: { /* 1.10 */
+      WANT(KOSM_WORDS(struct kosm_s_timestamp));
+      if (arg || s->enc)
+         return s->enc ? KOSM_ERR_STREAM : KOSM_ERR_OP;
+      const struct kosm_s_timestamp *ts = (const void *)rec;
+      struct kh_obj *ch = kh_obj_get(c, ts->heap, KH_COUNTER_HEAP);
+      if (!ch || !ch->mtl)
+         return KOSM_ERR_ID;
+      if (ts->index >= ch->width)
+         return KOSM_ERR_RANGE;
+      kh_x_cb_timestamp(s->cmd, ch->mtl, ts->index);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_RESOLVE_COUNTERS: { /* 1.10 */
+      WANT(KOSM_WORDS(struct kosm_s_resolve_counters));
+      if (arg || s->enc)
+         return s->enc ? KOSM_ERR_STREAM : KOSM_ERR_OP;
+      const struct kosm_s_resolve_counters *rc = (const void *)rec;
+      struct kh_obj *ch = kh_obj_get(c, rc->heap, KH_COUNTER_HEAP);
+      if (!ch || !ch->mtl)
+         return KOSM_ERR_ID;
+      if (!rc->count || rc->start >= ch->width || rc->count > ch->width - rc->start)
+         return KOSM_ERR_RANGE;
+      uint64_t dst_addr = kosm_u64_get(rc->dst_address);
+      uint64_t dst_len = kosm_u64_get(rc->dst_length);
+      uint64_t need = (uint64_t)rc->count * sizeof(uint64_t);
+      if ((dst_addr & 7u) || dst_len < need)
+         return KOSM_ERR_RANGE;
+      uint32_t err = addr_check(s, dst_addr, need);
+      if (err)
+         return err;
+      struct kh_obj *wf = rc->wait_fence ? kh_obj_get(c, rc->wait_fence, KH_FENCE) : NULL;
+      struct kh_obj *uf = rc->update_fence ? kh_obj_get(c, rc->update_fence, KH_FENCE) : NULL;
+      if ((rc->wait_fence && (!wf || !wf->mtl)) || (rc->update_fence && (!uf || !uf->mtl)))
+         return KOSM_ERR_ID;
+      kh_x_resolve_counters(s->cmd, ch->mtl, rc->start, rc->count, dst_addr, need,
+                            wf ? wf->mtl : NULL, uf ? uf->mtl : NULL);
       return KOSM_ERR_NONE;
    }
    default:

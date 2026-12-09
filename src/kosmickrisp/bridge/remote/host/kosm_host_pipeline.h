@@ -74,6 +74,13 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p,
                          mtl_function_descriptor *fragment);
 
 struct kosm_host_pipeline *
+kosm_host_pipeline_mesh(struct kosm_host_pipelines *p,
+                       const struct kosm_create_mesh_pipeline *rec,
+                       mtl_function_descriptor *object_fn,
+                       mtl_function_descriptor *mesh_fn,
+                       mtl_function_descriptor *fragment_fn);
+
+struct kosm_host_pipeline *
 kosm_host_pipeline_compute(struct kosm_host_pipelines *p,
                           const struct kosm_create_compute_pipeline *rec,
                           mtl_function_descriptor *function);
