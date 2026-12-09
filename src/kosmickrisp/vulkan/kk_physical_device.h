@@ -12,6 +12,7 @@
 
 #include "kosmickrisp/bridge/mtl_types.h"
 
+#include "util/simple_mtx.h"
 #include "vk_physical_device.h"
 #include "vk_sync.h"
 #include "vk_sync_binary.h"
@@ -68,6 +69,10 @@ struct kk_env_settings {
 struct kk_physical_device {
    struct vk_physical_device vk;
    mtl_device *mtl_dev_handle;
+#if KK_REMOTE
+   /* Protects the handle and its reference during context replacement. */
+   simple_mtx_t mtl_lock;
+#endif
    struct kk_device_info info;
    struct kk_env_settings settings;
 
@@ -106,6 +111,23 @@ struct kk_physical_device {
    struct kk_queue_family queue_families[3];
    uint8_t queue_family_count;
 };
+
+static inline mtl_device *
+kk_lock_mtl_device(struct kk_physical_device *pdev)
+{
+#if KK_REMOTE
+   simple_mtx_lock(&pdev->mtl_lock);
+#endif
+   return pdev->mtl_dev_handle;
+}
+
+static inline void
+kk_unlock_mtl_device(struct kk_physical_device *pdev)
+{
+#if KK_REMOTE
+   simple_mtx_unlock(&pdev->mtl_lock);
+#endif
+}
 
 static inline uint32_t
 kk_min_cbuf_alignment()

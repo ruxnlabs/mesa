@@ -50,6 +50,15 @@ struct kk_image_view {
    } planes[3];
 };
 
+static inline bool
+kk_image_view_is_2d_slice(const struct kk_image_view *view)
+{
+   return KK_SHADER_2D_VIEW_OF_3D &&
+          (view->vk.image->create_flags & VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) &&
+          view->vk.image->image_type == VK_IMAGE_TYPE_3D &&
+          view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D;
+}
+
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_image_view, vk.base, VkImageView,
                                VK_OBJECT_TYPE_IMAGE_VIEW)
 

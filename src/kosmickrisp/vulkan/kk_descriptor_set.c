@@ -555,6 +555,11 @@ get_storage_image_view_desc(
    if (info && info->imageView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(kk_image_view, view, info->imageView);
 
+#if KK_SHADER_2D_VIEW_OF_3D
+      if (kk_image_view_is_2d_slice(view))
+         desc.slice_plus_one = view->vk.storage.z_slice_offset + 1;
+#endif
+
       /* Storage images are always single plane */
       assert(view->plane_count == 1);
       uint8_t plane = 0;

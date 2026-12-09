@@ -198,7 +198,7 @@ bool nir_to_air(nir_shader *nir, const struct air_options *options,
                 size_t *size, char **text, char **error);
 
 /* A Metal library file with this one function in it. Returns malloc'ed
- * bytes. */
+ * bytes, or NULL with *size zero for an unsupported stage. */
 void *air_metallib(const struct air_options *options,
                    const struct air_shader_info *info, const void *bitcode,
                    size_t bitcode_size, size_t *size);

@@ -4385,8 +4385,7 @@ vtn_handle_atomics(struct vtn_builder *b, SpvOp opcode,
          access |= ACCESS_COHERENT;
       if (op == nir_intrinsic_load_deref || op == nir_intrinsic_store_deref)
          access |= ACCESS_ATOMIC;
-      if (ptr->access & ACCESS_NON_UNIFORM)
-         access |= ACCESS_NON_UNIFORM;
+      access |= ptr->access & (ACCESS_NON_UNIFORM | ACCESS_VOLATILE);
 
       nir_intrinsic_set_access(atomic, access);
 

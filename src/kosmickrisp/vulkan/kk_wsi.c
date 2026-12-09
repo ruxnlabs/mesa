@@ -161,9 +161,10 @@ static bool
 kk_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
 {
    VK_FROM_HANDLE(kk_physical_device, pdev, physicalDevice);
-   int ours = mtl_device_get_drm_fd(pdev->mtl_dev_handle);
-
-   return ours >= 0 && wsi_common_drm_devices_equal(fd, ours);
+   int ours = mtl_device_get_drm_fd(kk_lock_mtl_device(pdev));
+   bool equal = ours >= 0 && wsi_common_drm_devices_equal(fd, ours);
+   kk_unlock_mtl_device(pdev);
+   return equal;
 }
 #endif
 

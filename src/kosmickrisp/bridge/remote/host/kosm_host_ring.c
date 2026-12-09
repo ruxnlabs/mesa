@@ -288,9 +288,6 @@ update_consumed(struct kh_ctx *c)
    return false;
 }
 
-void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
-                    uint32_t flags, uint32_t error, double start, double end);
-
 void
 kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                uint32_t flags, uint32_t error, double start, double end)
