@@ -131,6 +131,9 @@ struct kk_device {
 #endif
 
    bool gpu_capture_active;
+
+   /* Kosmodrom writes this once, with kk_device_fault_lock held. */
+   VkDeviceFaultVendorInfoEXT fault;
 };
 
 VK_DEFINE_HANDLE_CASTS(kk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -142,6 +145,15 @@ kk_device_physical(const struct kk_device *dev)
 }
 
 VkResult kk_device_init_meta(struct kk_device *dev);
+#if KK_REMOTE
+VkResult _kk_device_set_lost(struct kk_device *dev, const char *file, int line,
+                             const char *fmt, ...) PRINTFLIKE(4, 5);
+#define kk_device_set_lost(dev, ...) \
+   _kk_device_set_lost(dev, __FILE__, __LINE__, __VA_ARGS__)
+#else
+#define kk_device_set_lost(dev, ...) vk_device_set_lost(&(dev)->vk, __VA_ARGS__)
+#endif
+
 void kk_device_finish_meta(struct kk_device *dev);
 VkResult kk_device_init_lib(struct kk_device *dev);
 mtl_compute_pipeline_state *kk_device_lib_pipeline(struct kk_device *dev,

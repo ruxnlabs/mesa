@@ -16,7 +16,7 @@
 /* TODO_KOSMICKRISP Remove */
 struct kk_image_layout;
 
-/* Device creation */
+/* Kosmodrom sets errno on failure (ENODEV while the helper is restarting). */
 mtl_device *mtl_device_create(void);
 /* Whether the device can never work again (Kosmodrom: its context was lost,
  * or the Mac's helper that served it died); a new mtl_device_create may. */
@@ -44,6 +44,19 @@ bool mtl_device_supports_bc_texture_compression(mtl_device *dev);
 bool mtl_device_supports_32_bit_float_filtering(mtl_device *dev);
 /* The adapter's LUID on Windows; false elsewhere. */
 bool mtl_device_get_luid(mtl_device *dev, uint8_t luid[8]);
+
+/* Fault metadata from the Kosmodrom context and device pages. */
+struct mtl_device_fault {
+   uint32_t context;
+   uint32_t state;
+   uint32_t helper_state;
+   uint32_t error;
+   uint64_t error_pos;
+   uint32_t error_op;
+   uint32_t error_detail;
+};
+bool mtl_device_get_fault(mtl_device *dev, struct mtl_device_fault *fault);
+
 /* Live surface tokens created by the calling process on Windows; -ENOSYS elsewhere. */
 int mtl_device_query_my_surfaces(mtl_device *dev, void *entries,
                                  uint32_t max_entries, uint32_t *total_out);

@@ -204,8 +204,18 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
              view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
             view_layout.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 
+         struct kk_view_layout storage_layout = view_layout;
+         if (kk_image_view_is_2d_slice(view)) {
+            /* A native 3D view selects the mip and format and aliases the parent.
+             * Storage image instructions supply the depth coordinate. Keep the
+             * original layer range for render attachments. */
+            storage_layout.view_type = VK_IMAGE_VIEW_TYPE_3D;
+            storage_layout.base_array_layer = 0;
+            storage_layout.array_len = 1;
+         }
+
          view->planes[view_plane].mtl_handle_storage =
-            mtl_new_texture_view_with(mtl_handle, &view_layout, true);
+            mtl_new_texture_view_with(mtl_handle, &storage_layout, true);
 #if !KK_PVG
          view->planes[view_plane].storage_gpu_resource_id =
             mtl_texture_get_gpu_resource_id(

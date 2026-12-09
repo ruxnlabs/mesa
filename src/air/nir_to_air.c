@@ -1899,17 +1899,21 @@ load_value(struct air_ctx *ctx, nir_def *def, struct air_value *pointer,
  * a guard written and read plainly between two such fences can be seen
  * set while the payload it guards is not yet (memory_model's
  * message_passing, a fence at workgroup scope). Only words of 32 bits in
- * the device's or the thread group's memory; the rest stays plain.
+ * the device's or the thread group's memory. Metal has no public 64-bit
+ * atomic load or store.
  */
 static bool
 is_atomic_word(nir_intrinsic_instr *intr, nir_def *value,
                struct air_value *pointer)
 {
    unsigned space = pointer->type->n;
-   return (space == AIR_AS_DEVICE || space == AIR_AS_THREADGROUP) &&
-          nir_intrinsic_has_access(intr) &&
-          (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
-          value->bit_size == 32 && value->num_components == 1;
+   if (!nir_intrinsic_has_access(intr) ||
+       !(nir_intrinsic_access(intr) & ACCESS_ATOMIC) ||
+       value->num_components != 1)
+      return false;
+   return value->bit_size == 64 ||
+          (value->bit_size == 32 &&
+           (space == AIR_AS_DEVICE || space == AIR_AS_THREADGROUP));
 }
 
 static struct air_value *
@@ -1943,6 +1947,10 @@ load_access(struct air_ctx *ctx, nir_intrinsic_instr *intr,
 {
    if (!is_atomic_word(intr, &intr->def, pointer))
       return load_value(ctx, &intr->def, pointer, nir_intrinsic_align(intr));
+   if (intr->def.bit_size == 64) {
+      fail(ctx, "a 64-bit atomic load");
+      return NULL;
+   }
    struct air_value *value = atomic_word(ctx, pointer, NULL);
    return def_is_float(&intr->def) ? to_float(ctx, value) : value;
 }
@@ -2352,6 +2360,16 @@ emit_barrier(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       air_call(ctx, name, air_type_void(ctx->m), args, 3);
 }
 
+/* The ulong modify functions do not expose the previous value. */
+static bool
+is_u64_atomic_modify(nir_intrinsic_instr *intr)
+{
+   nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   return intr->def.bit_size == 64 && intr->def.num_components == 1 &&
+          (op == nir_atomic_op_umin || op == nir_atomic_op_umax) &&
+          nir_def_is_unused(&intr->def);
+}
+
 static void
 emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 {
@@ -2378,7 +2396,10 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       fail(ctx, "the atomic operation %u", op);
       return;
    }
-   if (intr->def.bit_size != 32 || intr->def.num_components != 1) {
+   bool wide = is_u64_atomic_modify(intr) &&
+               (intr->intrinsic == nir_intrinsic_ssbo_atomic ||
+                intr->intrinsic == nir_intrinsic_global_atomic);
+   if (!wide && (intr->def.bit_size != 32 || intr->def.num_components != 1)) {
       fail(ctx, "an atomic operation on %u bits", intr->def.bit_size);
       return;
    }
@@ -2408,16 +2429,16 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       data = 1;
       break;
    }
-   /* As the public compiler types them: pointers to the i32, or to the
-    * float for a float's add. */
+   /* Each AIR atomic takes a pointer to its operand type. */
    bool real = op == nir_atomic_op_fadd;
-   struct air_type *word = real ? ctx->f32 : ctx->i32;
+   struct air_type *word = wide ? ctx->i64 : real ? ctx->f32 : ctx->i32;
    pointer = air_build_cast(
       &ctx->b, AIR_OP_BITCAST, pointer,
       air_type_typed_pointer(ctx->m, word, pointer->type->n));
    char name[64];
    snprintf(name, sizeof(name), "air.atomic.%s.%s.%s",
-            local ? "local" : "global", op_name, real ? "f32" : "i32");
+            local ? "local" : "global", op_name,
+            wide ? "i64" : real ? "f32" : "i32");
    if (real) {
       struct air_value *args[] = {
          pointer, to_float(ctx, get_src(ctx, intr->src[data])),
@@ -2445,11 +2466,15 @@ emit_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       ctx->defs[intr->def.index] = air_call(ctx, name, ctx->i32, args, 8);
       return;
    }
+   bool is_volatile = wide && (nir_intrinsic_access(intr) & ACCESS_VOLATILE);
    struct air_value *args[] = {
       pointer, to_int(ctx, get_src(ctx, intr->src[data])), const_i32(ctx, 0),
-      const_i32(ctx, local ? 1 : 2), const_i32(ctx, 0),  const_bool(ctx, false),
+      const_i32(ctx, local ? 1 : 2), const_i32(ctx, 0), const_bool(ctx, is_volatile),
    };
-   ctx->defs[intr->def.index] = air_call(ctx, name, ctx->i32, args, 6);
+   if (wide)
+      air_call(ctx, name, air_type_void(ctx->m), args, 6);
+   else
+      ctx->defs[intr->def.index] = air_call(ctx, name, ctx->i32, args, 6);
 }
 
 static void
@@ -2473,6 +2498,10 @@ emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    }
    struct air_value *value = get_src(ctx, intr->src[0]);
    if (is_atomic_word(intr, intr->src[0].ssa, pointer)) {
+      if (intr->src[0].ssa->bit_size == 64) {
+         fail(ctx, "a 64-bit atomic store");
+         return;
+      }
       atomic_word(ctx, pointer, value);
       return;
    }
@@ -3494,6 +3523,30 @@ image_ref(struct air_ctx *ctx, nir_intrinsic_instr *intr, struct image_ref *ref)
    return true;
 }
 
+/* NIR packs the cube face and array layer into a single coordinate. */
+static void
+push_image_coords(struct air_ctx *ctx, struct call_args *args,
+                  const struct image_ref *ref, struct air_value *coord)
+{
+   static const uint8_t first[] = {0, 1, 2};
+   push(args, swizzle(ctx, coord, first, ref->coords));
+   if (ref->cube) {
+      /* NIR's third coordinate is the face, or six times the layer and
+       * the face. */
+      uint8_t third = 2;
+      struct air_value *face = swizzle(ctx, coord, &third, 1);
+      if (ref->array) {
+         push(args, build_binop(ctx, AIR_OP_UREM, face, const_i32(ctx, 6)));
+         push(args, build_binop(ctx, AIR_OP_UDIV, face, const_i32(ctx, 6)));
+      } else {
+         push(args, face);
+      }
+   } else if (ref->array) {
+      uint8_t last = ref->coords;
+      push(args, swizzle(ctx, coord, &last, 1));
+   }
+}
+
 static void
 emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
                   const struct image_ref *ref)
@@ -3517,7 +3570,10 @@ emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
    }
    bool known_dim = !strcmp(ref->dim, "2d") || !strcmp(ref->dim, "2d_array") ||
                     !strcmp(ref->dim, "3d") || ref->buffer;
-   if (!op_name || !known_dim || intr->def.bit_size != 32) {
+   bool wide = is_u64_atomic_modify(intr) &&
+               nir_intrinsic_format(intr) == PIPE_FORMAT_R64_UINT &&
+               ref->access == 3 && !(nir_intrinsic_access(intr) & ACCESS_VOLATILE);
+   if (!op_name || (!wide && (!known_dim || intr->def.bit_size != 32))) {
       fail(ctx, "an atomic operation %u on a storage image of kind %s", op,
            ref->dim);
       return;
@@ -3528,23 +3584,22 @@ emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
                     ((op != nir_atomic_op_umin && op != nir_atomic_op_umax) &&
                      ref->is_signed);
 
-   static const uint8_t first[] = {0, 1, 2};
    struct air_value *coord = to_int(ctx, get_src(ctx, intr->src[1]));
-   unsigned place = ref->array ? 2 : ref->coords;
    struct call_args args = {0};
    push(&args, ref->texture);
-   push(&args, swizzle(ctx, coord, first, place));
-   if (ref->array) {
-      uint8_t last = 2;
-      push(&args, swizzle(ctx, coord, &last, 1));
-   }
-   if (!ref->buffer)
-      push(&args, air_const_null(air_type_vector(ctx->m, ctx->i32, place)));
+   push_image_coords(ctx, &args, ref, coord);
+   if (!ref->cube && ref->coords > 1)
+      push(&args, air_const_null(air_type_vector(ctx->m, ctx->i32, ref->coords)));
 
-   struct air_type *v4i32 = air_type_vector(ctx->m, ctx->i32, 4);
    char name[112];
-   snprintf(name, sizeof(name), "air.atomic_%s_explicit_texture_%s.%c.v4i32",
-            op_name, ref->dim, is_signed ? 's' : 'u');
+   if (wide) {
+      snprintf(name, sizeof(name), "air.atomic_%s_explicit_texture_%s.u.v4i64",
+               op == nir_atomic_op_umin ? "min" : "max", ref->dim);
+   } else {
+      snprintf(name, sizeof(name), "air.atomic_%s_explicit_texture_%s.%c.v4i32",
+               op_name, ref->dim, is_signed ? 's' : 'u');
+   }
+   struct air_type *v4i32 = air_type_vector(ctx->m, ctx->i32, 4);
    if (op == nir_atomic_op_cmpxchg) {
       if (!ctx->expected4)
          ctx->expected4 = entry_alloca(ctx, v4i32, 16);
@@ -3567,6 +3622,10 @@ emit_image_atomic(struct air_ctx *ctx, nir_intrinsic_instr *intr,
    push(&args, splat(ctx, to_int(ctx, get_src(ctx, intr->src[3])), 4));
    push(&args, const_i32(ctx, 0));
    push(&args, const_i32(ctx, ref->access));
+   if (wide) {
+      air_call(ctx, name, air_type_void(ctx->m), args.values, args.count);
+      return;
+   }
    struct air_value *old =
       air_call(ctx, name, v4i32, args.values, args.count);
    ctx->defs[intr->def.index] = build_extract_element(ctx, old, 0);
@@ -3635,6 +3694,10 @@ emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    struct air_value *coord = to_int(ctx, get_src(ctx, intr->src[1]));
    bool store = intr->intrinsic == nir_intrinsic_image_store ||
                 intr->intrinsic == nir_intrinsic_bindless_image_store;
+   if ((store ? intr->src[3].ssa->bit_size : intr->def.bit_size) == 64) {
+      fail(ctx, "a 64-bit storage image %s", store ? "store" : "load");
+      return;
+   }
    nir_alu_type base = nir_alu_type_get_base_type(
       store ? nir_intrinsic_src_type(intr) : nir_intrinsic_dest_type(intr));
    const char *returns_name = base == nir_type_int    ? "s.v4i32"
@@ -3647,22 +3710,7 @@ emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    push(&args, texture);
    if (!store)
       push(&args, read_sampler(ctx));
-   push(&args, swizzle(ctx, coord, first, coords));
-   if (cube) {
-      /* NIR's third coordinate is the face, or six times the layer and
-       * the face. */
-      uint8_t third = 2;
-      struct air_value *face = swizzle(ctx, coord, &third, 1);
-      if (array) {
-         push(&args, build_binop(ctx, AIR_OP_UREM, face, const_i32(ctx, 6)));
-         push(&args, build_binop(ctx, AIR_OP_UDIV, face, const_i32(ctx, 6)));
-      } else {
-         push(&args, face);
-      }
-   } else if (array) {
-      uint8_t last = coords;
-      push(&args, swizzle(ctx, coord, &last, 1));
-   }
+   push_image_coords(ctx, &args, &ref, coord);
 
    if (store) {
       struct air_value *value = get_src(ctx, intr->src[3]);

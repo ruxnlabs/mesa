@@ -569,7 +569,7 @@ kk_query_wait_for_available(struct kk_device *dev, struct kk_query_pool *pool,
          os_time_sleep(100);
    }
 
-   return vk_device_set_lost(&dev->vk, "query timeout");
+   return kk_device_set_lost(dev, "query timeout");
 }
 
 static void

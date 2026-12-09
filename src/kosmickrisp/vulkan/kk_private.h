@@ -10,10 +10,17 @@
 
 #include "kosmickrisp/bridge/mtl_types.h"
 
+#include "util/detect_os.h"
 #include "vk_log.h"
 #include "vk_util.h"
 
 #include <assert.h>
+
+#if KK_REMOTE && DETECT_OS_LINUX
+#define KK_SHADER_2D_VIEW_OF_3D 1
+#else
+#define KK_SHADER_2D_VIEW_OF_3D 0
+#endif
 
 #define KK_MAX_SETS                      32
 #define KK_MAX_PUSH_SIZE                 256
@@ -51,8 +58,6 @@
    (KK_MAX_OCCLUSION_QUERIES / KK_OCCLUSION_PAGE_QUERIES)
 #define KK_MIN_SAMPLE_LOCATION         (0.0f)
 #define KK_MAX_SAMPLE_LOCATION         (0.9375f)
-
-#define KK_SPARSE_ADDR_SPACE_SIZE (1ull << 39)
 
 /* Max size of a bound cbuf */
 #define KK_MAX_CBUF_SIZE (1u << 16)

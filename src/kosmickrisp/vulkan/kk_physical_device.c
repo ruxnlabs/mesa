@@ -115,6 +115,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .KHR_imageless_framebuffer = true,
       .KHR_sampler_mirror_clamp_to_edge = true,
       .KHR_separate_depth_stencil_layouts = true,
+      /* Metal exposes only unsigned 64-bit min/max with no old value. */
       .KHR_shader_atomic_int64 = false,
       .KHR_shader_float_controls = true,
       .KHR_shader_float16_int8 = true,
@@ -230,6 +231,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_debug_marker = true,
       .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
+      .EXT_device_fault = KK_REMOTE,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_metal = true,
       /* Neither bridge of the guest can make a buffer over a program's own
@@ -237,9 +239,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
        * VK_ERROR_INVALID_EXTERNAL_HANDLE. */
       .EXT_external_memory_host = !KK_PVG,
       .EXT_hdr_metadata = true,
-      /* A 2D view of a 3D image is a second texture on its memory, which the
-       * pvg bridge cannot alias (kk_image.c). */
-      .EXT_image_2d_view_of_3d = !KK_PVG,
+      .EXT_image_2d_view_of_3d = !KK_PVG || KK_SHADER_2D_VIEW_OF_3D,
       .EXT_image_view_min_lod = pdev->info.gpu_apple_family >= 11 ||
                                 KK_EXPERIMENTAL(IMAGE_VIEW_MIN_LOD),
       .EXT_load_store_op_none = true,
@@ -523,6 +523,9 @@ kk_get_device_features(
       /* VK_EXT_depth_clip_enable */
       .depthClipEnable = true,
 
+      /* VK_EXT_device_fault */
+      .deviceFaultEXT = supported_extensions->EXT_device_fault,
+
       /* VK_EXT_extended_dynamic_state3 */
       .extendedDynamicState3DepthClampEnable = true,
       .extendedDynamicState3DepthClipEnable = true,
@@ -534,8 +537,8 @@ kk_get_device_features(
       .extendedDynamicState3TessellationDomainOrigin = true,
 
       /* EXT_image_2d_view_of_3d */
-      .image2DViewOf3D = true,
-      .sampler2DViewOf3D = true,
+      .image2DViewOf3D = supported_extensions->EXT_image_2d_view_of_3d,
+      .sampler2DViewOf3D = !KK_PVG,
 
       /* VK_EXT_image_view_min_lod */
       .minLod = supported_extensions->EXT_image_view_min_lod,
@@ -636,7 +639,7 @@ kk_get_device_properties(
       .maxMemoryAllocationCount = 4096,
       .maxSamplerAllocationCount = max_samplers,
       .bufferImageGranularity = 16,
-      .sparseAddressSpaceSize = KK_SPARSE_ADDR_SPACE_SIZE,
+      .sparseAddressSpaceSize = 0,
       .maxBoundDescriptorSets = KK_MAX_SETS,
       .maxPerStageDescriptorSamplers = KK_MAX_DESCRIPTORS,
       .maxPerStageDescriptorUniformBuffers = KK_MAX_DESCRIPTORS,
@@ -1548,6 +1551,9 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
       result = VK_SUCCESS;
       goto fail_alloc;
    }
+#if KK_REMOTE
+   simple_mtx_init(&pdev->mtl_lock, mtx_plain);
+#endif
    get_metal_limits(pdev);
    kk_parse_environment_options(pdev);
 
@@ -1680,6 +1686,9 @@ fail_disk_cache:
 #endif
    vk_physical_device_finish(&pdev->vk);
 fail_mtl_dev:
+#if KK_REMOTE
+   simple_mtx_destroy(&pdev->mtl_lock);
+#endif
    mtl_release(pdev->mtl_dev_handle);
 fail_alloc:
    vk_free(&instance->vk.alloc, pdev);
@@ -1699,6 +1708,9 @@ kk_physical_device_destroy(struct vk_physical_device *vk_pdev)
 #endif
    kk_physical_device_free_disk_cache(pdev);
    vk_physical_device_finish(&pdev->vk);
+#if KK_REMOTE
+   simple_mtx_destroy(&pdev->mtl_lock);
+#endif
    mtl_release(pdev->mtl_dev_handle);
    vk_free(&pdev->vk.instance->alloc, pdev);
 }
@@ -1754,11 +1766,13 @@ kk_GetPhysicalDeviceMemoryProperties2(
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
          VkPhysicalDeviceMemoryBudgetPropertiesEXT *p = ext;
 
+         kk_lock_mtl_device(pdev);
          for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
             const struct kk_memory_heap *heap = &pdev->mem_heaps[i];
             p->heapBudget[i] = heap->budget ? heap->budget(pdev) : 0;
             p->heapUsage[i] = heap->used ? heap->used(pdev) : 0;
          }
+         kk_unlock_mtl_device(pdev);
 
          /* From the Vulkan 1.3.278 spec:
           *

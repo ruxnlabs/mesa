@@ -19,12 +19,12 @@
 #include "util/vma.h"
 
 static uint64_t
-kk_get_buffer_alignment(const struct kk_physical_device *pdev, uint64_t size,
+kk_get_buffer_alignment(const struct kk_device *dev, uint64_t size,
                         VkBufferUsageFlags2KHR usage_flags,
                         VkBufferCreateFlags create_flags)
 {
    uint64_t alignment;
-   mtl_heap_buffer_size_and_align_with_length(pdev->mtl_dev_handle, &size,
+   mtl_heap_buffer_size_and_align_with_length(dev->mtl_handle, &size,
                                               &alignment);
 
    /** TODO_KOSMICKRISP Metal requires that texel buffers be aligned to the
@@ -94,9 +94,8 @@ kk_device_finish_buffer_pages(struct kk_device *dev)
 static VkResult
 kk_buffer_take_pages(struct kk_device *dev, struct kk_buffer *buffer)
 {
-   const struct kk_physical_device *pdev = kk_device_physical(dev);
    const uint64_t align_B = kk_get_buffer_alignment(
-      pdev, buffer->vk.size, buffer->vk.usage, buffer->vk.create_flags);
+      dev, buffer->vk.size, buffer->vk.usage, buffer->vk.create_flags);
    const uint64_t size_B = align64(MAX2(buffer->vk.size, 1), align_B);
    VkResult result;
 
@@ -230,7 +229,7 @@ kk_GetDeviceBufferMemoryRequirements(
    struct kk_physical_device *pdev = kk_device_physical(dev);
 
    const uint64_t alignment = kk_get_buffer_alignment(
-      pdev, pInfo->pCreateInfo->size, pInfo->pCreateInfo->usage,
+      dev, pInfo->pCreateInfo->size, pInfo->pCreateInfo->usage,
       pInfo->pCreateInfo->flags);
 
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
@@ -241,7 +240,7 @@ kk_GetDeviceBufferMemoryRequirements(
       .memoryTypeBits =
          BITFIELD_MASK(pdev->mem_type_count) &
          ~((pdev->pageless_buffers ||
-            mtl_device_has_private_buffers(pdev->mtl_dev_handle))
+            mtl_device_has_private_buffers(dev->mtl_handle))
               ? 0
               : pdev->pageless_types),
    };

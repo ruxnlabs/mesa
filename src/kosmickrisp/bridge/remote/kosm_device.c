@@ -7,6 +7,8 @@
  */
 #include "kosm_guest.h"
 
+#include "c11/threads.h"
+
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,8 +114,7 @@ kosm_device_ok(struct kosm_device *dev)
 {
    bool ok = LOAD_ACQ(&dev->k.header->state) == KOSM_STATE_OK &&
              LOAD_ACQ(&dev->k.page->helper_state) == KOSM_HELPER_READY;
-   if (!ok && !dev->lost_said) {
-      dev->lost_said = true;
+   if (!ok && !__atomic_exchange_n(&dev->lost_said, true, __ATOMIC_RELAXED)) {
       const struct kosm_ctx_header *h = dev->k.header;
       fprintf(stderr,
               "kosm: the context is lost: state %u, error %u at %llu (op "
@@ -652,7 +653,10 @@ kosm_drain_start(struct kosm_device *dev)
 struct kosm_region *
 kosm_region_new(struct kosm_device *dev, uint64_t size, uint32_t flags)
 {
-   struct kosm_region *r = calloc(1, sizeof(*r));
+   size_t region_bytes = (flags & KOSM_REGION_STREAMS)
+                            ? sizeof(struct kosm_stream_region)
+                            : sizeof(struct kosm_region);
+   struct kosm_region *r = calloc(1, region_bytes);
    if (!r)
       return NULL;
    void *cpu;
@@ -813,19 +817,29 @@ device_destroy(struct kosm_object *object)
     * still runs must not find freed memory. */
 }
 
+static void
+kosm_init_debug(void)
+{
+   kosm_debug = getenv("KOSM_DEBUG") != NULL;
+}
+
 mtl_device *
 mtl_device_create(void)
 {
-   kosm_debug = getenv("KOSM_DEBUG") != NULL;
+   static once_flag debug_once = ONCE_FLAG_INIT;
+   call_once(&debug_once, kosm_init_debug);
    struct kosm_device *dev =
       kosm_object_new(sizeof(*dev), KOSM_T_DEVICE, device_destroy);
-   if (!dev)
+   if (!dev) {
+      errno = ENOMEM;
       return NULL;
+   }
    int ret = kosm_kernel_open(&dev->k);
    if (ret) {
       if (ret != -ENODEV)
          fprintf(stderr, "kosm: no device: %s\n", strerror(-ret));
       free(dev);
+      errno = -ret;
       return NULL;
    }
    dev->caps = &dev->k.page->caps;
@@ -858,7 +872,8 @@ mtl_device_create(void)
       dev->private_mode = KOSM_PRIVATE_HEAP;
    else if (pbufs && strcmp(pbufs, "own") == 0)
       dev->private_mode = KOSM_PRIVATE_OWN;
-   util_dynarray_init(&dev->free_chunks, NULL);
+   list_inithead(&dev->partial_streams);
+   list_inithead(&dev->idle_streams);
    util_dynarray_init(&dev->returning_chunks, NULL);
    util_dynarray_init(&dev->returning_blobs, NULL);
    util_dynarray_init(&dev->surface_heaps, NULL);
@@ -879,6 +894,35 @@ bool
 mtl_device_is_lost(mtl_device *device)
 {
    return !kosm_device_ok(device);
+}
+
+bool
+mtl_device_get_fault(mtl_device *device, struct mtl_device_fault *fault)
+{
+   const struct kosm_device *dev = device;
+   const struct kosm_ctx_header *h = dev->k.header;
+   const uint32_t helper_state = LOAD_ACQ(&dev->k.page->helper_state);
+   const uint32_t state = LOAD_ACQ(&h->state);
+   if (state == KOSM_STATE_OK && helper_state == KOSM_HELPER_READY)
+      return false;
+
+   *fault = (struct mtl_device_fault) {
+      .context = dev->k.ctx_index,
+      .state = state,
+      .helper_state = helper_state,
+   };
+
+   /* The writers publish the error fields before the context state. */
+   if (state == KOSM_STATE_REFUSED || state == KOSM_STATE_LOST) {
+      fault->error = __atomic_load_n(&h->error, __ATOMIC_RELAXED);
+      if (state == KOSM_STATE_REFUSED) {
+         fault->error_pos = __atomic_load_n(&h->error_pos, __ATOMIC_RELAXED);
+         fault->error_op = __atomic_load_n(&h->error_op, __ATOMIC_RELAXED);
+      } else if (fault->error == KOSM_ERR_METAL) {
+         fault->error_detail = __atomic_load_n(&h->error_detail, __ATOMIC_RELAXED);
+      }
+   }
+   return true;
 }
 
 void

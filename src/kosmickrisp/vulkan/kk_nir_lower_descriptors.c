@@ -31,7 +31,7 @@ struct lower_descriptors_ctx {
    nir_address_format ubo_addr_format;
    nir_address_format ssbo_addr_format;
 
-   /* lower_rgb32_texel_buffer added control flow. */
+   bool lower_2d_views_of_3d;
    bool added_control_flow;
 };
 
@@ -366,6 +366,54 @@ load_resource_deref_desc(nir_builder *b, unsigned num_components,
                           offset_B, ctx);
 }
 
+#if KK_SHADER_2D_VIEW_OF_3D
+/* A storage binding can contain both ordinary 2D images and single depth
+ * planes. Select the matching typed Metal operation at descriptor use. */
+static void
+lower_2d_storage_view(nir_builder *b, nir_intrinsic_instr *intr,
+                      nir_def *resource_addr, nir_def *handle)
+{
+   nir_def *slice = load_speculatable(
+      b, 1, 32, nir_iadd_imm(b, resource_addr,
+                             offsetof(struct kk_storage_image_descriptor,
+                                      slice_plus_one)), 4);
+   nir_push_if(b, nir_ine_imm(b, slice, 0));
+   nir_intrinsic_instr *handle3d = nir_instr_as_intrinsic(
+      nir_instr_clone(b->shader, nir_def_instr(handle)));
+   nir_intrinsic_set_image_dim(handle3d, GLSL_SAMPLER_DIM_3D);
+   nir_builder_instr_insert(b, &handle3d->instr);
+
+   nir_intrinsic_instr *plane =
+      nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+   nir_intrinsic_set_image_dim(plane, GLSL_SAMPLER_DIM_3D);
+   plane->src[0] = nir_src_for_ssa(&handle3d->def);
+   if (intr->intrinsic == nir_intrinsic_bindless_image_size) {
+      plane->num_components = 3;
+      plane->def.num_components = 3;
+   } else if (intr->intrinsic != nir_intrinsic_bindless_image_samples &&
+              intr->intrinsic != nir_intrinsic_bindless_image_levels) {
+      plane->src[1] = nir_src_for_ssa(nir_vector_insert_imm(
+         b, intr->src[1].ssa, nir_iadd_imm(b, slice, -1), 2));
+   }
+   nir_builder_instr_insert(b, &plane->instr);
+   bool has_dest = nir_intrinsic_infos[intr->intrinsic].has_dest;
+   nir_def *result = NULL;
+   if (has_dest)
+      result = nir_trim_vector(b, &plane->def, intr->def.num_components);
+
+   nir_push_else(b, NULL);
+   nir_intrinsic_instr *ordinary =
+      nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+   nir_builder_instr_insert(b, &ordinary->instr);
+   nir_pop_if(b, NULL);
+
+   if (has_dest)
+      nir_def_replace(&intr->def, nir_if_phi(b, result, &ordinary->def));
+   else
+      nir_instr_remove(&intr->instr);
+}
+#endif
+
 static bool
 lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
                    struct lower_descriptors_ctx *ctx)
@@ -400,6 +448,14 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
       .flags = msl_convert_access_flag(var->data.access));
 
    nir_rewrite_image_intrinsic(intr, handle, nir_image_intrinsic_type_bindless);
+#if KK_SHADER_2D_VIEW_OF_3D
+   if (ctx->lower_2d_views_of_3d &&
+       nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_2D &&
+       !nir_intrinsic_image_array(intr)) {
+      lower_2d_storage_view(b, intr, resource_addr, handle);
+      ctx->added_control_flow = true;
+   }
+#endif
 
    return true;
 }
@@ -853,9 +909,11 @@ kk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts,
+                         bool lower_2d_views_of_3d,
                          uint32_t *used_tex_sets_mask_out)
 {
    struct lower_descriptors_ctx ctx = {
+      .lower_2d_views_of_3d = lower_2d_views_of_3d,
       .clamp_desc_array_bounds =
          rs->storage_buffers !=
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED ||

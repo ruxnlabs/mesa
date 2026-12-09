@@ -11,9 +11,50 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "util/bitscan.h"
+#include "util/os_time.h"
 #include "util/u_math.h"
 
 /* --- chunks -------------------------------------------------------------- */
+
+static_assert(KOSM_STREAM_REGION == 32 * KOSM_CHUNK_BYTES,
+              "one free-mask bit per stream chunk");
+
+/* Only return a submitted chunk after the helper has consumed its stream. */
+static void
+chunk_put_locked(struct kosm_device *dev, struct kosm_chunk chunk)
+{
+   struct kosm_stream_region *r = chunk.region;
+   unsigned bit = 1u << (chunk.offset / KOSM_CHUNK_BYTES);
+   assert(!(r->free_mask & bit));
+   if (!r->free_mask)
+      list_add(&r->link, &dev->partial_streams);
+   r->free_mask |= bit;
+   if (r->free_mask == UINT32_MAX) {
+      list_del(&r->link);
+      r->idle_since_ns = os_time_get_nano();
+      list_add(&r->link, &dev->idle_streams);
+   }
+}
+
+/* Keep one warm region. A pool reset between frames can briefly return
+ * many more, so let an empty region see a second of disuse before freeing
+ * it on a subsequent poll. Release at most one region per pass under
+ * mem_lock, even after a large drop in demand. */
+static void
+trim_idle_streams_locked(struct kosm_device *dev)
+{
+   struct list_head *idle = &dev->idle_streams;
+   if (list_is_empty(idle) || list_is_singular(idle))
+      return;
+
+   struct kosm_stream_region *r =
+      list_last_entry(idle, struct kosm_stream_region, link);
+   if (os_time_get_nano() - r->idle_since_ns >= 1000000000) {
+      list_del(&r->link);
+      kosm_region_free(dev, &r->base);
+   }
+}
 
 void
 kosm_chunks_reclaim_locked(struct kosm_device *dev)
@@ -25,11 +66,12 @@ kosm_chunks_reclaim_locked(struct kosm_device *dev)
    struct kosm_returning *r = util_dynarray_begin(&dev->returning_chunks);
    for (unsigned i = 0; i < n; i++) {
       if (consumed >= r[i].pos)
-         util_dynarray_append(&dev->free_chunks, r[i].chunk);
+         chunk_put_locked(dev, r[i].chunk);
       else
          r[kept++] = r[i];
    }
    dev->returning_chunks.size = kept * sizeof(struct kosm_returning);
+   trim_idle_streams_locked(dev);
 
    /* blobs in a region of their own go back to the kernel */
    n = util_dynarray_num_elements(&dev->returning_blobs, struct kosm_returning);
@@ -48,22 +90,31 @@ bool
 kosm_chunk_get(struct kosm_device *dev, struct kosm_chunk *chunk)
 {
    pthread_mutex_lock(&dev->mem_lock);
-   if (!util_dynarray_num_elements(&dev->free_chunks, struct kosm_chunk))
+   if (list_is_empty(&dev->partial_streams) && list_is_empty(&dev->idle_streams))
       kosm_chunks_reclaim_locked(dev);
-   if (!util_dynarray_num_elements(&dev->free_chunks, struct kosm_chunk)) {
-      struct kosm_region *r =
-         kosm_region_new(dev, KOSM_STREAM_REGION, KOSM_REGION_STREAMS);
-      if (!r) {
-         pthread_mutex_unlock(&dev->mem_lock);
-         return false;
+
+   struct kosm_stream_region *r;
+   if (!list_is_empty(&dev->partial_streams)) {
+      r = list_first_entry(&dev->partial_streams, struct kosm_stream_region, link);
+   } else {
+      if (!list_is_empty(&dev->idle_streams)) {
+         r = list_first_entry(&dev->idle_streams, struct kosm_stream_region, link);
+         list_del(&r->link);
+      } else {
+         r = (struct kosm_stream_region *)
+            kosm_region_new(dev, KOSM_STREAM_REGION, KOSM_REGION_STREAMS);
+         if (!r) {
+            pthread_mutex_unlock(&dev->mem_lock);
+            return false;
+         }
+         r->free_mask = UINT32_MAX;
       }
-      for (uint32_t off = KOSM_STREAM_REGION; off > 0;) {
-         off -= KOSM_CHUNK_BYTES;
-         struct kosm_chunk c = {r, off};
-         util_dynarray_append(&dev->free_chunks, c);
-      }
+      list_add(&r->link, &dev->partial_streams);
    }
-   *chunk = util_dynarray_pop(&dev->free_chunks, struct kosm_chunk);
+   chunk->region = r;
+   chunk->offset = u_bit_scan(&r->free_mask) * KOSM_CHUNK_BYTES;
+   if (!r->free_mask)
+      list_del(&r->link);
    pthread_mutex_unlock(&dev->mem_lock);
    return true;
 }
@@ -105,7 +156,7 @@ stream_drop(struct kosm_cmdbuf *cb)
             struct kosm_returning r = {.pos = cb->last_commit_pos, .chunk = *c};
             util_dynarray_append(&dev->returning_chunks, r);
          } else {
-            util_dynarray_append(&dev->free_chunks, *c);
+            chunk_put_locked(dev, *c);
          }
       }
       pthread_mutex_unlock(&dev->mem_lock);
@@ -139,23 +190,23 @@ s_reserve(struct kosm_cmdbuf *cb, uint32_t bytes)
       return scratch;
    if (cb->at + bytes + sizeof(struct kosm_s_jump) > cb->end) {
       struct kosm_chunk next;
-      if (!kosm_chunk_get(cb->dev, &next) ||
-          util_dynarray_num_elements(&cb->chunks, struct kosm_chunk) >=
-             KOSM_MAX_STREAM_CHUNKS) {
+      if (util_dynarray_num_elements(&cb->chunks, struct kosm_chunk) >=
+             KOSM_MAX_STREAM_CHUNKS ||
+          !kosm_chunk_get(cb->dev, &next)) {
          fprintf(stderr, "kosm: a command buffer's stream has no more room\n");
          cb->failed = true;
          return scratch;
       }
       struct kosm_s_jump j = {
          .hdr = KOSM_HDR(KOSM_OP_S_JUMP, KOSM_WORDS(struct kosm_s_jump), 0),
-         .next = {next.region->id, next.offset},
+         .next = {next.region->base.id, next.offset},
       };
       memcpy(cb->at, &j, sizeof(j));
       cb->bytes += sizeof(j);
       cb->records++;
       util_dynarray_append(&cb->chunks, next);
       cb->cur = next;
-      cb->at = next.region->cpu + next.offset;
+      cb->at = next.region->base.cpu + next.offset;
       cb->end = cb->at + KOSM_CHUNK_BYTES;
    }
    uint32_t *p = (uint32_t *)cb->at;
@@ -261,8 +312,8 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
       return;
    }
    util_dynarray_append(&cb->chunks, cb->cur);
-   cb->first = (struct kosm_ref){cb->cur.region->id, cb->cur.offset};
-   cb->at = cb->cur.region->cpu + cb->cur.offset;
+   cb->first = (struct kosm_ref){cb->cur.region->base.id, cb->cur.offset};
+   cb->at = cb->cur.region->base.cpu + cb->cur.offset;
    cb->end = cb->at + KOSM_CHUNK_BYTES;
    uint32_t *p = s_reserve(cb, sizeof(struct kosm_s_begin));
    p[0] = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin),
@@ -1375,17 +1426,17 @@ stream_neuter(struct kosm_cmdbuf *cb)
       struct kosm_chunk c;
       if (kosm_chunk_get(cb->dev, &c)) {
          util_dynarray_append(&cb->chunks, c);
-         cb->first = (struct kosm_ref){c.region->id, c.offset};
+         cb->first = (struct kosm_ref){c.region->base.id, c.offset};
       }
    }
    if (util_dynarray_num_elements(&cb->chunks, struct kosm_chunk)) {
       const struct kosm_chunk *c = util_dynarray_begin(&cb->chunks);
-      uint32_t *p = (uint32_t *)(c->region->cpu + c->offset);
+      uint32_t *p = (uint32_t *)(c->region->base.cpu + c->offset);
       p[0] = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin),
                      KOSM_STREAM_DIALECT_KK);
       p[1] = 0;
       p[2] = KOSM_HDR(KOSM_OP_S_END, 1, 0);
-      cb->first = (struct kosm_ref){c->region->id, c->offset};
+      cb->first = (struct kosm_ref){c->region->base.id, c->offset};
    }
    cb->failed = true;
    cb->at = cb->end = NULL; /* nothing more goes into it */
