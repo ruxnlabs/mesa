@@ -69,6 +69,8 @@ struct kh_obj {
    uint32_t max_textures;
    /* heaps and buffers */
    uint64_t gpu, size;
+   uint32_t sparse_heap_refs;         /* sparse backing only: table + buffers */
+   struct kh_obj *sparse_heap;        /* sparse buffer's permanent backing heap */
    struct kh_range *range;            /* a heap of kind KOSM_HEAP_RANGE */
    /* shared events */
    uint32_t slot;
@@ -121,8 +123,14 @@ struct kh_work {
    uint64_t ring_end;                 /* ring position after the record */
    uint64_t value;
    uint64_t t_handed;                 /* mach time the ring thread handed it */
-   struct kh_obj *event;
-   struct kosm_ref chunk[16];
+   union {
+      struct kh_obj *event;
+      struct kh_obj *sparse_buffer;
+   };
+   union {
+      struct kosm_ref chunk[16];
+      struct kosm_sparse_buffer_range bind;
+   };
 };
 
 /* Command allocators, a queue. An allocator is reset only when every commit
@@ -381,7 +389,11 @@ void *kh_x_buffer_over(void *device, void *ptr, uint64_t size,
                        void (*gone)(void *user), void *user);
 
 /* Protocol 1.4 Metal helpers */
-void *kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode);
+void *kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode, bool sparse);
+void *kh_x_new_sparse_buffer(void *device, uint64_t size);
+bool kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w);
+void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
+                    uint32_t flags, uint32_t error, double start, double end);
 void *kh_x_new_buffer(void *device, void *heap, uint64_t offset, uint64_t size,
                       uint32_t options);
 void *kh_x_texture_heap(void *heap, uint64_t offset,

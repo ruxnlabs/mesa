@@ -317,6 +317,8 @@ kh_obj_release(struct kh_obj *o)
 {
    if (!o)
       return;
+   if (o->sparse_heap_refs && --o->sparse_heap_refs)
+      return;
    if (o->kind == KH_BUFFER && o->gpu && o->ctx)
       buf_range_remove(o->ctx, o->id);
    if (o->listener_ctx)
@@ -329,6 +331,8 @@ kh_obj_release(struct kh_obj *o)
    }
    if (o->mtl)
       mtl_release(o->mtl);
+   if (o->sparse_heap)
+      kh_obj_release(o->sparse_heap);
    if (o->range)
       kh_range_unref(o->range);
    if (o->surface_region)
@@ -823,7 +827,7 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          return KOSM_ERR_RANGE;
       }
       struct kh_obj *hp = kh_obj_get(c, t->memory.region, KH_HEAP);
-      if (!hp || !hp->mtl) {
+      if (!hp || !hp->mtl || hp->sparse_heap_refs) {
          free(o);
          return KOSM_ERR_ID;
       }
@@ -847,6 +851,14 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
                 f->bytes);
          free(o);
          return KOSM_ERR_RANGE;
+      }
+      if (t->memory.region & KOSM_REF_BUFFER_BIT) {
+         struct kh_obj *buf = kh_obj_get(c, t->memory.region & ~KOSM_REF_BUFFER_BIT,
+                                         KH_BUFFER);
+         if (buf && buf->sparse_heap) {
+            free(o);
+            return KOSM_ERR_RANGE;
+         }
       }
       void *mem_buf = NULL;
       if (!buf_ref_check(c, t->memory, t->linear_stride, &mem_buf)) {
@@ -1512,7 +1524,9 @@ create_argument_table(struct kh_ctx *c,
 static uint32_t
 create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
 {
-   if (arg || hp->kind > KOSM_HEAP_RANGE || hp->pad[0] || hp->pad[1])
+   const bool sparse = hp->kind == KOSM_HEAP_SPARSE_BACKING;
+   if ((sparse && !(c->host->dp->caps.features & KOSM_FEATURE_SPARSE_BUFFER_BIND)) ||
+       arg || hp->kind > KOSM_HEAP_SPARSE_BACKING || hp->pad[0] || hp->pad[1])
       return KOSM_ERR_OP;
    uint64_t size = kosm_u64_get(hp->size);
    if (hp->kind == KOSM_HEAP_RANGE) {
@@ -1531,14 +1545,16 @@ create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
       c->range_bytes_made += size;
       return publish(c, o);
    }
-   if (size == 0 || size > (1ull << 30) ||
+   if ((sparse && (hp->storage_mode != 2 || size % KOSM_SPARSE_PAGE)) ||
+       size == 0 || size > (1ull << 30) ||
        (hp->storage_mode != 0 && hp->storage_mode != 2))
       return KOSM_ERR_RANGE;
    struct kh_obj *o;
    uint32_t err = new_obj(c, hp->id, KH_HEAP, &o);
    if (err)
       return err;
-   o->mtl = kh_x_new_heap(c->host->device, size, hp->storage_mode);
+   o->sparse_heap_refs = sparse ? 1 : 0;
+   o->mtl = kh_x_new_heap(c->host->device, size, hp->storage_mode, sparse);
    if (!o->mtl) {
       free(o);
       return KOSM_ERR_NO_MEMORY;
@@ -1553,7 +1569,9 @@ create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
 static uint32_t
 create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg)
 {
-   if (arg)
+   const bool sparse = arg == KOSM_BUFFER_SPARSE;
+   if (arg && (!sparse || !(c->host->dp->caps.features &
+                           KOSM_FEATURE_SPARSE_BUFFER_BIND)))
       return KOSM_ERR_OP;
    if (b->id >= c->values_count)
       return KOSM_ERR_ID;
@@ -1564,9 +1582,15 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
       return KOSM_ERR_RANGE;
    struct kh_obj *hp = NULL;
    bool over_range = false;
-   if (b->heap_id) {
+   if (sparse) {
       hp = kh_obj_get(c, b->heap_id, KH_HEAP);
-      if (!hp)
+      if (!hp || !hp->sparse_heap_refs)
+         return KOSM_ERR_ID;
+      if (offset || b->options != 0x20 || size % KOSM_SPARSE_PAGE)
+         return KOSM_ERR_RANGE;
+   } else if (b->heap_id) {
+      hp = kh_obj_get(c, b->heap_id, KH_HEAP);
+      if (!hp || hp->sparse_heap_refs)
          return KOSM_ERR_ID;
       over_range = !hp->mtl;
       if (offset > hp->size || size > hp->size - offset)
@@ -1580,7 +1604,11 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
    uint32_t err = new_obj(c, b->id, KH_BUFFER, &o);
    if (err)
       return err;
-   if (over_range) {
+   if (sparse) {
+      o->mtl = kh_x_new_sparse_buffer(c->host->device, size);
+      hp->sparse_heap_refs++;
+      o->sparse_heap = hp;
+   } else if (over_range) {
       struct kh_range *r = hp->range;
       if (r) {
          atomic_fetch_add(&r->refs, 1);
@@ -1602,7 +1630,7 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
          kh_obj_release(o);
          return KOSM_ERR_NO_MEMORY;
       }
-      if (!hp || over_range) {
+      if (!hp || over_range || sparse) {
          c->buffers_made++;
          c->buffer_bytes_made += size;
          if (over_range) {
@@ -1731,8 +1759,14 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
    const struct kosm_commit *cm = (const void *)rec;
    uint32_t queue = arg & 0xf, count = ((arg >> 4) & 0xf) + 1;
    uint32_t flags = arg >> 8;
-   if ((flags & ~KOSM_COMMIT_FEEDBACK) || cm->pad ||
-       words != KOSM_WORDS(*cm) + 2 * count)
+   const bool sparse = flags & KOSM_COMMIT_SPARSE_BUFFER;
+   const uint32_t payload_words = sparse ? KOSM_WORDS(struct kosm_sparse_buffer_range)
+                                         : 2 * count;
+   if (words != KOSM_WORDS(*cm) + payload_words || cm->pad ||
+       (flags & ~(KOSM_COMMIT_FEEDBACK | KOSM_COMMIT_SPARSE_BUFFER)))
+      return KOSM_ERR_OP;
+   if (sparse && (count != 1 ||
+                  !(c->host->dp->caps.features & KOSM_FEATURE_SPARSE_BUFFER_BIND)))
       return KOSM_ERR_OP;
    if (queue >= c->queues)
       return KOSM_ERR_RANGE;
@@ -1747,7 +1781,25 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
    w->flags = flags;
    w->commit_no = no;
    w->ring_end = end;
-   memcpy(w->chunk, cm + 1, count * sizeof(struct kosm_ref));
+   if (sparse) {
+      memcpy(&w->bind, cm + 1, sizeof(w->bind));
+      struct kh_obj *b = kh_obj_get(c, w->bind.buffer, KH_BUFFER);
+      if (!b || !b->mtl || !b->sparse_heap) {
+         free(w);
+         return KOSM_ERR_ID;
+      }
+      uint64_t buffer_end = (uint64_t)w->bind.first_page + w->bind.page_count;
+      uint64_t heap_end = (uint64_t)w->bind.heap_page + w->bind.page_count;
+      if (!w->bind.page_count || buffer_end > b->size / KOSM_SPARSE_PAGE ||
+          (w->bind.heap_page != KOSM_SPARSE_UNMAP &&
+           heap_end > b->sparse_heap->size / KOSM_SPARSE_PAGE)) {
+         free(w);
+         return KOSM_ERR_RANGE;
+      }
+      w->sparse_buffer = b;
+   } else {
+      memcpy(w->chunk, cm + 1, count * sizeof(struct kosm_ref));
+   }
    if (c->residency_dirty) {
       mtl_residency_set_commit(c->residency);
       c->residency_dirty = false;
@@ -3324,9 +3376,6 @@ struct kh_feedback {
    uint64_t commit_no;
 };
 
-void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
-                    uint32_t flags, uint32_t error, double start, double end);
-
 static void
 feedback(struct mtl_feedback_data *d)
 {
@@ -3439,6 +3488,16 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       }
       struct timespec ts = {0, 20000};
       nanosleep(&ts, NULL);
+   }
+   if (w->flags & KOSM_COMMIT_SPARSE_BUFFER) {
+      if (kh_no_gpu)
+         kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
+      else if (!kh_x_sparse_bind(q, w)) {
+         kh_refuse_text(c, KOSM_ERR_NO_MEMORY, w->ring_end, KOSM_OP_COMMIT, "",
+                        "sparse buffer mapping submission");
+         kh_commit_skipped(q, w);
+      }
+      return;
    }
    const uint32_t a = allocator_take(q, w->commit_no, done, ahead);
    if (!q->allocator[a]) {

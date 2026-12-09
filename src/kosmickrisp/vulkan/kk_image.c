@@ -91,9 +91,11 @@ kk_is_surface_format(struct kk_physical_device *pdev, VkFormat format)
 {
    if (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB)
       return true;
-   return (format == VK_FORMAT_R8G8B8A8_UNORM ||
-           format == VK_FORMAT_R8G8B8A8_SRGB) &&
-          mtl_device_surface_takes_rgba8(pdev->mtl_dev_handle);
+   if (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB)
+      return false;
+   bool rgba8 = mtl_device_surface_takes_rgba8(kk_lock_mtl_device(pdev));
+   kk_unlock_mtl_device(pdev);
+   return rgba8;
 }
 
 /* What the bridge of the Linux guest makes a surface of the kernel driver:
@@ -219,10 +221,13 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
    /* Kosmodrom's helper makes a linear texture over guest memory only of a
     * format Metal gives a linear alignment for (caps.linear_align_log2):
     * colour formats, not depth or stencil. */
-   if (tiling == VK_IMAGE_TILING_LINEAR &&
-       !mtl_device_takes_linear_texture(pdev->mtl_dev_handle,
-                                        va_format->mtl_pixel_format))
-      return 0;
+   if (tiling == VK_IMAGE_TILING_LINEAR) {
+      bool linear = mtl_device_takes_linear_texture(kk_lock_mtl_device(pdev),
+                                                    va_format->mtl_pixel_format);
+      kk_unlock_mtl_device(pdev);
+      if (!linear)
+         return 0;
+   }
 #endif
 
    // Textures can at least be sampled
@@ -431,6 +436,12 @@ kk_GetPhysicalDeviceImageFormatProperties2(
    memset(&pImageFormatProperties->imageFormatProperties, 0,
           sizeof(pImageFormatProperties->imageFormatProperties));
 
+   /* No queue family implements sparse image binds, including opaque binds. */
+   if (vk_image_format_info_2_flags(pImageFormatInfo) &
+       (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+        VK_IMAGE_CREATE_SPARSE_ALIASED_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
 #if KK_PVG
    /* The one modifier is LINEAR, and an image of it is a surface. */
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
@@ -512,42 +523,6 @@ kk_GetPhysicalDeviceImageFormatProperties2(
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if (ycbcr_info && pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
-
-   /* Don't support sparse residency */
-   if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
-
-   /* From the Vulkan 1.3.279 spec:
-    *
-    *    VUID-VkImageCreateInfo-tiling-04121
-    *
-    *    "If tiling is VK_IMAGE_TILING_LINEAR, flags must not contain
-    *    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT"
-    *
-    *    VUID-VkImageCreateInfo-imageType-00970
-    *
-    *    "If imageType is VK_IMAGE_TYPE_1D, flags must not contain
-    *    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT"
-    */
-   if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
-       (pImageFormatInfo->type == VK_IMAGE_TYPE_1D ||
-        pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
-
-   /* From the Vulkan 1.3.279 spec:
-    *
-    *    VUID-VkImageCreateInfo-flags-09403
-    *
-    *    "If flags contains VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, flags
-    *    must not include VK_IMAGE_CREATE_SPARSE_ALIASED_BIT,
-    *    VK_IMAGE_CREATE_SPARSE_BINDING_BIT, or
-    *    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT"
-    */
-   if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) &&
-       (pImageFormatInfo->flags & (VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
-                                   VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-                                   VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
@@ -699,16 +674,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
        (pImageFormatInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   if (ycbcr_info &&
-       ((pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
-        (pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
-
-   if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
-       (all_usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
-
-#if KK_PVG
+#if KK_PVG && !KK_SHADER_2D_VIEW_OF_3D
    /* A 2D view of a 3D image for a shader would be a second texture on the
     * same memory (kk_image_plane_bind), and with the pvg bridge two textures
     * over the same pages are two contents. 2D_ARRAY_COMPATIBLE stays: such

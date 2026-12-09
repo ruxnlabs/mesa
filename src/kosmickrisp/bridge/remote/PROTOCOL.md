@@ -18,6 +18,24 @@ protocol's working name.
 
 ## Version history
 
+An experimental helper started with `GUESTHOUSE_KOSM_SPARSE_BUFFER_TEST=1`
+sets `KOSM_FEATURE_SPARSE_BUFFER_BIND` when Metal supports 16 KiB placement
+sparse buffers. A client checks this bit before sending any of the following
+records. The Vulkan ICD leaves its sparse features disabled.
+
+- `CREATE_HEAP` with kind `KOSM_HEAP_SPARSE_BACKING` creates a private
+  placement heap. Its nonzero byte size is a multiple of 16 KiB, up to 1 GiB.
+- `CREATE_BUFFER` with arg `KOSM_BUFFER_SPARSE` creates an initially unmapped
+  buffer. Supply that heap's ID, offset 0, private options (0x20), and a
+  nonzero whole-page virtual size. The usual value slot returns its GPU address.
+  The buffer holds the heap through destruction, including GPU retirement.
+- `COMMIT` with flag `KOSM_COMMIT_SPARSE_BUFFER` carries exactly one inline
+  `kosm_sparse_buffer_range` after the usual header. The stream-count nibble
+  is zero. `first_page` and `page_count` describe the virtual interval.
+  `heap_page` selects physical pages in the associated heap, or
+  `KOSM_SPARSE_UNMAP` removes the mapping. Completion numbers and feedback
+  use the same queue and sequence as stream commits.
+
 **1.9**, a further addition (no record, no layout and no feature bit changes): a helper that takes
 the place of one that died while the guest runs. Section 9's "Helper restart" says how; it needs a
 helper process that was handed the first one's connection to QEMU and the SETUP it was sent, and a

@@ -148,6 +148,16 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
          caps->features |= KOSM_FEATURE_ETC2;
       if ([dev supportsFamily:MTLGPUFamilyApple6])
          caps->features |= KOSM_FEATURE_ASTC;
+      /* Allow the local bridge experiment separately from published Vulkan
+       * features; older runtimes and ordinary helper launches keep this off. */
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260400
+      const char *sparse = getenv("GUESTHOUSE_KOSM_SPARSE_BUFFER_TEST");
+      if (@available(macOS 26.4, *)) {
+         if (sparse && strcmp(sparse, "1") == 0 && dev.supportsPlacementSparse &&
+             [dev sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize16] == KOSM_SPARSE_PAGE)
+            caps->features |= KOSM_FEATURE_SPARSE_BUFFER_BIND;
+      }
+#endif
       caps->sparse_tile_bytes = 0;
       caps->buffer_align = 256;
       caps->region_align = KOSM_HOST_PAGE;
@@ -422,7 +432,7 @@ kh_x_pool_drain(void **pool)
  * ------------------------------------------------------------------------ */
 
 void *
-kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode)
+kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode, bool sparse)
 {
    @autoreleasepool {
       id<MTLDevice> dev = (id<MTLDevice>)device;
@@ -430,8 +440,78 @@ kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode)
       d.type = MTLHeapTypePlacement;
       d.storageMode = (MTLStorageMode)storage_mode;
       d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+      if (sparse)
+         d.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize16;
       d.size = size;
       return [dev newHeapWithDescriptor:d];
+   }
+}
+
+void *
+kh_x_new_sparse_buffer(void *device, uint64_t size)
+{
+   id<MTLDevice> dev = (id<MTLDevice>)device;
+   id<MTLBuffer> buffer = [dev newBufferWithLength:size
+                                         options:MTLResourceStorageModePrivate
+                         placementSparsePageSize:MTLSparsePageSize16];
+   if (buffer.sparseBufferTier != MTLBufferSparseTier1) {
+      [buffer release];
+      return NULL;
+   }
+   return buffer;
+}
+
+/* A queue-level update between two full event dependencies. A following
+ * command buffer gives it an ordinary completion number. Prepare everything
+ * before submitting the first operation. All Metal objects referenced by the
+ * completion block stay alive until feedback. */
+bool
+kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w)
+{
+   @autoreleasepool {
+      id<MTL4CommandQueue> queue = q->mtl_queue;
+      id<MTLDevice> dev = queue.device;
+      id<MTLEvent> event = [[dev newEvent] autorelease];
+      id<MTL4CommandAllocator> alloc = [[dev newCommandAllocator] autorelease];
+      id<MTL4CommandBuffer> cb = [[dev newCommandBuffer] autorelease];
+      MTL4CommitOptions *opts = [[MTL4CommitOptions new] autorelease];
+      if (!event || !alloc || !cb || !opts)
+         return false;
+      [cb beginCommandBufferWithAllocator:alloc];
+      id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      if (!enc) {
+         [cb endCommandBuffer];
+         return false;
+      }
+      [enc barrierAfterQueueStages:MTLStageResourceState beforeStages:MTLStageBlit
+                 visibilityOptions:MTL4VisibilityOptionResourceAlias];
+      [enc endEncoding];
+      [cb endCommandBuffer];
+
+      struct kh_ctx *ctx = q->ctx;
+      uint32_t index = q->index, flags = w->flags;
+      uint64_t no = w->commit_no;
+      [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
+         (void)cb; (void)alloc; (void)event;
+         kh_commit_done(ctx, index, no, flags, (uint32_t)result.error.code,
+                        result.GPUStartTime, result.GPUEndTime);
+      }];
+
+      bool map = w->bind.heap_page != KOSM_SPARSE_UNMAP;
+      id<MTLHeap> heap = map ? w->sparse_buffer->sparse_heap->mtl : nil;
+      MTL4UpdateSparseBufferMappingOperation op = {
+         .mode = map ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap,
+         .bufferRange = NSMakeRange(w->bind.first_page, w->bind.page_count),
+         .heapOffset = map ? w->bind.heap_page : 0,
+      };
+      [queue signalEvent:event value:1];
+      [queue waitForEvent:event value:1];
+      [queue updateBufferMappings:(id<MTLBuffer>)w->sparse_buffer->mtl
+                            heap:heap operations:&op count:1];
+      [queue signalEvent:event value:2];
+      [queue waitForEvent:event value:2];
+      [queue commit:&cb count:1 options:opts];
+      return true;
    }
 }
 

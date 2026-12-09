@@ -121,6 +121,7 @@ enum kk_feature_key {
    KK_FEAT_CUSTOM_BORDER = BITFIELD_BIT(0),
    KK_FEAT_NULL_DESCRIPTOR = BITFIELD_BIT(1),
    KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED = BITFIELD_BIT(2),
+   KK_FEAT_2D_VIEW_OF_3D = BITFIELD_BIT(3),
 };
 
 static enum kk_feature_key
@@ -128,6 +129,8 @@ kk_make_feature_key(const struct vk_features *feats,
                     const struct kk_physical_device *pdev)
 {
    enum kk_feature_key key = 0;
+   if (KK_SHADER_2D_VIEW_OF_3D && feats->image2DViewOf3D)
+      key |= KK_FEAT_2D_VIEW_OF_3D;
    if (feats->customBorderColors)
       key |= KK_FEAT_CUSTOM_BORDER;
    if (feats->nullDescriptor)
@@ -971,7 +974,8 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
     * the lower descriptor pass
     */
    NIR_PASS(_, nir, kk_nir_lower_descriptors, rs, set_layout_count,
-            set_layouts, used_tex_sets_mask_out);
+            set_layouts, features & KK_FEAT_2D_VIEW_OF_3D,
+            used_tex_sets_mask_out);
 
    /* KK_WORKAROUND_16 - must be called after kk_nir_lower_descriptors(), which
     * lowers all image intrinsics to be bindless */
@@ -1425,7 +1429,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
       msl_nir_lower_clip_cull_distance(nir, 0);
       /* Descriptors were lowered with the GS, this lowers the system values
        * the hardware vertex lowering added */
-      NIR_PASS(_, nir, kk_nir_lower_descriptors, robustness, 0, NULL, NULL);
+      NIR_PASS(_, nir, kk_nir_lower_descriptors, robustness, 0, NULL, false, NULL);
    }
 
    /* KK_WORKAROUND_19 Only the stage that feeds geometry will be dispatched

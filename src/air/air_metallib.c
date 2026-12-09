@@ -171,6 +171,19 @@ air_metallib(const struct air_options *options,
              const struct air_shader_info *info, const void *bitcode,
              size_t bitcode_size, size_t *size)
 {
+   /* TYPE in a metallib entry, distinct from Metal's MTLFunctionType. */
+   uint8_t kind;
+   switch (info->stage) {
+   case MESA_SHADER_VERTEX:   kind = 0; break;
+   case MESA_SHADER_FRAGMENT: kind = 1; break;
+   case MESA_SHADER_COMPUTE:
+   case MESA_SHADER_KERNEL:   kind = 2; break;
+   case MESA_SHADER_MESH:     kind = 7; break;
+   default:
+      *size = 0;
+      return NULL;
+   }
+
    uint16_t air_major = options->air_version[0] ? options->air_version[0] : 2;
    uint16_t air_minor = options->air_version[0] ? options->air_version[1] : 9;
    uint16_t language_major =
@@ -187,9 +200,6 @@ air_metallib(const struct air_options *options,
    air_sha256(code.data, code.size, digest);
 
    /* The function's entry in the list. */
-   uint8_t kind = info->stage == MESA_SHADER_VERTEX     ? 0
-                  : info->stage == MESA_SHADER_FRAGMENT ? 1
-                                                        : 2;
    struct bytes field = {0};
    put_tag(&entry, "NAME", info->function, strlen(info->function) + 1);
    put_tag(&entry, "TYPE", &kind, 1);

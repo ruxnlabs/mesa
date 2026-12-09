@@ -551,6 +551,7 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_s_copy_texture) == 56, "copy texture");
  * KOSM_HOST_PAGE, storage_mode 0. Only CREATE_BUFFER names such a heap. */
 #define KOSM_HEAP_PLACEMENT 0u
 #define KOSM_HEAP_RANGE     1u
+#define KOSM_HEAP_SPARSE_BACKING 2u /* private placement, KOSM_SPARSE_PAGE bytes/page */
 struct kosm_create_heap {
    uint32_t hdr;
    uint32_t id;
@@ -576,6 +577,19 @@ struct kosm_create_buffer {
    uint32_t options;          /* MTLResourceOptions (untracked forced) */
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_create_buffer) == 36, "create buffer");
+
+/* Optional KOSM_FEATURE_SPARSE_BUFFER_BIND. CREATE_BUFFER arg 1 creates
+ * an unmapped, whole-page buffer associated with one sparse backing heap.
+ * A mapping is one queue commit with one inline range instead of streams.
+ * The queue number, commit number and feedback bit have their usual meaning. */
+#define KOSM_BUFFER_SPARSE 1u
+#define KOSM_COMMIT_SPARSE_BUFFER (1u << 1)
+#define KOSM_SPARSE_PAGE 16384u
+#define KOSM_SPARSE_UNMAP UINT32_MAX
+struct kosm_sparse_buffer_range {
+   uint32_t buffer, first_page, page_count, heap_page;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_sparse_buffer_range) == 16, "sparse buffer range");
 
 /* KOSM_OP_S_FENCE_UPDATE (0x47), KOSM_OP_S_FENCE_WAIT (0x48), arg 0 */
 struct kosm_s_fence {

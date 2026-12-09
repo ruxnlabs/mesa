@@ -12,7 +12,7 @@
  *   --reflect FILE     the bindings and the inputs, as JSON ("-" for stdout)
  *   --bitcode FILE     the bitcode alone, which llvm-dis prints as text
  *   --wrap KIND NAME   make no shader: FILE is bitcode, and -o gets the
- *                      library around it. KIND is vertex, fragment or kernel
+ *                      library around it. KIND is vertex, fragment, kernel or mesh
  *   --attribute NAME INDEX TYPE USED
  *                      with --wrap: a vertex attribute for the library's
  *                      list. TYPE is Metal's MTLDataType number
@@ -88,6 +88,22 @@ read_file(const char *path, size_t *size)
    }
    fclose(f);
    return data;
+}
+
+static int
+write_library(const char *out, const struct air_options *options,
+              const struct air_shader_info *info, const void *bitcode,
+              size_t bitcode_size)
+{
+   size_t size;
+   void *library = air_metallib(options, info, bitcode, bitcode_size, &size);
+   if (!library) {
+      fprintf(stderr, "airc: unsupported library stage\n");
+      return 1;
+   }
+   int status = write_file(out, library, size);
+   free(library);
+   return status;
 }
 
 static void
@@ -300,19 +316,29 @@ main(int argc, char **argv)
 
    if (wrap_kind) {
       struct air_shader_info info = wrapped;
-      info.stage = !strcmp(wrap_kind, "vertex")     ? MESA_SHADER_VERTEX
-                   : !strcmp(wrap_kind, "fragment") ? MESA_SHADER_FRAGMENT
-                                                    : MESA_SHADER_COMPUTE;
-      size_t size, library_size;
+      if (!strcmp(wrap_kind, "vertex"))
+         info.stage = MESA_SHADER_VERTEX;
+      else if (!strcmp(wrap_kind, "fragment"))
+         info.stage = MESA_SHADER_FRAGMENT;
+      else if (!strcmp(wrap_kind, "kernel") || !strcmp(wrap_kind, "compute"))
+         info.stage = MESA_SHADER_COMPUTE;
+      else if (!strcmp(wrap_kind, "mesh"))
+         info.stage = MESA_SHADER_MESH;
+      else {
+         fprintf(stderr, "airc: unknown --wrap kind %s\n", wrap_kind);
+         return 2;
+      }
+      size_t size;
       void *bitcode = read_file(file, &size);
       if (!bitcode || !out) {
          fprintf(stderr, "airc: --wrap needs bitcode to read and -o\n");
+         free(bitcode);
          return 2;
       }
       snprintf(info.function, sizeof(info.function), "%s", options.function);
-      void *library =
-         air_metallib(&options, &info, bitcode, size, &library_size);
-      return write_file(out, library, library_size);
+      int status = write_library(out, &options, &info, bitcode, size);
+      free(bitcode);
+      return status;
    }
 
    size_t word_count;
@@ -386,13 +412,8 @@ main(int argc, char **argv)
 
    if (bitcode_file)
       status |= write_file(bitcode_file, bitcode, bitcode_size);
-   if (out) {
-      size_t size;
-      void *library =
-         air_metallib(&options, &info, bitcode, bitcode_size, &size);
-      status |= write_file(out, library, size);
-      free(library);
-   }
+   if (out)
+      status |= write_library(out, &options, &info, bitcode, bitcode_size);
    if (reflect) {
       char *json = air_shader_info_json(&info);
       status |= write_file(reflect, json, strlen(json));

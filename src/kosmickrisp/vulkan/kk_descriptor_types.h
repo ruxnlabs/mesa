@@ -36,9 +36,15 @@ static_assert(sizeof(struct kk_sampled_image_descriptor) == 64,
 
 struct kk_storage_image_descriptor {
    uint64_t image_gpu_resource_id;
+#if KK_SHADER_2D_VIEW_OF_3D
+   /* Zero for ordinary images, z + 1 for a 2D slice of a 3D mip. */
+   uint32_t slice_plus_one;
+   uint32_t pad;
+#endif
 };
 
-static_assert(sizeof(struct kk_storage_image_descriptor) == 8,
+static_assert(sizeof(struct kk_storage_image_descriptor) ==
+                 (KK_SHADER_2D_VIEW_OF_3D ? 16 : 8),
               "kk_storage_image_descriptor has no holes");
 
 /* Uniform and storage texel buffers. The texture comes first, as in the
