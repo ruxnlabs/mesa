@@ -286,6 +286,9 @@ texture_type_name(char *out, size_t size, const struct glsl_type *type,
 
    const char *result;
    switch (glsl_get_sampler_result_type(type)) {
+   case GLSL_TYPE_UINT64:
+      result = "ulong";
+      break;
    case GLSL_TYPE_INT:
       result = "int";
       break;

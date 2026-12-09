@@ -324,6 +324,10 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
  * of 4x4 to 12x12 */
 #define KOSM_FEATURE_ASTC              (1u << 12)
 
+/* Experimental placement sparse buffers. Buffer pages only; independent
+ * of sparse_tile_bytes and of the Vulkan sparse feature bits. */
+#define KOSM_FEATURE_SPARSE_BUFFER_BIND (1u << 13)
+
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
    char architecture[32];              /* mtl_device_get_architecture_name */

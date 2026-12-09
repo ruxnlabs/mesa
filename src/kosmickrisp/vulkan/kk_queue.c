@@ -59,9 +59,14 @@ static void
 check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
 {
    if (data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
-      vk_device_set_lost(
-         &dev->vk, "Command queue error: %s, with message \"%s\"",
+#if KK_REMOTE
+      kk_device_set_lost(dev, "Kosmodrom command queue error %u: %s",
+                         (unsigned)data->error, data->error_message);
+#else
+      kk_device_set_lost(
+         dev, "Command queue error: %s, with message \"%s\"",
          mtl_command_queue_error_to_string(data->error), data->error_message);
+#endif
    }
 }
 

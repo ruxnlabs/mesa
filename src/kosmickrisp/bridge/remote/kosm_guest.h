@@ -40,6 +40,7 @@ static inline int pthread_join(pthread_t t, void **r)
 #include "kosmickrisp/bridge/mtl_format.h"
 
 #include "util/hash_table.h"
+#include "util/list.h"
 #include "util/u_dynarray.h"
 #include "util/vma.h"
 
@@ -321,9 +322,17 @@ struct kosm_free_event_slot {
    uint64_t high;
 };
 
+/* The backing region is first so kosm_region_free() frees both. */
+struct kosm_stream_region {
+   struct kosm_region base;
+   struct list_head link;
+   unsigned free_mask;
+   int64_t idle_since_ns;
+};
+
 /* A chunk of a stream. */
 struct kosm_chunk {
-   struct kosm_region *region;
+   struct kosm_stream_region *region;
    uint32_t offset;
 };
 
@@ -433,7 +442,8 @@ struct kosm_device {
    pthread_mutex_t mem_lock;
    struct kosm_region **regions; /* by id */
    struct util_dynarray arenas;  /* struct kosm_arena * */
-   struct util_dynarray free_chunks;      /* struct kosm_chunk */
+   struct list_head partial_streams;      /* regions with available chunks */
+   struct list_head idle_streams;         /* wholly free, newest first */
    struct util_dynarray returning_chunks; /* struct kosm_returning */
    struct kosm_region *blob;              /* blobs: libraries' bytes */
    uint64_t blob_used, blob_pos;

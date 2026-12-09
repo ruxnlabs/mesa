@@ -92,6 +92,13 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
    int completed = mtl_shared_event_wait_until_signaled_value(
       timeline->mtl_handle, wait_value, timeout_ms);
 
+#if KK_REMOTE
+   if (!completed) {
+      VkResult status = vk_device_check_status(device);
+      if (status != VK_SUCCESS)
+         return status;
+   }
+#endif
    return completed != 0 ? VK_SUCCESS : VK_TIMEOUT;
 }
 
@@ -198,7 +205,14 @@ kk_sync_file_wait(struct vk_device *device, struct vk_sync *sync,
    }
    if (sync_wait(s->fd, timeout_ms) == 0)
       return VK_SUCCESS;
-   return errno == ETIME ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
+   if (errno == ETIME)
+      return VK_TIMEOUT;
+#if KK_REMOTE
+   struct kk_device *dev = container_of(device, struct kk_device, vk);
+   return kk_device_set_lost(dev, "sync_file wait failed (errno %d)", errno);
+#else
+   return VK_ERROR_DEVICE_LOST;
+#endif
 }
 
 static VkResult

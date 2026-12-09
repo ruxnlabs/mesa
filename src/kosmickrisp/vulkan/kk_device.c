@@ -21,15 +21,27 @@
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/mtl_device.h"
 #include "kosmickrisp/bridge/ns_process_info.h"
+#if KK_REMOTE
+#include "kosmickrisp/bridge/remote/kosm_protocol.h"
+#endif
 #include "kosmickrisp/compiler/nir_to_msl.h"
 
 #include "kk_dispatch_cmd.h"
 #include "vk_cmd_enqueue_entrypoints.h"
 #include "vk_common_entrypoints.h"
 
+#if KK_REMOTE
+#include <inttypes.h>
+#include <stdarg.h>
+#include <stdio.h>
+#endif
+
 #include "vulkan/wsi/wsi_common.h"
 #include "vk_pipeline_cache.h"
 
+#include "util/os_time.h"
+
+#include <errno.h>
 #include <time.h>
 
 struct kk_mtl_compiler {
@@ -124,27 +136,51 @@ kk_release_compiler(struct kk_device *dev)
  * VkDevice, so a program that makes a new device after VK_ERROR_DEVICE_LOST
  * gets one that works. Devices made before keep the old context until they
  * are destroyed (each holds a reference). */
-static mtl_device *
-kk_take_mtl_device(struct kk_physical_device *pdev)
+static VkResult
+kk_take_mtl_device(struct kk_physical_device *pdev, mtl_device **out)
 {
 #if KK_REMOTE
-   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
-   simple_mtx_lock(&lock);
-   if (mtl_device_is_lost(pdev->mtl_dev_handle)) {
+   /* Allow a restarting helper six attempts, 100 ms apart. Other callers
+    * can take a recovered context while this one sleeps. */
+   for (unsigned attempt = 0; attempt < 6; attempt++) {
+      if (attempt)
+         os_time_sleep(100000);
+
+      mtl_device *old = kk_lock_mtl_device(pdev);
+      if (!mtl_device_is_lost(old)) {
+         *out = mtl_retain(old);
+         kk_unlock_mtl_device(pdev);
+         return VK_SUCCESS;
+      }
+
       mtl_device *fresh = mtl_device_create();
-      if (fresh) {
+      int err = fresh ? ENODEV : errno;
+      if (fresh && !mtl_device_is_lost(fresh)) {
+         pdev->mtl_dev_handle = fresh;
+         *out = mtl_retain(fresh);
+         kk_unlock_mtl_device(pdev);
+         mtl_release(old);
          mesa_logw("kk: the device's context was lost; a new one for the "
                    "devices made from now on");
-         mtl_device *old = pdev->mtl_dev_handle;
-         pdev->mtl_dev_handle = fresh;
-         mtl_release(old);
+         return VK_SUCCESS;
+      }
+      kk_unlock_mtl_device(pdev);
+      mtl_release(fresh);
+      switch (err) {
+      case ENODEV:
+         break;
+      case ENOMEM:
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      case EMFILE: /* The kernel has no free context slot. */
+         return VK_ERROR_TOO_MANY_OBJECTS;
+      default:
+         return VK_ERROR_INITIALIZATION_FAILED;
       }
    }
-   mtl_device *mtl = mtl_retain(pdev->mtl_dev_handle);
-   simple_mtx_unlock(&lock);
-   return mtl;
+   return VK_ERROR_DEVICE_LOST;
 #else
-   return pdev->mtl_dev_handle;
+   *out = pdev->mtl_dev_handle;
+   return VK_SUCCESS;
 #endif
 }
 
@@ -305,6 +341,112 @@ kk_get_timestamp(struct vk_device *device, uint64_t *timestamp)
    return VK_SUCCESS;
 }
 
+#if KK_REMOTE
+static simple_mtx_t kk_device_fault_lock = SIMPLE_MTX_INITIALIZER;
+
+static void
+kk_record_device_fault(struct kk_device *dev, const struct mtl_device_fault *ctx,
+                       const char *fallback)
+{
+   simple_mtx_lock(&kk_device_fault_lock);
+   VkDeviceFaultVendorInfoEXT *fault = &dev->fault;
+   char *desc = fault->description;
+   if (desc[0])
+      goto unlock;
+
+   struct mtl_device_fault snapshot;
+   if (!ctx && mtl_device_get_fault(dev->mtl_handle, &snapshot))
+      ctx = &snapshot;
+
+   if (!ctx) {
+      snprintf(desc, VK_MAX_DESCRIPTION_SIZE, "%s", fallback);
+      goto unlock;
+   }
+
+   fault->vendorFaultCode = ctx->error;
+   if (ctx->state == KOSM_STATE_HELPER_GONE ||
+       ctx->state == KOSM_STATE_OK) {
+      snprintf(desc, VK_MAX_DESCRIPTION_SIZE,
+               "Kosmodrom context %u: graphics helper unavailable (context state %u, helper state %u)",
+               ctx->context, ctx->state, ctx->helper_state);
+   } else if (ctx->state == KOSM_STATE_REFUSED && ctx->error) {
+      fault->vendorFaultData = ctx->error_pos;
+      snprintf(desc, VK_MAX_DESCRIPTION_SIZE,
+               "Kosmodrom context %u: record refused (error %u, ring position %" PRIu64 ", opcode 0x%02x)",
+               ctx->context, ctx->error, ctx->error_pos, ctx->error_op);
+   } else if (ctx->state == KOSM_STATE_LOST && ctx->error == KOSM_ERR_METAL) {
+      fault->vendorFaultData = ctx->error_detail;
+      snprintf(desc, VK_MAX_DESCRIPTION_SIZE,
+               "Kosmodrom context %u: Metal command buffer error %u",
+               ctx->context, ctx->error_detail);
+   } else if (ctx->state == KOSM_STATE_LOST && ctx->error == KOSM_ERR_TIMEOUT) {
+      snprintf(desc, VK_MAX_DESCRIPTION_SIZE,
+               "Kosmodrom context %u: exported fence timed out", ctx->context);
+   } else {
+      snprintf(desc, VK_MAX_DESCRIPTION_SIZE,
+               "Kosmodrom context %u lost (state %u, error %u)",
+               ctx->context, ctx->state, ctx->error);
+   }
+
+unlock:
+   simple_mtx_unlock(&kk_device_fault_lock);
+}
+
+VkResult
+_kk_device_set_lost(struct kk_device *dev, const char *file, int line,
+                    const char *fmt, ...)
+{
+   char description[VK_MAX_DESCRIPTION_SIZE];
+   va_list args;
+   va_start(args, fmt);
+   vsnprintf(description, sizeof(description), fmt, args);
+   va_end(args);
+
+   kk_record_device_fault(dev, NULL, description);
+   return _vk_device_set_lost(&dev->vk, file, line, "%s", description);
+}
+
+static VkResult
+kk_device_check_status(struct vk_device *device)
+{
+   struct kk_device *dev = container_of(device, struct kk_device, vk);
+   struct mtl_device_fault fault;
+   if (!mtl_device_get_fault(dev->mtl_handle, &fault))
+      return VK_SUCCESS;
+
+   kk_record_device_fault(dev, &fault, NULL);
+   return vk_device_set_lost(device, "%s", dev->fault.description);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_GetDeviceFaultInfoEXT(VkDevice device, VkDeviceFaultCountsEXT *pFaultCounts,
+                         VkDeviceFaultInfoEXT *pFaultInfo)
+{
+   VK_FROM_HANDLE(kk_device, dev, device);
+   kk_record_device_fault(dev, NULL, "Kosmodrom device lost");
+
+   const uint32_t available = dev->fault.vendorFaultCode != KOSM_ERR_NONE;
+   pFaultCounts->addressInfoCount = 0;
+   pFaultCounts->vendorBinarySize = 0;
+   if (!pFaultInfo) {
+      pFaultCounts->vendorInfoCount = available;
+      return VK_SUCCESS;
+   }
+
+   const uint32_t capacity = pFaultCounts->vendorInfoCount;
+   pFaultCounts->vendorInfoCount = 0;
+   memcpy(pFaultInfo->description, dev->fault.description,
+          sizeof(pFaultInfo->description));
+
+   if (available && capacity && pFaultInfo->pVendorInfos) {
+      pFaultInfo->pVendorInfos[0] = dev->fault;
+      pFaultCounts->vendorInfoCount = 1;
+   }
+
+   return capacity < available ? VK_INCOMPLETE : VK_SUCCESS;
+}
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_CreateDevice(VkPhysicalDevice physicalDevice,
                 const VkDeviceCreateInfo *pCreateInfo,
@@ -342,7 +484,11 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_alloc;
 
    dev->vk.shader_ops = &kk_device_shader_ops;
-   dev->mtl_handle = kk_take_mtl_device(pdev);
+   result = kk_take_mtl_device(pdev, &dev->mtl_handle);
+   if (result != VK_SUCCESS) {
+      result = vk_error(pdev, result);
+      goto fail_vk_device;
+   }
 #if KK_PVG && defined(_WIN32)
    simple_mtx_init(&dev->d3d11_lock, mtx_plain);
 #endif
@@ -352,14 +498,18 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    /* Create a new Metal pipeline compiler for the device */
    dev->mtl_compiler_handle = kk_acquire_compiler(dev);
-   if (dev->mtl_compiler_handle == NULL)
+   if (dev->mtl_compiler_handle == NULL) {
+      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto fail_init;
+   }
 
    /* We need to initialize the device residency set before any bo is created. */
    simple_mtx_init(&dev->residency_set.mutex, mtx_plain);
    dev->residency_set.handle = mtl_new_residency_set(dev->mtl_handle);
-   if (dev->residency_set.handle == NULL)
-      goto fail_compiler;
+   if (dev->residency_set.handle == NULL) {
+      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto fail_residency_mutex;
+   }
    kk_device_init_buffer_pages(dev);
 
    if (pCreateInfo->queueCreateInfoCount > 0) {
@@ -405,6 +555,9 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->gpu_capture_active = true;
    }
 
+#if KK_REMOTE
+   dev->vk.check_status = kk_device_check_status;
+#endif
    *pDevice = kk_device_to_handle(dev);
 
    return VK_SUCCESS;
@@ -425,11 +578,19 @@ fail_queue:
 fail_vab_memory:
    kk_device_finish_buffer_pages(dev);
    mtl_release(dev->residency_set.handle);
+fail_residency_mutex:
    simple_mtx_destroy(&dev->residency_set.mutex);
-fail_compiler:
    kk_release_compiler(dev);
 fail_init:
+#if KK_REMOTE
+   if (mtl_device_is_lost(dev->mtl_handle))
+      result = VK_ERROR_DEVICE_LOST;
+#endif
+#if KK_PVG && defined(_WIN32)
+   simple_mtx_destroy(&dev->d3d11_lock);
+#endif
    kk_put_mtl_device(dev);
+fail_vk_device:
    vk_device_finish(&dev->vk);
 fail_alloc:
    vk_free(&dev->vk.alloc, dev);
