@@ -1050,7 +1050,10 @@ kk_init_heap(const void *data)
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    size_t size = 128 * 1024 * 1024;
-#if KK_AIR
+#if defined(_WIN32) && !defined(_WIN64)
+   /* Keep 32-bit process VA footprint bounded. */
+   size = 16 * 1024 * 1024;
+#elif KK_AIR
    /* The guest's kernel driver makes buffer objects of at most 64 MiB. */
    size = 64 * 1024 * 1024;
 #endif
@@ -1205,7 +1208,7 @@ kk_upload_vertex_params(struct kk_cmd_buffer *cmd,
        *    dEQP-VK.pipeline.monolithic.no_position.explicit_declarations.basic.single_view.v0_g1
        */
       if (vb_size)
-         params.output_buffer = kk_pool_alloc(cmd, vb_size, 4).gpu;
+         params.output_buffer = kk_pool_alloc_gpu(cmd, vb_size, 4).gpu;
       else
          params.output_buffer = 0u;
    }
@@ -1271,18 +1274,19 @@ kk_upload_tess_params(struct kk_cmd_buffer *cmd, struct poly_tess_params *out,
       uint32_t count_offs = alloc;
       alloc += unrolled_patches * sizeof(uint32_t);
 
-      /* Single API draw */
-      uint32_t draw_offs = alloc;
-      alloc += draw_stride_B;
-
-      struct kk_ptr ptr = kk_pool_alloc(cmd, alloc, 4);
-      gfx->tess.out_draws_addr = ptr.gpu + draw_offs;
+      struct kk_ptr ptr = kk_pool_alloc_gpu(cmd, alloc, 4);
+      struct kk_ptr draw_ptr = kk_pool_alloc(cmd, draw_stride_B, 4);
+      if (unlikely(!ptr.gpu || !draw_ptr.gpu)) {
+         memset(out, 0, sizeof(*out));
+         return;
+      }
+      gfx->tess.out_draws_addr = draw_ptr.gpu;
       uint64_t addr = ptr.gpu;
       args.tcs_buffer = addr + tcs_out_offs;
       args.patches_per_instance = in_patches;
       args.coord_allocs = addr + patch_coord_offs;
       args.nr_patches = unrolled_patches;
-      args.out_draws = addr + draw_offs;
+      args.out_draws = draw_ptr.gpu;
       args.counts = addr + count_offs;
    } else {
       /* Allocate 3x indirect global+local grids for VS/TCS/tess */
@@ -1439,14 +1443,14 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
 
       if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
          uint32_t size_B = gfx->gs.index_count * sizeof(uint32_t);
-         params.output_index_buffer = kk_pool_alloc(cmd, size_B, 4).gpu;
+         params.output_index_buffer = kk_pool_alloc_gpu(cmd, size_B, 4).gpu;
          gfx->gs.index.addr = params.output_index_buffer;
          gfx->gs.index.range = size_B;
       }
 
       uint32_t counts_B = params.input_primitives * params.count_buffer_stride;
       if (gs->xfb && gs->prefix_sum && counts_B)
-         params.count_buffer = kk_pool_alloc(cmd, counts_B, 4).gpu;
+         params.count_buffer = kk_pool_alloc_gpu(cmd, counts_B, 4).gpu;
    }
 
    if (shape == POLY_GS_SHAPE_STATIC_INDEXED) {
@@ -2023,6 +2027,8 @@ kk_sanitize_index_range(struct kk_cmd_buffer *cmd, struct kk_addr_range range)
       if (!gfx->index.null_addr) {
          struct kk_ptr null_alloc =
             kk_pool_alloc(cmd, sizeof(uint32_t), sizeof(uint32_t));
+         if (unlikely(!null_alloc.cpu || !null_alloc.gpu))
+            return (struct kk_addr_range){0};
          *(uint32_t *)null_alloc.cpu = 0u;
 
          gfx->index.null_addr = null_alloc.gpu;
@@ -2288,7 +2294,7 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
       struct kk_ptr tess_args =
          kk_pool_alloc(cmd, sizeof(struct poly_tess_params), 4);
       gfx->per_draw_data.tess_params = tess_args.gpu;
-      if (tess_args.gpu) {
+      if (tess_args.cpu) {
          kk_upload_tess_params(cmd, tess_args.cpu, draw);
       }
    }

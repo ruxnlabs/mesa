@@ -106,7 +106,13 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
       caps->registry_id = dev.registryID;
       caps->max_buffer_length = dev.maxBufferLength;
       caps->recommended_working_set = dev.recommendedMaxWorkingSetSize;
-      caps->timestamp_frequency = 1000000000ull; /* GPU times are in ns */
+      uint64_t qtf = [dev queryTimestampFrequency];
+      if (!qtf) {
+         mach_timebase_info_data_t tb;
+         mach_timebase_info(&tb);
+         qtf = 1000000000ull * tb.denom / tb.numer;
+      }
+      caps->timestamp_frequency = qtf;
       uint32_t family = 0;
       for (uint32_t f = MTLGPUFamilyApple1; f <= MTLGPUFamilyApple1 + 20; f++)
          if ([dev supportsFamily:(MTLGPUFamily)f])
@@ -137,7 +143,8 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
             caps->sample_counts |= 1u << s;
       caps->features = KOSM_FEATURE_PRIVATE_TEXTURES | KOSM_FEATURE_METALLIB |
                        KOSM_FEATURE_MSL | KOSM_FEATURE_SURFACE_RGBA8 |
-                       KOSM_FEATURE_SURFACE_TEXTURE_WIDTH;
+                       KOSM_FEATURE_SURFACE_TEXTURE_WIDTH |
+                       KOSM_FEATURE_MESH | KOSM_FEATURE_TIMESTAMPS;
       if (dev.supportsBCTextureCompression)
          caps->features |= KOSM_FEATURE_BC | KOSM_FEATURE_BC_3D;
       if (dev.supports32BitFloatFiltering)
@@ -187,10 +194,11 @@ kh_x_clock(void *device, struct kosm_device_page *dp, int64_t counter_offset)
       [dev sampleTimestamps:&cpu gpuTimestamp:&gpu];
       mach_timebase_info_data_t tb;
       mach_timebase_info(&tb);
+      uint64_t ts_freq = dp->caps.timestamp_frequency;
       dp->clock_seq = 1;
       atomic_thread_fence(memory_order_release);
       dp->host_counter = mach_absolute_time();
-      dp->gpu_ts = gpu;
+      dp->gpu_ts = ts_freq ? (uint64_t)((__uint128_t)gpu * ts_freq / 1000000000ull) : gpu;
       dp->counter_offset = counter_offset;
       dp->counter_frequency = 1000000000ull * tb.denom / tb.numer;
       atomic_thread_fence(memory_order_release);
@@ -627,5 +635,99 @@ kh_x_fill_mode(void *encoder, uint32_t mode)
    @autoreleasepool {
       [(id<MTL4RenderCommandEncoder>)encoder
          setTriangleFillMode:(MTLTriangleFillMode)mode];
+   }
+}
+
+/* ------------------------------------------------------------------------
+ * Protocol 1.10 Metal helpers
+ * ------------------------------------------------------------------------ */
+
+void *
+kh_x_new_counter_heap(void *device, uint32_t count)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTL4CounterHeapDescriptor *d = [[MTL4CounterHeapDescriptor new] autorelease];
+      d.type = MTL4CounterHeapTypeTimestamp;
+      d.count = count;
+      NSError *err = nil;
+      id<MTL4CounterHeap> ch = [dev newCounterHeapWithDescriptor:d error:&err];
+      if (!ch && err)
+         NSLog(@"kosm_host: counter heap refused: %@", err.localizedDescription);
+      return ch;
+   }
+}
+
+void
+kh_x_render_timestamp(void *encoder, uint32_t granularity, uint32_t stages,
+                      void *heap, uint32_t index)
+{
+   @autoreleasepool {
+      [(id<MTL4RenderCommandEncoder>)encoder
+         writeTimestampWithGranularity:(MTL4TimestampGranularity)(granularity ? 1 : 0)
+                            afterStage:(MTLRenderStages)stages
+                              intoHeap:(id<MTL4CounterHeap>)heap
+                               atIndex:index];
+   }
+}
+
+void
+kh_x_compute_timestamp(void *encoder, uint32_t granularity,
+                       void *heap, uint32_t index)
+{
+   @autoreleasepool {
+      [(id<MTL4ComputeCommandEncoder>)encoder
+         writeTimestampWithGranularity:(MTL4TimestampGranularity)(granularity ? 1 : 0)
+                              intoHeap:(id<MTL4CounterHeap>)heap
+                               atIndex:index];
+   }
+}
+
+void
+kh_x_cb_timestamp(void *cmdbuf, void *heap, uint32_t index)
+{
+   @autoreleasepool {
+      [(id<MTL4CommandBuffer>)cmdbuf
+         writeTimestampIntoHeap:(id<MTL4CounterHeap>)heap
+                        atIndex:index];
+   }
+}
+
+void
+kh_x_resolve_counters(void *cmdbuf, void *heap, uint32_t start, uint32_t count,
+                      uint64_t dst_addr, uint64_t dst_len,
+                      void *wait_fence, void *update_fence)
+{
+   @autoreleasepool {
+      [(id<MTL4CommandBuffer>)cmdbuf
+         resolveCounterHeap:(id<MTL4CounterHeap>)heap
+                  withRange:NSMakeRange(start, count)
+                 intoBuffer:MTL4BufferRangeMake(dst_addr, dst_len)
+                  waitFence:(id<MTLFence>)wait_fence
+                updateFence:(id<MTLFence>)update_fence];
+   }
+}
+
+void
+kh_x_draw_mesh(void *encoder, const uint32_t grid[3],
+               const uint32_t object_tg[3], const uint32_t mesh_tg[3])
+{
+   @autoreleasepool {
+      [(id<MTL4RenderCommandEncoder>)encoder
+            drawMeshThreadgroups:MTLSizeMake(grid[0], grid[1], grid[2])
+         threadsPerObjectThreadgroup:MTLSizeMake(object_tg[0], object_tg[1], object_tg[2])
+           threadsPerMeshThreadgroup:MTLSizeMake(mesh_tg[0], mesh_tg[1], mesh_tg[2])];
+   }
+}
+
+void
+kh_x_draw_mesh_indirect(void *encoder, uint64_t indirect_addr,
+                        const uint32_t object_tg[3], const uint32_t mesh_tg[3])
+{
+   @autoreleasepool {
+      [(id<MTL4RenderCommandEncoder>)encoder
+         drawMeshThreadgroupsWithIndirectBuffer:indirect_addr
+                    threadsPerObjectThreadgroup:MTLSizeMake(object_tg[0], object_tg[1], object_tg[2])
+                      threadsPerMeshThreadgroup:MTLSizeMake(mesh_tg[0], mesh_tg[1], mesh_tg[2])];
    }
 }

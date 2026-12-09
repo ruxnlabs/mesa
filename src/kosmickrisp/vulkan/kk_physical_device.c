@@ -1176,6 +1176,9 @@ kk_guest_heap(struct kk_physical_device *pdev)
    } else if (os_get_total_physical_memory(&total_B)) {
       heap_B = MAX2(total_B / KK_GUEST_HEAP_SHARE, KK_GUEST_HEAP_LEAST_B);
       heap_B = MIN2(ROUND_DOWN_TO(heap_B, 1 << 20), task_B);
+#if defined(_WIN32) && !defined(_WIN64)
+      heap_B = MIN2(heap_B, 256ull << 20);
+#endif
       by_rule = true;
    }
 
@@ -1308,7 +1311,11 @@ kk_get_texture_heap_size(struct kk_physical_device *pdev)
       const char *by_hand = getenv("KK_PVG_TEXTURE_HEAP_MB");
       const uint64_t mib = by_hand ? strtoull(by_hand, NULL, 10) : 0;
 #ifdef _WIN32
+#ifndef _WIN64
+      const uint64_t win_cap = 2048ull << 20;
+#else
       const uint64_t win_cap = 4096ull << 20;
+#endif
       pdev->texture_heap_B =
          mib ? MIN2(mib << 20, task_B) : MIN2(task_B, win_cap);
 #else
@@ -1630,11 +1637,17 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    }
 #endif
 
+   VkMemoryPropertyFlags sys_flags =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+      VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+#if defined(_WIN32) && !defined(_WIN64)
+   if (pdev->pageless_types)
+      sys_flags &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+#endif
    pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .propertyFlags = sys_flags,
       .heapIndex = sysmem_heap_idx,
    };
 

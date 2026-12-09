@@ -21,7 +21,11 @@
 #include "util/format/u_format.h"
 #include "util/u_math.h"
 
+#if defined(_WIN32) && !defined(_WIN64)
+#define KOSM_ARENA_BYTES (4ull * 1024 * 1024)
+#else
 #define KOSM_ARENA_BYTES (64ull * 1024 * 1024)
+#endif
 #define KOSM_ARENA_BASE (1ull << 32) /* vma offsets: 0 means none */
 
 /* --- heaps --------------------------------------------------------------- */
@@ -52,14 +56,34 @@ heap_destroy(struct kosm_object *object)
       kosm_wsi_surface_free(&dev->k, &heap->surface);
       return;
    }
+   struct kosm_arena *empty_arena = NULL;
    if (heap->arena) {
-      util_vma_heap_free(&heap->arena->vma, KOSM_ARENA_BASE + heap->offset,
-                         heap->size);
-      heap->arena->used -= heap->size;
+      struct kosm_arena *a = heap->arena;
+      uint64_t pos = __atomic_load_n(&heap->named_pos, __ATOMIC_ACQUIRE);
+      if (pos > a->named_pos)
+         a->named_pos = pos;
+      util_vma_heap_free(&a->vma, KOSM_ARENA_BASE + heap->offset, heap->size);
+      a->used -= heap->size;
+      if (a->used == 0 &&
+          util_dynarray_num_elements(&dev->arenas, struct kosm_arena *) > 1) {
+         util_dynarray_delete_unordered(&dev->arenas, struct kosm_arena *, a);
+         if (a->region.id < dev->k.regions_count)
+            dev->regions[a->region.id] = NULL;
+         empty_arena = a;
+      }
    } else {
       kosm_region_free(dev, heap->region);
    }
    pthread_mutex_unlock(&dev->mem_lock);
+   if (empty_arena) {
+      kosm_ring_read_wait(dev, empty_arena->named_pos);
+      kosm_kernel_region_free(&dev->k, empty_arena->region.id,
+                              empty_arena->region.serial,
+                              empty_arena->region.cpu,
+                              empty_arena->region.size);
+      util_vma_heap_finish(&empty_arena->vma);
+      free(empty_arena);
+   }
    __atomic_sub_fetch(&dev->paged_bytes, heap->size, __ATOMIC_RELAXED);
 }
 
@@ -117,8 +141,13 @@ mtl_new_heap(mtl_device *device, uint64_t size,
              enum mtl_resource_options resource_options)
 {
    struct kosm_device *dev = device;
+#if defined(_WIN32) && !defined(_WIN64)
+   if (size >= KOSM_ARENA_BYTES / 2)
+      return heap_alone(dev, size);
+#else
    if (size > KOSM_ARENA_BYTES / 2)
       return heap_alone(dev, size);
+#endif
    struct kosm_heap *heap = heap_new(dev, size);
    if (!heap)
       return NULL;
@@ -146,6 +175,7 @@ mtl_new_heap(mtl_device *device, uint64_t size,
    heap->arena = arena;
    heap->region = &arena->region;
    heap->offset = at - KOSM_ARENA_BASE;
+#if !(defined(_WIN32) && !defined(_WIN64))
    /* the next arena before this one is full, so that a new heap seldom
     * waits for a region's base (W1) */
    bool spare = arena->used * 4 > KOSM_ARENA_BYTES * 3;
@@ -153,6 +183,7 @@ mtl_new_heap(mtl_device *device, uint64_t size,
       spare &= (*a)->used * 4 > KOSM_ARENA_BYTES * 3;
    if (spare)
       arena_new(dev);
+#endif
    pthread_mutex_unlock(&dev->mem_lock);
    __atomic_add_fetch(&dev->paged_bytes, heap->size, __ATOMIC_RELAXED);
    return heap;

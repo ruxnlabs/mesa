@@ -67,7 +67,7 @@
 /* "KKR1" in ASCII, from the protocol's working name; the wire keeps it. */
 #define KOSM_MAGIC         0x31524b4bu
 #define KOSM_VERSION_MAJOR 1u
-#define KOSM_VERSION_MINOR 9u
+#define KOSM_VERSION_MINOR 10u
 #define KOSM_VERSION       ((KOSM_VERSION_MAJOR << 16) | KOSM_VERSION_MINOR)
 
 #define KOSM_HOST_PAGE     16384u /* regions and blocks are aligned to it */
@@ -282,6 +282,11 @@ enum kosm_op {
    KOSM_OP_S_BLEND_COLOR = 0x85,
    KOSM_OP_S_DISPATCH_GROUPS = 0x86,
    KOSM_OP_S_FILL_MODE = 0x87,
+   /* 1.10 adds 0x0b, 0x49, 0x64, 0x79 (finalized) and 0x88..0x8b (mesh & cb ts) */
+   KOSM_OP_CREATE_MESH_PIPELINE = 0x88,
+   KOSM_OP_S_DRAW_MESH = 0x89,
+   KOSM_OP_S_DRAW_MESH_INDIRECT = 0x8a,
+   KOSM_OP_S_CB_TIMESTAMP = 0x8b,
 
    KOSM_OP_EXTENDED = 0xff,
 };
@@ -323,10 +328,13 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 /* textures of ASTC formats, LDR (unorm, sRGB) and HDR (1.9 addition), blocks
  * of 4x4 to 12x12 */
 #define KOSM_FEATURE_ASTC              (1u << 12)
-
 /* Experimental placement sparse buffers. Buffer pages only; independent
  * of sparse_tile_bytes and of the Vulkan sparse feature bits. */
 #define KOSM_FEATURE_SPARSE_BUFFER_BIND (1u << 13)
+/* Metal 4 object/mesh render pipelines and mesh draws (1.10 addition) */
+#define KOSM_FEATURE_MESH              (1u << 14)
+/* MTL4CounterHeap GPU timestamps and resolveCounterHeap (1.10 addition) */
+#define KOSM_FEATURE_TIMESTAMPS        (1u << 15)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
