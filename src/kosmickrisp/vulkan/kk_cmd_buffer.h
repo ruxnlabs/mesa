@@ -337,6 +337,10 @@ struct kk_cmd_buffer {
 
    struct kk_uploader uploader;
 
+   /* Scratch pageless GPU-only upload chunk for large per-draw allocations */
+   struct kk_bo *gpu_bo;
+   uint32_t gpu_offset;
+
    /* Owned large BOs */
    struct util_dynarray large_bos;
 
@@ -417,6 +421,9 @@ void kk_meta_resolve_rendering(struct kk_cmd_buffer *cmd,
 
 struct kk_ptr kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size,
                             uint32_t alignment);
+
+struct kk_ptr kk_pool_alloc_gpu(struct kk_cmd_buffer *cmd, uint32_t size,
+                                uint32_t alignment);
 
 struct kk_ptr kk_pool_upload(struct kk_cmd_buffer *cmd, const void *data,
                              uint32_t size, uint32_t alignment);

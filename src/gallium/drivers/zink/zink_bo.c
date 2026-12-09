@@ -1443,14 +1443,20 @@ zink_bo_init(struct zink_screen *screen)
    uint64_t total_mem = 0;
    for (uint32_t i = 0; i < screen->info.mem_props.memoryHeapCount; ++i)
       total_mem += screen->info.mem_props.memoryHeaps[i].size;
+   uint64_t cache_cap = total_mem / 8;
+   unsigned max_slab_order = 20;
+#if defined(_WIN32) && !defined(_WIN64)
+   cache_cap = MIN2(cache_cap, 32ull << 20);
+   max_slab_order = 18;
+#endif
    /* Create managers. */
    pb_cache_init(&screen->pb.bo_cache, screen->info.mem_props.memoryTypeCount,
                  500000, 1.5f, 0,
-                 total_mem / 8, offsetof(struct zink_bo, cache_entry), screen,
+                 cache_cap, offsetof(struct zink_bo, cache_entry), screen,
                  (void*)bo_destroy, (void*)bo_can_reclaim);
 
    if (!pb_slabs_init(&screen->pb.bo_slabs,
-                        MIN_SLAB_ORDER, 20,
+                        MIN_SLAB_ORDER, max_slab_order,
                         screen->info.mem_props.memoryTypeCount, true,
                         screen,
                         bo_can_reclaim_slab,

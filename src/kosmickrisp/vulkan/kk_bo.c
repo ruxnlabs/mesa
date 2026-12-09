@@ -194,6 +194,26 @@ kk_alloc_bo_pageless(struct kk_device *dev, struct vk_object_base *log_obj,
 }
 #endif
 
+#if KK_REMOTE
+VkResult
+kk_alloc_bo_private(struct kk_device *dev, struct vk_object_base *log_obj,
+                    uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out)
+{
+   uint64_t aligned = align_B ? align64(size_B, align_B) : size_B;
+   VkResult result = kk_alloc_bo_pageless(dev, log_obj, aligned, bo_out);
+   if (result != VK_SUCCESS)
+      return result;
+   (*bo_out)->gpu = mtl_buffer_get_gpu_address((*bo_out)->map);
+   if (!(*bo_out)->gpu) {
+      kk_destroy_bo(dev, *bo_out);
+      *bo_out = NULL;
+      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "private buffer GPU address failed");
+   }
+   return VK_SUCCESS;
+}
+#endif
+
 void
 kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo)
 {
