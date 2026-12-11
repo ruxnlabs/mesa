@@ -67,7 +67,7 @@
 /* "KKR1" in ASCII, from the protocol's working name; the wire keeps it. */
 #define KOSM_MAGIC         0x31524b4bu
 #define KOSM_VERSION_MAJOR 1u
-#define KOSM_VERSION_MINOR 11u
+#define KOSM_VERSION_MINOR 12u
 #define KOSM_VERSION       ((KOSM_VERSION_MAJOR << 16) | KOSM_VERSION_MINOR)
 
 #define KOSM_HOST_PAGE     16384u /* regions and blocks are aligned to it */
@@ -344,8 +344,13 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 /* 1.11: owned SURFACE_NEW, REGION_NEW and SHOW accept linear RGBA16Float
  * (Metal 115, eight bytes per pixel, scRGB). Mapper SHOW remains BGRA8. */
 #define KOSM_FEATURE_SURFACE_FP16      (1u << 16)
-/* Bit 17 is reserved for Windows HDR10 (windows-kosm-hdr10, not merged yet).
- * Bit 18 is tentative, to agree with xnixy. */
+/* 1.12, tentative: owned RGB10A2Unorm (90) / BGR10A2Unorm (94).
+ * NEW and REGION specify storage, SHOW arg selects transfer. For packed
+ * pixels arg zero is SDR (G22 P709); arg one is ST 2084 with BT.2020 RGB.
+ * BGRA8 SDR and FP16 linear scRGB retain the original arg zero. */
+#define KOSM_FEATURE_SURFACE_HDR10     (1u << 17)
+#define KOSM_SHOW_PQ                   1u
+/* Bit 18 is tentative, to agree with xnixy. */
 #define KOSM_FEATURE_RAY_QUERY         (1u << 18)
 
 struct kosm_caps {
