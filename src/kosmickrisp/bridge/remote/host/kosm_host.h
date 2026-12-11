@@ -131,6 +131,10 @@ typedef void (*kosm_host_log_fn)(void *user, int level, const char *line);
  * (Metal format 115). With show and no mapper, opt in to advertising
  * KOSM_FEATURE_SURFACE_FP16 for owned surfaces on capable devices. */
 #define KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16 (1ull << 0)
+/* Opt in to packed 10-bit textures; the callback receives the storage
+ * format with KOSM_HOST_SHOW_PQ set only for a PQ/BT.2020 SHOW. */
+#define KOSM_HOST_OWNED_SCANOUT_HDR10 (1ull << 1)
+#define KOSM_HOST_SHOW_PQ (1u << 31)
 
 struct kosm_host_config {
    uint32_t struct_size;        /* sizeof(struct kosm_host_config) */

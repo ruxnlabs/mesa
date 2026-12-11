@@ -705,7 +705,7 @@ kosm_host_shown(struct kosm_host *h, uint64_t seq, int shown)
  * mapping id by the callee, which holds the mapper. A record that is not
  * handed on is answered here, so the guest's flip never waits for nothing. */
 static void
-show(struct kosm_host *h, const struct kosm_k_show *rec)
+show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t transfer)
 {
    const uint32_t mapping_id = rec->mapping_id;
    const uint32_t width = rec->width, height = rec->height;
@@ -728,6 +728,10 @@ show(struct kosm_host *h, const struct kosm_k_show *rec)
    else
       fits = mapping_id && width && height && width <= 16384 && height <= 16384 &&
              pitch / 4 >= width && pitch <= 4 * 16384 + 64 && format == KH_SHOW_BGRA8;
+   if (transfer && !(transfer == KOSM_SHOW_PQ &&
+                     (h->dp->caps.features & KOSM_FEATURE_SURFACE_HDR10) &&
+                     (format == KH_SHOW_RGB10 || format == KH_SHOW_BGR10)))
+      fits = false;
    if (!h->cfg.show || !fits) {
       if (h->show_complaints++ < 8)
          kh_log(h, KOSM_HOST_LOG_WARN,
@@ -736,7 +740,7 @@ show(struct kosm_host *h, const struct kosm_k_show *rec)
       kosm_host_shown(h, seq, 0);
       return;
    }
-   h->cfg.show(h->cfg.user, mapping_id, width, height, pitch, format, seq);
+   h->cfg.show(h->cfg.user, mapping_id, width, height, pitch, format | (transfer ? KOSM_HOST_SHOW_PQ : 0), seq);
 }
 
 /* The mode list (1.8): the seq is odd while the list is written, so a guest
@@ -901,8 +905,8 @@ kring_drain(struct kosm_host *h)
             kh_region_free(h->ctx[arg], (const void *)rec);
          break;
       case KOSM_OP_K_SHOW:
-         if (words == KOSM_WORDS(struct kosm_k_show) && arg == 0)
-            show(h, (const void *)rec);
+         if (words == KOSM_WORDS(struct kosm_k_show))
+            show(h, (const void *)rec, arg);
          break;
       case KOSM_OP_K_DISPLAY:
       case KOSM_OP_K_CURSOR:
@@ -1208,9 +1212,13 @@ kosm_host_start(const struct kosm_host_config *config)
       dp->caps.features |= KOSM_FEATURE_SURFACES;
       if (h->cfg.show && !h->cfg.retain_surface &&
           (h->cfg.owned_scanout_flags & KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16)) {
-         h->own_fp16_align = kh_x_owned_fp16_align(h->device, dp->caps.linear_align_log2[KH_SHOW_FP16]);
+         h->own_fp16_align = kh_x_owned_align(h->device, KH_SHOW_FP16, dp->caps.linear_align_log2[KH_SHOW_FP16]);
          if (h->own_fp16_align)
             dp->caps.features |= KOSM_FEATURE_SURFACE_FP16;
+         if (h->own_fp16_align && (h->cfg.owned_scanout_flags & KOSM_HOST_OWNED_SCANOUT_HDR10) &&
+             kh_x_owned_align(h->device, KH_SHOW_RGB10, dp->caps.linear_align_log2[KH_SHOW_RGB10]) &&
+             kh_x_owned_align(h->device, KH_SHOW_BGR10, dp->caps.linear_align_log2[KH_SHOW_BGR10]))
+            dp->caps.features |= KOSM_FEATURE_SURFACE_HDR10;
       }
    }
    kh_x_clock(h->device, dp, config->counter_offset);
