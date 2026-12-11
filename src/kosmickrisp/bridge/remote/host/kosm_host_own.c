@@ -171,11 +171,13 @@ kh_own_new(struct kosm_host *h, const struct kosm_k_surface_new *rec)
       return;
    const bool fp16 = format == KH_SHOW_FP16;
    const uint32_t bpp = fp16 ? 8 : 4;
-   const uint8_t bgra_align_log2 = h->dp->caps.linear_align_log2[KH_SHOW_BGRA8];
+   const bool packed = (format == KH_SHOW_RGB10 || format == KH_SHOW_BGR10) &&
+                       (h->dp->caps.features & KOSM_FEATURE_SURFACE_HDR10);
+   const uint8_t bgra_align_log2 = h->dp->caps.linear_align_log2[packed ? format : KH_SHOW_BGRA8];
    const uint32_t bgra_align = bgra_align_log2 < 32 ? 1u << bgra_align_log2 : 0;
    const uint32_t align = fp16 ? h->own_fp16_align : bgra_align;
    if (!id || id >= KOSM_SURFACES_MOST || !width || !height || width > 16384 ||
-       height > 16384 || (format != KH_SHOW_BGRA8 && !fp16) ||
+       height > 16384 || (format != KH_SHOW_BGRA8 && !fp16 && !packed) ||
        pitch / bpp < width || pitch > bpp * 16384 + 64 || !align || pitch % align ||
        !size || size % KOSM_HOST_PAGE || (uint64_t)pitch * height > size ||
        size > h->dp->caps.max_region_size) {
