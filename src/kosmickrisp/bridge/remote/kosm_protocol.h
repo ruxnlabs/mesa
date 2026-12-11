@@ -288,7 +288,7 @@ enum kosm_op {
    KOSM_OP_S_DRAW_MESH_INDIRECT = 0x8a,
    KOSM_OP_S_CB_TIMESTAMP = 0x8b,
 
-   /* Experimental, negotiated independently of the minor version. */
+   /* Variable-geometry ray queries (KOSM_FEATURE_RAY_QUERY). */
    KOSM_OP_QUERY_AS_SIZES = 0x0c,
    KOSM_OP_CREATE_AS = 0x0d,
    KOSM_OP_S_BUILD_AS = 0x7a,
@@ -350,7 +350,7 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
  * BGRA8 SDR and FP16 linear scRGB retain the original arg zero. */
 #define KOSM_FEATURE_SURFACE_HDR10     (1u << 17)
 #define KOSM_SHOW_PQ                   1u
-/* Bits 16/17 are Windows FP16/HDR10. Bit 18 is tentative. */
+/* Variable-geometry acceleration structure builds and inline ray queries. */
 #define KOSM_FEATURE_RAY_QUERY         (1u << 18)
 
 struct kosm_caps {
@@ -372,7 +372,7 @@ struct kosm_caps {
    uint32_t max_region_size;           /* bytes, <= 4 GiB - KOSM_HOST_PAGE */
    uint32_t os_version;                /* the Mac's macOS: major << 16 |
                                           minor << 8 | patch (1.1) */
-   uint32_t ray_query_abi;             /* 1: variable-size AS and device instance data */
+   uint32_t pad0;
    /* log2 of minimumLinearTextureAlignmentForPixelFormat, by MTLPixelFormat;
     * 0xff: no linear texture of that format. */
    uint8_t linear_align_log2[KOSM_PIXEL_FORMATS];

@@ -126,7 +126,7 @@ buf_ref_check(struct kh_ctx *c, struct kosm_ref ref, uint64_t size, void **buf_o
 }
 
 static bool
-buf_range_add(struct kh_ctx *c, uint32_t id, uint64_t gpu, uint64_t size)
+buf_range_add(struct kh_ctx *c, struct kh_obj *o)
 {
    pthread_mutex_lock(&c->buf_lock);
    if (c->buf_count == c->buf_cap) {
@@ -139,17 +139,17 @@ buf_range_add(struct kh_ctx *c, uint32_t id, uint64_t gpu, uint64_t size)
       c->bufs = m;
       c->buf_cap = cap;
    }
-   c->bufs[c->buf_count++] = (struct kh_buf_range){gpu, size, id};
+   c->bufs[c->buf_count++] = (struct kh_buf_range){o->gpu, o->size, o};
    pthread_mutex_unlock(&c->buf_lock);
    return true;
 }
 
 static void
-buf_range_remove(struct kh_ctx *c, uint32_t id)
+buf_range_remove(struct kh_ctx *c, struct kh_obj *o)
 {
    pthread_mutex_lock(&c->buf_lock);
    for (uint32_t i = 0; i < c->buf_count; i++) {
-      if (c->bufs[i].id == id) {
+      if (c->bufs[i].obj == o) {
          c->bufs[i] = c->bufs[--c->buf_count];
          break;
       }
@@ -312,26 +312,31 @@ kh_range_unref(void *range)
    free(r);
 }
 
+static void
+release_as_children(struct kh_as_children *children)
+{
+   if (children) {
+      for (uint32_t i = 0; i < children->count; i++)
+         kh_obj_release(children->objects[i]);
+      free(children);
+   }
+}
+
 void
 kh_obj_release(struct kh_obj *o)
 {
    if (!o)
       return;
    if (o->as) {
-      if (--o->as->refs)
+      if (atomic_fetch_sub(&o->as->refs, 1) != 1)
          return;
-      if (o->as->instances) {
-         mtl_residency_set_remove_allocation(o->ctx->residency, o->as->instances);
-         o->ctx->residency_dirty = true;
-         mtl_release(o->as->instances);
-      }
-      kh_obj_release(o->as->child);
+      release_as_children(o->as->children);
       free(o->as);
    }
    if (o->sparse_heap_refs && --o->sparse_heap_refs)
       return;
    if (o->kind == KH_BUFFER && o->gpu && o->ctx)
-      buf_range_remove(o->ctx, o->id);
+      buf_range_remove(o->ctx, o);
    if (o->listener_ctx)
       kh_x_unlisten(o->listener_ctx);
    if (o->pl)
@@ -385,6 +390,24 @@ kh_region_release(struct kh_ctx *c, struct kh_region *r)
 
 /* Bury an object or region until every commit handed so far completed and
  * every queue's encode thread is past what was handed so far. */
+static void
+bury_grave(struct kh_ctx *c, struct kh_grave *g)
+{
+   pthread_mutex_lock(&c->compl_lock);
+   for (uint32_t q = 0; q < c->queues; q++) {
+      g->after[q] = c->q[q].handed;
+      g->pos[q] = c->pending_pos[q];
+   }
+   /* append: region frees are answered in free_seq order. At the kept
+    * tail: a walk to the end made a burst of destroys quadratic (40,000
+    * views: 31 us a destroy, most of it the walk) */
+   if (!c->graves_tail)
+      c->graves_tail = &c->graves;
+   *c->graves_tail = g;
+   c->graves_tail = &g->next;
+   pthread_mutex_unlock(&c->compl_lock);
+}
+
 void
 kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
         uint32_t free_seq)
@@ -395,22 +418,10 @@ kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
       kh_log(c->host, KOSM_HOST_LOG_ERROR, "ctx %u: out of memory", c->index);
       return;
    }
-   for (uint32_t q = 0; q < c->queues; q++)
-      g->after[q] = c->q[q].handed;
    g->obj = o;
    g->region = r;
    g->free_seq = free_seq;
-   pthread_mutex_lock(&c->compl_lock);
-   for (uint32_t q = 0; q < c->queues; q++)
-      g->pos[q] = c->pending_pos[q];
-   /* append: region frees are answered in free_seq order. At the kept
-    * tail: a walk to the end made a burst of destroys quadratic (40,000
-    * views: 31 us a destroy, most of it the walk) */
-   if (!c->graves_tail)
-      c->graves_tail = &c->graves;
-   *c->graves_tail = g;
-   c->graves_tail = &g->next;
-   pthread_mutex_unlock(&c->compl_lock);
+   bury_grave(c, g);
 }
 
 /* ring thread: release what no commit uses any more */
@@ -453,6 +464,7 @@ kh_reap(struct kh_ctx *c)
    while (ready) {
       struct kh_grave *g = ready;
       ready = g->next;
+      release_as_children(g->as_children);
       kh_obj_release(g->obj);
       if (g->region) {
          kh_region_release(c, g->region);
@@ -1628,15 +1640,12 @@ create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
 }
 
 static uint32_t
-create_as(struct kh_ctx *c, const struct kosm_create_as *r)
+create_as(struct kh_ctx *c, const struct kosm_create_as_storage *r)
 {
-   struct kh_obj *child = NULL;
-   if (r->child) {
-      child = kh_obj_get(c, r->child, KH_ACCELERATION_STRUCTURE);
-      if (!child || child->as->child || child->as->variable_geometry)
-         return KOSM_ERR_ID;
-   }
-
+   if (!r->bytes || r->bytes > c->host->dp->caps.max_buffer_length ||
+       r->id >= c->values_count || !r->token_slot ||
+       r->token_slot >= c->values_count || r->token_slot == r->id)
+      return KOSM_ERR_RANGE;
    struct kh_obj *o;
    uint32_t err = new_obj(c, r->id, KH_ACCELERATION_STRUCTURE, &o);
    if (err)
@@ -1646,28 +1655,30 @@ create_as(struct kh_ctx *c, const struct kosm_create_as *r)
       free(o);
       return KOSM_ERR_NO_MEMORY;
    }
-   o->as->refs = 1;
-   void *dev = c->host->device;
-   uint64_t sizes = kh_x_geometry_sizes(dev, child ? KOSM_AS_INSTANCES : KOSM_AS_TRIANGLES, 1);
-   o->as->scratch_bytes = sizes >> 32;
-   o->mtl = sizes ? kh_x_new_as(dev, (uint32_t)sizes) : NULL;
-   if (!o->mtl) {
+
+   atomic_init(&o->as->refs, 1);
+
+   /* The ring thread issues tokens across all contexts of this device.
+    * Reserve the last generation for the inactive-instance sentinel. */
+   const uint64_t id_space = (uint64_t)KOSM_ID_MAX + 1;
+   if (c->host->as_generation >= UINT64_MAX / id_space - 1) {
       kh_obj_release(o);
-      return KOSM_ERR_NO_MEMORY;
+      return KOSM_ERR_LIMIT;
    }
-   if (child) {
-      o->as->instances = kh_x_as_instance(dev, child->mtl);
-      if (!o->as->instances) {
-         kh_obj_release(o);
-         return KOSM_ERR_NO_MEMORY;
-      }
-      mtl_residency_set_add_allocation(c->residency, o->as->instances);
-      child->as->refs++;
-      o->as->child = child;
+   uint64_t token = ++c->host->as_generation * id_space + r->id;
+   o->as->token = token;
+   o->size = r->bytes;
+   o->mtl = kh_x_new_as(c->host->device, r->bytes);
+   uint64_t resource = o->mtl ? kh_x_as_id(o->mtl) : 0;
+   if (resource) {
+      mtl_residency_set_add_allocation(c->residency, o->mtl);
+      c->residency_dirty = o->resident = true;
    }
-   mtl_residency_set_add_allocation(c->residency, o->mtl);
-   c->residency_dirty = o->resident = true;
-   return publish(c, o);
+   err = publish(c, o);
+   uint32_t status = err ? err : resource ? KOSM_ERR_NONE : KOSM_ERR_NO_MEMORY;
+   value_write(c, r->token_slot, r->serial, token, status);
+   value_write(c, r->id, r->serial, resource, status);
+   return err;
 }
 
 static uint32_t
@@ -1730,7 +1741,7 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
    if (o->mtl) {
       o->gpu = gpu;
       o->size = size;
-      if (!buf_range_add(c, o->id, gpu, size)) {
+      if (!buf_range_add(c, o)) {
          kh_obj_release(o);
          return KOSM_ERR_NO_MEMORY;
       }
@@ -1864,6 +1875,8 @@ hand(struct kh_ctx *c, uint32_t queue, struct kh_work *w)
    }
    w->t_handed = mach_absolute_time();
    pthread_mutex_lock(&c->compl_lock);
+   if (w->op == KOSM_OP_COMMIT)
+      q->handed = w->commit_no;
    c->pending_pos[queue] = w->ring_end;
    pthread_mutex_unlock(&c->compl_lock);
    pthread_mutex_lock(&q->lock);
@@ -1929,12 +1942,9 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
       mtl_residency_set_commit(c->residency);
       c->residency_dirty = false;
    }
-   c->q[queue].handed = no;
    uint32_t err = hand(c, queue, w);
-   if (err) {
-      c->q[queue].handed = no - 1;
+   if (err)
       return err;
-   }
    atomic_fetch_add(&c->host->st.commits, 1);
    return KOSM_ERR_NONE;
 }
@@ -2084,58 +2094,18 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
       FIXED(struct kosm_create_sync);
       return create_sync(c, (const void *)rec, arg);
    case KOSM_OP_QUERY_AS_SIZES: {
-      if (arg >= KOSM_AS_PREPARED) {
-         FIXED(struct kosm_query_geometry_sizes);
-         const struct kosm_query_geometry_sizes *r = (const void *)rec;
-         uint32_t shape = arg - KOSM_AS_PREPARED;
-         if (!c->host->dp->caps.ray_query_abi || shape > KOSM_AS_BOXES)
-            return KOSM_ERR_OP;
-         if (r->slot >= c->values_count || r->count > KOSM_AS_MAX_COUNT)
-            return KOSM_ERR_RANGE;
-         uint64_t sizes = kh_x_geometry_sizes(c->host->device, shape, r->count);
-         value_write(c, r->slot, r->serial, sizes, sizes ? KOSM_ERR_NONE : KOSM_ERR_RANGE);
-         return KOSM_ERR_NONE;
-      }
-      FIXED(struct kosm_query_as_sizes);
-      const struct kosm_query_as_sizes *r = (const void *)rec;
-      if (arg > 1 || !(c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY))
+      FIXED(struct kosm_query_geometry_sizes);
+      const struct kosm_query_geometry_sizes *r = (const void *)rec;
+      if (!(c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY) || arg > KOSM_AS_BOXES)
          return KOSM_ERR_OP;
-      if (r->slot >= c->values_count)
-         return KOSM_ERR_ID;
-      uint64_t sizes = kh_x_geometry_sizes(c->host->device, arg, 1);
+      if (r->slot >= c->values_count || r->count > KOSM_AS_MAX_COUNT)
+         return KOSM_ERR_RANGE;
+      uint64_t sizes = kh_x_geometry_sizes(c->host->device, arg, r->count);
       value_write(c, r->slot, r->serial, sizes, sizes ? KOSM_ERR_NONE : KOSM_ERR_RANGE);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_CREATE_AS:
-      if (arg == KOSM_AS_PREPARED) {
-         FIXED(struct kosm_create_as_storage);
-         const struct kosm_create_as_storage *r = (const void *)rec;
-         if (!c->host->dp->caps.ray_query_abi || !r->bytes ||
-             r->bytes > c->host->dp->caps.max_buffer_length || r->id >= c->values_count)
-            return KOSM_ERR_RANGE;
-         struct kh_obj *o;
-         uint32_t err = new_obj(c, r->id, KH_ACCELERATION_STRUCTURE, &o);
-         if (err)
-            return err;
-         o->as = calloc(1, sizeof(*o->as));
-         if (!o->as) {
-            free(o);
-            return KOSM_ERR_NO_MEMORY;
-         }
-         o->as->refs = 1;
-         o->as->variable_geometry = true;
-         o->size = r->bytes;
-         o->mtl = kh_x_new_as(c->host->device, r->bytes);
-         if (o->mtl) {
-            mtl_residency_set_add_allocation(c->residency, o->mtl);
-            c->residency_dirty = o->resident = true;
-         }
-         uint64_t resource = o->mtl ? kh_x_as_id(o->mtl) : 0;
-         err = publish(c, o);
-         value_write(c, r->id, r->serial, resource, resource ? err : KOSM_ERR_NO_MEMORY);
-         return err;
-      }
-      FIXED(struct kosm_create_as);
+      FIXED(struct kosm_create_as_storage);
       if (arg || !(c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY))
          return KOSM_ERR_OP;
       return create_as(c, (const void *)rec);
@@ -2179,6 +2149,7 @@ struct kh_stream {
    uint32_t words;
    char why[96];                      /* the check that failed, if it says */
    /* encoder state */
+   struct kh_batch *batch;
    void *cmd;
    void *enc;
    uint32_t enc_kind;                 /* 0 none, 1 render, 2 compute */
@@ -2356,18 +2327,23 @@ pend_take(struct kh_stream *s, uint32_t kind)
 /* An indirect argument address (1.3): inside one of the context's regions
  * with room for bytes, 4-byte aligned. 0 or KOSM_ERR_REGION. */
 static uint32_t
-addr_check(struct kh_stream *s, uint64_t addr, uint64_t bytes)
+addr_resolve(struct kh_stream *s, uint64_t addr, uint64_t bytes, void **buffer)
 {
    if (addr & 3)
       return KOSM_ERR_RANGE;
    struct kh_region *r = s->addr_hit;
-   if (r && addr >= r->gpu && bytes <= r->size && addr - r->gpu <= r->size - bytes)
+   if (r && addr >= r->gpu && bytes <= r->size && addr - r->gpu <= r->size - bytes) {
+      if (buffer)
+         *buffer = r->buffer;
       return KOSM_ERR_NONE;
+   }
    for (uint32_t i = 0; i < s->c->regions_count; i++) {
       r = kh_region_get(s->c, i);
       if (r && r->buffer && r->gpu && addr >= r->gpu && bytes <= r->size &&
           addr - r->gpu <= r->size - bytes) {
          s->addr_hit = r;
+         if (buffer)
+            *buffer = r->buffer;
          return KOSM_ERR_NONE;
       }
    }
@@ -2375,12 +2351,25 @@ addr_check(struct kh_stream *s, uint64_t addr, uint64_t bytes)
    for (uint32_t i = 0; i < s->c->buf_count; i++) {
       struct kh_buf_range b = s->c->bufs[i];
       if (addr >= b.gpu && bytes <= b.size && addr - b.gpu <= b.size - bytes) {
+         if (buffer) {
+            /* The range can outlive its table entry until older commits
+             * finish. Resolve the live allocation, including after ID reuse. */
+            if (kh_obj_get(s->c, b.obj->id, KH_BUFFER) != b.obj)
+               continue;
+            *buffer = b.obj->mtl;
+         }
          pthread_mutex_unlock(&s->c->buf_lock);
          return KOSM_ERR_NONE;
       }
    }
    pthread_mutex_unlock(&s->c->buf_lock);
    return KOSM_ERR_REGION;
+}
+
+static uint32_t
+addr_check(struct kh_stream *s, uint64_t addr, uint64_t bytes)
+{
+   return addr_resolve(s, addr, bytes, NULL);
 }
 
 /* Copy the next record into s->rec: header read once, length checked
@@ -2889,60 +2878,64 @@ stream_record(struct kh_stream *s, bool *end)
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_BUILD_AS: {
-      if (arg >= KOSM_AS_PREPARED) {
-         WANT(KOSM_WORDS(struct kosm_s_build_geometry));
-         COMPUTE();
-         const struct kosm_s_build_geometry *b = (const void *)rec;
-         uint32_t shape = arg - KOSM_AS_PREPARED;
-         if (!c->host->dp->caps.ray_query_abi || !s->q || s->q->index ||
-             shape > KOSM_AS_BOXES || b->count > KOSM_AS_MAX_COUNT || b->opaque > 1)
-            return KOSM_ERR_RANGE;
-         struct kh_obj *o = kh_obj_get(c, b->id, KH_ACCELERATION_STRUCTURE);
-         if (!o || !o->as->variable_geometry || !o->mtl)
-            return KOSM_ERR_ID;
-         uint64_t sizes = kh_x_geometry_sizes(c->host->device, shape, b->count);
-         uint64_t input = kosm_u64_get(b->input), scratch = kosm_u64_get(b->scratch);
-         uint32_t scratch_bytes = sizes >> 32;
-         uint32_t input_bytes = b->count * kosm_as_stride(shape);
-         if (!sizes || (uint32_t)sizes > o->size || (scratch & 255) ||
-             (shape == KOSM_AS_INSTANCES && (input & 7)) ||
-             addr_check(s, input, input_bytes) || addr_check(s, scratch, scratch_bytes) ||
-             (input < scratch + scratch_bytes && scratch < input + input_bytes))
-            return KOSM_ERR_RANGE;
-         kh_x_build_geometry(s->enc, o->mtl, shape, b->count, b->opaque, input, scratch, scratch_bytes);
-         return KOSM_ERR_NONE;
-      }
-      WANT(KOSM_WORDS(struct kosm_s_build_as));
-      COMPUTE();
-      if (arg || !(c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY) ||
-          !s->q || s->q->index)
+      WANT(KOSM_WORDS(struct kosm_s_build_geometry));
+      const struct kosm_s_build_geometry *b = (const void *)rec;
+      if (!(c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY) ||
+          !s->q || s->q->index || s->enc || arg > KOSM_AS_BOXES)
          return KOSM_ERR_OP;
-      const struct kosm_s_build_as *b = (const void *)rec;
-      struct kh_obj *o = kh_obj_get(c, b->id, KH_ACCELERATION_STRUCTURE);
-      if (!o)
-         return KOSM_ERR_ID;
-      if (o->as->variable_geometry || o->as->built || (o->as->child && !o->as->child->as->built))
-         return KOSM_ERR_STREAM;
-      void *buf;
-      if (!buf_ref_check(c, b->scratch, o->as->scratch_bytes, &buf))
-         return KOSM_ERR_REGION;
-      uint64_t scratch = mtl_buffer_get_gpu_address(buf) + b->scratch.offset;
-      uint64_t vertices = 0;
-      if (scratch & 255)
+      if (b->count > KOSM_AS_MAX_COUNT || b->opaque > 1)
          return KOSM_ERR_RANGE;
-      if (o->as->child) {
-         if (b->vertices.region || b->vertices.offset)
-            return KOSM_ERR_REGION;
-      } else {
-         if (!buf_ref_check(c, b->vertices, 36, &buf))
-            return KOSM_ERR_REGION;
-         vertices = mtl_buffer_get_gpu_address(buf) + b->vertices.offset;
-         if ((vertices & 3) ||
-             (vertices < scratch + o->as->scratch_bytes && scratch < vertices + 36))
-            return KOSM_ERR_RANGE;
+      struct kh_obj *o = kh_obj_get(c, b->id, KH_ACCELERATION_STRUCTURE);
+      bool top = arg == KOSM_AS_INSTANCES;
+      enum kh_as_kind kind = top ? KH_AS_TLAS : KH_AS_BLAS;
+      if (!o || !o->mtl || (o->as->kind != KH_AS_UNBUILT && o->as->kind != kind))
+         return KOSM_ERR_ID;
+      uint64_t sizes = kh_x_geometry_sizes(c->host->device, arg, b->count);
+      uint64_t input = kosm_u64_get(b->input), scratch = kosm_u64_get(b->scratch);
+      uint32_t scratch_bytes = sizes >> 32;
+      uint32_t input_bytes = (b->count ? b->count : 1) * kosm_as_stride(arg);
+      void *source, *scratch_buffer;
+      if (!sizes || (uint32_t)sizes > o->size || (scratch & 255) ||
+          (top && (input & 7)) ||
+          (input <= scratch ? scratch - input < input_bytes : input - scratch < scratch_bytes))
+         return KOSM_ERR_RANGE;
+      uint32_t err = addr_resolve(s, input, input_bytes, &source);
+      if (!err)
+         err = addr_resolve(s, scratch, scratch_bytes, &scratch_buffer);
+      if (err)
+         return err;
+      if (kh_no_gpu)
+         return KOSM_ERR_STREAM; /* GPU-produced instance data cannot be verified */
+      struct kh_grave *old = o->as->children ? calloc(1, sizeof(*old)) : NULL;
+      if (o->as->children && !old)
+         return KOSM_ERR_NO_MEMORY;
+      struct kh_as_children *children = NULL;
+      if (top && b->count) {
+         children = calloc(1, sizeof(*children) + b->count * sizeof(children->objects[0]));
+         if (!children) {
+            free(old);
+            return KOSM_ERR_NO_MEMORY;
+         }
       }
-      kh_x_build_as(s->enc, o, vertices, scratch);
-      o->as->built = true;
+      err = kh_x_build_geometry(s->q, s->batch, o, arg, b->count, b->opaque,
+                                input, source, scratch, scratch_bytes, children);
+      if (err) {
+         free(children);
+         free(old);
+         return err;
+      }
+      /* The in-flight commit protects every lookup through this point.
+       * Extend those lifetimes before the commit can complete. */
+      if (children) {
+         for (uint32_t i = 0; i < children->count; i++)
+            atomic_fetch_add(&children->objects[i]->as->refs, 1);
+      }
+      if (old) {
+         old->as_children = o->as->children;
+         bury_grave(c, old);
+      }
+      o->as->children = children;
+      o->as->kind = kind;
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_BIND_AS: {
@@ -2954,10 +2947,8 @@ stream_record(struct kh_stream *s, bool *end)
       const struct kosm_s_bind_as *b = (const void *)rec;
       struct kh_obj *o = kh_obj_get(c, b->scene, KH_ACCELERATION_STRUCTURE);
       struct kh_obj *t = kh_obj_get(c, b->table, KH_ARG_TABLE);
-      if (!t || !o || !o->as->child)
+      if (!t || !o || o->as->kind != KH_AS_TLAS)
          return KOSM_ERR_ID;
-      if (!o->as->built)
-         return KOSM_ERR_STREAM;
       if (arg >= t->max_buffers)
          return KOSM_ERR_RANGE;
       if (!table_last(s, t))
@@ -3745,6 +3736,7 @@ struct kh_feedback {
    uint32_t queue;
    uint32_t flags;
    uint64_t commit_no;
+   double prefix_start, prefix_end;
 };
 
 static void
@@ -3752,7 +3744,8 @@ feedback(struct mtl_feedback_data *d)
 {
    struct kh_feedback *f = d->user_data;
    kh_commit_done(f->ctx, f->queue, f->commit_no, f->flags, d->error,
-                  d->gpu_start, d->gpu_end);
+                  f->prefix_start ? f->prefix_start : d->gpu_start,
+                  d->gpu_end ? d->gpu_end : f->prefix_end);
    free(f);
 }
 
@@ -3882,7 +3875,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
 
    void *pool = kh_x_pool_push();
    uint32_t err = KOSM_ERR_NONE;
-   uint32_t made = 0;
+   struct kh_batch batch = {.allocator = q->allocator[a]};
    struct kh_stream s;
    for (uint32_t i = 0; i < w->count && !err; i++) {
       if (!q->cmdbuf[i])
@@ -3892,7 +3885,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       s.q = q;
       s.cmd = q->cmdbuf[i];
       mtl_begin_command_buffer(s.cmd, q->allocator[a]);
-      made++;
+      s.batch = &batch;
+      batch.cmds[batch.count++] = s.cmd;
       err = encode_stream(&s, w->chunk[i]);
       if (err)
          end_encoder(&s);
@@ -3910,7 +3904,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       kh_refuse_text(c, err, w->ring_end, s.words ? kosm_hdr_op(s.rec[0]) : 0,
                      what, s.why);
       kh_x_pool_drain(&pool);
-      kh_commit_skipped(q, w); /* never committed, done all the same */
+      kh_commit_skipped(q, w); /* any AS prefix has already completed */
       return;
    }
    if (kh_no_gpu) {
@@ -3924,9 +3918,11 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    f->queue = q->index;
    f->flags = w->flags;
    f->commit_no = w->commit_no;
+   f->prefix_start = batch.gpu_start;
+   f->prefix_end = batch.gpu_end;
    mtl_commit_options *opt = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(opt, feedback, f);
-   mtl_command_queue_commit(q->mtl_queue, q->cmdbuf, made, opt);
+   mtl_command_queue_commit(q->mtl_queue, batch.cmds, batch.count, opt);
    mtl_release(opt);
    kh_x_pool_drain(&pool);
 }
@@ -3950,6 +3946,7 @@ kh_ctx_release_all(struct kh_ctx *c)
    while (c->graves) {
       struct kh_grave *g = c->graves;
       c->graves = g->next;
+      release_as_children(g->as_children);
       kh_obj_release(g->obj);
       kh_region_release(c, g->region);
       free(g);

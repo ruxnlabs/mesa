@@ -145,12 +145,9 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
                        KOSM_FEATURE_MSL | KOSM_FEATURE_SURFACE_RGBA8 |
                        KOSM_FEATURE_SURFACE_TEXTURE_WIDTH |
                        KOSM_FEATURE_MESH | KOSM_FEATURE_TIMESTAMPS;
-      caps->ray_query_abi = 0;
       const char *ray_query = getenv("KK_KOSM_RAY_QUERY");
-      if (ray_query && !strcmp(ray_query, "1") && dev.supportsRaytracing) {
+      if (ray_query && !strcmp(ray_query, "1") && dev.supportsRaytracing)
          caps->features |= KOSM_FEATURE_RAY_QUERY;
-         caps->ray_query_abi = 1;
-      }
       if (dev.supportsBCTextureCompression)
          caps->features |= KOSM_FEATURE_BC | KOSM_FEATURE_BC_3D;
       if (dev.supports32BitFloatFiltering)
@@ -770,12 +767,14 @@ kh_x_draw_mesh_indirect(void *encoder, uint64_t indirect_addr,
 static MTL4AccelerationStructureDescriptor *
 as_descriptor(uint32_t shape, uint32_t count, bool opaque, MTLGPUAddress input)
 {
+   /* Metal requires a nonempty buffer range even for a zero-count build. */
+   uint32_t slots = count ? count : 1;
    if (shape == KOSM_AS_INSTANCES) {
       MTL4InstanceAccelerationStructureDescriptor *d =
          [[[MTL4InstanceAccelerationStructureDescriptor alloc] init] autorelease];
       d.instanceCount = count;
       d.instanceDescriptorBuffer = (MTL4BufferRange){
-         input, count * sizeof(MTLIndirectAccelerationStructureInstanceDescriptor)};
+         input, slots * sizeof(MTLIndirectAccelerationStructureInstanceDescriptor)};
       return d;
    }
    MTL4PrimitiveAccelerationStructureDescriptor *d =
@@ -785,7 +784,7 @@ as_descriptor(uint32_t shape, uint32_t count, bool opaque, MTLGPUAddress input)
          [[[MTL4AccelerationStructureBoundingBoxGeometryDescriptor alloc] init] autorelease];
       g.boundingBoxCount = count;
       g.boundingBoxStride = 24;
-      g.boundingBoxBuffer = (MTL4BufferRange){input, count * 24ull};
+      g.boundingBoxBuffer = (MTL4BufferRange){input, slots * 24ull};
       g.opaque = opaque;
       d.geometryDescriptors = @[g];
    } else {
@@ -794,7 +793,7 @@ as_descriptor(uint32_t shape, uint32_t count, bool opaque, MTLGPUAddress input)
       g.triangleCount = count;
       g.vertexFormat = MTLAttributeFormatFloat3;
       g.vertexStride = 12;
-      g.vertexBuffer = (MTL4BufferRange){input, count * 36ull};
+      g.vertexBuffer = (MTL4BufferRange){input, slots * 36ull};
       g.opaque = opaque;
       d.geometryDescriptors = @[g];
    }
@@ -820,30 +819,6 @@ kh_x_new_as(void *device, uint32_t bytes)
    return [(id<MTLDevice>)device newAccelerationStructureWithSize:bytes];
 }
 
-void *
-kh_x_as_instance(void *device, void *child)
-{
-   MTLIndirectAccelerationStructureInstanceDescriptor i = {0};
-   for (unsigned c = 0; c < 3; c++)
-      i.transformationMatrix.columns[c].elements[c] = 1;
-   i.mask = 0xff;
-   i.accelerationStructureID = [(id<MTLAccelerationStructure>)child gpuResourceID];
-   return [(id<MTLDevice>)device newBufferWithBytes:&i length:sizeof(i)
-                                            options:MTLResourceStorageModeShared];
-}
-
-void
-kh_x_build_as(void *encoder, struct kh_obj *o, uint64_t vertices, uint64_t scratch)
-{
-   @autoreleasepool {
-      bool top = o->as->child != NULL;
-      MTLGPUAddress input = top ? [(id<MTLBuffer>)o->as->instances gpuAddress] : vertices;
-      [(id<MTL4ComputeCommandEncoder>)encoder buildAccelerationStructure:o->mtl
-         descriptor:as_descriptor(top ? KOSM_AS_INSTANCES : KOSM_AS_TRIANGLES, 1, false, input)
-         scratchBuffer:(MTL4BufferRange){scratch, o->as->scratch_bytes}];
-   }
-}
-
 void
 kh_x_bind_as(void *table, void *scene, uint32_t binding)
 {
@@ -861,13 +836,163 @@ kh_x_as_id(void *as)
    return [(id<MTLAccelerationStructure>)as gpuResourceID]._impl;
 }
 
-void
-kh_x_build_geometry(void *encoder, void *as, uint32_t shape, uint32_t count,
-                    bool opaque, uint64_t input, uint64_t scratch, uint32_t scratch_bytes)
+/* Finish every command preceding the snapshot (including earlier command
+ * buffers in this COMMIT). Keep the KOSM completion for the final suffix. */
+static bool
+submit_as_prefix(id<MTL4CommandQueue> queue, struct kh_batch *batch)
+{
+   MTL4CommitOptions *opts = [[MTL4CommitOptions new] autorelease];
+   dispatch_semaphore_t done = dispatch_semaphore_create(0);
+   if (!opts || !done) {
+      if (done)
+         dispatch_release(done);
+      return false;
+   }
+   __block bool ok = false;
+   [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
+      ok = result.error == nil;
+      if (!batch->gpu_start)
+         batch->gpu_start = result.GPUStartTime;
+      batch->gpu_end = result.GPUEndTime;
+      dispatch_semaphore_signal(done);
+   }];
+   id<MTL4CommandBuffer> cb = batch->cmds[batch->count - 1];
+   [cb endCommandBuffer];
+   [queue commit:(id<MTL4CommandBuffer> *)batch->cmds count:batch->count options:opts];
+   dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+   dispatch_release(done);
+   [cb beginCommandBufferWithAllocator:batch->allocator];
+   batch->cmds[0] = cb;
+   batch->count = 1;
+   return ok;
+}
+
+/* The Metal descriptor is assembled in helper-owned memory. Resolve every
+ * active token through this context's live table, then substitute the real
+ * Metal ID. Record the exact objects the TLAS will retain on success. */
+static uint32_t
+resolve_instances(struct kh_ctx *c, MTLIndirectAccelerationStructureInstanceDescriptor *instances,
+                  uint32_t *count, struct kh_as_children *children)
+{
+   MTLResourceID fallback = {0};
+   for (uint32_t i = 0; i < *count; i++) {
+      MTLIndirectAccelerationStructureInstanceDescriptor *inst = &instances[i];
+      uint64_t token = inst->accelerationStructureID._impl;
+      if (token == KOSM_AS_INACTIVE) {
+         *inst = (MTLIndirectAccelerationStructureInstanceDescriptor){0};
+         continue;
+      }
+      struct kh_obj *child = kh_obj_get(c, token & KOSM_ID_MAX, KH_ACCELERATION_STRUCTURE);
+      if (!child || !child->mtl || child->as->token != token ||
+          child->as->kind != KH_AS_BLAS)
+         return KOSM_ERR_ID;
+      if (inst->options & ~15u || (inst->options & 12u) == 12u)
+         return KOSM_ERR_RANGE;
+      children->objects[children->count++] = child;
+      fallback = [(id<MTLAccelerationStructure>)child->mtl gpuResourceID];
+      inst->accelerationStructureID = fallback;
+   }
+   /* A Vulkan null reference is inactive. Preserve the instance index of
+    * every active descriptor and give masked entries a valid Metal ID. */
+   if (!fallback._impl)
+      *count = 0;
+   else
+      for (uint32_t i = 0; i < *count; i++)
+         if (!instances[i].accelerationStructureID._impl)
+            instances[i].accelerationStructureID = fallback;
+   return KOSM_ERR_NONE;
+}
+
+/* Staging owns the returned buffer. Only this helper's copy is patched
+ * and subsequently supplied to Metal, even for CPU-visible source buffers. */
+uint32_t
+kh_x_snapshot_instances(struct kh_queue *q, struct kh_batch *batch, void *instance_buffer,
+                        uint64_t offset, uint32_t *count, void *staging_set,
+                        struct kh_as_children *children, void **snapshot)
 {
    @autoreleasepool {
-      [(id<MTL4ComputeCommandEncoder>)encoder buildAccelerationStructure:as
+      id<MTL4CommandQueue> queue = q->mtl_queue;
+      id<MTL4CommandBuffer> cb = batch->cmds[batch->count - 1];
+      id<MTLResidencySet> staging = staging_set;
+      NSUInteger bytes = (*count ? *count : 1) * sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
+      id<MTLBuffer> copy = [[queue.device newBufferWithLength:bytes
+                              options:MTLResourceStorageModeShared] autorelease];
+      if (!copy)
+         return KOSM_ERR_NO_MEMORY;
+      [staging addAllocation:copy];
+      [staging commit];
+      if (!*count) {
+         *snapshot = copy;
+         return KOSM_ERR_NONE;
+      }
+      [cb useResidencySet:staging];
+      id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      if (!enc)
+         return KOSM_ERR_NO_MEMORY;
+      [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit
+                 visibilityOptions:MTL4VisibilityOptionResourceAlias];
+      [enc copyFromBuffer:instance_buffer sourceOffset:offset
+                 toBuffer:copy destinationOffset:0 size:bytes];
+      [enc endEncoding];
+      if (!submit_as_prefix(queue, batch))
+         return KOSM_ERR_STREAM;
+      uint32_t err = resolve_instances(q->ctx, copy.contents, count, children);
+      if (!err)
+         *snapshot = copy;
+      return err;
+   }
+}
+
+uint32_t
+kh_x_build_geometry(struct kh_queue *q, struct kh_batch *batch, struct kh_obj *as,
+                    uint32_t shape, uint32_t count, bool opaque, uint64_t input,
+                    void *instance_buffer, uint64_t scratch, uint32_t scratch_bytes,
+                    struct kh_as_children *children)
+{
+   @autoreleasepool {
+      id<MTL4CommandQueue> queue = q->mtl_queue;
+      id<MTL4CommandBuffer> cb = batch->cmds[batch->count - 1];
+      /* A guest semaphore may never be signalled. Drain earlier GPU waits
+       * before submitting a synchronous prefix, so context teardown can
+       * cancel the wait while none of this prefix is in flight. */
+      if (q->pending_event_wait) {
+         id<MTLSharedEvent> ready = [[queue.device newSharedEvent] autorelease];
+         if (!ready)
+            return KOSM_ERR_NO_MEMORY;
+         [queue signalEvent:ready value:1];
+         while (![ready waitUntilSignaledValue:1 timeoutMS:20]) {
+            if (atomic_load(&q->ctx->refused))
+               return KOSM_ERR_STREAM;
+         }
+         q->pending_event_wait = false;
+      }
+      id<MTLResidencySet> staging = nil;
+      if (shape == KOSM_AS_INSTANCES) {
+         id<MTLBuffer> source = instance_buffer;
+         MTLResidencySetDescriptor *desc = [[[MTLResidencySetDescriptor alloc] init] autorelease];
+         staging = [[queue.device newResidencySetWithDescriptor:desc error:NULL] autorelease];
+         if (!staging)
+            return KOSM_ERR_NO_MEMORY;
+         void *copy = NULL;
+         uint32_t err = kh_x_snapshot_instances(q, batch, source, input - source.gpuAddress,
+                                                &count, staging, children, &copy);
+         if (err)
+            return err;
+         [cb useResidencySet:staging];
+         input = [(id<MTLBuffer>)copy gpuAddress];
+      }
+
+      id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      if (!enc)
+         return KOSM_ERR_NO_MEMORY;
+      [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAccelerationStructure
+                 visibilityOptions:MTL4VisibilityOptionResourceAlias];
+      [enc buildAccelerationStructure:as->mtl
          descriptor:as_descriptor(shape, count, opaque, input)
          scratchBuffer:(MTL4BufferRange){scratch, scratch_bytes}];
+      [enc endEncoding];
+      if (!submit_as_prefix(queue, batch))
+         return KOSM_ERR_STREAM;
+      return KOSM_ERR_NONE;
    }
 }

@@ -6,14 +6,14 @@
 
 /* Convert at execution time. Vulkan permits the previous dispatch to produce
  * both the instances and their BLAS addresses. The first word at every AS
- * device address is its Metal resource ID, published by its build. */
+ * device address is its helper-issued token, published by its build. */
 KERNEL(32)
 libkk_as_instances(global uint *out, global const uchar *input, uint pointers,
-                   uint count, global ulong *header, ulong resource)
+                   uint count, global ulong *header, ulong token)
 {
    uint i = cl_global_id.x;
    if (i == 0)
-      *header = resource;
+      *header = token;
    if (i >= count)
       return;
    global const uint *src = pointers ? (global const uint *)((global const ulong *)input)[i]
@@ -27,18 +27,18 @@ libkk_as_instances(global uint *out, global const uchar *input, uint pointers,
    out[14] = src[13] & 0x00ffffff;
    out[15] = src[12] & 0x00ffffff;
    ulong child = ((global const ulong *)src)[7];
-   ((global ulong *)out)[8] = child ? *(global const ulong *)child : 0;
+   ((global ulong *)out)[8] = child ? *(global const ulong *)child : ~(ulong)0;
 }
 
 KERNEL(32)
 libkk_as_geometry(global float *out, global const uchar *input,
                   global const uchar *indices, uint index_bytes, ulong stride,
                   uint first_vertex, global const float *matrix, uint boxes,
-                  uint count, global ulong *header, ulong resource)
+                  uint count, global ulong *header, ulong token)
 {
    uint i = cl_global_id.x;
    if (i == 0)
-      *header = resource;
+      *header = token;
    if (i >= count)
       return;
    if (boxes) {

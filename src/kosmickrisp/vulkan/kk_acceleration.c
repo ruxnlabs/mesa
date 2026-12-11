@@ -13,7 +13,7 @@
 struct kk_as {
    struct vk_acceleration_structure vk;
    struct kosm_hobj host;
-   uint64_t resource;
+   uint64_t resource, token;
 };
 
 bool
@@ -21,7 +21,7 @@ kk_has_ray_query(mtl_device *device)
 {
    struct kosm_device *dev = device;
    const char *enable = getenv("KK_KOSM_RAY_QUERY");
-   return enable && !strcmp(enable, "1") && dev->caps->ray_query_abi == 1 &&
+   return enable && !strcmp(enable, "1") &&
           (dev->caps->features & KOSM_FEATURE_RAY_QUERY);
 }
 
@@ -35,6 +35,14 @@ uint64_t
 kk_as_resource_id(VkAccelerationStructureKHR handle)
 {
    return handle ? get_as(handle)->resource : 0;
+}
+
+static void
+release_value_slot(struct kosm_device *dev, uint32_t slot)
+{
+   pthread_mutex_lock(&dev->id_lock);
+   util_dynarray_append(&dev->free_value_ids, slot);
+   pthread_mutex_unlock(&dev->id_lock);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -58,19 +66,23 @@ kk_CreateAccelerationStructureKHR(VkDevice device,
    as->vk.offset = info->offset;
    as->vk.size = info->size;
    struct kosm_device *bridge = dev->mtl_handle;
-   as->host.id = kosm_new_id(bridge, true);
+   uint32_t slot = kosm_new_id(bridge, true);
+   as->host.id = slot ? kosm_new_id(bridge, true) : 0;
    if (as->host.id) {
       struct kosm_create_as_storage r = {
-          KOSM_HDR(KOSM_OP_CREATE_AS, KOSM_WORDS(struct kosm_create_as_storage),
-                   KOSM_AS_PREPARED),
-          as->host.id,
-          kosm_next_serial(bridge),
-          info->size,
+         .hdr = KOSM_HDR(KOSM_OP_CREATE_AS, KOSM_WORDS(r), 0),
+         .id = as->host.id,
+         .serial = kosm_next_serial(bridge),
+         .bytes = info->size,
+         .token_slot = slot,
       };
       kosm_ring_write(bridge, &r, sizeof(r), true);
       as->resource = kosm_value_wait(bridge, r.id, r.serial);
+      as->token = kosm_value_wait(bridge, slot, r.serial);
    }
-   if (!as->resource) {
+   if (slot)
+      release_value_slot(bridge, slot);
+   if (!as->resource || !as->token) {
       kosm_hobj_release(bridge, &as->host);
       vk_object_free(&dev->vk, allocator, as);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -152,16 +164,14 @@ kk_GetAccelerationStructureBuildSizesKHR(
       return;
    struct kosm_query_geometry_sizes r = {
        KOSM_HDR(KOSM_OP_QUERY_AS_SIZES, KOSM_WORDS(struct kosm_query_geometry_sizes),
-                KOSM_AS_PREPARED + shape),
+                shape),
        slot,
        kosm_next_serial(bridge),
        counts[0],
    };
    kosm_ring_write(bridge, &r, sizeof(r), true);
    uint64_t answer = kosm_value_wait(bridge, slot, r.serial);
-   pthread_mutex_lock(&bridge->id_lock);
-   util_dynarray_append(&bridge->free_value_ids, slot);
-   pthread_mutex_unlock(&bridge->id_lock);
+   release_value_slot(bridge, slot);
    if (answer) {
       sizes->accelerationStructureSize = (uint32_t)answer;
       sizes->buildScratchSize = input_bytes(counts[0], shape) + (answer >> 32);
@@ -191,8 +201,6 @@ kk_CmdBuildAccelerationStructuresKHR(
       uint64_t scratch = info->scratchData.deviceAddress;
       struct kk_grid grid = kk_grid_1d(MAX2(n, 1u));
       mtl_compute_encoder *enc = cs_get_compute(cmd);
-      /* Preparation, build and traversal can share a compute encoder.
-       * A beforeQueueStages barrier only orders subsequent encoders. */
       const enum mtl_stages compute =
           MTL_STAGE_DISPATCH | MTL_STAGE_BLIT | MTL_STAGE_ACCELERATION_STRUCTURE;
       mtl_barrier_after_encoder_stages(enc, compute, MTL_STAGE_DISPATCH);
@@ -201,7 +209,7 @@ kk_CmdBuildAccelerationStructuresKHR(
              &g->geometry.instances;
          libkk_as_instances(cmd, grid, false, scratch,
                             in->data.deviceAddress + range->primitiveOffset,
-                            in->arrayOfPointers, n, header, as->resource);
+                            in->arrayOfPointers, n, header, as->token);
       } else {
          uint64_t input, stride, indices = 0, matrix = 0;
          uint32_t index_bytes = 0;
@@ -224,14 +232,11 @@ kk_CmdBuildAccelerationStructuresKHR(
          }
          libkk_as_geometry(cmd, grid, false, scratch, input, indices, index_bytes,
                            stride, range->firstVertex, matrix, shape == KOSM_AS_BOXES,
-                           n, header, as->resource);
+                           n, header, as->token);
       }
-      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
-                                       MTL_STAGE_ACCELERATION_STRUCTURE);
-      kosm_build_geometry(enc, &as->host, shape, n,
+      cs_end(cmd);
+      kosm_build_geometry(cmd->metal.cmd_buf, &as->host, shape, n,
                           (g->flags & VK_GEOMETRY_OPAQUE_BIT_KHR) != 0, scratch,
                           scratch + input_bytes(n, shape));
-      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_ACCELERATION_STRUCTURE,
-                                       compute);
    }
 }

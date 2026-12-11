@@ -638,50 +638,32 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_s_blend_color) == 20, "s blend color");
  * and hardware GPU timestamps.
  * ------------------------------------------------------------------------ */
 
-/* Fixed-shape AS experiment. QUERY arg 0: one float3 triangle, 1: one
- * identity instance. Value slot: low 32 bits AS bytes, high 32 scratch bytes.
- * CREATE selects the same shapes via child == 0 (triangle) or a BLAS ID. */
-struct kosm_query_as_sizes {
-   uint32_t hdr, slot, serial;
-};
-struct kosm_create_as {
-   uint32_t hdr, id, child;
-};
-/* Queue 0. BLAS: vertices ref covers 36 bytes. TLAS: vertices must be null.
- * Scratch is a 256-byte aligned ref of the size reported for this shape. */
-struct kosm_s_build_as {
-   uint32_t hdr, id;
-   struct kosm_ref vertices, scratch;
-};
 /* arg = buffer binding; scene must be a built TLAS. */
 struct kosm_s_bind_as {
    uint32_t hdr, table, scene;
 };
-KOSM_STATIC_ASSERT(sizeof(struct kosm_query_as_sizes) == 12, "query as sizes");
-KOSM_STATIC_ASSERT(sizeof(struct kosm_create_as) == 12, "create as");
-KOSM_STATIC_ASSERT(sizeof(struct kosm_s_build_as) == 24, "build as");
 KOSM_STATIC_ASSERT(sizeof(struct kosm_s_bind_as) == 12, "bind as");
 
-/* ray_query_abi 1. Keep the original fixed-shape records for T2 clients.
- * PREPARED inputs are dense GPU arrays: float3 triangles, Metal indirect
- * instances, or pairs of float3 bounds. The helper checks both ranges. */
+/* QUERY and BUILD arg = shape. CREATE arg = 0. The value in token_slot
+ * identifies this allocation in prepared instances, even across ID reuse.
+ * The object ID slot holds its Metal resource ID for shader descriptors. */
 #define KOSM_AS_TRIANGLES 0u
 #define KOSM_AS_INSTANCES 1u
 #define KOSM_AS_BOXES 2u
 #define KOSM_AS_MAX_COUNT 65535u
-#define KOSM_AS_PREPARED 4u
+#define KOSM_AS_INACTIVE UINT64_MAX
 struct kosm_query_geometry_sizes {
    uint32_t hdr, slot, serial, count;
 };
 struct kosm_create_as_storage {
-   uint32_t hdr, id, serial, bytes;
+   uint32_t hdr, id, serial, bytes, token_slot;
 };
 struct kosm_s_build_geometry {
    uint32_t hdr, id, count, opaque;
    struct kosm_u64 input, scratch;
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_query_geometry_sizes) == 16, "query geometry sizes");
-KOSM_STATIC_ASSERT(sizeof(struct kosm_create_as_storage) == 16, "AS storage");
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_as_storage) == 20, "AS storage");
 KOSM_STATIC_ASSERT(sizeof(struct kosm_s_build_geometry) == 32, "build geometry");
 
 static inline uint32_t
