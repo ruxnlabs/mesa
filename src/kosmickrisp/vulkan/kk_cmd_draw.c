@@ -1684,6 +1684,8 @@ kk_gfx_pre_frag_used_tex_sets_mask(const struct kk_cmd_buffer *cmd)
       if (cmd->state.shaders[st])
          mask |= cmd->state.shaders[st]->info.used_tex_sets_mask;
    }
+   if (cmd->state.shaders[MESA_SHADER_TASK])
+      mask |= cmd->state.shaders[MESA_SHADER_TASK]->info.used_tex_sets_mask;
    if (cmd->state.shaders[MESA_SHADER_MESH])
       mask |= cmd->state.shaders[MESA_SHADER_MESH]->info.used_tex_sets_mask;
    if (cmd->in_meta)
@@ -1995,6 +1997,9 @@ build_per_draw_upload_mask(struct kk_cmd_buffer *cmd)
 {
    uint32_t mask = 0;
    struct kk_shader *mesh = cmd->state.shaders[MESA_SHADER_MESH];
+   struct kk_shader *task = cmd->state.shaders[MESA_SHADER_TASK];
+   if (task && task->info.uses_per_draw_data)
+      mask |= BITFIELD_BIT(MESA_SHADER_TASK);
    if (mesh && mesh->info.uses_per_draw_data)
       mask |= BITFIELD_BIT(MESA_SHADER_MESH);
 
@@ -3197,35 +3202,52 @@ kk_CmdDrawIndirectByteCount2EXT(
 }
 
 #if KK_REMOTE
+static void
+kk_draw_mesh(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t address,
+             uint64_t stride, uint32_t count)
+{
+   if (!count)
+      return;
+   struct kk_physical_device *pdev = kk_device_physical(kk_cmd_buffer_device(cmd));
+   if (cmd->state.cond_render.enabled || (!grid && pdev->info.gpu_apple_family < 9)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   const struct kk_shader *task = cmd->state.shaders[MESA_SHADER_TASK];
+   const uint32_t one[3] = {1, 1, 1};
+   const uint32_t *object_tg = task ? task->info.mesh_local_size : one;
+   const uint32_t *mesh_tg = cmd->state.shaders[MESA_SHADER_MESH]->info.mesh_local_size;
+   kk_flush_gfx_state(cmd);
+   mtl_render_encoder *enc = cs_get_render(cmd);
+   mtl_render_set_argument_table(enc, cmd->argument_table,
+                                 MTL_RENDER_STAGE_MESH | MTL_RENDER_STAGE_OBJECT);
+   uint32_t upload = build_per_draw_upload_mask(cmd);
+   for (uint32_t i = 0; i < count; ++i) {
+      if (upload)
+         kk_upload_per_draw_data(cmd, upload, i, NULL, false);
+      if (grid)
+         kosm_draw_mesh(enc, grid, object_tg, mesh_tg);
+      else
+         kosm_draw_mesh_indirect(enc, address + (uint64_t)i * stride, object_tg, mesh_tg);
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y,
                        uint32_t z)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
-   if (!x || !y || !z)
-      return;
-   if (cmd->state.cond_render.enabled) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return;
-   }
-   kk_flush_gfx_state(cmd);
-   mtl_render_encoder *enc = cs_get_render(cmd);
-   mtl_render_set_argument_table(enc, cmd->argument_table, MTL_RENDER_STAGE_MESH);
-   uint32_t upload = build_per_draw_upload_mask(cmd);
-   if (upload)
-      kk_upload_per_draw_data(cmd, upload, 0, NULL, false);
-   kosm_draw_mesh(enc, x, y, z);
+   if (x && y && z)
+      kk_draw_mesh(cmd, (uint32_t[]){x, y, z}, 0, 0, 1);
 }
 
-/* The extension is experimental. Reject unsupported indirect recording so
- * the common buffer-to-address entry points propagate an error at End. */
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
                                 const VkDrawIndirect2InfoKHR *info)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
-   if (info->drawCount)
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   kk_draw_mesh(cmd, NULL, info->addressRange.address, info->addressRange.stride,
+                info->drawCount);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3233,7 +3255,20 @@ kk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
                                      const VkDrawIndirectCount2InfoKHR *info)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
-   if (info->maxDrawCount)
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   if (!info->maxDrawCount)
+      return;
+   const unsigned size = sizeof(VkDrawMeshTasksIndirectCommandEXT);
+   if (info->maxDrawCount > UINT32_MAX / size) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   struct kk_ptr patched = kk_pool_alloc(cmd, info->maxDrawCount * size, 4);
+   if (!patched.gpu)
+      return;
+   libkk_predicate_indirect_gt_draw_id(cmd, kk_grid_1d(info->maxDrawCount), true,
+                                       patched.gpu, info->addressRange.address,
+                                       info->countAddressRange.address, size / 4,
+                                       info->addressRange.stride / 4);
+   kk_draw_mesh(cmd, NULL, patched.gpu, size, info->maxDrawCount);
 }
 #endif

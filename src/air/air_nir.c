@@ -851,7 +851,7 @@ gather_interface(nir_shader *nir, struct air_shader_info *info)
       }
       info->writes_depth = slots[FRAG_RESULT_DEPTH].used;
       info->uses_discard = nir->info.fs.uses_discard;
-   } else if (nir->info.stage == MESA_SHADER_COMPUTE || nir->info.stage == MESA_SHADER_MESH) {
+   } else if (mesa_shader_stage_uses_workgroup(nir->info.stage)) {
       for (unsigned i = 0; i < 3; i++)
          info->local_size[i] = nir->info.workgroup_size[i];
    }
@@ -1191,17 +1191,20 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    if (nir->info.stage != MESA_SHADER_VERTEX &&
        nir->info.stage != MESA_SHADER_FRAGMENT &&
        nir->info.stage != MESA_SHADER_COMPUTE &&
-       nir->info.stage != MESA_SHADER_MESH) {
+       nir->info.stage != MESA_SHADER_TASK && nir->info.stage != MESA_SHADER_MESH) {
       *error = strdup("unsupported AIR shader stage");
       return false;
    }
    if (nir->info.stage == MESA_SHADER_MESH &&
        (nir->info.mesh.primitive_type != MESA_PRIM_TRIANGLES ||
         nir->info.mesh.max_vertices_out > 256 ||
-        nir->info.mesh.max_primitives_out > 256 ||
-        nir->info.workgroup_size[0] != 1 || nir->info.workgroup_size[1] != 1 ||
-        nir->info.workgroup_size[2] != 1)) {
-      *error = strdup("mesh AIR requires a one-thread triangle workgroup");
+        nir->info.mesh.max_primitives_out > 256)) {
+      *error = strdup("mesh AIR requires triangles and at most 256 vertices and primitives");
+      return false;
+   }
+   if ((nir->info.stage == MESA_SHADER_MESH || nir->info.stage == MESA_SHADER_TASK) &&
+       nir->info.task_payload_size > 16384) {
+      *error = strdup("mesh payload exceeds 16 KiB");
       return false;
    }
    /* Derefs that nothing uses go first. A driver that reaches its bindings
@@ -1403,6 +1406,7 @@ air_shader_info_json(const struct air_shader_info *info)
 
    fprintf(f, "{\n \"stage\": \"%s\",\n \"function\": \"%s\",\n",
            info->stage == MESA_SHADER_VERTEX     ? "vertex"
+           : info->stage == MESA_SHADER_TASK ? "object"
            : info->stage == MESA_SHADER_MESH ? "mesh"
            : info->stage == MESA_SHADER_FRAGMENT ? "fragment"
                                                  : "kernel",

@@ -79,11 +79,12 @@ void mtl_render_pipeline_descriptor_set_rasterization_enabled(
 void mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
    mtl_render_pipeline_descriptor *descriptor, uint32_t count);
 
-/* Kosmodrom protocol 1.10, mesh stage without an object function. */
+/* Kosmodrom protocol 1.10, mesh pipeline with an optional object function. */
 mtl_render_pipeline_state *
 kosm_new_mesh_pipeline(mtl_compiler *compiler,
                        mtl_render_pipeline_descriptor *desc,
-                       mtl_function_descriptor *mesh);
+                       mtl_function_descriptor *object,
+                       mtl_function_descriptor *mesh, uint32_t payload_bytes);
 
 /* Render pipeline */
 mtl_render_pipeline_state *

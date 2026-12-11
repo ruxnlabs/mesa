@@ -148,6 +148,9 @@ struct air_options {
    /* The function's name in the library. "main0" if NULL. */
    const char *function;
 
+   /* Metal object-stage limit; zero uses the compiler default. */
+   uint32_t max_mesh_workgroups;
+
    /* The dialect's version and the Metal language's, as the public compiler
     * writes them for the system the library is meant for. Zeroes mean 2.9
     * and 4.1 for macOS 27.2, the only ones seen so far. */

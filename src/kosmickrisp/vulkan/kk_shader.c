@@ -96,7 +96,7 @@ kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
     * has_base_workgroup_id */
    nir_lower_compute_system_values_options csv_options = {
       .has_base_global_invocation_id = 0,
-      .has_base_workgroup_id = true,
+      .has_base_workgroup_id = nir->info.stage == MESA_SHADER_COMPUTE,
    };
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
 }
@@ -918,6 +918,13 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
             nir_lower_io_lower_64bit_to_32 |
                nir_lower_io_use_interpolated_input_intrinsics);
 
+   if (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH) {
+      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_task_payload,
+               shared_var_info);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_task_payload,
+               nir_address_format_32bit_offset);
+   }
+
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
             shared_var_info);
 
@@ -1089,6 +1096,11 @@ gather_shader_info(struct kk_shader *shader, nir_shader *nir,
                    const struct vk_graphics_pipeline_state *state)
 {
    shader->info.stage = nir->info.stage;
+   if (nir->info.stage == MESA_SHADER_MESH || nir->info.stage == MESA_SHADER_TASK) {
+      for (unsigned i = 0; i < 3; i++)
+         shader->info.mesh_local_size[i] = nir->info.workgroup_size[i];
+      shader->info.payload_bytes = nir->info.task_payload_size;
+   }
    shader->info.uses_per_draw_data = msl_gather_uses_per_draw_data(nir);
    shader->info.num_cull_distances = nir->info.cull_distance_array_size;
    if (nir->info.stage == MESA_SHADER_VERTEX) {
@@ -1185,7 +1197,7 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
 
 #if KK_AIR
    /* A guest has no Metal compiler: src/air writes the library. */
-   if (!kk_compile_air(nir, data)) {
+   if (!kk_compile_air(nir, data, UINT16_MAX)) {
       data->code = NULL;
       data->code_size = 0;
       data->entrypoint_name = ralloc_strdup(NULL, "main_entrypoint");
@@ -1245,6 +1257,50 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
    ralloc_free(nir);
 }
 
+#if KK_REMOTE && KK_AIR
+/* On the M5, Metal 4 indirect mesh draws require an object function.
+ * Launch one mesh workgroup per object so both draw entry points use the
+ * application's grid without copying or reading indirect arguments on the CPU.
+ * Mesh builtins are relative to the object; forward the original grid IDs. */
+static bool
+lower_mesh_grid_input(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_workgroup_id &&
+       intr->intrinsic != nir_intrinsic_load_num_workgroups)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   unsigned offset = intr->intrinsic == nir_intrinsic_load_workgroup_id ? 0 : 16;
+   nir_def *value = nir_load_task_payload(b, 3, 32, nir_imm_int(b, offset),
+                                           .align_mul = 16);
+   nir_def_replace(&intr->def, value);
+   return true;
+}
+
+static bool
+kk_build_mesh_dispatch_object(struct kk_shader *mesh, nir_shader *nir)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TASK, nir->options,
+                                                  "dispatch_mesh");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   if (nir_shader_intrinsics_pass(nir, lower_mesh_grid_input, nir_metadata_control_flow, NULL)) {
+      b.shader->info.task_payload_size = nir->info.task_payload_size = 32;
+      nir_store_task_payload(&b, nir_load_workgroup_id(&b), nir_imm_int(&b, 0),
+                             .write_mask = 7, .align_mul = 16);
+      nir_store_task_payload(&b, nir_load_num_workgroups(&b), nir_imm_int(&b, 16),
+                             .write_mask = 7, .align_mul = 16);
+   }
+   nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1),
+                              .range = b.shader->info.task_payload_size);
+   bool ok = kk_compile_air(b.shader, &mesh->msl_data[MESA_SHADER_TASK], 1);
+   ralloc_free(b.shader);
+   if (ok)
+      mesh->info.vs.additional_stages_bits |= BITFIELD_BIT(MESA_SHADER_TASK);
+   return ok;
+}
+#endif
+
 static VkResult
 kk_compile_shader(struct kk_device *dev, nir_shader *nir,
                   struct kk_shader *prev_stage,
@@ -1269,6 +1325,14 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+#if KK_REMOTE && KK_AIR
+   if (stage == MESA_SHADER_MESH && !prev_stage &&
+       !kk_build_mesh_dispatch_object(shader, nir)) {
+      ralloc_free(nir);
+      kk_shader_destroy(&dev->vk, shader, pAllocator);
+      return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+   }
+#endif
    gather_shader_info(shader, nir, state);
 
    unsigned num_cull_distances =
@@ -1695,11 +1759,10 @@ kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
 static void
 gather_graphics_pipeline_create_info(
    const struct vk_graphics_pipeline_state *state, struct kk_shader **shaders,
-   uint32_t shader_count)
+   uint32_t shader_count, struct kk_shader *vs)
 {
    assert(state && shader_count >= 2 &&
           "state, vertex and fragment shaders are a must");
-   struct kk_shader *vs = shaders[0];
    struct kk_shader_info *info = &vs->info;
 
    /* Render pass data */
@@ -1759,8 +1822,12 @@ gather_graphics_pipeline_create_info(
    /* We need to store all other stage sources in the vertex too otherwise we
     * won't be able to create the whole pipeline correctly. */
    struct kk_shader *gs = NULL;
-   for (uint32_t i = 1; i < shader_count; ++i) {
+   for (uint32_t i = 0; i < shader_count; ++i) {
       struct kk_shader *s = shaders[i];
+      if (s == vs)
+         continue;
+      if (s->info.stage == MESA_SHADER_TASK)
+         vs->info.payload_bytes = MAX2(vs->info.payload_bytes, s->info.payload_bytes);
       mesa_shader_stage stage = s->info.stage;
       kk_msl_copy(&vs->msl_data[stage], &s->msl_data[stage]);
 
@@ -1828,7 +1895,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
     * previous stage. This means that any shader before that needs to be a
     * compute pipeline to be launched before the render pipeline. */
    uint32_t stages_bits = vs->info.vs.additional_stages_bits;
-   pipe->gfx.pre_render_count = util_bitcount(stages_bits) - 1u;
+   pipe->gfx.pre_render_count = vs_stage == MESA_SHADER_MESH ? 0 :
+                                util_bitcount(stages_bits) - 1u;
    for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i) {
       uint32_t local_thread_size = vs_stage == MESA_SHADER_TESS_CTRL
                                       ? vs->info.vs.tess_local_thread_size
@@ -1940,10 +2008,21 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
    }
 
 #if KK_REMOTE
-   if (vs_stage == MESA_SHADER_MESH)
-      pipe->gfx.render = kosm_new_mesh_pipeline(
-         device->mtl_compiler_handle, pipeline_descriptor, vertex_function);
-   else
+   if (vs_stage == MESA_SHADER_MESH) {
+      mtl_function_descriptor *object = NULL;
+      const struct msl_compile_data *task = &vs->msl_data[MESA_SHADER_TASK];
+      mtl_library *object_library = kk_new_library(device, task);
+      if (object_library)
+         object = mtl_new_library_function_descriptor(object_library, task->entrypoint_name);
+      if (object) {
+         pipe->gfx.render = kosm_new_mesh_pipeline(
+            device->mtl_compiler_handle, pipeline_descriptor, object, vertex_function,
+            vs->info.payload_bytes);
+         mtl_release(object);
+      }
+      if (object_library)
+         mtl_release(object_library);
+   } else
 #endif
       pipe->gfx.render = mtl_new_render_pipeline(device->mtl_compiler_handle,
                                                  pipeline_descriptor);
@@ -2115,7 +2194,8 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
 
    /* Mesh position and primitive indices are indexed outputs. Keep their
     * vectors intact. */
-   if (nir_shaders[0]->info.stage != MESA_SHADER_MESH) {
+   if (nir_shaders[0]->info.stage != MESA_SHADER_MESH &&
+       nir_shaders[0]->info.stage != MESA_SHADER_TASK) {
       nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
                             UINT32_MAX, nir_opts, NULL, NULL);
       /* Second pass is required because some dEQP-VK.glsl.matrix.sub.dynamic.*
@@ -2219,9 +2299,12 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
          kk_compile_compute_pipeline(dev, &s->msl_data[MESA_SHADER_COMPUTE],
                                      local_size_threads, &s->pipeline.cs);
    } else {
-      gather_graphics_pipeline_create_info(state, shaders, total_shaders);
-      shaders[0]->info.vs.passthrough_gs = xfb_stage != UINT32_MAX;
-      result = kk_compile_graphics_pipeline(dev, shaders[0]);
+      struct kk_shader *owner = shaders[0];
+      if (owner->info.stage == MESA_SHADER_TASK)
+         owner = shaders[1];
+      gather_graphics_pipeline_create_info(state, shaders, total_shaders, owner);
+      owner->info.vs.passthrough_gs = xfb_stage != UINT32_MAX;
+      result = kk_compile_graphics_pipeline(dev, owner);
 
       /* Free the generated fragment shader and GS */
       for (uint32_t i = shader_count; i < total_shaders; ++i)
