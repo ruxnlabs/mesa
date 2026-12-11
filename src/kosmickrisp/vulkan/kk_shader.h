@@ -177,7 +177,7 @@ struct kk_shader {
 
    struct kk_pipeline_handles pipeline;
    struct kk_shader_info info;
-   struct msl_compile_data msl_data[MESA_SHADER_STAGES];
+   struct msl_compile_data msl_data[MESA_SHADER_MESH_STAGES];
    /* Compute pass of a GS. Its rasterization VS is in
     * msl_data[MESA_SHADER_GEOMETRY]. */
    struct msl_compile_data gs_main;

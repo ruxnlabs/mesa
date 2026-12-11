@@ -851,7 +851,7 @@ gather_interface(nir_shader *nir, struct air_shader_info *info)
       }
       info->writes_depth = slots[FRAG_RESULT_DEPTH].used;
       info->uses_discard = nir->info.fs.uses_discard;
-   } else if (nir->info.stage == MESA_SHADER_COMPUTE) {
+   } else if (nir->info.stage == MESA_SHADER_COMPUTE || nir->info.stage == MESA_SHADER_MESH) {
       for (unsigned i = 0; i < 3; i++)
          info->local_size[i] = nir->info.workgroup_size[i];
    }
@@ -1190,8 +1190,18 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
 
    if (nir->info.stage != MESA_SHADER_VERTEX &&
        nir->info.stage != MESA_SHADER_FRAGMENT &&
-       nir->info.stage != MESA_SHADER_COMPUTE) {
-      *error = strdup("a stage that is not vertex, fragment or compute");
+       nir->info.stage != MESA_SHADER_COMPUTE &&
+       nir->info.stage != MESA_SHADER_MESH) {
+      *error = strdup("unsupported AIR shader stage");
+      return false;
+   }
+   if (nir->info.stage == MESA_SHADER_MESH &&
+       (nir->info.mesh.primitive_type != MESA_PRIM_TRIANGLES ||
+        nir->info.mesh.max_vertices_out > 256 ||
+        nir->info.mesh.max_primitives_out > 256 ||
+        nir->info.workgroup_size[0] != 1 || nir->info.workgroup_size[1] != 1 ||
+        nir->info.workgroup_size[2] != 1)) {
+      *error = strdup("mesh AIR requires a one-thread triangle workgroup");
       return false;
    }
    /* Derefs that nothing uses go first. A driver that reaches its bindings
@@ -1206,10 +1216,10 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
     * driver's lowering leaves it, keeps its io variables only to say what
     * the interface is: nothing reads or writes them. */
    bool io_lowered = nir->info.io_lowered;
-   if (!io_lowered)
+   if (!io_lowered && nir->info.stage != MESA_SHADER_MESH)
       NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
                nir_shader_get_entrypoint(nir), nir_var_shader_out);
-   else
+   else if (nir->info.stage != MESA_SHADER_MESH)
       NIR_PASS(_, nir, lower_io_stores_to_return_block);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_split_var_copies);
@@ -1393,6 +1403,7 @@ air_shader_info_json(const struct air_shader_info *info)
 
    fprintf(f, "{\n \"stage\": \"%s\",\n \"function\": \"%s\",\n",
            info->stage == MESA_SHADER_VERTEX     ? "vertex"
+           : info->stage == MESA_SHADER_MESH ? "mesh"
            : info->stage == MESA_SHADER_FRAGMENT ? "fragment"
                                                  : "kernel",
            info->function);

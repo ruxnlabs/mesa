@@ -1137,6 +1137,21 @@ mtl_render_set_argument_table(mtl_render_encoder *encoder,
 }
 
 void
+kosm_draw_mesh(mtl_render_encoder *encoder, uint32_t x, uint32_t y, uint32_t z)
+{
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   raster_flush(cb);
+   struct kosm_s_draw_mesh *r = (void *)s_reserve(cb, sizeof(*r));
+   *r = (struct kosm_s_draw_mesh){
+      .hdr =
+         KOSM_HDR(KOSM_OP_S_DRAW_MESH, KOSM_WORDS(struct kosm_s_draw_mesh), 0),
+      .grid = {x, y, z},
+      .object_tg = {1, 1, 1},
+      .mesh_tg = {1, 1, 1},
+   };
+}
+
+void
 mtl_draw_primitives(mtl_render_encoder *encoder,
                     enum mtl_primitive_type primitve_type,
                     uint32_t vertexStart, uint32_t vertexCount,

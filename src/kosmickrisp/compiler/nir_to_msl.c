@@ -2230,8 +2230,9 @@ msl_preprocess_nir(struct nir_shader *nir)
     * blending pass sinks writes to the end of the block where we may have a
     * jump, which is illegal.
     */
-   NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
-            nir_shader_get_entrypoint(nir), nir_var_shader_out);
+   if (nir->info.stage != MESA_SHADER_MESH)
+      NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
+               nir_shader_get_entrypoint(nir), nir_var_shader_out);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);

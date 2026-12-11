@@ -1009,7 +1009,8 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
    if (shader->info.stage == MESA_SHADER_COMPUTE) {
       mtl_release(pipe->cs);
       pipe->cs = NULL;
-   } else if (shader->info.stage == MESA_SHADER_VERTEX) {
+   } else if (shader->info.stage == MESA_SHADER_VERTEX ||
+              shader->info.stage == MESA_SHADER_MESH) {
       /* Pre-render compute pipelines. */
       for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i) {
          mtl_release(pipe->gfx.pre_render[i]);
@@ -1779,7 +1780,9 @@ gather_graphics_pipeline_create_info(
       }
    }
 
-   uint8_t topology = state->ia->primitive_topology;
+   uint8_t topology = info->stage == MESA_SHADER_MESH
+                         ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+                         : state->ia->primitive_topology;
    if (info->vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_TESS_CTRL)) {
       /* TODO_KOSMICKRISP Hackity hack */
       struct kk_shader *tesc = shaders[1];
@@ -1818,7 +1821,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
 {
    VkResult result = VK_SUCCESS;
    struct kk_pipeline_handles *pipe = &vs->pipeline;
-   mesa_shader_stage vs_stage = MESA_SHADER_VERTEX;
+   mesa_shader_stage vs_stage = vs->info.stage;
 
    /* When tessellation or geometry shaders are present, the pair that will be
     * used for the Metal render pipeline will be the fragment shader and the
@@ -1883,8 +1886,9 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
 
    mtl_render_pipeline_descriptor *pipeline_descriptor =
       mtl_new_render_pipeline_descriptor();
-   mtl_render_pipeline_descriptor_set_vertex_shader(pipeline_descriptor,
-                                                    vertex_function);
+   if (vs_stage != MESA_SHADER_MESH)
+      mtl_render_pipeline_descriptor_set_vertex_shader(pipeline_descriptor,
+                                                       vertex_function);
    mtl_render_pipeline_descriptor_set_fragment_shader(pipeline_descriptor,
                                                       fragment_function);
 
@@ -1935,8 +1939,14 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
          pipeline_descriptor, vs->info.vs.sample_count);
    }
 
-   pipe->gfx.render =
-      mtl_new_render_pipeline(device->mtl_compiler_handle, pipeline_descriptor);
+#if KK_REMOTE
+   if (vs_stage == MESA_SHADER_MESH)
+      pipe->gfx.render = kosm_new_mesh_pipeline(
+         device->mtl_compiler_handle, pipeline_descriptor, vertex_function);
+   else
+#endif
+      pipe->gfx.render = mtl_new_render_pipeline(device->mtl_compiler_handle,
+                                                 pipeline_descriptor);
    if (pipe->gfx.render == NULL)
       result = VK_ERROR_INVALID_SHADER_NV;
 
@@ -2103,13 +2113,17 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       apply_wa19 = !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19));
    }
 
-   nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
-                         UINT32_MAX, nir_opts, NULL, NULL);
-   /* Second pass is required because some dEQP-VK.glsl.matrix.sub.dynamic.*
-    * would fail otherwise due to vertex outputting vec4 while fragments reading
-    * vec3 when in reality only vec3 is needed. */
-   nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
-                         UINT32_MAX, nir_opts, NULL, NULL);
+   /* Mesh position and primitive indices are indexed outputs. Keep their
+    * vectors intact. */
+   if (nir_shaders[0]->info.stage != MESA_SHADER_MESH) {
+      nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
+                            UINT32_MAX, nir_opts, NULL, NULL);
+      /* Second pass is required because some dEQP-VK.glsl.matrix.sub.dynamic.*
+       * would fail otherwise due to vertex outputting vec4 while fragments
+       * reading vec3 when in reality only vec3 is needed. */
+      nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
+                            UINT32_MAX, nir_opts, NULL, NULL);
+   }
 
    /* The stages in the order they are compiled in: the application's, with
     * the fragment shader last. A GS made for transform feedback lies after
@@ -2268,7 +2282,8 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
 
    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
    kk_msl_serialize(&shader->msl_data[shader->info.stage], blob);
-   if (shader->info.stage == MESA_SHADER_VERTEX) {
+   if (shader->info.stage == MESA_SHADER_VERTEX ||
+       shader->info.stage == MESA_SHADER_MESH) {
       u_foreach_bit(stage, shader->info.vs.additional_stages_bits) {
          kk_msl_serialize(&shader->msl_data[stage], blob);
       }
@@ -2334,7 +2349,8 @@ kk_deserialize_shader_now(struct vk_device *vk_dev, struct blob_reader *blob,
 
    shader->info = info;
 
-   if (shader->info.stage == MESA_SHADER_VERTEX) {
+   if (shader->info.stage == MESA_SHADER_VERTEX ||
+       shader->info.stage == MESA_SHADER_MESH) {
       u_foreach_bit(stage, shader->info.vs.additional_stages_bits) {
          result = kk_msl_deserialize(blob, &shader->msl_data[stage]);
          if (result != VK_SUCCESS)
@@ -2365,7 +2381,8 @@ kk_deserialize_shader_now(struct vk_device *vk_dev, struct blob_reader *blob,
       result = kk_compile_compute_pipeline(
          dev, &shader->msl_data[MESA_SHADER_COMPUTE], local_size_threads,
          &shader->pipeline.cs);
-   } else if (info.stage == MESA_SHADER_VERTEX) {
+   } else if (info.stage == MESA_SHADER_VERTEX ||
+              info.stage == MESA_SHADER_MESH) {
       result = kk_compile_graphics_pipeline(dev, shader);
    }
 
@@ -2418,8 +2435,8 @@ kk_cmd_bind_graphics_shader(struct kk_cmd_buffer *cmd,
    cmd->state.shaders[stage] = shader;
    cmd->state.dirty_shaders |= BITFIELD_BIT(stage);
 
-   /* Relevant pipeline data is only stored in vertex shaders */
-   if (stage != MESA_SHADER_VERTEX)
+   /* The first graphics stage owns the linked pipeline. */
+   if (!shader || (stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_MESH))
       return;
 
    bool requires_dynamic_depth_stencil = shader->pipeline.gfx.ds_handle == NULL;
