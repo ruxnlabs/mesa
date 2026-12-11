@@ -532,6 +532,7 @@ kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w)
       uint64_t no = w->commit_no;
       [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
          (void)cb; (void)alloc; (void)event;
+         kh_gpu_record(&ctx->host->gpu_history, result.GPUStartTime, result.GPUEndTime);
          kh_commit_done(ctx, index, no, flags, (uint32_t)result.error.code,
                         result.GPUStartTime, result.GPUEndTime);
       }];
@@ -839,8 +840,9 @@ kh_x_as_id(void *as)
 /* Finish every command preceding the snapshot (including earlier command
  * buffers in this COMMIT). Keep the KOSM completion for the final suffix. */
 static bool
-submit_as_prefix(id<MTL4CommandQueue> queue, struct kh_batch *batch)
+submit_as_prefix(struct kh_queue *q, struct kh_batch *batch)
 {
+   id<MTL4CommandQueue> queue = q->mtl_queue;
    MTL4CommitOptions *opts = [[MTL4CommitOptions new] autorelease];
    dispatch_semaphore_t done = dispatch_semaphore_create(0);
    if (!opts || !done) {
@@ -851,6 +853,7 @@ submit_as_prefix(id<MTL4CommandQueue> queue, struct kh_batch *batch)
    __block bool ok = false;
    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
       ok = result.error == nil;
+      kh_gpu_record(&q->ctx->host->gpu_history, result.GPUStartTime, result.GPUEndTime);
       if (!batch->gpu_start)
          batch->gpu_start = result.GPUStartTime;
       batch->gpu_end = result.GPUEndTime;
@@ -934,7 +937,7 @@ kh_x_snapshot_instances(struct kh_queue *q, struct kh_batch *batch, void *instan
       [enc copyFromBuffer:instance_buffer sourceOffset:offset
                  toBuffer:copy destinationOffset:0 size:bytes];
       [enc endEncoding];
-      if (!submit_as_prefix(queue, batch))
+      if (!submit_as_prefix(q, batch))
          return KOSM_ERR_STREAM;
       uint32_t err = resolve_instances(q->ctx, copy.contents, count, children);
       if (!err)
@@ -991,7 +994,7 @@ kh_x_build_geometry(struct kh_queue *q, struct kh_batch *batch, struct kh_obj *a
          descriptor:as_descriptor(shape, count, opaque, input)
          scratchBuffer:(MTL4BufferRange){scratch, scratch_bytes}];
       [enc endEncoding];
-      if (!submit_as_prefix(queue, batch))
+      if (!submit_as_prefix(q, batch))
          return KOSM_ERR_STREAM;
       return KOSM_ERR_NONE;
    }

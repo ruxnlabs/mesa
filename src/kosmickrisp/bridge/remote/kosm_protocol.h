@@ -389,6 +389,9 @@ KOSM_STATIC_ASSERT(offsetof(struct kosm_caps, linear_align_log2) == 184, "caps")
 #define KOSM_HELPER_READY   1u
 #define KOSM_HELPER_GONE    2u /* set by the kernel when the helper goes */
 
+#define KOSM_GPU_BUSY_TAG 0x31555047u /* "GPU1" */
+#define KOSM_GPU_BUSY_UNAVAILABLE 0xffffu
+
 struct kosm_device_page {
    /* line 0: helper-written, rarely */
    uint32_t magic;            /* KOSM_MAGIC once caps are filled */
@@ -402,7 +405,12 @@ struct kosm_device_page {
    /* line 2: helper-written: the device-wide memory budget (1.1) */
    uint64_t allocated_bytes;  /* all contexts, Metal's currentAllocatedSize */
    uint64_t private_bytes;    /* of it: private textures the helper placed */
-   uint64_t pad2[14];
+   /* Optional per-VM Metal GPU usage, published atomically once a second.
+    * Upper u32: 0x31555047 ("GPU1"); next u16: wrapping sample sequence;
+    * low u16: 0..10000 hundredths of a percent, or 0xffff if unavailable.
+    * No tag means this optional counter is absent. */
+   uint64_t gpu_busy_sample;
+   uint64_t pad2[13];
    /* line 3: helper-written: the clock (1.1), a seqlock: clock_seq odd while
     * written. GPU time of a guest counter value c (CNTVCT_EL0):
     *   gpu_ts + (c + counter_offset - host_counter)
@@ -420,6 +428,7 @@ struct kosm_device_page {
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, helper_sleeping) == 128,
                   "doorbell word on its own line");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, allocated_bytes) == 256, "dp");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, gpu_busy_sample) == 272, "dp GPU usage");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, clock_seq) == 384, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, counter_frequency) == 416, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, caps) == 512, "caps at 512");

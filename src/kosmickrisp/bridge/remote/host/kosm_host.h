@@ -251,6 +251,10 @@ struct kosm_host_stats {
 };
 void kosm_host_stats(struct kosm_host *host, struct kosm_host_stats *out);
 
+/* Percentage of one recent second covered by completed guest GPU work.
+ * Negative until measured, or when the feedback history is incomplete. */
+double kosm_host_gpu_busy_percent(struct kosm_host *host);
+
 #ifdef __cplusplus
 }
 #endif

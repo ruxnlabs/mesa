@@ -3743,6 +3743,9 @@ static void
 feedback(struct mtl_feedback_data *d)
 {
    struct kh_feedback *f = d->user_data;
+   /* The guest completion spans the whole commit. Only the suffix ran
+    * during this Metal submission; prefixes recorded their own feedback. */
+   kh_gpu_record(&f->ctx->host->gpu_history, d->gpu_start, d->gpu_end);
    kh_commit_done(f->ctx, f->queue, f->commit_no, f->flags, d->error,
                   f->prefix_start ? f->prefix_start : d->gpu_start,
                   d->gpu_end ? d->gpu_end : f->prefix_end);

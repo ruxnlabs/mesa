@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  *
  * usage: kosm_host_fuzz run [--gpu] FILE.kdmp...      play dumps, one after another
+ *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
  *        kosm_host_fuzz split DUMP.kdmp OUTDIR         one seed a context's life
  *        kosm_host_fuzz fuzz --seed N --seconds S --out DIR SEED.kdmp...
@@ -1362,6 +1363,77 @@ cmd_min(int argc, char **argv)
    return 0;
 }
 
+/* Binary fractions make both the expected union and window edges exact. */
+static void
+test_gpu_history(void)
+{
+   struct kh_gpu_history history = {.lock = PTHREAD_MUTEX_INITIALIZER};
+   double now = 11.0 + 0.1;
+   kh_gpu_record(&history, 0, 0);
+   kh_gpu_record(&history, 10.25, NAN);
+   if (kh_gpu_percent(&history, now) >= 0)
+      fail("GPU usage before valid feedback");
+
+   /* Clip both ends of [10, 11], merge duplicates and overlaps, and
+    * preserve the idle gap [10.5, 10.75] between submissions. */
+   kh_gpu_record(&history, 10.75, 12.0);
+   kh_gpu_record(&history, 9.0, 10.25);
+   kh_gpu_record(&history, 10.125, 10.5);
+   kh_gpu_record(&history, 10.125, 10.5);
+   if (kh_gpu_percent(&history, now) != 75.0)
+      fail("GPU interval union");
+   for (size_t i = 0; i < KH_GPU_HISTORY; i++)
+      kh_gpu_record(&history, 10.125, 10.5);
+   if (kh_gpu_percent(&history, now) >= 0 || kh_gpu_percent(&history, 14.0) != 0)
+      fail("overwritten GPU history or recovery");
+   pthread_mutex_destroy(&history.lock);
+}
+
+/* A real guest stream through the ring, encode thread and Metal feedback.
+ * Stop submitting to check that the ring still publishes idle samples. */
+static int
+test_gpu_busy(void)
+{
+   test_gpu_history();
+   start_helper(true);
+   struct {
+      struct kosm_s_begin begin;
+      uint32_t compute;
+      struct kosm_s_fill_buffer fill;
+      uint32_t end_encoder, end;
+   } stream = {
+      .begin.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin), 0),
+      .compute = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0),
+      .fill = {
+         .hdr = KOSM_HDR(KOSM_OP_S_FILL_BUFFER, KOSM_WORDS(struct kosm_s_fill_buffer), 42),
+         .dst = {1, 4096}, .length = 32768,
+      },
+      .end_encoder = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .end = KOSM_HDR(KOSM_OP_S_END, 1, 0),
+   };
+   region_write(SENT, 1, 0, &stream, sizeof(stream));
+   uint64_t deadline = now_ns() + WAIT_NS;
+   uint64_t sample;
+   double busy = -1;
+   do {
+      if (!sentinel_ok() || now_ns() >= deadline)
+         fail("no GPU usage under load");
+      sample = ld(&H->dp->gpu_busy_sample);
+      if ((sample >> 32) == KOSM_GPU_BUSY_TAG &&
+          (uint16_t)sample > 0 && (uint16_t)sample <= 10000)
+         busy = kosm_host_gpu_busy_percent(H);
+   } while (!(busy > 0 && busy <= 100));
+
+   uint64_t idle;
+   WAIT("idle GPU sample", ((idle = ld(&H->dp->gpu_busy_sample)) >> 32) == KOSM_GPU_BUSY_TAG &&
+                           (uint16_t)(idle >> 16) != (uint16_t)(sample >> 16) &&
+                           (uint16_t)idle == 0 && kosm_host_gpu_busy_percent(H) == 0);
+   kosm_host_stop(H);
+   printf("PASS GPU usage: device page %.2f%%, host %.2f%%, both idle at 0%%\n",
+          (uint16_t)sample / 100.0, busy);
+   return 0;
+}
+
 /* Known inputs on a local Metal device. Exercise invalid tokens directly
  * at the snapshot boundary, before any AS build can consume a result. */
 static uint64_t
@@ -1503,8 +1575,18 @@ test_ray_query(void)
          fail("allocating test child list");
       uint32_t count = 3;
       void *snapshot = NULL;
+      /* Each synchronous snapshot is a separate Metal submission. Its GPU
+       * interval exists even when token validation later refuses the build. */
+      pthread_mutex_lock(&H->gpu_history.lock);
+      size_t previous = H->gpu_history.count;
+      pthread_mutex_unlock(&H->gpu_history.lock);
       uint32_t err = kh_x_snapshot_instances(&c->q[0], &batch, r->buffer, 8192,
                                              &count, staging, children, &snapshot);
+      pthread_mutex_lock(&H->gpu_history.lock);
+      bool recorded = H->gpu_history.count == previous + 1;
+      pthread_mutex_unlock(&H->gpu_history.lock);
+      if (!recorded)
+         fail("missing GPU interval for AS snapshot");
       if (i == 0) {
          if (err || !snapshot || count != 3 || children->count != 2)
             fail("valid multi-BLAS snapshot");
@@ -1543,6 +1625,8 @@ main(int argc, char **argv)
    const char *lv = getenv("KOSM_FUZZ_LOG");
    if (lv)
       log_level = atoi(lv);
+   if (!strcmp(argv[1], "gpu-busy"))
+      return test_gpu_busy();
    if (!strcmp(argv[1], "ray-query"))
       return test_ray_query();
    if (!strcmp(argv[1], "run"))
