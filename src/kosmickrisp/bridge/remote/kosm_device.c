@@ -1123,6 +1123,12 @@ mtl_device_query_my_surfaces(mtl_device *device, void *entries,
 }
 #endif
 
+bool
+kosm_device_supports_mesh(mtl_device *dev)
+{
+   return (CAPS(dev)->features & KOSM_FEATURE_MESH) != 0;
+}
+
 uint64_t
 mtl_device_timestamp_frequency(mtl_device *dev)
 {

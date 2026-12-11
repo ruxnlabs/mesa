@@ -162,6 +162,10 @@ kk_get_device_extensions(const struct kk_instance *instance,
          pdev->info.supports_astc_texture_compression,
       /* Seen with Kosmodrom only. */
       .EXT_transform_feedback = KK_REMOTE,
+#if KK_REMOTE && !defined(_WIN32)
+      .EXT_mesh_shader = debug_get_bool_option("KK_KOSM_MESH", false) &&
+                         kosm_device_supports_mesh(pdev->mtl_dev_handle),
+#endif
       .EXT_tooling_info = true,
       /* Nor one of several planes. Kosmodrom makes each plane a texture
        * of its own, as for the other multi-plane formats. */
@@ -285,6 +289,8 @@ kk_get_device_features(
    struct vk_features *features)
 {
    *features = (struct vk_features){
+      .taskShader = supported_extensions->EXT_mesh_shader && info->gpu_apple_family >= 9,
+      .meshShader = supported_extensions->EXT_mesh_shader,
       /* Vulkan 1.0 */
       .alphaToOne = true,
       .depthBiasClamp = true,
@@ -679,6 +685,26 @@ kk_get_device_properties(
       .maxFragmentDualSrcAttachments = 1,
       .maxFragmentCombinedOutputResources = KK_MAX_DESCRIPTORS,
       .maxComputeSharedMemorySize = pdev->info.max_compute_shared_memory_size,
+      .maxMeshWorkGroupTotalCount = 65535,
+      .maxMeshWorkGroupCount = {65535, 65535, 65535},
+      .maxTaskWorkGroupTotalCount = 65535,
+      .maxTaskWorkGroupCount = {65535, 65535, 65535},
+      .maxTaskWorkGroupInvocations = 32,
+      .maxTaskWorkGroupSize = {32, 32, 32},
+      .maxPreferredTaskWorkGroupInvocations = 32,
+      .maxTaskPayloadSize = 16384,
+      .maxTaskPayloadAndSharedMemorySize = 16384,
+      .maxMeshWorkGroupInvocations = 32,
+      .maxMeshWorkGroupSize = {32, 32, 32},
+      .maxMeshOutputVertices = 256,
+      .maxMeshOutputPrimitives = 256,
+      .maxMeshOutputComponents = 8,
+      .maxMeshOutputLayers = 1,
+      .maxMeshOutputMemorySize = 256 * (16 + 16 + 3),
+      .maxMeshPayloadAndOutputMemorySize = 16384 + 256 * (16 + 16 + 3),
+      .maxPreferredMeshWorkGroupInvocations = 32,
+      .meshOutputPerVertexGranularity = 1,
+      .meshOutputPerPrimitiveGranularity = 1,
       .maxComputeWorkGroupCount = {0x7fffffff, 65535, 65535},
       .maxComputeWorkGroupInvocations = pdev->info.max_workgroup_invocations,
       .maxComputeWorkGroupSize = {pdev->info.max_workgroup_count[0],

@@ -280,6 +280,38 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
    return p;
 }
 
+mtl_render_pipeline_state *
+kosm_new_mesh_pipeline(mtl_compiler *compiler,
+                       mtl_render_pipeline_descriptor *desc,
+                       mtl_function_descriptor *object,
+                       mtl_function_descriptor *mesh, uint32_t payload_bytes)
+{
+   struct kosm_named *c = compiler;
+   if (!mesh || !kosm_device_supports_mesh(c->dev))
+      return NULL;
+   struct kosm_named *pipeline =
+      named_new(c->dev, KOSM_T_PIPELINE, sizeof(*pipeline));
+   if (!pipeline)
+      return NULL;
+   const struct kosm_create_render_pipeline *state = RP(desc);
+   struct kosm_create_mesh_pipeline r = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_MESH_PIPELINE,
+                      KOSM_WORDS(struct kosm_create_mesh_pipeline), 0),
+      .id = pipeline->h.id,
+      .object_fn = object ? ((struct kosm_named *)object)->h.id : 0,
+      .payload_bytes = payload_bytes,
+      .mesh_fn = ((struct kosm_named *)mesh)->h.id,
+      .fragment_fn = state->fragment,
+      .raster_samples = state->raster_samples,
+      .rasterization = state->rasterization,
+      .max_amplification = state->max_amplification,
+   };
+   memcpy(r.color_format, state->color_format, sizeof(r.color_format));
+   memcpy(r.blend, state->blend, sizeof(r.blend));
+   kosm_ring_write(c->dev, &r, sizeof(r), false);
+   return pipeline;
+}
+
 /* --- render pass descriptors: folded into S_RENDER_BEGIN ----------------- */
 
 static void

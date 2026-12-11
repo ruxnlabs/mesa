@@ -12,7 +12,8 @@
 
 /* Writes the NIR as a Metal library of one function into data, through
  * src/air. Consumes nothing; false if src/air can't take the shader. */
-bool kk_compile_air(nir_shader *nir, struct msl_compile_data *data);
+bool kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
+               uint32_t max_mesh_workgroups);
 
 /* Whether a load of constant data at a place the shader computes reads an
  * array in the module (true), or is a choice among immediates as before

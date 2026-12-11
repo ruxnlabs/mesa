@@ -1137,6 +1137,36 @@ mtl_render_set_argument_table(mtl_render_encoder *encoder,
 }
 
 void
+kosm_draw_mesh(mtl_render_encoder *encoder, const uint32_t grid[3],
+               const uint32_t object_tg[3], const uint32_t mesh_tg[3])
+{
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   raster_flush(cb);
+   struct kosm_s_draw_mesh *r = (void *)s_reserve(cb, sizeof(*r));
+   *r = (struct kosm_s_draw_mesh){
+      .hdr =
+         KOSM_HDR(KOSM_OP_S_DRAW_MESH, KOSM_WORDS(struct kosm_s_draw_mesh), 0),
+   };
+   memcpy(r->grid, grid, sizeof(r->grid));
+   memcpy(r->object_tg, object_tg, sizeof(r->object_tg));
+   memcpy(r->mesh_tg, mesh_tg, sizeof(r->mesh_tg));
+}
+
+void
+kosm_draw_mesh_indirect(mtl_render_encoder *encoder, uint64_t address,
+                        const uint32_t object_tg[3], const uint32_t mesh_tg[3])
+{
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   raster_flush(cb);
+   struct kosm_s_draw_mesh_indirect *r = (void *)s_reserve(cb, sizeof(*r));
+   r->hdr = KOSM_HDR(KOSM_OP_S_DRAW_MESH_INDIRECT,
+                     KOSM_WORDS(struct kosm_s_draw_mesh_indirect), 0);
+   r->indirect = kosm_u64_make(address);
+   memcpy(r->object_tg, object_tg, sizeof(r->object_tg));
+   memcpy(r->mesh_tg, mesh_tg, sizeof(r->mesh_tg));
+}
+
+void
 mtl_draw_primitives(mtl_render_encoder *encoder,
                     enum mtl_primitive_type primitve_type,
                     uint32_t vertexStart, uint32_t vertexCount,

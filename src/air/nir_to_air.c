@@ -209,6 +209,7 @@ struct air_ctx {
    struct air_value **defs;
 
    /* The function's arguments, in order. */
+   unsigned mesh_arg, payload_arg, mesh_grid_arg;
    struct air_type *arg_types[MAX_ARGS];
    struct air_md *arg_md[MAX_ARGS];
    unsigned num_args;
@@ -2022,6 +2023,16 @@ shared_pointer(struct air_ctx *ctx, nir_src offset, unsigned base)
    return gep_bytes(ctx, &ctx->shared->value, at);
 }
 
+/* Object and mesh functions share the payload in Metal address space 6. */
+static struct air_value *
+payload_pointer(struct air_ctx *ctx, nir_src offset, unsigned base)
+{
+   struct air_value *at = to_int(ctx, get_src(ctx, offset));
+   if (base)
+      at = build_binop(ctx, AIR_OP_ADD, at, const_i32(ctx, base));
+   return gep_bytes(ctx, air_function_param(ctx->fn, ctx->payload_arg), at);
+}
+
 /* A place in the shader's constant data: a byte offset and a base.
  *
  * The data is one array of 32-bit words with its values, internal and in
@@ -2486,6 +2497,8 @@ emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       pointer = address_pointer(ctx, intr->src[1], false);
    } else if (intr->intrinsic == nir_intrinsic_store_scratch) {
       pointer = scratch_pointer(ctx, intr->src[1], 0);
+   } else if (intr->intrinsic == nir_intrinsic_store_task_payload) {
+      pointer = payload_pointer(ctx, intr->src[1], nir_intrinsic_base(intr));
    } else if (intr->intrinsic == nir_intrinsic_store_shared) {
       pointer = shared_pointer(ctx, intr->src[1], nir_intrinsic_base(intr));
    } else {
@@ -2642,6 +2655,55 @@ sampler_from_table(struct air_ctx *ctx, nir_src index)
 static void emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr);
 
 static void
+emit_mesh_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
+{
+   if (ctx->nir->info.stage != MESA_SHADER_MESH) {
+      fail(ctx, "arrayed output outside a mesh shader");
+      return;
+   }
+   struct air_type *none = air_type_void(ctx->m);
+   struct air_value *args[] = {air_function_param(ctx->fn, ctx->mesh_arg), NULL, NULL};
+   args[1] = build_bitcast(ctx, get_src(ctx, intr->src[1]), ctx->i32);
+   if (intr->intrinsic == nir_intrinsic_set_vertex_and_primitive_count) {
+      air_call(ctx, "air.set_primitive_count_mesh", none, args, 2);
+      return;
+   }
+   unsigned loc = nir_intrinsic_io_semantics(intr).location;
+   unsigned mask = nir_intrinsic_write_mask(intr);
+   unsigned component = nir_intrinsic_component(intr);
+   struct air_value *value = get_src(ctx, intr->src[0]);
+   if (!nir_src_is_const(intr->src[2]) || nir_src_as_uint(intr->src[2]) ||
+       intr->src[0].ssa->bit_size != 32) {
+      fail(ctx, "unsupported mesh output offset or width");
+      return;
+   }
+   if (loc == VARYING_SLOT_POS && mask == 15 && component == 0 &&
+       intr->intrinsic == nir_intrinsic_store_per_vertex_output) {
+      args[2] = build_bitcast(ctx, value, vec_type(ctx, ctx->f32, 4));
+      air_call(ctx, "air.set_position_mesh", none, args, 3);
+   } else if (loc == VARYING_SLOT_VAR0 && mask == 15 && component == 0 &&
+              nir_intrinsic_src_type(intr) == nir_type_float32 &&
+              intr->intrinsic == nir_intrinsic_store_per_primitive_output) {
+      struct air_value *colour[] = {
+         args[0], const_i32(ctx, 0), args[1],
+         build_bitcast(ctx, value, vec_type(ctx, ctx->f32, 4))
+      };
+      air_call(ctx, "air.set_primitive_data_mesh.v4f32", none, colour, 4);
+   } else if (loc == VARYING_SLOT_PRIMITIVE_INDICES && (mask << component) < 8 &&
+              intr->intrinsic == nir_intrinsic_store_per_primitive_output) {
+      struct air_value *base = build_binop(ctx, AIR_OP_MUL, args[1], const_i32(ctx, 3));
+      u_foreach_bit(i, mask) {
+         args[1] = build_binop(ctx, AIR_OP_ADD, base, const_i32(ctx, component + i));
+         struct air_value *idx = intr->num_components == 1 ? value : build_extract_element(ctx, value, i);
+         args[2] = build_resize(ctx, AIR_OP_TRUNC, build_bitcast(ctx, idx, ctx->i32), ctx->i8);
+         air_call(ctx, "air.set_index_mesh", none, args, 3);
+      }
+   } else {
+      fail(ctx, "unsupported mesh output (expected position, triangle indices or primitive float4 at location 0)");
+   }
+}
+
+static void
 emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
 {
    struct air_value **def =
@@ -2661,6 +2723,30 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_barycentric_at_sample:
    case nir_intrinsic_load_barycentric_at_offset:
       /* Read where load_interpolated_input reads them. */
+      break;
+   case nir_intrinsic_launch_mesh_workgroups: {
+      if (nir_intrinsic_base(intr)) {
+         fail(ctx, "multiple task payloads");
+         break;
+      }
+      struct air_value *args[] = {
+         air_function_param(ctx->fn, ctx->mesh_grid_arg),
+         build_bitcast(ctx, get_src(ctx, intr->src[0]), vec_type(ctx, ctx->i32, 3)),
+      };
+      air_call(ctx, "air.set_threadgroups_per_grid_mesh_properties",
+               air_type_void(ctx->m), args, 2);
+      break;
+   }
+   case nir_intrinsic_load_task_payload:
+      *def = load_access(ctx, intr, payload_pointer(ctx, intr->src[0], nir_intrinsic_base(intr)));
+      break;
+   case nir_intrinsic_store_task_payload:
+      emit_store_ssbo(ctx, intr);
+      break;
+   case nir_intrinsic_set_vertex_and_primitive_count:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_store_per_primitive_output:
+      emit_mesh_output(ctx, intr);
       break;
    case nir_intrinsic_store_output:
       emit_store_output(ctx, intr);
@@ -3850,6 +3936,63 @@ add_stage_inputs(struct air_ctx *ctx)
 
    for (unsigned location = 0; location < AIR_IO_SLOTS; location++)
       ctx->input_arg[location] = -1;
+   if ((ctx->nir->info.stage == MESA_SHADER_TASK || ctx->nir->info.stage == MESA_SHADER_MESH) &&
+       ctx->nir->info.task_payload_size) {
+      unsigned bytes = ctx->nir->info.task_payload_size;
+      struct md_list md = {.count = 1};
+      md_add_string(ctx, &md, "air.payload");
+      struct air_md *field[] = {md_i32(ctx, 0), md_i32(ctx, 1), md_i32(ctx, bytes),
+                                md_string(ctx, "uchar"), md_string(ctx, "data")};
+      md_add_string(ctx, &md, "air.struct_type_info");
+      md_add(&md, md_node(ctx, field, ARRAY_SIZE(field)));
+      md_add_string(ctx, &md, "air.arg_type_size");
+      md_add_i32(ctx, &md, bytes);
+      md_add_string(ctx, &md, "air.arg_type_align_size");
+      md_add_i32(ctx, &md, 1);
+      md_add_type_and_name(ctx, &md, "Payload", "payload");
+      ctx->payload_arg = add_arg(ctx, pointer_type(ctx, 6), &md);
+   }
+   if (ctx->nir->info.stage == MESA_SHADER_TASK) {
+      struct md_list md = {.count = 1};
+      md_add_string(ctx, &md, "air.mesh_grid_properties");
+      md_add_type_and_name(ctx, &md, "mesh_grid_properties", "grid");
+      struct air_type *grid = air_type_opaque_struct(ctx->m, "struct._mesh_grid_properties_t");
+      ctx->mesh_grid_arg = add_arg(ctx, air_type_typed_pointer(ctx->m, grid, 3), &md);
+      return;
+   }
+   if (ctx->nir->info.stage == MESA_SHADER_MESH) {
+      const struct shader_info *info = &ctx->nir->info;
+      struct md_list position = {0};
+      md_add_string(ctx, &position, "air.position");
+      md_add_type_and_name(ctx, &position, "float4", "position");
+      struct air_md *field = md_node(ctx, position.operands, position.count);
+      bool has_colour = info->per_primitive_outputs & BITFIELD64_BIT(VARYING_SLOT_VAR0);
+      struct air_md *primitives = md_node(ctx, NULL, 0);
+      if (has_colour) {
+         struct md_list colour = {0};
+         md_add_string(ctx, &colour, "air.mesh_primitive_data");
+         md_add_i32(ctx, &colour, 0);
+         md_add_string(ctx, &colour, "user(locn0)");
+         md_add_type_and_name(ctx, &colour, "float4", "colour");
+         struct air_md *entry = md_node(ctx, colour.operands, colour.count);
+         primitives = md_node(ctx, &entry, 1);
+      }
+      struct air_md *layout[] = {
+         md_string(ctx, "air.mesh_type_info"), md_node(ctx, &field, 1),
+         primitives, md_i32(ctx, info->mesh.max_vertices_out),
+         md_i32(ctx, info->mesh.max_primitives_out), md_string(ctx, "air.triangle"),
+      };
+      struct md_list md = {.count = 1};
+      md_add_string(ctx, &md, "air.mesh");
+      md_add(&md, md_node(ctx, layout, ARRAY_SIZE(layout)));
+      char type_name[80];
+      snprintf(type_name, sizeof(type_name), "mesh<Vertex, %s, %u, %u, triangle>",
+               has_colour ? "Primitive" : "void", info->mesh.max_vertices_out, info->mesh.max_primitives_out);
+      md_add_type_and_name(ctx, &md, type_name, "out");
+      struct air_type *handle = air_type_opaque_struct(ctx->m, "struct._mesh_t");
+      ctx->mesh_arg = add_arg(ctx, air_type_typed_pointer(ctx->m, handle, 7), &md);
+      return;
+   }
    if (ctx->nir->info.stage == MESA_SHADER_COMPUTE)
       return;
 
@@ -4279,7 +4422,7 @@ add_vec4_result(struct air_ctx *ctx, unsigned location, struct md_list *md,
 static void
 add_results(struct air_ctx *ctx)
 {
-   if (ctx->nir->info.stage == MESA_SHADER_COMPUTE)
+   if (mesa_shader_stage_uses_workgroup(ctx->nir->info.stage))
       return;
 
    air_gather_io(ctx->nir, nir_var_shader_out, ctx->outputs);
@@ -4599,16 +4742,30 @@ emit_module_metadata(struct air_ctx *ctx)
    struct air_md *results[MAX_RESULTS];
    for (unsigned i = 0; i < ctx->num_results; i++)
       results[i] = ctx->results[i].md;
-   struct air_md *function[] = {
+   struct air_md *function[5] = {
       air_md_value(ctx->m, &ctx->fn->value),
       md_node(ctx, results, ctx->num_results),
       md_node(ctx, ctx->arg_md, ctx->num_args),
    };
+   unsigned n = 3;
+   if (ctx->nir->info.stage == MESA_SHADER_TASK || ctx->nir->info.stage == MESA_SHADER_MESH) {
+      const uint16_t *size = ctx->nir->info.workgroup_size;
+      struct air_md *limit[] = {md_string(ctx, "air.max_work_group_size"),
+                                md_i32(ctx, size[0] * size[1] * size[2])};
+      function[n++] = md_node(ctx, limit, ARRAY_SIZE(limit));
+   }
+   if (ctx->nir->info.stage == MESA_SHADER_TASK && options->max_mesh_workgroups) {
+      struct air_md *limit[] = {md_string(ctx, "air.max_mesh_work_groups"),
+                                md_i32(ctx, options->max_mesh_workgroups)};
+      function[n++] = md_node(ctx, limit, ARRAY_SIZE(limit));
+   }
    md_named(ctx,
             ctx->nir->info.stage == MESA_SHADER_VERTEX     ? "air.vertex"
+            : ctx->nir->info.stage == MESA_SHADER_TASK ? "air.object"
+            : ctx->nir->info.stage == MESA_SHADER_MESH ? "air.mesh"
             : ctx->nir->info.stage == MESA_SHADER_FRAGMENT ? "air.fragment"
                                                            : "air.kernel",
-            md_node(ctx, function, 3));
+            md_node(ctx, function, n));
 
    /* As the public compiler has them when nothing is asked of it. */
    static const char *compile_options[] = {

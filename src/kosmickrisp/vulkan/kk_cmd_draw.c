@@ -858,6 +858,8 @@ kk_rast_prim(struct kk_cmd_buffer *cmd)
    if (gs)
       return gs->mode;
 
+   if (cmd->state.shaders[MESA_SHADER_MESH])
+      return MESA_PRIM_TRIANGLES;
    return vk_topology_to_mesa(
       cmd->vk.dynamic_graphics_state.ia.primitive_topology);
 }
@@ -1014,8 +1016,10 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
       mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
    }
 
-   if (IS_SHADER_DIRTY(VERTEX)) {
-      struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+   if (IS_SHADER_DIRTY(VERTEX) || IS_SHADER_DIRTY(MESH)) {
+      struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_MESH];
+      if (!vs)
+         vs = cmd->state.shaders[MESA_SHADER_VERTEX];
       mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
       if (gfx->depth_stencil_state)
          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
@@ -1482,7 +1486,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    mtl_render_encoder *enc = cs_get_render(cmd);
 
-   if (IS_DIRTY(VI_BINDING_STRIDES)) {
+   if (cmd->state.shaders[MESA_SHADER_VERTEX] && IS_DIRTY(VI_BINDING_STRIDES)) {
       u_foreach_bit(ndx, dyn->vi->bindings_valid) {
          desc->root.draw.buffer_strides[ndx] = dyn->vi_binding_strides[ndx];
       }
@@ -1629,8 +1633,9 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       desc->root_dirty = true;
    }
 
-   if (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
-       IS_DIRTY(VI_BINDING_STRIDES) || gfx->dirty & KK_DIRTY_VB) {
+   if (cmd->state.shaders[MESA_SHADER_VERTEX] &&
+       (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
+        IS_DIRTY(VI_BINDING_STRIDES) || gfx->dirty & KK_DIRTY_VB)) {
       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
       unsigned slot = 0;
       u_foreach_bit(i, vs->info.vs.attribs_read) {
@@ -1679,6 +1684,10 @@ kk_gfx_pre_frag_used_tex_sets_mask(const struct kk_cmd_buffer *cmd)
       if (cmd->state.shaders[st])
          mask |= cmd->state.shaders[st]->info.used_tex_sets_mask;
    }
+   if (cmd->state.shaders[MESA_SHADER_TASK])
+      mask |= cmd->state.shaders[MESA_SHADER_TASK]->info.used_tex_sets_mask;
+   if (cmd->state.shaders[MESA_SHADER_MESH])
+      mask |= cmd->state.shaders[MESA_SHADER_MESH]->info.used_tex_sets_mask;
    if (cmd->in_meta)
       mask &= 1u;
    return mask;
@@ -1987,6 +1996,12 @@ static uint32_t
 build_per_draw_upload_mask(struct kk_cmd_buffer *cmd)
 {
    uint32_t mask = 0;
+   struct kk_shader *mesh = cmd->state.shaders[MESA_SHADER_MESH];
+   struct kk_shader *task = cmd->state.shaders[MESA_SHADER_TASK];
+   if (task && task->info.uses_per_draw_data)
+      mask |= BITFIELD_BIT(MESA_SHADER_TASK);
+   if (mesh && mesh->info.uses_per_draw_data)
+      mask |= BITFIELD_BIT(MESA_SHADER_MESH);
 
    struct kk_shader *vertex = cmd->state.shaders[MESA_SHADER_VERTEX];
    if (vertex && vertex->info.uses_per_draw_data) {
@@ -3185,3 +3200,75 @@ kk_CmdDrawIndirectByteCount2EXT(
 
    kk_draw(cmd, &data);
 }
+
+#if KK_REMOTE
+static void
+kk_draw_mesh(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t address,
+             uint64_t stride, uint32_t count)
+{
+   if (!count)
+      return;
+   struct kk_physical_device *pdev = kk_device_physical(kk_cmd_buffer_device(cmd));
+   if (cmd->state.cond_render.enabled || (!grid && pdev->info.gpu_apple_family < 9)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   const struct kk_shader *task = cmd->state.shaders[MESA_SHADER_TASK];
+   const uint32_t one[3] = {1, 1, 1};
+   const uint32_t *object_tg = task ? task->info.mesh_local_size : one;
+   const uint32_t *mesh_tg = cmd->state.shaders[MESA_SHADER_MESH]->info.mesh_local_size;
+   kk_flush_gfx_state(cmd);
+   mtl_render_encoder *enc = cs_get_render(cmd);
+   mtl_render_set_argument_table(enc, cmd->argument_table,
+                                 MTL_RENDER_STAGE_MESH | MTL_RENDER_STAGE_OBJECT);
+   uint32_t upload = build_per_draw_upload_mask(cmd);
+   for (uint32_t i = 0; i < count; ++i) {
+      if (upload)
+         kk_upload_per_draw_data(cmd, upload, i, NULL, false);
+      if (grid)
+         kosm_draw_mesh(enc, grid, object_tg, mesh_tg);
+      else
+         kosm_draw_mesh_indirect(enc, address + (uint64_t)i * stride, object_tg, mesh_tg);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y,
+                       uint32_t z)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   if (x && y && z)
+      kk_draw_mesh(cmd, (uint32_t[]){x, y, z}, 0, 0, 1);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
+                                const VkDrawIndirect2InfoKHR *info)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   kk_draw_mesh(cmd, NULL, info->addressRange.address, info->addressRange.stride,
+                info->drawCount);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
+                                     const VkDrawIndirectCount2InfoKHR *info)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   if (!info->maxDrawCount)
+      return;
+   const unsigned size = sizeof(VkDrawMeshTasksIndirectCommandEXT);
+   if (info->maxDrawCount > UINT32_MAX / size) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   struct kk_ptr patched = kk_pool_alloc(cmd, info->maxDrawCount * size, 4);
+   if (!patched.gpu)
+      return;
+   libkk_predicate_indirect_gt_draw_id(cmd, kk_grid_1d(info->maxDrawCount), true,
+                                       patched.gpu, info->addressRange.address,
+                                       info->countAddressRange.address, size / 4,
+                                       info->addressRange.stride / 4);
+   kk_draw_mesh(cmd, NULL, patched.gpu, size, info->maxDrawCount);
+}
+#endif

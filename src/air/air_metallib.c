@@ -178,6 +178,7 @@ air_metallib(const struct air_options *options,
    case MESA_SHADER_FRAGMENT: kind = 1; break;
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_KERNEL:   kind = 2; break;
+   case MESA_SHADER_TASK:     kind = 8; break;
    case MESA_SHADER_MESH:     kind = 7; break;
    default:
       *size = 0;
