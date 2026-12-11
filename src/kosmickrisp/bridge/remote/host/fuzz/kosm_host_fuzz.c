@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  *
  * usage: kosm_host_fuzz run [--gpu] FILE.kdmp...      play dumps, one after another
+ *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
  *        kosm_host_fuzz split DUMP.kdmp OUTDIR         one seed a context's life
  *        kosm_host_fuzz fuzz --seed N --seconds S --out DIR SEED.kdmp...
  *        kosm_host_fuzz one --seed N --iter I --out FILE SEED.kdmp...  (the input of a finding)
@@ -1361,6 +1362,176 @@ cmd_min(int argc, char **argv)
    return 0;
 }
 
+/* Known inputs on a local Metal device. Exercise invalid tokens directly
+ * at the snapshot boundary, before any AS build can consume a result. */
+static uint64_t
+test_as_storage(struct kh_ctx *c, uint32_t id, uint32_t shape, uint32_t serial)
+{
+   uint64_t sizes = kh_x_geometry_sizes(H->device, shape, shape == KOSM_AS_INSTANCES ? 3 : 1);
+   if (!sizes || (sizes >> 32) > 32768)
+      fail("unexpected AS sizes for test");
+   struct kosm_create_as_storage r = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_AS, KOSM_WORDS(r), 0),
+      .id = id, .bytes = (uint32_t)sizes, .serial = serial, .token_slot = 31,
+   };
+   rput(SENT, &r, sizeof(r));
+   ctx_read(SENT);
+   struct kosm_value_slot *v = (void *)(c->block + c->values_offset);
+   if (ctx_dead(c) || ld32(&v[31].serial) != serial || v[31].status || !v[31].value)
+      fail("no AS token");
+   return v[31].value;
+}
+
+static int
+test_ray_query(void)
+{
+   setenv("KK_KOSM_RAY_QUERY", "1", 1);
+   start_helper(true);
+   struct kh_ctx *c = H->ctx[SENT];
+   if (!(H->dp->caps.features & KOSM_FEATURE_RAY_QUERY))
+      fail("ray tracing unavailable");
+   const uint32_t short_query[] = {KOSM_HDR(KOSM_OP_QUERY_AS_SIZES, 3, 0), 30, 1};
+   if (H->dp->caps.pad0 || kh_decode_ring(c, short_query, 3, 0) != KOSM_ERR_OP)
+      fail("unexpected ray-query capability or record layout");
+   struct kh_region *r = kh_region_get(c, 1);
+   uint64_t triangle = test_as_storage(c, 1, KOSM_AS_TRIANGLES, 1);
+   uint64_t box = test_as_storage(c, 2, KOSM_AS_BOXES, 2);
+   uint64_t scene = test_as_storage(c, 3, KOSM_AS_INSTANCES, 3);
+   uint64_t unbuilt = test_as_storage(c, 4, KOSM_AS_TRIANGLES, 4);
+   struct test_instance {
+      float transform[12];
+      uint32_t options, mask, offset, user;
+      uint64_t token;
+   } *instances = (void *)(r->ptr + 8192);
+   _Static_assert(sizeof(*instances) == 72, "test descriptor stride");
+   instances[0].transform[0] = instances[0].transform[4] = instances[0].transform[8] = 1;
+   instances[0].mask = 255;
+   instances[0].token = triangle;
+   instances[1] = instances[2] = instances[0];
+   instances[1].token = box;
+
+   struct {
+      struct kosm_s_begin begin;
+      struct kosm_s_build_geometry build[3];
+      uint32_t end;
+   } stream = {
+      .begin.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin), 0),
+      .end = KOSM_HDR(KOSM_OP_S_END, 1, 0),
+   };
+   const uint32_t shapes[] = {KOSM_AS_TRIANGLES, KOSM_AS_BOXES, KOSM_AS_INSTANCES};
+   for (unsigned i = 0; i < 3; i++) {
+      stream.build[i] = (struct kosm_s_build_geometry){
+         .hdr = KOSM_HDR(KOSM_OP_S_BUILD_AS, KOSM_WORDS(stream.build[i]), shapes[i]),
+         .id = i + 1, .count = 1,
+         .input = kosm_u64_make(r->gpu + (i == 2 ? 8192 : 4096)),
+         .scratch = kosm_u64_make(r->gpu + 32768),
+      };
+   }
+   stream.build[2].count = 3;
+   region_write(SENT, 1, 0, (void *)&stream, sizeof(stream));
+   if (!sentinel_ok())
+      fail("building triangle, box and TLAS");
+   struct kh_as_children *pinned = kh_obj_get(c, 3, KH_ACCELERATION_STRUCTURE)->as->children;
+   if (!pinned || pinned->count != 3 || pinned->objects[0] != pinned->objects[2] ||
+       pinned->objects[1]->as->token != box ||
+       atomic_load(&pinned->objects[0]->as->refs) != 3)
+      fail("TLAS did not retain all children");
+
+   const uint32_t drop[] = {KOSM_HDR(KOSM_OP_DESTROY, 2, 1), 1};
+   rput(SENT, drop, sizeof(drop));
+   ctx_read(SENT);
+   uint64_t replacement = test_as_storage(c, 1, KOSM_AS_TRIANGLES, 5);
+   if (replacement == triangle || pinned->objects[0]->as->token != triangle)
+      fail("AS token or retained allocation reused");
+
+   /* Rebuild a scene with only inactive Vulkan instances. */
+   for (unsigned i = 0; i < 3; i++)
+      instances[i].token = KOSM_AS_INACTIVE;
+   struct {
+      struct kosm_s_begin begin;
+      struct kosm_s_build_geometry build;
+      uint32_t end;
+   } one = {stream.begin, stream.build[2], stream.end};
+   region_write(SENT, 1, 0, (void *)&one, sizeof(one));
+   if (!sentinel_ok())
+      fail("building an inactive TLAS");
+
+   for (unsigned i = 0; i < 3; i++) {
+      one.build = stream.build[i];
+      one.build.count = 0;
+      region_write(SENT, 1, 0, (void *)&one, sizeof(one));
+      if (!sentinel_ok())
+         fail("zero-count geometry build");
+   }
+
+   /* The new allocation at the same slot must itself be a valid built BLAS
+    * when testing the stale generation. */
+   one.build = stream.build[0];
+   region_write(SENT, 1, 0, (void *)&one, sizeof(one));
+   if (!sentinel_ok())
+      fail("building replacement BLAS");
+
+   void *pool = kh_x_pool_push();
+   struct kh_batch batch = {.count = 1, .allocator = mtl_new_command_allocator(H->device)};
+   batch.cmds[0] = mtl_new_command_buffer(H->device);
+   mtl_begin_command_buffer(batch.cmds[0], batch.allocator);
+   const uint64_t tokens[] = {box, triangle, unbuilt, scene, 0, box ^ (UINT64_C(1) << 60)};
+   void *producer = NULL;
+   for (unsigned i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++) {
+      instances[0].token = replacement;
+      instances[1] = instances[2] = instances[0];
+      instances[1].token = tokens[i];
+      instances[2].token = KOSM_AS_INACTIVE;
+      if (i == 0) {
+         /* A preceding Metal buffer in the same commit produces the
+          * instance records. They do not exist at CPU encode time. */
+         memcpy(r->ptr + 16384, instances, 3 * sizeof(*instances));
+         memset(instances, 0, 3 * sizeof(*instances));
+         producer = batch.cmds[0];
+         void *enc = mtl_new_compute_command_encoder(producer);
+         mtl_copy_from_buffer_to_buffer(enc, r->buffer, 16384, r->buffer, 8192,
+                                       3 * sizeof(*instances));
+         mtl_end_encoding(enc);
+         mtl_release(enc);
+         mtl_end_command_buffer(producer);
+         batch.cmds[batch.count++] = mtl_new_command_buffer(H->device);
+         mtl_begin_command_buffer(batch.cmds[1], batch.allocator);
+      }
+      void *staging = mtl_new_residency_set(H->device);
+      struct kh_as_children *children = calloc(1, sizeof(*children) + 3 * sizeof(children->objects[0]));
+      if (!children)
+         fail("allocating test child list");
+      uint32_t count = 3;
+      void *snapshot = NULL;
+      uint32_t err = kh_x_snapshot_instances(&c->q[0], &batch, r->buffer, 8192,
+                                             &count, staging, children, &snapshot);
+      if (i == 0) {
+         if (err || !snapshot || count != 3 || children->count != 2)
+            fail("valid multi-BLAS snapshot");
+         /* Change the original after validation, before consuming the copy. */
+         memset(instances, 0xff, 3 * sizeof(*instances));
+         const struct test_instance *copy = mtl_get_contents(snapshot);
+         if (copy[0].token != kh_x_as_id(kh_obj_get(c, 1, KH_ACCELERATION_STRUCTURE)->mtl) ||
+             copy[1].token != kh_x_as_id(kh_obj_get(c, 2, KH_ACCELERATION_STRUCTURE)->mtl) ||
+             copy[0].mask != 255 || copy[2].mask != 0 || !copy[2].token)
+            fail("snapshot changed with guest input");
+         memset(instances, 0, 3 * sizeof(*instances));
+      } else if (err != KOSM_ERR_ID || snapshot) {
+         fail("invalid instance token accepted");
+      }
+      free(children);
+      mtl_release(staging);
+   }
+   mtl_end_command_buffer(batch.cmds[0]);
+   mtl_release(batch.cmds[0]);
+   mtl_release(producer);
+   mtl_release(batch.allocator);
+   kh_x_pool_drain(&pool);
+   kosm_host_stop(H);
+   puts("PASS ray-query snapshot, allocation generation, BLAS types and token validation");
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1372,6 +1543,8 @@ main(int argc, char **argv)
    const char *lv = getenv("KOSM_FUZZ_LOG");
    if (lv)
       log_level = atoi(lv);
+   if (!strcmp(argv[1], "ray-query"))
+      return test_ray_query();
    if (!strcmp(argv[1], "run"))
       return cmd_run(argc - 2, argv + 2);
    if (!strcmp(argv[1], "split"))
