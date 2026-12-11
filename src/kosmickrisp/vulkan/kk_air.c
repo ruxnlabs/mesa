@@ -157,6 +157,17 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def_replace(&intr->def, value);
       return true;
    }
+   case nir_intrinsic_load_per_primitive_input: {
+      if (b->shader->info.stage != MESA_SHADER_FRAGMENT)
+         return false;
+      /* Metal passes a primitive attribute directly as a flat fragment input. */
+      nir_def *value = nir_load_input(
+         b, intr->def.num_components, intr->def.bit_size, intr->src[0].ssa,
+         .base = nir_intrinsic_base(intr), .component = nir_intrinsic_component(intr),
+         .dest_type = nir_intrinsic_dest_type(intr), .io_semantics = nir_intrinsic_io_semantics(intr));
+      nir_def_replace(&intr->def, value);
+      return true;
+   }
    case nir_intrinsic_load_interpolated_input: {
       nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
       nir_io_semantics io = nir_intrinsic_io_semantics(intr);
