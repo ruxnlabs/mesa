@@ -638,6 +638,40 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_s_blend_color) == 20, "s blend color");
  * and hardware GPU timestamps.
  * ------------------------------------------------------------------------ */
 
+/* arg = buffer binding; scene must be a built TLAS. */
+struct kosm_s_bind_as {
+   uint32_t hdr, table, scene;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_bind_as) == 12, "bind as");
+
+/* QUERY and BUILD arg = shape. CREATE arg = 0. The value in token_slot
+ * identifies this allocation in prepared instances, even across ID reuse.
+ * The object ID slot holds its Metal resource ID for shader descriptors. */
+#define KOSM_AS_TRIANGLES 0u
+#define KOSM_AS_INSTANCES 1u
+#define KOSM_AS_BOXES 2u
+#define KOSM_AS_MAX_COUNT 65535u
+#define KOSM_AS_INACTIVE UINT64_MAX
+struct kosm_query_geometry_sizes {
+   uint32_t hdr, slot, serial, count;
+};
+struct kosm_create_as_storage {
+   uint32_t hdr, id, serial, bytes, token_slot;
+};
+struct kosm_s_build_geometry {
+   uint32_t hdr, id, count, opaque;
+   struct kosm_u64 input, scratch;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_query_geometry_sizes) == 16, "query geometry sizes");
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_as_storage) == 20, "AS storage");
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_build_geometry) == 32, "build geometry");
+
+static inline uint32_t
+kosm_as_stride(uint32_t shape)
+{
+   return shape == KOSM_AS_INSTANCES ? 72 : shape == KOSM_AS_BOXES ? 24 : 36;
+}
+
 /* KOSM_OP_CREATE_COUNTER_HEAP (0x0b), arg = 0 (MTL4CounterHeapTypeTimestamp) */
 struct kosm_create_counter_heap {
    uint32_t hdr;

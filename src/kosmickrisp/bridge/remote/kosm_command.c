@@ -595,6 +595,21 @@ mtl_new_compute_command_encoder(mtl_command_buffer *cmd_buffer)
    return encoder_new(cb, false);
 }
 
+void
+kosm_build_geometry(mtl_command_buffer *cmd, struct kosm_hobj *as,
+                    uint32_t shape, uint32_t count, bool opaque,
+                    uint64_t input, uint64_t scratch)
+{
+   struct kosm_cmdbuf *cb = cmd;
+   struct kosm_s_build_geometry *r = (void *)s_reserve(cb, sizeof(*r));
+   *r = (struct kosm_s_build_geometry){
+      KOSM_HDR(KOSM_OP_S_BUILD_AS, KOSM_WORDS(struct kosm_s_build_geometry),
+               shape),
+      as->id, count, opaque, kosm_u64_make(input), kosm_u64_make(scratch),
+   };
+   s_names(cb, as);
+}
+
 static struct kosm_ref
 buffer_ref(struct kosm_cmdbuf *cb, struct kosm_buffer *b, uint64_t offset,
            bool *ok)

@@ -407,6 +407,7 @@ encode_main(void *arg)
             break;
          case KOSM_OP_QUEUE_WAIT:
             mtl_wait_for_event(q->mtl_queue, w->event->mtl, w->value);
+            q->pending_event_wait = true;
             break;
          case KOSM_OP_QUEUE_WAIT_GATE: {
             /* hold this queue's later commits until the kernel's slot is

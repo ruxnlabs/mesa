@@ -527,6 +527,9 @@ bool kosm_blob(struct kosm_device *dev, const void *data, size_t size,
               struct kosm_ref *ref);
 
 /* kosm_command.c */
+void kosm_build_geometry(mtl_command_buffer *cmd, struct kosm_hobj *as,
+                         uint32_t shape, uint32_t count, bool opaque,
+                         uint64_t input, uint64_t scratch);
 bool kosm_chunk_get(struct kosm_device *dev, struct kosm_chunk *chunk);
 void kosm_chunks_reclaim_locked(struct kosm_device *dev);
 

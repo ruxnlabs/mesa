@@ -18,6 +18,43 @@ protocol's working name.
 
 ## Version history
 
+### Inline ray queries
+
+A ray-tracing Metal device offers `KOSM_FEATURE_RAY_QUERY` (bit 18) when
+the helper starts with `KK_KOSM_RAY_QUERY=1`. The Linux ICD also requires
+the process opt-in. The feature bit negotiates these records independently
+of the minor version. The caps word `pad0` is reserved.
+
+- `QUERY_AS_SIZES` (0x0c) takes shape in arg and a count up to 65535.
+  The low 32 bits of the value give AS bytes and the high 32 bits give
+  scratch bytes. Shapes are packed float3 triangles (0), instances (1)
+  and pairs of float3 bounds (2).
+- `CREATE_AS` (0x0d, arg 0) allocates the specified number of bytes.
+  The object ID slot receives the Metal resource ID for shader descriptors.
+  A second value slot receives a 64-bit allocation token for instances.
+  Both replies use the supplied serial. Tokens are local to the context and
+  expire when the object ID is destroyed, even when the slot is reused.
+- `S_BUILD_AS` (0x7a) is a command-buffer record on queue zero, between
+  encoders. Arg selects the shape. The record carries the object ID, count,
+  opacity, and disjoint prepared input and 256-byte-aligned scratch ranges.
+  A storage object can be rebuilt in the same BLAS or TLAS role.
+- `S_BIND_AS` (0x7b) binds a built TLAS by ID to the argument table's buffer
+  slot in arg, in a queue-zero compute encoder.
+
+The ICD publishes the allocation token in the first 64 bits of the Vulkan
+AS backing buffer. A conversion dispatch reads the current Vulkan geometry
+and BLAS tokens into the caller's scratch. A prepared instance has the
+72-byte Metal indirect descriptor layout with the token in its last eight
+bytes. All-ones denotes an inactive Vulkan instance. Zero is invalid.
+
+The helper copies prepared instances into its own buffer after the producer
+commands complete on the GPU. It checks every active token against a live,
+successfully built BLAS in the same context and substitutes the corresponding
+Metal ID in that copy. The build consumes only the checked copy. A TLAS keeps
+its children resident through traversal, including after a child handle is
+destroyed. Rebuilding the TLAS replaces its child set once the build succeeds.
+Earlier submissions finish before their old child set is released.
+
 An experimental helper started with `GUESTHOUSE_KOSM_SPARSE_BUFFER_TEST=1`
 sets `KOSM_FEATURE_SPARSE_BUFFER_BIND` when Metal supports 16 KiB placement
 sparse buffers. A client checks this bit before sending any of the following

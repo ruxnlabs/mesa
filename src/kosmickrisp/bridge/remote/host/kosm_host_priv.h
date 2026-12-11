@@ -45,6 +45,32 @@ enum kh_kind {
    KH_HEAP,
    KH_BUFFER,
    KH_COUNTER_HEAP,
+   KH_ACCELERATION_STRUCTURE,
+};
+
+/* Only queue zero builds AS objects. A TLAS retains each referenced BLAS and
+ * thus its allocation in the context residency set on every queue. */
+enum kh_as_kind { KH_AS_UNBUILT, KH_AS_BLAS, KH_AS_TLAS };
+
+struct kh_as_children {
+   uint32_t count;
+   struct kh_obj *objects[];
+};
+
+struct kh_as {
+   _Atomic uint64_t refs;
+   uint64_t token;
+   enum kh_as_kind kind;
+   struct kh_as_children *children;
+};
+
+/* Metal buffers pending in one KOSM commit. An AS build can submit a
+ * prefix and restart the last buffer with the same allocator. */
+struct kh_batch {
+   void *cmds[16];
+   uint32_t count;
+   void *allocator;
+   double gpu_start, gpu_end;         /* completed prefixes of this commit */
 };
 
 /* One object; immutable once published in the table (atomic pointer), freed
@@ -76,6 +102,7 @@ struct kh_obj {
    /* shared events */
    uint32_t slot;
    void *listener_ctx;
+   struct kh_as *as;
    /* textures over a SURFACE region hold it */
    struct kh_region *surface_region;
    struct kh_ctx *ctx;
@@ -107,6 +134,7 @@ struct kh_grave {
                                          holds its event until encoded) */
    struct kh_obj *obj;
    struct kh_region *region;
+   struct kh_as_children *as_children;                 /* displaced by a completed TLAS rebuild */
    uint32_t free_seq;                 /* region frees: answered in order */
 };
 
@@ -169,6 +197,7 @@ struct kh_queue {
    uint32_t allocator_used[KH_ALLOCATORS];   /* commits since its reset */
    uint32_t cur_allocator;
    void *cmdbuf[16];
+   bool pending_event_wait;           /* queue wait preceding a synchronous AS build */
    /* late barriers: an encoder's last barrierAfterStages, moved to the
     * next encoder of this queue as barrierAfterQueueStages */
    uint32_t pend_after, pend_before;
@@ -183,7 +212,7 @@ struct kh_queue {
 struct kh_buf_range {
    uint64_t gpu;
    uint64_t size;
-   uint32_t id;
+   struct kh_obj *obj;
 };
 
 struct kh_ctx {
@@ -211,7 +240,7 @@ struct kh_ctx {
    struct kosm_ctx_header *hdr;
    struct kosm_kernel_ctx *kctx;
 
-   _Atomic(struct kh_obj *) *pages[KH_PAGES];
+   _Atomic(_Atomic(struct kh_obj *) *) pages[KH_PAGES];
    _Atomic(struct kh_region *) *regions; /* regions_count entries */
    uint32_t pending_free_seq;         /* highest free_seq answered */
    uint32_t announced_free_seq;       /* highest free_seq K_REGION_FREE named */
@@ -255,6 +284,7 @@ struct kosm_host {
    struct kh_ctx *ctx[KOSM_MAX_CONTEXTS];
    uint32_t open[KOSM_MAX_CONTEXTS];      /* ring thread: indices of ctx[] set */
    uint32_t nopen;
+   uint64_t as_generation;            /* ring thread: latest issued AS generation */
    pthread_mutex_t irq_lock;
    uint64_t next_mem_ns;
    uint64_t mem_last;                    /* allocated_bytes last written */
@@ -415,6 +445,19 @@ void kh_x_blend_color(void *encoder, float r, float g, float b, float a);
 void kh_x_dispatch_groups(void *encoder, uint32_t gx, uint32_t gy, uint32_t gz,
                           uint32_t lx, uint32_t ly, uint32_t lz);
 void kh_x_fill_mode(void *encoder, uint32_t mode);
+
+uint64_t kh_x_geometry_sizes(void *device, uint32_t shape, uint32_t count);
+uint64_t kh_x_as_id(void *as);
+uint32_t kh_x_snapshot_instances(struct kh_queue *q, struct kh_batch *batch, void *source,
+                                 uint64_t offset, uint32_t *count, void *staging,
+                                 struct kh_as_children *children, void **snapshot);
+uint32_t kh_x_build_geometry(struct kh_queue *q, struct kh_batch *batch,
+                             struct kh_obj *as, uint32_t shape, uint32_t count,
+                             bool opaque, uint64_t input, void *instance_buffer,
+                             uint64_t scratch, uint32_t scratch_bytes,
+                             struct kh_as_children *children);
+void *kh_x_new_as(void *device, uint32_t bytes);
+void kh_x_bind_as(void *table, void *scene, uint32_t binding);
 
 /* Protocol 1.10 Metal helpers */
 void *kh_x_new_counter_heap(void *device, uint32_t count);
