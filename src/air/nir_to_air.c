@@ -866,6 +866,28 @@ air_convert(struct air_ctx *ctx, struct air_value *value, char from_kind,
    return air_call(ctx, name, to_type, &value, 1);
 }
 
+static struct air_value *
+to_f32(struct air_ctx *ctx, struct air_value *value)
+{
+   value = to_float(ctx, value);
+   if (bit_size_of(value) == 32)
+      return value;
+   if (components_of(value) == 1)
+      return air_build_cast(&ctx->b, AIR_OP_FPEXT, value, ctx->f32);
+   return air_convert(ctx, value, 'f', 'f', ctx->f32);
+}
+
+static struct air_value *
+from_f32(struct air_ctx *ctx, struct air_value *value, unsigned bit_size)
+{
+   if (bit_size_of(value) == bit_size)
+      return value;
+   if (components_of(value) == 1)
+      return air_build_cast(&ctx->b, AIR_OP_FPTRUNC, value,
+                            float_type(ctx, bit_size));
+   return air_convert(ctx, value, 'f', 'f', float_type(ctx, bit_size));
+}
+
 /*
  * Sources.
  */
@@ -3277,7 +3299,7 @@ emit_tex_buffer(struct air_ctx *ctx, nir_tex_instr *tex,
    struct air_value *args[] = {
       texture,
       read_sampler(ctx),
-      swizzle(ctx, to_int(ctx, coord), first, 1),
+      swizzle(ctx, resize_int(ctx, coord, 32, false), first, 1),
       const_i32(ctx, 1),
    };
    char name[64];
@@ -3287,6 +3309,11 @@ emit_tex_buffer(struct air_ctx *ctx, nir_tex_instr *tex,
    struct air_value *value = air_build_extract_value(&ctx->b, call, 0);
    if (tex->def.num_components < 4)
       value = swizzle(ctx, value, first, tex->def.num_components);
+   if (tex->def.bit_size != 32)
+      value = base == nir_type_float
+                 ? from_f32(ctx, value, tex->def.bit_size)
+                 : resize_int(ctx, value, tex->def.bit_size,
+                              base == nir_type_int);
    ctx->defs[tex->def.index] = value;
 }
 
@@ -3307,31 +3334,31 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
          coord = value;
          break;
       case nir_tex_src_bias:
-         bias = to_float(ctx, value);
+         bias = to_f32(ctx, value);
          break;
       case nir_tex_src_lod:
          lod = value;
          break;
       case nir_tex_src_comparator:
-         comparator = to_float(ctx, value);
+         comparator = to_f32(ctx, value);
          break;
       case nir_tex_src_offset:
-         offset = to_int(ctx, value);
+         offset = resize_int(ctx, value, 32, true);
          break;
       case nir_tex_src_ddx:
-         ddx = to_float(ctx, value);
+         ddx = to_f32(ctx, value);
          break;
       case nir_tex_src_ddy:
-         ddy = to_float(ctx, value);
+         ddy = to_f32(ctx, value);
          break;
       case nir_tex_src_ms_index:
-         sample = to_int(ctx, value);
+         sample = resize_int(ctx, value, 32, false);
          break;
       case nir_tex_src_min_lod:
-         min_lod = to_float(ctx, value);
+         min_lod = to_f32(ctx, value);
          break;
       case nir_tex_src_max_lod_kk:
-         max_lod = to_float(ctx, value);
+         max_lod = to_f32(ctx, value);
          break;
       case nir_tex_src_texture_offset:
          texture_element = value;
@@ -3387,7 +3414,8 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
       static const char *sizes[] = {"width", "height", "depth"};
       struct air_value *parts[4];
       unsigned count = 0;
-      struct air_value *level = lod ? to_int(ctx, lod) : const_i32(ctx, 0);
+      struct air_value *level =
+         lod ? resize_int(ctx, lod, 32, false) : const_i32(ctx, 0);
 
       if (tex->op == nir_texop_txs) {
          unsigned dims = kind.cube ? 2 : kind.coords;
@@ -3422,14 +3450,14 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
    bool fetch = tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms;
    struct air_value *where, *layer = NULL;
    if (fetch) {
-      coord = to_int(ctx, coord);
+      coord = resize_int(ctx, coord, 32, true);
       where = swizzle(ctx, coord, first, kind.cube ? 2 : kind.coords);
       if (kind.array) {
          uint8_t last = tex->coord_components - 1;
          layer = swizzle(ctx, coord, &last, 1);
       }
    } else {
-      coord = to_float(ctx, coord);
+      coord = to_f32(ctx, coord);
       where = swizzle(ctx, coord, first, kind.coords);
       if (kind.array) {
          /* The layer is the nearest whole number. */
@@ -3475,7 +3503,7 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
       }
       if (!grad) {
          push(&args, const_bool(ctx, lod != NULL));
-         push(&args, lod    ? to_float(ctx, lod)
+         push(&args, lod    ? to_f32(ctx, lod)
                      : bias ? bias
                             : const_f32(ctx, 0.0));
          push(&args, min_lod ? min_lod : const_f32(ctx, 0.0));
@@ -3499,7 +3527,8 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
          push(&args, offset ? offset : no_offset);
       push(&args, kind.multisample
                      ? (sample ? sample : const_i32(ctx, 0))
-                     : (lod ? to_int(ctx, lod) : const_i32(ctx, 0)));
+                     : (lod ? resize_int(ctx, lod, 32, false)
+                            : const_i32(ctx, 0)));
       push(&args, access);
       snprintf(name, sizeof(name), "air.read_%s_%s.%s", prefix, kind.dim,
                returns_name);
@@ -3545,6 +3574,8 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
          air_const_poison(air_type_vector(ctx->m, ctx->f32, 2));
       for (unsigned i = 0; i < 2; i++)
          value = build_insert_element(ctx, value, both[i], i);
+      if (tex->def.bit_size != 32)
+         value = from_f32(ctx, value, tex->def.bit_size);
       ctx->defs[tex->def.index] = value;
       return;
    }
@@ -3572,6 +3603,11 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
    } else if (tex->def.num_components < have) {
       value = swizzle(ctx, value, first, tex->def.num_components);
    }
+   if (tex->def.bit_size != 32)
+      value = (base == nir_type_float || kind.depth)
+                 ? from_f32(ctx, value, tex->def.bit_size)
+                 : resize_int(ctx, value, tex->def.bit_size,
+                              base == nir_type_int);
    ctx->defs[tex->def.index] = value;
 }
 
