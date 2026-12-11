@@ -8,6 +8,7 @@
 #
 #   - a Co-authored-by line that names Claude or Anthropic
 #   - a "Generated with Claude Code" line
+#   - a Generated-by line, whatever it names ("LLM" too)
 #   - the address noreply@anthropic.com
 #
 # A sentence in your own words about how a change was made is fine. These are the lines a tool
@@ -15,7 +16,7 @@
 # in its settings.
 set -eu
 
-pattern='co-authored-by:.*(claude|anthropic)|generated with \[?claude|noreply@anthropic\.com'
+pattern='co-authored-by:.*(claude|anthropic)|generated with \[?claude|^[[:space:]]*generated-by:|noreply@anthropic\.com'
 found=0
 
 check() { # NAME, the text on stdin. Fails when it finds a line.
