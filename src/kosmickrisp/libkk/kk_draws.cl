@@ -12,9 +12,9 @@
  * To implement drawIndirectCount generically, we dispatch a kernel to
  * clone-and-patch the indirect buffer, predicating out draws as appropriate.
  */
-static uint
+static void
 libkk_predicate_draw(global uint32_t *out, constant uint32_t *in,
-                     uint32_t out_stride_el, uint32_t in_stride_el,
+                     uint32_t out_stride_el, uint64_t in_stride_el,
                      uint draw_id, bool enabled)
 {
    out += draw_id * out_stride_el;
@@ -34,7 +34,7 @@ libkk_predicate_indirect_gt_draw_id(global uint32_t *out,
                                     constant uint32_t *in,
                                     constant uint32_t *value,
                                     uint32_t out_stride_el,
-                                    uint32_t in_stride_el)
+                                    uint64_t in_stride_el)
 {
    uint draw_id = cl_global_id.x;
    bool enabled = *value > draw_id;
