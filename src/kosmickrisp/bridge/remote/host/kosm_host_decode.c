@@ -317,6 +317,17 @@ kh_obj_release(struct kh_obj *o)
 {
    if (!o)
       return;
+   if (o->as) {
+      if (--o->as->refs)
+         return;
+      if (o->as->instances) {
+         mtl_residency_set_remove_allocation(o->ctx->residency, o->as->instances);
+         o->ctx->residency_dirty = true;
+         mtl_release(o->as->instances);
+      }
+      kh_obj_release(o->as->child);
+      free(o->as);
+   }
    if (o->sparse_heap_refs && --o->sparse_heap_refs)
       return;
    if (o->kind == KH_BUFFER && o->gpu && o->ctx)
@@ -1617,6 +1628,49 @@ create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
 }
 
 static uint32_t
+create_as(struct kh_ctx *c, const struct kosm_create_as *r)
+{
+   struct kh_obj *child = NULL;
+   if (r->child) {
+      child = kh_obj_get(c, r->child, KH_ACCELERATION_STRUCTURE);
+      if (!child || child->as->child || child->as->variable_geometry)
+         return KOSM_ERR_ID;
+   }
+
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, r->id, KH_ACCELERATION_STRUCTURE, &o);
+   if (err)
+      return err;
+   o->as = calloc(1, sizeof(*o->as));
+   if (!o->as) {
+      free(o);
+      return KOSM_ERR_NO_MEMORY;
+   }
+   o->as->refs = 1;
+   void *dev = c->host->device;
+   uint64_t sizes = kh_x_geometry_sizes(dev, child ? KOSM_AS_INSTANCES : KOSM_AS_TRIANGLES, 1);
+   o->as->scratch_bytes = sizes >> 32;
+   o->mtl = sizes ? kh_x_new_as(dev, (uint32_t)sizes) : NULL;
+   if (!o->mtl) {
+      kh_obj_release(o);
+      return KOSM_ERR_NO_MEMORY;
+   }
+   if (child) {
+      o->as->instances = kh_x_as_instance(dev, child->mtl);
+      if (!o->as->instances) {
+         kh_obj_release(o);
+         return KOSM_ERR_NO_MEMORY;
+      }
+      mtl_residency_set_add_allocation(c->residency, o->as->instances);
+      child->as->refs++;
+      o->as->child = child;
+   }
+   mtl_residency_set_add_allocation(c->residency, o->mtl);
+   c->residency_dirty = o->resident = true;
+   return publish(c, o);
+}
+
+static uint32_t
 create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg)
 {
    const bool sparse = arg == KOSM_BUFFER_SPARSE;
@@ -2029,6 +2083,62 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
    case KOSM_OP_CREATE_SYNC:
       FIXED(struct kosm_create_sync);
       return create_sync(c, (const void *)rec, arg);
+   case KOSM_OP_QUERY_AS_SIZES: {
+      if (arg >= KOSM_AS_PREPARED) {
+         FIXED(struct kosm_query_geometry_sizes);
+         const struct kosm_query_geometry_sizes *r = (const void *)rec;
+         uint32_t shape = arg - KOSM_AS_PREPARED;
+         if (!c->host->dp->caps.ray_query_abi || shape > KOSM_AS_BOXES)
+            return KOSM_ERR_OP;
+         if (r->slot >= c->values_count || r->count > KOSM_AS_MAX_COUNT)
+            return KOSM_ERR_RANGE;
+         uint64_t sizes = kh_x_geometry_sizes(c->host->device, shape, r->count);
+         value_write(c, r->slot, r->serial, sizes, sizes ? KOSM_ERR_NONE : KOSM_ERR_RANGE);
+         return KOSM_ERR_NONE;
+      }
+      FIXED(struct kosm_query_as_sizes);
+      const struct kosm_query_as_sizes *r = (const void *)rec;
+      if (arg > 1 || !(c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY))
+         return KOSM_ERR_OP;
+      if (r->slot >= c->values_count)
+         return KOSM_ERR_ID;
+      uint64_t sizes = kh_x_geometry_sizes(c->host->device, arg, 1);
+      value_write(c, r->slot, r->serial, sizes, sizes ? KOSM_ERR_NONE : KOSM_ERR_RANGE);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_CREATE_AS:
+      if (arg == KOSM_AS_PREPARED) {
+         FIXED(struct kosm_create_as_storage);
+         const struct kosm_create_as_storage *r = (const void *)rec;
+         if (!c->host->dp->caps.ray_query_abi || !r->bytes ||
+             r->bytes > c->host->dp->caps.max_buffer_length || r->id >= c->values_count)
+            return KOSM_ERR_RANGE;
+         struct kh_obj *o;
+         uint32_t err = new_obj(c, r->id, KH_ACCELERATION_STRUCTURE, &o);
+         if (err)
+            return err;
+         o->as = calloc(1, sizeof(*o->as));
+         if (!o->as) {
+            free(o);
+            return KOSM_ERR_NO_MEMORY;
+         }
+         o->as->refs = 1;
+         o->as->variable_geometry = true;
+         o->size = r->bytes;
+         o->mtl = kh_x_new_as(c->host->device, r->bytes);
+         if (o->mtl) {
+            mtl_residency_set_add_allocation(c->residency, o->mtl);
+            c->residency_dirty = o->resident = true;
+         }
+         uint64_t resource = o->mtl ? kh_x_as_id(o->mtl) : 0;
+         err = publish(c, o);
+         value_write(c, r->id, r->serial, resource, resource ? err : KOSM_ERR_NO_MEMORY);
+         return err;
+      }
+      FIXED(struct kosm_create_as);
+      if (arg || !(c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY))
+         return KOSM_ERR_OP;
+      return create_as(c, (const void *)rec);
    case KOSM_OP_CREATE_HEAP:
       FIXED(struct kosm_create_heap);
       return create_heap(c, (const void *)rec, arg);
@@ -2230,8 +2340,11 @@ pend_take(struct kh_stream *s, uint32_t kind)
       uint32_t after = s->q->pend_after, before = s->q->pend_before;
       const bool few = barrier_stages();
       if (few) {
-         after &= KH_STAGES_RENDER | KH_STAGES_COMPUTE;
-         before &= kind == 1 ? KH_STAGES_RENDER : KH_STAGES_COMPUTE;
+         uint32_t compute = KH_STAGES_COMPUTE;
+         if (s->c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY)
+            compute |= MTL_STAGE_ACCELERATION_STRUCTURE;
+         after &= KH_STAGES_RENDER | compute;
+         before &= kind == 1 ? KH_STAGES_RENDER : compute;
       }
       /* with none of its stages left there is nothing to order */
       if (!few || (after && before))
@@ -2773,6 +2886,84 @@ stream_record(struct kh_stream *s, bool *end)
          mtl_barrier_after_encoder_stages(s->enc, b->after, b->before);
       else
          mtl_barrier_after_queue_stages(s->enc, b->after, b->before);
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_BUILD_AS: {
+      if (arg >= KOSM_AS_PREPARED) {
+         WANT(KOSM_WORDS(struct kosm_s_build_geometry));
+         COMPUTE();
+         const struct kosm_s_build_geometry *b = (const void *)rec;
+         uint32_t shape = arg - KOSM_AS_PREPARED;
+         if (!c->host->dp->caps.ray_query_abi || !s->q || s->q->index ||
+             shape > KOSM_AS_BOXES || b->count > KOSM_AS_MAX_COUNT || b->opaque > 1)
+            return KOSM_ERR_RANGE;
+         struct kh_obj *o = kh_obj_get(c, b->id, KH_ACCELERATION_STRUCTURE);
+         if (!o || !o->as->variable_geometry || !o->mtl)
+            return KOSM_ERR_ID;
+         uint64_t sizes = kh_x_geometry_sizes(c->host->device, shape, b->count);
+         uint64_t input = kosm_u64_get(b->input), scratch = kosm_u64_get(b->scratch);
+         uint32_t scratch_bytes = sizes >> 32;
+         uint32_t input_bytes = b->count * kosm_as_stride(shape);
+         if (!sizes || (uint32_t)sizes > o->size || (scratch & 255) ||
+             (shape == KOSM_AS_INSTANCES && (input & 7)) ||
+             addr_check(s, input, input_bytes) || addr_check(s, scratch, scratch_bytes) ||
+             (input < scratch + scratch_bytes && scratch < input + input_bytes))
+            return KOSM_ERR_RANGE;
+         kh_x_build_geometry(s->enc, o->mtl, shape, b->count, b->opaque, input, scratch, scratch_bytes);
+         return KOSM_ERR_NONE;
+      }
+      WANT(KOSM_WORDS(struct kosm_s_build_as));
+      COMPUTE();
+      if (arg || !(c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY) ||
+          !s->q || s->q->index)
+         return KOSM_ERR_OP;
+      const struct kosm_s_build_as *b = (const void *)rec;
+      struct kh_obj *o = kh_obj_get(c, b->id, KH_ACCELERATION_STRUCTURE);
+      if (!o)
+         return KOSM_ERR_ID;
+      if (o->as->variable_geometry || o->as->built || (o->as->child && !o->as->child->as->built))
+         return KOSM_ERR_STREAM;
+      void *buf;
+      if (!buf_ref_check(c, b->scratch, o->as->scratch_bytes, &buf))
+         return KOSM_ERR_REGION;
+      uint64_t scratch = mtl_buffer_get_gpu_address(buf) + b->scratch.offset;
+      uint64_t vertices = 0;
+      if (scratch & 255)
+         return KOSM_ERR_RANGE;
+      if (o->as->child) {
+         if (b->vertices.region || b->vertices.offset)
+            return KOSM_ERR_REGION;
+      } else {
+         if (!buf_ref_check(c, b->vertices, 36, &buf))
+            return KOSM_ERR_REGION;
+         vertices = mtl_buffer_get_gpu_address(buf) + b->vertices.offset;
+         if ((vertices & 3) ||
+             (vertices < scratch + o->as->scratch_bytes && scratch < vertices + 36))
+            return KOSM_ERR_RANGE;
+      }
+      kh_x_build_as(s->enc, o, vertices, scratch);
+      o->as->built = true;
+      return KOSM_ERR_NONE;
+   }
+   case KOSM_OP_S_BIND_AS: {
+      WANT(KOSM_WORDS(struct kosm_s_bind_as));
+      COMPUTE();
+      if (!(c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY) ||
+          !s->q || s->q->index)
+         return KOSM_ERR_OP;
+      const struct kosm_s_bind_as *b = (const void *)rec;
+      struct kh_obj *o = kh_obj_get(c, b->scene, KH_ACCELERATION_STRUCTURE);
+      struct kh_obj *t = kh_obj_get(c, b->table, KH_ARG_TABLE);
+      if (!t || !o || !o->as->child)
+         return KOSM_ERR_ID;
+      if (!o->as->built)
+         return KOSM_ERR_STREAM;
+      if (arg >= t->max_buffers)
+         return KOSM_ERR_RANGE;
+      if (!table_last(s, t))
+         return KOSM_ERR_LIMIT;
+      *table_set_mask(s, t) &= ~(1u << arg);
+      kh_x_bind_as(t->mtl, o->mtl, arg);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_ADDR: {

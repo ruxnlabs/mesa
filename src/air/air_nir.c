@@ -403,6 +403,12 @@ gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          add_binding(state, AIR_BINDING_BUFFER, set, binding);
       if (!entry)
          return false;
+      if (nir_intrinsic_desc_type(intr) == nir_descriptor_type_acceleration_structure) {
+         entry->acceleration_structure = true;
+         snprintf(entry->type_name, sizeof(entry->type_name), "acceleration_structure<instancing>");
+         snprintf(entry->name, sizeof(entry->name), "scene%u", binding);
+         return false;
+      }
       entry->written =
          nir_intrinsic_desc_type(intr) == nir_descriptor_type_storage_buffer;
       nir_variable *var = find_block(b->shader, set, binding);
@@ -604,7 +610,11 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    b->cursor = nir_before_instr(&intr->instr);
    /* The address of a block: its entry, and an offset of nothing. */
-   nir_def_replace(&intr->def, nir_imm_ivec2(b, entry, 0));
+   if (state->info->bindings[entry].acceleration_structure)
+      nir_def_replace(&intr->def, nir_load_buffer_ptr_kk(b, 1, 64,
+                               .binding = state->info->bindings[entry].slot));
+   else
+      nir_def_replace(&intr->def, nir_imm_ivec2(b, entry, 0));
    return true;
 }
 
@@ -1176,6 +1186,25 @@ lower_io_stores_to_return_block(nir_shader *nir)
    return nir_progress(true, impl, nir_metadata_control_flow);
 }
 
+/* Give scalar query variables stable indices before the regular scratch pass
+ * lowers derefs. A query is a Metal traversal object, not byte storage. */
+static bool
+number_query(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (!nir_intrinsic_is_ray_query(intr->intrinsic))
+      return false;
+   struct lower_state *state = data;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!deref || deref->deref_type != nir_deref_type_var ||
+       !deref->var->data.ray_query) {
+      fail(state, "an indirect ray query variable");
+      return false;
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[0], nir_imm_int(b, deref->var->index));
+   return true;
+}
+
 bool
 air_lower_nir(nir_shader *nir, const struct air_options *options,
               struct air_shader_info *info, char **error)
@@ -1225,6 +1254,23 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    else if (nir->info.stage != MESA_SHADER_MESH)
       NIR_PASS(_, nir, lower_io_stores_to_return_block);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   nir_foreach_function_temp_variable(var, nir_shader_get_entrypoint(nir)) {
+      if (var->data.ray_query) {
+         if (!options->ray_query) {
+            *error = strdup("ray query disabled");
+            return false;
+         }
+         var->index = info->num_ray_queries++;
+      }
+   }
+   if (info->num_ray_queries) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, number_query,
+               nir_metadata_control_flow, &state);
+      if (state.error) {
+         *error = state.error;
+         return false;
+      }
+   }
    NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
    NIR_PASS(_, nir, nir_split_array_vars, nir_var_function_temp);
@@ -1414,14 +1460,14 @@ air_shader_info_json(const struct air_shader_info *info)
    fprintf(f, " \"bindings\": [");
    for (unsigned i = 0; i < info->num_bindings; i++) {
       const struct air_binding *b = &info->bindings[i];
-      fprintf(f, "%s\n  {\"kind\": \"%s\", ", i ? "," : "", kinds[b->kind]);
+      fprintf(f, "%s\n  {\"kind\": \"%s\", ", i ? "," : "", b->acceleration_structure ? "acceleration_structure" : kinds[b->kind]);
       if (!b->push_constants && !b->buffer_sizes)
          fprintf(f, "\"set\": %u, \"binding\": %u, ", b->set, b->binding);
       fprintf(f, "\"slot\": %u, \"name\": \"%s\", \"type\": \"%s\"", b->slot,
               b->name, b->type_name);
       if (b->count != 1)
          fprintf(f, ", \"count\": %u", b->count);
-      if (b->kind == AIR_BINDING_BUFFER) {
+      if (b->kind == AIR_BINDING_BUFFER && !b->acceleration_structure) {
          fprintf(f, ", \"size\": %u, \"written\": %s%s", b->size,
                  b->written ? "true" : "false",
                  b->push_constants ? ", \"push_constants\": true"

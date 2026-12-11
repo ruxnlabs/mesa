@@ -47,6 +47,9 @@ kk_descriptor_stride_align_for_type(
       *stride = *alignment = sizeof(struct kk_texel_buffer_descriptor);
       break;
 
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      *stride = *alignment = sizeof(uint64_t);
+      break;
    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
       *stride = *alignment = sizeof(struct kk_storage_image_descriptor);
       break;

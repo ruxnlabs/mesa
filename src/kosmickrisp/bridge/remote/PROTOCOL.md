@@ -18,6 +18,46 @@ protocol's working name.
 
 ## Version history
 
+### Experimental inline ray queries
+
+A helper started with `KK_KOSM_RAY_QUERY=1` on a ray-tracing Metal device
+offers `KOSM_FEATURE_RAY_QUERY`. Bit 18 is tentative, pending agreement with
+the Windows protocol maintainer. Clients check the bit before sending any of
+these records. The experiment uses the existing minor version.
+
+- `QUERY_AS_SIZES` (0x0c) writes storage and build scratch sizes to a value
+  slot. Arg 0 selects one non-indexed triangle with packed float3 vertices,
+  arg 1 one identity instance with mask 0xff and user ID zero.
+- `CREATE_AS` (0x0d) allocates storage for the selected shape. A zero child
+  ID selects the triangle. A BLAS ID selects the instance and keeps that BLAS
+  resident through destruction of the TLAS.
+- `S_BUILD_AS` (0x7a) builds an object once in a compute encoder on queue 0.
+  It takes a vertex ref for the triangle and a scratch ref for either shape.
+  The child build must precede the TLAS build. Use a stage barrier from
+  acceleration structure to acceleration structure between builds and from
+  acceleration structure to dispatch before traversal.
+- `S_BIND_AS` (0x7b) binds a built TLAS by ID to the argument table's buffer
+  slot in arg, in a queue-0 compute encoder. Set the compute argument table
+  and dispatch normally. `DESTROY` follows the usual completion rules.
+
+The variable-geometry records additionally require `kosm_caps.ray_query_abi == 1`.
+The original bit-18 helper leaves this word zero. In the following forms of
+`QUERY_AS_SIZES` and `S_BUILD_AS`, arg is 4 for packed float3 triangles, 5 for
+Metal indirect instances and 6 for pairs of float3 bounds. The count is at most
+65535. `CREATE_AS` with arg 4 takes a storage size and replies in its object ID
+slot with the Metal resource ID. `S_BUILD_AS` takes the object ID, primitive
+count, opacity, prepared input address and scratch address. The helper checks
+both address ranges, alignment, disjointness and the allocated storage size.
+
+The Linux ICD uses the first 64 bits of the Vulkan AS backing buffer for the
+Metal resource ID and returns the address of that word as the BLAS device
+address. The build first dispatches a geometry conversion into the caller's
+scratch buffer. Instance conversion transposes the Vulkan matrix, unpacks the
+instance fields and reads the BLAS ID at the supplied device address. A stage
+barrier within the encoder orders conversion, Metal build and traversal. The
+shader reads the TLAS resource ID from a descriptor set. A client must keep
+the referenced AS objects resident for traversal.
+
 An experimental helper started with `GUESTHOUSE_KOSM_SPARSE_BUFFER_TEST=1`
 sets `KOSM_FEATURE_SPARSE_BUFFER_BIND` when Metal supports 16 KiB placement
 sparse buffers. A client checks this bit before sending any of the following

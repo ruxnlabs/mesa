@@ -244,6 +244,8 @@ main(int argc, char **argv)
    const char *bitcode_file = NULL, *stage_name = NULL, *entry = "main";
    const char *wrap_kind = NULL;
    struct air_options options = {0};
+   const char *rq = getenv("KK_KOSM_RAY_QUERY");
+   options.ray_query = rq && !strcmp(rq, "1");
    struct air_slot slots[AIR_MAX_BINDINGS];
    struct air_shader_info wrapped = {0};
    bool print_nir = false, triangle_merge = false, by_handle = false;

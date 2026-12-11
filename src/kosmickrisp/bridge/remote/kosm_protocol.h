@@ -288,6 +288,12 @@ enum kosm_op {
    KOSM_OP_S_DRAW_MESH_INDIRECT = 0x8a,
    KOSM_OP_S_CB_TIMESTAMP = 0x8b,
 
+   /* Experimental, negotiated independently of the minor version. */
+   KOSM_OP_QUERY_AS_SIZES = 0x0c,
+   KOSM_OP_CREATE_AS = 0x0d,
+   KOSM_OP_S_BUILD_AS = 0x7a,
+   KOSM_OP_S_BIND_AS = 0x7b,
+
    KOSM_OP_EXTENDED = 0xff,
 };
 
@@ -338,6 +344,9 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 /* 1.11: owned SURFACE_NEW, REGION_NEW and SHOW accept linear RGBA16Float
  * (Metal 115, eight bytes per pixel, scRGB). Mapper SHOW remains BGRA8. */
 #define KOSM_FEATURE_SURFACE_FP16      (1u << 16)
+/* Bit 17 is reserved for Windows HDR10 (windows-kosm-hdr10, not merged yet).
+ * Bit 18 is tentative, to agree with xnixy. */
+#define KOSM_FEATURE_RAY_QUERY         (1u << 18)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
@@ -358,7 +367,7 @@ struct kosm_caps {
    uint32_t max_region_size;           /* bytes, <= 4 GiB - KOSM_HOST_PAGE */
    uint32_t os_version;                /* the Mac's macOS: major << 16 |
                                           minor << 8 | patch (1.1) */
-   uint32_t pad0;
+   uint32_t ray_query_abi;             /* 1: variable-size AS and device instance data */
    /* log2 of minimumLinearTextureAlignmentForPixelFormat, by MTLPixelFormat;
     * 0xff: no linear texture of that format. */
    uint8_t linear_align_log2[KOSM_PIXEL_FORMATS];

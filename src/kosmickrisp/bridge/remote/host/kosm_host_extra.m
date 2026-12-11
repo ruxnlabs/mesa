@@ -145,6 +145,12 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
                        KOSM_FEATURE_MSL | KOSM_FEATURE_SURFACE_RGBA8 |
                        KOSM_FEATURE_SURFACE_TEXTURE_WIDTH |
                        KOSM_FEATURE_MESH | KOSM_FEATURE_TIMESTAMPS;
+      caps->ray_query_abi = 0;
+      const char *ray_query = getenv("KK_KOSM_RAY_QUERY");
+      if (ray_query && !strcmp(ray_query, "1") && dev.supportsRaytracing) {
+         caps->features |= KOSM_FEATURE_RAY_QUERY;
+         caps->ray_query_abi = 1;
+      }
       if (dev.supportsBCTextureCompression)
          caps->features |= KOSM_FEATURE_BC | KOSM_FEATURE_BC_3D;
       if (dev.supports32BitFloatFiltering)
@@ -757,5 +763,111 @@ kh_x_draw_mesh_indirect(void *encoder, uint64_t indirect_addr,
          drawMeshThreadgroupsWithIndirectBuffer:indirect_addr
                     threadsPerObjectThreadgroup:MTLSizeMake(object_tg[0], object_tg[1], object_tg[2])
                       threadsPerMeshThreadgroup:MTLSizeMake(mesh_tg[0], mesh_tg[1], mesh_tg[2])];
+   }
+}
+
+/* Query storage and scratch with the same geometry layout used at build. */
+static MTL4AccelerationStructureDescriptor *
+as_descriptor(uint32_t shape, uint32_t count, bool opaque, MTLGPUAddress input)
+{
+   if (shape == KOSM_AS_INSTANCES) {
+      MTL4InstanceAccelerationStructureDescriptor *d =
+         [[[MTL4InstanceAccelerationStructureDescriptor alloc] init] autorelease];
+      d.instanceCount = count;
+      d.instanceDescriptorBuffer = (MTL4BufferRange){
+         input, count * sizeof(MTLIndirectAccelerationStructureInstanceDescriptor)};
+      return d;
+   }
+   MTL4PrimitiveAccelerationStructureDescriptor *d =
+      [[[MTL4PrimitiveAccelerationStructureDescriptor alloc] init] autorelease];
+   if (shape == KOSM_AS_BOXES) {
+      MTL4AccelerationStructureBoundingBoxGeometryDescriptor *g =
+         [[[MTL4AccelerationStructureBoundingBoxGeometryDescriptor alloc] init] autorelease];
+      g.boundingBoxCount = count;
+      g.boundingBoxStride = 24;
+      g.boundingBoxBuffer = (MTL4BufferRange){input, count * 24ull};
+      g.opaque = opaque;
+      d.geometryDescriptors = @[g];
+   } else {
+      MTL4AccelerationStructureTriangleGeometryDescriptor *g =
+         [[[MTL4AccelerationStructureTriangleGeometryDescriptor alloc] init] autorelease];
+      g.triangleCount = count;
+      g.vertexFormat = MTLAttributeFormatFloat3;
+      g.vertexStride = 12;
+      g.vertexBuffer = (MTL4BufferRange){input, count * 36ull};
+      g.opaque = opaque;
+      d.geometryDescriptors = @[g];
+   }
+   return d;
+}
+
+uint64_t
+kh_x_geometry_sizes(void *device, uint32_t shape, uint32_t count)
+{
+   @autoreleasepool {
+      MTLAccelerationStructureSizes s = [(id<MTLDevice>)device
+         accelerationStructureSizesWithDescriptor:as_descriptor(shape, count, false, 0)];
+      if (!s.accelerationStructureSize || s.accelerationStructureSize > UINT32_MAX ||
+          !s.buildScratchBufferSize || s.buildScratchBufferSize > UINT32_MAX)
+         return 0;
+      return ((uint64_t)s.buildScratchBufferSize << 32) | s.accelerationStructureSize;
+   }
+}
+
+void *
+kh_x_new_as(void *device, uint32_t bytes)
+{
+   return [(id<MTLDevice>)device newAccelerationStructureWithSize:bytes];
+}
+
+void *
+kh_x_as_instance(void *device, void *child)
+{
+   MTLIndirectAccelerationStructureInstanceDescriptor i = {0};
+   for (unsigned c = 0; c < 3; c++)
+      i.transformationMatrix.columns[c].elements[c] = 1;
+   i.mask = 0xff;
+   i.accelerationStructureID = [(id<MTLAccelerationStructure>)child gpuResourceID];
+   return [(id<MTLDevice>)device newBufferWithBytes:&i length:sizeof(i)
+                                            options:MTLResourceStorageModeShared];
+}
+
+void
+kh_x_build_as(void *encoder, struct kh_obj *o, uint64_t vertices, uint64_t scratch)
+{
+   @autoreleasepool {
+      bool top = o->as->child != NULL;
+      MTLGPUAddress input = top ? [(id<MTLBuffer>)o->as->instances gpuAddress] : vertices;
+      [(id<MTL4ComputeCommandEncoder>)encoder buildAccelerationStructure:o->mtl
+         descriptor:as_descriptor(top ? KOSM_AS_INSTANCES : KOSM_AS_TRIANGLES, 1, false, input)
+         scratchBuffer:(MTL4BufferRange){scratch, o->as->scratch_bytes}];
+   }
+}
+
+void
+kh_x_bind_as(void *table, void *scene, uint32_t binding)
+{
+   [(id<MTL4ArgumentTable>)table setResource:[(id<MTLAccelerationStructure>)scene gpuResourceID]
+                                     atBufferIndex:binding];
+}
+
+_Static_assert(sizeof(MTLIndirectAccelerationStructureInstanceDescriptor) == 72 &&
+               offsetof(MTLIndirectAccelerationStructureInstanceDescriptor, accelerationStructureID) == 64,
+               "libkk instance descriptor layout");
+
+uint64_t
+kh_x_as_id(void *as)
+{
+   return [(id<MTLAccelerationStructure>)as gpuResourceID]._impl;
+}
+
+void
+kh_x_build_geometry(void *encoder, void *as, uint32_t shape, uint32_t count,
+                    bool opaque, uint64_t input, uint64_t scratch, uint32_t scratch_bytes)
+{
+   @autoreleasepool {
+      [(id<MTL4ComputeCommandEncoder>)encoder buildAccelerationStructure:as
+         descriptor:as_descriptor(shape, count, opaque, input)
+         scratchBuffer:(MTL4BufferRange){scratch, scratch_bytes}];
    }
 }

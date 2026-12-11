@@ -10,6 +10,10 @@ libkk_shader_files = files(
   'kk_tessellator.cl',
 )
 
+if get_option('kosmickrisp-bridge') == 'kosm' and host_machine.system() == 'linux'
+  libkk_shader_files += files('kk_acceleration.cl')
+endif
+
 if with_kosmickrisp_kept_spirv
   # The SPIR-V of an earlier build, so that this one needs no mesa_clc.
   libkk_spv = files(join_paths(meson.project_source_root(),
