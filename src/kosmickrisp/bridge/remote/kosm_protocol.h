@@ -363,7 +363,7 @@ struct kosm_caps {
    uint32_t max_region_size;           /* bytes, <= 4 GiB - KOSM_HOST_PAGE */
    uint32_t os_version;                /* the Mac's macOS: major << 16 |
                                           minor << 8 | patch (1.1) */
-   uint32_t pad0;
+   uint32_t ray_query_abi;             /* 1: variable-size AS and device instance data */
    /* log2 of minimumLinearTextureAlignmentForPixelFormat, by MTLPixelFormat;
     * 0xff: no linear texture of that format. */
    uint8_t linear_align_log2[KOSM_PIXEL_FORMATS];

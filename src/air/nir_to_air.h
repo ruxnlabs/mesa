@@ -73,6 +73,7 @@ struct air_binding {
     * storage buffer, which the shader may write. */
    uint32_t size;
    bool written;
+   bool acceleration_structure;
    /* A buffer that holds Vulkan's push constants. It has no set and no
     * binding: the caller binds a buffer with the constants in it. */
    bool push_constants;
@@ -113,6 +114,7 @@ struct air_shader_info {
 
    struct air_binding bindings[AIR_MAX_BINDINGS];
    unsigned num_bindings;
+   unsigned num_ray_queries;
 
    /* Vertex: the attributes the function reads. */
    struct air_io inputs[AIR_MAX_IO];
@@ -169,6 +171,7 @@ struct air_options {
     * picture by its matrix or its viewport asks for this, and then draws
     * with the winding turned too. */
    bool flip_y;
+   bool ray_query;
 
    /* A local array of more bytes than this that is indexed by a variable
     * goes to the function's own memory, an alloca, in place of a choice
