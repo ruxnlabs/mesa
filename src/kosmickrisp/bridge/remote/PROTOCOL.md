@@ -1017,6 +1017,15 @@ contexts.
 - **Device page** lines the helper keeps current: `allocated_bytes` (at each create and release;
   `private_bytes` is not written so far, section 6), the clock line (every few seconds, seqlock; `counter_offset` is QEMU's vtimer
   offset of the guest, from QEMU's `CLOCK` message after each `SETUP`).
+- **Optional GPU usage.** At byte 272 of the device page, the helper publishes
+  `gpu_busy_sample` about once a second. Read the 64-bit word atomically with
+  acquire ordering. Bits 63–32 carry the tag `0x31555047` (GPU1), bits 31–16 a
+  wrapping sample sequence, and bits 15–0 the percentage in hundredths (0–10000).
+  A missing tag means the counter is absent. A tagged value of `0xffff` means
+  there is no measurement yet or the history is incomplete. The counter measures
+  the union of completed Metal submission intervals for this VM in a one-second
+  window ending 100 ms before sampling. Work still in flight appears only after
+  its completion and only while its timestamps overlap the window.
 - **Version handshake:** `BYPASS_OPEN` carries the process's `KOSM_VERSION`; the kernel refuses
   another major than the helper's (`device_page.version`); a higher minor on either side only uses
   records both know (the lower minor rules). The kernel writes the agreed version into the context

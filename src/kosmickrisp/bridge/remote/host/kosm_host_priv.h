@@ -22,6 +22,7 @@
 #include <stdint.h>
 
 #include "kosm_host.h"
+#include "kosm_host_gpu_busy.h"
 #include "../kosm_protocol.h"
 #include "../../mtl_types.h"
 
@@ -270,6 +271,7 @@ struct kh_ctx {
 
 struct kosm_host {
    struct kosm_host_config cfg;
+   struct kh_gpu_history gpu_history;
    struct kosm_device_page *dp;
    struct kosm_kernel_block *kb;
    uint8_t *kring;
@@ -286,7 +288,8 @@ struct kosm_host {
    uint32_t nopen;
    uint64_t as_generation;            /* ring thread: latest issued AS generation */
    pthread_mutex_t irq_lock;
-   uint64_t next_mem_ns;
+   uint64_t next_mem_ns, next_gpu_ns;
+   uint16_t gpu_sample_seq;
    uint64_t mem_last;                    /* allocated_bytes last written */
    struct {
       _Atomic uint64_t passes, sleeps, doorbells, records, kernel_records,

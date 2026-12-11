@@ -1028,12 +1028,21 @@ heads_new(struct kosm_host *h)
 }
 
 static void
-memory_figures(struct kosm_host *h)
+device_figures(struct kosm_host *h)
 {
    uint64_t now = kh_now_ns();
    if (now < h->next_mem_ns)
       return;
    h->next_mem_ns = now + 100000000ull;
+   if (now >= h->next_gpu_ns) {
+      h->next_gpu_ns = now + 1000000000ull;
+      double percent = kh_gpu_percent(&h->gpu_history, (double)now / 1e9);
+      uint16_t value = percent < 0 ? KOSM_GPU_BUSY_UNAVAILABLE : (uint16_t)lround(percent * 100);
+      uint64_t sample = ((uint64_t)KOSM_GPU_BUSY_TAG << 32) |
+                        ((uint64_t)++h->gpu_sample_seq << 16) | value;
+      atomic_store_explicit((_Atomic uint64_t *)&h->dp->gpu_busy_sample,
+                            sample, memory_order_release);
+   }
    uint64_t a = kh_x_allocated(h->device);
    if (a == h->mem_last)
       return;
@@ -1070,8 +1079,9 @@ ring_main(void *arg)
             work |= ctx_decode(h, h->ctx[open[k]]);
       for (uint32_t k = 0; k < h->nopen; k++)
          kh_reap(h->ctx[h->open[k]]);
-      if (work || woke_idle)
-         memory_figures(h);
+      /* A doorbell can wake an idle ring without publishing any work. Keep
+       * the device-page sample current even if poll never times out. */
+      device_figures(h);
       kh_x_pool_drain(&pool);
 
       if (work) {
@@ -1231,7 +1241,9 @@ kosm_host_start(const struct kosm_host_config *config)
                          memory_order_release);
    kh_x_pool_drain(&pool);
 
+   pthread_mutex_init(&h->gpu_history.lock, NULL);
    if (pthread_create(&h->ring_thread, NULL, ring_main, h) != 0) {
+      pthread_mutex_destroy(&h->gpu_history.lock);
       kh_log(h, KOSM_HOST_LOG_ERROR, "no ring thread");
       kosm_host_pipelines_destroy(h->pipelines);
       mtl_release(h->device);
@@ -1273,7 +1285,14 @@ kosm_host_stop(struct kosm_host *h)
       close(h->kick_pipe[0]);
       close(h->kick_pipe[1]);
    }
+   pthread_mutex_destroy(&h->gpu_history.lock);
    free(h);
+}
+
+__attribute__((visibility("default"))) double
+kosm_host_gpu_busy_percent(struct kosm_host *h)
+{
+   return h ? kh_gpu_percent(&h->gpu_history, (double)kh_now_ns() / 1e9) : -1;
 }
 
 __attribute__((visibility("default"))) void
