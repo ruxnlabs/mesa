@@ -93,6 +93,7 @@ struct kk_physical_device {
     * unless the bridge has heaps without pages (kk_physical_device.c,
     * kk_get_texture_heap_size). */
    uint32_t pageless_types;
+   uint32_t sparse_types; /* device-local placement heap */
    /* A buffer may take those types too, and then has pages of its own
     * (kk_buffer.c): so unless KK_PVG_TEXTURE_HEAP_BUFFERS=0. */
    bool pageless_buffers;

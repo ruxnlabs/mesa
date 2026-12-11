@@ -6,6 +6,7 @@
  * offset), textures, views, samplers and residency (PROTOCOL.md 6).
  */
 #include "kosm_guest.h"
+#include "kosm_sparse.h"
 
 #include <errno.h>
 #include <float.h>
@@ -394,12 +395,12 @@ mtl_resource_set_label(mtl_resource *resource, const char *label)
 #define KOSM_PCHUNK_BASE  (1ull << 32) /* vma offsets: 0 means none */
 #define KOSM_PBUF_ALIGN   256u
 
-/* A helper buffer of size bytes; waits for its address. With range 0 it is
- * one of private storage, else one over the pages from offset on of that
- * heap of kind KOSM_HEAP_RANGE. priv_lock held. */
+/* Wait for the new VA. A regular buffer can be private or placed over a
+ * range. A sparse buffer names its placement heap and starts unmapped. */
 static bool
-private_buffer_new(struct kosm_device *dev, uint32_t range, uint64_t offset,
-                   uint64_t size, struct kosm_hobj *out, uint64_t *gpu_out)
+private_buffer_new(struct kosm_device *dev, uint32_t heap_id, uint64_t offset,
+                   uint64_t size, bool sparse, struct kosm_hobj *out,
+                   uint64_t *gpu_out)
 {
    uint32_t id = kosm_new_id(dev, true);
    if (!id)
@@ -407,13 +408,13 @@ private_buffer_new(struct kosm_device *dev, uint32_t range, uint64_t offset,
    uint32_t serial = kosm_next_serial(dev);
    struct kosm_create_buffer r = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_BUFFER,
-                      KOSM_WORDS(struct kosm_create_buffer), 0),
+                      KOSM_WORDS(struct kosm_create_buffer), sparse ? KOSM_BUFFER_SPARSE : 0),
       .id = id,
       .serial = serial,
-      .heap_id = range,
+      .heap_id = heap_id,
       .offset = kosm_u64_make(offset),
       .size = kosm_u64_make(size),
-      .options = range ? 0 : 0x20u,
+      .options = heap_id && !sparse ? 0 : 0x20u,
    };
    kosm_ring_write(dev, &r, sizeof(r), true);
    uint64_t gpu = kosm_value_wait(dev, id, serial);
@@ -433,7 +434,7 @@ pchunk_new(struct kosm_device *dev, uint64_t size, bool shared)
    struct kosm_pchunk *c = calloc(1, sizeof(*c));
    if (!c)
       return NULL;
-   if (!private_buffer_new(dev, 0, 0, size, &c->buf, &c->gpu)) {
+   if (!private_buffer_new(dev, 0, 0, size, false, &c->buf, &c->gpu)) {
       free(c);
       return NULL;
    }
@@ -475,7 +476,7 @@ buffer_place_pages(struct kosm_device *dev, struct kosm_buffer *b)
    struct kosm_pchunk *chunk = calloc(1, sizeof(*chunk));
    if (!chunk)
       return false;
-   if (!private_buffer_new(dev, heap->range.id, lo, hi - lo, &chunk->buf,
+   if (!private_buffer_new(dev, heap->range.id, lo, hi - lo, false, &chunk->buf,
                            &chunk->gpu)) {
       free(chunk);
       return false;
@@ -525,6 +526,8 @@ static void
 buffer_destroy(struct kosm_object *object)
 {
    struct kosm_buffer *b = (struct kosm_buffer *)object;
+   if (b->sparse.id)
+      kosm_hobj_release(b->heap->dev, &b->sparse);
    struct kosm_pchunk *chunk = b->priv;
    if (chunk) {
       struct kosm_device *dev = b->heap->dev;
@@ -594,7 +597,7 @@ heap_ensure_private_buffer(struct kosm_heap *heap)
    pthread_mutex_lock(&dev->priv_lock);
    if (!LOAD_ACQ(&heap->priv_gpu)) {
       uint64_t gpu = 0;
-      if (!private_buffer_new(dev, 0, 0, heap->size, &heap->priv_buf, &gpu)) {
+      if (!private_buffer_new(dev, 0, 0, heap->size, false, &heap->priv_buf, &gpu)) {
          pthread_mutex_unlock(&dev->priv_lock);
          return false;
       }
@@ -613,6 +616,15 @@ kosm_buffer_private(struct kosm_buffer *b, struct kosm_hobj **named,
 {
    struct kosm_heap *heap = b->heap;
    struct kosm_device *dev = heap->dev;
+   if (b->sparse.id) {
+      if (named)
+         *named = &b->sparse;
+      if (offset)
+         *offset = 0;
+      if (gpu)
+         *gpu = b->sparse_gpu;
+      return true;
+   }
    if (!dev->v14)
       return false;
    if (dev->private_mode == KOSM_PRIVATE_HEAP) {
@@ -664,6 +676,117 @@ mtl_get_contents(mtl_buffer *buffer)
 {
    struct kosm_buffer *b = buffer;
    return b->heap->region ? b->heap->region->cpu + b->offset : NULL;
+}
+
+bool
+kosm_sparse_supported(mtl_device *device)
+{
+   struct kosm_device *dev = device;
+   const char *test = getenv("KOSM_SPARSE_BUFFER_TEST");
+   return (dev->caps->features & KOSM_FEATURE_SPARSE_BUFFER_BIND) &&
+          test && !strcmp(test, "1");
+}
+
+static void
+sparse_heap_destroy(struct kosm_object *object)
+{
+   struct kosm_heap *h = (struct kosm_heap *)object;
+   kosm_hobj_release(h->dev, &h->range);
+}
+
+/* priv_lock held. The heap id and allocator live until context teardown. */
+static bool
+sparse_heap_init(struct kosm_device *dev)
+{
+   if (dev->sparse_heap)
+      return true;
+   if (!(dev->caps->features & KOSM_FEATURE_SPARSE_BUFFER_BIND))
+      return false;
+   struct kosm_heap *h = kosm_object_new(sizeof(*h), KOSM_T_HEAP, sparse_heap_destroy);
+   if (!h)
+      return false;
+   h->dev = dev;
+   h->size = KOSM_SPARSE_HEAP_BYTES;
+   h->range.id = kosm_new_id(dev, false);
+   if (!h->range.id) {
+      mtl_release(h);
+      return false;
+   }
+   const struct kosm_create_heap rec = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_HEAP, KOSM_WORDS(rec), 0),
+      .id = h->range.id,
+      .size = kosm_u64_make(h->size),
+      .storage_mode = 2,
+      .kind = KOSM_HEAP_SPARSE_BACKING,
+   };
+   uint64_t pos = kosm_ring_write(dev, &rec, sizeof(rec), true);
+   kosm_ring_read_wait(dev, pos);
+   if (!kosm_device_ok(dev) || LOAD_ACQ(&dev->k.header->ring_tail) < pos) {
+      mtl_release(h);
+      return false;
+   }
+   util_vma_heap_init(&dev->sparse_pages, KOSM_SPARSE_PAGE, h->size);
+   dev->sparse_heap = h;
+   return true;
+}
+
+uint64_t
+kosm_sparse_alloc(mtl_device *device, uint64_t size)
+{
+   struct kosm_device *dev = device;
+   if (!size || size > KOSM_SPARSE_HEAP_BYTES)
+      return 0;
+   size = align64(size, KOSM_SPARSE_PAGE);
+   pthread_mutex_lock(&dev->priv_lock);
+   uint64_t token = sparse_heap_init(dev) ?
+      util_vma_heap_alloc(&dev->sparse_pages, size, KOSM_SPARSE_PAGE) : 0;
+   if (token)
+      dev->sparse_used += size;
+   pthread_mutex_unlock(&dev->priv_lock);
+   return token;
+}
+
+void
+kosm_sparse_free(mtl_device *device, uint64_t token, uint64_t size)
+{
+   struct kosm_device *dev = device;
+   size = align64(size, KOSM_SPARSE_PAGE);
+   pthread_mutex_lock(&dev->priv_lock);
+   util_vma_heap_free(&dev->sparse_pages, token, size);
+   dev->sparse_used -= size;
+   pthread_mutex_unlock(&dev->priv_lock);
+}
+
+uint64_t
+kosm_sparse_used(mtl_device *device)
+{
+   struct kosm_device *dev = device;
+   pthread_mutex_lock(&dev->priv_lock);
+   uint64_t used = dev->sparse_used;
+   pthread_mutex_unlock(&dev->priv_lock);
+   return used;
+}
+
+mtl_buffer *
+kosm_sparse_buffer(mtl_device *device, uint64_t size)
+{
+   struct kosm_device *dev = device;
+   pthread_mutex_lock(&dev->priv_lock);
+   struct kosm_heap *heap = sparse_heap_init(dev) ? dev->sparse_heap : NULL;
+   pthread_mutex_unlock(&dev->priv_lock);
+   if (!heap)
+      return NULL;
+   struct kosm_buffer *b = kosm_object_new(sizeof(*b), KOSM_T_BUFFER, buffer_destroy);
+   if (!b)
+      return NULL;
+   b->heap = mtl_retain(heap);
+   b->length = size;
+   if (!private_buffer_new(dev, heap->range.id, 0, align64(size, KOSM_SPARSE_PAGE),
+                           true, &b->sparse, &b->sparse_gpu)) {
+      mtl_release(b);
+      return NULL;
+   }
+   return b;
 }
 
 /* --- textures ------------------------------------------------------------ */

@@ -812,6 +812,11 @@ device_destroy(struct kosm_object *object)
       pthread_join(dev->drain, NULL);
    }
    kosm_device_poll(dev);
+   if (dev->sparse_heap) {
+      util_vma_heap_finish(&dev->sparse_pages);
+      mtl_release(dev->sparse_heap);
+      kosm_publish(dev);
+   }
    kosm_kernel_close(&dev->k);
    /* The rest is the process's until it ends: a feedback callback that
     * still runs must not find freed memory. */

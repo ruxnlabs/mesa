@@ -14,6 +14,9 @@
 #include "kk_sync.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#if KK_REMOTE && !defined(_WIN32)
+#include "kosmickrisp/bridge/remote/kosm_sparse.h"
+#endif
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 #if KK_PVG
 #include "kosmickrisp/bridge/pvg/pvg_waits.h"
@@ -257,6 +260,40 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * work. All resources should have been allocated before submission.
     * Otherwise, users are playing with fire. */
    kk_device_make_resources_resident(dev);
+
+#if KK_REMOTE && !defined(_WIN32)
+   if (submit->image_bind_count || submit->image_opaque_bind_count)
+      return vk_queue_set_lost(vk_queue, "unsupported sparse image bind");
+
+   /* The runtime already split VkBindSparseInfo batches and translated their
+    * semaphore and fence payloads. Queue the mappings between those events. */
+   for (uint32_t i = 0; i < submit->buffer_bind_count; i++) {
+      const VkSparseBufferMemoryBindInfo *info = &submit->buffer_binds[i];
+      VK_FROM_HANDLE(kk_buffer, buf, info->buffer);
+      const uint64_t limit = align64(buf->vk.size, KOSM_SPARSE_PAGE);
+      for (uint32_t j = 0; j < info->bindCount; j++) {
+         const VkSparseMemoryBind *b = &info->pBinds[j];
+         VK_FROM_HANDLE(kk_device_memory, mem, b->memory);
+         if (!(buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
+             b->flags || !b->size || b->resourceOffset % KOSM_SPARSE_PAGE ||
+             b->resourceOffset >= limit || b->size > limit - b->resourceOffset ||
+             (b->size % KOSM_SPARSE_PAGE && b->resourceOffset + b->size != buf->vk.size))
+            return vk_queue_set_lost(vk_queue, "invalid sparse buffer range");
+         uint32_t heap_page = KOSM_SPARSE_UNMAP;
+         if (mem) {
+            if (!mem->sparse_token || b->memoryOffset % KOSM_SPARSE_PAGE ||
+                b->memoryOffset >= mem->vk.size || b->size > mem->vk.size - b->memoryOffset)
+               return vk_queue_set_lost(vk_queue, "invalid sparse backing range");
+            heap_page = (mem->sparse_token - KOSM_SPARSE_PAGE + b->memoryOffset) /
+                        KOSM_SPARSE_PAGE;
+         }
+         if (!kosm_sparse_bind(queue->mtl_handle, buf->metal.handle,
+                               b->resourceOffset / KOSM_SPARSE_PAGE,
+                               DIV_ROUND_UP(b->size, KOSM_SPARSE_PAGE), heap_page))
+            return vk_queue_set_lost(vk_queue, "sparse buffer commit failed");
+      }
+   }
+#endif
 
    mtl_command_buffer *batch[128];
    uint32_t batch_count = 0u;

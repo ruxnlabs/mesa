@@ -21,7 +21,13 @@ protocol's working name.
 An experimental helper started with `GUESTHOUSE_KOSM_SPARSE_BUFFER_TEST=1`
 sets `KOSM_FEATURE_SPARSE_BUFFER_BIND` when Metal supports 16 KiB placement
 sparse buffers. A client checks this bit before sending any of the following
-records. The Vulkan ICD leaves its sparse features disabled.
+records. On Linux, setting `KOSM_SPARSE_BUFFER_TEST=1` in the guest process
+additionally enables experimental Vulkan buffer binds on its graphics/compute
+queue. The guest suballocates a 64 MiB placement heap per context. Its
+device-local memory type backs sparse buffers in units of 16 KiB. Queue
+commits order each bind between the submission's semaphore waits and signals.
+Sparse texel-buffer views, sparse images and sparse aliasing are outside
+this experiment.
 
 - `CREATE_HEAP` with kind `KOSM_HEAP_SPARSE_BACKING` creates a private
   placement heap. Its nonzero byte size is a multiple of 16 KiB, up to 1 GiB.
