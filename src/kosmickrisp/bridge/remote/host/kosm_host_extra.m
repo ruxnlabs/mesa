@@ -185,6 +185,34 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
    }
 }
 
+/* An owned surface is a shared buffer used as a linear render target by
+ * the guest and sampled by the exporter. Probe both uses before offering it. */
+uint32_t
+kh_x_owned_fp16_align(void *device, uint8_t align_log2)
+{
+   if (align_log2 > 17) /* maximum wire row is 16384 eight-byte pixels */
+      return 0;
+   uint32_t align = 1u << align_log2;
+   NSUInteger pitch = MAX(align, 8u);
+   id<MTLBuffer> buffer = [(id<MTLDevice>)device newBufferWithLength:pitch
+                                                           options:MTLResourceStorageModeShared];
+   id<MTLTexture> texture = nil;
+   @try {
+      MTLTextureDescriptor *d =
+         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                            width:1 height:1 mipmapped:NO];
+      d.storageMode = MTLStorageModeShared;
+      d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+      texture = [buffer newTextureWithDescriptor:d offset:0 bytesPerRow:pitch];
+   } @catch (id thrown) {
+      texture = nil;
+   }
+   uint32_t result = texture ? align : 0;
+   [texture release];
+   [buffer release];
+   return result;
+}
+
 void
 kh_x_clock(void *device, struct kosm_device_page *dp, int64_t counter_offset)
 {

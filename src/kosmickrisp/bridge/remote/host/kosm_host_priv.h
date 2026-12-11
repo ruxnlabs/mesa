@@ -141,7 +141,8 @@ struct kh_work {
  * It waits only when KH_AHEAD commits are in flight (kh_ahead()). */
 #define KH_ALLOCATORS 16u
 #define KH_ALLOCATOR_COMMITS 8u
-#define KH_SHOW_FORMAT 80u            /* MTLPixelFormatBGRA8Unorm: what a display takes */
+#define KH_SHOW_BGRA8 80u             /* MTLPixelFormatBGRA8Unorm */
+#define KH_SHOW_FP16 115u             /* MTLPixelFormatRGBA16Float */
 #define KH_AHEAD 128u                 /* commits in flight a queue, at most */
 #define KH_WINDOW 256u                /* completions held out of order, > AHEAD */
 
@@ -269,6 +270,7 @@ struct kosm_host {
    uint8_t *own_done;                    /* frees done out of order (own_end_lock) */
    uint64_t own_free_done;               /* as written to the block (own_end_lock) */
    uint64_t own_free_seq;                /* ring thread: the last K_SURFACE_FREE's */
+   uint32_t own_fp16_align;              /* verified Metal row alignment, zero when disabled */
    uint32_t own_live;
    uint64_t own_made;
    uint32_t show_complaints;             /* ring thread: refusals logged */
@@ -339,6 +341,7 @@ struct kh_format {
 #define KH_FMT_DS      5u
 const struct kh_format *kh_format(uint32_t mtl_format);
 void kh_x_fill_caps(void *device, struct kosm_caps *caps);
+uint32_t kh_x_owned_fp16_align(void *device, uint8_t align_log2);
 void kh_x_clock(void *device, struct kosm_device_page *dp, int64_t counter_offset);
 void *kh_x_buffer_nocopy(void *device, void *ptr, uint64_t size, bool wc);
 
@@ -356,7 +359,7 @@ void *kh_own_region_buffer(struct kosm_host *h,
                            size_t why_len);
 /* whether a K_SHOW's words are those of a live surface of the helper's own */
 bool kh_own_shows(struct kosm_host *h, uint32_t mapping_id, uint32_t width,
-                  uint32_t height, uint32_t pitch);
+                  uint32_t height, uint32_t pitch, uint32_t format);
 void kh_own_counts(struct kosm_host *h, uint32_t *live, uint64_t *made,
                    uint64_t *freed, uint64_t *answered);
 
