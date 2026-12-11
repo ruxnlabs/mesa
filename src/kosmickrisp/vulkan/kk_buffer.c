@@ -13,6 +13,9 @@
 #include "kk_physical_device.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#if KK_REMOTE && !defined(_WIN32)
+#include "kosmickrisp/bridge/remote/kosm_sparse.h"
+#endif
 
 #include "util/list.h"
 #include "util/u_memory.h"
@@ -23,6 +26,10 @@ kk_get_buffer_alignment(const struct kk_device *dev, uint64_t size,
                         VkBufferUsageFlags2KHR usage_flags,
                         VkBufferCreateFlags create_flags)
 {
+#if KK_REMOTE && !defined(_WIN32)
+   if (create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
+      return KOSM_SPARSE_PAGE;
+#endif
    uint64_t alignment;
    mtl_heap_buffer_size_and_align_with_length(dev->mtl_handle, &size,
                                               &alignment);
@@ -198,6 +205,23 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
    if (!buffer)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+#if KK_REMOTE && !defined(_WIN32)
+   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+      /* Metal tier 1 cannot make a texture view over this VA. */
+      if (!pdev->sparse_types ||
+          (buffer->vk.usage & (VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+                               VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT))) {
+         vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+         return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+      }
+      buffer->metal.handle = kosm_sparse_buffer(dev->mtl_handle, buffer->vk.size);
+      if (!buffer->metal.handle) {
+         vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+      buffer->vk.device_address = mtl_buffer_get_gpu_address(buffer->metal.handle);
+   }
+#endif
    *pBuffer = kk_buffer_to_handle(buffer);
 
    return VK_SUCCESS;
@@ -238,12 +262,16 @@ kk_GetDeviceBufferMemoryRequirements(
       /* Memory without pages too: Protocol 1.4 uses host-private buffers;
        * Protocol 1.3 gives them pages of their own (kk_buffer_take_pages). */
       .memoryTypeBits =
-         BITFIELD_MASK(pdev->mem_type_count) &
+         BITFIELD_MASK(pdev->mem_type_count) & ~pdev->sparse_types &
          ~((pdev->pageless_buffers ||
             mtl_device_has_private_buffers(dev->mtl_handle))
               ? 0
               : pdev->pageless_types),
    };
+
+   if (pdev->sparse_types &&
+       (pInfo->pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
+      pMemoryRequirements->memoryRequirements.memoryTypeBits = pdev->sparse_types;
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
       switch (sType) {
@@ -277,10 +305,7 @@ kk_GetPhysicalDeviceExternalBufferProperties(
     */
    assert(pExternalBufferInfo->handleType != 0);
 
-   /* All of the current flags are for sparse which we don't support yet.
-    * Even when we do support it, doing sparse on external memory sounds
-    * sketchy.  Also, just disallowing flags is the safe option.
-    */
+   /* Sparse binding uses context-private placement memory. */
    if (pExternalBufferInfo->flags)
       goto unsupported;
 

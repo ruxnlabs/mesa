@@ -196,6 +196,8 @@ struct kosm_buffer {
    /* Bound to private memory: where its bytes lie on the Mac, made at the
     * first need of an address (kosm_buffer_private). Not used with
     * KOSM_PRIVATE_HEAP. */
+   struct kosm_hobj sparse; /* the sparse VA itself */
+   uint64_t sparse_gpu;
    struct kosm_pchunk *priv;
    uint64_t priv_offset, priv_size;
 };
@@ -463,6 +465,9 @@ struct kosm_device {
     * these buffers under mem_lock could stop both threads for good. */
    pthread_mutex_t priv_lock;
    struct util_dynarray pchunks; /* struct kosm_pchunk *, the shared ones */
+   struct kosm_heap *sparse_heap;
+   struct util_vma_heap sparse_pages; /* a nonzero token is byte offset + one page */
+   uint64_t sparse_used;
    uint8_t private_mode; /* KOSM_PRIVATE_*: where a buffer bound to private
                             memory has its bytes (kosm_resource.c) */
 
