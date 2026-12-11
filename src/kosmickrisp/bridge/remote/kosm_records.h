@@ -662,6 +662,34 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_create_as) == 12, "create as");
 KOSM_STATIC_ASSERT(sizeof(struct kosm_s_build_as) == 24, "build as");
 KOSM_STATIC_ASSERT(sizeof(struct kosm_s_bind_as) == 12, "bind as");
 
+/* ray_query_abi 1. Keep the original fixed-shape records for T2 clients.
+ * PREPARED inputs are dense GPU arrays: float3 triangles, Metal indirect
+ * instances, or pairs of float3 bounds. The helper checks both ranges. */
+#define KOSM_AS_TRIANGLES 0u
+#define KOSM_AS_INSTANCES 1u
+#define KOSM_AS_BOXES 2u
+#define KOSM_AS_MAX_COUNT 65535u
+#define KOSM_AS_PREPARED 4u
+struct kosm_query_geometry_sizes {
+   uint32_t hdr, slot, serial, count;
+};
+struct kosm_create_as_storage {
+   uint32_t hdr, id, serial, bytes;
+};
+struct kosm_s_build_geometry {
+   uint32_t hdr, id, count, opaque;
+   struct kosm_u64 input, scratch;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_query_geometry_sizes) == 16, "query geometry sizes");
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_as_storage) == 16, "AS storage");
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_build_geometry) == 32, "build geometry");
+
+static inline uint32_t
+kosm_as_stride(uint32_t shape)
+{
+   return shape == KOSM_AS_INSTANCES ? 72 : shape == KOSM_AS_BOXES ? 24 : 36;
+}
+
 /* KOSM_OP_CREATE_COUNTER_HEAP (0x0b), arg = 0 (MTL4CounterHeapTypeTimestamp) */
 struct kosm_create_counter_heap {
    uint32_t hdr;

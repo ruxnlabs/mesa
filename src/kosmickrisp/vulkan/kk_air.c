@@ -395,6 +395,8 @@ kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
    struct air_shader_info *info = calloc(1, sizeof(*info));
    struct air_options options = {.function = "main_entrypoint",
                                  .max_mesh_workgroups = max_mesh_workgroups};
+   const char *rq = getenv("KK_KOSM_RAY_QUERY");
+   options.ray_query = rq && !strcmp(rq, "1");
    char *error = NULL;
    void *bitcode = NULL;
    size_t bitcode_size = 0;

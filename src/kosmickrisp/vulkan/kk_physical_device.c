@@ -6,6 +6,9 @@
  */
 
 #include "kk_physical_device.h"
+#if KK_RAY_QUERY
+#include "kk_acceleration.h"
+#endif
 
 #if KK_AIR
 #include "kk_air.h"
@@ -74,6 +77,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
                          const struct kk_physical_device *pdev,
                          struct vk_device_extension_table *ext)
 {
+#if KK_RAY_QUERY
+   const bool ray_query = kk_has_ray_query(pdev->mtl_dev_handle);
+#endif
    *ext = (struct vk_device_extension_table){
       /* Vulkan 1.1 */
       .KHR_16bit_storage = true,
@@ -200,6 +206,10 @@ kk_get_device_extensions(const struct kk_instance *instance,
       /* Optional extensions */
       .KHR_calibrated_timestamps = true,
       .KHR_deferred_host_operations = true,
+#if KK_RAY_QUERY
+      .KHR_acceleration_structure = ray_query,
+      .KHR_ray_query = ray_query,
+#endif
       .KHR_maintenance7 = true,
       .KHR_maintenance8 = true,
       .KHR_maintenance9 = true,
@@ -295,6 +305,8 @@ kk_get_device_features(
       .taskShader = supported_extensions->EXT_mesh_shader && info->gpu_apple_family >= 9,
       .meshShader = supported_extensions->EXT_mesh_shader,
       /* Vulkan 1.0 */
+      .accelerationStructure = supported_extensions->KHR_acceleration_structure,
+      .rayQuery = supported_extensions->KHR_ray_query,
       .alphaToOne = true,
       .depthBiasClamp = true,
       .depthBounds = KK_PVG_DEPTH_BOUNDS &&
@@ -760,6 +772,12 @@ kk_get_device_properties(
        * bridge/pvg/mtl_command_queue.c. */
       .timestampComputeAndGraphics = true,
       .timestampPeriod = timestamp_period,
+      .minAccelerationStructureScratchOffsetAlignment = 256,
+      .maxGeometryCount = 1,
+      .maxPrimitiveCount = 65535,
+      .maxInstanceCount = 65535,
+      .maxPerStageDescriptorAccelerationStructures = 16,
+      .maxDescriptorSetAccelerationStructures = 16,
       .maxClipDistances = 8,
       .maxCullDistances = 8,
       .maxCombinedClipAndCullDistances = 8,
@@ -1109,6 +1127,9 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
       pdev->info.gpu_apple_family,
       pdev->settings.disabled_workarounds,
       KK_DEBUG(FORCE_ROBUSTNESS) ? 1 : 0,
+#if KK_RAY_QUERY
+      pdev->vk.supported_extensions.KHR_ray_query,
+#endif
    };
    _mesa_blake3_update(&blake3_ctx, compiler_flags, sizeof(compiler_flags));
 

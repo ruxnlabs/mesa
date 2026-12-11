@@ -449,6 +449,9 @@ kk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
    optimal2 =
       kk_get_image_format_features(pdevice, format, VK_IMAGE_TILING_OPTIMAL, 0);
    buffer2 = kk_get_buffer_format_features(pdevice, format);
+   if (pdevice->vk.supported_extensions.KHR_acceleration_structure &&
+       format == VK_FORMAT_R32G32B32_SFLOAT)
+      buffer2 |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
 
    pFormatProperties->formatProperties = (VkFormatProperties){
       .linearTilingFeatures = vk_format_features2_to_features(linear2),

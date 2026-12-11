@@ -207,6 +207,7 @@ struct air_ctx {
    struct air_type *i1, *i8, *i16, *i32, *i64, *f16, *f32;
 
    struct air_value **defs;
+   struct air_value **queries;
 
    /* The function's arguments, in order. */
    unsigned mesh_arg, payload_arg, mesh_grid_arg;
@@ -816,7 +817,7 @@ static struct air_value *
 air_call(struct air_ctx *ctx, const char *name, struct air_type *returns,
          struct air_value **args, unsigned count)
 {
-   struct air_type *types[16];
+   struct air_type *types[18];
    assert(count <= ARRAY_SIZE(types));
    for (unsigned i = 0; i < count; i++)
       types[i] = args[i]->type;
@@ -2652,6 +2653,110 @@ sampler_from_table(struct air_ctx *ctx, nir_src index)
    return air_build_load(&ctx->b, sampler_type(ctx), place, 8);
 }
 
+static struct air_type *
+scene_type(struct air_ctx *ctx)
+{
+   return air_type_typed_pointer(ctx->m,
+      air_type_opaque_struct(ctx->m, "struct._instance_acceleration_structure_t"),
+      AIR_AS_DEVICE);
+}
+
+static struct air_value *
+query_call(struct air_ctx *ctx, const char *op, struct air_type *type,
+           struct air_value **args, unsigned count)
+{
+   char name[128];
+   snprintf(name, sizeof(name), "air.%s_intersection_query.instancing.triangle_data", op);
+   return air_call(ctx, name, type, args, count);
+}
+
+static struct air_value *
+query_flags(struct air_ctx *ctx, struct air_value *flags, unsigned shift,
+            unsigned mask)
+{
+   return build_binop(ctx, AIR_OP_AND,
+                      build_binop(ctx, AIR_OP_LSHR, flags, const_i32(ctx, shift)),
+                      const_i32(ctx, mask));
+}
+
+static void
+emit_query(struct air_ctx *ctx, nir_intrinsic_instr *intr)
+{
+   if (!nir_src_is_const(intr->src[0]) ||
+       nir_src_as_uint(intr->src[0]) >= ctx->info->num_ray_queries) {
+      fail(ctx, "a ray query with no traversal object");
+      return;
+   }
+   struct air_value *q = ctx->queries[nir_src_as_uint(intr->src[0])];
+   struct air_type *nothing = air_type_void(ctx->m);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_rq_initialize: {
+      struct air_value *flags = to_int(ctx, get_src(ctx, intr->src[2]));
+      struct air_value *scene = air_build_cast(&ctx->b, AIR_OP_INTTOPTR,
+         get_src(ctx, intr->src[1]), scene_type(ctx));
+      struct air_value *args[] = {
+         q, to_float(ctx, get_src(ctx, intr->src[4])),
+         to_float(ctx, get_src(ctx, intr->src[6])),
+         to_float(ctx, get_src(ctx, intr->src[5])),
+         to_float(ctx, get_src(ctx, intr->src[7])), scene,
+         build_binop(ctx, AIR_OP_AND, to_int(ctx, get_src(ctx, intr->src[3])), const_i32(ctx, 255)),
+         const_i32(ctx, 0),
+         build_binop(ctx, AIR_OP_OR, query_flags(ctx, flags, 5, 1),
+                     build_binop(ctx, AIR_OP_SHL, query_flags(ctx, flags, 4, 1), const_i32(ctx, 1))),
+         query_flags(ctx, flags, 8, 3), query_flags(ctx, flags, 6, 3),
+         query_flags(ctx, flags, 0, 3), const_i32(ctx, 3),
+         const_i32(ctx, -1), const_i32(ctx, -1), const_i32(ctx, 0),
+         air_const_int(ctx->i1, 0),
+         air_build_icmp(&ctx->b, AIR_ICMP_NE, query_flags(ctx, flags, 2, 1), const_i32(ctx, 0)),
+      };
+      query_call(ctx, "reset", nothing, args, ARRAY_SIZE(args));
+      return;
+   }
+   case nir_intrinsic_rq_proceed:
+      ctx->defs[intr->def.index] = query_call(ctx, "next", ctx->i1, &q, 1);
+      return;
+   case nir_intrinsic_rq_terminate:
+      query_call(ctx, "abort", nothing, &q, 1);
+      return;
+   case nir_intrinsic_rq_confirm_intersection:
+      query_call(ctx, "commit_triangle_intersection", nothing, &q, 1);
+      return;
+   case nir_intrinsic_rq_generate_intersection: {
+      struct air_value *args[] = {q, to_float(ctx, get_src(ctx, intr->src[1]))};
+      query_call(ctx, "commit_bounding_box_intersection", nothing, args, 2);
+      return;
+   }
+   case nir_intrinsic_rq_load: {
+      bool committed = nir_intrinsic_committed(intr);
+      nir_ray_query_value value = nir_intrinsic_ray_query_value(intr);
+      struct air_type *type = ctx->i32;
+      const char *field;
+      switch (value) {
+      case nir_ray_query_value_intersection_type: field = "intersection_type"; break;
+      case nir_ray_query_value_intersection_t:
+         field = committed ? "distance" : "triangle_distance";
+         type = ctx->f32;
+         break;
+      case nir_ray_query_value_intersection_primitive_index: field = "primitive_id"; break;
+      case nir_ray_query_value_intersection_instance_id: field = "instance_id"; break;
+      case nir_ray_query_value_intersection_instance_custom_index: field = "user_instance_id"; break;
+      case nir_ray_query_value_intersection_geometry_index: field = "geometry_id"; break;
+      default:
+         fail(ctx, "ray query value %u", value);
+         return;
+      }
+      char op[80];
+      snprintf(op, sizeof(op), "get_%s_%s", committed ? "committed" : "candidate", field);
+      struct air_value *result = query_call(ctx, op, type, &q, 1);
+      if (!committed && value == nir_ray_query_value_intersection_type)
+         result = build_binop(ctx, AIR_OP_SUB, result, const_i32(ctx, 1));
+      ctx->defs[intr->def.index] = result;
+      return;
+   }
+   default: UNREACHABLE("ray query opcode");
+   }
+}
+
 static void emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr);
 
 static void
@@ -2709,6 +2814,11 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    struct air_value **def =
       nir_intrinsic_infos[intr->intrinsic].has_dest ? &ctx->defs[intr->def.index]
                                                     : NULL;
+
+   if (nir_intrinsic_is_ray_query(intr->intrinsic)) {
+      emit_query(ctx, intr);
+      return;
+   }
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_input:
@@ -4316,6 +4426,16 @@ add_bindings(struct air_ctx *ctx)
 
       switch (binding->kind) {
       case AIR_BINDING_BUFFER: {
+         if (binding->acceleration_structure) {
+            md_add_string(ctx, &md, "air.instance_acceleration_structure");
+            md_add_string(ctx, &md, "air.location_index");
+            md_add_i32(ctx, &md, binding->slot);
+            md_add_i32(ctx, &md, 1);
+            md_add_string(ctx, &md, "air.read");
+            md_add_type_and_name(ctx, &md, type_name, binding->name);
+            type = scene_type(ctx);
+            break;
+         }
          unsigned address_space =
             binding->written ? AIR_AS_DEVICE : AIR_AS_CONSTANT;
          const struct glsl_type *block = block_type(ctx->nir, binding);
@@ -4688,6 +4808,8 @@ emit_block(struct air_ctx *ctx, nir_block *block)
 static void
 emit_return(struct air_ctx *ctx)
 {
+   for (unsigned i = 0; i < ctx->info->num_ray_queries; i++)
+      query_call(ctx, "deallocate", air_type_void(ctx->m), &ctx->queries[i], 1);
    if (!ctx->num_results) {
       air_build_ret(&ctx->b, NULL);
       return;
@@ -4903,6 +5025,18 @@ nir_to_air(nir_shader *nir, const struct air_options *options,
       if (block->successors[0] == impl->end_block)
          ctx.return_block = block;
    }
+   if (info->num_ray_queries) {
+      ctx.queries = calloc(info->num_ray_queries, sizeof(*ctx.queries));
+      if (!ctx.queries)
+         fail(&ctx, "out of memory for ray queries");
+      else {
+         air_position_at_end(&ctx.b, ctx.block_start[nir_start_block(impl)->index]);
+         struct air_type *type = air_type_typed_pointer(ctx.m,
+            air_type_opaque_struct(ctx.m, "struct._intersection_query_t"), 0);
+         for (unsigned i = 0; i < info->num_ray_queries; i++)
+            ctx.queries[i] = query_call(&ctx, "allocate", type, NULL, 0);
+      }
+   }
    ctx.phis = calloc(phi_count + 1, sizeof(ctx.phis[0]));
 
    if (!ctx.error) {
@@ -4920,6 +5054,7 @@ nir_to_air(nir_shader *nir, const struct air_options *options,
    if (!ctx.error)
       write_module(ctx.m, bitcode, size, &ctx.error);
 
+   free(ctx.queries);
    free(ctx.phis);
    free(ctx.block_start);
    free(ctx.block_end);

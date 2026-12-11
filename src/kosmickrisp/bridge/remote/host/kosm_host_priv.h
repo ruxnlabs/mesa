@@ -54,6 +54,7 @@ struct kh_as {
    uint32_t refs;
    uint32_t scratch_bytes;
    bool built;
+   bool variable_geometry;
    struct kh_obj *child;
    void *instances;
 };
@@ -428,7 +429,10 @@ void kh_x_dispatch_groups(void *encoder, uint32_t gx, uint32_t gy, uint32_t gz,
                           uint32_t lx, uint32_t ly, uint32_t lz);
 void kh_x_fill_mode(void *encoder, uint32_t mode);
 
-uint64_t kh_x_as_sizes(void *device, bool top);
+uint64_t kh_x_geometry_sizes(void *device, uint32_t shape, uint32_t count);
+uint64_t kh_x_as_id(void *as);
+void kh_x_build_geometry(void *encoder, void *as, uint32_t shape, uint32_t count,
+                         bool opaque, uint64_t input, uint64_t scratch, uint32_t scratch_bytes);
 void *kh_x_new_as(void *device, uint32_t bytes);
 void *kh_x_as_instance(void *device, void *child);
 void kh_x_build_as(void *encoder, struct kh_obj *obj, uint64_t vertices,

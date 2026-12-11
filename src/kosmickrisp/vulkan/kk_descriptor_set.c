@@ -7,6 +7,9 @@
 
 #include "kk_descriptor_set.h"
 
+#if KK_RAY_QUERY
+#include "kk_acceleration.h"
+#endif
 #include "kk_bo.h"
 #include "kk_buffer.h"
 #include "kk_buffer_view.h"
@@ -59,6 +62,19 @@ write_desc(struct kk_descriptor_set *set, uint32_t binding, uint32_t elem,
    assert(desc_size <= dst_size);
    memcpy(dst, desc_data, desc_size);
 }
+
+#if KK_RAY_QUERY
+static void
+write_accels(struct kk_descriptor_set *set, const VkWriteDescriptorSet *write)
+{
+   const VkWriteDescriptorSetAccelerationStructureKHR *as =
+      vk_find_struct_const(write->pNext, WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
+   for (uint32_t j = 0; j < write->descriptorCount; j++) {
+      uint64_t id = kk_as_resource_id(as->pAccelerationStructures[j]);
+      write_desc(set, write->dstBinding, write->dstArrayElement + j, &id, sizeof(id));
+   }
+}
+#endif
 
 #if KK_PVG
 #define PVG_SLOT_WRITABLE 0x80000000u
@@ -711,6 +727,11 @@ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          }
          break;
 
+#if KK_RAY_QUERY
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+         write_accels(set, write);
+         break;
+#endif
       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
             write_storage_image_view_desc(set, NULL, write->pImageInfo + j,
@@ -874,6 +895,11 @@ kk_push_descriptor_set_update(struct kk_push_descriptor_set *push_set,
          }
          break;
 
+#if KK_RAY_QUERY
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+         write_accels(&set, write);
+         break;
+#endif
       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
             write_storage_image_view_desc(&set, push_set, write->pImageInfo + j,
@@ -1275,6 +1301,16 @@ kk_descriptor_set_write_template(
       const struct vk_descriptor_template_entry *entry = &template->entries[i];
 
       switch (entry->type) {
+#if KK_RAY_QUERY
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+         for (uint32_t j = 0; j < entry->array_count; j++) {
+            VkAccelerationStructureKHR handle;
+            memcpy(&handle, data + entry->offset + j * entry->stride, sizeof(handle));
+            uint64_t id = kk_as_resource_id(handle);
+            write_desc(set, entry->binding, entry->array_element + j, &id, sizeof(id));
+         }
+         break;
+#endif
       case VK_DESCRIPTOR_TYPE_SAMPLER:
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
