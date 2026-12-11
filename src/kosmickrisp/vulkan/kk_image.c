@@ -247,8 +247,14 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
       features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
    }
 
-   /* We disable A8 format due to lower blend pass issues */
-   if (va_format->color && tiling != VK_IMAGE_TILING_LINEAR &&
+   /* We disable A8 format due to lower blend pass issues.
+    *
+    * On Kosmodrom a linear image is a 2D texture the helper makes over guest
+    * memory (or a surface, when it goes out as a dma-buf), and Metal renders
+    * into a linear 2D texture. Zink makes a GBM buffer of GBM_BO_USE_LINEAR a
+    * linear image with colour attachment usage and got none (EINVAL). */
+   if (va_format->color &&
+       (tiling != VK_IMAGE_TILING_LINEAR || KK_REMOTE) &&
        vk_format != VK_FORMAT_A8_UNORM) {
       features |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
       features |= VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
@@ -517,10 +523,22 @@ kk_GetPhysicalDeviceImageFormatProperties2(
     * used as an input attachment, and Metal disallows arrays for linear
     * textures.
     */
+#if KK_REMOTE
+   /* On Kosmodrom a linear 2D image may be a colour attachment, and an input
+    * attachment too: one layer, which the helper makes a 2D texture of and
+    * reads through 2D-array views (kosm_resource.c). */
+   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
+       ((all_usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+        ((all_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) &&
+         pImageFormatInfo->type != VK_IMAGE_TYPE_2D)))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+#else
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
        (all_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+#endif
 
    if (ycbcr_info && pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
