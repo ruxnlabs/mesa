@@ -50,6 +50,8 @@ kk_tess_info_merge(struct kk_tess_info a, struct kk_tess_info b)
 struct kk_shader_info {
    mesa_shader_stage stage;
    bool uses_per_draw_data;
+   uint32_t mesh_local_size[3]; /* Mesh or task workgroup. */
+   uint32_t payload_bytes;
 
    /* Required for fragment shader cull distance discards. */
    uint8_t num_cull_distances;

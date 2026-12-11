@@ -131,8 +131,10 @@ void mtl_render_set_argument_table(mtl_render_encoder *encoder,
                                    mtl_argument_table *table,
                                    enum mtl_render_stages stages);
 
-void kosm_draw_mesh(mtl_render_encoder *encoder, uint32_t x, uint32_t y,
-                    uint32_t z);
+void kosm_draw_mesh(mtl_render_encoder *encoder, const uint32_t grid[3],
+                    const uint32_t object_tg[3], const uint32_t mesh_tg[3]);
+void kosm_draw_mesh_indirect(mtl_render_encoder *encoder, uint64_t address,
+                             const uint32_t object_tg[3], const uint32_t mesh_tg[3]);
 void mtl_draw_primitives(mtl_render_encoder *encoder,
                          enum mtl_primitive_type primitve_type,
                          uint32_t vertexStart, uint32_t vertexCount,
