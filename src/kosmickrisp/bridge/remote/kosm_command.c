@@ -6,6 +6,7 @@
  * encoders, argument tables, queues and commits, events (PROTOCOL.md 2, 5).
  */
 #include "kosm_guest.h"
+#include "kosm_sparse.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -1579,6 +1580,37 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          cbs[i]->last_commit_pos = pos;
       }
    }
+}
+
+bool
+kosm_sparse_bind(mtl_command_queue *queue, mtl_buffer *buffer,
+                 uint32_t first_page, uint32_t page_count, uint32_t heap_page)
+{
+   struct kosm_queue *q = queue;
+   struct kosm_device *dev = q->dev;
+   struct kosm_buffer *b = buffer;
+   if (!kosm_device_ok(dev))
+      return false;
+
+   struct {
+      struct kosm_commit commit;
+      struct kosm_sparse_buffer_range range;
+   } rec = {
+      .commit.hdr = KOSM_HDR(KOSM_OP_COMMIT, KOSM_WORDS(rec),
+                             q->index | (KOSM_COMMIT_SPARSE_BUFFER << 8)),
+      .range = { .buffer = b->sparse.id, .first_page = first_page,
+                 .page_count = page_count, .heap_page = heap_page },
+   };
+
+   pthread_mutex_lock(&dev->ring_lock);
+   rec.commit.commit_no = kosm_u64_make(++q->commit_no);
+   memcpy(kosm_ring_reserve(dev, sizeof(rec)), &rec, sizeof(rec));
+   kosm_ring_commit(dev, true);
+   pthread_mutex_lock(&dev->queue_lock);
+   dev->last_commit_no[q->index] = q->commit_no;
+   pthread_mutex_unlock(&dev->queue_lock);
+   pthread_mutex_unlock(&dev->ring_lock);
+   return kosm_device_ok(dev);
 }
 
 void

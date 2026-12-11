@@ -20,6 +20,9 @@
 #include "kk_wsi.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#if KK_REMOTE && !defined(_WIN32)
+#include "kosmickrisp/bridge/remote/kosm_sparse.h"
+#endif
 #include "kosmickrisp/bridge/ns_process_info.h"
 #include "kosmickrisp/compiler/nir_to_msl.h"
 
@@ -1564,6 +1567,20 @@ kk_get_drm_properties(struct kk_physical_device *pdev,
 }
 #endif
 
+#if KK_REMOTE && !defined(_WIN32)
+static uint64_t
+kk_sparse_budget(struct kk_physical_device *pdev)
+{
+   return KOSM_SPARSE_HEAP_BYTES;
+}
+
+static uint64_t
+kk_sparse_used(struct kk_physical_device *pdev)
+{
+   return kosm_sparse_used(pdev->mtl_dev_handle);
+}
+#endif
+
 VkResult
 kk_enumerate_physical_devices(struct vk_instance *_instance)
 {
@@ -1605,6 +1622,14 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
 
    struct vk_properties properties;
    kk_get_device_properties(pdev, instance, &supported_extensions, &properties);
+
+#if KK_REMOTE && !defined(_WIN32)
+   if (kosm_sparse_supported(pdev->mtl_dev_handle)) {
+      supported_features.sparseBinding = true;
+      supported_features.sparseResidencyBuffer = true;
+      properties.sparseAddressSpaceSize = pdev->info.max_buffer_size;
+   }
+#endif
 
    properties.drmHasRender = false;
 #if KK_PVG && !defined(_WIN32)
@@ -1663,6 +1688,22 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    }
 #endif
 
+#if KK_REMOTE && !defined(_WIN32)
+   if (supported_features.sparseBinding) {
+      uint32_t idx = pdev->mem_heap_count++;
+      pdev->mem_heaps[idx] = (struct kk_memory_heap){
+         .size = KOSM_SPARSE_HEAP_BYTES,
+         .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+         .budget = kk_sparse_budget,
+         .used = kk_sparse_used,
+      };
+      pdev->sparse_types = BITFIELD_BIT(pdev->mem_type_count);
+      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, .heapIndex = idx,
+      };
+   }
+#endif
+
    VkMemoryPropertyFlags sys_flags =
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
@@ -1682,7 +1723,8 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
 
    pdev->queue_families[pdev->queue_family_count++] = (struct kk_queue_family){
       .queue_flags =
-         VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+         VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT |
+         (pdev->sparse_types ? VK_QUEUE_SPARSE_BINDING_BIT : 0),
       .queue_count = 1,
    };
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));

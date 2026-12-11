@@ -13,6 +13,9 @@
 #include "kk_physical_device.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#if KK_REMOTE && !defined(_WIN32)
+#include "kosmickrisp/bridge/remote/kosm_sparse.h"
+#endif
 
 #include "vulkan/vulkan_metal.h"
 
@@ -87,7 +90,7 @@ kk_GetMemoryMetalHandlePropertiesEXT(
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
    pMemoryMetalHandleProperties->memoryTypeBits =
-      BITFIELD_MASK(pdev->mem_type_count) & ~pdev->pageless_types;
+      BITFIELD_MASK(pdev->mem_type_count) & ~(pdev->pageless_types | pdev->sparse_types);
 
    return VK_SUCCESS;
 }
@@ -110,7 +113,7 @@ kk_GetMemoryHostPointerPropertiesEXT(
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
    pMemoryHostPointerProperties->memoryTypeBits =
-      BITFIELD_MASK(pdev->mem_type_count) & ~pdev->pageless_types;
+      BITFIELD_MASK(pdev->mem_type_count) & ~(pdev->pageless_types | pdev->sparse_types);
 
    return VK_SUCCESS;
 }
@@ -286,6 +289,24 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+#if KK_REMOTE && !defined(_WIN32)
+   if (kk_device_physical(dev)->sparse_types &
+       BITFIELD_BIT(pAllocateInfo->memoryTypeIndex)) {
+      if (mem->vk.import_handle_type || mem->vk.export_handle_types ||
+          (metal_info && metal_info->handleType)) {
+         result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+         goto fail_alloc;
+      }
+      mem->sparse_token = kosm_sparse_alloc(dev->mtl_handle, mem->vk.size);
+      if (!mem->sparse_token) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         goto fail_alloc;
+      }
+      *pMem = kk_device_memory_to_handle(mem);
+      return VK_SUCCESS;
+   }
+#endif
+
    bool import_metal = metal_info && metal_info->handleType;
    bool import_host = host_info && host_info->handleType;
 
@@ -403,7 +424,12 @@ kk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    if (mem->map)
       kk_bo_unmap(dev, mem->bo, mem->map, false);
 
-   kk_destroy_bo(dev, mem->bo);
+#if KK_REMOTE && !defined(_WIN32)
+   if (mem->sparse_token)
+      kosm_sparse_free(dev->mtl_handle, mem->sparse_token, mem->vk.size);
+   else
+#endif
+      kk_destroy_bo(dev, mem->bo);
 
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }
@@ -423,8 +449,8 @@ kk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
 
 #if KK_PVG
    /* Memory without pages is of a type that is not host-visible. */
-   if (kk_device_physical(dev)->pageless_types &
-       BITFIELD_BIT(mem->vk.memory_type_index))
+   if (mem->sparse_token || (kk_device_physical(dev)->pageless_types &
+                             BITFIELD_BIT(mem->vk.memory_type_index)))
       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
                        "memory of a type that cannot be mapped");
 #endif
@@ -521,7 +547,7 @@ kk_GetDeviceMemoryCommitment(VkDevice device, VkDeviceMemory _mem,
 {
    VK_FROM_HANDLE(kk_device_memory, mem, _mem);
 
-   *pCommittedMemoryInBytes = mem->bo->size_B;
+   *pCommittedMemoryInBytes = mem->bo ? mem->bo->size_B : mem->vk.size;
 }
 
 #ifdef VK_USE_PLATFORM_METAL_EXT
@@ -537,7 +563,7 @@ kk_GetMemoryMetalHandleEXT(
    VK_FROM_HANDLE(kk_device_memory, mem, pGetMetalHandleInfo->memory);
 
    /* In some cases, such as host pointer imports, we don't have a MTLHeap */
-   if (!mem->bo->mtl_handle)
+   if (!mem->bo || !mem->bo->mtl_handle)
       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
    /* From the Vulkan spec of vkGetMemoryMetalHandleEXT:
@@ -567,7 +593,7 @@ kk_GetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo,
    }
 
    /* Memory taken in from a host pointer has no heap. */
-   if (!mem->bo->mtl_handle)
+   if (!mem->bo || !mem->bo->mtl_handle)
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
    int fd = mtl_heap_export_dma_buf(mem->bo->mtl_handle);
@@ -597,7 +623,7 @@ kk_GetMemoryFdPropertiesKHR(VkDevice device,
    /* The memory type with pages is host-visible device memory, as every
     * buffer object of the kernel driver is. */
    pMemoryFdProperties->memoryTypeBits =
-      BITFIELD_MASK(pdev->mem_type_count) & ~pdev->pageless_types;
+      BITFIELD_MASK(pdev->mem_type_count) & ~(pdev->pageless_types | pdev->sparse_types);
    return VK_SUCCESS;
 }
 #endif
@@ -608,7 +634,7 @@ kk_GetDeviceMemoryOpaqueCaptureAddress(
 {
    VK_FROM_HANDLE(kk_device_memory, mem, pInfo->memory);
 
-   return mem->bo->gpu;
+   return mem->bo ? mem->bo->gpu : 0;
 }
 
 void
