@@ -302,8 +302,8 @@ kosm_host_surface_texture(struct kosm_host_surface *surface, mtl_device *device,
       d.storageMode = MTLStorageModeShared;
       if (surface->buffer) {
          /* A surface of the helper's own: a linear texture over its pages.
-          * Texel (x, y) is at y x pitch + x x 4, as over an IOSurface, and a
-          * texture narrower than the surface keeps the surface's pitch. */
+          * Texel (x, y) is at y x pitch + x x tbpp, as over an IOSurface. A
+          * narrower texture keeps the surface's pitch. */
          @try {
             texture = [(__bridge id<MTLBuffer>)surface->buffer newTextureWithDescriptor:d
                                                                                    offset:0

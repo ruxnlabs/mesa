@@ -80,14 +80,15 @@ typedef void (*kosm_host_irq_fn)(void *user);
  * Called from the dylib's ring thread at K_REGION_NEW of kind SURFACE. */
 typedef void *(*kosm_host_retain_surface_fn)(void *user, uint32_t mapping_id);
 
-/* K_SHOW (protocol 1.7): the display shows the mapper's surface under this
- * mapping id from now on. The dylib has checked the record's own words (a
- * mapping id, a size within 16384, a pitch that holds the width, BGRA8); what
- * the mapper has under the id is the callee's to check, as it holds the
- * mapper. Called on the ring thread, in the kernel ring's order; must not
- * block for long. Every call is answered with kosm_host_shown(seq), at once
- * or later, from any thread; of several calls not yet answered the callee may
- * show the last only and answer its seq alone. */
+/* K_SHOW (protocol 1.7): the display shows the surface under this mapping
+ * id. For a mapper surface the dylib checks a nonzero id, size within
+ * 16384, BGRA8 and a pitch that holds the width. The callee checks the
+ * mapper's surface. For an owned surface the dylib checks the record
+ * against the stored layout and format, including linear RGBA16Float if
+ * the exporter opted in. Called on the ring thread, in the kernel ring's
+ * order; must not block for long. Every call is answered with
+ * kosm_host_shown(seq), at once or later, from any thread; of several
+ * outstanding calls the callee may show the last and answer its seq alone. */
 typedef void (*kosm_host_show_fn)(void *user, uint32_t mapping_id,
                                  uint32_t width, uint32_t height,
                                  uint32_t pitch, uint32_t format,
@@ -126,6 +127,11 @@ typedef void (*kosm_host_log_fn)(void *user, int level, const char *line);
 #define KOSM_HOST_LOG_INFO 2
 #define KOSM_HOST_LOG_DEBUG 3
 
+/* The exporter can show a linear scRGB frame directly from RGBA16Float
+ * (Metal format 115). With show and no mapper, opt in to advertising
+ * KOSM_FEATURE_SURFACE_FP16 for owned surfaces on capable devices. */
+#define KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16 (1ull << 0)
+
 struct kosm_host_config {
    uint32_t struct_size;        /* sizeof(struct kosm_host_config) */
    uint32_t abi;                /* KOSM_HOST_ABI */
@@ -161,6 +167,8 @@ struct kosm_host_config {
    kosm_host_display_fn display; /* NULL (or no show): the device page does not
                                    offer KOSM_FEATURE_DISPLAY_ALL. With it,
                                    show takes a surface of any size. */
+   uint64_t owned_scanout_flags; /* With show: KOSM_HOST_OWNED_SCANOUT_*.
+                                   Omitted or zero: BGRA8 only. */
 };
 
 /* struct_size of a caller that knows nothing after retain_surface. */
@@ -199,8 +207,8 @@ void kosm_host_modes(struct kosm_host *host, const uint64_t *modes,
 
 /* A texture over a surface of the helper's own keeping (protocol 1.9: the
  * mapping id of a show callback has KOSM_SURFACE_OWN, bit 31), to read the
- * surface's picture through: BGRA8, 2D, shader read, on the dylib's Metal
- * device (the system's default device). An id<MTLTexture> retained for the
+ * surface's picture through: the stored show format, 2D, shader read, on
+ * the system's default Metal device. An id<MTLTexture> retained for the
  * caller (+1), or NULL if no such surface of that width, height and pitch is
  * kept. Any thread, between kosm_host_start() and kosm_host_stop(). The
  * texture holds the surface's pages: the guest's free of the surface is
