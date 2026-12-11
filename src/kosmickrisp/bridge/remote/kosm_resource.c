@@ -857,6 +857,14 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
                                        uint64_t offset)
 {
    struct kosm_buffer *b = buffer;
+   /* A 2D array of one layer is made a 2D texture, as for an optimal image
+    * with pages below: KosmicKrisp makes a 2D image that may be an input
+    * attachment a 2D array (kk_image_layout.c), and a linear image may be one
+    * (kk_GetPhysicalDeviceImageFormatProperties2). */
+   struct kk_image_layout one = *layout;
+   if (one.type == MTL_TEXTURE_TYPE_2D_ARRAY && one.layers == 1)
+      one.type = MTL_TEXTURE_TYPE_2D;
+   layout = &one;
    /* The helper refuses a linear texture over guest memory that is neither
     * 2D nor a texel buffer (Metal asserts on it, PROTOCOL.md 6); the bind
     * fails here instead. */
