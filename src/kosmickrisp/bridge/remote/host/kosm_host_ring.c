@@ -719,23 +719,20 @@ show(struct kosm_host *h, const struct kosm_k_show *rec)
       return;
    }
    h->show_seq = seq;
-   if (!h->cfg.show || !mapping_id || !width || !height || width > 16384 ||
-       height > 16384 || pitch / 4 < width || pitch > 4 * 16384 + 64 ||
-       format != KH_SHOW_FORMAT) {
+   /* Owned surfaces already passed NEW's format-specific size and alignment
+    * checks. Require the exact stored description. Mapper surfaces keep the
+    * original BGRA8 record checks; the callee checks the mapper's layout. */
+   bool fits;
+   if (mapping_id & KOSM_SURFACE_OWN)
+      fits = kh_own_shows(h, mapping_id, width, height, pitch, format);
+   else
+      fits = mapping_id && width && height && width <= 16384 && height <= 16384 &&
+             pitch / 4 >= width && pitch <= 4 * 16384 + 64 && format == KH_SHOW_BGRA8;
+   if (!h->cfg.show || !fits) {
       if (h->show_complaints++ < 8)
          kh_log(h, KOSM_HOST_LOG_WARN,
                 "K_SHOW %llu: surface %u, %ux%u pitch %u format %u is not shown",
                 (unsigned long long)seq, mapping_id, width, height, pitch, format);
-      kosm_host_shown(h, seq, 0);
-      return;
-   }
-   /* A surface of the helper's own is checked here, where it is kept. */
-   if ((mapping_id & KOSM_SURFACE_OWN) &&
-       !kh_own_shows(h, mapping_id, width, height, pitch)) {
-      if (h->show_complaints++ < 8)
-         kh_log(h, KOSM_HOST_LOG_WARN,
-                "K_SHOW %llu: no surface %#x of %ux%u pitch %u is kept here",
-                (unsigned long long)seq, mapping_id, width, height, pitch);
       kosm_host_shown(h, seq, 0);
       return;
    }
@@ -1143,6 +1140,9 @@ kosm_host_start(const struct kosm_host_config *config)
       return NULL;
    memcpy(&h->cfg, config,
           config->struct_size < sizeof(h->cfg) ? config->struct_size : sizeof(h->cfg));
+   if (config->struct_size < offsetof(struct kosm_host_config, owned_scanout_flags) +
+                             sizeof(h->cfg.owned_scanout_flags))
+      h->cfg.owned_scanout_flags = 0;
    h->dp = config->device_page;
    h->kb = config->kernel_block;
    pthread_mutex_init(&h->irq_lock, NULL);
@@ -1204,8 +1204,15 @@ kosm_host_start(const struct kosm_host_config *config)
       dp->caps.features |= KOSM_FEATURE_DISPLAY_ALL;
    /* Surfaces of the helper's own keeping, where the kernel's block has the
     * line their frees are answered in. */
-   if (kh_own_init(h, config->kernel_block_size))
+   if (kh_own_init(h, config->kernel_block_size)) {
       dp->caps.features |= KOSM_FEATURE_SURFACES;
+      if (h->cfg.show && !h->cfg.retain_surface &&
+          (h->cfg.owned_scanout_flags & KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16)) {
+         h->own_fp16_align = kh_x_owned_fp16_align(h->device, dp->caps.linear_align_log2[KH_SHOW_FP16]);
+         if (h->own_fp16_align)
+            dp->caps.features |= KOSM_FEATURE_SURFACE_FP16;
+      }
+   }
    kh_x_clock(h->device, dp, config->counter_offset);
    dp->allocated_bytes = h->mem_last = kh_x_allocated(h->device);
    dp->helper_epoch = config->helper_epoch;

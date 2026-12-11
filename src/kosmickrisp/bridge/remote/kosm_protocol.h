@@ -67,7 +67,7 @@
 /* "KKR1" in ASCII, from the protocol's working name; the wire keeps it. */
 #define KOSM_MAGIC         0x31524b4bu
 #define KOSM_VERSION_MAJOR 1u
-#define KOSM_VERSION_MINOR 10u
+#define KOSM_VERSION_MINOR 11u
 #define KOSM_VERSION       ((KOSM_VERSION_MAJOR << 16) | KOSM_VERSION_MINOR)
 
 #define KOSM_HOST_PAGE     16384u /* regions and blocks are aligned to it */
@@ -335,6 +335,9 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 #define KOSM_FEATURE_MESH              (1u << 14)
 /* MTL4CounterHeap GPU timestamps and resolveCounterHeap (1.10 addition) */
 #define KOSM_FEATURE_TIMESTAMPS        (1u << 15)
+/* 1.11: owned SURFACE_NEW, REGION_NEW and SHOW accept linear RGBA16Float
+ * (Metal 115, eight bytes per pixel, scRGB). Mapper SHOW remains BGRA8. */
+#define KOSM_FEATURE_SURFACE_FP16      (1u << 16)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
@@ -723,7 +726,8 @@ struct kosm_k_show {
    uint32_t width;            /* pixels, as the surface was mapped */
    uint32_t height;
    uint32_t pitch;            /* bytes a row */
-   uint32_t format;           /* MTLPixelFormat: BGRA8Unorm (80) */
+   uint32_t format;           /* BGRA8Unorm (80), or owned RGBA16Float (115)
+                                 with KOSM_FEATURE_SURFACE_FP16 */
    struct kosm_u64 seq;
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_k_show) == 32, "k show");
@@ -790,7 +794,7 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_k_unshow) == 8, "k unshow");
 #define KOSM_SURFACES_MOST 16384u
 
 /* KOSM_OP_K_SURFACE_NEW, arg = 0 (1.9): a surface the helper keeps itself,
- * with no device's mapper: width by height pixels of four bytes, pitch bytes
+ * with no device's mapper: width by height pixels of the given format, pitch bytes
  * a row, in size bytes of guest RAM in pieces. The table is as a
  * KOSM_REGION_PAGES region's: `pieces` entries of kosm_region_piece at guest
  * physical address `table`, contiguous memory only the kernel writes and
@@ -806,9 +810,10 @@ struct kosm_k_surface_new {
    uint32_t surface;          /* 1..KOSM_SURFACES_MOST - 1, without the bit */
    uint32_t width;            /* pixels, 1..16384 */
    uint32_t height;
-   uint32_t pitch;            /* bytes a row: at least 4 * width, a multiple
+   uint32_t pitch;            /* bytes a row: at least bytes/pixel * width, a multiple
                                  of the format's linear alignment */
-   uint32_t format;           /* MTLPixelFormat: BGRA8Unorm (80) */
+   uint32_t format;           /* BGRA8Unorm (80), or owned RGBA16Float (115)
+                                 with KOSM_FEATURE_SURFACE_FP16 */
    uint32_t size;             /* bytes, a multiple of KOSM_HOST_PAGE, at least
                                  pitch * height */
    uint32_t pieces;           /* entries in the table, 1..KOSM_REGION_PIECES_MOST */
