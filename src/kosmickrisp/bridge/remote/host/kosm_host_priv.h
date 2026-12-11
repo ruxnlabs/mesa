@@ -45,6 +45,17 @@ enum kh_kind {
    KH_HEAP,
    KH_BUFFER,
    KH_COUNTER_HEAP,
+   KH_ACCELERATION_STRUCTURE,
+};
+
+/* Only AS objects allocate this state. A TLAS holds its child resident
+ * after the child ID is destroyed. Only queue zero reads/writes built. */
+struct kh_as {
+   uint32_t refs;
+   uint32_t scratch_bytes;
+   bool built;
+   struct kh_obj *child;
+   void *instances;
 };
 
 /* One object; immutable once published in the table (atomic pointer), freed
@@ -76,6 +87,7 @@ struct kh_obj {
    /* shared events */
    uint32_t slot;
    void *listener_ctx;
+   struct kh_as *as;
    /* textures over a SURFACE region hold it */
    struct kh_region *surface_region;
    struct kh_ctx *ctx;
@@ -415,6 +427,13 @@ void kh_x_blend_color(void *encoder, float r, float g, float b, float a);
 void kh_x_dispatch_groups(void *encoder, uint32_t gx, uint32_t gy, uint32_t gz,
                           uint32_t lx, uint32_t ly, uint32_t lz);
 void kh_x_fill_mode(void *encoder, uint32_t mode);
+
+uint64_t kh_x_as_sizes(void *device, bool top);
+void *kh_x_new_as(void *device, uint32_t bytes);
+void *kh_x_as_instance(void *device, void *child);
+void kh_x_build_as(void *encoder, struct kh_obj *obj, uint64_t vertices,
+                   uint64_t scratch);
+void kh_x_bind_as(void *table, void *scene, uint32_t binding);
 
 /* Protocol 1.10 Metal helpers */
 void *kh_x_new_counter_heap(void *device, uint32_t count);
