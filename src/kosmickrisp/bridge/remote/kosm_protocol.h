@@ -288,6 +288,12 @@ enum kosm_op {
    KOSM_OP_S_DRAW_MESH_INDIRECT = 0x8a,
    KOSM_OP_S_CB_TIMESTAMP = 0x8b,
 
+   /* Experimental, negotiated independently of the minor version. */
+   KOSM_OP_QUERY_AS_SIZES = 0x0c,
+   KOSM_OP_CREATE_AS = 0x0d,
+   KOSM_OP_S_BUILD_AS = 0x7a,
+   KOSM_OP_S_BIND_AS = 0x7b,
+
    KOSM_OP_EXTENDED = 0xff,
 };
 
@@ -335,6 +341,8 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 #define KOSM_FEATURE_MESH              (1u << 14)
 /* MTL4CounterHeap GPU timestamps and resolveCounterHeap (1.10 addition) */
 #define KOSM_FEATURE_TIMESTAMPS        (1u << 15)
+/* Bits 16/17 are Windows FP16/HDR10. Bit 18 is tentative. */
+#define KOSM_FEATURE_RAY_QUERY         (1u << 18)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */

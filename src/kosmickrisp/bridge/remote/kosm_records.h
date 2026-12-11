@@ -638,6 +638,30 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_s_blend_color) == 20, "s blend color");
  * and hardware GPU timestamps.
  * ------------------------------------------------------------------------ */
 
+/* Fixed-shape AS experiment. QUERY arg 0: one float3 triangle, 1: one
+ * identity instance. Value slot: low 32 bits AS bytes, high 32 scratch bytes.
+ * CREATE selects the same shapes via child == 0 (triangle) or a BLAS ID. */
+struct kosm_query_as_sizes {
+   uint32_t hdr, slot, serial;
+};
+struct kosm_create_as {
+   uint32_t hdr, id, child;
+};
+/* Queue 0. BLAS: vertices ref covers 36 bytes. TLAS: vertices must be null.
+ * Scratch is a 256-byte aligned ref of the size reported for this shape. */
+struct kosm_s_build_as {
+   uint32_t hdr, id;
+   struct kosm_ref vertices, scratch;
+};
+/* arg = buffer binding; scene must be a built TLAS. */
+struct kosm_s_bind_as {
+   uint32_t hdr, table, scene;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_query_as_sizes) == 12, "query as sizes");
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_as) == 12, "create as");
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_build_as) == 24, "build as");
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_bind_as) == 12, "bind as");
+
 /* KOSM_OP_CREATE_COUNTER_HEAP (0x0b), arg = 0 (MTL4CounterHeapTypeTimestamp) */
 struct kosm_create_counter_heap {
    uint32_t hdr;
