@@ -97,6 +97,14 @@ struct recent_render {
    struct kosm_host_pipeline *pipeline;
 };
 
+#define KOSM_RECENT_COMPUTE 16
+struct recent_compute {
+   id<MTLLibrary> library;
+   NSString *name;
+   uint32_t max_threads;
+   struct kosm_host_pipeline *pipeline;
+};
+
 struct kosm_host_pipelines {
    id<MTLDevice> device;
    id<MTL4Compiler> compiler;    /* builder, no serializer */
@@ -123,13 +131,15 @@ struct kosm_host_pipelines {
    NSMutableDictionary<NSData *, id<MTLLibrary>> *libraries;
    struct recent_render *recent;
    unsigned next_render;
+   struct recent_compute *compute;
+   unsigned next_compute;
    _Atomic uint64_t dirty;       /* builds since the last save */
    _Atomic uint64_t generation;  /* bumps at each build end, for the save delay */
    _Atomic int pending;          /* builds and archiver builds not ended */
    struct {
       _Atomic uint64_t libraries, library_hits, library_refused, queued,
          built, refused, waits, wait_ns, wait_max_ns, saves, archive_bytes,
-         hurried, build_ns, build_max_ns, archive_hits, archived, render_hits;
+         hurried, build_ns, build_max_ns, archive_hits, archived, render_hits, compute_hits;
    } st;
    uint64_t archive_open_ns;
    dispatch_source_t reporter;   /* GUESTHOUSE_KOSM_STATS_MS: a line of the counters */
@@ -435,21 +445,22 @@ report_start(struct kosm_host_pipelines *p)
    dispatch_source_set_event_handler(p->reporter, ^{
       uint64_t moved = p->st.queued + p->st.built + p->st.refused + p->st.waits + p->st.libraries +
                        p->st.library_hits + p->st.archive_hits + p->st.archived + p->st.saves +
-                       p->st.render_hits;
+                       p->st.render_hits + p->st.compute_hits;
       if (moved == last)
          return;
       last = moved;
       fprintf(stderr,
               "kosm pipelines unix=%.3f libraries %llu library_hits %llu queued %llu built %llu refused %llu "
               "build_ms %.1f build_max_ms %.1f waits %llu hurried %llu wait_ms %.1f wait_max_ms %.1f "
-              "in_archive %llu archived %llu saves %llu archive_bytes %llu render_hits %llu\n",
+              "in_archive %llu archived %llu saves %llu archive_bytes %llu render_hits %llu compute_hits %llu\n",
               clock_gettime_nsec_np(CLOCK_REALTIME) / 1e9, (unsigned long long)p->st.libraries,
               (unsigned long long)p->st.library_hits, (unsigned long long)p->st.queued,
               (unsigned long long)p->st.built, (unsigned long long)p->st.refused, p->st.build_ns / 1e6,
               p->st.build_max_ns / 1e6, (unsigned long long)p->st.waits, (unsigned long long)p->st.hurried,
               p->st.wait_ns / 1e6, p->st.wait_max_ns / 1e6, (unsigned long long)p->st.archive_hits,
               (unsigned long long)p->st.archived, (unsigned long long)p->st.saves,
-              (unsigned long long)p->st.archive_bytes, (unsigned long long)p->st.render_hits);
+              (unsigned long long)p->st.archive_bytes, (unsigned long long)p->st.render_hits,
+              (unsigned long long)p->st.compute_hits);
    });
    /* Cancellation is asynchronous. A running event handler still reads p. */
    dispatch_group_t group = p->inflight;
@@ -566,6 +577,9 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       const char *reuse = getenv("GUESTHOUSE_KOSM_REUSE_RENDER");
       if (reuse && !strcmp(reuse, "1"))
          p->recent = calloc(KOSM_RECENT_RENDER, sizeof(*p->recent));
+      reuse = getenv("GUESTHOUSE_KOSM_REUSE_COMPUTE");
+      if (reuse && !strcmp(reuse, "1"))
+         p->compute = calloc(KOSM_RECENT_COMPUTE, sizeof(*p->compute));
       dump_start(p);
       report_start(p);
       return p;
@@ -967,15 +981,50 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
    return pl;
 }
 
+/* Separate from render so a burst of graphics state changes does not
+ * evict the small set of recurring kernels. Key the requested limit,
+ * since Metal may report a different maximum once the build finishes. */
+static struct recent_compute *
+compute_slot(struct kosm_host_pipelines *p, MTL4FunctionDescriptor *function, uint32_t max_threads)
+{
+   if (![function isKindOfClass:[MTL4LibraryFunctionDescriptor class]])
+      return NULL;
+   MTL4LibraryFunctionDescriptor *desc = (MTL4LibraryFunctionDescriptor *)function;
+   id<MTLLibrary> library = desc.library;
+   NSString *name = desc.name;
+   if (!library || !name)
+      return NULL;
+   for (unsigned i = 0; i < KOSM_RECENT_COMPUTE; i++) {
+      struct recent_compute *slot = &p->compute[i];
+      if (slot->library == library && slot->max_threads == max_threads &&
+          [slot->name isEqualToString:name] && atomic_load(&slot->pipeline->state) != PL_REFUSED)
+         return slot;
+   }
+   struct recent_compute *slot = &p->compute[p->next_compute++ % KOSM_RECENT_COMPUTE];
+   if (slot->pipeline)
+      kosm_host_pipeline_release(slot->pipeline);
+   slot->pipeline = NULL;
+   slot->library = library;
+   slot->name = [name copy];
+   slot->max_threads = max_threads;
+   return slot;
+}
+
 struct kosm_host_pipeline *
 kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_create_compute_pipeline *rec,
                           mtl_function_descriptor *function)
 {
-   struct kosm_host_pipeline *pl = pipeline_new(p);
    uint32_t max_threads = rec->max_threads;
    MTL4FunctionDescriptor *fn = (__bridge MTL4FunctionDescriptor *)function;
    if (p->dump)
       dump_line(p, [NSString stringWithFormat:@"C %u %@", max_threads, dump_function(fn)]);
+   struct recent_compute *slot = p->compute ? compute_slot(p, fn, max_threads) : NULL;
+   if (slot && slot->pipeline) {
+      atomic_fetch_add(&p->st.compute_hits, 1);
+      kosm_host_pipeline_retain(slot->pipeline);
+      return slot->pipeline;
+   }
+   struct kosm_host_pipeline *pl = pipeline_new(p);
    pl->start = ^{
       @autoreleasepool {
          dispatch_group_wait(p->opened, DISPATCH_TIME_FOREVER);
@@ -995,6 +1044,10 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
                                           }];
       }
    };
+   if (slot) {
+      kosm_host_pipeline_retain(pl);
+      slot->pipeline = pl;
+   }
    pipeline_submit(p, pl);
    return pl;
 }
@@ -1115,6 +1168,16 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
             slot->vs_name = slot->fs_name = nil;
          }
          free(p->recent);
+      }
+      if (p->compute) {
+         for (unsigned i = 0; i < KOSM_RECENT_COMPUTE; i++) {
+            struct recent_compute *slot = &p->compute[i];
+            if (slot->pipeline)
+               kosm_host_pipeline_release(slot->pipeline);
+            slot->library = nil;
+            slot->name = nil;
+         }
+         free(p->compute);
       }
       p->reporter = nil; p->dump_dir = nil; p->device = nil;
       p->compiler = nil; p->archiver = nil; p->serializer = nil;

@@ -30,6 +30,58 @@ render(struct kosm_host_pipelines *p, struct kosm_create_render_pipeline r,
                                     (__bridge void *)function(lib, name));
 }
 
+static struct kosm_host_pipeline *
+compute(struct kosm_host_pipelines *p, id<MTLLibrary> lib, NSString *name,
+        uint32_t id_num, uint32_t limit)
+{
+   struct kosm_create_compute_pipeline r = {
+      .id = id_num, .function = id_num + 1, .max_threads = limit,
+   };
+   return kosm_host_pipeline_compute(p, &r, (__bridge void *)function(lib, name));
+}
+
+static void
+check_compute(id<MTLDevice> device, id<MTLLibrary> lib, id<MTLLibrary> other, bool reuse)
+{
+   setenv("GUESTHOUSE_KOSM_REUSE_COMPUTE", reuse ? "1" : "0", 1);
+   struct kosm_host_pipelines *p = kosm_host_pipelines_create((__bridge void *)device, "");
+   assert(p);
+   struct kosm_host_pipeline *a = compute(p, lib, @"copy1", 1, 64);
+   struct kosm_host_pipeline *b = compute(p, lib, @"copy1", 3, 64);
+   assert((a == b) == reuse);
+   kosm_host_pipeline_release(a);
+   assert(kosm_host_pipeline_get(b) && kosm_host_pipeline_max_threads(b));
+   kosm_host_pipeline_release(b);
+   a = compute(p, lib, @"copy1", 5, 64);
+   assert(kosm_host_pipeline_get(a));
+   struct kosm_host_pipeline_stats st;
+   kosm_host_pipelines_stats(p, &st);
+   assert(st.queued == (reuse ? 1 : 3) && st.queued == st.built);
+   struct kosm_host_pipeline *variants[] = {
+      compute(p, lib, @"copy2", 5, 64),
+      compute(p, other, @"copy1", 5, 64),
+      compute(p, lib, @"copy1", 5, 0),
+   };
+   for (unsigned i = 0; i < 3; i++) {
+      assert(variants[i] != a && kosm_host_pipeline_get(variants[i]));
+      kosm_host_pipeline_release(variants[i]);
+   }
+   for (unsigned i = 1; i <= 16; i++) {
+      b = compute(p, lib, @"copy1", 5, 32 * (i + 2));
+      assert(b != a && kosm_host_pipeline_get(b));
+      kosm_host_pipeline_release(b);
+   }
+   b = compute(p, lib, @"copy1", 5, 64);
+   assert(b != a && kosm_host_pipeline_get(b));
+   kosm_host_pipeline_release(b);
+   kosm_host_pipelines_stats(p, &st);
+   assert(!st.refused && st.queued == st.built && st.built == (reuse ? 21 : 23));
+   kosm_host_pipelines_destroy(p);
+   assert(kosm_host_pipeline_get(a));
+   kosm_host_pipeline_release(a);
+   printf("compute reuse %d built %llu PASS\n", reuse, (unsigned long long)st.built);
+}
+
 static void
 check(id<MTLDevice> device, id<MTLLibrary> lib, id<MTLLibrary> other, bool reuse)
 {
@@ -94,6 +146,8 @@ main(void)
    @autoreleasepool {
       id<MTLDevice> device = MTLCreateSystemDefaultDevice();
       NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                       "kernel void copy1(device uint *v [[buffer(0)]]) {v[0]=1;}"
+                       "kernel void copy2(device uint *v [[buffer(0)]]) {v[0]=2;}"
                        "vertex float4 vs(uint x [[vertex_id]]) {return float4(x,0,0,1);}"
                        "fragment float4 fs() {return float4(1,0,0,1);}"
                        "fragment float4 green() {return float4(0,1,0,1);}";
@@ -103,6 +157,8 @@ main(void)
       assert(lib && other);
       check(device, lib, other, false);
       check(device, lib, other, true);
+      check_compute(device, lib, other, false);
+      check_compute(device, lib, other, true);
    }
    return 0;
 }

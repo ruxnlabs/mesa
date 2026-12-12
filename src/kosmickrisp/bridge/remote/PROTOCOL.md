@@ -865,8 +865,13 @@ value slot is written only after its object exists).
   The ring retains the last 64 render builds in insertion order. Identical requests share
   the handle even during compilation. Refused builds are skipped. The key compares the
   Metal libraries and entry point names plus the entire record except its three guest IDs.
-  Mesh and compute bypass the cache. With `GUESTHOUSE_KOSM_STATS_MS`, `render_hits` counts
-  requests served here. These requests skip both the Metal build and the archive lookup.
+  Mesh requests bypass reuse.
+- **Optional compute reuse** (`GUESTHOUSE_KOSM_REUSE_COMPUTE=1` in the helper, off by default).
+  A separate FIFO holds 16 compute builds so render traffic cannot evict recurring kernels.
+  The key uses Metal library identity, entry point name and the requested threadgroup limit
+  (including zero). Guest IDs can change across contexts. As for render, pending and built
+  handles can be shared, and refused builds are skipped. With `GUESTHOUSE_KOSM_STATS_MS`,
+  `render_hits` and `compute_hits` count requests that skip the Metal build and archive lookup.
 - **What a build holds:** when the ring thread reads `CREATE_RENDER_PIPELINE` or
   `CREATE_COMPUTE_PIPELINE`, it turns the function ids (and through them the libraries) into Metal
   objects it retains and hands to the build; the build keeps them until it ends. KosmicKrisp
