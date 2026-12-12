@@ -1166,18 +1166,21 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    const uint8_t air_constants = kk_air_constants_as_array();
    _mesa_blake3_update(&blake3_ctx, &air_constants, sizeof(air_constants));
    const uint32_t lock_bytes = kk_air_atomic64_lock_bytes();
-   if (lock_bytes)
+   if (lock_bytes) {
       _mesa_blake3_update(&blake3_ctx, &lock_bytes, sizeof(lock_bytes));
+      const char tag[] = "atomic64-local-fifo-xy-v1";
+      _mesa_blake3_update(&blake3_ctx, tag, sizeof(tag));
+   }
    if (kk_air_r64_images()) {
       const uint32_t image_formats[] = {VK_FORMAT_R64_UINT, VK_FORMAT_R64_SINT};
       _mesa_blake3_update(&blake3_ctx, image_formats, sizeof(image_formats));
       if (kk_air_sparse_r64_images())
-         _mesa_blake3_update(&blake3_ctx, "sparse-r64", sizeof("sparse-r64"));
+         _mesa_blake3_update(&blake3_ctx, "sparse-r64-slices", sizeof("sparse-r64-slices"));
       if (kk_air_sparse_r64_residency())
-         _mesa_blake3_update(&blake3_ctx, "tiled-r64", sizeof("tiled-r64"));
+         _mesa_blake3_update(&blake3_ctx, "tiled-r64-map-v1", sizeof("tiled-r64-map-v1"));
    }
    if (kk_air_rate_probe()) {
-      const char tag[] = "primitive-rate-probe-1";
+      const char tag[] = "primitive-rate-probe-3";
       _mesa_blake3_update(&blake3_ctx, tag, sizeof(tag));
    }
 #endif
@@ -1715,6 +1718,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
 #if KK_SPARSE_R64
       if (supported_features.shaderImageInt64Atomics && kk_air_sparse_r64_residency()) {
          supported_features.sparseResidencyImage2D = true;
+         supported_features.sparseResidencyImage3D = true;
          supported_features.sparseImageInt64Atomics = true;
       }
 #endif

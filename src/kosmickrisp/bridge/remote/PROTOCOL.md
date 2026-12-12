@@ -90,18 +90,24 @@ same transport for two narrower experiments. Both require the two buffer
 switches above, `KK_KOSM_ATOMIC64_LOCKS=1` and `KK_KOSM_R64_IMAGE=1`.
 
 - `KK_KOSM_SPARSE_R64=1` accepts opaque page bindings for optimal R64_UINT
-  and R64_SINT storage images. Only single-sample 2D images with one mip
-  and one layer are supported. The image must be fully bound before use.
-- Adding `KK_KOSM_SPARSE_R64_RESIDENCY=1` opts into experimental
-  `sparseResidencyImage2D` and `sparseImageInt64Atomics` on devices that
-  support the R64 path. Partially resident R64 storage images use one
-  16 KiB placement page per 64 by 32 texel block, including edge blocks.
-  An image narrower or shorter than one block uses an opaque mip tail.
-  R64 storage texel buffers can also use sparse pages. This mode does not
-  report shader residency queries or strict non-resident access semantics.
+  and R64_SINT images, including 1D, arrays, cubes and 3D. Bind the entire
+  image before use. Each mip starts at a page boundary. Layers and depth
+  slices within a linear mip are tightly packed.
+- Adding `KK_KOSM_SPARSE_R64_RESIDENCY=1` permits partial bindings for 2D
+  and 3D images and for R64 storage texel buffers. Each 64 by 32 by 1
+  texel block occupies one 16 KiB page, including partial edge blocks.
+  The first mip narrower or shorter than one block and all smaller mips
+  share an opaque tail across all layers.
 
-Neither mode enables sampled images or image transfers on sparse images.
-All page-table updates use the existing buffer commits below.
+Both modes support single-sample storage, clear and transfer operations.
+Sampling and sparse aliasing remain disabled. Mapping uses the buffer commits
+below. In the residency profile a regular S_FILL_BUFFER stream follows each
+tracked mapping on the same queue, before the submission signals. It writes
+one 32-bit word per page, all ones for mapped pages and zero otherwise.
+R64 descriptors carry the page table and original VA so a view may start
+within a page. Shaders skip accesses to holes and can distinguish an absent
+page from stored zero in internal sparse-read probes. The driver does not
+advertise general shader residency or strict non-resident access.
 
 - `CREATE_HEAP` with kind `KOSM_HEAP_SPARSE_BACKING` creates a private
   placement heap. Its nonzero byte size is a multiple of 16 KiB, up to 1 GiB.

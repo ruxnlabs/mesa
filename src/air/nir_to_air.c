@@ -1905,7 +1905,7 @@ pointer_at(struct air_ctx *ctx, struct air_value *pointer, unsigned bytes)
  * the fourth may lie behind the buffer's end. A bool in memory is 32 bits. */
 static struct air_value *
 load_value(struct air_ctx *ctx, nir_def *def, struct air_value *pointer,
-           unsigned align)
+           unsigned align, bool is_volatile)
 {
    unsigned bit_size = def->bit_size == 1 ? 32 : def->bit_size;
    unsigned bytes = bit_size / 8;
@@ -1921,6 +1921,7 @@ load_value(struct air_ctx *ctx, nir_def *def, struct air_value *pointer,
       for (unsigned i = 0; i < 3; i++) {
          struct air_value *part = air_build_load(
             &ctx->b, element, pointer_at(ctx, pointer, i * bytes), align);
+         part->instr.is_volatile = is_volatile;
          value = build_insert_element(ctx, value, part, i);
       }
    } else {
@@ -1930,6 +1931,7 @@ load_value(struct air_ctx *ctx, nir_def *def, struct air_value *pointer,
       value = air_build_load(&ctx->b,
                              vec_type(ctx, element, def->num_components),
                              pointer, align);
+      value->instr.is_volatile = is_volatile;
    }
    if (def->bit_size == 1)
       value = air_build_icmp(&ctx->b, AIR_ICMP_NE, value,
@@ -2000,7 +2002,9 @@ load_access(struct air_ctx *ctx, nir_intrinsic_instr *intr,
             struct air_value *pointer)
 {
    if (!is_atomic_word(intr, &intr->def, pointer))
-      return load_value(ctx, &intr->def, pointer, nir_intrinsic_align(intr));
+      return load_value(ctx, &intr->def, pointer, nir_intrinsic_align(intr),
+                        nir_intrinsic_has_access(intr) &&
+                        (nir_intrinsic_access(intr) & ACCESS_VOLATILE));
    if (intr->def.bit_size == 64) {
       fail(ctx, "a 64-bit atomic load (%s)",
            nir_intrinsic_infos[intr->intrinsic].name);
@@ -2675,8 +2679,11 @@ emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    unsigned bytes = bit_size / 8;
    unsigned align = MIN2(nir_intrinsic_align(intr), bytes);
 
+   bool is_volatile = nir_intrinsic_has_access(intr) &&
+                      (nir_intrinsic_access(intr) & ACCESS_VOLATILE);
    if (mask == BITFIELD_MASK(components) && components != 3) {
-      air_build_store(&ctx->b, value, pointer, align);
+      struct air_value *store = air_build_store(&ctx->b, value, pointer, align);
+      store->instr.is_volatile = is_volatile;
       return;
    }
    for (unsigned i = 0; i < components; i++) {
@@ -2684,8 +2691,9 @@ emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
          continue;
       uint8_t component = i;
       struct air_value *part = swizzle(ctx, value, &component, 1);
-      air_build_store(&ctx->b, part, pointer_at(ctx, pointer, i * bytes),
-                      align);
+      struct air_value *store =
+         air_build_store(&ctx->b, part, pointer_at(ctx, pointer, i * bytes), align);
+      store->instr.is_volatile = is_volatile;
    }
 }
 
@@ -3284,7 +3292,7 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
                           intr->def.num_components *
                              (intr->def.bit_size == 1 ? 4
                                                       : intr->def.bit_size / 8)),
-         nir_intrinsic_align(intr));
+         nir_intrinsic_align(intr), false);
       break;
    case nir_intrinsic_store_shared:
       emit_store_ssbo(ctx, intr);
@@ -3303,7 +3311,7 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_scratch:
       *def = load_value(ctx, &intr->def,
                         scratch_pointer(ctx, intr->src[0], 0),
-                        nir_intrinsic_align(intr));
+                        nir_intrinsic_align(intr), false);
       break;
    case nir_intrinsic_store_scratch:
       emit_store_ssbo(ctx, intr);

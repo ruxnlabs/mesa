@@ -37,18 +37,29 @@ struct kk_sampled_image_descriptor {
 static_assert(sizeof(struct kk_sampled_image_descriptor) == 64,
               "kk_sampled_image_descriptor has no holes");
 
+/* Only the residency profile appends this to the 16-byte descriptor.
+ * The view address may start partway through a placement page. */
+struct kk_sparse_descriptor {
+   uint64_t page_map;
+   uint64_t resource_base;
+};
+
 struct kk_storage_image_descriptor {
    uint64_t image_gpu_resource_id;
 #if KK_SHADER_2D_VIEW_OF_3D
-   /* Zero for ordinary images, z + 1 for a 2D slice of a 3D mip. */
+   /* Zero for ordinary images, z + 1 for a 2D slice of a 3D mip.
+    * For sparse R64 images this is the number of slices in the view. */
    uint32_t slice_plus_one;
    /* Nonzero for a sparse R64 VA in place of a texture ID. */
    uint32_t sparse_extent;
+#if KK_SPARSE_R64
+   struct kk_sparse_descriptor sparse;
+#endif
 #endif
 };
 
 static_assert(sizeof(struct kk_storage_image_descriptor) ==
-                 (KK_SHADER_2D_VIEW_OF_3D ? 16 : 8),
+                 (KK_SPARSE_R64 ? 32 : KK_SHADER_2D_VIEW_OF_3D ? 16 : 8),
               "kk_storage_image_descriptor has no holes");
 
 /* Uniform and storage texel buffers. The texture comes first, as in the
@@ -66,9 +77,12 @@ struct kk_texel_buffer_descriptor {
     */
    uint32_t rgb32;
    uint32_t r64_elements;
+#if KK_SPARSE_R64
+   struct kk_sparse_descriptor sparse;
+#endif
 };
 
-static_assert(sizeof(struct kk_texel_buffer_descriptor) == 16,
+static_assert(sizeof(struct kk_texel_buffer_descriptor) == (KK_SPARSE_R64 ? 32 : 16),
               "kk_texel_buffer_descriptor has no holes");
 
 /* This has to match nir_address_format_64bit_bounded_global */

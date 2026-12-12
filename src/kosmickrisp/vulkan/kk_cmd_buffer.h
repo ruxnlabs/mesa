@@ -26,6 +26,12 @@
 #include <stdio.h>
 
 struct kk_query_pool;
+#if KK_SPARSE_R64
+struct kk_cmd_buffer;
+void kk_clear_sparse_r64(struct kk_cmd_buffer *cmd, const struct kk_image *image,
+                         const VkClearColorValue *value, uint32_t count,
+                         const VkImageSubresourceRange *ranges);
+#endif
 
 /* Core pipeline statistics are ordered by VkQueryPipelineStatisticFlagBits.
  * The two EXT_mesh_shader counters travel with per-draw data. */

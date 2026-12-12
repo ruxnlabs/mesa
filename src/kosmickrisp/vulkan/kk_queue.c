@@ -257,18 +257,19 @@ static VkResult
 bind_sparse_tiles(struct kk_queue *queue, const VkSparseImageMemoryBindInfo *info)
 {
    VK_FROM_HANDLE(kk_image, image, info->image);
-   const VkExtent3D e = image->vk.extent;
-   const unsigned pitch = DIV_ROUND_UP(e.width, KK_R64_TILE_WIDTH);
    for (unsigned j = 0; j < info->bindCount; ++j) {
       const VkSparseImageMemoryBind *b = &info->pBinds[j];
-      unsigned x = b->offset.x, y = b->offset.y;
-      unsigned w = b->extent.width, h = b->extent.height;
-      if (!image->sparse_tiled || b->flags ||
-          b->subresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
-          b->subresource.mipLevel || b->subresource.arrayLayer ||
-          b->offset.z || b->extent.depth != 1 ||
-          x >= e.width || y >= e.height || !w || !h ||
-          w > e.width - x || h > e.height - y ||
+      unsigned level = b->subresource.mipLevel;
+      unsigned layer = b->subresource.arrayLayer;
+      if (level >= image->sparse_tail_lod || layer >= image->vk.array_layers ||
+          b->flags || b->subresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT)
+         return vk_queue_set_lost(&queue->vk, "invalid sparse image subresource");
+
+      VkExtent3D e = vk_image_mip_level_extent(&image->vk, level);
+      unsigned x = b->offset.x, y = b->offset.y, z = b->offset.z;
+      unsigned w = b->extent.width, h = b->extent.height, d = b->extent.depth;
+      if (x >= e.width || y >= e.height || z >= e.depth || !w || !h || !d ||
+          w > e.width - x || h > e.height - y || d > e.depth - z ||
           x % KK_R64_TILE_WIDTH || y % KK_R64_TILE_HEIGHT ||
           (w % KK_R64_TILE_WIDTH && x + w != e.width) ||
           (h % KK_R64_TILE_HEIGHT && y + h != e.height))
@@ -277,23 +278,27 @@ bind_sparse_tiles(struct kk_queue *queue, const VkSparseImageMemoryBindInfo *inf
       unsigned rows = DIV_ROUND_UP(h, KK_R64_TILE_HEIGHT);
       VK_FROM_HANDLE(kk_device_memory, mem, b->memory);
       if (mem && (b->memoryOffset >= mem->vk.size ||
-                  rows * row_bytes > mem->vk.size - b->memoryOffset))
+                  d * rows * row_bytes > mem->vk.size - b->memoryOffset))
          return vk_queue_set_lost(&queue->vk, "invalid sparse image backing range");
 
-      /* Backing pages are consecutive across the bound rectangle. The
-       * virtual stride, in contrast, is the width of the whole image. */
-      for (unsigned r = 0; r < rows; ++r) {
-         unsigned page = (y / KK_R64_TILE_HEIGHT + r) * pitch + x / KK_R64_TILE_WIDTH;
-         VkSparseMemoryBind row = {
-            .resourceOffset = (uint64_t)page * KOSM_SPARSE_PAGE,
-            .size = row_bytes,
-            .memory = b->memory,
-            .memoryOffset = mem ? b->memoryOffset + r * row_bytes : 0,
-         };
-         VkResult result = bind_sparse_pages(queue, image->sparse_buffer, image->sparse_size,
-                                             1, &row);
-         if (result != VK_SUCCESS)
-            return result;
+      /* The binding packs pages consecutively across the box. The virtual
+       * stride uses the entire mip, including padding on the right edge. */
+      unsigned pitch = DIV_ROUND_UP(e.width, KK_R64_TILE_WIDTH);
+      for (unsigned s = 0; s < d; ++s) {
+         uint64_t base = kk_sparse_r64_offset(image, level, layer + z + s);
+         for (unsigned r = 0; r < rows; ++r) {
+            unsigned page = (y / KK_R64_TILE_HEIGHT + r) * pitch + x / KK_R64_TILE_WIDTH;
+            VkSparseMemoryBind row = {
+               .resourceOffset = base + (uint64_t)page * KOSM_SPARSE_PAGE,
+               .size = row_bytes,
+               .memory = b->memory,
+               .memoryOffset = mem ? b->memoryOffset + (s * rows + r) * row_bytes : 0,
+            };
+            VkResult result = bind_sparse_pages(queue, image->sparse_buffer,
+                                                image->sparse_size, 1, &row);
+            if (result != VK_SUCCESS)
+               return result;
+         }
       }
    }
    return VK_SUCCESS;

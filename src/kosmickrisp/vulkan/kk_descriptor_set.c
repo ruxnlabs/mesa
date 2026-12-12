@@ -20,6 +20,9 @@
 #include "kk_format.h"
 #include "kk_image_view.h"
 #include "kk_image.h"
+#if KK_SPARSE_R64
+#include "kosmickrisp/bridge/remote/kosm_sparse.h"
+#endif
 #include "kk_physical_device.h"
 #include "kk_sampler.h"
 
@@ -605,10 +608,14 @@ get_storage_image_view_desc(
          desc.slice_plus_one = view->vk.storage.z_slice_offset + 1;
 #if KK_SPARSE_R64
       if (view->vk.image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
-         VkExtent3D e = view->vk.image->extent;
+         VkExtent3D e = view->vk.extent;
+         desc.slice_plus_one = view->vk.image->image_type == VK_IMAGE_TYPE_3D
+            ? view->vk.storage.z_slice_count : view->vk.layer_count;
          desc.sparse_extent = e.width | (e.height << 16);
          const struct kk_image *image = container_of(view->vk.image, struct kk_image, vk);
-         if (image->sparse_tiled)
+         desc.sparse.page_map = kosm_sparse_page_map(image->sparse_buffer);
+         desc.sparse.resource_base = image->planes[0].addr;
+         if (view->vk.base_mip_level < image->sparse_tail_lod)
             desc.sparse_extent |= KK_R64_TILED;
       }
 #endif
@@ -630,8 +637,9 @@ get_storage_image_view_desc(
 #endif
    }
 
-   assert(sizeof(desc) <= dst_size);
-   memcpy(dst, &desc, sizeof(desc));
+   uint32_t size = kk_storage_image_desc_size();
+   assert(size <= dst_size);
+   memcpy(dst, &desc, size);
 }
 
 static void
@@ -712,6 +720,13 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
           !view->mtl_texel_buffer_handle) {
          desc.r64_address = vk_buffer_address(view->vk.buffer, view->vk.offset);
          desc.r64_elements = view->vk.elements;
+#if KK_SPARSE_R64
+         if (view->vk.buffer->create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+            const struct kk_buffer *buf = container_of(view->vk.buffer, struct kk_buffer, vk);
+            desc.sparse.page_map = kosm_sparse_page_map(buf->metal.handle);
+            desc.sparse.resource_base = buf->vk.device_address;
+         }
+#endif
       } else {
          assert(view->mtl_texel_buffer_handle);
          desc.rgb32 = view->rgb32;
@@ -727,7 +742,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
 #endif
       }
    }
-   write_desc(set, binding, elem, &desc, sizeof(desc));
+   write_desc(set, binding, elem, &desc, kk_texel_buffer_desc_size());
 #if KK_PVG
    bool writable =
       (push_set ? push_set->layout : set->layout)->binding[binding].type ==

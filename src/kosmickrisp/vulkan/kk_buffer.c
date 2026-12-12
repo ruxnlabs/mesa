@@ -214,7 +214,9 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
          vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
          return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
       }
-      buffer->metal.handle = kosm_sparse_buffer(dev->mtl_handle, buffer->vk.size);
+      buffer->metal.handle = kosm_sparse_buffer(
+         dev->mtl_handle, buffer->vk.size,
+         (buffer->vk.usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) != 0);
       if (!buffer->metal.handle) {
          vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);

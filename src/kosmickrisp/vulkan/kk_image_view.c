@@ -66,7 +66,9 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
 #if KK_SPARSE_R64
    if (image->sparse_buffer) {
       view->plane_count = 1;
-      view->planes[0].storage_gpu_resource_id = image->planes[0].addr;
+      unsigned slice = view->vk.base_array_layer + view->vk.storage.z_slice_offset;
+      view->planes[0].storage_gpu_resource_id = image->planes[0].addr +
+         kk_sparse_r64_offset(image, view->vk.base_mip_level, slice);
       return VK_SUCCESS;
    }
 #endif

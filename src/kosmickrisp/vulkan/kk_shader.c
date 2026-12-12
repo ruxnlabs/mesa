@@ -2440,11 +2440,12 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
 #if KK_REMOTE && KK_AIR
    /* The built-in path remains experimental. Without the Vulkan feature
     * the explicitly named diagnostic pair uses ordinary IO at location 31. */
-   if (shader_count == 2 && state && infos[0].stage == MESA_SHADER_MESH &&
-       infos[1].stage == MESA_SHADER_FRAGMENT && kk_air_rate_probe()) {
-      const char *mesh = nir_shader_get_entrypoint(infos[0].nir)->function->name;
-      const char *frag = nir_shader_get_entrypoint(infos[1].nir)->function->name;
-      if (kk_mesh_writes_primitive_rate(infos[0].nir))
+   const unsigned first = shader_count == 3 && infos[0].stage == MESA_SHADER_TASK;
+   if (shader_count == first + 2 && state && infos[first].stage == MESA_SHADER_MESH &&
+       infos[first + 1].stage == MESA_SHADER_FRAGMENT && kk_air_rate_probe()) {
+      const char *mesh = nir_shader_get_entrypoint(infos[first].nir)->function->name;
+      const char *frag = nir_shader_get_entrypoint(infos[first + 1].nir)->function->name;
+      if (kk_mesh_writes_primitive_rate(infos[first].nir))
          rate = KK_RATE_BUILTIN;
       else if (mesh && frag && !strcmp(mesh, "kosm_rate_probe") && !strcmp(mesh, frag))
          rate = KK_RATE_FIELD;
@@ -2456,9 +2457,9 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
            BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) ||
            state->ms->rasterization_samples != VK_SAMPLE_COUNT_1_BIT ||
            state->ms->sample_shading_enable || state->ms->alpha_to_coverage_enable ||
-           state->ms->alpha_to_one_enable || state->ms->sample_mask != UINT16_MAX ||
+           state->ms->alpha_to_one_enable || !(state->ms->sample_mask & 1) ||
            (state->mv && state->mv->view_mask) || !state->rp ||
-           state->rp->color_attachment_count != 1 ||
+           !state->rp->color_attachment_count ||
            state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED ||
            state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED)) {
          for (unsigned i = 0; i < shader_count; i++)
@@ -2511,7 +2512,8 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       }
       if (!kk_lower_nir(dev, nir, emulated_stage, info->robustness,
                         info->set_layout_count, info->set_layouts, state, features,
-                        &used_tex_sets[i], rate)) {
+                        &used_tex_sets[i], mesh || nir->info.stage == MESA_SHADER_FRAGMENT
+                                              ? rate : KK_RATE_OFF)) {
          for (unsigned j = 0; j < shader_count; j++)
             ralloc_free(infos[j].nir);
          memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
