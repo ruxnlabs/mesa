@@ -50,11 +50,14 @@
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <stdatomic.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #define KOSM_PIPELINE_DEFAULT_ID  "com.ruxn.guesthouse.pvg-host"
 #define KOSM_PIPELINE_ARCHIVE_NAME "kosm-pipelines.mtl4archive"
@@ -95,6 +98,7 @@ struct kosm_host_pipelines {
    MTL4CompilerTaskOptions *options;
    NSURL *url;                   /* the archive path */
    NSURL *store;                 /* the folder of this macOS build's and GPU's generations */
+   NSURL *work;                  /* private names for Metal's reads and unfinished writes */
    NSURL *own;                   /* this process's generation, once saved */
    uint64_t own_bytes;
    uint64_t cap_bytes;
@@ -103,6 +107,7 @@ struct kosm_host_pipelines {
    dispatch_queue_t urgent;      /* builds a waiter started, QoS user-initiated */
    dispatch_semaphore_t slots;   /* builds of the queue in Metal's compiler */
    dispatch_queue_t save_queue;  /* archiver builds and saves, QoS background */
+   dispatch_block_t delayed_save; /* owned and cancelled on save_queue */
    dispatch_group_t inflight;    /* every queued build */
    os_unfair_lock lib_lock;
    NSMutableDictionary<NSData *, id<MTLLibrary>> *libraries;
@@ -282,6 +287,31 @@ store_adopt(struct kosm_host_pipelines *p)
    }
 }
 
+/* Metal reopens archives by path when compiling, and creates a .metallib
+ * beside its output while serializing. Neither path may disappear under it.
+ * Stay on the store's volume for link and rename, but outside the directory
+ * that other helpers trim or replace. A killed helper can leave links behind. */
+static NSURL *
+store_work_dir(NSURL *root)
+{
+   NSFileManager *fm = [NSFileManager defaultManager];
+   NSString *name = [NSString stringWithFormat:@".%@.work", root.lastPathComponent];
+   NSURL *base = [root.URLByDeletingLastPathComponent URLByAppendingPathComponent:name isDirectory:YES];
+   if (![fm createDirectoryAtURL:base withIntermediateDirectories:YES attributes:nil error:nil])
+      return nil;
+   for (NSURL *dir in [fm contentsOfDirectoryAtURL:base includingPropertiesForKeys:nil options:0 error:nil]) {
+      NSString *owner = dir.lastPathComponent.stringByDeletingPathExtension;
+      pid_t pid = owner.intValue;
+      if (pid > 0 && [owner isEqual:@(pid).stringValue] &&
+          [[NSUUID alloc] initWithUUIDString:dir.pathExtension] &&
+          kill(pid, 0) < 0 && errno == ESRCH)
+         [fm removeItemAtURL:dir error:nil];
+   }
+   NSString *session = [NSString stringWithFormat:@"%d.%@", getpid(), NSUUID.UUID.UUIDString];
+   NSURL *dir = [base URLByAppendingPathComponent:session isDirectory:YES];
+   return mkdir(dir.fileSystemRepresentation, 0700) == 0 ? dir : nil;
+}
+
 /* Opens the store: runs once, in the background, before the first build. */
 static void
 store_open(struct kosm_host_pipelines *p)
@@ -289,8 +319,10 @@ store_open(struct kosm_host_pipelines *p)
    NSFileManager *fm = [NSFileManager defaultManager];
    uint64_t t0 = now_ns(), bytes = 0;
    NSURL *root = p->store.URLByDeletingLastPathComponent;
-   if (![fm createDirectoryAtURL:p->store withIntermediateDirectories:YES attributes:nil error:nil]) {
-      fprintf(stderr, "kosm: no folder %s: no pipeline archive\n", p->store.path.UTF8String);
+   if ([fm createDirectoryAtURL:p->store withIntermediateDirectories:YES attributes:nil error:nil])
+      p->work = store_work_dir(root);
+   if (!p->work) {
+      fprintf(stderr, "kosm: cannot prepare %s: no pipeline archive\n", p->store.path.UTF8String);
       p->archiver = nil;
       p->serializer = nil;
       return;
@@ -311,31 +343,38 @@ store_open(struct kosm_host_pipelines *p)
       NSURL *marker = [u URLByAppendingPathExtension:@"opening"];
       NSString *by = [NSString stringWithContentsOfURL:marker encoding:NSUTF8StringEncoding error:nil];
       if (by) {
-         if (by.intValue > 0 && by.intValue != getpid() && kill(by.intValue, 0) == 0)
+         if (by.intValue > 0 && by.intValue != getpid() && (kill(by.intValue, 0) == 0 || errno != ESRCH))
             continue;
          fprintf(stderr, "kosm: pipeline archive %s removed: its last open did not return\n", name);
          [fm removeItemAtURL:u error:nil];
          [fm removeItemAtURL:marker error:nil];
          continue;
       }
-      if (![file_hash(u) isEqual:u.lastPathComponent.stringByDeletingPathExtension]) {
+      /* Pin before hashing. If eviction won the race, this is a cache miss.
+       * Never pass a shared path to Metal, even when linking is unavailable. */
+      NSURL *pin = [p->work URLByAppendingPathComponent:u.lastPathComponent];
+      if (link(u.fileSystemRepresentation, pin.fileSystemRepresentation) != 0)
+         continue;
+      if (![file_hash(pin) isEqual:u.lastPathComponent.stringByDeletingPathExtension]) {
          fprintf(stderr, "kosm: pipeline archive %s removed: its bytes are not what was written\n", name);
+         [fm removeItemAtURL:pin error:nil];
          [fm removeItemAtURL:u error:nil];
          continue;
       }
       [[NSString stringWithFormat:@"%d", getpid()] writeToURL:marker atomically:NO encoding:NSUTF8StringEncoding
                                                         error:nil];
       NSError *err = nil;
-      id<MTL4Archive> a = [p->device newArchiveWithURL:u error:&err];
+      id<MTL4Archive> a = [p->device newArchiveWithURL:pin error:&err];
       [fm removeItemAtURL:marker error:nil];
       if (!a) {
          fprintf(stderr, "kosm: pipeline archive %s removed: %s\n", name, err.localizedDescription.UTF8String);
+         [fm removeItemAtURL:pin error:nil];
          [fm removeItemAtURL:u error:nil];
          continue;
       }
       [out addObject:a];
-      [urls addObject:u];
-      bytes += file_size(u);
+      [urls addObject:pin]; /* utimes on the link updates the shared generation too */
+      bytes += file_size(pin);
    }
    p->archive_used = calloc(out.count + 1, 1);
    p->archive_urls = urls;
@@ -586,7 +625,7 @@ save_now(struct kosm_host_pipelines *p)
       return;
    @autoreleasepool {
       NSFileManager *fm = [NSFileManager defaultManager];
-      NSURL *tmp = [p->store URLByAppendingPathComponent:[NSString stringWithFormat:@"%d.new", getpid()]];
+      NSURL *tmp = [p->work URLByAppendingPathComponent:@"archive.new"];
       [fm removeItemAtURL:tmp error:nil];
       NSError *err = nil;
       if (![p->serializer serializeAsArchiveAndFlushToURL:tmp error:&err]) {
@@ -598,9 +637,11 @@ save_now(struct kosm_host_pipelines *p)
       NSString *h = file_hash(tmp);
       NSURL *to = h ? [p->store URLByAppendingPathComponent:[h stringByAppendingPathExtension:@KOSM_PIPELINE_EXT]] : nil;
       uint64_t bytes = file_size(tmp);
-      if (!to || rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) {
+      if (!to || ![fm createDirectoryAtURL:p->store withIntermediateDirectories:YES attributes:nil error:nil] ||
+          rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) {
          fprintf(stderr, "kosm: pipeline archive not moved into place: %s\n", strerror(errno));
          [fm removeItemAtURL:tmp error:nil];
+         atomic_fetch_add(&p->dirty, dirty);
          return;
       }
       if (p->own && ![p->own isEqual:to])
@@ -626,11 +667,14 @@ save_later(struct kosm_host_pipelines *p)
    if (!p->archiver)
       return;
    uint64_t gen = atomic_load(&p->generation);
+   if (p->delayed_save)
+      dispatch_block_cancel(p->delayed_save);
+   p->delayed_save = dispatch_block_create(0, ^{
+      if (atomic_load(&p->generation) == gen && atomic_load(&p->pending) == 0)
+         save_now(p);
+   });
    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, KOSM_PIPELINE_SAVE_DELAY_S * NSEC_PER_SEC),
-                  p->save_queue, ^{
-                     if (atomic_load(&p->generation) == gen && atomic_load(&p->pending) == 0)
-                        save_now(p);
-                  });
+                  p->save_queue, p->delayed_save);
 }
 
 /* Pipelines */
@@ -977,7 +1021,13 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
       dispatch_source_cancel(p->reporter);
    dispatch_group_wait(p->opened, DISPATCH_TIME_FOREVER);
    dispatch_group_wait(p->inflight, DISPATCH_TIME_FOREVER);
-   kosm_host_pipelines_save(p);
+   /* A delayed save can still be queued after the last build has finished. */
+   dispatch_sync(p->save_queue, ^{
+      if (p->delayed_save)
+         dispatch_block_cancel(p->delayed_save);
+      p->delayed_save = nil;
+      save_now(p);
+   });
    if (p->dump)
       fclose(p->dump);
    @autoreleasepool {
@@ -985,6 +1035,9 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
       p->compiler = nil; p->archiver = nil; p->serializer = nil;
       p->archives = nil; p->archive_urls = nil; p->store = nil;
       p->opened = nil; p->own = nil; p->options = nil; p->url = nil;
+      if (p->work)
+         [[NSFileManager defaultManager] removeItemAtURL:p->work error:nil];
+      p->work = nil;
       p->queue = nil; p->urgent = nil; p->slots = nil;
       p->save_queue = nil; p->inflight = nil; p->libraries = nil;
    }
