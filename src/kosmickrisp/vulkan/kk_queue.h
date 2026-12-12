@@ -38,6 +38,7 @@ struct kk_queue {
       uint64_t seq, last_ms;
       uint64_t submits, buffers, reused, chains;
       struct kk_pass_counts counts;
+      struct kk_buffer_trace *trace;
    } profile;
 #endif
 };

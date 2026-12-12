@@ -33,12 +33,52 @@
 #endif
 
 #if KK_REMOTE && defined(__linux__)
+#include "util/u_debug.h"
+DEBUG_GET_ONCE_BOOL_OPTION(kosm_pass_buffers, "KK_KOSM_PASS_BUFFERS", false)
+
+/* Preserve submission order for short single-queue captures. Defer I/O
+ * until queue teardown and bound the allocation even for long sessions. */
+struct kk_buffer_sample {
+   uint64_t ns, window, sections, swap, render, split_compute, gs_prerast, fast_draws;
+};
+
+struct kk_buffer_trace {
+   unsigned used;
+   struct kk_buffer_sample samples[8192];
+};
+
+static void
+pass_buffers_finish(struct kk_queue *queue)
+{
+   struct kk_buffer_trace *trace = queue->profile.trace;
+   if (!trace)
+      return;
+   for (unsigned i = 0; i < trace->used; ++i) {
+      const struct kk_buffer_sample *s = &trace->samples[i];
+      fprintf(stderr,
+              "kosm-buffer-v1 pid=%d q=%u n=%u ns=%" PRIu64 " window=%" PRIu64
+              " sections=%" PRIu64 " swap=%" PRIu64 " render=%" PRIu64
+              " split_compute=%" PRIu64 " gs_prerast=%" PRIu64 " fast_draws=%" PRIu64 "\n",
+              (int)getpid(), queue->profile.id, i + 1, s->ns, s->window,
+              s->sections, s->swap, s->render, s->split_compute, s->gs_prerast, s->fast_draws);
+   }
+   free(trace);
+}
+
 /* The Vulkan runtime serializes driver_submit on each queue. Keep immutable
  * counts on the recording and charge them to each submission, including a
  * repeated occurrence in one batch. Never walk command buffers after signal. */
 static void
 pass_profile_add(struct kk_queue *queue, struct kk_pass_profile *p)
 {
+   struct kk_buffer_trace *trace = queue->profile.trace;
+   if (trace && trace->used < ARRAY_SIZE(trace->samples)) {
+      const struct kk_pass_counts *c = &p->counts;
+      trace->samples[trace->used++] = (struct kk_buffer_sample){
+         os_time_get_nano(), queue->profile.seq + 1, c->sections, c->swap,
+         c->render, c->split_compute, c->gs_prerast, c->fast_draws,
+      };
+   }
    queue->profile.buffers++;
    queue->profile.reused += p_atomic_inc_return(&p->submissions) != 1;
    queue->profile.chains += p->counts.sections != 0;
@@ -508,6 +548,8 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
    if (kk_pass_profile_enabled()) {
       static uint32_t next_id;
       queue->profile.id = p_atomic_inc_return(&next_id);
+      if (debug_get_option_kosm_pass_buffers())
+         queue->profile.trace = calloc(1, sizeof(struct kk_buffer_trace));
       queue->profile.last_ms = os_time_get_nano() / 1000000;
    }
 #endif
@@ -536,5 +578,6 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
 #if KK_REMOTE && defined(__linux__)
    if (queue->profile.id && (queue->profile.seq || queue->profile.submits))
       pass_profile_emit(queue, true);
+   pass_buffers_finish(queue);
 #endif
 }
