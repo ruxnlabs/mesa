@@ -31,6 +31,7 @@
 
 #if KK_REMOTE && defined(__linux__)
 #include "util/u_debug.h"
+DEBUG_GET_ONCE_BOOL_OPTION(kosm_pass_profile, "KK_KOSM_PASS_PROFILE", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_passes, "KK_KOSM_MERGE_PASSES", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_stats, "KK_KOSM_MERGE_STATS", false)
 /* kk_queue_submit_now resubmits the remote stream directly. Secondary
@@ -43,6 +44,26 @@ debug_get_option_kosm_primary_replay(void)
    return true;
 }
 #endif
+
+bool
+kk_pass_profile_enabled(void)
+{
+#if KK_REMOTE && defined(__linux__)
+   return debug_get_option_kosm_pass_profile();
+#else
+   return false;
+#endif
+}
+
+bool
+kk_pass_merge_enabled(void)
+{
+#if KK_REMOTE && defined(__linux__)
+   return debug_get_option_kosm_merge_passes();
+#else
+   return false;
+#endif
+}
 
 static void
 kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
@@ -137,10 +158,16 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    struct kk_cmd_buffer *cmd;
    VkResult result;
 
-   cmd = vk_zalloc(&pool->vk.alloc, sizeof(*cmd), 8,
+   const bool profile = level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+                        kk_pass_profile_enabled();
+   const size_t size = sizeof(*cmd) + (profile ? sizeof(*cmd->profile) : 0);
+   cmd = vk_zalloc(&pool->vk.alloc, size, 8,
                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (cmd == NULL)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   if (profile)
+      cmd->profile = (struct kk_pass_profile *)(cmd + 1);
 
    result = vk_command_buffer_init_with_params(
       &cmd->vk, &(struct vk_command_buffer_init_params){
@@ -247,7 +274,9 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
 #if KK_REMOTE && defined(__linux__)
    cmd->merge.enabled = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
-                        debug_get_option_kosm_merge_passes();
+                        kk_pass_merge_enabled();
+   if (cmd->profile)
+      *cmd->profile = (struct kk_pass_profile){0};
    cmd->merge.starts = cmd->merge.joins = 0;
 #endif
    cmd->enqueue_for_replay =
@@ -319,6 +348,8 @@ cs_begin_render_pass(struct kk_cmd_buffer *cmd, const struct vk_image *candidate
       cmd->metal.render = cmd->merge.pending;
       cmd->merge.pending = NULL;
       cmd->merge.joins++;
+      if (cmd->profile)
+         cmd->profile->counts.joined++;
       cmd->merge.joined = true;
       /* Retain the encoder and its state cache. Order graphics stages
        * before re-emitting dirty graphics state below. */
@@ -329,6 +360,8 @@ cs_begin_render_pass(struct kk_cmd_buffer *cmd, const struct vk_image *candidate
       cs_end(cmd);
       cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
          cmd->metal.cmd_buf, state->render_pass_descriptor);
+      if (cmd->profile)
+         cmd->profile->counts.render++;
       kk_encoder_update_debug(cmd, cmd->metal.render);
    }
    cmd->merge.image = candidate;
@@ -374,11 +407,14 @@ cs_get_render(struct kk_cmd_buffer *cmd)
 mtl_compute_encoder *
 cs_get_compute(struct kk_cmd_buffer *cmd)
 {
+   kk_pass_interrupt(cmd->profile, KK_PASS_cut_compute);
    if (cmd->merge.pending)
       cs_end(cmd);
 
    /* If we are inside render, we need to force a restart later */
    if (cmd->metal.render) {
+      if (cmd->profile)
+         cmd->profile->counts.split_compute++;
       kk_apply_attachment_store_ops(cmd, true);
       cs_end(cmd);
       kk_cmd_buffer_dirty_all_gfx(cmd);
@@ -387,6 +423,8 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
 
    if (cmd->metal.compute == NULL) {
       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+      if (cmd->profile)
+         cmd->profile->counts.compute++;
       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
       kk_encoder_update_debug(cmd, cmd->metal.compute);
    }
@@ -432,6 +470,7 @@ cs_end(struct kk_cmd_buffer *cmd)
 {
    assert(cmd);
 
+   kk_pass_interrupt(cmd->profile, KK_PASS_cut_other);
    cmd->merge.image = NULL;
    cmd->merge.joined = false;
    if (cmd->merge.pending) {
@@ -537,17 +576,25 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    /* Explicit Vulkan barriers always terminate the chain. Allow only
     * runtime transitions of this single color attachment. */
-   if (cmd->merge.image) {
-      bool compatible = cmd->vk.runtime_rp_barrier && cmd->merge.pending &&
+   const struct kk_pass_profile *profile = cmd->profile;
+   if (cmd->merge.image || (profile && profile->watching)) {
+      const struct vk_image *image =
+         cmd->merge.image ? cmd->merge.image : profile->image;
+      bool compatible = cmd->vk.runtime_rp_barrier &&
+                        (cmd->merge.image ? cmd->merge.pending != NULL
+                                          : profile->between) &&
                         !pDependencyInfo->bufferMemoryBarrierCount;
       for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
          const VkImageMemoryBarrier2 *bar = &pDependencyInfo->pImageMemoryBarriers[i];
-         compatible &= vk_image_from_handle(bar->image) == cmd->merge.image &&
+         compatible &= vk_image_from_handle(bar->image) == image &&
                        bar->srcQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED &&
                        bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED;
       }
-      if (!compatible)
-         kk_break_render_chain(cmd);
+      if (!compatible) {
+         kk_pass_interrupt(cmd->profile, KK_PASS_cut_barrier);
+         if (cmd->merge.image)
+            kk_break_render_chain(cmd);
+      }
    }
 
    /* TODO_KOSMICKRISP Lighten barriers according to the actual requested
@@ -560,6 +607,8 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        */
       if (cmd->state.gfx.render.samples > 1 ||
           kk_barrier_requires_encoder_split(cmd, pDependencyInfo)) {
+         if (cmd->profile)
+            cmd->profile->counts.split_barrier++;
          kk_apply_attachment_store_ops(cmd, true);
          cs_end(cmd);
          cs_start_render(cmd);

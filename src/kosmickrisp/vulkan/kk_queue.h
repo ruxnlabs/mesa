@@ -11,6 +11,7 @@
 #include "kk_private.h"
 
 #include "kk_cmd_pool.h"
+#include "kk_pass_profile.h"
 
 #include "kosmickrisp/bridge/mtl_types.h"
 
@@ -31,6 +32,14 @@ struct kk_queue {
    uint32_t commits_in_flight;
    mtx_t mutex;
    cnd_t cond;
+#if KK_REMOTE && defined(__linux__)
+   struct {
+      uint32_t id;
+      uint64_t seq, last_ms;
+      uint64_t submits, buffers, reused, chains;
+      struct kk_pass_counts counts;
+   } profile;
+#endif
 };
 
 static inline struct kk_device *

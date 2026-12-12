@@ -388,6 +388,8 @@ kk_isolate_query(struct kk_cmd_buffer *cmd)
    /* A query can be recorded after a LOAD has already been joined. Start
     * a new encoder with the restart descriptor before measuring it. */
    if (cmd->merge.joined && cmd->metal.render) {
+      if (cmd->profile)
+         cmd->profile->counts.split_query++;
       kk_apply_attachment_store_ops(cmd, true);
       cs_end(cmd);
       cs_start_render(cmd);

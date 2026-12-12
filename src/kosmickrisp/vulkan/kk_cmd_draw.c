@@ -251,20 +251,25 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
 /* Restrict the experiment to simple legacy passes. Image usage rules out
  * sampling, storage and input attachments. Match the VkImage itself, never
  * just its memory or the address of a transient framebuffer. */
-static const struct vk_image *
-merge_candidate(const struct kk_cmd_buffer *cmd)
+static enum kk_pass_boundary
+merge_shape(const struct kk_cmd_buffer *cmd)
 {
    const struct vk_render_pass *pass = cmd->vk.render_pass;
    const struct kk_rendering_state *r = &cmd->state.gfx.render;
+   if (r->depth_att.iview || r->stencil_att.iview)
+      return KK_PASS_cut_depth;
+   if (r->color_att_count != 1 || r->samples != 1 ||
+       r->view_mask || r->layer_count != 1)
+      return KK_PASS_cut_multi;
    if (!pass || pass->subpass_count != 1 || pass->attachment_count != 1 ||
-       cmd->in_meta || cmd->vk.labels.size ||
+       cmd->in_meta)
+      return KK_PASS_cut_scope;
+   if (cmd->vk.labels.size ||
        cmd->state.gfx.occlusion.mode != MTL_VISIBILITY_RESULT_MODE_DISABLED ||
        (r->flags & ~VK_RENDERING_LOCAL_READ_CONCURRENT_ACCESS_CONTROL_BIT_KHR) ||
-       r->view_mask || r->layer_count != 1 || r->samples != 1 ||
        !r->rendering_to_whole_framebuffer || r->sample_locations_enable ||
-       r->depth_att.iview || r->stencil_att.iview || r->fsr_att.iview ||
-       r->color_att_count != 1 || r->color_map[0] != 0)
-      return NULL;
+       r->fsr_att.iview || r->color_map[0] != 0)
+      return KK_PASS_cut_state;
 
    const struct kk_attachment *a = &r->color_att[0];
    if (!a->iview || a->flags || a->resolve_mode || a->resolve_iview ||
@@ -273,16 +278,17 @@ merge_candidate(const struct kk_cmd_buffer *cmd)
         a->load_op != VK_ATTACHMENT_LOAD_OP_LOAD) ||
        a->iview->vk.view_type != VK_IMAGE_VIEW_TYPE_2D ||
        a->iview->planes[0].render_is_view)
-      return NULL;
+      return KK_PASS_cut_state;
 
    const struct vk_image *image = a->iview->vk.image;
    const struct kk_image *target = container_of(image, struct kk_image, vk);
    if (!target->color_transfer_only || target->wsi || target->scanout ||
-       image->create_flags || image->external_handle_types ||
-       image->format != VK_FORMAT_R8G8B8A8_UNORM ||
+       image->create_flags || image->external_handle_types)
+      return KK_PASS_cut_usage;
+   if (image->format != VK_FORMAT_R8G8B8A8_UNORM ||
        image->image_type != VK_IMAGE_TYPE_2D || image->array_layers != 1 ||
        image->mip_levels != 1 || image->tiling != VK_IMAGE_TILING_OPTIMAL)
-      return NULL;
+      return KK_PASS_cut_format;
 
    const struct vk_render_pass_attachment *att = &pass->attachments[0];
    const struct vk_subpass *subpass = &pass->subpasses[0];
@@ -292,7 +298,7 @@ merge_candidate(const struct kk_cmd_buffer *cmd)
        (att->initial_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
         !(a->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
           att->initial_layout == VK_IMAGE_LAYOUT_UNDEFINED)))
-      return NULL;
+      return KK_PASS_cut_layout;
 
    const VkPipelineStageFlags2 stages =
       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
@@ -304,9 +310,74 @@ merge_candidate(const struct kk_cmd_buffer *cmd)
       if (dep->flags || dep->src_subpass == dep->dst_subpass ||
           ((dep->src_stage_mask | dep->dst_stage_mask) & ~stages) ||
           ((dep->src_access_mask | dep->dst_access_mask) & ~access))
-         return NULL;
+         return KK_PASS_cut_deps;
    }
-   return image;
+   return KK_PASS_possible;
+}
+
+/* Snapshot observations separately from the real encoder. A passive run
+ * must never park an encoder, skip a barrier, or keep a VkImage alive. */
+static void
+profile_section(struct kk_cmd_buffer *cmd, enum kk_pass_boundary shape)
+{
+   const struct kk_rendering_state *r = &cmd->state.gfx.render;
+   struct kk_pass_profile *p = cmd->profile;
+   struct kk_pass_counts *c = &p->counts;
+   const struct kk_attachment *a = &r->color_att[0];
+   const struct vk_image *image = r->color_att_count == 1 && a->iview
+                                     ? a->iview->vk.image : NULL;
+
+   if (c->sections) {
+      enum kk_pass_boundary reason = p->interruption;
+      /* Target and LOAD are independent of intervening work. Count one
+       * primary rejection, plus the same-image STORE/LOAD opportunity. */
+      if (p->image && image) {
+         if (p->image != image)
+            reason = KK_PASS_cut_target;
+         else if (!p->store || a->load_op != VK_ATTACHMENT_LOAD_OP_LOAD)
+            reason = KK_PASS_cut_load;
+         else
+            c->same_load++;
+      }
+      /* A runtime transition cannot match a missing sole color target.
+       * Report the structural limitation in that case, not a barrier. */
+      if (!p->image || !image)
+         reason = !p->image ? p->shape : shape;
+      else if (reason == KK_PASS_possible)
+         reason = p->shape != KK_PASS_possible ? p->shape : shape;
+      c->boundary[reason]++;
+   }
+
+   c->sections++;
+   if (cmd->in_meta)
+      c->meta++;
+   else if (cmd->vk.render_pass)
+      c->legacy++;
+   else
+      c->dynamic++;
+   c->eligible += shape == KK_PASS_possible;
+   c->depth += r->depth_att.iview || r->stencil_att.iview;
+   c->multi += r->color_att_count != 1 || r->samples != 1 ||
+               r->view_mask || r->layer_count != 1;
+   bool sampled = false, storage = false, swap = false;
+   for (unsigned i = 0; i < r->color_att_count; ++i) {
+      const struct kk_image_view *view = r->color_att[i].iview;
+      if (!view)
+         continue;
+      const struct kk_image *target = container_of(view->vk.image, struct kk_image, vk);
+      sampled |= target->app_sampled;
+      storage |= target->app_storage;
+      swap |= target->wsi || target->scanout;
+   }
+   c->sampled += sampled;
+   c->storage += storage;
+   c->swap += swap;
+   p->image = image;
+   p->store = image && a->store_op == VK_ATTACHMENT_STORE_OP_STORE;
+   p->shape = shape;
+   p->interruption = KK_PASS_possible;
+   p->between = false;
+   p->watching = false;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -503,10 +574,20 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    /* Rendering with no attachments requires pushing the start of the render
     * pass to first pipeline binding to know sample count. */
    cmd->state.gfx.render_pass_descriptor = pass_descriptor;
+   const struct vk_image *candidate = NULL;
+   if (cmd->merge.enabled || cmd->profile) {
+      enum kk_pass_boundary shape = merge_shape(cmd);
+      if (cmd->profile)
+         profile_section(cmd, shape);
+      if (cmd->merge.enabled && shape == KK_PASS_possible)
+         candidate = render->color_att[0].iview->vk.image;
+   }
    if (!no_framebuffer)
-      cs_begin_render_pass(cmd, cmd->merge.enabled ? merge_candidate(cmd) : NULL);
+      cs_begin_render_pass(cmd, candidate);
    else
       kk_break_render_chain(cmd);
+   if (cmd->profile)
+      cmd->profile->watching = true;
 
    /* Store descriptor in case we need to restart the pass at pipeline barrier,
     * but force loads */
@@ -692,16 +773,27 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       .pStencilAttachment = &vk_stencil_att,
    };
 
-   if (cmd->merge.image && cmd->metal.render && !need_meta_resolve &&
-       !cmd->post_render_writes.size && !cmd->ts_resolves.size &&
-       !cmd->ts_stage_map.size && !render->storage_write_available &&
-       !render->ds_write_available && !render->force_attachment_store) {
+   bool can_park = (cmd->merge.image || cmd->profile) && cmd->metal.render &&
+                   !need_meta_resolve && !cmd->post_render_writes.size &&
+                   !cmd->ts_resolves.size && !cmd->ts_stage_map.size &&
+                   !render->storage_write_available &&
+                   !render->ds_write_available && !render->force_attachment_store;
+   if (cmd->profile) {
+      if (!can_park && cmd->profile->shape == KK_PASS_possible)
+         kk_pass_interrupt(cmd->profile, KK_PASS_cut_state);
+      cmd->profile->watching = false;
+   }
+   if (cmd->merge.image && can_park) {
       /* Only STORE on color 0 is eligible. Emit it once at the real end. */
       cmd->merge.pending = cmd->metal.render;
       cmd->metal.render = NULL;
    } else {
       kk_apply_attachment_store_ops(cmd, false);
       cs_end(cmd);
+   }
+   if (cmd->profile) {
+      cmd->profile->watching = true;
+      cmd->profile->between = true;
    }
    mtl_release(cmd->state.gfx.render_pass_descriptor);
    cmd->state.gfx.render_pass_descriptor = NULL;
@@ -1051,6 +1143,8 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
     * current encoder and prepare to restart it */
    bool active_render = cmd->metal.render != NULL;
    if (needs_restart && active_render) {
+      if (cmd->profile)
+         cmd->profile->counts.split_state++;
       if (!color_attachment_map_changed) {
          /* Sample locations changed and color attachment map didn't. */
          kk_apply_attachment_store_ops(cmd, true);
@@ -1824,6 +1918,8 @@ kk_flush_occlusion_count(struct kk_cmd_buffer *cmd)
    if (!cut)
       return;
 
+   if (cmd->profile)
+      cmd->profile->counts.split_query++;
    kk_apply_attachment_store_ops(cmd, true);
    cs_end(cmd);
    kk_cmd_buffer_dirty_all_gfx(cmd);
@@ -2298,8 +2394,17 @@ requires_unroll_flatshade(struct kk_cmd_buffer *cmd,
    return !data->flatshade_first && fs && fs->info.fs.uses_flat_varyings;
 }
 
-static bool
-requires_unroll(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+enum kk_unroll_reason {
+   KK_UNROLL_NONE,
+   KK_UNROLL_FAN,
+   KK_UNROLL_PROMOTE,
+   KK_UNROLL_ROBUST,
+   KK_UNROLL_RESTART,
+   KK_UNROLL_FLAT,
+};
+
+static enum kk_unroll_reason
+unroll_reason(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 {
    /* No need to unroll for tessellation. Robustness is handled by tessellator,
     * restart is not supported for patch lists, and flat-shading does not have a
@@ -2309,17 +2414,63 @@ requires_unroll(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
    bool geom = kk_gs_info(cmd) != NULL;
    if (tess || geom)
-      return false;
-
-   /* Metal does not support triangle fans */
+      return KK_UNROLL_NONE;
    if (data->prim == MESA_PRIM_TRIANGLE_FAN)
-      return true;
+      return KK_UNROLL_FAN;
+   if (requires_unroll_index_promotion(data))
+      return KK_UNROLL_PROMOTE;
+   if (requires_unroll_robustness(cmd, data))
+      return KK_UNROLL_ROBUST;
+   if (requires_unroll_restart(cmd, data))
+      return KK_UNROLL_RESTART;
+   if (requires_unroll_flatshade(cmd, data))
+      return KK_UNROLL_FLAT;
+   return KK_UNROLL_NONE;
+}
 
-   /* Check for remaining unroll conditions */
-   return requires_unroll_index_promotion(data) ||
-          requires_unroll_robustness(cmd, data) ||
-          requires_unroll_restart(cmd, data) ||
-          requires_unroll_flatshade(cmd, data);
+static bool
+unroll_and_profile(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+                   enum kk_unroll_reason reason)
+{
+   if (!cmd->profile)
+      return kk_unroll_geometry(cmd, data);
+
+   /* Count only actual render-to-compute transitions inside the unroll.
+    * The conversion changes the draw's indexed and indirect flags. */
+   const bool direct = !data->indexed && !data->indirect;
+   const enum mesa_prim prim = data->prim;
+   const unsigned vertices = direct && data->draw_count == 1 &&
+                             data->draws[0].firstVertex <= INT32_MAX
+                                ? data->draws[0].vertexCount : 0;
+   const bool small = vertices >= 3 && vertices <= 16;
+   struct kk_pass_counts *c = &cmd->profile->counts;
+   const uint64_t before = c->split_compute;
+   bool ok = kk_unroll_geometry(cmd, data);
+   const uint64_t cuts = c->split_compute - before;
+   switch (reason) {
+   case KK_UNROLL_FAN:
+      c->fan += cuts;
+      if (direct)
+         c->fan_direct += cuts;
+      if (small)
+         c->fan_small += cuts;
+      break;
+   case KK_UNROLL_PROMOTE: c->promote += cuts; break;
+   case KK_UNROLL_ROBUST: c->robust += cuts; break;
+   case KK_UNROLL_RESTART: c->restart += cuts; break;
+   case KK_UNROLL_FLAT:
+      c->flat += cuts;
+      if (small && (prim == MESA_PRIM_TRIANGLES ||
+                    prim == MESA_PRIM_TRIANGLE_STRIP))
+         c->flat_small += cuts;
+      if (vertices == 4 && prim == MESA_PRIM_TRIANGLE_STRIP)
+         c->flat_strip4 += cuts;
+      break;
+   case KK_UNROLL_NONE:
+      assert(!"expected an unroll reason");
+      break;
+   }
+   return ok;
 }
 
 static uint64_t
@@ -2774,7 +2925,8 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    bool geom = kk_gs_info(cmd) != NULL;
 
    /* Unroll geometry. Skip draw if we fail. */
-   if (requires_unroll(cmd, data) && !kk_unroll_geometry(cmd, data))
+   enum kk_unroll_reason reason = unroll_reason(cmd, data);
+   if (reason != KK_UNROLL_NONE && !unroll_and_profile(cmd, data, reason))
       return;
 
    /* A GS reads primitives with adjacency itself. The one made to capture
@@ -2783,7 +2935,7 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    bool adjacency = (!geom || kk_gs_is_passthrough(cmd)) && !tess &&
                     mesa_prim_has_adjacency(data->prim);
    if (adjacency && geom && requires_unroll_restart(cmd, data) &&
-       !kk_unroll_geometry(cmd, data))
+       !unroll_and_profile(cmd, data, KK_UNROLL_RESTART))
       return;
 
    if (adjacency && !kk_unroll_adjacency(cmd, data))

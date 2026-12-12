@@ -12,6 +12,7 @@
 
 #include "kk_descriptor_set.h"
 #include "kk_image.h"
+#include "kk_pass_profile.h"
 #include "kk_nir_lower_vbo.h"
 #include "kk_shader.h"
 
@@ -362,6 +363,7 @@ struct kk_cmd_buffer {
       bool joined;
       unsigned starts, joins;
    } merge;
+   struct kk_pass_profile *profile;
 };
 
 VK_DEFINE_HANDLE_CASTS(kk_cmd_buffer, vk.base, VkCommandBuffer,
@@ -405,6 +407,7 @@ void cs_end(struct kk_cmd_buffer *cmd);
 static inline void
 kk_break_render_chain(struct kk_cmd_buffer *cmd)
 {
+   kk_pass_interrupt(cmd->profile, KK_PASS_cut_other);
    if (cmd->merge.pending)
       cs_end(cmd);
    cmd->merge.image = NULL;
