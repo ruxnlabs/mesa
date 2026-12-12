@@ -5,14 +5,18 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* One entry per rendering section or per boundary, never per draw. Keep the
- * counter list shared between recording, submit aggregation and the wire. */
+/* Shared between recording, submit aggregation and the wire. */
 #define KK_PASS_COUNTERS(X)                                                    \
    X(sections) X(legacy) X(dynamic) X(meta) X(render) X(compute) X(joined)     \
    X(eligible) X(depth) X(multi) X(sampled) X(storage) X(swap) X(same_load)    \
    X(split_compute) X(split_barrier) X(split_state) X(split_query)             \
    X(fan) X(fan_direct) X(promote) X(robust) X(restart) X(flat)                \
-   X(fan_small) X(flat_small) X(flat_strip4)
+   X(fan_small) X(flat_small) X(flat_strip4)                                   \
+   X(fan_multi) X(flat_multi) X(promote_u8) X(promote_u16)                     \
+   X(fan_32) X(fan_64) X(fan_128) X(fan_256) X(fan_over)                       \
+   X(flat_32) X(flat_64) X(flat_128) X(flat_256) X(flat_over)                  \
+   X(tess) X(gs_prerast)                                                       \
+   X(flat_line) X(flat_indexed) X(fast_draws) X(table_bytes)
 
 #define KK_PASS_BOUNDARIES(X)                                                  \
    X(possible) X(cut_barrier) X(cut_compute) X(cut_other) X(cut_target)        \

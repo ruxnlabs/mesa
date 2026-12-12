@@ -32,6 +32,8 @@
 #if KK_REMOTE && defined(__linux__)
 #include "util/u_debug.h"
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_small_draws, "KK_KOSM_SMALL_DRAWS", false)
+DEBUG_GET_ONCE_BOOL_OPTION(kosm_multi_draws, "KK_KOSM_MULTI_DRAWS", false)
+DEBUG_GET_ONCE_NUM_OPTION(kosm_draw_limit, "KK_KOSM_SMALL_DRAW_LIMIT", 16)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_pass_profile, "KK_KOSM_PASS_PROFILE", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_passes, "KK_KOSM_MERGE_PASSES", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_stats, "KK_KOSM_MERGE_STATS", false)
@@ -279,10 +281,13 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    if (cmd->profile)
       *cmd->profile = (struct kk_pass_profile){0};
    cmd->merge.starts = cmd->merge.joins = 0;
-   cmd->small_draws = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
-                      debug_get_option_kosm_small_draws();
-   if (cmd->small_draws)
-      memset(cmd->small_indices, 0, sizeof(cmd->small_indices));
+   cmd->small_draw_limit = 0;
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       debug_get_option_kosm_small_draws()) {
+      cmd->small_draw_limit = CLAMP(debug_get_option_kosm_draw_limit(), 16, 128);
+      cmd->multi_draws = debug_get_option_kosm_multi_draws();
+      memset(cmd->small_capacity, 0, sizeof(cmd->small_capacity));
+   }
 #endif
    cmd->enqueue_for_replay =
       !(pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&

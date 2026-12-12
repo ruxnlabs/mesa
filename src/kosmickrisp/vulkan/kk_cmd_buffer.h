@@ -364,7 +364,9 @@ struct kk_cmd_buffer {
       unsigned starts, joins;
    } merge;
    struct kk_pass_profile *profile;
-   bool small_draws;
+   bool multi_draws;
+   uint8_t small_draw_limit;
+   uint8_t small_capacity[4];
    uint64_t small_indices[4]; /* per recording, owned by the uploader */
 };
 

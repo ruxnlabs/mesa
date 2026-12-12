@@ -1308,7 +1308,8 @@ struct kk_draw_command {
    bool indexed;
    bool restart;
    bool flatshade_first;
-   uint8_t pad_[3];
+   bool prefix_indices;
+   uint8_t pad_[2];
    uint32_t predicate_count;
    enum kk_predicate_op predicate_op[2];
    uint32_t draw_count;
@@ -2429,39 +2430,44 @@ unroll_reason(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    return KK_UNROLL_NONE;
 }
 
-/* For these topologies every shorter draw is a prefix of the 16-vertex
- * index sequence. Use the same winding and provoking-vertex helpers as
- * poly_unroll_geometry. Having the vertex count on the CPU lets the render
- * encoder stay open, with no compute dispatch or indirect draw needed. */
-#define KK_SMALL_VERTICES 16
-
-static bool
-small_draw_supported(const struct kk_draw_command *data,
-                     enum kk_unroll_reason reason)
+/* A prefix of the same index table works for every shorter draw of
+ * these topologies. Validate the entire batch before changing any state. */
+static unsigned
+direct_triangle_vertices(const struct kk_draw_command *data,
+                         enum kk_unroll_reason reason)
 {
-   if (data->indexed || data->indirect || data->draw_count != 1)
-      return false;
-   const VkDrawIndirectCommand *d = &data->draws[0];
-   if (d->vertexCount < 3 || d->vertexCount > KK_SMALL_VERTICES ||
-       d->firstVertex > INT32_MAX ||
-       (data->restart && data->restart_index < d->vertexCount))
-      return false;
-   return reason == KK_UNROLL_FAN ||
-          (reason == KK_UNROLL_FLAT && (data->prim == MESA_PRIM_TRIANGLES ||
-                                        data->prim == MESA_PRIM_TRIANGLE_STRIP));
+   if (data->indexed || data->indirect)
+      return 0;
+   if (reason != KK_UNROLL_FAN &&
+       !(reason == KK_UNROLL_FLAT && (data->prim == MESA_PRIM_TRIANGLES ||
+                                     data->prim == MESA_PRIM_TRIANGLE_STRIP)))
+      return 0;
+   unsigned longest = 0;
+   for (unsigned i = 0; i < data->draw_count; ++i) {
+      const VkDrawIndirectCommand *d = &data->draws[i];
+      if (d->vertexCount < 3 || d->firstVertex > INT32_MAX ||
+          (data->restart && data->restart_index < d->vertexCount))
+         return 0;
+      longest = MAX2(longest, d->vertexCount);
+   }
+   return longest;
 }
 
 static bool
-small_draw_indices(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+small_draw_indices(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+                   unsigned longest)
 {
    const enum mesa_prim mode = data->prim;
    const bool first = data->flatshade_first;
    const unsigned slot = mode == MESA_PRIM_TRIANGLE_FAN ? (first ? 0 : 1)
                          : mode == MESA_PRIM_TRIANGLES ? 2 : 3;
-   const unsigned max_prims =
-      u_decomposed_prims_for_vertices(mode, KK_SMALL_VERTICES);
+   /* Grow lazily. Previously recorded draws retain their upload until reset. */
+   unsigned capacity = MAX2(cmd->small_capacity[slot], 16u);
+   while (capacity < longest)
+      capacity *= 2;
+   const unsigned max_prims = u_decomposed_prims_for_vertices(mode, capacity);
    const unsigned bytes = 3 * max_prims * sizeof(uint32_t);
-   if (!cmd->small_indices[slot]) {
+   if (capacity > cmd->small_capacity[slot]) {
       struct kk_ptr ptr = kk_pool_alloc(cmd, bytes, 16);
       if (unlikely(!ptr.cpu || !ptr.gpu)) {
          if (!vk_command_buffer_has_error(&cmd->vk))
@@ -2476,26 +2482,20 @@ small_draw_indices(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
                poly_vertex_id_for_topology(mode, first, i, v, max_prims);
          }
       }
+      cmd->small_capacity[slot] = capacity;
       cmd->small_indices[slot] = ptr.gpu;
+      if (cmd->profile)
+         cmd->profile->counts.table_bytes += bytes;
    }
 
-   const VkDrawIndirectCommand in = data->draws[0];
-   data->indexed_draws[0] = (VkDrawIndexedIndirectCommand){
-      .indexCount = 3 * u_decomposed_prims_for_vertices(mode, in.vertexCount),
-      .instanceCount = in.instanceCount,
-      .vertexOffset = (int32_t)in.firstVertex,
-      .firstInstance = in.firstInstance,
-   };
+   /* Keep the original VkDrawIndirectCommand stride and draw IDs. Convert
+    * counts in build_draw_data instead of widening the command array. */
+   data->prefix_indices = true;
    data->index_buffer = (struct kk_addr_range){
       .addr = cmd->small_indices[slot],
       .range = bytes,
    };
-   data->prim = MESA_PRIM_TRIANGLES;
-   data->indexed = true;
    data->index_buffer_el_size_B = sizeof(uint32_t);
-   data->restart = false;
-   data->restart_index = UINT32_MAX;
-   data->flatshade_first = true;
    return true;
 }
 
@@ -2503,18 +2503,30 @@ static bool
 unroll_and_profile(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
                    enum kk_unroll_reason reason)
 {
-   const bool small = (cmd->small_draws || cmd->profile) &&
-                      small_draw_supported(data, reason);
-   if (cmd->small_draws && small)
-      return small_draw_indices(cmd, data);
+   if (!cmd->small_draw_limit && !cmd->profile)
+      return kk_unroll_geometry(cmd, data);
+
+   const bool indexed = data->indexed;
+   const bool direct = !indexed && !data->indirect;
+   const bool multi = direct && data->draw_count > 1;
+   const bool check = !multi || (cmd->small_draw_limit && cmd->multi_draws);
+   const unsigned longest = check ? direct_triangle_vertices(data, reason) : 0;
+   if (longest && longest <= cmd->small_draw_limit) {
+      bool ok = small_draw_indices(cmd, data, longest);
+      if (ok && cmd->profile)
+         cmd->profile->counts.fast_draws += data->draw_count;
+      return ok;
+   }
    if (!cmd->profile)
       return kk_unroll_geometry(cmd, data);
 
-   /* Count only actual render-to-compute transitions inside the unroll.
-    * The conversion changes the draw's indexed and indirect flags. */
-   const bool direct = !data->indexed && !data->indirect;
-   const bool strip4 = small && data->prim == MESA_PRIM_TRIANGLE_STRIP &&
-                       data->draws[0].vertexCount == 4;
+   /* Snapshot the input flags before unrolling mutates the draw. */
+   const bool u8 = data->index_buffer_el_size_B == sizeof(uint8_t);
+   const bool line = direct && (data->prim == MESA_PRIM_LINES ||
+                                data->prim == MESA_PRIM_LINE_STRIP);
+   const unsigned n = multi ? 0 : longest;
+   const bool small = n && n <= 16;
+   const bool strip4 = n == 4 && data->prim == MESA_PRIM_TRIANGLE_STRIP;
    struct kk_pass_counts *c = &cmd->profile->counts;
    const uint64_t before = c->split_compute;
    bool ok = kk_unroll_geometry(cmd, data);
@@ -2524,16 +2536,50 @@ unroll_and_profile(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
       c->fan += cuts;
       if (direct)
          c->fan_direct += cuts;
-      if (small)
+      if (multi)
+         c->fan_multi += cuts;
+      else if (small)
          c->fan_small += cuts;
+      else if (n > 256)
+         c->fan_over += cuts;
+      else if (n > 128)
+         c->fan_256 += cuts;
+      else if (n > 64)
+         c->fan_128 += cuts;
+      else if (n > 32)
+         c->fan_64 += cuts;
+      else if (n > 16)
+         c->fan_32 += cuts;
       break;
-   case KK_UNROLL_PROMOTE: c->promote += cuts; break;
+   case KK_UNROLL_PROMOTE:
+      c->promote += cuts;
+      if (u8)
+         c->promote_u8 += cuts;
+      else
+         c->promote_u16 += cuts;
+      break;
    case KK_UNROLL_ROBUST: c->robust += cuts; break;
    case KK_UNROLL_RESTART: c->restart += cuts; break;
    case KK_UNROLL_FLAT:
       c->flat += cuts;
-      if (small)
+      if (multi)
+         c->flat_multi += cuts;
+      else if (small)
          c->flat_small += cuts;
+      else if (indexed)
+         c->flat_indexed += cuts;
+      else if (line)
+         c->flat_line += cuts;
+      else if (n > 256)
+         c->flat_over += cuts;
+      else if (n > 128)
+         c->flat_256 += cuts;
+      else if (n > 64)
+         c->flat_128 += cuts;
+      else if (n > 32)
+         c->flat_64 += cuts;
+      else if (n > 16)
+         c->flat_32 += cuts;
       if (strip4)
          c->flat_strip4 += cuts;
       break;
@@ -2943,11 +2989,11 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    /* Emulated stages rasterize a primitive of their own */
    bool emulated =
       cmd->state.shaders[MESA_SHADER_TESS_EVAL] || kk_gs_info(cmd) != NULL;
+   enum mesa_prim prim = data->prefix_indices ? MESA_PRIM_TRIANGLES : data->prim;
    struct kk_draw_data draw = {
       .index.gpu = data->index_buffer,
       .index.el_size_B = data->index_buffer_el_size_B,
-      .primitive_type =
-         emulated ? 0u : mesa_prim_to_mtl_primitive_type(data->prim),
+      .primitive_type = emulated ? 0u : mesa_prim_to_mtl_primitive_type(prim),
    };
 
    if (data->indirect) {
@@ -2968,8 +3014,10 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
                                 : 0u;
    } else {
       VkDrawIndirectCommand draw_cmd = data->draws[draw_id];
-      draw.grid = kk_grid_3d(draw_cmd.vertexCount, draw_cmd.instanceCount,
-                             draw_cmd.firstInstance);
+      unsigned count = draw_cmd.vertexCount;
+      if (data->prefix_indices)
+         count = 3 * u_decomposed_prims_for_vertices(data->prim, count);
+      draw.grid = kk_grid_3d(count, draw_cmd.instanceCount, draw_cmd.firstInstance);
       draw.vertex_offset = draw_cmd.firstVertex;
    }
 
@@ -3027,10 +3075,20 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
                                  draw_ids ? draw_ids[i] : i, &draw_data,
                                  gs_restart);
 
-      if (tess)
+      if (tess) {
+         struct kk_pass_profile *p = cmd->profile;
+         uint64_t before = p ? p->counts.split_compute : 0;
          draw_data = kk_launch_tess(cmd, draw_data);
-      if (geom)
+         if (p)
+            p->counts.tess += p->counts.split_compute - before;
+      }
+      if (geom) {
+         struct kk_pass_profile *p = cmd->profile;
+         uint64_t before = p ? p->counts.split_compute : 0;
          draw_data = kk_launch_gs_prerast(cmd, data, draw_data, gs_restart);
+         if (p)
+            p->counts.gs_prerast += p->counts.split_compute - before;
+      }
 
       /* TODO_KOSMICKRISP Remove this once unroll, tess and any compute does not
        * split render pass */
