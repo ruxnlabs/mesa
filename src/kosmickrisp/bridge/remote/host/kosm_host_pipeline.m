@@ -118,7 +118,7 @@ struct kosm_host_pipelines {
    dispatch_semaphore_t slots;   /* builds of the queue in Metal's compiler */
    dispatch_queue_t save_queue;  /* archiver builds and saves, QoS background */
    dispatch_block_t delayed_save; /* owned and cancelled on save_queue */
-   dispatch_group_t inflight;    /* every queued build */
+   dispatch_group_t inflight;    /* builds, archiver work and the stats timer */
    os_unfair_lock lib_lock;
    NSMutableDictionary<NSData *, id<MTLLibrary>> *libraries;
    struct recent_render *recent;
@@ -450,6 +450,12 @@ report_start(struct kosm_host_pipelines *p)
               p->st.wait_ns / 1e6, p->st.wait_max_ns / 1e6, (unsigned long long)p->st.archive_hits,
               (unsigned long long)p->st.archived, (unsigned long long)p->st.saves,
               (unsigned long long)p->st.archive_bytes, (unsigned long long)p->st.render_hits);
+   });
+   /* Cancellation is asynchronous. A running event handler still reads p. */
+   dispatch_group_t group = p->inflight;
+   dispatch_group_enter(group);
+   dispatch_source_set_cancel_handler(p->reporter, ^{
+      dispatch_group_leave(group);
    });
    dispatch_resume(p->reporter);
 }
@@ -1087,6 +1093,9 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
       dispatch_source_cancel(p->reporter);
    dispatch_group_wait(p->opened, DISPATCH_TIME_FOREVER);
    dispatch_group_wait(p->inflight, DISPATCH_TIME_FOREVER);
+   /* A waiter may have finished the build while its original queue turn
+    * was acquiring a slot. That turn still needs the owner's semaphore. */
+   dispatch_sync(p->queue, ^{});
    /* A delayed save can still be queued after the last build has finished. */
    dispatch_sync(p->save_queue, ^{
       if (p->delayed_save)
