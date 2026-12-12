@@ -12,6 +12,7 @@
 
 #include "kk_descriptor_set.h"
 #include "kk_image.h"
+#include "kk_pass_profile.h"
 #include "kk_nir_lower_vbo.h"
 #include "kk_shader.h"
 
@@ -348,12 +349,25 @@ struct kk_cmd_buffer {
    bool uses_heap;
    /* True while inside kk_meta_begin .. kk_meta_end. */
    bool in_meta;
-   /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
-    * enqueueing in the trampolines since they can never be replayed. */
-   bool one_time_submit;
-   /* Metal command buffers are single-shot: a resubmission must re-record
-    * by replaying the enqueued commands (see rerecord_cmd_buffer). */
+   /* Primary dispatch saves a second copy only for guest-side replay. */
+   bool enqueue_for_replay;
+   /* Native Metal must re-record on resubmission. Remote streams are reusable. */
    bool submitted;
+
+   /* Linux remote only. Keep the parked encoder outside metal.render
+    * until the next compatible Vulkan render pass starts. */
+   struct {
+      bool enabled;
+      const struct vk_image *image;
+      mtl_render_encoder *pending;
+      bool joined;
+      unsigned starts, joins;
+   } merge;
+   struct kk_pass_profile *profile;
+   bool multi_draws;
+   uint16_t small_draw_limit;
+   uint16_t small_capacity[4];
+   uint64_t small_indices[4]; /* per recording, owned by the uploader */
 };
 
 VK_DEFINE_HANDLE_CASTS(kk_cmd_buffer, vk.base, VkCommandBuffer,
@@ -388,9 +402,20 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
 };
 
 void cs_start_render(struct kk_cmd_buffer *cmd);
+void cs_begin_render_pass(struct kk_cmd_buffer *cmd,
+                          const struct vk_image *candidate);
 mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
 mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
 void cs_end(struct kk_cmd_buffer *cmd);
+
+static inline void
+kk_break_render_chain(struct kk_cmd_buffer *cmd)
+{
+   kk_pass_interrupt(cmd->profile, KK_PASS_cut_other);
+   if (cmd->merge.pending)
+      cs_end(cmd);
+   cmd->merge.image = NULL;
+}
 void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
                                         uint64_t addr);
 

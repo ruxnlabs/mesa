@@ -73,6 +73,10 @@ struct kk_image {
     * has pages, whatever else it is. */
    bool wsi;
 
+   /* Before internal transfer support adds SAMPLED to vk.usage. */
+   bool color_transfer_only;
+   bool app_sampled, app_storage;
+
    uint8_t plane_count;
    struct kk_image_plane planes[3];
 };

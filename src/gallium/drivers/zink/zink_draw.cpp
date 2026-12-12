@@ -759,10 +759,20 @@ zink_draw_finish(struct zink_context *ctx,
          } else
             VKCTX(CmdDrawIndexedIndirect)(bs->cmdbuf, indirect->obj->buffer, dindirect->offset, dindirect->draw_count, dindirect->stride);
       } else {
+         /* Both tables put LAST first by rotating each triangle. Override
+          * only this draw, after all state emission and nested draws. */
+         const bool first = DYNAMIC_STATE >= ZINK_DYNAMIC_STATE3 && draws->start != 0 &&
+                            !dinfo->has_user_indices && dinfo->index.resource &&
+                            (dinfo->index.resource == ctx->quad_indices ||
+                             dinfo->index.resource == ctx->quad_strip_indices);
+         if (first)
+            VKCTX(CmdSetProvokingVertexModeEXT)(bs->cmdbuf, VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
          if (need_index_buffer_unref)
             draw_indexed_need_index_buffer_unref(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid);
          else
             draw_indexed<HAS_MULTIDRAW>(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid);
+         if (first)
+            VKCTX(CmdSetProvokingVertexModeEXT)(bs->cmdbuf, VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
       }
    } else {
       if (so_target && screen->info.tf_props.transformFeedbackDraw) {
@@ -1143,6 +1153,128 @@ zink_draw_atoms(struct zink_context *ctx,
                                                               work_count, have_streamout, needs_drawid);
 }
 
+/* Gallium expands array quad strips to indexed quads. Verify every
+ * corner, including every subdraw, before replacing their index buffer.
+ * Matching a prefix, a buffer identity or a previous draw is insufficient. */
+static bool
+match_quad_strips(const uint16_t *src, bool last, const struct pipe_draw_start_count_bias *draws,
+                  unsigned num_draws, unsigned capacity, struct pipe_draw_start_count_bias *converted)
+{
+   for (unsigned i = 0; i < num_draws; ++i) {
+      const uint16_t *p = src + draws[i].start;
+      const unsigned base = p[last ? 1 : 0];
+      if (draws[i].index_bias > INT32_MAX - (int)base)
+         return false;
+      for (unsigned j = 0; j < draws[i].count; j += 4, p += 4) {
+         const unsigned v = base + j / 2;
+         /* u_indices_gen.py emits 2013 for LAST and 0132 for FIRST. */
+         if (last ? (p[0] != v + 2 || p[1] != v || p[2] != v + 1 || p[3] != v + 3)
+                  : (p[0] != v || p[1] != v + 1 || p[2] != v + 3 || p[3] != v + 2))
+            return false;
+      }
+      converted[i].start = last ? capacity : 0;
+      converted[i].count = draws[i].count / 4 * 6;
+      converted[i].index_bias = draws[i].index_bias + (int)base;
+   }
+   return true;
+}
+
+static bool
+lower_indexed_quads(struct zink_context *ctx, const struct pipe_draw_info *info,
+                    const struct pipe_draw_start_count_bias *draws, unsigned num_draws,
+                    struct pipe_draw_start_count_bias *converted)
+{
+   if (info->index_size != sizeof(uint16_t) || info->has_user_indices)
+      return false;
+
+   struct pipe_resource *ib = info->index.resource;
+   /* Only read our append-only uploads. An application EBO may have
+    * been written by a shader, or its threaded shadow may already contain
+    * data for a later draw. Do not stage anything or wait for writers. */
+   const unsigned upload = ZINK_RESOURCE_FLAG_STREAM_UPLOAD | PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE |
+                           PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT;
+   if (!ib || ib->target != PIPE_BUFFER || !(ib->bind & PIPE_BIND_INDEX_BUFFER) ||
+       (ib->flags & ~PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY) != upload)
+      return false;
+
+   struct zink_resource *res = zink_resource(ib);
+   struct zink_screen *screen = zink_screen(ctx->base.screen);
+   if (!res->obj->host_visible || !res->obj->coherent ||
+       !zink_resource_usage_check_completion_fast(screen, res, ZINK_RESOURCE_ACCESS_WRITE))
+      return false;
+
+   const unsigned capacity = ctx->quad_strip_indices->width0 / (2 * sizeof(uint16_t));
+   for (unsigned i = 0; i < num_draws; ++i) {
+      if (!draws[i].count || draws[i].count % 4 || draws[i].count / 4 > capacity / 6 ||
+          (uint64_t)draws[i].start + draws[i].count > ib->width0 / sizeof(uint16_t))
+         return false;
+   }
+
+   const uint16_t *src = (const uint16_t *)zink_bo_map(screen, res->obj->bo);
+   if (!src)
+      return false;
+   bool matched = match_quad_strips(src, ctx->rast_state->hw_state.pv_last, draws, num_draws, capacity, converted);
+   zink_bo_unmap(screen, res->obj->bo);
+   return matched;
+}
+
+/* The quad GS preserves primitive IDs and emits six vertices per quad.
+ * Only replace it when the application cannot observe the topology
+ * change or the extra indexed vertex references. */
+static bool ATTRIBUTE_NOINLINE
+lower_quads(struct zink_context *ctx, const struct pipe_draw_info *info,
+            const struct pipe_draw_start_count_bias *draw, unsigned num_draws,
+            struct pipe_draw_info *out, struct pipe_draw_start_count_bias *converted)
+{
+   if (info->primitive_restart ||
+       ctx->blitting || ctx->unordered_blitting || ctx->num_so_targets ||
+       ctx->render_condition_active || ctx->bs->active_queries.entries ||
+       !list_is_empty(&ctx->suspended_queries) ||
+       ctx->shader_reads_basevertex || ctx->shader_reads_drawid ||
+       ctx->gfx_stages[MESA_SHADER_TESS_CTRL] || ctx->gfx_stages[MESA_SHADER_TESS_EVAL] ||
+       (ctx->gfx_stages[MESA_SHADER_GEOMETRY] && !ctx->is_generated_gs_bound))
+      return false;
+
+   const auto *rast = ctx->rast_state;
+   const auto *vs = ctx->gfx_stages[MESA_SHADER_VERTEX];
+   const auto *fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
+   if (!rast || rast->base.fill_front != PIPE_POLYGON_MODE_FILL ||
+       rast->base.fill_back != PIPE_POLYGON_MODE_FILL || rast->base.rasterizer_discard ||
+       !vs || vs->has_edgeflags || vs->info.writes_memory || vs->info.has_transform_feedback_varyings ||
+       (vs->info.outputs_written & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT | VARYING_BIT_VIEWPORT_MASK |
+                                    BITFIELD64_BIT(VARYING_SLOT_VIEW_INDEX))) ||
+       !fs || (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) ||
+       BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID) ||
+       BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_BARYCENTRIC_PERSP_COORD) ||
+       BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_BARYCENTRIC_LINEAR_COORD))
+      return false;
+
+   /* Threaded multidraw records may omit the original index bounds. */
+   *out = {};
+   out->mode = MESA_PRIM_TRIANGLES;
+   out->index_size = sizeof(uint16_t);
+   out->start_instance = info->start_instance;
+   out->instance_count = info->instance_count;
+   out->increment_draw_id = info->increment_draw_id;
+   if (info->index_size) {
+      if (!lower_indexed_quads(ctx, info, draw, num_draws, converted))
+         return false;
+      out->index.resource = ctx->quad_strip_indices;
+      out->index_bias_varies = num_draws > 1;
+      return true;
+   }
+
+   const unsigned capacity = ctx->quad_indices->width0 / (2 * sizeof(uint16_t));
+   if (num_draws != 1 || draw->count < 4 || draw->count % 4 || draw->start > INT32_MAX ||
+       draw->count / 4 > capacity / 6)
+      return false;
+   out->index.resource = ctx->quad_indices;
+   converted->start = rast->hw_state.pv_last ? capacity : 0;
+   converted->count = draw->count / 4 * 6;
+   converted->index_bias = (int)draw->start;
+   return true;
+}
+
 template <zink_multidraw HAS_MULTIDRAW, zink_dynamic_state DYNAMIC_STATE, bool BATCH_CHANGED, zink_draw_vbs VBS>
 ALWAYS_INLINE static void
 zink_draw(struct pipe_context *pctx,
@@ -1163,6 +1295,16 @@ zink_draw(struct pipe_context *pctx,
 
    struct zink_context *ctx = zink_context(pctx);
    struct zink_screen *screen = zink_screen(pctx->screen);
+   struct pipe_draw_info quad_info;
+   struct pipe_draw_start_count_bias quad_draws[8];
+   if (VBS != ZINK_VBS_VERTEX_STATE && DYNAMIC_STATE >= ZINK_DYNAMIC_STATE3 &&
+       unlikely(dinfo->mode == MESA_PRIM_QUADS) && !dindirect &&
+       (dinfo->index_size ? ctx->quad_strip_indices != NULL : ctx->quad_indices && !drawid_offset) &&
+       num_draws <= ARRAY_SIZE(quad_draws) &&
+       lower_quads(ctx, dinfo, draws, num_draws, &quad_info, quad_draws)) {
+      dinfo = &quad_info;
+      draws = quad_draws;
+   }
    struct zink_batch_state *bs = ctx->bs;
    struct zink_so_target *so_target =
       dindirect && dindirect->count_from_stream_output ?
@@ -1207,6 +1349,8 @@ zink_draw(struct pipe_context *pctx,
    struct pipe_resource *index_buffer = NULL;
    if (index_size > 0) {
       if (dinfo->has_user_indices) {
+         /* A transient upload replaces the bound buffer, including the quad table. */
+         ctx->index_buffer = NULL;
          if (!util_upload_index_buffer(pctx, dinfo, &draws[0], &index_buffer, &index_offset, 4)) {
             debug_printf("util_upload_index_buffer() failed\n");
             if (VBS == ZINK_VBS_UNOWNED)

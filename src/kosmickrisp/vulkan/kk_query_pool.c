@@ -382,12 +382,28 @@ kk_pipeline_stages_to_mtl_render_stage(VkPipelineStageFlags2 vk_flags)
    return MTL_RENDER_STAGE_TILE;
 }
 
+static void
+kk_isolate_query(struct kk_cmd_buffer *cmd)
+{
+   /* A query can be recorded after a LOAD has already been joined. Start
+    * a new encoder with the restart descriptor before measuring it. */
+   if (cmd->merge.joined && cmd->metal.render) {
+      if (cmd->profile)
+         cmd->profile->counts.split_query++;
+      kk_apply_attachment_store_ops(cmd, true);
+      cs_end(cmd);
+      cs_start_render(cmd);
+   }
+   kk_break_render_chain(cmd);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
                       VkPipelineStageFlags2 stage, VkQueryPool queryPool,
                       uint32_t query)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   kk_isolate_query(cmd);
    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_physical_device *pdev = kk_device_physical(dev);
@@ -469,6 +485,7 @@ kk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                            uint32_t index)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   kk_isolate_query(cmd);
    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
 
    if (kk_pool_is_xfb(pool)) {
@@ -493,6 +510,7 @@ kk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                          uint32_t query, uint32_t index)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   kk_isolate_query(cmd);
    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
 
    if (kk_pool_is_xfb(pool)) {

@@ -22,7 +22,10 @@
 #include "kosmickrisp/libkk/kk_tessellator.h"
 
 #include "poly/geometry.h"
+#include "poly/prim.h"
 #include "poly/tessellator.h"
+
+#include "util/stack_array.h"
 
 #include "vulkan/runtime/vk_render_pass.h"
 #include "vulkan/util/vk_format.h"
@@ -248,6 +251,138 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
    }
 }
 
+/* Restrict the experiment to simple legacy passes. Image usage rules out
+ * sampling, storage and input attachments. Match the VkImage itself, never
+ * just its memory or the address of a transient framebuffer. */
+static enum kk_pass_boundary
+merge_shape(const struct kk_cmd_buffer *cmd)
+{
+   const struct vk_render_pass *pass = cmd->vk.render_pass;
+   const struct kk_rendering_state *r = &cmd->state.gfx.render;
+   if (r->depth_att.iview || r->stencil_att.iview)
+      return KK_PASS_cut_depth;
+   if (r->color_att_count != 1 || r->samples != 1 ||
+       r->view_mask || r->layer_count != 1)
+      return KK_PASS_cut_multi;
+   if (!pass || pass->subpass_count != 1 || pass->attachment_count != 1 ||
+       cmd->in_meta)
+      return KK_PASS_cut_scope;
+   if (cmd->vk.labels.size ||
+       cmd->state.gfx.occlusion.mode != MTL_VISIBILITY_RESULT_MODE_DISABLED ||
+       (r->flags & ~VK_RENDERING_LOCAL_READ_CONCURRENT_ACCESS_CONTROL_BIT_KHR) ||
+       !r->rendering_to_whole_framebuffer || r->sample_locations_enable ||
+       r->fsr_att.iview || r->color_map[0] != 0)
+      return KK_PASS_cut_state;
+
+   const struct kk_attachment *a = &r->color_att[0];
+   if (!a->iview || a->flags || a->resolve_mode || a->resolve_iview ||
+       a->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
+       (a->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+        a->load_op != VK_ATTACHMENT_LOAD_OP_LOAD) ||
+       a->iview->vk.view_type != VK_IMAGE_VIEW_TYPE_2D ||
+       a->iview->planes[0].render_is_view)
+      return KK_PASS_cut_state;
+
+   const struct vk_image *image = a->iview->vk.image;
+   const struct kk_image *target = container_of(image, struct kk_image, vk);
+   if (!target->color_transfer_only || target->wsi || target->scanout ||
+       image->create_flags || image->external_handle_types)
+      return KK_PASS_cut_usage;
+   if (image->format != VK_FORMAT_R8G8B8A8_UNORM ||
+       image->image_type != VK_IMAGE_TYPE_2D || image->array_layers != 1 ||
+       image->mip_levels != 1 || image->tiling != VK_IMAGE_TILING_OPTIMAL)
+      return KK_PASS_cut_format;
+
+   const struct vk_render_pass_attachment *att = &pass->attachments[0];
+   const struct vk_subpass *subpass = &pass->subpasses[0];
+   if (subpass->attachment_count != 1 || subpass->color_count != 1 ||
+       subpass->color_attachments[0].layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+       att->final_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
+       (att->initial_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+        !(a->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+          att->initial_layout == VK_IMAGE_LAYOUT_UNDEFINED)))
+      return KK_PASS_cut_layout;
+
+   const VkPipelineStageFlags2 stages =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   const VkAccessFlags2 access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_2_TRANSFER_READ_BIT;
+   for (unsigned i = 0; i < pass->dependency_count; i++) {
+      const struct vk_subpass_dependency *dep = &pass->dependencies[i];
+      if (dep->flags || dep->src_subpass == dep->dst_subpass ||
+          ((dep->src_stage_mask | dep->dst_stage_mask) & ~stages) ||
+          ((dep->src_access_mask | dep->dst_access_mask) & ~access))
+         return KK_PASS_cut_deps;
+   }
+   return KK_PASS_possible;
+}
+
+/* Snapshot observations separately from the real encoder. A passive run
+ * must never park an encoder, skip a barrier, or keep a VkImage alive. */
+static void
+profile_section(struct kk_cmd_buffer *cmd, enum kk_pass_boundary shape)
+{
+   const struct kk_rendering_state *r = &cmd->state.gfx.render;
+   struct kk_pass_profile *p = cmd->profile;
+   struct kk_pass_counts *c = &p->counts;
+   const struct kk_attachment *a = &r->color_att[0];
+   const struct vk_image *image = r->color_att_count == 1 && a->iview
+                                     ? a->iview->vk.image : NULL;
+
+   if (c->sections) {
+      enum kk_pass_boundary reason = p->interruption;
+      /* Target and LOAD are independent of intervening work. Count one
+       * primary rejection, plus the same-image STORE/LOAD opportunity. */
+      if (p->image && image) {
+         if (p->image != image)
+            reason = KK_PASS_cut_target;
+         else if (!p->store || a->load_op != VK_ATTACHMENT_LOAD_OP_LOAD)
+            reason = KK_PASS_cut_load;
+         else
+            c->same_load++;
+      }
+      /* A runtime transition cannot match a missing sole color target.
+       * Report the structural limitation in that case, not a barrier. */
+      if (!p->image || !image)
+         reason = !p->image ? p->shape : shape;
+      else if (reason == KK_PASS_possible)
+         reason = p->shape != KK_PASS_possible ? p->shape : shape;
+      c->boundary[reason]++;
+   }
+
+   c->sections++;
+   if (cmd->in_meta)
+      c->meta++;
+   else if (cmd->vk.render_pass)
+      c->legacy++;
+   else
+      c->dynamic++;
+   c->eligible += shape == KK_PASS_possible;
+   c->depth += r->depth_att.iview || r->stencil_att.iview;
+   c->multi += r->color_att_count != 1 || r->samples != 1 ||
+               r->view_mask || r->layer_count != 1;
+   bool sampled = false, storage = false, swap = false;
+   for (unsigned i = 0; i < r->color_att_count; ++i) {
+      const struct kk_image_view *view = r->color_att[i].iview;
+      if (!view)
+         continue;
+      const struct kk_image *target = container_of(view->vk.image, struct kk_image, vk);
+      sampled |= target->app_sampled;
+      storage |= target->app_storage;
+      swap |= target->wsi || target->scanout;
+   }
+   c->sampled += sampled;
+   c->storage += storage;
+   c->swap += swap;
+   p->image = image;
+   p->store = image && a->store_op == VK_ATTACHMENT_STORE_OP_STORE;
+   p->shape = shape;
+   p->interruption = KK_PASS_possible;
+   p->between = false;
+   p->watching = false;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
@@ -442,8 +577,20 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    /* Rendering with no attachments requires pushing the start of the render
     * pass to first pipeline binding to know sample count. */
    cmd->state.gfx.render_pass_descriptor = pass_descriptor;
+   const struct vk_image *candidate = NULL;
+   if (cmd->merge.enabled || cmd->profile) {
+      enum kk_pass_boundary shape = merge_shape(cmd);
+      if (cmd->profile)
+         profile_section(cmd, shape);
+      if (cmd->merge.enabled && shape == KK_PASS_possible)
+         candidate = render->color_att[0].iview->vk.image;
+   }
    if (!no_framebuffer)
-      cs_start_render(cmd);
+      cs_begin_render_pass(cmd, candidate);
+   else
+      kk_break_render_chain(cmd);
+   if (cmd->profile)
+      cmd->profile->watching = true;
 
    /* Store descriptor in case we need to restart the pass at pipeline barrier,
     * but force loads */
@@ -629,10 +776,28 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       .pStencilAttachment = &vk_stencil_att,
    };
 
-   kk_apply_attachment_store_ops(cmd, false);
-
-   /* Clean up previous encoder */
-   cs_end(cmd);
+   bool can_park = (cmd->merge.image || cmd->profile) && cmd->metal.render &&
+                   !need_meta_resolve && !cmd->post_render_writes.size &&
+                   !cmd->ts_resolves.size && !cmd->ts_stage_map.size &&
+                   !render->storage_write_available &&
+                   !render->ds_write_available && !render->force_attachment_store;
+   if (cmd->profile) {
+      if (!can_park && cmd->profile->shape == KK_PASS_possible)
+         kk_pass_interrupt(cmd->profile, KK_PASS_cut_state);
+      cmd->profile->watching = false;
+   }
+   if (cmd->merge.image && can_park) {
+      /* Only STORE on color 0 is eligible. Emit it once at the real end. */
+      cmd->merge.pending = cmd->metal.render;
+      cmd->metal.render = NULL;
+   } else {
+      kk_apply_attachment_store_ops(cmd, false);
+      cs_end(cmd);
+   }
+   if (cmd->profile) {
+      cmd->profile->watching = true;
+      cmd->profile->between = true;
+   }
    mtl_release(cmd->state.gfx.render_pass_descriptor);
    cmd->state.gfx.render_pass_descriptor = NULL;
 
@@ -981,6 +1146,8 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
     * current encoder and prepare to restart it */
    bool active_render = cmd->metal.render != NULL;
    if (needs_restart && active_render) {
+      if (cmd->profile)
+         cmd->profile->counts.split_state++;
       if (!color_attachment_map_changed) {
          /* Sample locations changed and color attachment map didn't. */
          kk_apply_attachment_store_ops(cmd, true);
@@ -1143,7 +1310,8 @@ struct kk_draw_command {
    bool indexed;
    bool restart;
    bool flatshade_first;
-   uint8_t pad_[3];
+   bool prefix_indices;
+   uint8_t pad_[2];
    uint32_t predicate_count;
    enum kk_predicate_op predicate_op[2];
    uint32_t draw_count;
@@ -1154,13 +1322,13 @@ struct kk_draw_command {
          uint64_t addr;
          uint32_t stride;
       } indirect_command;
-      /* These arrays will be >1 when draw_count is >1 as this struct is
-       * dynamically allocated. */
-      VkDrawIndirectCommand draws[1];
-      VkDrawIndexedIndirectCommand indexed_draws[1];
+      /* Direct commands borrow the caller's array until kk_draw_with_ids
+       * returns. Conversion uploads the array before reusing this union. */
+      const VkDrawIndirectCommand *draws;
+      const VkDrawIndexedIndirectCommand *indexed_draws;
    };
 };
-static_assert(sizeof(struct kk_draw_command) == 88u, "Packed struct");
+static_assert(sizeof(struct kk_draw_command) == 80u, "Packed struct");
 
 struct kk_draw_data {
    /* For non-indirect, 0 is vertex/index count, 1 instance count and 2 first
@@ -1754,6 +1922,8 @@ kk_flush_occlusion_count(struct kk_cmd_buffer *cmd)
    if (!cut)
       return;
 
+   if (cmd->profile)
+      cmd->profile->counts.split_query++;
    kk_apply_attachment_store_ops(cmd, true);
    cs_end(cmd);
    kk_cmd_buffer_dirty_all_gfx(cmd);
@@ -1803,8 +1973,10 @@ kk_convert_to_indirect_draw(struct kk_cmd_buffer *cmd,
 
    uint32_t draw_stride = data->indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                         : sizeof(VkDrawIndirectCommand);
+   const void *draws = data->indexed ? (const void *)data->indexed_draws
+                                     : (const void *)data->draws;
    struct kk_ptr indirect_draw =
-      kk_pool_upload(cmd, &data->draws[0], data->draw_count * draw_stride, 4u);
+      kk_pool_upload(cmd, draws, data->draw_count * draw_stride, 4u);
 
    if (unlikely(!indirect_draw.gpu))
       return false;
@@ -2228,8 +2400,17 @@ requires_unroll_flatshade(struct kk_cmd_buffer *cmd,
    return !data->flatshade_first && fs && fs->info.fs.uses_flat_varyings;
 }
 
-static bool
-requires_unroll(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+enum kk_unroll_reason {
+   KK_UNROLL_NONE,
+   KK_UNROLL_FAN,
+   KK_UNROLL_PROMOTE,
+   KK_UNROLL_ROBUST,
+   KK_UNROLL_RESTART,
+   KK_UNROLL_FLAT,
+};
+
+static enum kk_unroll_reason
+unroll_reason(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 {
    /* No need to unroll for tessellation. Robustness is handled by tessellator,
     * restart is not supported for patch lists, and flat-shading does not have a
@@ -2239,17 +2420,178 @@ requires_unroll(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
    bool geom = kk_gs_info(cmd) != NULL;
    if (tess || geom)
-      return false;
-
-   /* Metal does not support triangle fans */
+      return KK_UNROLL_NONE;
    if (data->prim == MESA_PRIM_TRIANGLE_FAN)
-      return true;
+      return KK_UNROLL_FAN;
+   if (requires_unroll_index_promotion(data))
+      return KK_UNROLL_PROMOTE;
+   if (requires_unroll_robustness(cmd, data))
+      return KK_UNROLL_ROBUST;
+   if (requires_unroll_restart(cmd, data))
+      return KK_UNROLL_RESTART;
+   if (requires_unroll_flatshade(cmd, data))
+      return KK_UNROLL_FLAT;
+   return KK_UNROLL_NONE;
+}
 
-   /* Check for remaining unroll conditions */
-   return requires_unroll_index_promotion(data) ||
-          requires_unroll_robustness(cmd, data) ||
-          requires_unroll_restart(cmd, data) ||
-          requires_unroll_flatshade(cmd, data);
+/* A prefix of the same index table works for every shorter draw of
+ * these topologies. Validate the entire batch before changing any state. */
+static unsigned
+direct_triangle_vertices(const struct kk_draw_command *data,
+                         enum kk_unroll_reason reason)
+{
+   if (data->indexed || data->indirect)
+      return 0;
+   if (reason != KK_UNROLL_FAN &&
+       !(reason == KK_UNROLL_FLAT && (data->prim == MESA_PRIM_TRIANGLES ||
+                                     data->prim == MESA_PRIM_TRIANGLE_STRIP)))
+      return 0;
+   unsigned longest = 0;
+   for (unsigned i = 0; i < data->draw_count; ++i) {
+      const VkDrawIndirectCommand *d = &data->draws[i];
+      if (d->vertexCount < 3 || d->firstVertex > INT32_MAX ||
+          (data->restart && data->restart_index < d->vertexCount))
+         return 0;
+      longest = MAX2(longest, d->vertexCount);
+   }
+   return longest;
+}
+
+static bool
+small_draw_indices(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+                   unsigned longest)
+{
+   const enum mesa_prim mode = data->prim;
+   const bool first = data->flatshade_first;
+   const unsigned slot = mode == MESA_PRIM_TRIANGLE_FAN ? (first ? 0 : 1)
+                         : mode == MESA_PRIM_TRIANGLES ? 2 : 3;
+   /* Grow lazily. Previously recorded draws retain their upload until reset. */
+   unsigned capacity = MAX2(cmd->small_capacity[slot], 16u);
+   while (capacity < longest)
+      capacity *= 2;
+   const unsigned max_prims = u_decomposed_prims_for_vertices(mode, capacity);
+   const unsigned bytes = 3 * max_prims * sizeof(uint32_t);
+   if (capacity > cmd->small_capacity[slot]) {
+      struct kk_ptr ptr = kk_pool_alloc(cmd, bytes, 16);
+      if (unlikely(!ptr.cpu || !ptr.gpu)) {
+         if (!vk_command_buffer_has_error(&cmd->vk))
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return false;
+      }
+      uint32_t *indices = ptr.cpu;
+      for (unsigned i = 0; i < max_prims; ++i) {
+         for (unsigned v = 0; v < 3; ++v) {
+            unsigned out = poly_output_vertex_id_for_topology(mode, first, true, v);
+            indices[3 * i + out] =
+               poly_vertex_id_for_topology(mode, first, i, v, max_prims);
+         }
+      }
+      cmd->small_capacity[slot] = capacity;
+      cmd->small_indices[slot] = ptr.gpu;
+      if (cmd->profile)
+         cmd->profile->counts.table_bytes += bytes;
+   }
+
+   /* Keep the original VkDrawIndirectCommand stride and draw IDs. Convert
+    * counts in build_draw_data instead of widening the command array. */
+   data->prefix_indices = true;
+   data->index_buffer = (struct kk_addr_range){
+      .addr = cmd->small_indices[slot],
+      .range = bytes,
+   };
+   data->index_buffer_el_size_B = sizeof(uint32_t);
+   return true;
+}
+
+static bool
+unroll_and_profile(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+                   enum kk_unroll_reason reason)
+{
+   if (!cmd->small_draw_limit && !cmd->profile)
+      return kk_unroll_geometry(cmd, data);
+
+   const bool indexed = data->indexed;
+   const bool direct = !indexed && !data->indirect;
+   const bool multi = direct && data->draw_count > 1;
+   const bool check = !multi || (cmd->small_draw_limit && cmd->multi_draws);
+   const unsigned longest = check ? direct_triangle_vertices(data, reason) : 0;
+   if (longest && longest <= cmd->small_draw_limit) {
+      bool ok = small_draw_indices(cmd, data, longest);
+      if (ok && cmd->profile)
+         cmd->profile->counts.fast_draws += data->draw_count;
+      return ok;
+   }
+   if (!cmd->profile)
+      return kk_unroll_geometry(cmd, data);
+
+   /* Snapshot the input flags before unrolling mutates the draw. */
+   const bool u8 = data->index_buffer_el_size_B == sizeof(uint8_t);
+   const bool line = direct && (data->prim == MESA_PRIM_LINES ||
+                                data->prim == MESA_PRIM_LINE_STRIP);
+   const unsigned n = multi ? 0 : longest;
+   const bool small = n && n <= 16;
+   const bool strip4 = n == 4 && data->prim == MESA_PRIM_TRIANGLE_STRIP;
+   struct kk_pass_counts *c = &cmd->profile->counts;
+   const uint64_t before = c->split_compute;
+   bool ok = kk_unroll_geometry(cmd, data);
+   const uint64_t cuts = c->split_compute - before;
+   switch (reason) {
+   case KK_UNROLL_FAN:
+      c->fan += cuts;
+      if (direct)
+         c->fan_direct += cuts;
+      if (multi)
+         c->fan_multi += cuts;
+      else if (small)
+         c->fan_small += cuts;
+      else if (n > 256)
+         c->fan_over += cuts;
+      else if (n > 128)
+         c->fan_256 += cuts;
+      else if (n > 64)
+         c->fan_128 += cuts;
+      else if (n > 32)
+         c->fan_64 += cuts;
+      else if (n > 16)
+         c->fan_32 += cuts;
+      break;
+   case KK_UNROLL_PROMOTE:
+      c->promote += cuts;
+      if (u8)
+         c->promote_u8 += cuts;
+      else
+         c->promote_u16 += cuts;
+      break;
+   case KK_UNROLL_ROBUST: c->robust += cuts; break;
+   case KK_UNROLL_RESTART: c->restart += cuts; break;
+   case KK_UNROLL_FLAT:
+      c->flat += cuts;
+      if (multi)
+         c->flat_multi += cuts;
+      else if (small)
+         c->flat_small += cuts;
+      else if (indexed)
+         c->flat_indexed += cuts;
+      else if (line)
+         c->flat_line += cuts;
+      else if (n > 256)
+         c->flat_over += cuts;
+      else if (n > 128)
+         c->flat_256 += cuts;
+      else if (n > 64)
+         c->flat_128 += cuts;
+      else if (n > 32)
+         c->flat_64 += cuts;
+      else if (n > 16)
+         c->flat_32 += cuts;
+      if (strip4)
+         c->flat_strip4 += cuts;
+      break;
+   case KK_UNROLL_NONE:
+      assert(!"expected an unroll reason");
+      break;
+   }
+   return ok;
 }
 
 static uint64_t
@@ -2651,11 +2993,11 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    /* Emulated stages rasterize a primitive of their own */
    bool emulated =
       cmd->state.shaders[MESA_SHADER_TESS_EVAL] || kk_gs_info(cmd) != NULL;
+   enum mesa_prim prim = data->prefix_indices ? MESA_PRIM_TRIANGLES : data->prim;
    struct kk_draw_data draw = {
       .index.gpu = data->index_buffer,
       .index.el_size_B = data->index_buffer_el_size_B,
-      .primitive_type =
-         emulated ? 0u : mesa_prim_to_mtl_primitive_type(data->prim),
+      .primitive_type = emulated ? 0u : mesa_prim_to_mtl_primitive_type(prim),
    };
 
    if (data->indirect) {
@@ -2676,8 +3018,10 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
                                 : 0u;
    } else {
       VkDrawIndirectCommand draw_cmd = data->draws[draw_id];
-      draw.grid = kk_grid_3d(draw_cmd.vertexCount, draw_cmd.instanceCount,
-                             draw_cmd.firstInstance);
+      unsigned count = draw_cmd.vertexCount;
+      if (data->prefix_indices)
+         count = 3 * u_decomposed_prims_for_vertices(data->prim, count);
+      draw.grid = kk_grid_3d(count, draw_cmd.instanceCount, draw_cmd.firstInstance);
       draw.vertex_offset = draw_cmd.firstVertex;
    }
 
@@ -2685,7 +3029,8 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
 }
 
 static void
-kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+                 const uint32_t *draw_ids)
 {
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
@@ -2704,7 +3049,8 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    bool geom = kk_gs_info(cmd) != NULL;
 
    /* Unroll geometry. Skip draw if we fail. */
-   if (requires_unroll(cmd, data) && !kk_unroll_geometry(cmd, data))
+   enum kk_unroll_reason reason = unroll_reason(cmd, data);
+   if (reason != KK_UNROLL_NONE && !unroll_and_profile(cmd, data, reason))
       return;
 
    /* A GS reads primitives with adjacency itself. The one made to capture
@@ -2713,7 +3059,7 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    bool adjacency = (!geom || kk_gs_is_passthrough(cmd)) && !tess &&
                     mesa_prim_has_adjacency(data->prim);
    if (adjacency && geom && requires_unroll_restart(cmd, data) &&
-       !kk_unroll_geometry(cmd, data))
+       !unroll_and_profile(cmd, data, KK_UNROLL_RESTART))
       return;
 
    if (adjacency && !kk_unroll_adjacency(cmd, data))
@@ -2729,13 +3075,24 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
       struct kk_draw_data draw_data = build_draw_data(cmd, data, i);
 
       if (data->upload_mask)
-         kk_upload_per_draw_data(cmd, data->upload_mask, i, &draw_data,
+         kk_upload_per_draw_data(cmd, data->upload_mask,
+                                 draw_ids ? draw_ids[i] : i, &draw_data,
                                  gs_restart);
 
-      if (tess)
+      if (tess) {
+         struct kk_pass_profile *p = cmd->profile;
+         uint64_t before = p ? p->counts.split_compute : 0;
          draw_data = kk_launch_tess(cmd, draw_data);
-      if (geom)
+         if (p)
+            p->counts.tess += p->counts.split_compute - before;
+      }
+      if (geom) {
+         struct kk_pass_profile *p = cmd->profile;
+         uint64_t before = p ? p->counts.split_compute : 0;
          draw_data = kk_launch_gs_prerast(cmd, data, draw_data, gs_restart);
+         if (p)
+            p->counts.gs_prerast += p->counts.split_compute - before;
+      }
 
       /* TODO_KOSMICKRISP Remove this once unroll, tess and any compute does not
        * split render pass */
@@ -2744,6 +3101,33 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
       kk_dispatch_draw(cmd, draw_data);
    }
+}
+
+static void
+kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+{
+   kk_draw_with_ids(cmd, data, NULL);
+}
+
+/* Metal skips empty draws, but DrawIndex includes them. Allocate a remap
+ * only when a live draw follows a hole in the application's array. */
+static bool
+map_multi_draw_id(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+                  uint32_t **ids, uint32_t count, uint32_t id)
+{
+   if (id == data->draw_count || !data->upload_mask)
+      return true;
+   if (!*ids) {
+      *ids = malloc(sizeof(**ids) * count);
+      if (unlikely(!*ids)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return false;
+      }
+      for (unsigned j = 0; j < data->draw_count; ++j)
+         (*ids)[j] = j;
+   }
+   (*ids)[data->draw_count] = id;
+   return true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2768,7 +3152,7 @@ kk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
                             : KK_PREDICATE_NEQ_ZERO,
       .draw_count = 1,
       .predicate_addr[0] = cmd->state.cond_render.address,
-      .draws[0] = {
+      .draws = &(VkDrawIndirectCommand){
          .vertexCount = vertexCount,
          .instanceCount = instanceCount,
          .firstVertex = firstVertex,
@@ -2793,16 +3177,14 @@ kk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
-   /* Build final draw list from parameters */
-   struct kk_draw_command *data =
-      rzalloc_size(NULL, sizeof(struct kk_draw_command) +
-                            sizeof(VkDrawIndirectCommand) * (drawCount - 1u));
-   if (!data) {
+   STACK_ARRAY(VkDrawIndirectCommand, draws, drawCount);
+   if (unlikely(!draws)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
 
-   *data = (struct kk_draw_command){
+   struct kk_draw_command data = {
+      .draws = draws,
       .prim = vk_topology_to_mesa(dyn->ia.primitive_topology),
       .upload_mask = build_per_draw_upload_mask(cmd),
       .predicate_count = cmd->state.cond_render.enabled ? 1u : 0u,
@@ -2812,25 +3194,32 @@ kk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
       .predicate_addr[0] = cmd->state.cond_render.address,
    };
 
+   uint32_t *draw_ids = NULL;
    for (uint32_t i = 0; i < drawCount; ++i) {
       /* Metal validation dislikes empty calls */
       if (pVertexInfo->vertexCount > 0) {
-         data->draws[data->draw_count] = (VkDrawIndirectCommand){
+         if (!map_multi_draw_id(cmd, &data, &draw_ids, drawCount, i)) {
+            STACK_ARRAY_FINISH(draws);
+            return;
+         }
+
+         draws[data.draw_count] = (VkDrawIndirectCommand){
             .vertexCount = pVertexInfo->vertexCount,
             .instanceCount = instanceCount,
             .firstVertex = pVertexInfo->firstVertex,
             .firstInstance = firstInstance,
          };
-         data->draw_count += 1u;
+         data.draw_count += 1u;
       }
 
       pVertexInfo = ((void *)pVertexInfo) + stride;
    }
 
-   if (data->draw_count > 0)
-      kk_draw(cmd, data);
+   if (data.draw_count > 0)
+      kk_draw_with_ids(cmd, &data, draw_ids);
 
-   ralloc_free(data);
+   free(draw_ids);
+   STACK_ARRAY_FINISH(draws);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2859,14 +3248,13 @@ kk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
                             : KK_PREDICATE_NEQ_ZERO,
       .draw_count = 1,
       .predicate_addr[0] = cmd->state.cond_render.address,
-      .indexed_draws[0] =
-         {
-            .indexCount = indexCount,
-            .instanceCount = instanceCount,
-            .firstIndex = firstIndex,
-            .vertexOffset = vertexOffset,
-            .firstInstance = firstInstance,
-         },
+      .indexed_draws = &(VkDrawIndexedIndirectCommand){
+         .indexCount = indexCount,
+         .instanceCount = instanceCount,
+         .firstIndex = firstIndex,
+         .vertexOffset = vertexOffset,
+         .firstInstance = firstInstance,
+      },
    };
 
    kk_draw(cmd, &data);
@@ -2887,16 +3275,14 @@ kk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
-   /* Build final draw list from parameters */
-   struct kk_draw_command *data = ralloc_size(
-      NULL, sizeof(struct kk_draw_command) +
-               sizeof(VkDrawIndexedIndirectCommand) * (drawCount - 1u));
-   if (!data) {
+   STACK_ARRAY(VkDrawIndexedIndirectCommand, draws, drawCount);
+   if (unlikely(!draws)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
 
-   *data = (struct kk_draw_command){
+   struct kk_draw_command data = {
+      .indexed_draws = draws,
       .prim = vk_topology_to_mesa(dyn->ia.primitive_topology),
       .upload_mask = build_per_draw_upload_mask(cmd),
       .index_buffer = cmd->state.gfx.index.gpu,
@@ -2909,10 +3295,16 @@ kk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
       .predicate_addr[0] = cmd->state.cond_render.address,
    };
 
+   uint32_t *draw_ids = NULL;
    for (uint32_t i = 0; i < drawCount; ++i) {
       /* Metal validation dislikes empty calls */
       if (pIndexInfo->indexCount > 0) {
-         data->indexed_draws[data->draw_count] = (VkDrawIndexedIndirectCommand){
+         if (!map_multi_draw_id(cmd, &data, &draw_ids, drawCount, i)) {
+            STACK_ARRAY_FINISH(draws);
+            return;
+         }
+
+         draws[data.draw_count] = (VkDrawIndexedIndirectCommand){
             .indexCount = pIndexInfo->indexCount,
             .instanceCount = instanceCount,
             .firstIndex = pIndexInfo->firstIndex,
@@ -2920,16 +3312,17 @@ kk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
                                                   : pIndexInfo->vertexOffset,
             .firstInstance = firstInstance,
          };
-         data->draw_count += 1u;
+         data.draw_count += 1u;
       }
 
       pIndexInfo = ((void *)pIndexInfo) + stride;
    }
 
-   if (data->draw_count > 0)
-      kk_draw(cmd, data);
+   if (data.draw_count > 0)
+      kk_draw_with_ids(cmd, &data, draw_ids);
 
-   ralloc_free(data);
+   free(draw_ids);
+   STACK_ARRAY_FINISH(draws);
 }
 
 VKAPI_ATTR void VKAPI_CALL
