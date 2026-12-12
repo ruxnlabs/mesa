@@ -284,7 +284,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd->small_draw_limit = 0;
    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
        debug_get_option_kosm_small_draws()) {
-      cmd->small_draw_limit = CLAMP(debug_get_option_kosm_draw_limit(), 16, 128);
+      cmd->small_draw_limit = CLAMP(debug_get_option_kosm_draw_limit(), 16, 256);
       cmd->multi_draws = debug_get_option_kosm_multi_draws();
       memset(cmd->small_capacity, 0, sizeof(cmd->small_capacity));
    }
