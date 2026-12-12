@@ -364,6 +364,8 @@ struct kk_cmd_buffer {
       unsigned starts, joins;
    } merge;
    struct kk_pass_profile *profile;
+   bool small_draws;
+   uint64_t small_indices[4]; /* per recording, owned by the uploader */
 };
 
 VK_DEFINE_HANDLE_CASTS(kk_cmd_buffer, vk.base, VkCommandBuffer,
