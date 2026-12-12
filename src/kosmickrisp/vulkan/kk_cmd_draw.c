@@ -2977,7 +2977,8 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
 }
 
 static void
-kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+                 const uint32_t *draw_ids)
 {
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
@@ -3022,7 +3023,8 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
       struct kk_draw_data draw_data = build_draw_data(cmd, data, i);
 
       if (data->upload_mask)
-         kk_upload_per_draw_data(cmd, data->upload_mask, i, &draw_data,
+         kk_upload_per_draw_data(cmd, data->upload_mask,
+                                 draw_ids ? draw_ids[i] : i, &draw_data,
                                  gs_restart);
 
       if (tess)
@@ -3037,6 +3039,33 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
       kk_dispatch_draw(cmd, draw_data);
    }
+}
+
+static void
+kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+{
+   kk_draw_with_ids(cmd, data, NULL);
+}
+
+/* Metal skips empty draws, but DrawIndex includes them. Allocate a remap
+ * only when a live draw follows a hole in the application's array. */
+static bool
+map_multi_draw_id(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+                  uint32_t **ids, uint32_t count, uint32_t id)
+{
+   if (id == data->draw_count || !data->upload_mask)
+      return true;
+   if (!*ids) {
+      *ids = ralloc_array(data, uint32_t, count);
+      if (unlikely(!*ids)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return false;
+      }
+      for (unsigned j = 0; j < data->draw_count; ++j)
+         (*ids)[j] = j;
+   }
+   (*ids)[data->draw_count] = id;
+   return true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3105,9 +3134,15 @@ kk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
       .predicate_addr[0] = cmd->state.cond_render.address,
    };
 
+   uint32_t *draw_ids = NULL;
    for (uint32_t i = 0; i < drawCount; ++i) {
       /* Metal validation dislikes empty calls */
       if (pVertexInfo->vertexCount > 0) {
+         if (!map_multi_draw_id(cmd, data, &draw_ids, drawCount, i)) {
+            ralloc_free(data);
+            return;
+         }
+
          data->draws[data->draw_count] = (VkDrawIndirectCommand){
             .vertexCount = pVertexInfo->vertexCount,
             .instanceCount = instanceCount,
@@ -3121,7 +3156,7 @@ kk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    }
 
    if (data->draw_count > 0)
-      kk_draw(cmd, data);
+      kk_draw_with_ids(cmd, data, draw_ids);
 
    ralloc_free(data);
 }
@@ -3202,9 +3237,15 @@ kk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
       .predicate_addr[0] = cmd->state.cond_render.address,
    };
 
+   uint32_t *draw_ids = NULL;
    for (uint32_t i = 0; i < drawCount; ++i) {
       /* Metal validation dislikes empty calls */
       if (pIndexInfo->indexCount > 0) {
+         if (!map_multi_draw_id(cmd, data, &draw_ids, drawCount, i)) {
+            ralloc_free(data);
+            return;
+         }
+
          data->indexed_draws[data->draw_count] = (VkDrawIndexedIndirectCommand){
             .indexCount = pIndexInfo->indexCount,
             .instanceCount = instanceCount,
@@ -3220,7 +3261,7 @@ kk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    }
 
    if (data->draw_count > 0)
-      kk_draw(cmd, data);
+      kk_draw_with_ids(cmd, data, draw_ids);
 
    ralloc_free(data);
 }
