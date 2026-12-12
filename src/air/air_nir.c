@@ -1003,19 +1003,19 @@ atomic64_sum(nir_builder *b, nir_def *arg, bool scan)
    return sum;
 }
 
-/* A sequence of integer additions can be linearized in increasing
- * active-lane order. Combine only equal addresses, not colliding lock slots.
- * The exclusive prefix recovers every old value modulo 2^64. No subgroup
+/* Linearize relaxed additions and exchanges in active-lane order.
+ * Combine only equal addresses, not colliding lock slots. No subgroup
  * operation runs while holding a lock. */
 static nir_def *
-atomic64_combine_add(nir_builder *b, nir_intrinsic_instr *intr, nir_def *lane,
-                     nir_def **prefix)
+atomic64_combine(nir_builder *b, nir_intrinsic_instr *intr, nir_def *lane,
+                 nir_def **prefix)
 {
    if (intr->intrinsic != nir_intrinsic_shared_atomic &&
        intr->intrinsic != nir_intrinsic_global_atomic)
       return NULL;
    nir_atomic_op op = nir_intrinsic_atomic_op(intr);
-   if (op != nir_atomic_op_iadd && op != nir_atomic_op_isub)
+   if (op != nir_atomic_op_iadd && op != nir_atomic_op_isub &&
+       op != nir_atomic_op_xchg)
       return NULL;
 
    nir_def *addr = intr->src[0].ssa;
@@ -1024,7 +1024,21 @@ atomic64_combine_add(nir_builder *b, nir_intrinsic_instr *intr, nir_def *lane,
    nir_def *combine = nir_vote_all(b, 1, equal);
    const bool used = !nir_def_is_unused(&intr->def);
    nir_def *total;
-   if (nir_src_is_const(intr->src[1])) {
+   if (op == nir_atomic_op_xchg) {
+      /* Only the last exchange's operand reaches memory. The first
+       * active lane keeps the locked read. All others receive the
+       * immediately preceding active operand, even across holes. */
+      nir_def *mask = nir_ballot(b, 1, 32, nir_imm_true(b));
+      nir_def *last = nir_isub(b, nir_imm_int(b, 31), nir_uclz(b, mask));
+      total = nir_read_invocation(b, arg, last);
+      if (used) {
+         nir_def *lower = nir_iand(b, mask, nir_iadd_imm(b, lane, -1));
+         /* Supply an active source also for the discarded first result. */
+         nir_def *valid = nir_bcsel(b, nir_ieq_imm(b, lower, 0), lane, lower);
+         nir_def *prev = nir_isub(b, nir_imm_int(b, 31), nir_uclz(b, valid));
+         *prefix = nir_shuffle(b, arg, prev);
+      }
+   } else if (nir_src_is_const(intr->src[1])) {
       nir_def *mask = nir_ballot(b, 1, 32, nir_imm_true(b));
       nir_def *count = nir_u2u64(b, nir_bit_count(b, mask));
       total = nir_imul(b, arg, count);
@@ -1109,7 +1123,7 @@ atomic64_locked(nir_builder *b, nir_intrinsic_instr *intr, nir_def *slot,
    if (b->shader->info.stage == MESA_SHADER_COMPUTE) {
       lane = nir_ishl(b, nir_imm_int(b, 1), nir_load_subgroup_invocation(b));
       if (allow_combine && !(nir_intrinsic_access(intr) & ACCESS_VOLATILE))
-         combine = atomic64_combine_add(b, intr, lane, &prefix);
+         combine = atomic64_combine(b, intr, lane, &prefix);
       if (device) {
          nir_def *key = nir_u2u32(b, slot);
          same = nir_vote_all(b, 1, nir_ieq(b, key, nir_read_first_invocation(b, key)));
@@ -1156,7 +1170,11 @@ atomic64_locked(nir_builder *b, nir_intrinsic_instr *intr, nir_def *slot,
    nir_pop_if(b, exit);
    nir_pop_loop(b, loop);
    nir_def *value = result ? nir_load_var(b, result) : NULL;
-   if (prefix) {
+   if (prefix && nir_intrinsic_atomic_op(intr) == nir_atomic_op_xchg) {
+      nir_def *first = nir_read_first_invocation(b, lane);
+      nir_def *use_prev = nir_iand(b, combine, nir_ine(b, lane, first));
+      value = nir_bcsel(b, use_prev, prefix, value);
+   } else if (prefix) {
       nir_def *first = nir_read_first_invocation(b, value);
       value = nir_bcsel(b, combine, nir_iadd(b, first, prefix), value);
    }
