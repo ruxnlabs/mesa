@@ -25,6 +25,8 @@
 #include "poly/prim.h"
 #include "poly/tessellator.h"
 
+#include "util/stack_array.h"
+
 #include "vulkan/runtime/vk_render_pass.h"
 #include "vulkan/util/vk_format.h"
 
@@ -1320,13 +1322,13 @@ struct kk_draw_command {
          uint64_t addr;
          uint32_t stride;
       } indirect_command;
-      /* These arrays will be >1 when draw_count is >1 as this struct is
-       * dynamically allocated. */
-      VkDrawIndirectCommand draws[1];
-      VkDrawIndexedIndirectCommand indexed_draws[1];
+      /* Direct commands borrow the caller's array until kk_draw_with_ids
+       * returns. Conversion uploads the array before reusing this union. */
+      const VkDrawIndirectCommand *draws;
+      const VkDrawIndexedIndirectCommand *indexed_draws;
    };
 };
-static_assert(sizeof(struct kk_draw_command) == 88u, "Packed struct");
+static_assert(sizeof(struct kk_draw_command) == 80u, "Packed struct");
 
 struct kk_draw_data {
    /* For non-indirect, 0 is vertex/index count, 1 instance count and 2 first
@@ -1971,8 +1973,10 @@ kk_convert_to_indirect_draw(struct kk_cmd_buffer *cmd,
 
    uint32_t draw_stride = data->indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                         : sizeof(VkDrawIndirectCommand);
+   const void *draws = data->indexed ? (const void *)data->indexed_draws
+                                     : (const void *)data->draws;
    struct kk_ptr indirect_draw =
-      kk_pool_upload(cmd, &data->draws[0], data->draw_count * draw_stride, 4u);
+      kk_pool_upload(cmd, draws, data->draw_count * draw_stride, 4u);
 
    if (unlikely(!indirect_draw.gpu))
       return false;
@@ -3114,7 +3118,7 @@ map_multi_draw_id(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    if (id == data->draw_count || !data->upload_mask)
       return true;
    if (!*ids) {
-      *ids = ralloc_array(data, uint32_t, count);
+      *ids = malloc(sizeof(**ids) * count);
       if (unlikely(!*ids)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return false;
@@ -3148,7 +3152,7 @@ kk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
                             : KK_PREDICATE_NEQ_ZERO,
       .draw_count = 1,
       .predicate_addr[0] = cmd->state.cond_render.address,
-      .draws[0] = {
+      .draws = &(VkDrawIndirectCommand){
          .vertexCount = vertexCount,
          .instanceCount = instanceCount,
          .firstVertex = firstVertex,
@@ -3173,16 +3177,14 @@ kk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
-   /* Build final draw list from parameters */
-   struct kk_draw_command *data =
-      rzalloc_size(NULL, sizeof(struct kk_draw_command) +
-                            sizeof(VkDrawIndirectCommand) * (drawCount - 1u));
-   if (!data) {
+   STACK_ARRAY(VkDrawIndirectCommand, draws, drawCount);
+   if (unlikely(!draws)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
 
-   *data = (struct kk_draw_command){
+   struct kk_draw_command data = {
+      .draws = draws,
       .prim = vk_topology_to_mesa(dyn->ia.primitive_topology),
       .upload_mask = build_per_draw_upload_mask(cmd),
       .predicate_count = cmd->state.cond_render.enabled ? 1u : 0u,
@@ -3196,27 +3198,28 @@ kk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    for (uint32_t i = 0; i < drawCount; ++i) {
       /* Metal validation dislikes empty calls */
       if (pVertexInfo->vertexCount > 0) {
-         if (!map_multi_draw_id(cmd, data, &draw_ids, drawCount, i)) {
-            ralloc_free(data);
+         if (!map_multi_draw_id(cmd, &data, &draw_ids, drawCount, i)) {
+            STACK_ARRAY_FINISH(draws);
             return;
          }
 
-         data->draws[data->draw_count] = (VkDrawIndirectCommand){
+         draws[data.draw_count] = (VkDrawIndirectCommand){
             .vertexCount = pVertexInfo->vertexCount,
             .instanceCount = instanceCount,
             .firstVertex = pVertexInfo->firstVertex,
             .firstInstance = firstInstance,
          };
-         data->draw_count += 1u;
+         data.draw_count += 1u;
       }
 
       pVertexInfo = ((void *)pVertexInfo) + stride;
    }
 
-   if (data->draw_count > 0)
-      kk_draw_with_ids(cmd, data, draw_ids);
+   if (data.draw_count > 0)
+      kk_draw_with_ids(cmd, &data, draw_ids);
 
-   ralloc_free(data);
+   free(draw_ids);
+   STACK_ARRAY_FINISH(draws);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3245,14 +3248,13 @@ kk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
                             : KK_PREDICATE_NEQ_ZERO,
       .draw_count = 1,
       .predicate_addr[0] = cmd->state.cond_render.address,
-      .indexed_draws[0] =
-         {
-            .indexCount = indexCount,
-            .instanceCount = instanceCount,
-            .firstIndex = firstIndex,
-            .vertexOffset = vertexOffset,
-            .firstInstance = firstInstance,
-         },
+      .indexed_draws = &(VkDrawIndexedIndirectCommand){
+         .indexCount = indexCount,
+         .instanceCount = instanceCount,
+         .firstIndex = firstIndex,
+         .vertexOffset = vertexOffset,
+         .firstInstance = firstInstance,
+      },
    };
 
    kk_draw(cmd, &data);
@@ -3273,16 +3275,14 @@ kk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
-   /* Build final draw list from parameters */
-   struct kk_draw_command *data = ralloc_size(
-      NULL, sizeof(struct kk_draw_command) +
-               sizeof(VkDrawIndexedIndirectCommand) * (drawCount - 1u));
-   if (!data) {
+   STACK_ARRAY(VkDrawIndexedIndirectCommand, draws, drawCount);
+   if (unlikely(!draws)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
 
-   *data = (struct kk_draw_command){
+   struct kk_draw_command data = {
+      .indexed_draws = draws,
       .prim = vk_topology_to_mesa(dyn->ia.primitive_topology),
       .upload_mask = build_per_draw_upload_mask(cmd),
       .index_buffer = cmd->state.gfx.index.gpu,
@@ -3299,12 +3299,12 @@ kk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    for (uint32_t i = 0; i < drawCount; ++i) {
       /* Metal validation dislikes empty calls */
       if (pIndexInfo->indexCount > 0) {
-         if (!map_multi_draw_id(cmd, data, &draw_ids, drawCount, i)) {
-            ralloc_free(data);
+         if (!map_multi_draw_id(cmd, &data, &draw_ids, drawCount, i)) {
+            STACK_ARRAY_FINISH(draws);
             return;
          }
 
-         data->indexed_draws[data->draw_count] = (VkDrawIndexedIndirectCommand){
+         draws[data.draw_count] = (VkDrawIndexedIndirectCommand){
             .indexCount = pIndexInfo->indexCount,
             .instanceCount = instanceCount,
             .firstIndex = pIndexInfo->firstIndex,
@@ -3312,16 +3312,17 @@ kk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
                                                   : pIndexInfo->vertexOffset,
             .firstInstance = firstInstance,
          };
-         data->draw_count += 1u;
+         data.draw_count += 1u;
       }
 
       pIndexInfo = ((void *)pIndexInfo) + stride;
    }
 
-   if (data->draw_count > 0)
-      kk_draw_with_ids(cmd, data, draw_ids);
+   if (data.draw_count > 0)
+      kk_draw_with_ids(cmd, &data, draw_ids);
 
-   ralloc_free(data);
+   free(draw_ids);
+   STACK_ARRAY_FINISH(draws);
 }
 
 VKAPI_ATTR void VKAPI_CALL
