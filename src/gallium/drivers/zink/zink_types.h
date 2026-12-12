@@ -2260,6 +2260,7 @@ struct zink_context {
    unsigned work_count;
 
    struct pipe_resource *quad_indices; /* FIRST and LAST prefixes */
+   struct pipe_resource *quad_strip_indices;
    struct pipe_resource *index_buffer; //last index buffer
    unsigned index_size;
 
