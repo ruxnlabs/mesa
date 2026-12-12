@@ -1066,7 +1066,7 @@ lower_64bit_pack(nir_shader *shader)
 
 nir_shader *
 zink_create_quads_emulation_gs(const nir_shader_compiler_options *options,
-                               const nir_shader *prev_stage)
+                               const nir_shader *prev_stage, bool first_output)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY,
                                                   options,
@@ -1154,14 +1154,19 @@ zink_create_quads_emulation_gs(const nir_shader_compiler_options *options,
 
    num_vars++;
 
-   int mapping_first[] = {0, 1, 2, 0, 2, 3};
-   int mapping_last[] = {0, 1, 3, 1, 2, 3};
+   static const unsigned mapping_first[] = {0, 1, 2, 0, 2, 3};
+   static const unsigned mapping_last[] = {0, 1, 3, 1, 2, 3};
+   /* KosmicKrisp rasterizes GS output with the first vertex provoking.
+    * Rotate each triangle without changing winding or the quad diagonal.
+    * Transform feedback observes the original vertex order. */
+   const bool rotate = first_output && !prev_stage->xfb_info &&
+                       !prev_stage->info.has_transform_feedback_varyings;
    nir_def *last_pv_vert_def = nir_load_provoking_last(&b);
    last_pv_vert_def = nir_ine_imm(&b, last_pv_vert_def, 0);
    for (unsigned i = 0; i < 6; ++i) {
-      /* swap indices 2 and 3 */
+      unsigned last = rotate ? (i / 3) * 3 + (i + 2) % 3 : i;
       nir_def *idx = nir_bcsel(&b, last_pv_vert_def,
-                                   nir_imm_int(&b, mapping_last[i]),
+                                   nir_imm_int(&b, mapping_last[last]),
                                    nir_imm_int(&b, mapping_first[i]));
       /* Copy inputs to outputs. */
       for (unsigned j = 0; j < num_vars; ++j) {
