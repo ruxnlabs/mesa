@@ -59,8 +59,7 @@ kk_get_buffer_format_features(struct kk_physical_device *pdev,
              VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
 
    const struct kk_va_format *format = kk_get_va_format(p_format);
-   /* Texel buffers: kk_physical_device.h's switch for the pvg bridge. */
-   if (KK_PVG_TEXEL_BUFFERS && format &&
+   if (format &&
        pdev->info.gpu_apple_family >= format->gpu_family) {
       if (format->texel_buffer.read)
          features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
@@ -79,8 +78,7 @@ kk_get_buffer_format_features(struct kk_physical_device *pdev,
    /* RGB32 for reading only, three R32 texels an element (GL's
     * ARB_texture_buffer_object_rgb32 and OES_texture_buffer ask for it).
     */
-   if (KK_PVG_TEXEL_BUFFERS &&
-       kk_rgb32_texel_buffer_format(pdev, p_format) != PIPE_FORMAT_NONE)
+   if (kk_rgb32_texel_buffer_format(pdev, p_format) != PIPE_FORMAT_NONE)
       features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
 
    if (kk_vbo_supports_format(p_format))

@@ -99,10 +99,8 @@ kk_device_init_lib(struct kk_device *dev)
 }
 
 /*
- * A kernel's pipeline, made on its first use with the bridge pvg: each takes
- * three of the task's object numbers (the library's memory, the function and
- * the pipeline), and a device that never draws indirectly, queries or
- * tessellates should take none.
+ * A kernel's pipeline, made on its first use in a guest: a device that never
+ * draws indirectly, queries or tessellates makes none.
  */
 mtl_compute_pipeline_state *
 kk_device_lib_pipeline(struct kk_device *dev, enum libkk_program idx)

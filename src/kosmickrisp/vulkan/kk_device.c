@@ -262,8 +262,7 @@ kk_sampler_heap_add_locked(struct kk_device *dev, struct kk_sampler_heap *h,
 
    mtl_sampler *handle = kk_sampler_create(dev, &desc);
    if (!handle) {
-      /* The PVG bridge makes none when the task has no object number left
-       * or the sampler could not be placed. */
+      /* A guest's bridge makes none when the sampler could not be placed. */
       ralloc_free(rc);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }

@@ -7,9 +7,6 @@
  * SPDX-License-Identifier: MIT
  */
 
-#if KK_PVG
-#include "kosmickrisp/bridge/pvg/pvg_waits.h"
-#endif
 #include "kk_query_pool.h"
 
 #include "kosmickrisp/libkk/kk_query.h"
@@ -25,9 +22,6 @@
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "c11/threads.h"
 #include "util/os_time.h"
-#if KK_PVG
-#include "kosmickrisp/bridge/pvg/pvg_render.h"
-#endif
 
 struct kk_query_report {
    uint64_t value;
@@ -319,13 +313,6 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
     * the reset and leave the query spuriously available. */
    if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
       cs_end(cmd);
-#if KK_PVG
-   if (kk_pool_is_ts(pool) && queryCount > 0) {
-      const struct kk_query_report *lo =
-         kk_query_report_map(kk_cmd_buffer_device(cmd), pool, firstQuery);
-      pvg_command_buffer_note_query_range(cmd->metal.cmd_buf, lo, lo + queryCount);
-   }
-#endif
 
    emit_zero_queries(cmd, pool, firstQuery, queryCount, false);
 }
@@ -603,16 +590,9 @@ kk_query_wait_for_available(struct kk_device *dev, struct kk_query_pool *pool,
 {
    uint64_t abs_timeout_ns = os_time_get_absolute_timeout(KK_QUERY_TIMEOUT);
    uint32_t spins = 0;
-#if KK_PVG
-   uint64_t start =
-      kk_query_is_available(dev, pool, query) ? 0 : pvg_wait_start();
-#endif
 
    while (os_time_get_nano() < abs_timeout_ns) {
       if (kk_query_is_available(dev, pool, query)) {
-#if KK_PVG
-         pvg_wait_end(PVG_WAIT_vk_query_wait, start);
-#endif
          return VK_SUCCESS;
       }
 
@@ -691,37 +671,6 @@ kk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
    return status;
 }
 
-#if KK_PVG
-/* A timestamp pool's results copied by the guest's processor, which writes
- * the reports themselves when their submits are done: a kernel would make
- * the commit wait for them, a round trip to the host, before it sends what
- * follows. */
-static bool
-copy_times_on_cpu(struct kk_cmd_buffer *cmd, struct kk_query_pool *pool,
-                  uint32_t first_query, uint32_t query_count,
-                  const VkStridedDeviceAddressRangeKHR *dst,
-                  VkQueryResultFlags flags)
-{
-   static_assert(LIBKK_QUERY_UNAVAILABLE == UINT64_MAX,
-                 "the bridge takes all ones for no time");
-   if (!kk_pool_is_ts(pool) || kk_reports_per_query(pool) != 1 ||
-       cmd->metal.render != NULL || query_count == 0)
-      return false;
-   /* The stamps before it are the bridge's, and no segment is open. */
-   cs_end(cmd);
-   uint32_t copy_flags =
-      (flags & VK_QUERY_RESULT_64_BIT ? PVG_TIME_COPY_64 : 0) |
-      (flags & VK_QUERY_RESULT_PARTIAL_BIT ? PVG_TIME_COPY_PARTIAL : 0) |
-      (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT
-          ? PVG_TIME_COPY_AVAILABILITY
-          : 0);
-   return pvg_command_buffer_copy_times(
-      cmd->metal.cmd_buf,
-      kk_query_report_map(kk_cmd_buffer_device(cmd), pool, first_query),
-      query_count, dst->address, dst->stride, copy_flags);
-}
-#endif
-
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdCopyQueryPoolResultsToMemoryKHR(
    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery,
@@ -731,23 +680,11 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
 
-#if KK_PVG
-   if (copy_times_on_cpu(cmd, pool, firstQuery, queryCount, pDstRange, flags))
-      return;
-#endif
-
    /* Timestamp results are resolved into the pool BO on a deferred command
     * buffer; make sure any pending resolve lands before this copy reads it.
     * This also gives VK_QUERY_RESULT_WAIT_BIT its meaning for timestamps. */
    if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
       cs_end(cmd);
-#if KK_PVG
-   if (kk_pool_is_ts(pool) && queryCount > 0) {
-      const struct kk_query_report *lo =
-         kk_query_report_map(kk_cmd_buffer_device(cmd), pool, firstQuery);
-      pvg_command_buffer_note_query_range(cmd->metal.cmd_buf, lo, lo + queryCount);
-   }
-#endif
 
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
    /* The resolveCounterHeap runs on the blit stage and it needs to be available

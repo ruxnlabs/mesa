@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  *
  * Kosmodrom, Windows guest side: implements kosm_guest_kernel.h over
- * ruxnwddm's D3DKMTEscape KOSM ABI (wire/ruxnwddm_escape.h). Dynamically
+ * ruxnwddm's D3DKMTEscape KOSM ABI (ruxnwddm_escape.h). Dynamically
  * loads gdi32.dll so ARM64, ARM64EC, and i686 WoW64 processes share one path
  * without extra import DLLs.
  */
@@ -14,7 +14,7 @@
 #include <windows.h>
 
 #include "kosm_guest.h"
-#include "wire/ruxnwddm_escape.h"
+#include "ruxnwddm_escape.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -470,20 +470,13 @@ kosm_kernel_get_luid(struct kosm_kernel *k, uint8_t luid[8])
 }
 
 int
-kosm_kernel_query_my_surfaces(struct kosm_kernel *k, void *entries_void,
+kosm_kernel_query_my_surfaces(struct kosm_kernel *k,
+                              struct mtl_surface_entry *entries,
                               uint32_t max_entries, uint32_t *total_out)
 {
    struct kosm_win *win = k->win;
    if (!win)
       return -ENODEV;
-   struct pvg_my_surface_entry {
-      uint64_t surface_token;
-      uint32_t width;
-      uint32_t height;
-      uint32_t format;
-      uint32_t flags;
-   } *entries = entries_void;
-
    struct ruxnwddm_escape_my_surfaces q;
    memset(&q, 0, sizeof(q));
    fill_header(&q.header, RUXNWDDM_ESCAPE_MY_SURFACES);

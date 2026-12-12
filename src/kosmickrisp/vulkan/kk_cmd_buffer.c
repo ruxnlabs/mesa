@@ -37,7 +37,7 @@ DEBUG_GET_ONCE_NUM_OPTION(kosm_draw_limit, "KK_KOSM_SMALL_DRAW_LIMIT", 16)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_pass_profile, "KK_KOSM_PASS_PROFILE", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_passes, "KK_KOSM_MERGE_PASSES", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_stats, "KK_KOSM_MERGE_STATS", false)
-/* kk_queue_submit_now resubmits the remote stream directly. Secondary
+/* kk_queue_submit resubmits the remote stream directly. Secondary
  * buffers still need their queue for vkCmdExecuteCommands. */
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", true)
 #else
@@ -244,11 +244,6 @@ kk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
       container_of(vk_cmd_buffer, struct kk_cmd_buffer, vk);
 
    kk_reset_cmd_buffer_internal(cmd);
-#if KK_PVG
-   /* Also how the Vulkan pool takes back a freed command buffer. */
-   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)
-      pvg_command_buffer_give_back(cmd->metal.cmd_buf);
-#endif
    vk_command_buffer_reset(&cmd->vk);
    cmd->submitted = false;
    cmd->enqueue_for_replay = false;
@@ -757,12 +752,6 @@ kk_cmd_push_descriptors(struct kk_cmd_buffer *cmd,
    }
 
    /* Pushing descriptors replaces whatever sets are bound */
-#if KK_PVG
-   if (desc->push[set]->layout != set_layout || desc->sets[set] != NULL) {
-      desc->push[set]->pvg_id_count = 0;
-      desc->push[set]->pvg_use_all = false;
-   }
-#endif
    desc->push[set]->layout = set_layout;
    desc->sets[set] = NULL;
    desc->push_dirty |= BITFIELD_BIT(set);
@@ -1049,10 +1038,6 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
    struct kk_ptr data_gpu = kk_pool_upload(cmd, data, data_size, 8u);
    if (unlikely(!data_gpu.gpu))
       return;
-
-#if KK_PVG
-   pvg_encoder_set_bound_tracking(encoder);
-#endif
 
    mtl_set_address(cmd->argument_table, data_gpu.gpu, 0u);
    mtl_compute_set_pipeline_state(encoder, pipeline);

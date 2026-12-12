@@ -2,17 +2,15 @@
 # Copyright 2025 Google LLC
 # SPDX-License-Identifier: MIT
 
-# With the bridge for Apple's paravirtualized graphics device the shaders go
-# to src/air, since a guest has no Metal compiler.
-# Kosmodrom (bridge/remote) is the same guest with another way to the Mac:
-# AIR, the card node, dma-bufs; KK_REMOTE says what differs.
+# Kosmodrom (bridge/remote) is a guest. Its three switches go together:
+# KK_AIR, the shaders go to src/air, since a guest has no Metal compiler;
+# KK_REMOTE, the commands go to the Mac's helper; KK_PVG, the display is the
+# guest kernel driver's (pvg) through its card node, and memory goes out as
+# a dma-buf.
 kk_remote = get_option('kosmickrisp-bridge') == 'kosm'
-kk_air = get_option('kosmickrisp-bridge') == 'pvg' or kk_remote
-kk_c_args = ['-DKK_AIR=@0@'.format(kk_air ? 1 : 0)]
+kk_c_args = ['-DKK_AIR=@0@'.format(kk_remote ? 1 : 0)]
 kk_c_args += ['-DKK_REMOTE=@0@'.format(kk_remote ? 1 : 0)]
-# What else only that bridge has: the display through its card node, and
-# memory that goes out as a dma-buf.
-kk_c_args += ['-DKK_PVG=@0@'.format(kk_air ? 1 : 0)]
+kk_c_args += ['-DKK_PVG=@0@'.format(kk_remote ? 1 : 0)]
 kk_ray_query = kk_remote and host_machine.system() == 'linux' and not with_kosmickrisp_kept_spirv
 kk_c_args += ['-DKK_RAY_QUERY=@0@'.format(kk_ray_query ? 1 : 0)]
 
@@ -140,7 +138,7 @@ kk_files = files(
 if kk_ray_query
   kk_files += files('kk_acceleration.c')
 endif
-if kk_air
+if kk_remote
   kk_files += files('kk_air.c', 'kk_air.h')
 endif
 
@@ -185,7 +183,7 @@ kk_deps = [
   idep_libkk,
   idep_libkk_shaders_h,
 ]
-if kk_air
+if kk_remote
   kk_deps += [idep_air]
   if host_machine.system() != 'windows'
     kk_deps += [dep_libdrm]

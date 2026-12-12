@@ -44,8 +44,7 @@ kk_get_buffer_alignment(const struct kk_device *dev, uint64_t size,
 
 /*
  * Pages for a buffer bound to memory without pages (the first memory type
- * on Kosmodrom, and on the PVG bridge with KK_PVG_TEXTURE_PAGES=1;
- * kk_physical_device.c). Such memory is a size: its textures' content is the
+ * on Kosmodrom; kk_physical_device.c). Such memory is a size: its textures' content is the
  * host's, and it has nothing a buffer could be a range of. A program that
  * makes its pools of the first device-local type puts buffers there beside
  * its textures, in one block or in blocks of their own. Giving the whole
@@ -320,16 +319,6 @@ kk_GetPhysicalDeviceExternalBufferProperties(
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT:
       pExternalBufferProperties->externalMemoryProperties = kk_host_mem_props;
       return;
-#if KK_PVG && !KK_REMOTE
-   /* A buffer object of the kernel driver goes out as a dma-buf. Kosmodrom's
-    * memory is a region, which has none (only a surface has, and a buffer
-    * is not laid over one): vkGetMemoryFdKHR failed there with
-    * VK_ERROR_TOO_MANY_OBJECTS for what this said could go out. */
-   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
-   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
-      pExternalBufferProperties->externalMemoryProperties = kk_dma_buf_mem_props;
-      return;
-#endif
    default:
       goto unsupported;
    }

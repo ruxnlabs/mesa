@@ -53,7 +53,7 @@ struct kk_device_info {
     * bridges of the Linux guest when the helper takes the command. */
    bool bridge_depth_bounds;
    /* ETC2 and EAC, ASTC (LDR and HDR): Metal's on the Mac, a Kosmodrom
-    * helper's when it says so, never the pvg bridge's. */
+    * helper's when it says so. */
    bool supports_etc2_texture_compression;
    bool supports_astc_texture_compression;
 };
@@ -148,41 +148,6 @@ kk_physical_device_instance(struct kk_physical_device *pdev)
 
 VkResult kk_enumerate_physical_devices(struct vk_instance *_instance);
 void kk_physical_device_destroy(struct vk_physical_device *vk_device);
-
-/* What the pvg bridge writes on the wire, and so what the driver offers on
- * it: one switch for each thing the bridge leaves out, all in this place. A
- * track that writes one turns its switch to 1 here. Off, the feature, the
- * extension or the formats are not offered, where kk_physical_device.c and
- * kk_buffer_view.c read these. Host image copy, compressed and multi-plane
- * formats are off on pvg by track Z's change, and depth bias, depth clamp
- * and several viewports are written by track X's. */
-#if KK_PVG
-/* Texel buffers: a texture over a buffer, operation 9 (kernel driver
- * 67b69a0 and later), and Metal's texture_buffer in src/air. */
-#define KK_PVG_TEXEL_BUFFERS 1
-/* More than one viewport and scissor: render 131 and 118, track X's. */
-#define KK_PVG_VIEWPORTS 1
-/* A sampler's bias on the level of detail and its reduction mode: the pvg
- * wire has neither, Kosmodrom's CREATE_SAMPLER carries both (protocol 1.0,
- * bridge/remote/kosm_records.h). */
-#define KK_PVG_SAMPLER_LOD_BIAS KK_REMOTE
-#define KK_PVG_SAMPLER_REDUCTION KK_REMOTE
-/* Depth bounds: no command of the pvg wire; Kosmodrom's S_DEPTH_BOUNDS
- * (1.3), offered only when the helper takes it (info.bridge_depth_bounds). */
-#define KK_PVG_DEPTH_BOUNDS KK_REMOTE
-/* Reads of attachments in a shader (VK_KHR_dynamic_rendering_local_read):
- * Kosmodrom compiles a colour attachment read as Metal's [[color(n)]] (src/air
- * load_output) and other reads as 2D array texture reads; on pvg they were
- * never shown to compile and draw. Zink's framebuffer fetch rides on it. */
-#define KK_PVG_LOCAL_READ KK_REMOTE
-#else
-#define KK_PVG_TEXEL_BUFFERS 1
-#define KK_PVG_VIEWPORTS 1
-#define KK_PVG_SAMPLER_LOD_BIAS 1
-#define KK_PVG_SAMPLER_REDUCTION 1
-#define KK_PVG_DEPTH_BOUNDS 1
-#define KK_PVG_LOCAL_READ 1
-#endif
 
 static inline bool
 kk_gpu_supports_depth_bounds(const struct kk_device_info *info)

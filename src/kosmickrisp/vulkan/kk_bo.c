@@ -121,10 +121,7 @@ kk_alloc_bo_alone(struct kk_device *dev, struct vk_object_base *log_obj,
  * What the device holds, for the refusal in kk_alloc_bo_pageless and for
  * the budget told of such memory (kk_physical_device.c).
  *
- * With the PVG bridge mtl_device_current_allocated_size is this process's
- * memory with pages and nothing else, so memory without pages comes on top.
- *
- * With Kosmodrom it is Metal's currentAllocatedSize of the helper's device:
+ * With Kosmodrom mtl_device_current_allocated_size is Metal's currentAllocatedSize of the helper's device:
  * every process of the guest together, and in it the private textures and
  * buffers the helper placed for memory without pages (PROTOCOL.md 6,
  * "Budget"). Adding this process's memory without pages to it counted what

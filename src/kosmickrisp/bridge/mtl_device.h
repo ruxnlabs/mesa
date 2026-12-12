@@ -57,8 +57,19 @@ struct mtl_device_fault {
 };
 bool mtl_device_get_fault(mtl_device *dev, struct mtl_device_fault *fault);
 
-/* Live surface tokens created by the calling process on Windows; -ENOSYS elsewhere. */
-int mtl_device_query_my_surfaces(mtl_device *dev, void *entries,
+/* A surface the calling process made on Windows, as the kernel driver
+ * lists it. */
+struct mtl_surface_entry {
+   uint64_t surface_token;
+   uint32_t width;
+   uint32_t height;
+   uint32_t format;
+   uint32_t flags;
+};
+/* The live surfaces of the calling process on Windows: how many were
+ * written to entries, or a negative errno. */
+int mtl_device_query_my_surfaces(mtl_device *dev,
+                                 struct mtl_surface_entry *entries,
                                  uint32_t max_entries, uint32_t *total_out);
 /* The render node the bridge of the Linux guest draws through, which the
  * device keeps; -1 where there is none. Only that bridge has it. */

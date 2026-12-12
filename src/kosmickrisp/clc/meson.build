@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT
 
 # With src/air in the build, kk_clc can also write each kernel as a Metal
-# library (--air), for the bridge pvg, whose guest has no Metal compiler.
-kk_clc_air = with_tools.contains('air') or kk_bridge_pvg
+# library (--air), for Kosmodrom, whose guest has no Metal compiler.
+kk_clc_air = with_tools.contains('air') or kk_bridge_guest
 
 if get_option('precomp-compiler') == 'system'
   prog_kk_clc = find_program('kk_clc', native : true)

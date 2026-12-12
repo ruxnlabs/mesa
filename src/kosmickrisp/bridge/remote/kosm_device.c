@@ -1117,7 +1117,8 @@ mtl_device_get_luid(mtl_device *device, uint8_t luid[8])
 }
 
 int
-mtl_device_query_my_surfaces(mtl_device *device, void *entries,
+mtl_device_query_my_surfaces(mtl_device *device,
+                             struct mtl_surface_entry *entries,
                              uint32_t max_entries, uint32_t *total_out)
 {
    struct kosm_device *dev = device;

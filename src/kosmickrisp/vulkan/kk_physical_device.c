@@ -47,8 +47,7 @@
 #include <xf86drm.h>
 #endif
 
-/* The bridges for the Linux guest (bridge/pvg, and Kosmodrom's
- * bridge/remote): every byte of memory with pages is a page of the guest's
+/* The bridge for the Linux guest (Kosmodrom's bridge/remote): every byte of memory with pages is a page of the guest's
  * own memory, see kk_guest_heap. */
 #if KK_PVG && !defined(_WIN32)
 #define KK_GUEST_HEAP 1
@@ -142,11 +141,11 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_descriptor_indexing = true,
       .EXT_host_query_reset = true,
       .EXT_sampler_filter_minmax =
-         KK_PVG_SAMPLER_REDUCTION && pdev->info.gpu_apple_family >= 10,
+         pdev->info.gpu_apple_family >= 10,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
       /* A viewport index needs several viewports: kk_physical_device.h. */
-      .EXT_shader_viewport_index_layer = KK_PVG_VIEWPORTS,
+      .EXT_shader_viewport_index_layer = true,
 
       /* Vulkan 1.3 */
       .KHR_copy_commands2 = true,
@@ -170,8 +169,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_shader_stencil_export = true,
       .EXT_subgroup_size_control = true,
       .EXT_texel_buffer_alignment = true,
-      /* The pvg bridge writes no compressed texture, a Kosmodrom helper ASTC
-       * when it says so. */
+      /* A Kosmodrom helper writes ASTC when it says so. */
       .EXT_texture_compression_astc_hdr =
          pdev->info.supports_astc_texture_compression,
       /* Seen with Kosmodrom only. */
@@ -183,10 +181,10 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_tooling_info = true,
       /* Nor one of several planes. Kosmodrom makes each plane a texture
        * of its own, as for the other multi-plane formats. */
-      .EXT_ycbcr_2plane_444_formats = !KK_PVG || KK_REMOTE,
+      .EXT_ycbcr_2plane_444_formats = true,
 
       /* Vulkan 1.4 */
-      .KHR_dynamic_rendering_local_read = KK_PVG_LOCAL_READ,
+      .KHR_dynamic_rendering_local_read = true,
       .KHR_global_priority = true,
       .KHR_line_rasterization = true,
       .KHR_index_type_uint8 = true,
@@ -201,7 +199,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .KHR_vertex_attribute_divisor = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
-      /* The pvg bridge does not write a texture from the host. */
+      /* A guest does not write a texture from the host. */
       .EXT_host_image_copy = !KK_PVG,
       .EXT_index_type_uint8 = true,
       .EXT_line_rasterization = true,
@@ -244,7 +242,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_blend_operation_advanced = true,
       /* Custom borders are the shader's (kk_nir_lower_custom_border.c) and
        * need two samplers of the bridge's, so Kosmodrom has them at any
-       * helper; upstream and the pvg bridge only behind the flag. */
+       * helper; upstream only behind the flag. */
       .EXT_border_color_swizzle = KK_REMOTE || KK_EXPERIMENTAL(CUSTOM_BORDER),
       .EXT_calibrated_timestamps = true,
       .EXT_conditional_rendering = true,
@@ -276,10 +274,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_primitive_topology_list_restart = true,
       .EXT_provoking_vertex = true,
       .EXT_robustness2 = true,
-      /* The pvg bridge writes no sample positions: no field of render 26
-       * or command of the wire is known for them. Kosmodrom's
-       * S_RENDER_BEGIN carries them. */
-      .EXT_sample_locations = !KK_PVG || KK_REMOTE,
+      .EXT_sample_locations = true,
       .EXT_shader_atomic_float = true,
 #if KK_REMOTE && !defined(_WIN32)
       .EXT_shader_atomic_float2 = true,
@@ -332,9 +327,8 @@ kk_get_device_features(
       .rayQuery = supported_extensions->KHR_ray_query,
       .alphaToOne = true,
       .depthBiasClamp = true,
-      .depthBounds = KK_PVG_DEPTH_BOUNDS &&
-                     (kk_gpu_supports_depth_bounds(info) ||
-                      instance->drirc.misc.fake_depth_bounds),
+      .depthBounds = kk_gpu_supports_depth_bounds(info) ||
+                     instance->drirc.misc.fake_depth_bounds,
       .depthClamp = true,
       .drawIndirectFirstInstance = true,
       .dualSrcBlend = true,
@@ -347,7 +341,7 @@ kk_get_device_features(
       .inheritedQueries = true,
       .largePoints = true,
       .logicOp = true,
-      .multiViewport = KK_PVG_VIEWPORTS,
+      .multiViewport = true,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = kk_pipeline_statistics(info),
       .robustBufferAccess = true,
@@ -413,7 +407,7 @@ kk_get_device_features(
       .shaderInputAttachmentArrayNonUniformIndexing = true,
       .shaderInt8 = true,
       .shaderOutputLayer = true,
-      .shaderOutputViewportIndex = KK_PVG_VIEWPORTS,
+      .shaderOutputViewportIndex = true,
       .shaderSampledImageArrayNonUniformIndexing = true,
       .shaderStorageBufferArrayNonUniformIndexing = true,
       .shaderStorageImageArrayNonUniformIndexing = true,
@@ -456,7 +450,7 @@ kk_get_device_features(
 
       /* Vulkan 1.4 */
       .bresenhamLines = true,
-      .dynamicRenderingLocalRead = KK_PVG_LOCAL_READ,
+      .dynamicRenderingLocalRead = true,
       .globalPriorityQuery = true,
       .hostImageCopy = !KK_PVG,
       .indexTypeUint8 = true,
@@ -581,7 +575,7 @@ kk_get_device_features(
       .extendedDynamicState3LineRasterizationMode = true,
       .extendedDynamicState3PolygonMode = true,
       .extendedDynamicState3ProvokingVertexMode = true,
-      .extendedDynamicState3SampleLocationsEnable = !KK_PVG || KK_REMOTE,
+      .extendedDynamicState3SampleLocationsEnable = true,
       .extendedDynamicState3TessellationDomainOrigin = true,
 
       /* EXT_image_2d_view_of_3d */
@@ -777,9 +771,9 @@ kk_get_device_properties(
       .mipmapPrecisionBits = 8,
       .maxDrawIndexedIndexValue = UINT32_MAX,
       .maxDrawIndirectCount = UINT16_MAX,
-      .maxSamplerLodBias = KK_PVG_SAMPLER_LOD_BIAS ? 15 : 0,
+      .maxSamplerLodBias = 15,
       .maxSamplerAnisotropy = 16,
-      .maxViewports = KK_PVG_VIEWPORTS ? KK_MAX_VIEWPORTS : 1,
+      .maxViewports = KK_MAX_VIEWPORTS,
       .maxViewportDimensions = {32768, 32768},
       .viewportBoundsRange = {-65536, 65536},
       .viewportSubPixelBits = 8,
@@ -799,14 +793,7 @@ kk_get_device_properties(
       .maxFramebufferLayers = 2048,
       .framebufferColorSampleCounts = sample_counts,
       .framebufferDepthSampleCounts = sample_counts,
-#if KK_PVG && !KK_REMOTE
-      /* A pass with no attachment has one sample: render 26 has no field
-       * known for its default sample count. Kosmodrom's S_RENDER_BEGIN
-       * carries it (samples). */
-      .framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT,
-#else
       .framebufferNoAttachmentsSampleCounts = sample_counts,
-#endif
       .framebufferStencilSampleCounts = sample_counts,
       .maxColorAttachments = KK_MAX_RTS,
       .sampledImageColorSampleCounts = sample_counts,
@@ -815,8 +802,6 @@ kk_get_device_properties(
       .sampledImageStencilSampleCounts = sample_counts,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxSampleMaskWords = 1,
-      /* On the pvg bridge the guest writes them, as fine as submits are:
-       * bridge/pvg/mtl_command_queue.c. */
       .timestampComputeAndGraphics = true,
       .timestampPeriod = timestamp_period,
       .minAccelerationStructureScratchOffsetAlignment = 256,
@@ -877,8 +862,8 @@ kk_get_device_properties(
       .independentResolve = true,
       .driverID = VK_DRIVER_ID_MESA_KOSMICKRISP,
 #if KK_AIR
-      /* The guest's driver over Apple's paravirtualized graphics device has
-       * not been run through the conformance tests. */
+      /* The guest's driver has not been run through the conformance
+       * tests. */
       .conformanceVersion = (VkConformanceVersion){0, 0, 0, 0},
 #else
       .conformanceVersion = (VkConformanceVersion){1, 4, 6, 2},
@@ -1375,8 +1360,7 @@ kk_get_sysmem_heap_budget(struct kk_physical_device *pdev)
 #if KK_PVG
 /*
  * Where the bridge has heaps without pages (mtl_device_has_pageless_heaps:
- * Kosmodrom's bridge/remote always, bridge/pvg with KK_PVG_TEXTURE_PAGES=1
- * on Linux): a second heap, of memory
+ * Kosmodrom's bridge/remote): a second heap, of memory
  * without pages, and a memory type of it that no program can map. A
  * texture's content is the host's (mtl_new_heap_pageless), so guest pages
  * under it would be held for nothing, and a game's textures would weigh on
@@ -1407,7 +1391,7 @@ kk_get_sysmem_heap_budget(struct kk_physical_device *pdev)
  * memory is the Mac's alone, textures and buffers the helper places, and
  * the guest's own memory lies in the same Mac. So the heap is told as what
  * the working set has beyond the guest's whole memory, and never less than
- * the heap of guest pages, which is what the PVG bridge tells: 2.4 GiB to a
+ * the heap of guest pages: 2.4 GiB to a
  * guest of 10 GiB on a Mac whose working set is 11.84 GiB, 4.1 GiB to one
  * of 8. Before, it was told as the working set itself, 11.84 GiB to either,
  * and a game laid its textures out for that. KK_PVG_HEAP_MB=0 tells both
@@ -1987,7 +1971,6 @@ kk_GetPhysicalDeviceQueueFamilyProperties2(
       {
          p->queueFamilyProperties.queueFlags = queue_family->queue_flags;
          p->queueFamilyProperties.queueCount = queue_family->queue_count;
-         /* The pvg bridge's are the guest's clock in nanoseconds. */
          p->queueFamilyProperties.timestampValidBits = 64;
          p->queueFamilyProperties.minImageTransferGranularity =
             (VkExtent3D){1, 1, 1};

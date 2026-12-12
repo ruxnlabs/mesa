@@ -50,7 +50,7 @@ void kosm_wsi_surface_free(struct kosm_kernel *k, struct kosm_wsi_surface *s);
 
 /* mtl_device_get_last_fence: a sync_file of commit_no on queue (the
  * queue's last COMMIT), the caller owns it; -1 when nothing was committed
- * yet (as bridge/pvg: no fence, the present needs none). */
+ * yet (no fence, the present needs none). */
 int kosm_wsi_last_fence(struct kosm_kernel *k, uint32_t queue,
                        uint64_t commit_no);
 
@@ -65,7 +65,7 @@ struct kosm_wsi_gates {
 /* mtl_device_add_fence_in: hands fd (stays the caller's) to the kernel's
  * gate and keeps the event slot for the queue's next commit. false when the
  * kernel has no gate (EOPNOTSUPP) or the gates are full: the caller waits on
- * the CPU, as bridge/pvg's false means. Called under the queue's lock. */
+ * the CPU. Called under the queue's lock. */
 bool kosm_wsi_fence_in(struct kosm_kernel *k, struct kosm_wsi_gates *gates,
                       int fd);
 

@@ -389,7 +389,7 @@ struct kosm_cmdbuf {
    uint64_t index_addr[4], index_len[4];
    uint32_t index_next;
    /* occlusion (1.3): the pass's visibility buffer, and the one the
-    * device's query page names (mtl_set_visibility_result_buffer) */
+    * device's query page names */
    struct kosm_buffer *pass_visibility, *visibility;
    /* timestamps: where each resolved one goes, uint64_t * into a
     * region's mapping; the guest writes the commit's end time there */

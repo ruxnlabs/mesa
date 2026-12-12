@@ -78,7 +78,9 @@ void kosm_kernel_ring_doorbell(struct kosm_kernel *k);
 
 #ifdef _WIN32
 bool kosm_kernel_get_luid(struct kosm_kernel *k, uint8_t luid[8]);
-int kosm_kernel_query_my_surfaces(struct kosm_kernel *k, void *entries,
+struct mtl_surface_entry;
+int kosm_kernel_query_my_surfaces(struct kosm_kernel *k,
+                                  struct mtl_surface_entry *entries,
                                   uint32_t max_entries, uint32_t *total_out);
 #endif
 

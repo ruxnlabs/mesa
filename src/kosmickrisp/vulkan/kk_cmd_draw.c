@@ -1550,9 +1550,6 @@ kk_dispatch_xfb_kernel(struct kk_cmd_buffer *cmd, enum kk_xfb_kernel kernel,
    mtl_compute_encoder *enc = cs_get_compute(cmd);
    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
                                     MTL_STAGE_DISPATCH);
-#if KK_PVG
-   pvg_encoder_set_bound_tracking(enc);
-#endif
 
    mtl_set_address(cmd->argument_table, data.gpu, 0u);
    mtl_compute_set_pipeline_state(enc, pipeline);
@@ -1863,47 +1860,11 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
 
    if (gfx->dirty & KK_DIRTY_OCCLUSION) {
       const struct kk_query_table *table = &dev->occlusion_queries;
-#if KK_PVG && !KK_REMOTE
-      /* The query's page of the table, which may not be the pass's own. */
-      mtl_set_visibility_result_buffer(
-         enc, kk_query_table_page(table, gfx->occlusion.index)->map);
-#endif
       mtl_set_visibility_result_mode(
          enc, gfx->occlusion.mode,
          kk_query_table_place(table, gfx->occlusion.index) * sizeof(uint64_t));
    }
 }
-
-#if KK_PVG
-static inline uint32_t
-kk_gfx_pre_frag_used_tex_sets_mask(const struct kk_cmd_buffer *cmd)
-{
-   uint32_t mask = 0;
-   for (uint32_t st = MESA_SHADER_VERTEX; st <= MESA_SHADER_GEOMETRY; st++) {
-      if (cmd->state.shaders[st])
-         mask |= cmd->state.shaders[st]->info.used_tex_sets_mask;
-   }
-   if (cmd->state.shaders[MESA_SHADER_TASK])
-      mask |= cmd->state.shaders[MESA_SHADER_TASK]->info.used_tex_sets_mask;
-   if (cmd->state.shaders[MESA_SHADER_MESH])
-      mask |= cmd->state.shaders[MESA_SHADER_MESH]->info.used_tex_sets_mask;
-   if (cmd->in_meta)
-      mask &= 1u;
-   return mask;
-}
-
-static inline uint32_t
-kk_gfx_frag_used_tex_sets_mask(const struct kk_cmd_buffer *cmd)
-{
-   uint32_t mask = cmd->state.shaders[MESA_SHADER_FRAGMENT]
-                      ? cmd->state.shaders[MESA_SHADER_FRAGMENT]
-                           ->info.used_tex_sets_mask
-                      : 0u;
-   if (cmd->in_meta)
-      mask &= 1u;
-   return mask;
-}
-#endif
 
 #if KK_REMOTE
 #define KK_REMOTE_PASS_QUERIES 16000
@@ -1978,12 +1939,6 @@ kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
 
    if (desc->push_dirty)
       kk_cmd_buffer_flush_push_descriptors(cmd, desc);
-
-#if KK_PVG
-   kk_pvg_flush_descriptor_uses(desc, cmd->metal.render,
-                                kk_gfx_pre_frag_used_tex_sets_mask(cmd),
-                                kk_gfx_frag_used_tex_sets_mask(cmd));
-#endif
 
    kk_flush_dynamic_state(cmd);
 
@@ -2772,10 +2727,6 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
    /* First launch the VS and TCS */
 
    mtl_compute_encoder *enc = cs_get_compute(cmd);
-#if KK_PVG
-   kk_pvg_flush_descriptor_uses(&gfx->descriptors, enc, 0u,
-                                kk_gfx_pre_frag_used_tex_sets_mask(cmd));
-#endif
    {
       mtl_compute_pipeline_state *pipeline = vs->pipeline.gfx.pre_render[0];
       struct mtl_size local_size = {KK_POLY_WG_SIZE, 1, 1};
@@ -2935,11 +2886,6 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
    uint32_t pre_render_count = vs->pipeline.gfx.pre_render_count;
    struct mtl_size local_size = {KK_POLY_WG_SIZE, 1, 1};
    mtl_compute_encoder *enc = cs_get_compute(cmd);
-
-#if KK_PVG
-   kk_pvg_flush_descriptor_uses(&gfx->descriptors, enc, 0u,
-                                kk_gfx_pre_frag_used_tex_sets_mask(cmd));
-#endif
 
    /* KK_WORKAROUND_19 */
    if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19)))

@@ -6,13 +6,13 @@
  * DRM node (PROTOCOL.md section 7).
  *
  *  - Swapchain images are surfaces: a pvg surface buffer object (BO_CREATE
- *    with PVG_BO_SURFACE, as bridge/pvg makes them, so KMS and the
+ *    with PVG_BO_SURFACE, so KMS and the
  *    compositor take its dma-buf as today), announced to the helper as a
  *    region of kind KOSM_REGION_SURFACE (BYPASS_REGION with the BO's handle;
  *    the kernel maps the surface at once and writes K_REGION_NEW with the
  *    mapping id, size, pitch and format). The image's texture is then an
  *    ordinary CREATE_TEXTURE over that region, offset 0: the helper renders
- *    into the guest's pages through the mapper's IOSurface.
+ *    into the surface it keeps for the region.
  *  - Imported dma-bufs that are surfaces take the same way with
  *    KOSM_REGION_IMPORTED. A dma-buf that is no surface is refused here (a
  *    GUEST region needs contiguous pages, which an imported BO has not).
@@ -46,7 +46,7 @@
 #include "kosm_drm.h"
 #include "kosm_guest_kernel.h"
 #include "kosm_protocol.h"
-#include "../pvg/wire/pvg_drm.h"
+#include "pvg_drm.h"
 
 /* ------------------------------------------------------------------------
  * For kosm_guest.h: the interface of this file
@@ -87,7 +87,7 @@ void kosm_wsi_surface_free(struct kosm_kernel *k, struct kosm_wsi_surface *s);
 
 /* mtl_device_get_last_fence: a sync_file of commit_no on queue (the
  * queue's last COMMIT), the caller owns it; -1 when nothing was committed
- * yet (as bridge/pvg: no fence, the present needs none). */
+ * yet (no fence, the present needs none). */
 int kosm_wsi_last_fence(struct kosm_kernel *k, uint32_t queue,
                        uint64_t commit_no);
 
@@ -102,7 +102,7 @@ struct kosm_wsi_gates {
 /* mtl_device_add_fence_in: hands fd (stays the caller's) to the kernel's
  * gate and keeps the event slot for the queue's next commit. false when the
  * kernel has no gate (EOPNOTSUPP) or the gates are full: the caller waits on
- * the CPU, as bridge/pvg's false means. Called under the queue's lock. */
+ * the CPU. Called under the queue's lock. */
 bool kosm_wsi_fence_in(struct kosm_kernel *k, struct kosm_wsi_gates *gates,
                       int fd);
 
@@ -138,26 +138,6 @@ _Static_assert(sizeof(struct kosm_wsi_bypass_region) == 40, "region ioctl");
 #define KOSM_WSI_IOCTL_REGION                                                \
    DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_BYPASS_REGION,                        \
             struct kosm_wsi_bypass_region)
-
-#ifndef DRM_IOCTL_PVG_BO_INFO
-/* BO_INFO of version 3 of the pvg interface, as bridge/pvg/mtl_heap.c has it
- * until the wire header is of version 3. */
-#define DRM_PVG_BO_INFO 0x09
-#define PVG_BO_INFO_OTHER_DEVICE (1u << 31)
-struct drm_pvg_bo_info {
-   __u32 handle;
-   __u32 flags;
-   __u32 width;
-   __u32 height;
-   __u32 pitch;
-   __u32 pad;
-   __u64 size;
-   __u64 offset;
-   __u64 address;
-};
-#define DRM_IOCTL_PVG_BO_INFO                                                \
-   DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_BO_INFO, struct drm_pvg_bo_info)
-#endif
 
 static int
 wsi_ioctl(int fd, unsigned long request, void *arg)
@@ -266,9 +246,8 @@ kosm_wsi_surface_import(struct kosm_kernel *k, int dmabuf_fd,
       ret = -ENOTSUP;
    if (ret) {
       /* PRIME of a BO of this file gives its own handle back: the bridge's heap
-       * table decides before calling here whether the handle is its own
-       * (bridge/pvg's heap_with_handle); this file closes only what it
-       * took. */
+       * table decides before calling here whether the handle is its own;
+       * this file closes only what it took. */
       if (ret != -ENOTSUP)
          wsi_log("dma-buf info", ret);
       gem_close(k->fd, prime.handle);

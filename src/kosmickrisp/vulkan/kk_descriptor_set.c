@@ -28,8 +28,6 @@
 
 #include "kosmickrisp/bridge/mtl_texture.h"
 #if KK_PVG
-#include "kosmickrisp/bridge/pvg/pvg_private.h"
-#include "kosmickrisp/bridge/pvg/pvg_render.h"
 #include "util/u_atomic.h"
 #endif
 
@@ -83,209 +81,10 @@ write_accels(struct kk_descriptor_set *set, const VkWriteDescriptorSet *write)
 #endif
 
 #if KK_PVG
-#define PVG_SLOT_WRITABLE 0x80000000u
-#define PVG_SLOT_ID_MASK  0x7fffffffu
-
-static void
-pvg_push_add_id(struct kk_push_descriptor_set *push_set, uint32_t id,
-                bool writable)
-{
-   if (!id || push_set->pvg_use_all)
-      return;
-   if (writable) {
-      for (uint32_t i = 0; i < push_set->pvg_rw_id_count; i++) {
-         if (push_set->pvg_rw_ids[i] == id)
-            return;
-      }
-      if (push_set->pvg_rw_id_count < KK_PUSH_MAX_PVG_IDS) {
-         push_set->pvg_rw_ids[push_set->pvg_rw_id_count++] = id;
-      } else {
-         push_set->pvg_use_all = true;
-      }
-      return;
-   }
-   for (uint32_t i = 0; i < push_set->pvg_id_count; i++) {
-      if (push_set->pvg_ids[i] == id)
-         return;
-   }
-   if (push_set->pvg_id_count < KK_PUSH_MAX_PVG_IDS) {
-      push_set->pvg_ids[push_set->pvg_id_count++] = id;
-   } else {
-      push_set->pvg_use_all = true;
-   }
-}
-
-static uint32_t
-pvg_binding_slots_per_elem(VkDescriptorType type)
-{
-   switch (type) {
-   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-      return 3;
-   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-      return 1;
-   default:
-      return 0;
-   }
-}
-
-static uint32_t
-pvg_set_binding_slot_offset(const struct kk_descriptor_set_layout *layout,
-                            uint32_t binding, uint32_t *per_elem_out)
-{
-   uint32_t offset = 0;
-   for (uint32_t b = 0; b < binding; b++) {
-      uint32_t per_elem = pvg_binding_slots_per_elem(layout->binding[b].type);
-      offset += layout->binding[b].array_size * per_elem;
-   }
-   *per_elem_out = pvg_binding_slots_per_elem(layout->binding[binding].type);
-   return offset;
-}
-
-static void
-pvg_set_record_ids(struct kk_descriptor_set *set,
-                   struct kk_push_descriptor_set *push_set, uint32_t binding,
-                   uint32_t elem, const uint32_t *ids, uint32_t count,
-                   bool writable)
-{
-   if (push_set) {
-      for (uint32_t i = 0; i < count; i++)
-         pvg_push_add_id(push_set, ids[i], writable);
-      return;
-   }
-   uint32_t per_elem = 0;
-   uint32_t base = pvg_set_binding_slot_offset(set->layout, binding, &per_elem);
-   if (per_elem == 0)
-      return;
-   simple_mtx_lock(&set->pvg_lock);
-   if (set->pvg_use_all || set->pvg_tex_slots == NULL) {
-      simple_mtx_unlock(&set->pvg_lock);
-      return;
-   }
-   uint32_t idx = base + elem * per_elem;
-   if (idx + per_elem <= set->pvg_tex_slot_count) {
-      bool changed = false;
-      for (uint32_t i = 0; i < per_elem; i++) {
-         uint32_t raw = i < count ? (ids[i] & PVG_SLOT_ID_MASK) : 0;
-         uint32_t v = raw ? (raw | (writable ? PVG_SLOT_WRITABLE : 0u)) : 0u;
-         if (set->pvg_tex_slots[idx + i] != v) {
-            set->pvg_tex_slots[idx + i] = v;
-            set->pvg_tex_dirty = true;
-            changed = true;
-         }
-         if (v && idx + i + 1 > set->pvg_tex_max_used)
-            set->pvg_tex_max_used = idx + i + 1;
-      }
-      if (changed)
-         set->pvg_gen++;
-   }
-   simple_mtx_unlock(&set->pvg_lock);
-}
-
-static void
-kk_descriptor_set_refresh_pvg_ids_locked(struct kk_descriptor_set *set)
-{
-   if (!set->pvg_tex_dirty)
-      return;
-   util_dynarray_clear(&set->pvg_unique_ids);
-   util_dynarray_clear(&set->pvg_rw_unique_ids);
-   uint32_t max_id = 0;
-   for (uint32_t i = 0; i < set->pvg_tex_max_used; i++) {
-      uint32_t id = set->pvg_tex_slots[i] & PVG_SLOT_ID_MASK;
-      if (id > max_id)
-         max_id = id;
-   }
-   if (max_id == 0) {
-      set->pvg_tex_dirty = false;
-      return;
-   }
-   uint64_t stack_bits[512];
-   uint32_t words = (max_id / 64u) + 1u;
-   uint64_t *bits = stack_bits;
-   if (words <= ARRAY_SIZE(stack_bits)) {
-      memset(stack_bits, 0, words * sizeof(uint64_t));
-   } else {
-      bits = calloc(words, sizeof(uint64_t));
-      if (!bits) {
-         set->pvg_use_all = true;
-         set->pvg_tex_dirty = false;
-         return;
-      }
-   }
-   for (uint32_t i = 0; i < set->pvg_tex_max_used; i++) {
-      uint32_t raw = set->pvg_tex_slots[i];
-      if (!(raw & PVG_SLOT_WRITABLE))
-         continue;
-      uint32_t id = raw & PVG_SLOT_ID_MASK;
-      if (!id)
-         continue;
-      uint64_t bit = 1ull << (id & 63u);
-      if (!(bits[id >> 6] & bit)) {
-         bits[id >> 6] |= bit;
-         util_dynarray_append(&set->pvg_rw_unique_ids, id);
-      }
-   }
-   for (uint32_t i = 0; i < set->pvg_tex_max_used; i++) {
-      uint32_t raw = set->pvg_tex_slots[i];
-      if (raw & PVG_SLOT_WRITABLE)
-         continue;
-      uint32_t id = raw & PVG_SLOT_ID_MASK;
-      if (!id)
-         continue;
-      uint64_t bit = 1ull << (id & 63u);
-      if (!(bits[id >> 6] & bit)) {
-         bits[id >> 6] |= bit;
-         util_dynarray_append(&set->pvg_unique_ids, id);
-      }
-   }
-   if (bits != stack_bits)
-      free(bits);
-   set->pvg_tex_dirty = false;
-}
-
-void
-kk_descriptor_set_emit_pvg_uses(struct kk_descriptor_set *set, void *encoder,
-                                uint8_t stages)
-{
-   simple_mtx_lock(&set->pvg_lock);
-   if (set->pvg_use_all) {
-      simple_mtx_unlock(&set->pvg_lock);
-      pvg_encoder_set_use_all(encoder);
-      return;
-   }
-   if (pvg_encoder_has_cached_set(encoder, set, set->pvg_gen, stages)) {
-      simple_mtx_unlock(&set->pvg_lock);
-      return;
-   }
-   kk_descriptor_set_refresh_pvg_ids_locked(set);
-   if (set->pvg_use_all) {
-      simple_mtx_unlock(&set->pvg_lock);
-      pvg_encoder_set_use_all(encoder);
-      return;
-   }
-   uint32_t rw_count =
-      util_dynarray_num_elements(&set->pvg_rw_unique_ids, uint32_t);
-   if (rw_count > 0)
-      pvg_encoder_use_rw_resource_ids(
-         encoder, util_dynarray_begin(&set->pvg_rw_unique_ids), rw_count);
-   uint32_t count = util_dynarray_num_elements(&set->pvg_unique_ids, uint32_t);
-   if (count > 0) {
-      if (stages & 1u)
-         pvg_encoder_use_vs_resource_ids(
-            encoder, util_dynarray_begin(&set->pvg_unique_ids), count);
-      else
-         pvg_encoder_use_resource_ids(
-            encoder, util_dynarray_begin(&set->pvg_unique_ids), count);
-   }
-   pvg_encoder_cache_set(encoder, set, set->pvg_gen, stages);
-   simple_mtx_unlock(&set->pvg_lock);
-}
-
+/* A guest's texture gets its GPU resource id from the bridge the first time
+ * a descriptor names it; `cached` keeps it for the next. */
 static inline uint64_t
-pvg_get_or_place_tex_id(uint64_t *cached, mtl_texture *tex)
+kk_texture_gpu_id(uint64_t *cached, mtl_texture *tex)
 {
    uint64_t id = p_atomic_read(cached);
    if (unlikely(!id && tex)) {
@@ -294,144 +93,6 @@ pvg_get_or_place_tex_id(uint64_t *cached, mtl_texture *tex)
          p_atomic_set(cached, id);
    }
    return id;
-}
-
-static void
-pvg_batch_collect_tex(mtl_texture **batch, uint32_t *batch_n,
-                      const uint64_t *cached, mtl_texture *tex)
-{
-   if (tex && p_atomic_read(cached) == 0) {
-      batch[(*batch_n)++] = tex;
-      if (*batch_n == 240u) {
-         pvg_place_textures_batch(batch, *batch_n);
-         *batch_n = 0;
-      }
-   }
-}
-
-static void
-pvg_preplace_descriptor_writes(uint32_t count,
-                               const VkWriteDescriptorSet *writes)
-{
-   mtl_texture *batch[240];
-   uint32_t batch_n = 0;
-   for (uint32_t w = 0; w < count; w++) {
-      const VkWriteDescriptorSet *write = &writes[w];
-      switch (write->descriptorType) {
-      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
-         bool is_input =
-            write->descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-         for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            const VkDescriptorImageInfo *info = &write->pImageInfo[j];
-            if (!info || info->imageView == VK_NULL_HANDLE)
-               continue;
-            VK_FROM_HANDLE(kk_image_view, view, info->imageView);
-            for (uint8_t p = 0; p < view->plane_count; p++) {
-               if (is_input)
-                  pvg_batch_collect_tex(batch, &batch_n,
-                                        &view->planes[p].input_gpu_resource_id,
-                                        view->planes[p].mtl_handle_input);
-               else
-                  pvg_batch_collect_tex(
-                     batch, &batch_n, &view->planes[p].sampled_gpu_resource_id,
-                     view->planes[p].mtl_handle_sampled);
-            }
-         }
-         break;
-      }
-      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-         for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            const VkDescriptorImageInfo *info = &write->pImageInfo[j];
-            if (!info || info->imageView == VK_NULL_HANDLE)
-               continue;
-            VK_FROM_HANDLE(kk_image_view, view, info->imageView);
-            pvg_batch_collect_tex(batch, &batch_n,
-                                  &view->planes[0].storage_gpu_resource_id,
-                                  view->planes[0].mtl_handle_storage);
-         }
-         break;
-      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-         for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            if (write->pTexelBufferView[j] == VK_NULL_HANDLE)
-               continue;
-            VK_FROM_HANDLE(kk_buffer_view, view, write->pTexelBufferView[j]);
-            pvg_batch_collect_tex(batch, &batch_n, &view->texel_buffer_gpu_id,
-                                  view->mtl_texel_buffer_handle);
-         }
-         break;
-      default:
-         break;
-      }
-   }
-   if (batch_n > 0)
-      pvg_place_textures_batch(batch, batch_n);
-}
-
-static void
-pvg_preplace_template(const struct vk_descriptor_update_template *template,
-                      const void *data)
-{
-   mtl_texture *batch[240];
-   uint32_t batch_n = 0;
-   for (uint32_t i = 0; i < template->entry_count; i++) {
-      const struct vk_descriptor_template_entry *entry = &template->entries[i];
-      switch (entry->type) {
-      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
-         bool is_input = entry->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-         for (uint32_t j = 0; j < entry->array_count; j++) {
-            const VkDescriptorImageInfo *info =
-               data + entry->offset + j * entry->stride;
-            if (!info || info->imageView == VK_NULL_HANDLE)
-               continue;
-            VK_FROM_HANDLE(kk_image_view, view, info->imageView);
-            for (uint8_t p = 0; p < view->plane_count; p++) {
-               if (is_input)
-                  pvg_batch_collect_tex(batch, &batch_n,
-                                        &view->planes[p].input_gpu_resource_id,
-                                        view->planes[p].mtl_handle_input);
-               else
-                  pvg_batch_collect_tex(
-                     batch, &batch_n, &view->planes[p].sampled_gpu_resource_id,
-                     view->planes[p].mtl_handle_sampled);
-            }
-         }
-         break;
-      }
-      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-         for (uint32_t j = 0; j < entry->array_count; j++) {
-            const VkDescriptorImageInfo *info =
-               data + entry->offset + j * entry->stride;
-            if (!info || info->imageView == VK_NULL_HANDLE)
-               continue;
-            VK_FROM_HANDLE(kk_image_view, view, info->imageView);
-            pvg_batch_collect_tex(batch, &batch_n,
-                                  &view->planes[0].storage_gpu_resource_id,
-                                  view->planes[0].mtl_handle_storage);
-         }
-         break;
-      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-         for (uint32_t j = 0; j < entry->array_count; j++) {
-            const VkBufferView *bview =
-               data + entry->offset + j * entry->stride;
-            if (*bview == VK_NULL_HANDLE)
-               continue;
-            VK_FROM_HANDLE(kk_buffer_view, view, *bview);
-            pvg_batch_collect_tex(batch, &batch_n, &view->texel_buffer_gpu_id,
-                                  view->mtl_texel_buffer_handle);
-         }
-         break;
-      default:
-         break;
-      }
-   }
-   if (batch_n > 0)
-      pvg_place_textures_batch(batch, batch_n);
 }
 #endif
 
@@ -463,7 +124,7 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
       for (uint8_t plane = 0; plane < plane_count; plane++) {
          if (is_input_attachment) {
 #if KK_PVG
-            uint64_t gpu_id = pvg_get_or_place_tex_id(
+            uint64_t gpu_id = kk_texture_gpu_id(
                &view->planes[plane].input_gpu_resource_id,
                view->planes[plane].mtl_handle_input);
             assert(gpu_id);
@@ -475,7 +136,7 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
 #endif
          } else {
 #if KK_PVG
-            uint64_t gpu_id = pvg_get_or_place_tex_id(
+            uint64_t gpu_id = kk_texture_gpu_id(
                &view->planes[plane].sampled_gpu_resource_id,
                view->planes[plane].mtl_handle_sampled);
             assert(gpu_id);
@@ -575,22 +236,6 @@ write_sampled_image_view_desc(struct kk_descriptor_set *set,
       descriptor_type, &info, dst, dst_size,
       descriptor_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
 
-#if KK_PVG
-   uint32_t ids[3] = {0, 0, 0};
-   uint32_t id_count = 0;
-   if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER &&
-       info.imageView != VK_NULL_HANDLE) {
-      VK_FROM_HANDLE(kk_image_view, view, info.imageView);
-      bool is_input = descriptor_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-      id_count = view->plane_count;
-      for (uint8_t plane = 0; plane < view->plane_count; plane++) {
-         mtl_texture *tex = is_input ? view->planes[plane].mtl_handle_input
-                                     : view->planes[plane].mtl_handle_sampled;
-         ids[plane] = pvg_texture_resource_id(tex, NULL);
-      }
-   }
-   pvg_set_record_ids(set, push_set, binding, elem, ids, id_count, false);
-#endif
 }
 
 static void
@@ -626,7 +271,7 @@ get_storage_image_view_desc(
       uint8_t plane = 0;
 
 #if KK_PVG
-      uint64_t gpu_id = pvg_get_or_place_tex_id(
+      uint64_t gpu_id = kk_texture_gpu_id(
          &view->planes[plane].storage_gpu_resource_id,
          view->planes[plane].mtl_handle_storage);
       assert(gpu_id);
@@ -654,14 +299,6 @@ write_storage_image_view_desc(struct kk_descriptor_set *set,
       &set->layout->binding[binding];
    get_storage_image_view_desc(binding_layout, info, dst, dst_size);
 
-#if KK_PVG
-   uint32_t id = 0;
-   if (info && info->imageView != VK_NULL_HANDLE) {
-      VK_FROM_HANDLE(kk_image_view, view, info->imageView);
-      id = pvg_texture_resource_id(view->planes[0].mtl_handle_storage, NULL);
-   }
-   pvg_set_record_ids(set, push_set, binding, elem, &id, id ? 1u : 0u, true);
-#endif
 }
 
 static void
@@ -710,9 +347,6 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
                        uint32_t elem)
 {
    struct kk_texel_buffer_descriptor desc = {};
-#if KK_PVG
-   uint32_t id = 0;
-#endif
    if (bufferView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(kk_buffer_view, view, bufferView);
 
@@ -731,11 +365,10 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
          assert(view->mtl_texel_buffer_handle);
          desc.rgb32 = view->rgb32;
 #if KK_PVG
-         uint64_t gpu_id = pvg_get_or_place_tex_id(&view->texel_buffer_gpu_id,
-                                                   view->mtl_texel_buffer_handle);
+         uint64_t gpu_id = kk_texture_gpu_id(&view->texel_buffer_gpu_id,
+                                      view->mtl_texel_buffer_handle);
          assert(gpu_id);
          desc.image_gpu_resource_id = gpu_id;
-         id = pvg_texture_resource_id(view->mtl_texel_buffer_handle, NULL);
 #else
          assert(view->texel_buffer_gpu_id);
          desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
@@ -743,13 +376,6 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
       }
    }
    write_desc(set, binding, elem, &desc, kk_texel_buffer_desc_size());
-#if KK_PVG
-   bool writable =
-      (push_set ? push_set->layout : set->layout)->binding[binding].type ==
-      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
-   pvg_set_record_ids(set, push_set, binding, elem, &id, id ? 1u : 0u,
-                      writable);
-#endif
 }
 
 static void
@@ -767,9 +393,6 @@ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
                         uint32_t descriptorCopyCount,
                         const VkCopyDescriptorSet *pDescriptorCopies)
 {
-#if KK_PVG
-   pvg_preplace_descriptor_writes(descriptorWriteCount, pDescriptorWrites);
-#endif
    for (uint32_t w = 0; w < descriptorWriteCount; w++) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[w];
       VK_FROM_HANDLE(kk_descriptor_set, set, write->dstSet);
@@ -880,44 +503,6 @@ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          break;
       }
 
-#if KK_PVG
-      struct kk_descriptor_set *first =
-         (uintptr_t)src < (uintptr_t)dst ? src : dst;
-      struct kk_descriptor_set *second = first == src ? dst : src;
-      simple_mtx_lock(&first->pvg_lock);
-      if (second != first)
-         simple_mtx_lock(&second->pvg_lock);
-      if (!dst->pvg_use_all && dst->pvg_tex_slots) {
-         if (src->pvg_use_all) {
-            dst->pvg_use_all = true;
-         } else if (src->pvg_tex_slots) {
-            uint32_t src_per = 0, dst_per = 0;
-            uint32_t src_base = pvg_set_binding_slot_offset(
-               src->layout, copy->srcBinding, &src_per);
-            uint32_t dst_base = pvg_set_binding_slot_offset(
-               dst->layout, copy->dstBinding, &dst_per);
-            if (dst_per > 0 && src_per == dst_per) {
-               uint32_t s_off = src_base + copy->srcArrayElement * src_per;
-               uint32_t d_off = dst_base + copy->dstArrayElement * dst_per;
-               uint32_t n = copy->descriptorCount * dst_per;
-               if (s_off + n <= src->pvg_tex_slot_count &&
-                   d_off + n <= dst->pvg_tex_slot_count) {
-                  memcpy(&dst->pvg_tex_slots[d_off],
-                         &src->pvg_tex_slots[s_off], n * sizeof(uint32_t));
-                  dst->pvg_tex_max_used =
-                     MAX2(dst->pvg_tex_max_used, d_off + n);
-                  dst->pvg_tex_dirty = true;
-                  dst->pvg_gen++;
-               }
-            } else if (dst_per > 0) {
-               dst->pvg_use_all = true;
-            }
-         }
-      }
-      if (second != first)
-         simple_mtx_unlock(&second->pvg_lock);
-      simple_mtx_unlock(&first->pvg_lock);
-#endif
    }
 }
 
@@ -933,10 +518,6 @@ kk_push_descriptor_set_update(struct kk_push_descriptor_set *push_set,
       .size = sizeof(push_set->data),
       .mapped_ptr = push_set->data,
    };
-
-#if KK_PVG
-   pvg_preplace_descriptor_writes(write_count, writes);
-#endif
 
    for (uint32_t w = 0; w < write_count; w++) {
       const VkWriteDescriptorSet *write = &writes[w];
@@ -1004,12 +585,6 @@ kk_descriptor_pool_set_label(struct kk_descriptor_pool *pool, const char *label)
 static void
 kk_descriptor_set_release(struct kk_device *dev, struct kk_descriptor_set *set)
 {
-#if KK_PVG
-   free(set->pvg_tex_slots);
-   util_dynarray_fini(&set->pvg_unique_ids);
-   util_dynarray_fini(&set->pvg_rw_unique_ids);
-   simple_mtx_destroy(&set->pvg_lock);
-#endif
    vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
    vk_object_free(&dev->vk, NULL, set);
 }
@@ -1193,37 +768,6 @@ kk_descriptor_set_create(struct kk_device *dev, struct kk_descriptor_pool *pool,
 
    vk_descriptor_set_layout_ref(&layout->vk);
    set->layout = layout;
-
-#if KK_PVG
-#define KK_PVG_MAX_TRACKED_SLOTS 262144u
-   simple_mtx_init(&set->pvg_lock, mtx_plain);
-   {
-      uint64_t total_slots = 0;
-      for (uint32_t b = 0; b < layout->binding_count; b++) {
-         uint32_t per_elem = pvg_binding_slots_per_elem(layout->binding[b].type);
-         if (per_elem == 0)
-            continue;
-         uint32_t count = layout->binding[b].array_size;
-         if (layout->binding[b].flags &
-             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
-            count = variable_count;
-         total_slots += (uint64_t)count * per_elem;
-         if (total_slots > KK_PVG_MAX_TRACKED_SLOTS) {
-            set->pvg_use_all = true;
-            break;
-         }
-      }
-      if (!set->pvg_use_all && total_slots > 0) {
-         set->pvg_tex_slots = calloc((size_t)total_slots, sizeof(uint32_t));
-         if (set->pvg_tex_slots)
-            set->pvg_tex_slot_count = (uint32_t)total_slots;
-         else
-            set->pvg_use_all = true;
-      }
-   }
-   util_dynarray_init(&set->pvg_unique_ids, NULL);
-   util_dynarray_init(&set->pvg_rw_unique_ids, NULL);
-#endif
 
    for (uint32_t b = 0; b < layout->binding_count; b++) {
       if (layout->binding[b].type != VK_DESCRIPTOR_TYPE_SAMPLER &&
@@ -1447,9 +991,6 @@ kk_UpdateDescriptorSetWithTemplate(
    VK_FROM_HANDLE(vk_descriptor_update_template, template,
                   descriptorUpdateTemplate);
 
-#if KK_PVG
-   pvg_preplace_template(template, pData);
-#endif
    kk_descriptor_set_write_template(set, NULL, template, pData);
 }
 
@@ -1464,8 +1005,5 @@ kk_push_descriptor_set_update_template(
       .size = sizeof(push_set->data),
       .mapped_ptr = push_set->data,
    };
-#if KK_PVG
-   pvg_preplace_template(template, data);
-#endif
    kk_descriptor_set_write_template(&tmp_set, push_set, template, data);
 }

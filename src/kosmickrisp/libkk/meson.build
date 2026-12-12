@@ -51,7 +51,7 @@ idep_libkk = declare_dependency(
 libkk_shaders = custom_target(
   input : libkk_spv,
   output : ['libkk_shaders.h', 'libkk_shaders.c'],
-  command : [prog_kk_clc] + (kk_bridge_pvg ? ['--air'] : []) +
+  command : [prog_kk_clc] + (kk_bridge_guest ? ['--air'] : []) +
             [libkk_spv, '@OUTPUT0@', '@OUTPUT1@']
 )
 

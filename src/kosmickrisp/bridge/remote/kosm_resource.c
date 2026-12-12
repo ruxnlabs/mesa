@@ -271,7 +271,7 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
       return NULL;
    }
    /* A dma-buf of this file's own: PRIME gives its handle back, and the
-    * heap that has it is the one (as bridge/pvg's heap_with_handle). */
+    * heap that has it is the one. */
    struct drm_prime_handle prime = {.fd = fd};
    if (ioctl(dev->k.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime) == 0) {
       struct kosm_heap *own = NULL;

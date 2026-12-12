@@ -31,32 +31,13 @@ if kk_bridge == 'metal'
     'mtl_texture.m',
     'ns_process_info.m',
   )
-elif kk_bridge == 'pvg'
-  # The wire of Apple's paravirtualized graphics device, through the guest's
-  # kernel driver pvg. pvg/wire/ holds tools/pvg-wire and the driver's
-  # interface, uapi/pvg_drm.h, as copies.
-  mtl_bridge_files += files(
-    'pvg/mtl_command_queue.c',
-    'pvg/mtl_compiler.c',
-    'pvg/mtl_device.c',
-    'pvg/mtl_encoder.c',
-    'pvg/mtl_heap.c',
-    'pvg/mtl_render_state.c',
-    'pvg/mtl_sampler.c',
-    'pvg/pvg_finalize.c',
-    'pvg/pvg_stats.c',
-    'pvg/pvg_waits.c',
-    'pvg/wire/pvg_wire.c',
-    host_machine.system() == 'windows' ? 'pvg/pvg_platform_win.c' : 'pvg/pvg_platform_linux.c',
-  )
 elif kk_bridge == 'kosm'
   # Kosmodrom: the seam carried to the Mac helper's Metal through memory the
-  # guest shares with it (remote/PROTOCOL.md), beside PVG for the display.
+  # guest shares with it (remote/PROTOCOL.md).
   mtl_bridge_files += files(
     'remote/kosm_command.c',
     'remote/kosm_compiler.c',
     'remote/kosm_device.c',
-    'remote/kosm_pvg_hooks.c',
     'remote/kosm_resource.c',
     host_machine.system() == 'windows' ? 'remote/kosm_guest_kernel_win.c' : 'remote/kosm_guest_kernel.c',
     host_machine.system() == 'windows' ? 'remote/kosm_wsi_win.c' : 'remote/kosm_wsi.c',
@@ -86,7 +67,7 @@ mtl_bridge_dependencies = [
   idep_vulkan_util
 ]
 
-if kk_bridge == 'pvg' or kk_bridge == 'kosm'
+if kk_bridge == 'kosm'
   mtl_bridge_dependencies += [idep_mesautil]
   if host_machine.system() != 'windows'
     mtl_bridge_dependencies += [dep_libdrm]
@@ -103,7 +84,7 @@ endif
 libmtl_bridge = static_library(
   'mtl_bridge',
   [mtl_bridge_files],
-  include_directories : [include_directories('../vulkan/', 'pvg'), inc_include, inc_src],
+  include_directories : [include_directories('../vulkan/'), inc_include, inc_src],
   dependencies : mtl_bridge_dependencies,
   gnu_symbol_visibility: 'hidden',
   build_by_default: false,

@@ -197,7 +197,7 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
          view_layout.array_len = subres_layout.layers;
       } else if (!KK_PVG && image->vk.image_type == VK_IMAGE_TYPE_3D &&
                  view->vk.view_type != VK_IMAGE_VIEW_TYPE_3D) {
-         /* With the pvg bridge there is no second texture: the 3D one. */
+         /* In a guest there is no second texture: the 3D one. */
          mtl_handle = image->planes[image_plane].mtl_handle_array;
       }
 
@@ -285,8 +285,8 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
    }
 
 #if KK_PVG
-   /* The pvg bridge makes no texture when the task has no object number
-    * left (1023 a task): the view is refused then, not made with holes. */
+   /* A guest's bridge can fail to make a texture: the view is refused then,
+    * not made with holes. */
    const VkImageUsageFlags attachment =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;

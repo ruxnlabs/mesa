@@ -10,10 +10,9 @@ if host_machine.system() == 'darwin'
   kk_link_args_undefined = ['-Wl,-undefined,dynamic_lookup']
 endif
 
-# The bridge for Apple's paravirtualized graphics device: shaders and the
-# kernels of libkk go through src/air.
-# Kosmodrom (bridge/remote) is a guest too: its shaders are AIR as well.
-kk_bridge_pvg = get_option('kosmickrisp-bridge') in ['pvg', 'kosm']
+# Kosmodrom (bridge/remote) runs in a guest, which has no Metal compiler:
+# shaders and the kernels of libkk go through src/air.
+kk_bridge_guest = get_option('kosmickrisp-bridge') == 'kosm'
 
 subdir('bridge')
 subdir('compiler')

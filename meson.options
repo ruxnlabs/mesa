@@ -205,11 +205,10 @@ option(
   'kosmickrisp-bridge',
   type : 'combo',
   value : 'auto',
-  choices : ['auto', 'metal', 'stubs', 'pvg', 'kosm'],
+  choices : ['auto', 'metal', 'stubs', 'kosm'],
   description : 'What is behind KosmicKrisp\'s calls of Metal: Metal itself ' +
-                '(macOS), stubs, the wire of Apple\'s paravirtualized ' +
-                'graphics device in a Linux guest, or kosm: Kosmodrom, the ' +
-                'Mac helper\'s Metal through shared memory (bridge/remote). ' +
+                '(macOS), stubs, or kosm: Kosmodrom, the Mac helper\'s ' +
+                'Metal through shared memory (bridge/remote). ' +
                 'auto is metal on macOS and stubs elsewhere.'
 )
 

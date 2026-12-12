@@ -217,16 +217,6 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
              VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
    }
 
-#if KK_PVG && !KK_REMOTE
-   /* A linear texture is a texture over a buffer, which the pvg bridge does
-    * not make yet. Programs then take the staging path. */
-   if (tiling == VK_IMAGE_TILING_LINEAR)
-      return 0;
-   /* Nor does the pvg bridge write non-BC compressed textures. Mesa's state
-    * tracker then decompresses on the CPU. */
-   if (vk_format_is_compressed(vk_format) && !vk_format_is_bc(vk_format))
-      return 0;
-#endif
 
    if (!pdev->info.supports_bc_texture_compression &&
        vk_format_is_bc(vk_format))
@@ -762,7 +752,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
 
 #if KK_PVG && !KK_SHADER_2D_VIEW_OF_3D
    /* A 2D view of a 3D image for a shader would be a second texture on the
-    * same memory (kk_image_plane_bind), and with the pvg bridge two textures
+    * same memory (kk_image_plane_bind), and in a guest two textures
     * over the same pages are two contents. 2D_ARRAY_COMPATIBLE stays: such
     * views are then only attachments, which name a depth plane of the 3D
     * texture. */
@@ -1438,10 +1428,10 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
    plane->addr = mem->bo->gpu + *offset_B;
 
    /* Create auxiliary 2D array texture for 3D images so we can use 2D views of
-    * it. Not with the pvg bridge: a texture's content is the host's, so a
-    * second texture over the memory would be a second content. There a 2D
-    * view of a 3D image is the 3D texture, and an attachment of it names
-    * the depth plane (bridge/pvg/mtl_encoder.c). */
+    * it. Not in a guest: a texture's content is the host's, so a second
+    * texture over the memory would be a second content. There a 2D view of
+    * a 3D image is the 3D texture, and an attachment of it names the depth
+    * plane. */
    if (!KK_PVG && plane->layout.type == MTL_TEXTURE_TYPE_3D &&
        (image->vk.create_flags &
         (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
