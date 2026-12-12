@@ -29,6 +29,19 @@
 #include "vk_pipeline_layout.h"
 #include "vk_util.h"
 
+#if KK_REMOTE && defined(__linux__)
+#include "util/u_debug.h"
+/* kk_queue_submit_now resubmits the remote stream directly. Secondary
+ * buffers still need their queue for vkCmdExecuteCommands. */
+DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", true)
+#else
+static bool
+debug_get_option_kosm_primary_replay(void)
+{
+   return true;
+}
+#endif
+
 static void
 kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
                          struct kk_descriptor_state *desc)
@@ -127,7 +140,8 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
                    .pool = &pool->vk,
                    .ops = &kk_cmd_buffer_ops,
                    .level = level,
-                   .needs_cmd_queue = true,
+                   .needs_cmd_queue = level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+                                      debug_get_option_kosm_primary_replay(),
                 });
    if (result != VK_SUCCESS)
       goto alloc_fail;
@@ -194,7 +208,7 @@ kk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
 #endif
    vk_command_buffer_reset(&cmd->vk);
    cmd->submitted = false;
-   cmd->one_time_submit = false;
+   cmd->enqueue_for_replay = false;
 }
 
 const struct vk_command_buffer_ops kk_cmd_buffer_ops = {
@@ -224,8 +238,9 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    }
 
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
-   cmd->one_time_submit =
-      pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+   cmd->enqueue_for_replay =
+      !(pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
+      debug_get_option_kosm_primary_replay();
 
    /* vk_command_buffer_begin will reset the command buffer meaning the
     * allocator may be returned to the pool. Request a new one. */

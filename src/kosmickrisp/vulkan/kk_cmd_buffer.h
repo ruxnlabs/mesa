@@ -348,11 +348,9 @@ struct kk_cmd_buffer {
    bool uses_heap;
    /* True while inside kk_meta_begin .. kk_meta_end. */
    bool in_meta;
-   /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
-    * enqueueing in the trampolines since they can never be replayed. */
-   bool one_time_submit;
-   /* Metal command buffers are single-shot: a resubmission must re-record
-    * by replaying the enqueued commands (see rerecord_cmd_buffer). */
+   /* Primary dispatch saves a second copy only for guest-side replay. */
+   bool enqueue_for_replay;
+   /* Native Metal must re-record on resubmission. Remote streams are reusable. */
    bool submitted;
 };
 
