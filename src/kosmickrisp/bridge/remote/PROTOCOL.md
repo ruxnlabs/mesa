@@ -109,6 +109,13 @@ within a page. Shaders skip accesses to holes and can distinguish an absent
 page from stored zero in internal sparse-read probes. The driver does not
 advertise general shader residency or strict non-resident access.
 
+The Linux Vulkan path submits mappings and transfers on one queue. The
+helper tracks each sparse buffer's mapped pages in queue encode order.
+S_COPY_BUFFER and S_FILL_BUFFER skip holes at the destination, and a
+copy from a hole zero-fills the mapped destination range. This covers
+R64 image transfers and clears lowered to buffer copies, including
+replayed streams. It does not cover arbitrary Metal texture operations.
+
 - `CREATE_HEAP` with kind `KOSM_HEAP_SPARSE_BACKING` creates a private
   placement heap. Its nonzero byte size is a multiple of 16 KiB, up to 1 GiB.
 - `CREATE_BUFFER` with arg `KOSM_BUFFER_SPARSE` creates an initially unmapped

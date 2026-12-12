@@ -109,13 +109,18 @@ ref_check(struct kh_ctx *c, struct kosm_ref ref, uint64_t size)
 /* Protocol 1.4: a ref naming either a GUEST/WINDOW region or (when
  * KOSM_REF_BUFFER_BIT is set) a live KH_BUFFER object. */
 static bool
-buf_ref_check(struct kh_ctx *c, struct kosm_ref ref, uint64_t size, void **buf_out)
+buf_ref_check_pages(struct kh_ctx *c, struct kosm_ref ref, uint64_t size,
+                    void **buf_out, _Atomic uint8_t **pages)
 {
+   if (pages)
+      *pages = NULL;
    if ((ref.region & KOSM_REF_BUFFER_BIT) && ref.region != KOSM_REGION_PRIVATE) {
       struct kh_obj *b = kh_obj_get(c, ref.region & ~KOSM_REF_BUFFER_BIT, KH_BUFFER);
       if (!b || !b->mtl || (uint64_t)ref.offset > b->size || size > b->size - ref.offset)
          return false;
       *buf_out = b->mtl;
+      if (pages)
+         *pages = b->sparse_pages;
       return true;
    }
    struct kh_region *r = ref_check(c, ref, size);
@@ -123,6 +128,33 @@ buf_ref_check(struct kh_ctx *c, struct kosm_ref ref, uint64_t size, void **buf_o
       return false;
    *buf_out = r->buffer;
    return true;
+}
+
+static bool
+buf_ref_check(struct kh_ctx *c, struct kosm_ref ref, uint64_t size, void **buf_out)
+{
+   return buf_ref_check_pages(c, ref, size, buf_out, NULL);
+}
+
+/* Both offsets and the whole length have already been checked. Split
+ * only when a source or destination changes its residency. A dense
+ * endpoint imposes no extra boundary. */
+static bool
+resident_run(const _Atomic uint8_t *pages, uint64_t offset, uint32_t *length)
+{
+   if (!pages)
+      return true;
+
+   uint64_t page = offset / KOSM_SPARSE_PAGE;
+   bool mapped = atomic_load_explicit(&pages[page], memory_order_relaxed);
+   uint64_t run = KOSM_SPARSE_PAGE - offset % KOSM_SPARSE_PAGE;
+   for (++page; run < *length; ++page, run += KOSM_SPARSE_PAGE) {
+      if (atomic_load_explicit(&pages[page], memory_order_relaxed) != mapped) {
+         *length = (uint32_t)run;
+         break;
+      }
+   }
+   return mapped;
 }
 
 static bool
@@ -347,8 +379,10 @@ kh_obj_release(struct kh_obj *o)
    }
    if (o->mtl)
       mtl_release(o->mtl);
-   if (o->sparse_heap)
+   if (o->sparse_heap) {
+      free(o->sparse_pages);
       kh_obj_release(o->sparse_heap);
+   }
    if (o->range)
       kh_range_unref(o->range);
    if (o->surface_region)
@@ -1720,7 +1754,9 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
    if (err)
       return err;
    if (sparse) {
-      o->mtl = kh_x_new_sparse_buffer(c->host->device, size);
+      o->sparse_pages = calloc(size / KOSM_SPARSE_PAGE, sizeof(*o->sparse_pages));
+      if (o->sparse_pages)
+         o->mtl = kh_x_new_sparse_buffer(c->host->device, size);
       hp->sparse_heap_refs++;
       o->sparse_heap = hp;
    } else if (over_range) {
@@ -3273,11 +3309,28 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_OP;
       const struct kosm_s_copy_buffer *cp = (const void *)rec;
       void *src_buf = NULL, *dst_buf = NULL;
-      if (!buf_ref_check(c, cp->src, cp->size, &src_buf) ||
-          !buf_ref_check(c, cp->dst, cp->size, &dst_buf))
+      _Atomic uint8_t *src_pages, *dst_pages;
+      if (!buf_ref_check_pages(c, cp->src, cp->size, &src_buf, &src_pages) ||
+          !buf_ref_check_pages(c, cp->dst, cp->size, &dst_buf, &dst_pages))
          return KOSM_ERR_REGION;
-      mtl_copy_from_buffer_to_buffer(s->enc, src_buf, cp->src.offset,
-                                     dst_buf, cp->dst.offset, cp->size);
+      uint64_t src = cp->src.offset, dst = cp->dst.offset;
+      for (uint32_t left = cp->size; left;) {
+         uint32_t n = left;
+         if (resident_run(dst_pages, dst, &n)) {
+            for (uint32_t at = 0; at < n;) {
+               uint32_t len = n - at;
+               if (resident_run(src_pages, src + at, &len))
+                  mtl_copy_from_buffer_to_buffer(s->enc, src_buf, src + at,
+                                                 dst_buf, dst + at, len);
+               else
+                  kh_x_fill_buffer(s->enc, dst_buf, dst + at, len, 0);
+               at += len;
+            }
+         }
+         src += n;
+         dst += n;
+         left -= n;
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_COPY_BUFFER_TEXTURE:
@@ -3583,9 +3636,17 @@ stream_record(struct kh_stream *s, bool *end)
       if (!fb->length)
          return KOSM_ERR_RANGE;
       void *dst_buf = NULL;
-      if (!buf_ref_check(c, fb->dst, fb->length, &dst_buf))
+      _Atomic uint8_t *pages;
+      if (!buf_ref_check_pages(c, fb->dst, fb->length, &dst_buf, &pages))
          return KOSM_ERR_REGION;
-      kh_x_fill_buffer(s->enc, dst_buf, fb->dst.offset, fb->length, (uint8_t)arg);
+      uint64_t dst = fb->dst.offset;
+      for (uint32_t left = fb->length; left;) {
+         uint32_t n = left;
+         if (resident_run(pages, dst, &n))
+            kh_x_fill_buffer(s->enc, dst_buf, dst, n, (uint8_t)arg);
+         dst += n;
+         left -= n;
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_GENERATE_MIPMAPS: { /* 1.4 */
@@ -3899,6 +3960,12 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       nanosleep(&ts, NULL);
    }
    if (w->flags & KOSM_COMMIT_SPARSE_BUFFER) {
+      /* Linux submits sparse updates and blits on the same Vulkan queue.
+       * Record these mappings here, in encode order, not while the ring
+       * reads ahead of earlier copies. A failed submission loses the context. */
+      for (uint32_t i = 0; i < w->bind.page_count; ++i)
+         atomic_store_explicit(&w->sparse_buffer->sparse_pages[w->bind.first_page + i],
+                               w->bind.heap_page != KOSM_SPARSE_UNMAP, memory_order_relaxed);
       if (kh_no_gpu)
          kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
       else if (!kh_x_sparse_bind(q, w)) {

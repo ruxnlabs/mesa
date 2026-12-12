@@ -99,6 +99,7 @@ struct kh_obj {
    uint64_t gpu, size;
    uint32_t sparse_heap_refs;         /* sparse backing only: table + buffers */
    struct kh_obj *sparse_heap;        /* sparse buffer's permanent backing heap */
+   _Atomic uint8_t *sparse_pages;      /* allocation owned by this sparse buffer */
    struct kh_range *range;            /* a heap of kind KOSM_HEAP_RANGE */
    /* shared events */
    uint32_t slot;
