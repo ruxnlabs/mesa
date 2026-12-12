@@ -530,6 +530,27 @@ vk_pipeline_cache_insert_object(struct vk_pipeline_cache *cache,
 }
 
 struct vk_pipeline_cache_object *
+vk_pipeline_cache_lookup_resident(struct vk_pipeline_cache *cache,
+                                  const void *key_data, size_t key_size,
+                                  const struct vk_pipeline_cache_object_ops *ops)
+{
+   if (!cache->object_cache)
+      return NULL;
+
+   assert(key_size <= UINT32_MAX);
+   struct vk_pipeline_cache_object key = {
+      .key_data = key_data,
+      .key_size = key_size,
+   };
+   vk_pipeline_cache_lock(cache);
+   struct set_entry *entry = _mesa_set_search(cache->object_cache, &key);
+   struct vk_pipeline_cache_object *object = entry ? (void *)entry->key : NULL;
+   object = object && object->ops == ops ? vk_pipeline_cache_object_ref(object) : NULL;
+   vk_pipeline_cache_unlock(cache);
+   return object;
+}
+
+struct vk_pipeline_cache_object *
 vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
                                 const void *key_data, size_t key_size,
                                 const struct vk_pipeline_cache_object_ops *ops,

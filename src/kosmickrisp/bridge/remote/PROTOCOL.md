@@ -911,6 +911,17 @@ value slot is written only after its object exists).
 - **Async:** `CREATE_RENDER_PIPELINE` and `CREATE_COMPUTE_PIPELINE` return nothing; the id is valid at
   once. The ring thread queues the build on the helper's pipeline queue at QoS utility (measured:
   the command thread is held at most 3.6 ms that way, 13-61 ms at default QoS).
+- **Optional render reuse** (`GUESTHOUSE_KOSM_REUSE_RENDER=1` in the helper, off by default).
+  The ring retains the last 64 render builds in insertion order. Identical requests share
+  the handle even during compilation. Refused builds are skipped. The key compares the
+  Metal libraries and entry point names plus the entire record except its three guest IDs.
+  Mesh requests bypass reuse.
+- **Optional compute reuse** (`GUESTHOUSE_KOSM_REUSE_COMPUTE=1` in the helper, off by default).
+  A separate FIFO holds 16 compute builds so render traffic cannot evict recurring kernels.
+  The key uses Metal library identity, entry point name and the requested threadgroup limit
+  (including zero). Guest IDs can change across contexts. As for render, pending and built
+  handles can be shared, and refused builds are skipped. With `GUESTHOUSE_KOSM_STATS_MS`,
+  `render_hits` and `compute_hits` count requests that skip the Metal build and archive lookup.
 - **What a build holds:** when the ring thread reads `CREATE_RENDER_PIPELINE` or
   `CREATE_COMPUTE_PIPELINE`, it turns the function ids (and through them the libraries) into Metal
   objects it retains and hands to the build; the build keeps them until it ends. KosmicKrisp

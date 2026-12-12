@@ -3173,8 +3173,9 @@ zink_set_primitive_emulation_keys(struct zink_context *ctx)
             nir_shader *nir;
             if (lower_filled_quad) {
                nir = zink_create_quads_emulation_gs(
-                  &screen->nir_options,
-                  prev_stage);
+                  &screen->nir_options, prev_stage,
+                  zink_driverid(screen) == VK_DRIVER_ID_MESA_KOSMICKRISP &&
+                  screen->info.have_EXT_provoking_vertex);
             } else {
                enum mesa_prim prim = ctx->gfx_pipeline_state.gfx_prim_mode;
                if (prev_vertex_stage == MESA_SHADER_TESS_EVAL)

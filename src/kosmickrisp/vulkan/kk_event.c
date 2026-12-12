@@ -112,5 +112,6 @@ kk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                   const VkEvent *pEvents,
                   const VkDependencyInfo *pDependencyInfos)
 {
-   /* We do nothing, event should already be set by the time we are here. */
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   kk_break_render_chain(cmd);
 }
