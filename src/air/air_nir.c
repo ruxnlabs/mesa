@@ -17,6 +17,8 @@
 
 #include "air_private.h"
 
+#include <math.h>
+
 #include "nir_builder.h"
 #include "nir_control_flow.h"
 #include "util/memstream.h"
@@ -2016,6 +2018,24 @@ number_query(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* A clipped triangle may be split across SIMD groups, even inside a
+ * single quad. Only use the shuffle path when every possible position
+ * store can be proved inside the homogeneous clip volume. */
+static bool
+rate_position_inside(const nir_intrinsic_instr *intr)
+{
+   if (intr->num_components != 4 || nir_intrinsic_component(intr) ||
+       nir_intrinsic_write_mask(intr) != 0xf ||
+       nir_intrinsic_src_type(intr) != nir_type_float32 ||
+       !nir_src_is_const(intr->src[0]))
+      return false;
+
+   const nir_const_value *p = nir_src_as_const_value(intr->src[0]);
+   float w = p[3].f32;
+   return isfinite(w) && w > 0 && fabsf(p[0].f32) <= w &&
+          fabsf(p[1].f32) <= w && p[2].f32 >= 0 && p[2].f32 <= w;
+}
+
 /* Single-sample experiment. Reserve one flat field in the linked mesh/fragment
  * pair. Rates are SPIR-V ShadingRate masks, independent of Metal's rate
  * maps, which would change the rasterization of every primitive. */
@@ -2026,14 +2046,28 @@ air_nir_lower_primitive_rate(nir_shader *nir, bool linked, bool marker,
    const unsigned slot = VARYING_SLOT_VAR31;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    if (nir->info.stage == MESA_SHADER_MESH) {
-      if (!marker && (nir->info.outputs_written & BITFIELD64_BIT(slot)))
+      if ((!marker && (nir->info.outputs_written & BITFIELD64_BIT(slot))) ||
+          nir->info.mesh.primitive_type != MESA_PRIM_TRIANGLES ||
+          nir->info.clip_distance_array_size || nir->info.cull_distance_array_size)
          return false;
-      bool written = false;
+      bool written = false, position = false;
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_per_vertex_output) {
+               unsigned location = nir_intrinsic_io_semantics(intr).location;
+               if (location == VARYING_SLOT_POS) {
+                  if (!rate_position_inside(intr))
+                     return false;
+                  position = true;
+               } else if (location == VARYING_SLOT_CLIP_DIST0 ||
+                          location == VARYING_SLOT_CLIP_DIST1) {
+                  return false;
+               }
+               continue;
+            }
             if (intr->intrinsic != nir_intrinsic_store_per_primitive_output)
                continue;
             nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
@@ -2049,7 +2083,7 @@ air_nir_lower_primitive_rate(nir_shader *nir, bool linked, bool marker,
          }
       }
       nir_shader_gather_info(nir, impl);
-      return written;
+      return written && position;
    }
 
    if (nir->info.stage != MESA_SHADER_FRAGMENT ||
@@ -2118,11 +2152,13 @@ air_nir_lower_primitive_rate(nir_shader *nir, bool linked, bool marker,
             break;
          case nir_intrinsic_store_output: {
             nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            unsigned n = intr->num_components;
+            nir_alu_type type = nir_intrinsic_src_type(intr);
             if (block != nir_impl_last_block(impl) || count >= ARRAY_SIZE(stores) ||
                 sem.location < FRAG_RESULT_DATA0 || sem.location > FRAG_RESULT_DATA7 ||
                 sem.dual_source_blend_index || nir_intrinsic_component(intr) ||
-                nir_intrinsic_write_mask(intr) != 0xf ||
-                nir_intrinsic_src_type(intr) != nir_type_float32 ||
+                !n || n > 4 || nir_intrinsic_write_mask(intr) != BITFIELD_MASK(n) ||
+                (type != nir_type_float32 && type != nir_type_int32 && type != nir_type_uint32) ||
                 !nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]))
                return false;
             stores[count++] = intr;
@@ -2177,7 +2213,11 @@ air_nir_lower_primitive_rate(nir_shader *nir, bool linked, bool marker,
    nir_def *fallback = nir_ishl(&b, nir_imm_int(&b, 1), base);
    nir_def *highest = nir_uclz(&b, nir_ior(&b, active, fallback));
    nir_def *leader = nir_isub(&b, nir_imm_int(&b, 31), highest);
-   nir_def *black = nir_imm_zero(&b, 4, 32);
+   /* Shuffles transport the original 32-bit words. Leave format
+    * conversion and any widening to the normal colour export path. */
+   nir_def *black[ARRAY_SIZE(stores)];
+   for (unsigned i = 0; i < count; i++)
+      black[i] = nir_imm_zero(&b, stores[i]->num_components, 32);
    nir_if *guard = nir_push_if(&b, nir_iand(&b, live, nir_ieq(&b, lane, leader)));
    b.cursor = nir_cf_reinsert(&body, b.cursor);
    if (fragment_body)
@@ -2186,15 +2226,16 @@ air_nir_lower_primitive_rate(nir_shader *nir, bool linked, bool marker,
 
    nir_def *values[ARRAY_SIZE(stores)];
    for (unsigned i = 0; i < count; i++)
-      values[i] = nir_if_phi(&b, stores[i]->src[0].ssa, black);
+      values[i] = nir_if_phi(&b, stores[i]->src[0].ssa, black[i]);
    /* Keep the leader active for all shuffles. Apply its discard to the
     * entire fragment only after the values have been distributed. */
    nir_def *discard_group = demote ? nir_shuffle(&b, nir_load_var(&b, discarded), leader) : NULL;
    for (unsigned i = 0; i < count; i++) {
+      unsigned n = stores[i]->num_components;
       nir_def *rgba[4];
-      for (unsigned c = 0; c < 4; c++)
+      for (unsigned c = 0; c < n; c++)
          rgba[c] = nir_shuffle(&b, nir_channel(&b, values[i], c), leader);
-      nir_def *result = nir_vec(&b, rgba, 4);
+      nir_def *result = nir_vec(&b, rgba, n);
       nir_src_rewrite(&stores[i]->src[0], result);
       nir_src_rewrite(&stores[i]->src[1], zero);
    }

@@ -1180,7 +1180,7 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
          _mesa_blake3_update(&blake3_ctx, "tiled-r64-map-v1", sizeof("tiled-r64-map-v1"));
    }
    if (kk_air_rate_probe()) {
-      const char tag[] = "primitive-rate-probe-3";
+      const char tag[] = "primitive-rate-probe-4";
       _mesa_blake3_update(&blake3_ctx, tag, sizeof(tag));
    }
 #endif
