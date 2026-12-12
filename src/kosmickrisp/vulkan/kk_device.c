@@ -40,6 +40,7 @@
 #include "vk_pipeline_cache.h"
 
 #include "util/os_time.h"
+#include "util/u_debug.h"
 
 #include <errno.h>
 #include <time.h>
@@ -531,6 +532,11 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto fail_queue;
    }
+
+#if KK_REMOTE
+   dev->vk.mem_cache->lookup_linked_shaders_first =
+      debug_get_bool_option("KK_KOSM_REUSE_LINKED", false);
+#endif
 
    result = kk_device_init_meta(dev);
    if (result != VK_SUCCESS)

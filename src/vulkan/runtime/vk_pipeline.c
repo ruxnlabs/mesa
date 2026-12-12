@@ -2018,6 +2018,46 @@ static const struct vk_pipeline_ops vk_graphics_pipeline_ops = {
    .get_shader = vk_graphics_pipeline_get_shader,
 };
 
+/* A weak cache can still hold the linked shaders of a live pipeline after
+ * its precompiled IR has gone away. Only skip precompilation for a complete
+ * monolithic hit. Never deserialize or do disk I/O on this speculative path. */
+static bool
+vk_try_resident_graphics_shaders(struct vk_device *device,
+                                 struct vk_pipeline_cache *cache,
+                                 const VkGraphicsPipelineCreateInfo *create_info,
+                                 VkPipelineCreateFlags2KHR flags,
+                                 struct vk_graphics_pipeline_compile_info *info,
+                                 VkPipelineCreationFeedback *feedback)
+{
+   if (!cache || cache != device->mem_cache || !cache->lookup_linked_shaders_first ||
+       !cache->weak_ref || info->retain_precomp || !info->optimize || info->part_count != 1 ||
+       info->part_stages[0] != (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT) ||
+       (flags & ~VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) ||
+       vk_find_struct_const(create_info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR))
+      return false;
+
+   for (uint32_t i = 0; i < info->stage_count; i++) {
+      struct vk_pipeline_stage *stage = &info->stages[i];
+      assert(!stage->imported && !stage->shader);
+      const int64_t start = os_time_get_nano();
+      struct vk_pipeline_cache_object *obj =
+         vk_pipeline_cache_lookup_resident(cache, stage->shader_key,
+                                           sizeof(stage->shader_key),
+                                           &pipeline_shader_cache_ops);
+      feedback[stage->stage].duration += os_time_get_nano() - start;
+      if (!obj) {
+         for (uint32_t j = 0; j < i; j++) {
+            vk_shader_unref(device, info->stages[j].shader);
+            info->stages[j].shader = NULL;
+         }
+         return false;
+      }
+      stage->shader = vk_shader_from_cache_obj(obj);
+      feedback[stage->stage].flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+   }
+   return true;
+}
+
 static VkResult
 vk_create_graphics_pipeline(struct vk_device *device,
                             struct vk_pipeline_cache *cache,
@@ -2115,7 +2155,9 @@ vk_create_graphics_pipeline(struct vk_device *device,
             stage_feedbacks[stage].duration += stage_end - stage_start;
          }
       }
-   } else {
+   } else if (!vk_try_resident_graphics_shaders(device, cache, pCreateInfo,
+                                                 pipeline_flags, &compile_info,
+                                                 stage_feedbacks)) {
       for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
          const VkPipelineShaderStageCreateInfo *stage_info =
             &pCreateInfo->pStages[i];

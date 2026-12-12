@@ -155,6 +155,7 @@ struct vk_pipeline_cache {
    VkPipelineCacheCreateFlags flags;
    bool weak_ref;
    bool skip_disk_cache;
+   bool lookup_linked_shaders_first;
    struct disk_cache *disk_cache;
 
    struct vk_pipeline_cache_header header;
@@ -237,6 +238,12 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
                                 const void *key_data, size_t key_size,
                                 const struct vk_pipeline_cache_object_ops *ops,
                                 bool *cache_hit);
+
+/** Take a reference only if a fully formed object is already in memory. */
+struct vk_pipeline_cache_object * MUST_CHECK
+vk_pipeline_cache_lookup_resident(struct vk_pipeline_cache *cache,
+                                  const void *key_data, size_t key_size,
+                                  const struct vk_pipeline_cache_object_ops *ops);
 
 /** Adds an object to the pipeline cache
  *
