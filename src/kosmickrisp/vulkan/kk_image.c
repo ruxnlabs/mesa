@@ -777,6 +777,9 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
    image->scanout = wsi_info && wsi_info->scanout;
    image->wsi = wsi_info != NULL;
+   image->color_transfer_only =
+      image->vk.usage == (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 
 #if KK_PVG && !defined(_WIN32)
    /* An image of the LINEAR modifier, or one that goes out as a dma-buf,

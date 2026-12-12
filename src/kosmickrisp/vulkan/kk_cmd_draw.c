@@ -248,6 +248,67 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
    }
 }
 
+/* Restrict the experiment to simple legacy passes. Image usage rules out
+ * sampling, storage and input attachments. Match the VkImage itself, never
+ * just its memory or the address of a transient framebuffer. */
+static const struct vk_image *
+merge_candidate(const struct kk_cmd_buffer *cmd)
+{
+   const struct vk_render_pass *pass = cmd->vk.render_pass;
+   const struct kk_rendering_state *r = &cmd->state.gfx.render;
+   if (!pass || pass->subpass_count != 1 || pass->attachment_count != 1 ||
+       cmd->in_meta || cmd->vk.labels.size ||
+       cmd->state.gfx.occlusion.mode != MTL_VISIBILITY_RESULT_MODE_DISABLED ||
+       (r->flags & ~VK_RENDERING_LOCAL_READ_CONCURRENT_ACCESS_CONTROL_BIT_KHR) ||
+       r->view_mask || r->layer_count != 1 || r->samples != 1 ||
+       !r->rendering_to_whole_framebuffer || r->sample_locations_enable ||
+       r->depth_att.iview || r->stencil_att.iview || r->fsr_att.iview ||
+       r->color_att_count != 1 || r->color_map[0] != 0)
+      return NULL;
+
+   const struct kk_attachment *a = &r->color_att[0];
+   if (!a->iview || a->flags || a->resolve_mode || a->resolve_iview ||
+       a->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
+       (a->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+        a->load_op != VK_ATTACHMENT_LOAD_OP_LOAD) ||
+       a->iview->vk.view_type != VK_IMAGE_VIEW_TYPE_2D ||
+       a->iview->planes[0].render_is_view)
+      return NULL;
+
+   const struct vk_image *image = a->iview->vk.image;
+   const struct kk_image *target = container_of(image, struct kk_image, vk);
+   if (!target->color_transfer_only || target->wsi || target->scanout ||
+       image->create_flags || image->external_handle_types ||
+       image->format != VK_FORMAT_R8G8B8A8_UNORM ||
+       image->image_type != VK_IMAGE_TYPE_2D || image->array_layers != 1 ||
+       image->mip_levels != 1 || image->tiling != VK_IMAGE_TILING_OPTIMAL)
+      return NULL;
+
+   const struct vk_render_pass_attachment *att = &pass->attachments[0];
+   const struct vk_subpass *subpass = &pass->subpasses[0];
+   if (subpass->attachment_count != 1 || subpass->color_count != 1 ||
+       subpass->color_attachments[0].layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+       att->final_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
+       (att->initial_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+        !(a->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+          att->initial_layout == VK_IMAGE_LAYOUT_UNDEFINED)))
+      return NULL;
+
+   const VkPipelineStageFlags2 stages =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   const VkAccessFlags2 access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_2_TRANSFER_READ_BIT;
+   for (unsigned i = 0; i < pass->dependency_count; i++) {
+      const struct vk_subpass_dependency *dep = &pass->dependencies[i];
+      if (dep->flags || dep->src_subpass == dep->dst_subpass ||
+          ((dep->src_stage_mask | dep->dst_stage_mask) & ~stages) ||
+          ((dep->src_access_mask | dep->dst_access_mask) & ~access))
+         return NULL;
+   }
+   return image;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
@@ -443,7 +504,9 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * pass to first pipeline binding to know sample count. */
    cmd->state.gfx.render_pass_descriptor = pass_descriptor;
    if (!no_framebuffer)
-      cs_start_render(cmd);
+      cs_begin_render_pass(cmd, cmd->merge.enabled ? merge_candidate(cmd) : NULL);
+   else
+      kk_break_render_chain(cmd);
 
    /* Store descriptor in case we need to restart the pass at pipeline barrier,
     * but force loads */
@@ -629,10 +692,17 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       .pStencilAttachment = &vk_stencil_att,
    };
 
-   kk_apply_attachment_store_ops(cmd, false);
-
-   /* Clean up previous encoder */
-   cs_end(cmd);
+   if (cmd->merge.image && cmd->metal.render && !need_meta_resolve &&
+       !cmd->post_render_writes.size && !cmd->ts_resolves.size &&
+       !cmd->ts_stage_map.size && !render->storage_write_available &&
+       !render->ds_write_available && !render->force_attachment_store) {
+      /* Only STORE on color 0 is eligible. Emit it once at the real end. */
+      cmd->merge.pending = cmd->metal.render;
+      cmd->metal.render = NULL;
+   } else {
+      kk_apply_attachment_store_ops(cmd, false);
+      cs_end(cmd);
+   }
    mtl_release(cmd->state.gfx.render_pass_descriptor);
    cmd->state.gfx.render_pass_descriptor = NULL;
 

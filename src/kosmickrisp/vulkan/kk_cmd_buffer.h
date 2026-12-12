@@ -352,6 +352,16 @@ struct kk_cmd_buffer {
    bool enqueue_for_replay;
    /* Native Metal must re-record on resubmission. Remote streams are reusable. */
    bool submitted;
+
+   /* Linux remote only. Keep the parked encoder outside metal.render
+    * until the next compatible Vulkan render pass starts. */
+   struct {
+      bool enabled;
+      const struct vk_image *image;
+      mtl_render_encoder *pending;
+      bool joined;
+      unsigned starts, joins;
+   } merge;
 };
 
 VK_DEFINE_HANDLE_CASTS(kk_cmd_buffer, vk.base, VkCommandBuffer,
@@ -386,9 +396,19 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
 };
 
 void cs_start_render(struct kk_cmd_buffer *cmd);
+void cs_begin_render_pass(struct kk_cmd_buffer *cmd,
+                          const struct vk_image *candidate);
 mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
 mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
 void cs_end(struct kk_cmd_buffer *cmd);
+
+static inline void
+kk_break_render_chain(struct kk_cmd_buffer *cmd)
+{
+   if (cmd->merge.pending)
+      cs_end(cmd);
+   cmd->merge.image = NULL;
+}
 void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
                                         uint64_t addr);
 
