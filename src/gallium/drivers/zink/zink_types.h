@@ -2259,6 +2259,7 @@ struct zink_context {
    uint32_t ds3_states;
    unsigned work_count;
 
+   struct pipe_resource *quad_indices; /* FIRST and LAST prefixes */
    struct pipe_resource *index_buffer; //last index buffer
    unsigned index_size;
 

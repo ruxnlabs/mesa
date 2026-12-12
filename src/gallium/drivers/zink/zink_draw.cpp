@@ -759,10 +759,19 @@ zink_draw_finish(struct zink_context *ctx,
          } else
             VKCTX(CmdDrawIndexedIndirect)(bs->cmdbuf, indirect->obj->buffer, dindirect->offset, dindirect->draw_count, dindirect->stride);
       } else {
+         /* The LAST table uses 301/312 instead of 013/123. Override
+          * only this draw, after all state emission and nested draws. */
+         const bool first = DYNAMIC_STATE >= ZINK_DYNAMIC_STATE3 && ctx->quad_indices &&
+                            !dinfo->has_user_indices && dinfo->index.resource == ctx->quad_indices &&
+                            draws->start != 0;
+         if (first)
+            VKCTX(CmdSetProvokingVertexModeEXT)(bs->cmdbuf, VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
          if (need_index_buffer_unref)
             draw_indexed_need_index_buffer_unref(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid);
          else
             draw_indexed<HAS_MULTIDRAW>(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid);
+         if (first)
+            VKCTX(CmdSetProvokingVertexModeEXT)(bs->cmdbuf, VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
       }
    } else {
       if (so_target && screen->info.tf_props.transformFeedbackDraw) {
@@ -1143,6 +1152,53 @@ zink_draw_atoms(struct zink_context *ctx,
                                                               work_count, have_streamout, needs_drawid);
 }
 
+/* The quad GS preserves primitive IDs and emits six vertices per quad.
+ * Only replace it when the application cannot observe the topology
+ * change or the extra indexed vertex references. */
+static bool ATTRIBUTE_NOINLINE
+lower_direct_quads(struct zink_context *ctx, const struct pipe_draw_info *info,
+                   const struct pipe_draw_start_count_bias *draw,
+                   struct pipe_draw_info *out, struct pipe_draw_start_count_bias *converted)
+{
+   if (info->index_size || info->primitive_restart ||
+       draw->count < 4 || draw->count % 4 || draw->start > INT32_MAX ||
+       ctx->blitting || ctx->unordered_blitting || ctx->num_so_targets ||
+       ctx->render_condition_active || ctx->bs->active_queries.entries ||
+       !list_is_empty(&ctx->suspended_queries) ||
+       ctx->shader_reads_basevertex || ctx->shader_reads_drawid ||
+       ctx->gfx_stages[MESA_SHADER_TESS_CTRL] || ctx->gfx_stages[MESA_SHADER_TESS_EVAL] ||
+       (ctx->gfx_stages[MESA_SHADER_GEOMETRY] && !ctx->is_generated_gs_bound))
+      return false;
+
+   const unsigned capacity = ctx->quad_indices->width0 / (2 * sizeof(uint16_t));
+   if (draw->count / 4 > capacity / 6)
+      return false;
+
+   const auto *rast = ctx->rast_state;
+   const auto *vs = ctx->gfx_stages[MESA_SHADER_VERTEX];
+   const auto *fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
+   if (!rast || rast->base.fill_front != PIPE_POLYGON_MODE_FILL ||
+       rast->base.fill_back != PIPE_POLYGON_MODE_FILL || rast->base.rasterizer_discard ||
+       !vs || vs->has_edgeflags || vs->info.writes_memory || vs->info.has_transform_feedback_varyings ||
+       (vs->info.outputs_written & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT | VARYING_BIT_VIEWPORT_MASK |
+                                    BITFIELD64_BIT(VARYING_SLOT_VIEW_INDEX))) ||
+       !fs || (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) ||
+       BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID) ||
+       BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_BARYCENTRIC_PERSP_COORD) ||
+       BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_BARYCENTRIC_LINEAR_COORD))
+      return false;
+
+   *out = *info;
+   out->mode = MESA_PRIM_TRIANGLES;
+   out->index_size = sizeof(uint16_t);
+   out->has_user_indices = false;
+   out->index.resource = ctx->quad_indices;
+   converted->start = rast->hw_state.pv_last ? capacity : 0;
+   converted->count = draw->count / 4 * 6;
+   converted->index_bias = (int)draw->start;
+   return true;
+}
+
 template <zink_multidraw HAS_MULTIDRAW, zink_dynamic_state DYNAMIC_STATE, bool BATCH_CHANGED, zink_draw_vbs VBS>
 ALWAYS_INLINE static void
 zink_draw(struct pipe_context *pctx,
@@ -1163,6 +1219,15 @@ zink_draw(struct pipe_context *pctx,
 
    struct zink_context *ctx = zink_context(pctx);
    struct zink_screen *screen = zink_screen(pctx->screen);
+   struct pipe_draw_info quad_info;
+   struct pipe_draw_start_count_bias quad_draw;
+   if (VBS != ZINK_VBS_VERTEX_STATE && DYNAMIC_STATE >= ZINK_DYNAMIC_STATE3 &&
+       unlikely(dinfo->mode == MESA_PRIM_QUADS) && ctx->quad_indices &&
+       !dindirect && num_draws == 1 &&
+       !drawid_offset && lower_direct_quads(ctx, dinfo, draws, &quad_info, &quad_draw)) {
+      dinfo = &quad_info;
+      draws = &quad_draw;
+   }
    struct zink_batch_state *bs = ctx->bs;
    struct zink_so_target *so_target =
       dindirect && dindirect->count_from_stream_output ?
@@ -1207,6 +1272,8 @@ zink_draw(struct pipe_context *pctx,
    struct pipe_resource *index_buffer = NULL;
    if (index_size > 0) {
       if (dinfo->has_user_indices) {
+         /* A transient upload replaces the bound buffer, including the quad table. */
+         ctx->index_buffer = NULL;
          if (!util_upload_index_buffer(pctx, dinfo, &draws[0], &index_buffer, &index_offset, 4)) {
             debug_printf("util_upload_index_buffer() failed\n");
             if (VBS == ZINK_VBS_UNOWNED)

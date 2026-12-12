@@ -40,6 +40,7 @@
 #include "zink_video.h"
 
 
+#include "indices/u_indices.h"
 #include "nir/pipe_nir.h"
 #include "util/u_blitter.h"
 #include "util/u_debug.h"
@@ -193,6 +194,7 @@ zink_context_destroy(struct pipe_context *pctx)
    if (ctx->blitter)
       util_blitter_destroy(ctx->blitter);
 
+   pipe_resource_reference(&ctx->quad_indices, NULL);
    pipe_resource_reference(&ctx->dummy_xfb_buffer, NULL);
    zink_resource_reference(&ctx->swapchain, NULL);
 
@@ -6226,6 +6228,38 @@ get_tc_flush_interval(const struct zink_screen *screen)
    }
 }
 
+/* Use the normal index-buffer binding and lifetime rules. The two tables
+ * preserve GL's choice of diagonal while putting the provoking vertex first
+ * for Metal. Both are prefixes for any smaller number of complete quads. */
+static struct pipe_resource *
+create_quad_indices(struct pipe_context *pctx)
+{
+   enum { vertices = 256, indices = vertices / 4 * 6 };
+   struct pipe_resource *ib = pipe_buffer_create(pctx->screen, PIPE_BIND_INDEX_BUFFER,
+                                                PIPE_USAGE_IMMUTABLE, 2 * indices * sizeof(uint16_t));
+   if (!ib)
+      return NULL;
+
+   struct pipe_transfer *transfer;
+   uint16_t *map = pipe_buffer_map(pctx, ib, PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED, &transfer);
+   if (!map) {
+      pipe_resource_reference(&ib, NULL);
+      return NULL;
+   }
+
+   for (unsigned pv = PV_FIRST; pv <= PV_LAST; ++pv) {
+      enum mesa_prim mode;
+      unsigned size, count;
+      u_generate_func generate;
+      u_index_generator(BITFIELD_BIT(MESA_PRIM_TRIANGLES), MESA_PRIM_QUADS,
+                        0, vertices, pv, PV_FIRST, &mode, &size, &count, &generate);
+      assert(mode == MESA_PRIM_TRIANGLES && size == sizeof(*map) && count == indices);
+      generate(0, count, map + pv * indices);
+   }
+   pipe_buffer_unmap(pctx, transfer);
+   return ib;
+}
+
 struct pipe_context *
 zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
 {
@@ -6488,6 +6522,11 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    else
       ctx->invalidate_descriptor_state = zink_context_invalidate_descriptor_state;
    if (!is_copy_only && !is_compute_only) {
+      if (zink_driverid(screen) == VK_DRIVER_ID_MESA_KOSMICKRISP &&
+          screen->info.have_EXT_extended_dynamic_state3 &&
+          screen->info.have_EXT_provoking_vertex && screen->info.pv_props.provokingVertexModePerPipeline &&
+          debug_get_bool_option("ZINK_KOSM_QUADS", false))
+         ctx->quad_indices = create_quad_indices(&ctx->base);
       pipe_buffer_write_nooverlap(&ctx->base, ctx->dummy_xfb_buffer, 0, sizeof(data), data);
       if (screen->info.have_EXT_color_write_enable)
          reapply_color_write(ctx);
