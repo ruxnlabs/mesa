@@ -264,6 +264,7 @@ struct kh_ctx {
    bool close_answer;                 /* write closed (K_CTX_CLOSE; not a reopen, not at stop) */
    uint64_t close_begin;              /* when the ring thread let go of it */
    uint64_t close_deadline;           /* the wait for its commits ends here */
+   uint64_t close_left;               /* commits outstanding at the last look */
    uint64_t close_sleeps, close_outstanding;
    struct kh_ctx *close_next;         /* the closer's list, or the ring thread's deferred one */
    void *residency;

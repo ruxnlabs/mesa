@@ -380,7 +380,7 @@ kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
  * its streams were): completed at once with an error, in order behind the
  * commits Metal still runs. Without it done_upto stays below handed for
  * good: no grave is reaped (free_done never moves, the kernel keeps every
- * region freed after the refusal) and a close waits 2 s a queue. */
+ * region freed after the refusal) and a close waits its 2 s limit. */
 void
 kh_commit_skipped(struct kh_queue *q, const struct kh_work *w)
 {
@@ -656,6 +656,9 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
  * GUESTHOUSE_KOSM_CLOSE_INLINE=1: the ring thread runs ctx_finish itself.
  * ------------------------------------------------------------------------ */
 
+/* A close waits this long after its last completion (ctx_close_due). */
+#define CLOSE_LIMIT_NS 2000000000ull
+
 static uint64_t
 ctx_outstanding(struct kh_ctx *c)
 {
@@ -684,13 +687,26 @@ ctx_detach(struct kosm_host *h, struct kh_ctx *c)
       }
    c->close_begin = kh_now_ns();
    c->close_outstanding = ctx_outstanding(c);
-   /* today's bound: 2 s for each queue with commits still running */
-   uint64_t busy = 0;
-   for (uint32_t i = 0; i < c->queues; i++)
-      if (atomic_load_explicit((_Atomic uint64_t *)&c->q[i].done_upto,
-                               memory_order_acquire) < c->q[i].handed)
-         busy++;
-   c->close_deadline = c->close_begin + (busy ? busy : 1) * 2000000000ull;
+   c->close_left = c->close_outstanding;
+   c->close_deadline = c->close_begin + CLOSE_LIMIT_NS;
+}
+
+/* Whether a closing context's wait for its commits is over: all done, or
+ * CLOSE_LIMIT_NS without a completion. The limit counts from the last
+ * completion seen, not from the close, so work that runs finishes clean
+ * (its regions go back to the guest only once the GPU let go of them) and
+ * only a queue that stands still ends at the limit. */
+static bool
+ctx_close_due(struct kh_ctx *c, uint64_t now)
+{
+   const uint64_t left = ctx_outstanding(c);
+   if (!left)
+      return true;
+   if (left < c->close_left) {
+      c->close_left = left;
+      c->close_deadline = now + CLOSE_LIMIT_NS;
+   }
+   return now >= c->close_deadline;
 }
 
 static bool
@@ -739,7 +755,7 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
    }
    /* Every commit done: each completion passed its count before it moved
     * done_upto, so once callbacks is 0 none looks at c again. Not done (2 s
-    * a queue went by): a late completion may still come, so c is kept and
+    * without a completion went by): a late completion may still come, so c is kept and
     * gone makes it touch nothing but c's own counts. */
    const bool done = ctx_commits_done(c);
    while (done && atomic_load_explicit(&c->callbacks, memory_order_acquire)) {
@@ -817,7 +833,7 @@ closer_main(void *arg)
       const uint64_t now = kh_now_ns();
       for (struct kh_ctx **p = &list; *p;) {
          struct kh_ctx *c = *p;
-         if (!ctx_commits_done(c) && now < c->close_deadline) {
+         if (!ctx_close_due(c, now)) {
             c->close_sleeps++;
             p = &c->close_next;
             continue;
@@ -855,7 +871,7 @@ ctx_let_go(struct kosm_host *h, struct kh_ctx *c)
       return 0;
    }
    uint64_t sleeps = 0;
-   while (!ctx_commits_done(c) && kh_now_ns() < c->close_deadline) {
+   while (!ctx_close_due(c, kh_now_ns())) {
       struct timespec ts = {0, 100000};
       sleeps++;
       nanosleep(&ts, NULL);

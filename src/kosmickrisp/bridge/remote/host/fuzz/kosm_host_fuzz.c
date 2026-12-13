@@ -5,8 +5,8 @@
  * usage: kosm_host_fuzz run [--gpu] FILE.kdmp...      play dumps, one after another
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
- *        kosm_host_fuzz closex [side|timeout|stop|reopen]  closes side by side, over time,
- *                                                     at stop, a reopen with commits running
+ *        kosm_host_fuzz closex [side|timeout|stop|reopen|late]  closes side by side, over time,
+ *                                                     at stop, a reopen with commits running, long work
  *        kosm_host_fuzz close [nested|reopen|busy|lives]  closes in a nested drain, a reopen,
  *                                                     a close with commits running, short lives
  *                                                     beside a stats reader (all without one)
@@ -248,6 +248,7 @@ irq_cb(void *user)
 }
 
 static int log_level = KOSM_HOST_LOG_WARN;
+static _Atomic uint32_t kept_lines;     /* "kept for their completions" */
 static uint64_t log_lines;
 
 static void
@@ -257,6 +258,8 @@ log_cb(void *user, int level, const char *line)
    log_lines++;
    if (strstr(line, "while its ring was decoded"))
       atomic_fetch_add(&nested_lines, 1);
+   if (strstr(line, "kept for their completions"))
+      atomic_fetch_add(&kept_lines, 1);
    fprintf(stderr, "helper[%d]: %s\n", level, line);
 }
 
@@ -1963,7 +1966,7 @@ test_close(int argc, char **argv)
    return 0;
 }
 
-/* closex [side|timeout|stop|reopen]: the closer thread's harder
+/* closex [side|timeout|stop|reopen|late]: the closer thread's harder
  * cases (from the review of 2026-12-13, w2-close-review.md finding 7), one
  * helper each; without a name every case in a process of its own. */
 
@@ -2222,10 +2225,40 @@ x_reopen(void)
    kosm_host_stop(H);
 }
 
+/* GPU work that runs longer than 2 s in all but never 2 s without a
+ * completion: the close waits for all of it (the limit counts from the last
+ * completion), so the regions go back only once the GPU let go of them, and
+ * nothing is kept. Then stop. (Before: closed at 2 s with half of the work
+ * still running, and the late completions reached the freed host.) */
+static void
+x_late(void)
+{
+   const uint32_t L = 28;
+   struct kh_ctx *l = ctx_open_at(L, 1ull << 30, 801, 64u << 20);
+   x_busy(L, 110);
+   const uint64_t done = ld(&l->q[0].done_upto);
+   const uint64_t t0 = now_ns();
+   x_close_pub(L, 801);
+   kosm_host_kick(H);
+   WAIT("closed", ld32(&kb->ctx[L].closed) == 801);
+   const double ms = x_ms(t0);
+   const uint64_t at_close = ld(&kb->ctx[L].completed[0]);
+   printf("late: %llu of 110 done at the close record, closed after %.1f ms with %llu "
+          "completed\n", (unsigned long long)done, ms, (unsigned long long)at_close);
+   if (at_close != 110)
+      fail("closed while commits still ran");
+   if (ms < 2000)
+      puts("late: the GPU finished within 2 s, the limit was not tried (more commits needed)");
+   if (atomic_load(&kept_lines))
+      fail("a context was kept although its commits completed");
+   kosm_host_stop(H);
+   puts("PASS a close waits for work that runs, not 2 s from the close");
+}
+
 static int
 test_closex(int argc, char **argv)
 {
-   static const char *const names[] = {"side", "timeout", "stop", "reopen"};
+   static const char *const names[] = {"side", "timeout", "stop", "reopen", "late"};
    if (argc == 0) {
       for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
          fflush(stdout);
@@ -2241,7 +2274,7 @@ test_closex(int argc, char **argv)
       return 0;
    }
    if (argc != 1)
-      fail("closex side|timeout|stop|reopen");
+      fail("closex side|timeout|stop|reopen|late");
    if (log_level < KOSM_HOST_LOG_INFO)
       log_level = KOSM_HOST_LOG_INFO;
    start_helper(true);
@@ -2253,8 +2286,10 @@ test_closex(int argc, char **argv)
       x_stop();
    else if (!strcmp(argv[0], "reopen"))
       x_reopen();
+   else if (!strcmp(argv[0], "late"))
+      x_late();
    else
-      fail("closex side|timeout|stop|reopen");
+      fail("closex side|timeout|stop|reopen|late");
    return 0;
 }
 
