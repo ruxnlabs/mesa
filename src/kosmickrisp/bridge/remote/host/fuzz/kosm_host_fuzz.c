@@ -5,6 +5,9 @@
  * usage: kosm_host_fuzz run [--gpu] FILE.kdmp...      play dumps, one after another
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
+ *        kosm_host_fuzz close [nested|reopen|busy|lives]  closes in a nested drain, a reopen,
+ *                                                     a close with commits running, short lives
+ *                                                     beside a stats reader (all without one)
  *        kosm_host_fuzz split DUMP.kdmp OUTDIR         one seed a context's life
  *        kosm_host_fuzz fuzz --seed N --seconds S --out DIR SEED.kdmp...
  *        kosm_host_fuzz one --seed N --iter I --out FILE SEED.kdmp...  (the input of a finding)
@@ -208,12 +211,24 @@ struct hctx {
 };
 static struct hctx hc[KOSM_MAX_CONTEXTS];
 
+/* close tests: map_cb holds the ring thread on this context's region */
+static _Atomic int hold_ctx = -1;
+static _Atomic uint32_t hold_region;
+static _Atomic bool held, hold_release;
+static _Atomic uint64_t nested_lines;
+
 static void *
 map_cb(void *user, uint32_t ctx, uint32_t region, uint32_t kind, uint64_t where,
        uint64_t size)
 {
    (void)user;
-   (void)region;
+   if ((int)ctx == atomic_load(&hold_ctx) && region == atomic_load(&hold_region)) {
+      atomic_store(&held, true);
+      while (!atomic_load(&hold_release)) {
+         struct timespec ts = {0, 50000};
+         nanosleep(&ts, NULL);
+      }
+   }
    if (kind != KOSM_REGION_GUEST || (where & (KOSM_HOST_PAGE - 1)) || !size ||
        where >= RAM_SIZE || size > RAM_SIZE - where)
       return NULL;
@@ -238,6 +253,8 @@ log_cb(void *user, int level, const char *line)
 {
    (void)user;
    log_lines++;
+   if (strstr(line, "while its ring was decoded"))
+      atomic_fetch_add(&nested_lines, 1);
    fprintf(stderr, "helper[%d]: %s\n", level, line);
 }
 
@@ -1614,6 +1631,335 @@ test_ray_query(void)
    return 0;
 }
 
+/* ------------------------------------------------------------------------
+ * Close (kosm_host_ring.c: ctx_detach, the closer thread)
+ * ------------------------------------------------------------------------ */
+
+/* A kernel record published without waiting for the drain. */
+static void
+kpub(const void *rec, uint32_t len)
+{
+   uint32_t idx = (uint32_t)(khead & (kring_size - 1));
+   if (len > kring_size - idx)
+      fail("kpub: the test's records must not wrap");
+   WAIT("kernel ring room", khead - ld(&kb->kring_tail) + len <= kring_size);
+   memcpy(kring + idx, rec, len);
+   khead += len;
+   atomic_store_explicit((_Atomic uint64_t *)&kb->kring_head, khead,
+                         memory_order_release);
+}
+
+static void
+ctx_open_rec(struct kosm_k_ctx_open *o, uint32_t index, uint64_t gpa, uint32_t serial)
+{
+   memset(o, 0, sizeof(*o));
+   o->hdr = KOSM_OP_K_CTX_OPEN | KOSM_WORDS(*o) << 8 | index << 16;
+   o->version = KOSM_VERSION;
+   o->gpa.lo = (uint32_t)gpa;
+   o->gpa.hi = (uint32_t)(gpa >> 32);
+   o->size = 1u << 20;
+   o->pid = 1000 + index;
+   o->open_serial = serial;
+   o->queues = 2;
+   o->ring_offset = 64u << 10;
+   o->ring_size = 64u << 10;
+   o->compl_offset = 128u << 10;
+   o->compl_count = 64;
+   o->values_offset = 192u << 10;
+   o->values_count = 1024;
+   o->events_offset = 448u << 10;
+   o->events_count = 64;
+   o->regions_offset = 512u << 10;
+   o->regions_count = 16;
+   o->kind = KOSM_REGION_GUEST;
+}
+
+static void
+region_rec(struct kosm_k_region_new *r, uint32_t index, uint32_t id, uint64_t gpa,
+           uint32_t bytes)
+{
+   memset(r, 0, sizeof(*r));
+   r->hdr = KOSM_OP_K_REGION_NEW | KOSM_WORDS(*r) << 8 | index << 16;
+   r->region = id;
+   r->serial = id;
+   r->kind = KOSM_REGION_GUEST;
+   r->flags = KOSM_REGION_STREAMS;
+   r->size = bytes;
+   r->where.lo = (uint32_t)gpa;
+   r->where.hi = (uint32_t)(gpa >> 32);
+}
+
+/* A context at index with region 1 of bytes after its block, as the kernel
+ * opens it (and waits for the drain). */
+static struct kh_ctx *
+ctx_open_at(uint32_t index, uint64_t gpa, uint32_t serial, uint32_t bytes)
+{
+   struct kosm_k_ctx_open o;
+   ctx_open_rec(&o, index, gpa, serial);
+   memset(ram + gpa, 0, o.size); /* a new block, as the kernel gives it */
+   all_quiet();
+   hc[index].head = 0;
+   hc[index].dirty = false;
+   kput_raw(&o, sizeof(o));
+   struct kh_ctx *c = H->ctx[index];
+   if (!c || c->open_serial != serial)
+      fail("a test context was refused");
+   struct kosm_k_region_new r;
+   region_rec(&r, index, 1, gpa + (1u << 20), bytes);
+   kput_raw(&r, sizeof(r));
+   if (!kh_region_get(c, 1))
+      fail("a test context's region was refused");
+   return c;
+}
+
+static void
+ctx_close_at(uint32_t index, uint32_t serial)
+{
+   struct kosm_k_ctx_close cl = {KOSM_OP_K_CTX_CLOSE | 2u << 8 | index << 16, serial};
+   kput_raw(&cl, sizeof(cl));
+   WAIT("closed", ld32(&kb->ctx[index].closed) == serial);
+}
+
+/* A ring record written and published, no kick. */
+static void
+rpub(uint32_t i, const void *rec, uint32_t len)
+{
+   struct kh_ctx *c = H->ctx[i];
+   uint8_t *ring = c->block + c->ring_offset;
+   memcpy(ring + (hc[i].head & (c->ring_size - 1)), rec, len);
+   hc[i].head += len;
+   hc[i].dirty = true;
+   atomic_store_explicit((_Atomic uint64_t *)&c->hdr->ring_head, hc[i].head,
+                         memory_order_release);
+}
+
+/* Stats from a thread of their own, as the app's reporter reads them. */
+static _Atomic bool stats_stop;
+static _Atomic uint64_t stats_reads;
+
+static void *
+stats_main(void *arg)
+{
+   (void)arg;
+   while (!atomic_load(&stats_stop)) {
+      struct kosm_host_stats st;
+      kosm_host_stats(H, &st);
+      atomic_fetch_add(&stats_reads, 1);
+   }
+   return NULL;
+}
+
+/* The ring thread decodes context X; a record of X names a region nobody
+ * announced, so it drains the kernel ring again; that drain brings X's close
+ * (or, reopen, a K_CTX_OPEN of X's index). The ring thread is held in the
+ * pass's own drain (map_cb, a region of context Y) until the record is in
+ * the ring, so the order is certain. Before the closer: X freed inside its
+ * own decode, a use after free. */
+static bool
+close_nested_once(bool reopen, uint32_t sx)
+{
+   const uint32_t X = 7, Y = 8, sy = sx + 1, sr = sx + 2;
+   const uint64_t xg = 64ull << 20, yg = 128ull << 20;
+   ctx_open_at(X, xg, sx, 64u << 10);
+   ctx_open_at(Y, yg, sy, 64u << 10);
+   const uint64_t lines0 = atomic_load(&nested_lines);
+   atomic_store(&held, false);
+   atomic_store(&hold_release, false);
+   atomic_store(&hold_region, 2);
+   atomic_store(&hold_ctx, (int)Y);
+   /* asleep in poll for 2 ms, no kick on the way (WAIT kicks): the next
+    * pass starts at the kick below and sees both records */
+   for (uint64_t t0 = now_ns(), since = 0;;) {
+      if (now_ns() - t0 > WAIT_NS)
+         hang();
+      if (ld32(&H->dp->helper_sleeping) != 1)
+         since = 0;
+      else if (!since)
+         since = now_ns();
+      else if (now_ns() - since > 2000000)
+         break;
+      struct timespec ts = {0, 50000};
+      nanosleep(&ts, NULL);
+   }
+
+   const struct kosm_create_library lib = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_LIBRARY, KOSM_WORDS(struct kosm_create_library),
+                      KOSM_LIBRARY_METALLIB),
+      .id = 1, .blob = {9, 0}, .size = 64,
+   };
+   rpub(X, &lib, sizeof(lib));
+   struct kosm_k_region_new r;
+   region_rec(&r, Y, 2, yg + (2u << 20), 64u << 10);
+   kpub(&r, sizeof(r));
+   kosm_host_kick(H);
+   WAIT("the ring thread in the pass's drain", atomic_load(&held));
+   if (reopen) {
+      struct kosm_k_ctx_open o;
+      memset(ram + xg + (4u << 20), 0, 1u << 20);
+      ctx_open_rec(&o, X, xg + (4u << 20), sr);
+      kpub(&o, sizeof(o));
+   } else {
+      struct kosm_k_ctx_close cl = {KOSM_OP_K_CTX_CLOSE | 2u << 8 | X << 16, sx};
+      kpub(&cl, sizeof(cl));
+   }
+   atomic_store(&hold_release, true);
+   WAIT("kernel ring drained", ld(&kb->kring_tail) == khead);
+   atomic_store(&hold_ctx, -1);
+   const bool hit = atomic_load(&nested_lines) == lines0 + 1;
+   if (reopen) {
+      WAIT("the new context", H->ctx[X] && H->ctx[X]->open_serial == sr);
+      hc[X].head = 0;
+      hc[X].dirty = false;
+      if (!sentinel_ok())
+         fail("the sentinel after a reopen");
+      ctx_close_at(X, sr);
+   } else {
+      WAIT("closed", ld32(&kb->ctx[X].closed) == sx && !H->ctx[X]);
+      if (!sentinel_ok())
+         fail("the sentinel after a close");
+   }
+   ctx_close_at(Y, sy);
+   return hit;
+}
+
+static void
+test_close_nested(bool reopen)
+{
+   /* The pass could still start between the two records (a poll timeout
+    * of the ring thread's at that moment): then the close comes in the
+    * pass's own drain, and the test tries again. */
+   for (uint32_t attempt = 1; attempt <= 8; attempt++) {
+      if (close_nested_once(reopen, 1000 + attempt * 10)) {
+         printf("PASS close in a nested drain of its own decode%s (attempt %u)\n",
+                reopen ? " (reopen of the index)" : "", attempt);
+         return;
+      }
+      fprintf(stderr, "close test: attempt %u missed the nested drain\n", attempt);
+   }
+   sleep(2); /* a sanitizer's report on the ring thread first */
+   fail("the nested drain never brought the close (test order broken)");
+}
+
+/* Context X hands commits that keep the GPU busy, then closes with them
+ * still running; the sentinel commits meanwhile. With the closer the
+ * sentinel's commits complete while X's close waits; on the ring thread they
+ * waited for it. */
+static void
+test_close_busy(void)
+{
+   const uint32_t X = 9;
+   const uint64_t xg = 256ull << 20;
+   const uint32_t bytes = 64u << 20, fill = bytes - 4096;
+   struct kh_ctx *c = ctx_open_at(X, xg, 31, bytes);
+   enum { FILLS = 60, COMMITS = 12 };
+   struct {
+      struct kosm_s_begin begin;
+      uint32_t compute;
+      struct kosm_s_fill_buffer fill[FILLS];
+      uint32_t end_encoder, end;
+   } stream = {
+      .begin.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin), 0),
+      .compute = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0),
+      .end_encoder = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .end = KOSM_HDR(KOSM_OP_S_END, 1, 0),
+   };
+   for (unsigned i = 0; i < FILLS; i++)
+      stream.fill[i] = (struct kosm_s_fill_buffer){
+         .hdr = KOSM_HDR(KOSM_OP_S_FILL_BUFFER, KOSM_WORDS(struct kosm_s_fill_buffer), i),
+         .dst = {1, 4096}, .length = fill,
+      };
+   _Static_assert(sizeof(stream) <= 4096, "the stream before the filled range");
+   region_write(X, 1, 0, &stream, sizeof(stream));
+   for (uint32_t n = 1; n <= COMMITS; n++) {
+      uint32_t rec[6] = {KOSM_OP_COMMIT | 6u << 8, 0, n, 0, 1, 0};
+      rput(X, rec, sizeof(rec));
+   }
+   ctx_consumed(X); /* every commit encoded and handed to Metal */
+   const uint64_t done = ld(&c->q[0].done_upto);
+   if (done >= COMMITS - 2)
+      fail("the GPU finished the busy commits before the close (make them longer)");
+   const uint64_t t0 = now_ns();
+   struct kosm_k_ctx_close cl = {KOSM_OP_K_CTX_CLOSE | 2u << 8 | X << 16, 31};
+   kpub(&cl, sizeof(cl));
+   kosm_host_kick(H);
+   /* the sentinel's commits, by hand: sentinel_ok waits for the kernel ring */
+   struct kh_ctx *s = H->ctx[SENT];
+   uint32_t during = 0;
+   uint64_t worst = 0;
+   while (ld32(&kb->ctx[X].closed) != 31) {
+      if (now_ns() - t0 > WAIT_NS)
+         hang();
+      sent_commits++;
+      uint32_t rec[6] = {KOSM_OP_COMMIT | 6u << 8, 0, (uint32_t)sent_commits,
+                         (uint32_t)(sent_commits >> 32), 1, 0};
+      const uint64_t a = now_ns();
+      rput(SENT, rec, sizeof(rec));
+      while (ld(&s->hdr->completed[0]) < sent_commits &&
+             ld32(&kb->ctx[X].closed) != 31 && now_ns() - t0 < WAIT_NS)
+         ;
+      if (ld(&s->hdr->completed[0]) >= sent_commits &&
+          ld32(&kb->ctx[X].closed) != 31) {
+         during++;
+         if (now_ns() - a > worst)
+            worst = now_ns() - a;
+      }
+   }
+   const double close_ms = (now_ns() - t0) / 1e6;
+   WAIT("kernel ring drained", ld(&kb->kring_tail) == khead);
+   WAIT("the sentinel's last commit", ld(&s->hdr->completed[0]) >= sent_commits);
+   ctx_consumed(SENT);
+   if (!sentinel_ok())
+      fail("the sentinel after a busy close");
+   printf("close with %llu of %u commits running: closed after %.1f ms, "
+          "%u sentinel commits meanwhile, longest %.3f ms\n",
+          (unsigned long long)(COMMITS - done), COMMITS, close_ms, during, worst / 1e6);
+   if (during < 3)
+      fail("the sentinel stood still while a close waited for its commits");
+   puts("PASS close with commits running beside a context that commits");
+}
+
+/* close [nested] [reopen] [busy] [lives]: those parts, all without one */
+static int
+test_close(int argc, char **argv)
+{
+   bool want[4] = {argc == 0, argc == 0, argc == 0, argc == 0};
+   static const char *const names[4] = {"nested", "reopen", "busy", "lives"};
+   for (int i = 0; i < argc; i++)
+      for (int k = 0; k < 4; k++)
+         if (!strcmp(argv[i], names[k]))
+            want[k] = true;
+   /* the nested test counts the helper's INFO line */
+   if (log_level < KOSM_HOST_LOG_INFO)
+      log_level = KOSM_HOST_LOG_INFO;
+   start_helper(true);
+   pthread_t st;
+   if (pthread_create(&st, NULL, stats_main, NULL))
+      fail("no stats thread");
+   if (want[0])
+      test_close_nested(false);
+   if (want[1])
+      test_close_nested(true);
+   if (want[2])
+      test_close_busy();
+   /* many short lives with the stats reader beside them */
+   for (uint32_t n = 0; want[3] && n < 200; n++) {
+      ctx_open_at(10 + n % 4, (512ull << 20) + (n % 4) * (8ull << 20), 100 + n, 64u << 10);
+      if (n >= 3)
+         ctx_close_at(10 + (n - 3) % 4, 100 + n - 3);
+   }
+   for (uint32_t n = 197; want[3] && n < 200; n++)
+      ctx_close_at(10 + n % 4, 100 + n);
+   atomic_store(&stats_stop, true);
+   pthread_join(st, NULL);
+   if (want[3])
+      printf("PASS 200 opens and closes beside %llu stats reads\n",
+             (unsigned long long)atomic_load(&stats_reads));
+   if (!sentinel_ok())
+      fail("the sentinel at the end");
+   kosm_host_stop(H);
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1629,6 +1975,8 @@ main(int argc, char **argv)
       return test_gpu_busy();
    if (!strcmp(argv[1], "ray-query"))
       return test_ray_query();
+   if (!strcmp(argv[1], "close"))
+      return test_close(argc - 2, argv + 2);
    if (!strcmp(argv[1], "run"))
       return cmd_run(argc - 2, argv + 2);
    if (!strcmp(argv[1], "split"))
