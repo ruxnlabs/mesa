@@ -787,6 +787,9 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
                             c->open_serial, memory_order_release);
       kh_maybe_irq(c, KOSM_WAIT_CLOSE);
    }
+   /* a second close of the index is answered from now on (ring thread) */
+   if (c->close_marked)
+      atomic_store(&h->closing[c->index], false);
    kh_log(h, KOSM_HOST_LOG_INFO,
           "ctx %u closed (pid %u; buffers of its own made: %u, %llu bytes; "
           "of them over ranges: %u, %llu bytes; ranges: %u, %llu bytes)",
@@ -903,6 +906,8 @@ ctx_close_record(struct kosm_host *h, struct kh_ctx *c)
 {
    ctx_detach(h, c);
    c->close_answer = true;
+   c->close_marked = true;
+   atomic_store(&h->closing[c->index], true);
    ctx_hand_on(h, c);
 }
 
@@ -1115,7 +1120,9 @@ kring_drain(struct kosm_host *h)
              h->ctx[arg] && h->ctx[arg]->open_serial == cl->open_serial)
             ctx_close_record(h, h->ctx[arg]);
          else if (words == KOSM_WORDS(*cl) && arg < KOSM_MAX_CONTEXTS &&
-                  !h->ctx[arg])
+                  !h->ctx[arg] && !atomic_load(&h->closing[arg]))
+            /* nothing open there, and no close of it still with the
+             * closer (that one answers when it is done) */
             atomic_store((_Atomic uint32_t *)&h->kb->ctx[arg].closed,
                          cl->open_serial);
          break;

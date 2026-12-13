@@ -265,6 +265,7 @@ struct kh_ctx {
    uint64_t close_begin;              /* when the ring thread let go of it */
    uint64_t close_deadline;           /* the wait for its commits ends here */
    uint64_t close_left;               /* commits outstanding at the last look */
+   bool close_marked;                 /* set kosm_host.closing[index] at its close */
    uint64_t close_sleeps, close_outstanding;
    struct kh_ctx *close_next;         /* the closer's list, or the ring thread's deferred one */
    void *residency;
@@ -302,6 +303,8 @@ struct kosm_host {
    struct kh_ctx *ctx[KOSM_MAX_CONTEXTS]; /* written by the ring thread under
                                             ctx_lock; read elsewhere under it */
    uint32_t open[KOSM_MAX_CONTEXTS];      /* ring thread: indices of ctx[] set */
+   _Atomic bool closing[KOSM_MAX_CONTEXTS]; /* a close of the index is with the
+                                              closer, not yet answered */
    uint32_t nopen;
    pthread_mutex_t ctx_lock;
    struct kh_ctx *decoding;              /* ring thread: the context in ctx_decode */

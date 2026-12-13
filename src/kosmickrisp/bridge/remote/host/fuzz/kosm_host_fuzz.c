@@ -5,8 +5,8 @@
  * usage: kosm_host_fuzz run [--gpu] FILE.kdmp...      play dumps, one after another
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
- *        kosm_host_fuzz closex [side|timeout|stop|reopen|late]  closes side by side, over time,
- *                                                     at stop, a reopen with commits running, long work
+ *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice]  closes side by side, over time,
+ *                                                     at stop, a reopen with commits running, long work, twice
  *        kosm_host_fuzz close [nested|reopen|busy|lives]  closes in a nested drain, a reopen,
  *                                                     a close with commits running, short lives
  *                                                     beside a stats reader (all without one)
@@ -1966,7 +1966,7 @@ test_close(int argc, char **argv)
    return 0;
 }
 
-/* closex [side|timeout|stop|reopen|late]: the closer thread's harder
+/* closex [side|timeout|stop|reopen|late|twice]: the closer thread's harder
  * cases (from the review of 2026-12-13, w2-close-review.md finding 7), one
  * helper each; without a name every case in a process of its own. */
 
@@ -2257,10 +2257,41 @@ x_late(void)
    puts("PASS a close waits for work that runs, not 2 s from the close");
 }
 
+/* A second K_CTX_CLOSE for an index whose close is still with the closer
+ * (a kernel fault): no early closed (finding 5). */
+static void
+x_twice(void)
+{
+   const uint32_t X = 29;
+   for (uint32_t round = 0; round < 3; round++) {
+      const uint32_t s = 900 + round * 10;
+      struct kh_ctx *x = ctx_open_at(X, (1ull << 30) + (256ull << 20), s, 64u << 20);
+      x_busy(X, 12);
+      x_close_pub(X, s);
+      x_close_pub(X, s);
+      kosm_host_kick(H);
+      WAIT("kernel ring drained", ld(&kb->kring_tail) == khead);
+      (void)x;
+      const uint64_t done = ld(&kb->ctx[X].completed[0]);
+      const bool early = ld32(&kb->ctx[X].closed) == s;
+      printf("twice %u: after both records %llu of 12 completed, closed %d\n", round,
+             (unsigned long long)done, early);
+      if (early && done < 12)
+         fail("a second close of a closing index was answered before the first");
+      WAIT("closed", ld32(&kb->ctx[X].closed) == s);
+      if (ld(&kb->ctx[X].completed[0]) != 12)
+         fail("closed before its commits completed");
+      if (!sentinel_ok())
+         fail("the sentinel after a second close");
+   }
+   kosm_host_stop(H);
+   puts("PASS a second close of a closing index waits for the first");
+}
+
 static int
 test_closex(int argc, char **argv)
 {
-   static const char *const names[] = {"side", "timeout", "stop", "reopen", "late"};
+   static const char *const names[] = {"side", "timeout", "stop", "reopen", "late", "twice"};
    if (argc == 0) {
       for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
          fflush(stdout);
@@ -2276,7 +2307,7 @@ test_closex(int argc, char **argv)
       return 0;
    }
    if (argc != 1)
-      fail("closex side|timeout|stop|reopen|late");
+      fail("closex side|timeout|stop|reopen|late|twice");
    if (log_level < KOSM_HOST_LOG_INFO)
       log_level = KOSM_HOST_LOG_INFO;
    start_helper(true);
@@ -2290,8 +2321,10 @@ test_closex(int argc, char **argv)
       x_reopen();
    else if (!strcmp(argv[0], "late"))
       x_late();
+   else if (!strcmp(argv[0], "twice"))
+      x_twice();
    else
-      fail("closex side|timeout|stop|reopen|late");
+      fail("closex side|timeout|stop|reopen|late|twice");
    return 0;
 }
 
