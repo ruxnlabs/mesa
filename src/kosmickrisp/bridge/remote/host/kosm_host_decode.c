@@ -2233,9 +2233,10 @@ struct kh_stream {
 
 /* A switch of the helper: an environment variable (else deflt), which a
  * switch file holding a number overrides, read again at most every 250 ms,
- * for an A/B inside one running game: the variable file_env names it, or,
- * when neither variable is set (the app passes no environment to its
- * helper), ~/Library/Application Support/Guesthouse/kosm/<name>. */
+ * for an A/B inside one running game. The variable file_env names the file.
+ * When neither variable is set, look in GUESTHOUSE_SUPPORT_DIR/kosm/<name>,
+ * or ~/Library/Application Support/Guesthouse/kosm/<name> if no support
+ * folder was set. GUESTHOUSE_KOSM_NO_SWITCH_FILES=1 disables all switch files. */
 struct kh_switch {
    const char *env, *file_env, *name;
    int deflt;
@@ -2245,23 +2246,43 @@ struct kh_switch {
    char path[1024];
 };
 
+/* Called once per switch, under the initialization lock. */
+static const char *
+switch_file(struct kh_switch *sw, const char *e)
+{
+   const char *disabled = getenv("GUESTHOUSE_KOSM_NO_SWITCH_FILES");
+   if (disabled && strcmp(disabled, "1") == 0)
+      return NULL;
+   const char *file = getenv(sw->file_env);
+   if (file || e)
+      return file;
+
+   const char *support = getenv("GUESTHOUSE_SUPPORT_DIR");
+   const char *base = support ? support : getenv("HOME");
+   if (!base || !*base)
+      return NULL;
+   const char *suffix = support ? "" : "/Library/Application Support/Guesthouse";
+   int len = snprintf(sw->path, sizeof(sw->path), "%s%s/kosm/%s", base, suffix, sw->name);
+   return len >= 0 && (size_t)len < sizeof(sw->path) ? sw->path : NULL;
+}
+
 static int
 switch_value(struct kh_switch *sw)
 {
-   int now = atomic_load_explicit(&sw->v, memory_order_relaxed);
+   int now = atomic_load_explicit(&sw->v, memory_order_acquire);
    if (now < 0) {
-      const char *e = getenv(sw->env);
-      sw->file = getenv(sw->file_env);
-      if (!e && !sw->file && getenv("HOME")) {
-         snprintf(sw->path, sizeof(sw->path),
-                  "%s/Library/Application Support/Guesthouse/kosm/%s",
-                  getenv("HOME"), sw->name);
-         sw->file = sw->path;
+      static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
+      pthread_mutex_lock(&init_lock);
+      now = atomic_load_explicit(&sw->v, memory_order_relaxed);
+      if (now < 0) {
+         const char *e = getenv(sw->env);
+         sw->file = switch_file(sw, e);
+         now = e ? atoi(e) : sw->deflt;
+         if (now < 0)
+            now = 0;
+         atomic_store(&sw->v, now);
       }
-      now = e ? atoi(e) : sw->deflt;
-      if (now < 0)
-         now = 0;
-      atomic_store(&sw->v, now);
+      pthread_mutex_unlock(&init_lock);
    }
    if (sw->file && *sw->file) {
       uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
