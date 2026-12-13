@@ -533,7 +533,7 @@ kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w)
       uint64_t no = w->commit_no;
       [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
          (void)cb; (void)alloc; (void)event;
-         kh_gpu_record(&ctx->host->gpu_history, result.GPUStartTime, result.GPUEndTime);
+         kh_commit_gpu_time(ctx, result.GPUStartTime, result.GPUEndTime);
          kh_commit_done(ctx, index, no, flags, (uint32_t)result.error.code,
                         result.GPUStartTime, result.GPUEndTime);
       }];

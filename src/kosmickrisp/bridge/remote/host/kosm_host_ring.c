@@ -290,6 +290,20 @@ update_consumed(struct kh_ctx *c)
    return false;
 }
 
+/* A completion's GPU interval for the helper's busy history. The host may
+ * be freed while a completion is still to come (a commit past the close's
+ * limit, then kosm_host_stop): gone is set under compl_lock before anything
+ * of the host goes, and c itself is alive here, since this commit is not yet
+ * counted done. So a completion of a gone context touches c alone. */
+void
+kh_commit_gpu_time(struct kh_ctx *c, double start, double end)
+{
+   pthread_mutex_lock(&c->compl_lock);
+   if (!atomic_load_explicit(&c->gone, memory_order_relaxed))
+      kh_gpu_record(&c->host->gpu_history, start, end);
+   pthread_mutex_unlock(&c->compl_lock);
+}
+
 void
 kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                uint32_t flags, uint32_t error, double start, double end)

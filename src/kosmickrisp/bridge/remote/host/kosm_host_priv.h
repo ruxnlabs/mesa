@@ -463,6 +463,7 @@ void *kh_x_buffer_over(void *device, void *ptr, uint64_t size,
 void *kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode, bool sparse);
 void *kh_x_new_sparse_buffer(void *device, uint64_t size);
 bool kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w);
+void kh_commit_gpu_time(struct kh_ctx *c, double start, double end);
 void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                     uint32_t flags, uint32_t error, double start, double end);
 void *kh_x_new_buffer(void *device, void *heap, uint64_t offset, uint64_t size,
