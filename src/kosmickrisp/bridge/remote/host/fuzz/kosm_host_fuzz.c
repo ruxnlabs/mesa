@@ -5,6 +5,8 @@
  * usage: kosm_host_fuzz run [--gpu] FILE.kdmp...      play dumps, one after another
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
+ *        kosm_host_fuzz closex [side|timeout|stop|reopen]  closes side by side, over time,
+ *                                                     at stop, a reopen with commits running
  *        kosm_host_fuzz close [nested|reopen|busy|lives]  closes in a nested drain, a reopen,
  *                                                     a close with commits running, short lives
  *                                                     beside a stats reader (all without one)
@@ -1961,6 +1963,301 @@ test_close(int argc, char **argv)
    return 0;
 }
 
+/* closex [side|timeout|stop|reopen]: the closer thread's harder
+ * cases (from the review of 2026-12-13, w2-close-review.md finding 7), one
+ * helper each; without a name every case in a process of its own. */
+
+static _Atomic bool sx_stop;
+static _Atomic uint64_t sx_reads, sx_back, sx_worst;
+
+/* a stats reader that looks whether encode_cpu_ns ever goes back */
+static void *
+sx_main(void *arg)
+{
+   (void)arg;
+   uint64_t last = 0;
+   while (!atomic_load(&sx_stop)) {
+      struct kosm_host_stats st;
+      kosm_host_stats(H, &st);
+      atomic_fetch_add(&sx_reads, 1);
+      if (st.encode_cpu_ns < last) {
+         atomic_fetch_add(&sx_back, 1);
+         if (last - st.encode_cpu_ns > atomic_load(&sx_worst))
+            atomic_store(&sx_worst, last - st.encode_cpu_ns);
+      }
+      last = st.encode_cpu_ns;
+   }
+   return NULL;
+}
+
+/* commits that keep the GPU busy, as test_close_busy hands them */
+static void
+x_busy(uint32_t X, uint32_t commits)
+{
+   enum { FILLS = 60 };
+   const uint32_t bytes = 64u << 20, fill = bytes - 4096;
+   struct {
+      struct kosm_s_begin begin;
+      uint32_t compute;
+      struct kosm_s_fill_buffer fill[FILLS];
+      uint32_t end_encoder, end;
+   } stream = {
+      .begin.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin), 0),
+      .compute = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0),
+      .end_encoder = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .end = KOSM_HDR(KOSM_OP_S_END, 1, 0),
+   };
+   for (unsigned i = 0; i < FILLS; i++)
+      stream.fill[i] = (struct kosm_s_fill_buffer){
+         .hdr = KOSM_HDR(KOSM_OP_S_FILL_BUFFER, KOSM_WORDS(struct kosm_s_fill_buffer), i),
+         .dst = {1, 4096}, .length = fill,
+      };
+   region_write(X, 1, 0, &stream, sizeof(stream));
+   for (uint32_t n = 1; n <= commits; n++) {
+      uint32_t rec[6] = {KOSM_OP_COMMIT | 6u << 8, 0, n, 0, 1, 0};
+      rput(X, rec, sizeof(rec));
+   }
+   ctx_consumed(X);
+}
+
+static void
+x_close_pub(uint32_t index, uint32_t serial)
+{
+   struct kosm_k_ctx_close cl = {KOSM_OP_K_CTX_CLOSE | 2u << 8 | index << 16, serial};
+   kpub(&cl, sizeof(cl));
+}
+
+static double
+x_ms(uint64_t t0)
+{
+   return (now_ns() - t0) / 1e6;
+}
+
+/* Four closes in the closer's list at once: A busy (12 commits), D busy (3),
+ * B idle, then C idle handed while A and D still wait. B and C must be closed
+ * while A still waits. */
+static void
+x_side(void)
+{
+   const uint32_t A = 20, B = 21, C = 22, D = 23;
+   const uint64_t g = 1ull << 30;
+   pthread_t st;
+   if (pthread_create(&st, NULL, sx_main, NULL))
+      fail("no stats thread");
+   for (uint32_t round = 0; round < 3; round++) {
+      const uint32_t s = 200 + round * 10;
+      struct kh_ctx *a = ctx_open_at(A, g, s + 1, 64u << 20);
+      ctx_open_at(B, g + (128ull << 20), s + 2, 64u << 10);
+      ctx_open_at(C, g + (160ull << 20), s + 3, 64u << 10);
+      ctx_open_at(D, g + (192ull << 20), s + 4, 64u << 20);
+      x_busy(D, 3);
+      x_busy(A, 12);
+      const uint64_t done = ld(&a->q[0].done_upto);
+      const uint64_t t0 = now_ns();
+      x_close_pub(A, s + 1);
+      x_close_pub(D, s + 4);
+      x_close_pub(B, s + 2);
+      kosm_host_kick(H);
+      WAIT("B closed", ld32(&kb->ctx[B].closed) == s + 2);
+      const double tb = x_ms(t0);
+      const bool a_at_b = ld32(&kb->ctx[A].closed) != s + 1;
+      x_close_pub(C, s + 3);
+      kosm_host_kick(H);
+      WAIT("C closed", ld32(&kb->ctx[C].closed) == s + 3);
+      const double tc = x_ms(t0);
+      const bool a_at_c = ld32(&kb->ctx[A].closed) != s + 1;
+      WAIT("D closed", ld32(&kb->ctx[D].closed) == s + 4);
+      const double td = x_ms(t0);
+      const bool a_at_d = ld32(&kb->ctx[A].closed) != s + 1;
+      WAIT("A closed", ld32(&kb->ctx[A].closed) == s + 1);
+      const double ta = x_ms(t0);
+      WAIT("kernel ring drained", ld(&kb->kring_tail) == khead);
+      printf("side %u: A had %llu of 12 done; closed after ms: B %.2f C %.2f D %.2f A %.2f; "
+             "A still closing at B %d, at C %d, at D %d\n",
+             round, (unsigned long long)done, tb, tc, td, ta, a_at_b, a_at_c, a_at_d);
+      if (!a_at_b || !a_at_c)
+         fail("an idle close waited behind a busy one");
+      if (!sentinel_ok())
+         fail("the sentinel after the closes");
+   }
+   atomic_store(&sx_stop, true);
+   pthread_join(st, NULL);
+   printf("stats: %llu reads, encode_cpu_ns went back %llu times, most %llu ns\n",
+          (unsigned long long)atomic_load(&sx_reads),
+          (unsigned long long)atomic_load(&sx_back),
+          (unsigned long long)atomic_load(&sx_worst));
+   puts("PASS closes side by side");
+   kosm_host_stop(H);
+}
+
+/* A commit that never completes (its queue waits for an event nobody
+ * signals): the close must take its 2 s, other contexts must live and close
+ * meanwhile, and the helper must stand afterwards and stop. */
+static void
+x_timeout(void)
+{
+   const uint32_t T = 24, D = 25;
+   const uint64_t g = 2ull << 30;
+   struct kh_ctx *t = ctx_open_at(T, g, 301, 64u << 10);
+   uint32_t stream[3] = {KOSM_OP_S_BEGIN | 2u << 8, 0, KOSM_OP_S_END | 1u << 8};
+   region_write(T, 1, 0, stream, sizeof(stream));
+   struct kosm_create_sync cs = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(struct kosm_create_sync), KOSM_SYNC_EVENT),
+      .id = 5,
+   };
+   rput(T, &cs, sizeof(cs));
+   struct kosm_queue_event qe = {
+      .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT, KOSM_WORDS(struct kosm_queue_event), 0),
+      .event = 5, .value = {1, 0},
+   };
+   rput(T, &qe, sizeof(qe));
+   uint32_t rec[6] = {KOSM_OP_COMMIT | 6u << 8, 0, 1, 0, 1, 0};
+   rput(T, rec, sizeof(rec));
+   ctx_consumed(T);
+   usleep(50000);
+   if (atomic_load(&t->refused))
+      fail("the waiting context was refused");
+   if (ld(&t->q[0].done_upto) != 0)
+      fail("the commit behind the wait completed");
+   const uint64_t t0 = now_ns();
+   x_close_pub(T, 301);
+   kosm_host_kick(H);
+   uint32_t lives = 0;
+   double worst = 0;
+   while (ld32(&kb->ctx[T].closed) != 301) {
+      if (now_ns() - t0 > WAIT_NS)
+         hang();
+      const uint64_t a = now_ns();
+      ctx_open_at(D, g + (64ull << 20), 400 + lives, 64u << 10);
+      ctx_close_at(D, 400 + lives);
+      if (x_ms(a) > worst)
+         worst = x_ms(a);
+      lives++;
+   }
+   const double ms = x_ms(t0);
+   printf("timeout: closed after %.1f ms; %u other lives opened and closed meanwhile, "
+          "longest %.2f ms\n", ms, lives, worst);
+   if (ms < 1900)
+      fail("a close with a commit running ended before its time");
+   if (lives < 10)
+      fail("other closes waited behind the one that waits its 2 s");
+   for (unsigned i = 0; i < 20; i++) {
+      if (!sentinel_ok())
+         fail("the sentinel after a timed-out close");
+      usleep(20000);
+   }
+   puts("PASS a close over its time, others beside it");
+   /* t is kept by the helper (WARN line): does a completion still come? */
+   for (unsigned i = 0; i < 20 && !ld(&t->q[0].done_upto); i++)
+      usleep(50000);
+   printf("timeout: done_upto of the kept context 1 s later: %llu\n",
+          (unsigned long long)ld(&t->q[0].done_upto));
+   const uint64_t s0 = now_ns();
+   kosm_host_stop(H);
+   printf("stop after it: %.1f ms\n", x_ms(s0));
+}
+
+/* kosm_host_stop with a close handed on and its commits running. */
+static void
+x_stop(void)
+{
+   const uint32_t S = 26;
+   struct kh_ctx *s = ctx_open_at(S, 3ull << 30, 601, 64u << 20);
+   x_busy(S, 12);
+   const uint64_t done = ld(&s->q[0].done_upto);
+   x_close_pub(S, 601);
+   kosm_host_kick(H);
+   WAIT("kernel ring drained", ld(&kb->kring_tail) == khead);
+   const bool closed_before = ld32(&kb->ctx[S].closed) == 601;
+   const uint64_t t0 = now_ns();
+   kosm_host_stop(H);
+   printf("stop: %llu of 12 done at the close; closed before stop %d; stop took %.1f ms; "
+          "closed after stop %d\n", (unsigned long long)done, closed_before, x_ms(t0),
+          ld32(&kb->ctx[S].closed) == 601);
+   puts("PASS stop with a close pending");
+}
+
+/* A reopen of an index whose context has commits running: the new context's
+ * kernel lines must stay as it opened them while the old one's commits
+ * complete. */
+static void
+x_reopen(void)
+{
+   const uint32_t R = 27;
+   const uint64_t g = (3ull << 30) + (256ull << 20);
+   for (uint32_t round = 0; round < 3; round++) {
+      const uint32_t s = 700 + round * 10;
+      struct kh_ctx *old = ctx_open_at(R, g, s + 1, 64u << 20);
+      x_busy(R, 12);
+      const uint64_t done = ld(&old->q[0].done_upto);
+      struct kh_ctx *c = ctx_open_at(R, g + (128ull << 20), s + 2, 64u << 10);
+      const struct kosm_kernel_ctx *k = &kb->ctx[R];
+      uint32_t dirty = 0;
+      const uint64_t t0 = now_ns();
+      while (x_ms(t0) < 700) {
+         if (ld(&k->completed[0]) || ld(&k->consumed) || ld(&k->free_done) ||
+             ld32(&k->state) != KOSM_STATE_OK || ld32(&k->closed) ||
+             ld(&c->hdr->completed[0]) || ld(&c->hdr->compl_head))
+            dirty++;
+         usleep(200);
+      }
+      printf("reopen %u: old had %llu of 12 done; new lines dirty in %u looks "
+             "(completed %llu consumed %llu free_done %llu state %u closed %u)\n",
+             round, (unsigned long long)done, dirty,
+             (unsigned long long)ld(&k->completed[0]), (unsigned long long)ld(&k->consumed),
+             (unsigned long long)ld(&k->free_done), ld32(&k->state), ld32(&k->closed));
+      if (dirty)
+         fail("the old context wrote the new one's lines");
+      uint32_t stream[3] = {KOSM_OP_S_BEGIN | 2u << 8, 0, KOSM_OP_S_END | 1u << 8};
+      region_write(R, 1, 0, stream, sizeof(stream));
+      uint32_t rec[6] = {KOSM_OP_COMMIT | 6u << 8, 0, 1, 0, 1, 0};
+      rput(R, rec, sizeof(rec));
+      WAIT("the new context's commit", ld(&k->completed[0]) == 1);
+      ctx_consumed(R);
+      ctx_close_at(R, s + 2);
+      if (!sentinel_ok())
+         fail("the sentinel after a reopen with commits running");
+   }
+   puts("PASS reopen with commits running");
+   kosm_host_stop(H);
+}
+
+static int
+test_closex(int argc, char **argv)
+{
+   static const char *const names[] = {"side", "timeout", "stop", "reopen"};
+   if (argc == 0) {
+      for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+         fflush(stdout);
+         pid_t pid = fork();
+         if (pid == 0) {
+            execl(self, self, "closex", names[i], (char *)NULL);
+            _exit(127);
+         }
+         int st = 0;
+         if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st))
+            fail(names[i]);
+      }
+      return 0;
+   }
+   if (argc != 1)
+      fail("closex side|timeout|stop|reopen");
+   if (log_level < KOSM_HOST_LOG_INFO)
+      log_level = KOSM_HOST_LOG_INFO;
+   start_helper(true);
+   if (!strcmp(argv[0], "side"))
+      x_side();
+   else if (!strcmp(argv[0], "timeout"))
+      x_timeout();
+   else if (!strcmp(argv[0], "stop"))
+      x_stop();
+   else if (!strcmp(argv[0], "reopen"))
+      x_reopen();
+   else
+      fail("closex side|timeout|stop|reopen");
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1976,6 +2273,8 @@ main(int argc, char **argv)
       return test_gpu_busy();
    if (!strcmp(argv[1], "ray-query"))
       return test_ray_query();
+   if (!strcmp(argv[1], "closex"))
+      return test_closex(argc - 2, argv + 2);
    if (!strcmp(argv[1], "close"))
       return test_close(argc - 2, argv + 2);
    if (!strcmp(argv[1], "run"))
