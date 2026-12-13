@@ -2783,7 +2783,7 @@ draw_ready(struct kh_stream *s)
    if (s->enc_kind != 1 || !s->render_pipeline)
       return false;
    if (!s->render_pipeline_set) {
-      void *p = s->render_pipeline->pl ? kosm_host_pipeline_get(s->render_pipeline->pl) : NULL;
+      void *p = s->render_pipeline->pl ? kosm_host_pipeline_get_unless(s->render_pipeline->pl, &s->c->refused) : NULL;
       /* a pipeline of another raster sample count than the pass's
        * never reaches the GPU (Metal's validation layer refuses it; the GPU
        * without it may fault) */
@@ -2812,7 +2812,7 @@ compute_ready(struct kh_stream *s, uint64_t local, uint32_t *err_out)
       return false;
    }
    if (!s->compute_pipeline_set) {
-      void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get(s->compute_pipeline->pl) : NULL;
+      void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused) : NULL;
       if (p)
          mtl_compute_set_pipeline_state(s->enc, p);
       s->compute_pipeline_set = true;
@@ -3482,7 +3482,7 @@ stream_record(struct kh_stream *s, bool *end)
       if (!s->compute_pipeline)
          return KOSM_ERR_STREAM;
       if (!s->compute_pipeline_set) {
-         void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get(s->compute_pipeline->pl) : NULL;
+         void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused) : NULL;
          if (p)
             mtl_compute_set_pipeline_state(s->enc, p);
          s->compute_pipeline_set = true;

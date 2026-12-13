@@ -5,6 +5,7 @@
  * usage: kosm_host_fuzz run [--gpu] FILE.kdmp...      play dumps, one after another
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
+ *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice]  closes side by side, over time,
  *                                                     at stop, a reopen with commits running, long work, twice
  *        kosm_host_fuzz close [nested|reopen|busy|lives]  closes in a nested drain, a reopen,
@@ -47,6 +48,7 @@
  */
 #include "../kosm_host_priv.h"
 #include "../kosm_host_dump.h"
+#include "../kosm_host_pipeline.h"
 
 #include <errno.h>
 #include <mach-o/dyld.h>
@@ -2328,6 +2330,58 @@ test_closex(int argc, char **argv)
    return 0;
 }
 
+/* pipeline-quit: an encode thread of a closing context waits for a build
+ * that takes its time (finding 3 of the close review; a CS2 compile took
+ * 10 to 15 s): kosm_host_pipeline_get_unless ends that wait once the
+ * context is refused, the build goes on alone; kosm_host_pipeline_get still
+ * waits for it. */
+extern uint32_t kosm_host_pipeline_test_hold_ms;
+static _Atomic bool pq_quit;
+static uint64_t pq_took;
+static void *pq_result = (void *)1;
+
+static void *
+pq_main(void *arg)
+{
+   const uint64_t t0 = now_ns();
+   pq_result = kosm_host_pipeline_get_unless(arg, &pq_quit);
+   pq_took = now_ns() - t0;
+   return NULL;
+}
+
+static int
+test_pipeline_quit(void)
+{
+   start_helper(false);
+   kosm_host_pipeline_test_hold_ms = 1500;
+   struct kosm_create_render_pipeline rec;
+   memset(&rec, 0, sizeof(rec));
+   struct kosm_host_pipeline *pl = kosm_host_pipeline_render(H->pipelines, &rec, NULL, NULL);
+   pthread_t t;
+   if (pthread_create(&t, NULL, pq_main, pl))
+      fail("no waiter thread");
+   usleep(100000);
+   const uint64_t q0 = now_ns();
+   atomic_store(&pq_quit, true);
+   pthread_join(t, NULL);
+   const double after = (now_ns() - q0) / 1e6;
+   printf("pipeline-quit: the waiter left %.1f ms after the refusal (%.1f ms in all), got %p\n",
+          after, pq_took / 1e6, pq_result);
+   if (pq_result || after > 100)
+      fail("the wait for a build did not end at the refusal");
+   const uint64_t t0 = now_ns();
+   void *r = kosm_host_pipeline_get(pl);
+   const double whole = (now_ns() - t0) / 1e6;
+   printf("pipeline-quit: a plain get waited %.1f ms more for the build's end, got %p\n", whole, r);
+   if (whole < 1000)
+      fail("the build did not take its time (test broken)");
+   kosm_host_pipeline_release(pl);
+   kosm_host_pipeline_test_hold_ms = 0;
+   kosm_host_stop(H);
+   puts("PASS a wait for a pipeline build ends when its context is refused");
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2343,6 +2397,8 @@ main(int argc, char **argv)
       return test_gpu_busy();
    if (!strcmp(argv[1], "ray-query"))
       return test_ray_query();
+   if (!strcmp(argv[1], "pipeline-quit"))
+      return test_pipeline_quit();
    if (!strcmp(argv[1], "closex"))
       return test_closex(argc - 2, argv + 2);
    if (!strcmp(argv[1], "close"))

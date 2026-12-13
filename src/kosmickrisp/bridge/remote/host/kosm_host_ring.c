@@ -510,7 +510,7 @@ layout_ok(const struct kosm_k_ctx_open *o)
 }
 
 static void ctx_detach(struct kosm_host *h, struct kh_ctx *c);
-static uint64_t ctx_hand_on(struct kosm_host *h, struct kh_ctx *c);
+static void ctx_hand_on(struct kosm_host *h, struct kh_ctx *c);
 
 /* A queue's Metal queue and encode thread, at its first work (ring thread). */
 bool
@@ -686,8 +686,7 @@ ctx_detach(struct kosm_host *h, struct kh_ctx *c)
          break;
       }
    c->close_begin = kh_now_ns();
-   c->close_outstanding = ctx_outstanding(c);
-   c->close_left = c->close_outstanding;
+   c->close_left = ctx_outstanding(c);
    c->close_deadline = c->close_begin + CLOSE_LIMIT_NS;
 }
 
@@ -809,7 +808,14 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
 
 /* The closer thread: the contexts handed to it wait side by side (a close
  * whose commits run long holds no other), each finished when its commits
- * are done or its time is up. */
+ * are done or its time is up. Its limit: ctx_finish joins a context's
+ * encode threads one context at a time, so an encode thread that does not
+ * end holds every later close. The waits an encode thread can sit in end
+ * on refused (the gate, the back pressure, a pipeline build:
+ * kosm_host_pipeline_get_unless, the drain of guest event waits before a
+ * prefix) except kh_x_submit_prefix's wait for its own prefix, which no
+ * guest wait precedes any more and which therefore ends with the GPU's work
+ * or with Metal's own timeout for a GPU that hangs. */
 static void *
 closer_main(void *arg)
 {
@@ -837,7 +843,6 @@ closer_main(void *arg)
       for (struct kh_ctx **p = &list; *p;) {
          struct kh_ctx *c = *p;
          if (!ctx_close_due(c, now)) {
-            c->close_sleeps++;
             p = &c->close_next;
             continue;
          }
@@ -859,9 +864,8 @@ closer_main(void *arg)
 }
 
 /* A detached context to its finish: to the closer, or (switch, or no closer
- * thread) finished here, waiting for its commits as before; the naps taken
- * here. */
-static uint64_t
+ * thread) finished here, waiting for its commits as before. */
+static void
 ctx_let_go(struct kosm_host *h, struct kh_ctx *c)
 {
    if (h->closer.started && !kh_close_inline()) {
@@ -871,22 +875,19 @@ ctx_let_go(struct kosm_host *h, struct kh_ctx *c)
       h->closer.tail = &c->close_next;
       pthread_cond_signal(&h->closer.cond);
       pthread_mutex_unlock(&h->closer.lock);
-      return 0;
+      return;
    }
-   uint64_t sleeps = 0;
    while (!ctx_close_due(c, kh_now_ns())) {
       struct timespec ts = {0, 100000};
-      sleeps++;
       nanosleep(&ts, NULL);
    }
    ctx_finish(h, c);
-   return sleeps;
 }
 
 /* Ring thread: a context the kernel ring took away (close or reopen) while
  * that very context is being decoded (a nested drain for a region not yet
  * known) is handed on once ctx_decode is out of it; any other at once. */
-static uint64_t
+static void
 ctx_hand_on(struct kosm_host *h, struct kh_ctx *c)
 {
    if (c == h->decoding) {
@@ -895,9 +896,9 @@ ctx_hand_on(struct kosm_host *h, struct kh_ctx *c)
       kh_log(h, KOSM_HOST_LOG_INFO,
              "ctx %u: closed while its ring was decoded; handed on after it",
              c->index);
-      return 0;
+      return;
    }
-   return ctx_let_go(h, c);
+   ctx_let_go(h, c);
 }
 
 /* K_CTX_CLOSE (ring thread) */
