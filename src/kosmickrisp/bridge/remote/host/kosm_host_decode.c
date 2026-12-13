@@ -1808,6 +1808,8 @@ kh_event_reached(void *target, uint64_t value)
 {
    struct kh_event_target *t = target;
    struct kh_ctx *c = t->ctx;
+   if (atomic_load_explicit(&c->gone, memory_order_acquire))
+      return;
    _Atomic uint64_t *slot =
       (_Atomic uint64_t *)(c->block + c->events_offset) + t->slot;
    uint64_t old = atomic_load_explicit(slot, memory_order_relaxed);
@@ -2271,6 +2273,18 @@ switch_value(struct kh_switch *sw)
       }
    }
    return now;
+}
+
+/* Off unless GUESTHOUSE_KOSM_CLOSE_INLINE=1; switch file
+ * GUESTHOUSE_KOSM_CLOSE_INLINE_FILE or kosm/close-inline (0 or 1), read at
+ * most every 250 ms, so both ways can be compared in one boot. */
+bool
+kh_close_inline(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_CLOSE_INLINE",
+                                 "GUESTHOUSE_KOSM_CLOSE_INLINE_FILE",
+                                 "close-inline", 0, -1};
+   return switch_value(&sw) > 0;
 }
 
 /* On unless GUESTHOUSE_KOSM_LATE_BARRIER=0; switch file

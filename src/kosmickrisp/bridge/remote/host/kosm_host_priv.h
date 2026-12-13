@@ -250,8 +250,22 @@ struct kh_ctx {
    uint64_t head_seen;                /* ring_head read in this pass */
    uint64_t tail;                     /* our read position */
    _Atomic bool refused;
-   bool closing;
    bool residency_dirty;
+   /* Close (kosm_host_ring.c). Once K_CTX_CLOSE took the context out of the
+    * ring thread's tables, the closer thread alone touches the fields below
+    * and frees the context; Metal's completions still come until the
+    * commits are done. gone: from here on no completion, encode thread or
+    * event listener writes the block or the kernel's lines (set under
+    * compl_lock before the block goes, and at a reopen, whose new context
+    * has the same kernel lines). callbacks: kh_commit_done calls inside, so
+    * the closer frees nothing a completion still reads. */
+   _Atomic bool gone;
+   _Atomic uint32_t callbacks;
+   bool close_answer;                 /* write closed (K_CTX_CLOSE; not a reopen, not at stop) */
+   uint64_t close_begin;              /* when the ring thread let go of it */
+   uint64_t close_deadline;           /* the wait for its commits ends here */
+   uint64_t close_sleeps, close_outstanding;
+   struct kh_ctx *close_next;         /* the closer's list, or the ring thread's deferred one */
    void *residency;
    struct kh_queue q[KOSM_MAX_QUEUES];
 
@@ -284,9 +298,21 @@ struct kosm_host {
    mach_port_t ring_port;
    _Atomic bool stop;
    int kick_pipe[2];
-   struct kh_ctx *ctx[KOSM_MAX_CONTEXTS];
+   struct kh_ctx *ctx[KOSM_MAX_CONTEXTS]; /* written by the ring thread under
+                                            ctx_lock; read elsewhere under it */
    uint32_t open[KOSM_MAX_CONTEXTS];      /* ring thread: indices of ctx[] set */
    uint32_t nopen;
+   pthread_mutex_t ctx_lock;
+   struct kh_ctx *decoding;              /* ring thread: the context in ctx_decode */
+   struct kh_ctx *deferred;              /* ring thread: closed in a nested drain of
+                                            the context decoded, handed on after it */
+   struct {                              /* the closer thread (kosm_host_ring.c) */
+      pthread_t thread;
+      bool started, stop;
+      pthread_mutex_t lock;
+      pthread_cond_t cond;
+      struct kh_ctx *head, **tail;        /* handed, not yet taken */
+   } closer;
    uint64_t as_generation;            /* ring thread: latest issued AS generation */
    pthread_mutex_t irq_lock;
    uint64_t next_mem_ns, next_gpu_ns;
@@ -337,6 +363,9 @@ void kh_dump(uint32_t type, uint32_t ctx, uint32_t region, uint64_t where,
              const void *bytes, uint32_t len);
 
 /* kosm_host_decode.c */
+/* GUESTHOUSE_KOSM_CLOSE_INLINE=1 (or its switch file): the ring thread
+ * closes a context itself, as before the closer thread */
+bool kh_close_inline(void);
 struct kh_obj *kh_obj_get(struct kh_ctx *c, uint32_t id, uint32_t kind);
 struct kh_region *kh_region_get(struct kh_ctx *c, uint32_t id);
 /* a context ring record (already copied, words checked): 0 or KOSM_ERR_* */

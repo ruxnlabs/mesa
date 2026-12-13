@@ -554,7 +554,9 @@ crashes the helper.
   `open_serial`. The helper stops reading its ring, lets its commits finish, releases its objects
   and regions, writes nothing more into the block, then writes `closed = open_serial` in the kernel
   block. Only then the kernel frees the context block and the regions. If the helper is gone, its
-  Metal work died with it and the kernel frees at once.
+  Metal work died with it and the kernel frees at once. (Guesthouse's helper takes the context out
+  of its ring thread's tables at `K_CTX_CLOSE` and does the rest on a thread of its own, so a close
+  that waits for its commits holds no other record of the kernel ring, `K_SHOW` among them.)
 - **Layout.** The helper takes a context block's layout (offsets and counts of ring, completion
   ring, value table, event slots, region table) only from `K_CTX_OPEN`, checks every area lies
   inside the block and none overlaps another, and never reads the process-writable header line 0.
