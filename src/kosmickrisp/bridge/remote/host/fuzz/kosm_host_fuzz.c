@@ -590,6 +590,7 @@ start_helper(bool gpu)
    setenv("GUESTHOUSE_KOSM_LATE_BARRIER", "1", 0);
    setenv("GUESTHOUSE_KOSM_BARRIER_STAGES", "1", 0);
    setenv("GUESTHOUSE_KOSM_AHEAD", "128", 0);
+   setenv("GUESTHOUSE_KOSM_CLOSE_INLINE", "0", 0);
    unsetenv("GUESTHOUSE_KOSM_DUMP");
    kh_no_gpu = !gpu;
 
