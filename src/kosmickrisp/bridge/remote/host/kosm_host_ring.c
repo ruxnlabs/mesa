@@ -32,6 +32,7 @@
 #include "mtl_device.h"
 #include "mtl_residency_set.h"
 #include "mtl_sync.h"
+#include "kosm_host_close.h"
 
 #define CTX_MAX_BLOCK   (64u << 20)
 #define PASS_RECORDS    512u        /* records a context per pass: fairness */
@@ -233,6 +234,11 @@ kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
    bool was = atomic_exchange(&c->refused, true);
    if (was)
       return;
+   pthread_mutex_lock(&c->compl_lock);
+   if (atomic_load_explicit(&c->gone, memory_order_relaxed)) {
+      pthread_mutex_unlock(&c->compl_lock);
+      return;
+   }
    c->hdr->error = err;
    c->hdr->error_pos = pos;
    c->hdr->error_op = op;
@@ -240,6 +246,7 @@ kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
                          KOSM_STATE_REFUSED, memory_order_release);
    atomic_store_explicit((_Atomic uint32_t *)&c->kctx->state,
                          KOSM_STATE_REFUSED, memory_order_release);
+   pthread_mutex_unlock(&c->compl_lock);
    atomic_fetch_add(&c->host->st.refused, 1);
    /* what was refused and the check that failed, when the ring
     * thread knows them (kh_refuse_rec, kh_why) */
@@ -509,9 +516,6 @@ layout_ok(const struct kosm_k_ctx_open *o)
    return true;
 }
 
-static void ctx_detach(struct kosm_host *h, struct kh_ctx *c);
-static void ctx_hand_on(struct kosm_host *h, struct kh_ctx *c);
-
 /* A queue's Metal queue and encode thread, at its first work (ring thread). */
 bool
 kh_queue_start(struct kh_ctx *c, uint32_t index)
@@ -538,16 +542,7 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
       kh_log(h, KOSM_HOST_LOG_ERROR, "K_CTX_OPEN: index %u", index);
       return;
    }
-   if (h->ctx[index]) {
-      /* a reopen without close: the old one is gone, unanswered, and from
-       * now on writes nothing into the kernel lines the new one gets */
-      struct kh_ctx *old = h->ctx[index];
-      ctx_detach(h, old);
-      pthread_mutex_lock(&old->compl_lock);
-      atomic_store(&old->gone, true);
-      pthread_mutex_unlock(&old->compl_lock);
-      ctx_hand_on(h, old);
-   }
+   ctx_reopen(h, index, o->open_serial);
    struct kosm_kernel_ctx *kctx = &h->kb->ctx[index];
    /* a block in pieces (1.5): pad is the number of pieces in its table */
    const bool pieces = o->kind == KOSM_REGION_PAGES;
@@ -643,273 +638,6 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
           "ctx %u open: pid %u, %u queues, ring %u B, %u values, %u regions",
           index, c->pid, c->queues, c->ring_size, c->values_count,
           c->regions_count);
-}
-
-/* ------------------------------------------------------------------------
- * Close. At K_CTX_CLOSE the ring thread refuses the context and takes it out
- * of its tables (ctx_detach); one closer thread waits for its commits, joins
- * its encode threads, releases its objects and writes closed last
- * (ctx_finish), so the kernel gives the index out again only then. Measured
- * 2026-12-13 at 240 Hz (captures/waves-1213/graphics/w1-ring.md): on the
- * ring thread a close took 3 to 4 ms, a killed program's 8 to 84 ms, and
- * 8 of 12 of those held a flip longer than a refresh.
- * GUESTHOUSE_KOSM_CLOSE_INLINE=1: the ring thread runs ctx_finish itself.
- * ------------------------------------------------------------------------ */
-
-/* A close waits this long after its last completion (ctx_close_due). */
-#define CLOSE_LIMIT_NS 2000000000ull
-
-static uint64_t
-ctx_outstanding(struct kh_ctx *c)
-{
-   uint64_t n = 0;
-   for (uint32_t i = 0; i < c->queues; i++) {
-      uint64_t done = atomic_load_explicit((_Atomic uint64_t *)&c->q[i].done_upto,
-                                           memory_order_acquire);
-      if (done < c->q[i].handed)
-         n += c->q[i].handed - done;
-   }
-   return n;
-}
-
-/* Ring thread: nothing decodes it any more, nothing finds it by index. */
-static void
-ctx_detach(struct kosm_host *h, struct kh_ctx *c)
-{
-   atomic_store(&c->refused, true);
-   pthread_mutex_lock(&h->ctx_lock);
-   h->ctx[c->index] = NULL;
-   pthread_mutex_unlock(&h->ctx_lock);
-   for (uint32_t k = 0; k < h->nopen; k++)
-      if (h->open[k] == c->index) {
-         h->open[k] = h->open[--h->nopen];
-         break;
-      }
-   c->close_begin = kh_now_ns();
-   c->close_left = ctx_outstanding(c);
-   c->close_deadline = c->close_begin + CLOSE_LIMIT_NS;
-}
-
-/* Whether a closing context's wait for its commits is over: all done, or
- * CLOSE_LIMIT_NS without a completion. The limit counts from the last
- * completion seen, not from the close, so work that runs finishes clean
- * (its regions go back to the guest only once the GPU let go of them) and
- * only a queue that stands still ends at the limit. */
-static bool
-ctx_close_due(struct kh_ctx *c, uint64_t now)
-{
-   const uint64_t left = ctx_outstanding(c);
-   if (!left)
-      return true;
-   if (left < c->close_left) {
-      c->close_left = left;
-      c->close_deadline = now + CLOSE_LIMIT_NS;
-   }
-   return now >= c->close_deadline;
-}
-
-static bool
-ctx_commits_done(struct kh_ctx *c)
-{
-   for (uint32_t i = 0; i < c->queues; i++)
-      if (atomic_load_explicit((_Atomic uint64_t *)&c->q[i].done_upto,
-                               memory_order_acquire) < c->q[i].handed)
-         return false;
-   return true;
-}
-
-/* The rest of a close, once its commits are done or their time is up (the
- * closer thread, or the ring thread with the switch). The context is no
- * longer in any table: only Metal's completions still reach it. */
-static void
-ctx_finish(struct kosm_host *h, struct kh_ctx *c)
-{
-   void *pool = kh_x_pool_push();
-   for (uint32_t i = 0; i < c->queues; i++) {
-      struct kh_queue *q = &c->q[i];
-      pthread_mutex_lock(&q->lock);
-      q->stop = true;
-      pthread_cond_signal(&q->cond);
-      pthread_mutex_unlock(&q->lock);
-   }
-   for (uint32_t i = 0; i < c->queues; i++) {
-      struct kh_queue *q = &c->q[i];
-      if (q->thread_started)
-         pthread_join(q->thread, NULL);
-      while (q->head) {
-         struct kh_work *w = q->head;
-         q->head = w->next;
-         free(w);
-      }
-      for (uint32_t a = 0; a < KH_ALLOCATORS; a++)
-         if (q->allocator[a])
-            mtl_release(q->allocator[a]);
-      for (uint32_t b = 0; b < 16; b++)
-         if (q->cmdbuf[b])
-            mtl_release(q->cmdbuf[b]);
-      if (q->mtl_queue) {
-         mtl_command_queue_remove_residency_set(q->mtl_queue, c->residency);
-         mtl_release(q->mtl_queue);
-      }
-   }
-   /* Every commit done: each completion passed its count before it moved
-    * done_upto, so once callbacks is 0 none looks at c again. Not done (2 s
-    * without a completion went by): a late completion may still come, so c is kept and
-    * gone makes it touch nothing but c's own counts. */
-   const bool done = ctx_commits_done(c);
-   while (done && atomic_load_explicit(&c->callbacks, memory_order_acquire)) {
-      struct timespec ts = {0, 10000};
-      nanosleep(&ts, NULL);
-   }
-   pthread_mutex_lock(&c->compl_lock);
-   atomic_store(&c->gone, true);
-   pthread_mutex_unlock(&c->compl_lock);
-   kh_ctx_release_all(c);
-   /* Every grave is gone now, so every free the kernel announced is done:
-    * answer the highest before closed, or the kernel keeps those regions
-    * (and the context they hold) for good (open point 1). */
-   if (c->close_answer && c->announced_free_seq > c->pending_free_seq) {
-      c->pending_free_seq = c->announced_free_seq;
-      atomic_store_explicit((_Atomic uint64_t *)&c->kctx->free_done,
-                            c->pending_free_seq, memory_order_release);
-   }
-   mtl_release(c->residency);
-   pthread_mutex_destroy(&c->buf_lock);
-   free(c->regions);
-   c->regions = NULL;
-   if (c->block_pieces)
-      kh_pieces_unmap(c->block, c->block_size);
-   else if (h->cfg.unmap)
-      h->cfg.unmap(h->cfg.user, c->index, 0, c->block, c->block_size);
-   if (c->close_answer) {
-      atomic_store_explicit((_Atomic uint32_t *)&c->kctx->closed,
-                            c->open_serial, memory_order_release);
-      kh_maybe_irq(c, KOSM_WAIT_CLOSE);
-   }
-   /* a second close of the index is answered from now on (ring thread) */
-   if (c->close_marked)
-      atomic_store(&h->closing[c->index], false);
-   kh_log(h, KOSM_HOST_LOG_INFO,
-          "ctx %u closed (pid %u; buffers of its own made: %u, %llu bytes; "
-          "of them over ranges: %u, %llu bytes; ranges: %u, %llu bytes)",
-          c->index, c->pid, c->buffers_made,
-          (unsigned long long)c->buffer_bytes_made, c->range_buffers_made,
-          (unsigned long long)c->range_buffer_bytes_made, c->ranges_made,
-          (unsigned long long)c->range_bytes_made);
-   if (done)
-      free(c);
-   else
-      kh_log(h, KOSM_HOST_LOG_WARN,
-             "ctx %u (pid %u): commits still running %.1f s after its close; "
-             "its %zu bytes are kept for their completions",
-             c->index, c->pid, (kh_now_ns() - c->close_begin) / 1e9, sizeof(*c));
-   kh_x_pool_drain(&pool);
-}
-
-/* The closer thread: the contexts handed to it wait side by side (a close
- * whose commits run long holds no other), each finished when its commits
- * are done or its time is up. Its limit: ctx_finish joins a context's
- * encode threads one context at a time, so an encode thread that does not
- * end holds every later close. The waits an encode thread can sit in end
- * on refused (the gate, the back pressure, a pipeline build:
- * kosm_host_pipeline_get_unless, the drain of guest event waits before a
- * prefix) except kh_x_submit_prefix's wait for its own prefix, which no
- * guest wait precedes any more and which therefore ends with the GPU's work
- * or with Metal's own timeout for a GPU that hangs. */
-static void *
-closer_main(void *arg)
-{
-   struct kosm_host *h = arg;
-   pthread_setname_np("kosm-close");
-   struct kh_ctx *list = NULL, **end = &list;
-   for (;;) {
-      pthread_mutex_lock(&h->closer.lock);
-      while (!h->closer.head && !list && !h->closer.stop)
-         pthread_cond_wait(&h->closer.cond, &h->closer.lock);
-      if (h->closer.head) {
-         *end = h->closer.head;
-         end = h->closer.tail;
-         h->closer.head = NULL;
-         h->closer.tail = &h->closer.head;
-      }
-      const bool stop = h->closer.stop;
-      pthread_mutex_unlock(&h->closer.lock);
-      if (!list) {
-         if (stop)
-            break;
-         continue;
-      }
-      const uint64_t now = kh_now_ns();
-      for (struct kh_ctx **p = &list; *p;) {
-         struct kh_ctx *c = *p;
-         if (!ctx_close_due(c, now)) {
-            p = &c->close_next;
-            continue;
-         }
-         *p = c->close_next;
-         if (end == &c->close_next)
-            end = p;
-         /* a helper that stops answers no close: the kernel frees them
-          * when it sees the helper gone (PROTOCOL.md 3) */
-         if (stop)
-            c->close_answer = false;
-         ctx_finish(h, c);
-      }
-      if (list) {
-         struct timespec ts = {0, 100000};
-         nanosleep(&ts, NULL);
-      }
-   }
-   return NULL;
-}
-
-/* A detached context to its finish: to the closer, or (switch, or no closer
- * thread) finished here, waiting for its commits as before. */
-static void
-ctx_let_go(struct kosm_host *h, struct kh_ctx *c)
-{
-   if (h->closer.started && !kh_close_inline()) {
-      c->close_next = NULL;
-      pthread_mutex_lock(&h->closer.lock);
-      *h->closer.tail = c;
-      h->closer.tail = &c->close_next;
-      pthread_cond_signal(&h->closer.cond);
-      pthread_mutex_unlock(&h->closer.lock);
-      return;
-   }
-   while (!ctx_close_due(c, kh_now_ns())) {
-      struct timespec ts = {0, 100000};
-      nanosleep(&ts, NULL);
-   }
-   ctx_finish(h, c);
-}
-
-/* Ring thread: a context the kernel ring took away (close or reopen) while
- * that very context is being decoded (a nested drain for a region not yet
- * known) is handed on once ctx_decode is out of it; any other at once. */
-static void
-ctx_hand_on(struct kosm_host *h, struct kh_ctx *c)
-{
-   if (c == h->decoding) {
-      c->close_next = h->deferred;
-      h->deferred = c;
-      kh_log(h, KOSM_HOST_LOG_INFO,
-             "ctx %u: closed while its ring was decoded; handed on after it",
-             c->index);
-      return;
-   }
-   ctx_let_go(h, c);
-}
-
-/* K_CTX_CLOSE (ring thread) */
-static void
-ctx_close_record(struct kosm_host *h, struct kh_ctx *c)
-{
-   ctx_detach(h, c);
-   c->close_answer = true;
-   c->close_marked = true;
-   atomic_store(&h->closing[c->index], true);
-   ctx_hand_on(h, c);
 }
 
 /* The answer to a K_SHOW: shown_seq only grows, show_refused counts the
@@ -1117,15 +845,8 @@ kring_drain(struct kosm_host *h)
          break;
       case KOSM_OP_K_CTX_CLOSE: {
          const struct kosm_k_ctx_close *cl = (const void *)rec;
-         if (words == KOSM_WORDS(*cl) && arg < KOSM_MAX_CONTEXTS &&
-             h->ctx[arg] && h->ctx[arg]->open_serial == cl->open_serial)
-            ctx_close_record(h, h->ctx[arg]);
-         else if (words == KOSM_WORDS(*cl) && arg < KOSM_MAX_CONTEXTS &&
-                  !h->ctx[arg] && !atomic_load(&h->closing[arg]))
-            /* nothing open there, and no close of it still with the
-             * closer (that one answers when it is done) */
-            atomic_store((_Atomic uint32_t *)&h->kb->ctx[arg].closed,
-                         cl->open_serial);
+         if (words == KOSM_WORDS(*cl) && arg < KOSM_MAX_CONTEXTS)
+            ctx_close_record(h, arg, cl->open_serial);
          break;
       }
       case KOSM_OP_K_REGION_NEW:
@@ -1410,9 +1131,6 @@ kosm_host_start(const struct kosm_host_config *config)
    h->kb = config->kernel_block;
    pthread_mutex_init(&h->irq_lock, NULL);
    pthread_mutex_init(&h->ctx_lock, NULL);
-   pthread_mutex_init(&h->closer.lock, NULL);
-   pthread_cond_init(&h->closer.cond, NULL);
-   h->closer.tail = &h->closer.head;
 
    /* the kernel ring as the kernel set it up at probe */
    uint32_t ko = h->kb->kring_offset, ks = h->kb->kring_size;
@@ -1494,16 +1212,9 @@ kosm_host_start(const struct kosm_host_config *config)
    kh_x_pool_drain(&pool);
 
    pthread_mutex_init(&h->gpu_history.lock, NULL);
-   /* without it every close runs on the ring thread, as with the switch */
-   h->closer.started = pthread_create(&h->closer.thread, NULL, closer_main, h) == 0;
+   closer_start(h);
    if (pthread_create(&h->ring_thread, NULL, ring_main, h) != 0) {
-      if (h->closer.started) {
-         pthread_mutex_lock(&h->closer.lock);
-         h->closer.stop = true;
-         pthread_cond_signal(&h->closer.cond);
-         pthread_mutex_unlock(&h->closer.lock);
-         pthread_join(h->closer.thread, NULL);
-      }
+      closer_stop(h);
       pthread_mutex_destroy(&h->gpu_history.lock);
       kh_log(h, KOSM_HOST_LOG_ERROR, "no ring thread");
       kosm_host_pipelines_destroy(h->pipelines);
@@ -1533,15 +1244,7 @@ kosm_host_stop(struct kosm_host *h)
    atomic_store(&h->stop, true);
    kosm_host_kick(h);
    pthread_join(h->ring_thread, NULL);
-   /* the closes handed on finish first (unanswered: see closer_main) */
-   if (h->closer.started) {
-      pthread_mutex_lock(&h->closer.lock);
-      h->closer.stop = true;
-      pthread_cond_signal(&h->closer.cond);
-      pthread_mutex_unlock(&h->closer.lock);
-      pthread_join(h->closer.thread, NULL);
-      h->closer.started = false;
-   }
+   closer_stop(h);
    for (uint32_t i = 0; i < KOSM_MAX_CONTEXTS; i++)
       if (h->ctx[i]) {
          struct kh_ctx *c = h->ctx[i];
@@ -1559,8 +1262,6 @@ kosm_host_stop(struct kosm_host *h)
       close(h->kick_pipe[1]);
    }
    pthread_mutex_destroy(&h->gpu_history.lock);
-   pthread_mutex_destroy(&h->closer.lock);
-   pthread_cond_destroy(&h->closer.cond);
    pthread_mutex_destroy(&h->ctx_lock);
    free(h);
 }

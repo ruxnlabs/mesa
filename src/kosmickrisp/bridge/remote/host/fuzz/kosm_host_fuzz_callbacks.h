@@ -1,0 +1,86 @@
+/*
+ * Copyright 2026 the Guesthouse authors
+ * SPDX-License-Identifier: MIT
+ *
+ * Host callbacks and synchronization points for the close tests.
+ */
+#pragma once
+
+/* close tests: map_cb holds the ring thread on this context's region */
+static _Atomic int hold_ctx = -1;
+static _Atomic uint32_t hold_region;
+static _Atomic bool held, hold_release;
+static _Atomic uint64_t nested_lines;
+
+static void *
+map_cb(void *user, uint32_t ctx, uint32_t region, uint32_t kind, uint64_t where,
+       uint64_t size)
+{
+   (void)user;
+   if ((int)ctx == atomic_load(&hold_ctx) && region == atomic_load(&hold_region)) {
+      atomic_store(&held, true);
+      while (!atomic_load(&hold_release)) {
+         struct timespec ts = {0, 50000};
+         nanosleep(&ts, NULL);
+      }
+   }
+   if (kind != KOSM_REGION_GUEST || (where & (KOSM_HOST_PAGE - 1)) || !size ||
+       where >= RAM_SIZE || size > RAM_SIZE - where)
+      return NULL;
+   /* inputs' contexts never reach the sentinel's memory, as two processes
+    * never reach each other's */
+   if (ctx != SENT && where + size > RAM_INPUTS)
+      return NULL;
+   return ram + where;
+}
+
+static _Atomic bool hold_irq, irq_held;
+
+static void
+irq_cb(void *user)
+{
+   (void)user;
+   if (atomic_load(&hold_irq)) {
+      atomic_store(&irq_held, true);
+      while (atomic_load(&hold_irq))
+         usleep(100);
+   }
+}
+
+static int log_level = KOSM_HOST_LOG_WARN;
+static _Atomic uint32_t kept_lines;     /* "kept for their completions" */
+
+static void
+log_cb(void *user, int level, const char *line)
+{
+   (void)user;
+   if (strstr(line, "while its ring was decoded"))
+      atomic_fetch_add(&nested_lines, 1);
+   if (strstr(line, "kept for their completions"))
+      atomic_fetch_add(&kept_lines, 1);
+   fprintf(stderr, "helper[%d]: %s\n", level, line);
+}
+
+static void
+show_cb(void *user, uint32_t mapping_id, uint32_t width, uint32_t height,
+        uint32_t pitch, uint32_t format, uint64_t seq)
+{
+   (void)user;
+   (void)format;
+   int shown = 1;
+   if (mapping_id & KOSM_SURFACE_OWN) {
+      void *t = kosm_host_own_surface_texture(H, mapping_id, width, height, pitch);
+      if (t)
+         mtl_release(t);
+      else
+         shown = 0;
+   }
+   kosm_host_shown(H, seq, shown);
+}
+
+static void
+display_cb(void *user, const struct kosm_host_display_event *ev)
+{
+   (void)user;
+   (void)ev;
+}

@@ -185,7 +185,7 @@ struct kh_queue {
    uint32_t index;
    void *mtl_queue;
    pthread_t thread;
-   mach_port_t thread_port;
+   _Atomic mach_port_t thread_port;
    bool thread_started;
    pthread_mutex_t lock;
    pthread_cond_t cond;
@@ -251,9 +251,9 @@ struct kh_ctx {
    uint64_t tail;                     /* our read position */
    _Atomic bool refused;
    bool residency_dirty;
-   /* Close (kosm_host_ring.c). Once K_CTX_CLOSE took the context out of the
-    * ring thread's tables, the closer thread alone touches the fields below
-    * and frees the context; Metal's completions still come until the
+   /* Close (kosm_host_close.h). After detach the closer thread owns the
+    * context, but a reopen may still mark it gone under compl_lock while
+    * holding ctx_lock. Metal's completions still come until the
     * commits are done. gone: from here on no completion, encode thread or
     * event listener writes the block or the kernel's lines (set under
     * compl_lock before the block goes, and at a reopen, whose new context
@@ -261,11 +261,9 @@ struct kh_ctx {
     * the closer frees nothing a completion still reads. */
    _Atomic bool gone;
    _Atomic uint32_t callbacks;
-   bool close_answer;                 /* write closed (K_CTX_CLOSE; not a reopen, not at stop) */
    uint64_t close_begin;              /* when the ring thread let go of it */
    uint64_t close_deadline;           /* the wait for its commits ends here */
    uint64_t close_left;               /* commits outstanding at the last look */
-   bool close_marked;                 /* set kosm_host.closing[index] at its close */
    struct kh_ctx *close_next;         /* the closer's list, or the ring thread's deferred one */
    void *residency;
    struct kh_queue q[KOSM_MAX_QUEUES];
@@ -302,14 +300,14 @@ struct kosm_host {
    struct kh_ctx *ctx[KOSM_MAX_CONTEXTS]; /* written by the ring thread under
                                             ctx_lock; read elsewhere under it */
    uint32_t open[KOSM_MAX_CONTEXTS];      /* ring thread: indices of ctx[] set */
-   _Atomic bool closing[KOSM_MAX_CONTEXTS]; /* a close of the index is with the
-                                              closer, not yet answered */
+   uint32_t open_serial[KOSM_MAX_CONTEXTS]; /* last open, even if refused (ring thread) */
+   struct kh_ctx *closing[KOSM_MAX_CONTEXTS]; /* owns this index's close answer (ctx_lock) */
    uint32_t nopen;
    pthread_mutex_t ctx_lock;
    struct kh_ctx *decoding;              /* ring thread: the context in ctx_decode */
    struct kh_ctx *deferred;              /* ring thread: closed in a nested drain of
                                             the context decoded, handed on after it */
-   struct {                              /* the closer thread (kosm_host_ring.c) */
+   struct {                              /* the closer thread (kosm_host_close.h) */
       pthread_t thread;
       bool started, stop;
       pthread_mutex_t lock;

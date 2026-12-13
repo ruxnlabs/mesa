@@ -1808,8 +1808,11 @@ kh_event_reached(void *target, uint64_t value)
 {
    struct kh_event_target *t = target;
    struct kh_ctx *c = t->ctx;
-   if (atomic_load_explicit(&c->gone, memory_order_acquire))
+   pthread_mutex_lock(&c->compl_lock);
+   if (atomic_load_explicit(&c->gone, memory_order_relaxed)) {
+      pthread_mutex_unlock(&c->compl_lock);
       return;
+   }
    _Atomic uint64_t *slot =
       (_Atomic uint64_t *)(c->block + c->events_offset) + t->slot;
    uint64_t old = atomic_load_explicit(slot, memory_order_relaxed);
@@ -1820,6 +1823,7 @@ kh_event_reached(void *target, uint64_t value)
       ;
    atomic_fetch_add_explicit((_Atomic uint64_t *)&c->kctx->events_seq, 1,
                              memory_order_release);
+   pthread_mutex_unlock(&c->compl_lock);
    kh_maybe_irq(c, KOSM_WAIT_EVENT);
 }
 
