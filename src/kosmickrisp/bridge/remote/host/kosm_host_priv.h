@@ -338,6 +338,7 @@ struct kosm_host {
    uint64_t own_made;
    uint32_t show_complaints;             /* ring thread: refusals logged */
    _Atomic uint64_t encode_cpu_retired;  /* CPU of encode threads that ended */
+   uint64_t encode_cpu_reported;         /* kosm_host_stats' last (ctx_lock) */
 };
 
 /* kosm_host_ring.c */

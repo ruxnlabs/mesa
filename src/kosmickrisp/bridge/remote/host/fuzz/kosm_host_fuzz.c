@@ -2089,7 +2089,9 @@ x_side(void)
           (unsigned long long)atomic_load(&sx_reads),
           (unsigned long long)atomic_load(&sx_back),
           (unsigned long long)atomic_load(&sx_worst));
-   puts("PASS closes side by side");
+   if (atomic_load(&sx_back))
+      fail("encode_cpu_ns went back during a close");
+   puts("PASS closes side by side, encode_cpu_ns never back");
    kosm_host_stop(H);
 }
 

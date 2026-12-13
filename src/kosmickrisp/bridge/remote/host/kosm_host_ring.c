@@ -1581,11 +1581,11 @@ kosm_host_stats(struct kosm_host *h, struct kosm_host_stats *out)
    out->refused = h->st.refused;
    out->refusals = h->st.refusals;
    out->ring_cpu_ns = thread_cpu_ns(h->ring_port);
-   uint64_t enc = h->encode_cpu_retired;
    /* any thread: under ctx_lock a context in the table is not freed (the
     * ring thread takes it out under the lock before anyone frees it); one
     * that is closing counts no more, its threads' CPU once they end */
    pthread_mutex_lock(&h->ctx_lock);
+   uint64_t enc = h->encode_cpu_retired;
    for (uint32_t i = 0; i < KOSM_MAX_CONTEXTS; i++) {
       struct kh_ctx *c = h->ctx[i];
       if (!c)
@@ -1594,6 +1594,12 @@ kosm_host_stats(struct kosm_host *h, struct kosm_host_stats *out)
       for (uint32_t q = 0; q < c->queues; q++)
          enc += thread_cpu_ns(c->q[q].thread_port);
    }
+   /* between a context's detach and the end of its threads their CPU is
+    * in neither sum: report no less than before, so a reader's difference
+    * never goes back (the threads' CPU comes back in once they end) */
+   if (enc < h->encode_cpu_reported)
+      enc = h->encode_cpu_reported;
+   h->encode_cpu_reported = enc;
    pthread_mutex_unlock(&h->ctx_lock);
    out->encode_cpu_ns = enc;
 }
