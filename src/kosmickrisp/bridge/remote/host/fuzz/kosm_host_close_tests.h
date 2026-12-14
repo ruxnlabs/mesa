@@ -291,16 +291,97 @@ test_close_busy(void)
    puts("PASS close with commits running beside a context that commits");
 }
 
-/* close [nested] [reopen] [busy] [lives]: those parts, all without one */
+static void
+check_switch_files(const char *label, const char *home, const char *support,
+                   const char *explicit_file, bool disabled, unsigned expected)
+{
+   /* Each process initializes the real switch's cache afresh, before Metal
+    * or the helper's threads start. HOME always points to the fixture. */
+   pid_t child = fork();
+   if (child < 0)
+      fail("fork for switch file check failed");
+   if (child == 0) {
+      if (setenv("HOME", home, 1) ||
+          unsetenv("GUESTHOUSE_KOSM_AHEAD") ||
+          (support ? setenv("GUESTHOUSE_SUPPORT_DIR", support, 1)
+                   : unsetenv("GUESTHOUSE_SUPPORT_DIR")) ||
+          (explicit_file ? setenv("GUESTHOUSE_KOSM_AHEAD_FILE", explicit_file, 1)
+                         : unsetenv("GUESTHOUSE_KOSM_AHEAD_FILE")) ||
+          (disabled ? setenv("GUESTHOUSE_KOSM_NO_SWITCH_FILES", "1", 1)
+                    : unsetenv("GUESTHOUSE_KOSM_NO_SWITCH_FILES")))
+         fail("cannot set switch test environment");
+      unsigned ahead = kh_ahead();
+      if (ahead != expected) {
+         fprintf(stderr, "%s: ahead %u, expected %u\n", label, ahead, expected);
+         _exit(1);
+      }
+      _exit(0);
+   }
+   int status;
+   if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status))
+      fail("switch file isolation");
+   printf("PASS switch files: %s (ahead %u)\n", label, expected);
+}
+
+static void
+write_switch_file(const char *path, const char *value)
+{
+   FILE *file = fopen(path, "w");
+   if (!file || fputs(value, file) == EOF || fclose(file))
+      fail("cannot write switch file");
+}
+
+static void
+test_switch_files(void)
+{
+   char home[] = "/tmp/kosm-host-switches.XXXXXX";
+   if (!mkdtemp(home))
+      fail("cannot make switch test home");
+   static const char *const folders[] = {
+      "Library", "Library/Application Support", "Library/Application Support/Guesthouse",
+      "Library/Application Support/Guesthouse/kosm", "lane", "lane/kosm",
+   };
+   char path[128], home_file[128], lane_file[128], lane[128];
+   for (unsigned i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+      snprintf(path, sizeof(path), "%s/%s", home, folders[i]);
+      if (mkdir(path, 0700))
+         fail("cannot make switch test directory");
+   }
+   snprintf(home_file, sizeof(home_file), "%s/%s/ahead", home, folders[3]);
+   snprintf(lane_file, sizeof(lane_file), "%s/lane/kosm/ahead", home);
+   snprintf(lane, sizeof(lane), "%s/lane", home);
+   write_switch_file(home_file, "8\n");
+
+   check_switch_files("home fallback", home, NULL, NULL, false, 8);
+   check_switch_files("empty lane ignores home", home, lane, NULL, false, KH_AHEAD);
+   write_switch_file(lane_file, "16\n");
+   check_switch_files("lane's own file", home, lane, NULL, false, 16);
+   check_switch_files("disabled home file", home, NULL, NULL, true, KH_AHEAD);
+   check_switch_files("disabled explicit file", home, lane, home_file, true, KH_AHEAD);
+
+   unlink(lane_file);
+   unlink(home_file);
+   for (unsigned i = sizeof(folders) / sizeof(folders[0]); i > 0; i--) {
+      snprintf(path, sizeof(path), "%s/%s", home, folders[i - 1]);
+      rmdir(path);
+   }
+   rmdir(home);
+}
+
+/* close [nested] [reopen] [busy] [lives] [switches]: those parts, all without one */
 static int
 test_close(int argc, char **argv)
 {
-   bool want[4] = {argc == 0, argc == 0, argc == 0, argc == 0};
-   static const char *const names[4] = {"nested", "reopen", "busy", "lives"};
+   bool want[5] = {argc == 0, argc == 0, argc == 0, argc == 0, argc == 0};
+   static const char *const names[5] = {"nested", "reopen", "busy", "lives", "switches"};
    for (int i = 0; i < argc; i++)
-      for (int k = 0; k < 4; k++)
+      for (int k = 0; k < 5; k++)
          if (!strcmp(argv[i], names[k]))
             want[k] = true;
+   if (want[4])
+      test_switch_files();
+   if (want[4] && !want[0] && !want[1] && !want[2] && !want[3])
+      return 0;
    /* the nested test counts the helper's INFO line */
    if (log_level < KOSM_HOST_LOG_INFO)
       log_level = KOSM_HOST_LOG_INFO;

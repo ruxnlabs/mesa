@@ -7,9 +7,10 @@
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice|overlap|callbacks]
- *        kosm_host_fuzz close [nested|reopen|busy|lives]  closes in a nested drain, a reopen,
+ *        kosm_host_fuzz close [nested|reopen|busy|lives|switches]  closes in a nested drain, a reopen,
  *                                                     a close with commits running, short lives
- *                                                     beside a stats reader (all without one)
+ *                                                     beside a stats reader, and switch file isolation
+ *                                                     (all without an argument)
  *        kosm_host_fuzz split DUMP.kdmp OUTDIR         one seed a context's life
  *        kosm_host_fuzz fuzz --seed N --seconds S --out DIR SEED.kdmp...
  *        kosm_host_fuzz one --seed N --iter I --out FILE SEED.kdmp...  (the input of a finding)
@@ -521,6 +522,8 @@ start_helper(bool gpu)
    kring = (uint8_t *)kb + kb->kring_offset;
 
    /* the switches from the environment, never a file of the user's */
+   if (setenv("GUESTHOUSE_KOSM_NO_SWITCH_FILES", "1", 1))
+      fail("cannot disable the helper's switch files");
    setenv("GUESTHOUSE_KOSM_LATE_BARRIER", "1", 0);
    setenv("GUESTHOUSE_KOSM_BARRIER_STAGES", "1", 0);
    setenv("GUESTHOUSE_KOSM_AHEAD", "128", 0);
