@@ -535,12 +535,48 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
 
    struct wsi_win32_image *win32_image =
       container_of(image, struct wsi_win32_image, base);
-   VkDeviceMemory *mem_out = chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT ?
-      &image->memory : &image->blit.memory;
+   const bool use_blit = chain->base.blit.type != WSI_SWAPCHAIN_NO_BLIT;
+   VkDeviceMemory *mem_out = use_blit ? &image->blit.memory : &image->memory;
    VkResult result;
+
+   if (use_blit) {
+      struct wsi_image_create_info blit_wsi = {
+         VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
+         nullptr,
+         chain->is_d3d11 || info->wsi.scanout,
+         false,
+      };
+      const VkImageUsageFlags2CreateInfoKHR blit_usage2 = {
+         VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+         &blit_wsi,
+         (info->usage2.usage & ~VK_IMAGE_USAGE_2_STORAGE_BIT_KHR) |
+            VK_IMAGE_USAGE_2_TRANSFER_DST_BIT_KHR,
+      };
+
+      VkImageCreateInfo create = info->create;
+
+      create.pNext = &blit_usage2;
+      create.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                        VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+      create.usage = (create.usage & ~VK_IMAGE_USAGE_STORAGE_BIT) |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      if (chain->base.blit.queue) {
+         create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+         create.queueFamilyIndexCount = 0;
+         create.pQueueFamilyIndices = nullptr;
+      }
+      create.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+      result = wsi->CreateImage(chain->base.device, &create,
+                                &chain->base.alloc, &image->blit.image);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
    if (chain->is_d3d11) {
+      VkImage target_image = use_blit ? image->blit.image : image->image;
       result = wsi->win32.create_image_memory_from_token(
-         chain->base.device, win32_image->dxgi.surface_token, image->image,
+         chain->base.device, win32_image->dxgi.surface_token, target_image,
          &chain->base.alloc, mem_out);
    } else {
       uint32_t image_idx =
@@ -558,40 +594,8 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
    if (result != VK_SUCCESS)
       return result;
 
-   if (chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT)
+   if (!use_blit)
       return VK_SUCCESS;
-
-   struct wsi_image_create_info blit_wsi = {
-      VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
-      nullptr,
-      info->wsi.scanout,
-      false,
-   };
-   const VkImageUsageFlags2CreateInfoKHR blit_usage2 = {
-      VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
-      &blit_wsi,
-      (info->usage2.usage & ~VK_IMAGE_USAGE_2_STORAGE_BIT_KHR) |
-         VK_IMAGE_USAGE_2_TRANSFER_DST_BIT_KHR,
-   };
-
-   VkImageCreateInfo create = info->create;
-
-   create.pNext = &blit_usage2;
-   create.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-                     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
-   create.usage = (create.usage & ~VK_IMAGE_USAGE_STORAGE_BIT) |
-                  VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-   if (chain->base.blit.queue) {
-      create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-      create.queueFamilyIndexCount = 0;
-      create.pQueueFamilyIndices = nullptr;
-   }
-   create.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-
-   result = wsi->CreateImage(chain->base.device, &create,
-                             &chain->base.alloc, &image->blit.image);
-   if (result != VK_SUCCESS)
-      return result;
 
    result = wsi->BindImageMemory(chain->base.device, image->blit.image,
                                  image->blit.memory, 0);
@@ -643,7 +647,8 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
 
    info->create_mem = wsi_create_dxgi_image_mem;
 
-   if (chain->wsi->win32.get_d3d11_device)
+   if (chain->wsi->win32.get_d3d11_device &&
+       chain->blit.type == WSI_SWAPCHAIN_NO_BLIT)
       info->wsi.scanout = true;
 
    if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
