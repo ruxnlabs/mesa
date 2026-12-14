@@ -29,3 +29,26 @@ blocks on a pipe while the parent changes the store.
 The test checks both archive hits and newly archived pipelines. It makes
 no assumption about the time taken by the Metal compiler. The subprocess
 timeouts bound failures if the helper hangs.
+
+## Output merger logic operations
+
+From the repository root on a Metal 4 Mac, run
+
+```sh
+H=src/kosmickrisp/bridge/remote/host
+xcrun clang -O1 -Wall -Werror -fobjc-arc -Iinclude -Isrc -Isrc/kosmickrisp \
+  -Isrc/kosmickrisp/bridge -I"$H" "$H/kosm_host_pipeline.m" "$H/tests/logic_op.m" \
+  -framework Foundation -framework Metal -o logic_op
+./logic_op
+MTL_DEBUG_LAYER=1 ./logic_op
+```
+
+The test draws all 16 operations with all 16 channel masks into one
+16 × 16 texture per format, first with colour only and then with a packed
+Depth32Float_Stencil8 attachment. The fragment shader reads its colour
+from a buffer bound through a Metal 4 argument table. The test compares
+each of the 1,024 pixels per run with a CPU result,
+including channels that must retain their initial contents. It checks
+RGBA8Uint and RGBA8Unorm directly on Metal. Windows determines which
+formats can use logic operations through D3D12 separately. Exit 77
+means the device or the optional descriptor selectors are unavailable.

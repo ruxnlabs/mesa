@@ -18,6 +18,29 @@ protocol's working name.
 
 ## Version history
 
+### Output merger logic operations
+
+The optional `KOSM_FEATURE_LOGIC_OP` (bit 23) enables D3D bitwise output merging on
+`CREATE_RENDER_PIPELINE` and `CREATE_MESH_PIPELINE`. Record sizes stay at 104
+and 108 bytes. The guest checks the bit before requesting a logic pipeline.
+Bit 4 of `arg` enables the operation. Bits 5 to 8 hold its D3D value (0 to 15)
+and must be zero when disabled. In order, the operations are CLEAR, SET, COPY,
+COPY_INVERTED, NOOP, INVERT, AND, NAND, OR, NOR, XOR, EQUIV, AND_REVERSE,
+AND_INVERTED, OR_REVERSE and OR_INVERTED. The operation applies to every
+colour attachment. Arithmetic blending must be off. Bit 0 still selects
+per-attachment write masks. Bit 3 enables alpha to coverage on logic pipelines
+and retains its existing meaning on mesh pipelines. Mesh logic pipelines use
+the first two reserved bytes after `max_amplification` for the split depth
+(0, 250 or 252) and stencil (0 or 253) formats. Both bytes remain zero on
+ordinary pipelines. In both render and mesh logic records the pair (252, 253)
+denotes a single Depth32Float_Stencil8 texture. The host sets both classic
+pipeline attachment formats to 260. A single depth or stencil aspect keeps
+its own format.
+
+The helper checks the optional selectors on classic Metal descriptors before
+advertising the bit. It compiles logic pipelines from the same shader libraries
+as ordinary pipelines and omits them from the Metal 4 pipeline archive.
+
 ### Bounded mesh draws
 
 The optional `KOSM_FEATURE_MESH_RANGE` (bit 19) accompanies mesh support.
@@ -267,8 +290,8 @@ for Direct3D executors (`winemetal`):
   `S_FILL_BUFFER`. Indirect argument addresses (`addr_check`) also accept `KH_BUFFER` ranges.
 - `KOSM_OP_CREATE_ARGUMENT_TABLE`: `arg` (`0..128`) specifies `maxTextureBindCount` (`0` preserves
   1.3 behavior).
-- `KOSM_OP_CREATE_RENDER_PIPELINE`: `arg == 1` enables `blend[i].pad` as `MTLColorWriteMask`
-  (`0..0xf`; `arg == 0` preserves 1.3 `MTLColorWriteMaskAll`).
+- `KOSM_OP_CREATE_RENDER_PIPELINE`: bit 0 of `arg` enables `blend[i].pad` as `MTLColorWriteMask`
+  (`0..0xf`). With bit 0 clear, the mask defaults to `MTLColorWriteMaskAll`.
 - New/final stream ops: `KOSM_OP_S_FENCE_UPDATE` (0x47), `KOSM_OP_S_FENCE_WAIT` (0x48),
   `KOSM_OP_S_THREADGROUP_MEMORY` (0x74), `KOSM_OP_S_TEXTURE` (0x82), `KOSM_OP_S_FILL_BUFFER` (0x83),
   `KOSM_OP_S_GENERATE_MIPMAPS` (0x84), `KOSM_OP_S_BLEND_COLOR` (0x85),
