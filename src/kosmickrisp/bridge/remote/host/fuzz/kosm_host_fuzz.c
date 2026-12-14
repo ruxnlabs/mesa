@@ -5,6 +5,11 @@
  * usage: kosm_host_fuzz run [--gpu] FILE.kdmp...      play dumps, one after another
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
+ *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
+ *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice|overlap|callbacks]
+ *        kosm_host_fuzz close [nested|reopen|busy|lives]  closes in a nested drain, a reopen,
+ *                                                     a close with commits running, short lives
+ *                                                     beside a stats reader (all without one)
  *        kosm_host_fuzz split DUMP.kdmp OUTDIR         one seed a context's life
  *        kosm_host_fuzz fuzz --seed N --seconds S --out DIR SEED.kdmp...
  *        kosm_host_fuzz one --seed N --iter I --out FILE SEED.kdmp...  (the input of a finding)
@@ -42,6 +47,7 @@
  */
 #include "../kosm_host_priv.h"
 #include "../kosm_host_dump.h"
+#include "../kosm_host_pipeline.h"
 
 #include <errno.h>
 #include <mach-o/dyld.h>
@@ -208,62 +214,7 @@ struct hctx {
 };
 static struct hctx hc[KOSM_MAX_CONTEXTS];
 
-static void *
-map_cb(void *user, uint32_t ctx, uint32_t region, uint32_t kind, uint64_t where,
-       uint64_t size)
-{
-   (void)user;
-   (void)region;
-   if (kind != KOSM_REGION_GUEST || (where & (KOSM_HOST_PAGE - 1)) || !size ||
-       where >= RAM_SIZE || size > RAM_SIZE - where)
-      return NULL;
-   /* inputs' contexts never reach the sentinel's memory, as two processes
-    * never reach each other's */
-   if (ctx != SENT && where + size > RAM_INPUTS)
-      return NULL;
-   return ram + where;
-}
-
-static void
-irq_cb(void *user)
-{
-   (void)user;
-}
-
-static int log_level = KOSM_HOST_LOG_WARN;
-static uint64_t log_lines;
-
-static void
-log_cb(void *user, int level, const char *line)
-{
-   (void)user;
-   log_lines++;
-   fprintf(stderr, "helper[%d]: %s\n", level, line);
-}
-
-static void
-show_cb(void *user, uint32_t mapping_id, uint32_t width, uint32_t height,
-        uint32_t pitch, uint32_t format, uint64_t seq)
-{
-   (void)user;
-   (void)format;
-   int shown = 1;
-   if (mapping_id & KOSM_SURFACE_OWN) {
-      void *t = kosm_host_own_surface_texture(H, mapping_id, width, height, pitch);
-      if (t)
-         mtl_release(t);
-      else
-         shown = 0;
-   }
-   kosm_host_shown(H, seq, shown);
-}
-
-static void
-display_cb(void *user, const struct kosm_host_display_event *ev)
-{
-   (void)user;
-   (void)ev;
-}
+#include "kosm_host_fuzz_callbacks.h"
 
 static uint64_t
 now_ns(void)
@@ -573,6 +524,7 @@ start_helper(bool gpu)
    setenv("GUESTHOUSE_KOSM_LATE_BARRIER", "1", 0);
    setenv("GUESTHOUSE_KOSM_BARRIER_STAGES", "1", 0);
    setenv("GUESTHOUSE_KOSM_AHEAD", "128", 0);
+   setenv("GUESTHOUSE_KOSM_CLOSE_INLINE", "0", 0);
    unsetenv("GUESTHOUSE_KOSM_DUMP");
    kh_no_gpu = !gpu;
 
@@ -1614,6 +1566,8 @@ test_ray_query(void)
    return 0;
 }
 
+#include "kosm_host_close_tests.h"
+
 int
 main(int argc, char **argv)
 {
@@ -1629,6 +1583,12 @@ main(int argc, char **argv)
       return test_gpu_busy();
    if (!strcmp(argv[1], "ray-query"))
       return test_ray_query();
+   if (!strcmp(argv[1], "pipeline-quit"))
+      return test_pipeline_quit();
+   if (!strcmp(argv[1], "closex"))
+      return test_closex(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "close"))
+      return test_close(argc - 2, argv + 2);
    if (!strcmp(argv[1], "run"))
       return cmd_run(argc - 2, argv + 2);
    if (!strcmp(argv[1], "split"))

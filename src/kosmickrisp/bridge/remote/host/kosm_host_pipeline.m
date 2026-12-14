@@ -84,6 +84,9 @@
  * KosmicKrisp fetches vertices in the shader; older AIR sets with [[stage_in]]
  * need one. Returns an MTLVertexDescriptor or nil. */
 id (*kosm_host_pipeline_test_vertex_descriptor)(mtl_function_descriptor *vertex);
+/* Set only by the fuzz harness: every build first sleeps this long (a
+ * compile that takes its time). */
+uint32_t kosm_host_pipeline_test_hold_ms;
 
 enum { PL_QUEUED = 0, PL_BUILT = 1, PL_REFUSED = 2 };
 
@@ -907,6 +910,8 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
    pl->start = ^{
       @autoreleasepool {
          dispatch_group_wait(p->opened, DISPATCH_TIME_FOREVER);
+         if (kosm_host_pipeline_test_hold_ms)
+            usleep(kosm_host_pipeline_test_hold_ms * 1000u);
          pl->start_ns = now_ns();
          if (!vs) {
             pipeline_ended(pl, nil, nil, "render", nil);
@@ -951,6 +956,8 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
    pl->start = ^{
       @autoreleasepool {
          dispatch_group_wait(p->opened, DISPATCH_TIME_FOREVER);
+         if (kosm_host_pipeline_test_hold_ms)
+            usleep(kosm_host_pipeline_test_hold_ms * 1000u);
          pl->start_ns = now_ns();
          if (!ms) {
             pipeline_ended(pl, nil, nil, "mesh", nil);
@@ -1028,6 +1035,8 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
    pl->start = ^{
       @autoreleasepool {
          dispatch_group_wait(p->opened, DISPATCH_TIME_FOREVER);
+         if (kosm_host_pipeline_test_hold_ms)
+            usleep(kosm_host_pipeline_test_hold_ms * 1000u);
          pl->start_ns = now_ns();
          if (!fn) {
             pipeline_ended(pl, nil, nil, "compute", nil);
@@ -1084,7 +1093,15 @@ kosm_host_pipeline_ready(const struct kosm_host_pipeline *pl)
 void *
 kosm_host_pipeline_get(struct kosm_host_pipeline *pl)
 {
+   return kosm_host_pipeline_get_unless(pl, NULL);
+}
+
+void *
+kosm_host_pipeline_get_unless(struct kosm_host_pipeline *pl, _Atomic bool *quit)
+{
    int s = atomic_load_explicit(&pl->state, memory_order_acquire);
+   if (s == PL_QUEUED && quit && atomic_load(quit))
+      return NULL;
    if (s == PL_QUEUED) {
       struct kosm_host_pipelines *p = pl->owner;
       uint64_t t0 = now_ns();
@@ -1096,7 +1113,14 @@ kosm_host_pipeline_get(struct kosm_host_pipeline *pl)
          atomic_fetch_add(&p->st.hurried, 1);
          dispatch_async(p->urgent, pl->start);
       }
-      dispatch_group_wait(pl->done, DISPATCH_TIME_FOREVER);
+      if (!quit) {
+         dispatch_group_wait(pl->done, DISPATCH_TIME_FOREVER);
+      } else {
+         /* the build goes on without us (it holds its own reference) */
+         while (dispatch_group_wait(pl->done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC)))
+            if (atomic_load(quit))
+               return NULL;
+      }
       uint64_t w = now_ns() - t0;
       atomic_fetch_add(&p->st.waits, 1);
       atomic_fetch_add(&p->st.wait_ns, w);

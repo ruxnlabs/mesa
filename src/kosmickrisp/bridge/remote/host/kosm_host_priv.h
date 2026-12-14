@@ -185,7 +185,7 @@ struct kh_queue {
    uint32_t index;
    void *mtl_queue;
    pthread_t thread;
-   mach_port_t thread_port;
+   _Atomic mach_port_t thread_port;
    bool thread_started;
    pthread_mutex_t lock;
    pthread_cond_t cond;
@@ -250,8 +250,21 @@ struct kh_ctx {
    uint64_t head_seen;                /* ring_head read in this pass */
    uint64_t tail;                     /* our read position */
    _Atomic bool refused;
-   bool closing;
    bool residency_dirty;
+   /* Close (kosm_host_close.h). After detach the closer thread owns the
+    * context, but a reopen may still mark it gone under compl_lock while
+    * holding ctx_lock. Metal's completions still come until the
+    * commits are done. gone: from here on no completion, encode thread or
+    * event listener writes the block or the kernel's lines (set under
+    * compl_lock before the block goes, and at a reopen, whose new context
+    * has the same kernel lines). callbacks: kh_commit_done calls inside, so
+    * the closer frees nothing a completion still reads. */
+   _Atomic bool gone;
+   _Atomic uint32_t callbacks;
+   uint64_t close_begin;              /* when the ring thread let go of it */
+   uint64_t close_deadline;           /* the wait for its commits ends here */
+   uint64_t close_left;               /* commits outstanding at the last look */
+   struct kh_ctx *close_next;         /* the closer's list, or the ring thread's deferred one */
    void *residency;
    struct kh_queue q[KOSM_MAX_QUEUES];
 
@@ -284,9 +297,23 @@ struct kosm_host {
    mach_port_t ring_port;
    _Atomic bool stop;
    int kick_pipe[2];
-   struct kh_ctx *ctx[KOSM_MAX_CONTEXTS];
+   struct kh_ctx *ctx[KOSM_MAX_CONTEXTS]; /* written by the ring thread under
+                                            ctx_lock; read elsewhere under it */
    uint32_t open[KOSM_MAX_CONTEXTS];      /* ring thread: indices of ctx[] set */
+   uint32_t open_serial[KOSM_MAX_CONTEXTS]; /* last open, even if refused (ring thread) */
+   struct kh_ctx *closing[KOSM_MAX_CONTEXTS]; /* owns this index's close answer (ctx_lock) */
    uint32_t nopen;
+   pthread_mutex_t ctx_lock;
+   struct kh_ctx *decoding;              /* ring thread: the context in ctx_decode */
+   struct kh_ctx *deferred;              /* ring thread: closed in a nested drain of
+                                            the context decoded, handed on after it */
+   struct {                              /* the closer thread (kosm_host_close.h) */
+      pthread_t thread;
+      bool started, stop;
+      pthread_mutex_t lock;
+      pthread_cond_t cond;
+      struct kh_ctx *head, **tail;        /* handed, not yet taken */
+   } closer;
    uint64_t as_generation;            /* ring thread: latest issued AS generation */
    pthread_mutex_t irq_lock;
    uint64_t next_mem_ns, next_gpu_ns;
@@ -311,6 +338,7 @@ struct kosm_host {
    uint64_t own_made;
    uint32_t show_complaints;             /* ring thread: refusals logged */
    _Atomic uint64_t encode_cpu_retired;  /* CPU of encode threads that ended */
+   uint64_t encode_cpu_reported;         /* kosm_host_stats' last (ctx_lock) */
 };
 
 /* kosm_host_ring.c */
@@ -337,6 +365,9 @@ void kh_dump(uint32_t type, uint32_t ctx, uint32_t region, uint64_t where,
              const void *bytes, uint32_t len);
 
 /* kosm_host_decode.c */
+/* GUESTHOUSE_KOSM_CLOSE_INLINE=1 (or its switch file): the ring thread
+ * closes a context itself, as before the closer thread */
+bool kh_close_inline(void);
 struct kh_obj *kh_obj_get(struct kh_ctx *c, uint32_t id, uint32_t kind);
 struct kh_region *kh_region_get(struct kh_ctx *c, uint32_t id);
 /* a context ring record (already copied, words checked): 0 or KOSM_ERR_* */
@@ -434,6 +465,7 @@ void *kh_x_buffer_over(void *device, void *ptr, uint64_t size,
 void *kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode, bool sparse);
 void *kh_x_new_sparse_buffer(void *device, uint64_t size);
 bool kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w);
+void kh_commit_gpu_time(struct kh_ctx *c, double start, double end);
 void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                     uint32_t flags, uint32_t error, double start, double end);
 void *kh_x_new_buffer(void *device, void *heap, uint64_t offset, uint64_t size,

@@ -533,7 +533,7 @@ kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w)
       uint64_t no = w->commit_no;
       [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
          (void)cb; (void)alloc; (void)event;
-         kh_gpu_record(&ctx->host->gpu_history, result.GPUStartTime, result.GPUEndTime);
+         kh_commit_gpu_time(ctx, result.GPUStartTime, result.GPUEndTime);
          kh_commit_done(ctx, index, no, flags, (uint32_t)result.error.code,
                         result.GPUStartTime, result.GPUEndTime);
       }];
@@ -840,9 +840,36 @@ kh_x_as_id(void *as)
 
 /* Finish every command preceding the snapshot (including earlier command
  * buffers in this COMMIT). Keep the KOSM completion for the final suffix. */
+/* A guest semaphore may never be signalled. Drain the queue's earlier GPU
+ * waits on guest events before a synchronous prefix, looking at refused
+ * every 20 ms, so a closing context's encode thread is not held by a wait
+ * nobody ends while none of the prefix is in flight. */
+static uint32_t
+drain_guest_waits(struct kh_queue *q)
+{
+   if (!q->pending_event_wait)
+      return KOSM_ERR_NONE;
+   @autoreleasepool {
+      id<MTL4CommandQueue> queue = q->mtl_queue;
+      id<MTLSharedEvent> ready = [[queue.device newSharedEvent] autorelease];
+      if (!ready)
+         return KOSM_ERR_NO_MEMORY;
+      [queue signalEvent:ready value:1];
+      while (![ready waitUntilSignaledValue:1 timeoutMS:20]) {
+         if (atomic_load(&q->ctx->refused))
+            return KOSM_ERR_STREAM;
+      }
+   }
+   q->pending_event_wait = false;
+   return KOSM_ERR_NONE;
+}
+
 bool
 kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch)
 {
+   /* its own wait below then waits for this prefix's GPU work alone */
+   if (drain_guest_waits(q))
+      return false;
    id<MTL4CommandQueue> queue = q->mtl_queue;
    MTL4CommitOptions *opts = [[MTL4CommitOptions new] autorelease];
    dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -956,20 +983,9 @@ kh_x_build_geometry(struct kh_queue *q, struct kh_batch *batch, struct kh_obj *a
    @autoreleasepool {
       id<MTL4CommandQueue> queue = q->mtl_queue;
       id<MTL4CommandBuffer> cb = batch->cmds[batch->count - 1];
-      /* A guest semaphore may never be signalled. Drain earlier GPU waits
-       * before submitting a synchronous prefix, so context teardown can
-       * cancel the wait while none of this prefix is in flight. */
-      if (q->pending_event_wait) {
-         id<MTLSharedEvent> ready = [[queue.device newSharedEvent] autorelease];
-         if (!ready)
-            return KOSM_ERR_NO_MEMORY;
-         [queue signalEvent:ready value:1];
-         while (![ready waitUntilSignaledValue:1 timeoutMS:20]) {
-            if (atomic_load(&q->ctx->refused))
-               return KOSM_ERR_STREAM;
-         }
-         q->pending_event_wait = false;
-      }
+      uint32_t drained = drain_guest_waits(q);
+      if (drained)
+         return drained;
       id<MTLResidencySet> staging = nil;
       if (shape == KOSM_AS_INSTANCES) {
          id<MTLBuffer> source = instance_buffer;

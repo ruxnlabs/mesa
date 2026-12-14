@@ -1808,6 +1808,11 @@ kh_event_reached(void *target, uint64_t value)
 {
    struct kh_event_target *t = target;
    struct kh_ctx *c = t->ctx;
+   pthread_mutex_lock(&c->compl_lock);
+   if (atomic_load_explicit(&c->gone, memory_order_relaxed)) {
+      pthread_mutex_unlock(&c->compl_lock);
+      return;
+   }
    _Atomic uint64_t *slot =
       (_Atomic uint64_t *)(c->block + c->events_offset) + t->slot;
    uint64_t old = atomic_load_explicit(slot, memory_order_relaxed);
@@ -1818,6 +1823,7 @@ kh_event_reached(void *target, uint64_t value)
       ;
    atomic_fetch_add_explicit((_Atomic uint64_t *)&c->kctx->events_seq, 1,
                              memory_order_release);
+   pthread_mutex_unlock(&c->compl_lock);
    kh_maybe_irq(c, KOSM_WAIT_EVENT);
 }
 
@@ -2271,6 +2277,18 @@ switch_value(struct kh_switch *sw)
       }
    }
    return now;
+}
+
+/* Off unless GUESTHOUSE_KOSM_CLOSE_INLINE=1; switch file
+ * GUESTHOUSE_KOSM_CLOSE_INLINE_FILE or kosm/close-inline (0 or 1), read at
+ * most every 250 ms, so both ways can be compared in one boot. */
+bool
+kh_close_inline(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_CLOSE_INLINE",
+                                 "GUESTHOUSE_KOSM_CLOSE_INLINE_FILE",
+                                 "close-inline", 0, -1};
+   return switch_value(&sw) > 0;
 }
 
 /* On unless GUESTHOUSE_KOSM_LATE_BARRIER=0; switch file
@@ -2769,7 +2787,7 @@ draw_ready(struct kh_stream *s)
    if (s->enc_kind != 1 || !s->render_pipeline)
       return false;
    if (!s->render_pipeline_set) {
-      void *p = s->render_pipeline->pl ? kosm_host_pipeline_get(s->render_pipeline->pl) : NULL;
+      void *p = s->render_pipeline->pl ? kosm_host_pipeline_get_unless(s->render_pipeline->pl, &s->c->refused) : NULL;
       /* a pipeline of another raster sample count than the pass's
        * never reaches the GPU (Metal's validation layer refuses it; the GPU
        * without it may fault) */
@@ -2798,7 +2816,7 @@ compute_ready(struct kh_stream *s, uint64_t local, uint32_t *err_out)
       return false;
    }
    if (!s->compute_pipeline_set) {
-      void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get(s->compute_pipeline->pl) : NULL;
+      void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused) : NULL;
       if (p)
          mtl_compute_set_pipeline_state(s->enc, p);
       s->compute_pipeline_set = true;
@@ -3468,7 +3486,7 @@ stream_record(struct kh_stream *s, bool *end)
       if (!s->compute_pipeline)
          return KOSM_ERR_STREAM;
       if (!s->compute_pipeline_set) {
-         void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get(s->compute_pipeline->pl) : NULL;
+         void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused) : NULL;
          if (p)
             mtl_compute_set_pipeline_state(s->enc, p);
          s->compute_pipeline_set = true;
@@ -3848,7 +3866,7 @@ feedback(struct mtl_feedback_data *d)
    struct kh_feedback *f = d->user_data;
    /* The guest completion spans the whole commit. Only the suffix ran
     * during this Metal submission; prefixes recorded their own feedback. */
-   kh_gpu_record(&f->ctx->host->gpu_history, d->gpu_start, d->gpu_end);
+   kh_commit_gpu_time(f->ctx, d->gpu_start, d->gpu_end);
    kh_commit_done(f->ctx, f->queue, f->commit_no, f->flags, d->error,
                   f->prefix_start ? f->prefix_start : d->gpu_start,
                   d->gpu_end ? d->gpu_end : f->prefix_end);

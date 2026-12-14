@@ -92,6 +92,11 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p,
  * once built. */
 void *kosm_host_pipeline_get(struct kosm_host_pipeline *pl);
 
+/* The same, but a wait for the build ends with NULL once *quit is set
+ * (looked at every 20 ms): an encode thread of a closing context must not
+ * hold the closer for a compile of 10 s and more. */
+void *kosm_host_pipeline_get_unless(struct kosm_host_pipeline *pl, _Atomic bool *quit);
+
 /* A built compute pipeline's maxTotalThreadsPerThreadgroup (0 if none);
  * call after kosm_host_pipeline_get() returned it. */
 uint32_t kosm_host_pipeline_max_threads(const struct kosm_host_pipeline *pl);

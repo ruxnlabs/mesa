@@ -20,7 +20,7 @@ FLAGS="-arch arm64 -std=c11 -O1 -g -fsanitize=address -fno-omit-frame-pointer -D
   -I$S/vulkan/util -I$G/src -I$G/src/vulkan/util -I$G/src/util -I$G/src/util/format"
 cc() { # SRC [extra flags]: an object when its source is newer
 	src=$1; shift; o=$O/obj/$(basename "${src%.*}").o
-	[ "$o" -nt "$src" ] && [ "$o" -nt "$0" ] && ! [ -n "$(find "$HO" "$BR" -maxdepth 1 -name '*.h' -newer "$o")" ] && return 0
+	[ "$o" -nt "$src" ] && [ "$o" -nt "$0" ] && ! [ -n "$(find "$HO" "$HO/fuzz" "$BR" -maxdepth 1 -name '*.h' -newer "$o")" ] && return 0
 	xcrun clang $FLAGS "$@" -c "$src" -o "$o" &
 }
 for f in kosm_host_decode.c kosm_host_extra.m kosm_host_own.c kosm_host_pieces.c kosm_host_ring.c \
