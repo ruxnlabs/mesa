@@ -1427,16 +1427,31 @@ create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words)
    return publish(c, o);
 }
 
+/* Classic pipeline descriptors require the split depth and stencil
+ * formats. Exclude texture-only views such as X32_Stencil8. */
+static bool
+logic_attachments_ok(uint16_t depth, uint16_t stencil)
+{
+   const struct kh_format *d = kh_format(depth);
+   const struct kh_format *s = kh_format(stencil);
+   return (!depth || (d && d->cls == KH_FMT_DEPTH)) &&
+          (!stencil || (s && s->cls == KH_FMT_STENCIL && s->bytes));
+}
+
 static uint32_t
 pipeline_color_check(const uint16_t color_format[KOSM_MAX_COLOR],
                      const struct kosm_blend blend[KOSM_MAX_COLOR],
-                     uint32_t write_mask_allowed)
+                     uint32_t arg)
 {
+   bool write_mask_allowed = arg & KOSM_PL_WRITE_MASK;
+   if (!(arg & KOSM_PL_LOGIC_ENABLE) && (arg & KOSM_PL_LOGIC_MASK))
+      return KOSM_ERR_OP;
    for (uint32_t i = 0; i < KOSM_MAX_COLOR; i++) {
       const struct kosm_blend *b = &blend[i];
       if (color_format[i] && !kh_format(color_format[i]))
          return KOSM_ERR_RANGE;
       if ((!write_mask_allowed && b->pad) || (write_mask_allowed && b->pad > 0xf) ||
+          (b->enabled && (arg & KOSM_PL_LOGIC_ENABLE)) ||
           b->enabled > 1 || b->src_rgb > 18 || b->dst_rgb > 18 ||
           b->src_alpha > 18 || b->dst_alpha > 18 || b->op_rgb > 4 ||
           b->op_alpha > 4)
@@ -1450,8 +1465,16 @@ create_render_pipeline(struct kh_ctx *c,
                        const struct kosm_create_render_pipeline *p,
                        uint32_t arg)
 {
-   if (arg > 1)
+   if (arg & KOSM_PL_LOGIC_ENABLE) {
+      if (!(c->host->dp->caps.features & KOSM_FEATURE_LOGIC_OP) ||
+          (arg & ~(KOSM_PL_WRITE_MASK | KOSM_PL_ALPHA_TO_COVERAGE |
+                   KOSM_PL_LOGIC_ENABLE | KOSM_PL_LOGIC_MASK)))
+         return KOSM_ERR_OP;
+      if (!logic_attachments_ok(p->depth_format, p->stencil_format))
+         return KOSM_ERR_RANGE;
+   } else if (arg > 1) {
       return KOSM_ERR_OP;
+   }
    struct kh_obj *vs = p->vertex ? kh_obj_get(c, p->vertex, KH_FUNCTION) : NULL;
    struct kh_obj *fs =
       p->fragment ? kh_obj_get(c, p->fragment, KH_FUNCTION) : NULL;
@@ -1471,7 +1494,7 @@ create_render_pipeline(struct kh_ctx *c,
        (p->depth_format && !kh_format(p->depth_format)) ||
        (p->stencil_format && !kh_format(p->stencil_format)))
       return KOSM_ERR_RANGE;
-   uint32_t err = pipeline_color_check(p->color_format, p->blend, arg == 1);
+   uint32_t err = pipeline_color_check(p->color_format, p->blend, arg);
    if (err)
       return err;
    struct kh_obj *o;
@@ -1492,7 +1515,14 @@ create_mesh_pipeline(struct kh_ctx *c,
                      const struct kosm_create_mesh_pipeline *p,
                      uint32_t arg)
 {
-   if ((arg & ~0xfu) || !zero(p->pad, sizeof(p->pad)))
+   if (p->pad || (arg & ~(0xfu | KOSM_PL_LOGIC_ENABLE | KOSM_PL_LOGIC_MASK)))
+      return KOSM_ERR_OP;
+   if (arg & KOSM_PL_LOGIC_ENABLE) {
+      if (!(c->host->dp->caps.features & KOSM_FEATURE_LOGIC_OP))
+         return KOSM_ERR_OP;
+      if (!logic_attachments_ok(p->logic_depth, p->logic_stencil))
+         return KOSM_ERR_RANGE;
+   } else if (p->logic_depth || p->logic_stencil)
       return KOSM_ERR_OP;
    struct kh_obj *of = p->object_fn ? kh_obj_get(c, p->object_fn, KH_FUNCTION) : NULL;
    struct kh_obj *mf = p->mesh_fn ? kh_obj_get(c, p->mesh_fn, KH_FUNCTION) : NULL;
@@ -1510,7 +1540,7 @@ create_mesh_pipeline(struct kh_ctx *c,
        p->rasterization > 1 || p->max_amplification > 8 ||
        p->payload_bytes > 16384u)
       return KOSM_ERR_RANGE;
-   uint32_t err = pipeline_color_check(p->color_format, p->blend, (arg & 1u) != 0);
+   uint32_t err = pipeline_color_check(p->color_format, p->blend, arg);
    if (err)
       return err;
    struct kh_obj *o;

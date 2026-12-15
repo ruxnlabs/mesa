@@ -5,7 +5,7 @@
  * Kosmodrom helper: libraries, pipelines, the pipeline archive. See
  * kosm_host_pipeline.h and PROTOCOL.md section 8.
  *
- * Metal 4 throughout, as this tree's bridge .m files. Two MTL4Compilers of our
+ * Metal 4 except for logic operations. Two MTL4Compilers of our
  * own: the builder, which builds every pipeline asynchronously (many at once
  * in Metal's compiler service); and the archiver, whose
  * MTL4PipelineDataSetSerializer collects the archive to be: each pipeline the
@@ -890,6 +890,68 @@ render_slot(struct kosm_host_pipelines *p, struct kosm_create_render_pipeline st
    return slot;
 }
 
+/* Only the classic descriptors expose the optional logic operation SPI.
+ * Build those PSOs directly and keep them out of the Metal 4 archive. */
+@protocol KHLogicDescriptor <NSObject>
+- (void)setLogicOperationEnabled:(BOOL)enabled;
+- (void)setLogicOperation:(NSUInteger)operation;
+@end
+
+static bool
+logic_selectors(id d)
+{
+   return [d respondsToSelector:@selector(setLogicOperationEnabled:)] &&
+          [d respondsToSelector:@selector(setLogicOperation:)];
+}
+
+bool
+kosm_host_logic_supported(void)
+{
+   return logic_selectors([MTLRenderPipelineDescriptor new]) &&
+          logic_selectors([MTLMeshRenderPipelineDescriptor new]);
+}
+
+static id<MTLFunction>
+logic_function(MTL4FunctionDescriptor *function)
+{
+   if (![function isKindOfClass:[MTL4LibraryFunctionDescriptor class]])
+      return nil;
+   MTL4LibraryFunctionDescriptor *f = (MTL4LibraryFunctionDescriptor *)function;
+   return [f.library newFunctionWithName:f.name];
+}
+
+/* D3D binds one depth/stencil texture. The guest sends its two aspects
+ * separately so that the mesh record can represent them in one byte each.
+ * Classic Metal descriptors need the texture format for both attachments. */
+struct logic_formats {
+   MTLPixelFormat depth, stencil;
+};
+
+static struct logic_formats
+logic_formats(uint16_t depth, uint16_t stencil)
+{
+   if (depth == MTLPixelFormatDepth32Float && stencil == MTLPixelFormatStencil8)
+      return (struct logic_formats){MTLPixelFormatDepth32Float_Stencil8,
+                                    MTLPixelFormatDepth32Float_Stencil8};
+   return (struct logic_formats){depth, stencil};
+}
+
+static void
+logic_colors(id descriptor, MTLRenderPipelineColorAttachmentDescriptorArray *arr,
+             const uint16_t *formats, const struct kosm_blend *blend, uint32_t arg)
+{
+   id<KHLogicDescriptor> d = descriptor;
+   [d setLogicOperationEnabled:YES];
+   [d setLogicOperation:(arg & KOSM_PL_LOGIC_MASK) >> KOSM_PL_LOGIC_SHIFT];
+   for (unsigned i = 0; i < KOSM_MAX_COLOR; ++i) {
+      if (!formats[i])
+         continue;
+      arr[i].pixelFormat = (MTLPixelFormat)formats[i];
+      if (arg & KOSM_PL_WRITE_MASK)
+         arr[i].writeMask = (MTLColorWriteMask)blend[i].pad;
+   }
+}
+
 struct kosm_host_pipeline *
 kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_create_render_pipeline *rec,
                          mtl_function_descriptor *vertex, mtl_function_descriptor *fragment)
@@ -915,6 +977,32 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
          pl->start_ns = now_ns();
          if (!vs) {
             pipeline_ended(pl, nil, nil, "render", nil);
+            return;
+         }
+         uint32_t arg = kosm_hdr_arg(r.hdr);
+         if (arg & KOSM_PL_LOGIC_ENABLE) {
+            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+            d.vertexFunction = logic_function(vs);
+            d.fragmentFunction = logic_function(fs);
+            if (!d.vertexFunction || (fs && !d.fragmentFunction) || !logic_selectors(d)) {
+               pipeline_ended(pl, nil, nil, "logic render", nil);
+               return;
+            }
+            if (kosm_host_pipeline_test_vertex_descriptor)
+               d.vertexDescriptor = kosm_host_pipeline_test_vertex_descriptor(vertex);
+            d.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)r.topology_class;
+            d.rasterSampleCount = r.raster_samples ? r.raster_samples : 1;
+            d.rasterizationEnabled = r.rasterization != 0;
+            d.maxVertexAmplificationCount = r.max_amplification ? r.max_amplification : 1;
+            struct logic_formats formats = logic_formats(r.depth_format, r.stencil_format);
+            d.depthAttachmentPixelFormat = formats.depth;
+            d.stencilAttachmentPixelFormat = formats.stencil;
+            d.alphaToCoverageEnabled = (arg & KOSM_PL_ALPHA_TO_COVERAGE) != 0;
+            logic_colors(d, d.colorAttachments, r.color_format, r.blend, arg);
+            [p->device newRenderPipelineStateWithDescriptor:d
+                  completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
+                     pipeline_ended(pl, s, e, "logic render", nil);
+                  }];
             return;
          }
          MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
@@ -963,8 +1051,36 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
             pipeline_ended(pl, nil, nil, "mesh", nil);
             return;
          }
-         MTL4MeshRenderPipelineDescriptor *d = [MTL4MeshRenderPipelineDescriptor new];
          uint32_t pl_arg = kosm_hdr_arg(r.hdr);
+         if (pl_arg & KOSM_PL_LOGIC_ENABLE) {
+            MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+            d.objectFunction = logic_function(os);
+            d.meshFunction = logic_function(ms);
+            d.fragmentFunction = logic_function(fs);
+            if (!d.meshFunction || (os && !d.objectFunction) || (fs && !d.fragmentFunction) ||
+                !logic_selectors(d)) {
+               pipeline_ended(pl, nil, nil, "logic mesh", nil);
+               return;
+            }
+            d.payloadMemoryLength = r.payload_bytes;
+            d.rasterSampleCount = r.raster_samples ? r.raster_samples : 1;
+            d.rasterizationEnabled = r.rasterization != 0;
+            d.maxVertexAmplificationCount = r.max_amplification ? r.max_amplification : 1;
+            d.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = (pl_arg & 2u) != 0;
+            d.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = (pl_arg & 4u) != 0;
+            d.alphaToCoverageEnabled = (pl_arg & KOSM_PL_ALPHA_TO_COVERAGE) != 0;
+            struct logic_formats formats = logic_formats(r.logic_depth, r.logic_stencil);
+            d.depthAttachmentPixelFormat = formats.depth;
+            d.stencilAttachmentPixelFormat = formats.stencil;
+            logic_colors(d, d.colorAttachments, r.color_format, r.blend, pl_arg);
+            [p->device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone
+                  completionHandler:^(id<MTLRenderPipelineState> s, MTLRenderPipelineReflection *ref,
+                                      NSError *e) {
+                     pipeline_ended(pl, s, e, "logic mesh", nil);
+                  }];
+            return;
+         }
+         MTL4MeshRenderPipelineDescriptor *d = [MTL4MeshRenderPipelineDescriptor new];
          d.objectFunctionDescriptor = os;
          d.meshFunctionDescriptor = ms;
          d.fragmentFunctionDescriptor = fs;

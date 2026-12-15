@@ -1183,6 +1183,8 @@ kosm_host_start(const struct kosm_host_config *config)
    struct kosm_device_page *dp = h->dp;
    memset(dp, 0, sizeof(*dp));
    kh_x_fill_caps(h->device, &dp->caps);
+   if (kosm_host_logic_supported())
+      dp->caps.features |= KOSM_FEATURE_LOGIC_OP;
    if (h->cfg.show)
       dp->caps.features |= KOSM_FEATURE_DISPLAY;
    if (h->cfg.show && h->cfg.display)

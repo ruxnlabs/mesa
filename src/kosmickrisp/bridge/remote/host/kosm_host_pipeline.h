@@ -39,6 +39,8 @@ extern "C" {
 struct kosm_host_pipelines;
 struct kosm_host_pipeline;
 
+bool kosm_host_logic_supported(void);
+
 /* Archive path: archive_path if not NULL, else $GUESTHOUSE_KOSM_ARCHIVE, else
  * ~/Library/Caches/<main bundle id, or "com.ruxn.guesthouse.pvg-host">/
  * kosm-pipelines.mtl4archive. An empty string turns the archive off. The
