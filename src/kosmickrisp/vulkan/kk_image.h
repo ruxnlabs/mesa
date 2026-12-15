@@ -72,6 +72,12 @@ struct kk_image {
    /* An image of Mesa's window system (wsi_image_create_info): its memory
     * has pages, whatever else it is. */
    bool wsi;
+#if KK_REMOTE && DETECT_OS_LINUX
+   /* Lazily allocated for a swapchain image with the monitor visible. */
+   VkCommandPool overlay_pool;
+   VkCommandBuffer overlay_cmd;
+   struct kk_bo *overlay_upload;
+#endif
 #if KK_SPARSE_R64
    /* Opaque sparse bindings have a stable VA but no Metal texture. */
    mtl_buffer *sparse_buffer;

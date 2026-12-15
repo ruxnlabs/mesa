@@ -2,7 +2,7 @@
 /*
  * What a drawing process tells Kosmodrom's monitor (the Monitor page of
  * guest/linux/kosm-panel): one small record a process and API, written by the
- * guest's user-mode driver alone and read by the monitor alone. No call
+ * guest's user-mode driver except for overlay_ms (the monitor's). No call
  * leaves the process for it: the record is shared memory, and a shown picture
  * costs one read of the clock and two stores.
  *
@@ -75,7 +75,7 @@ struct kosm_feed {
 	uint32_t notes_used;     /* 124: notes[0 .. notes_used) are whole */
 	uint64_t frames;         /* 128: pictures shown so far */
 	uint32_t writer_lock;    /* 136: the writing process's own */
-	uint32_t pad;
+	uint32_t overlay_ms;     /* 140: optional overlay heartbeat, 0 off (kosm_monitor_overlay.h) */
 	uint64_t reserved[14];   /* 144 */
 	struct kosm_feed_note notes[KOSM_FEED_NOTES]; /* 256 */
 	uint64_t ring[KOSM_FEED_RING];                /* 2304 */
@@ -85,6 +85,7 @@ _Static_assert(offsetof(struct kosm_feed, clock_hz) == 32, "feed");
 _Static_assert(offsetof(struct kosm_feed, driver) == 48, "feed");
 _Static_assert(offsetof(struct kosm_feed, width) == 112, "feed");
 _Static_assert(offsetof(struct kosm_feed, frames) == 128, "feed");
+_Static_assert(offsetof(struct kosm_feed, overlay_ms) == 140, "feed");
 _Static_assert(offsetof(struct kosm_feed, notes) == 256, "feed");
 _Static_assert(offsetof(struct kosm_feed, ring) == 2304, "feed");
 _Static_assert(sizeof(struct kosm_feed) == 10496, "feed");

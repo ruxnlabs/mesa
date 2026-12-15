@@ -7,6 +7,7 @@
 
 #include "kk_image.h"
 
+#include "kk_bo.h"
 #include "kk_device.h"
 #include "kk_device_memory.h"
 #include "kk_entrypoints.h"
@@ -1135,6 +1136,12 @@ kk_DestroyImage(VkDevice device, VkImage _image,
    if (!image)
       return;
 
+#if KK_REMOTE && DETECT_OS_LINUX
+   if (image->overlay_pool)
+      kk_DestroyCommandPool(device, image->overlay_pool, NULL);
+   if (image->overlay_upload)
+      kk_destroy_bo(dev, image->overlay_upload);
+#endif
    kk_image_finish(dev, image, pAllocator);
    vk_free2(&dev->vk.alloc, pAllocator, image);
 }
