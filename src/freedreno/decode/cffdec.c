@@ -685,8 +685,8 @@ static struct {
       REG(CP_SCRATCH_REG6, reg_dump_scratch),
       REG(CP_SCRATCH_REG7, reg_dump_scratch),
       REG(VSC_SIZE_ADDRESS, reg_dump_gpuaddr),
-      REG(SP_VS_PVT_MEM_ADDR_REG, reg_dump_gpuaddr),
-      REG(SP_FS_PVT_MEM_ADDR_REG, reg_dump_gpuaddr),
+      REG(SP_VS_PVT_MEM_ADDR, reg_dump_gpuaddr),
+      REG(SP_FS_PVT_MEM_ADDR, reg_dump_gpuaddr),
       REG(SP_VS_OBJ_START_REG, reg_disasm_gpuaddr),
       REG(SP_FS_OBJ_START_REG, reg_disasm_gpuaddr),
       REG(TPL1_TP_FS_BORDER_COLOR_BASE_ADDR, reg_dump_gpuaddr),
@@ -1895,12 +1895,27 @@ dump_bindless_descriptors(bool is_compute, int level)
       if (!contents)
          continue;
 
+      /* Without known usage we'd dump every non-empty descriptor: */
+      if (!options->dump_bindless &&
+          !script_bindless_descs_known(i + 1, current_pkt, rnn)) {
+         printl(2, "%s        ... used descriptors unknown, "
+                   "use --bindless to dump them\n", levels[level]);
+         continue;
+      }
+
       uint32_t empty_contents[16] = {};
 
       unsigned length = hostlen(ext_src_addr);
       unsigned desc_count = length / (16 * sizeof(uint32_t));
+      unsigned dumped = 0;
       for (unsigned desc_idx = 0; desc_idx < desc_count; desc_idx++) {
          if (memcmp(contents, empty_contents, sizeof(empty_contents))) {
+            if (options->bindless_limit && dumped++ == options->bindless_limit) {
+               printl(2, "%s        ... limit of %u descriptors reached, "
+                         "%u slots skipped\n", levels[level],
+                      options->bindless_limit, desc_count - desc_idx);
+               break;
+            }
 
             if (show_descriptor(contents, 2, i + 1, desc_idx, "A6XX_UBO", "DESC_UBO")) {
                printl(2, "%sUBO[%u]:\n", levels[level + 1], desc_idx);

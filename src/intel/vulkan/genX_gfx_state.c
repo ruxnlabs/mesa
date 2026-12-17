@@ -47,7 +47,7 @@
         ({                                                           \
            assert(sizeof(hw_state->packed.field) >=                  \
                   4 * __anv_cmd_length(cmd));                        \
-           __anv_cmd_pack(cmd)(NULL, _dst, &name);                   \
+           __anv_cmd_pack(cmd)(&cmd_buffer->batch, _dst, &name);       \
            _dst = NULL;                                              \
         }))
 
@@ -211,7 +211,7 @@ genX(streamout_prologue)(struct anv_cmd_buffer *cmd_buffer,
    if (!intel_needs_workaround(cmd_buffer->device->info, 16013994831))
       return;
 
-   if (gfx->shaders[gfx->streamout_stage]->xfb_info != NULL) {
+   if (anv_gfx_uses_streamout(gfx)) {
       genX(cmd_buffer_set_preemption)(cmd_buffer, false);
       return;
    }
@@ -664,7 +664,7 @@ calculate_tile_dimensions(const struct anv_device *device,
    /* Keep TBIMR disabled until HSDs 14024498401, 14022484703 and 14020415808
     * are implemented.
     */
-   if (device->info->verx10 > 30)
+   if (device->info->verx10 >= 350)
       return false;
 
    /* Perform a rough calculation of the tile cache footprint of the
@@ -752,8 +752,9 @@ calculate_tile_dimensions(const struct anv_device *device,
       __typeof(hw_state->field) __v = value;                 \
       if (hw_state->field != __v) {                          \
          hw_state->field = __v;                              \
-         BITSET_SET(hw_state->pack_dirty,                    \
-                    ANV_GFX_STATE_##bit);                    \
+         anv_gfx_hw_state_pack_dirty(                        \
+            hw_state, ANV_GFX_STATE_##bit,                   \
+            #field " change");                               \
       }                                                      \
    } while (0)
 #define SET_STAGE(bit, field, value, stage)                  \
@@ -765,8 +766,9 @@ calculate_tile_dimensions(const struct anv_device *device,
       }                                                      \
       if (hw_state->field != __v) {                          \
          hw_state->field = __v;                              \
-         BITSET_SET(hw_state->pack_dirty,                    \
-                    ANV_GFX_STATE_##bit);                    \
+         anv_gfx_hw_state_pack_dirty(                        \
+            hw_state, ANV_GFX_STATE_##bit,                   \
+            #field " change");                               \
       }                                                      \
    } while (0)
 #define SETUP_PROVOKING_VERTEX(bit, cmd, mode)                         \
@@ -1111,12 +1113,21 @@ update_ps_extra_wm(struct anv_gfx_dynamic_state *hw_state,
    SET(PS_EXTRA, ps_extra.PixelShaderIsPerCoarsePixel, uses_coarse_pixel);
 #endif
 #if GFX_VERx10 >= 125
-   /* TODO: We should only require this when the last geometry shader uses a
-    *       fragment shading rate that is not constant.
+   /* ATSM PRMs, Volume 2d: Command Reference: Structures,
+    * 3DSTATE_PS_EXTRA_BODY, Enable PS dependency on CPsize change :
+    *
+    *   "This bit must be set when:
+    *      - per-primitive CPsize is used
+    *      - Overlapping viewports with different CPsize"
+    *
+    * We always replicate the same value across all viewports (see
+    * genX(init_cps_device_state)), so we only check for the last
+    * pre-rasterization shader writing the primitive shading rate.
     */
+   const struct intel_vue_map *vue_map = get_gfx_last_vue_map(gfx);
    SET(PS_EXTRA, ps_extra.EnablePSDependencyOnCPsizeChange,
-       intel_needs_workaround(device->info, 16030144090) ?
-       is_per_sample : uses_coarse_pixel);
+       (intel_needs_workaround(device->info, 16030144090) ? is_per_sample : false) ||
+       (vue_map->slots_valid & VARYING_BIT_PRIMITIVE_SHADING_RATE));
 #endif
 
    SET(WM, wm.BarycentricInterpolationMode,
@@ -1346,7 +1357,7 @@ update_sample_pattern(struct anv_gfx_dynamic_state *hw_state,
     * to standard patterns.
     */
    if (GET(non_standard_sample_pattern))
-      BITSET_SET(hw_state->pack_dirty, ANV_GFX_STATE_SAMPLE_PATTERN);
+      anv_gfx_hw_state_pack_dirty(hw_state, ANV_GFX_STATE_SAMPLE_PATTERN, "non standard sample pattern");
 
    SET(SAMPLE_PATTERN,
        non_standard_sample_pattern,
@@ -2145,8 +2156,9 @@ update_viewports(struct anv_gfx_dynamic_state *hw_state,
          do {                                                           \
             if (hw_state->state.field != sfv.field) {                   \
                hw_state->state.field = sfv.field;                       \
-               BITSET_SET(hw_state->pack_dirty,                         \
-                          ANV_GFX_STATE_##bit);                         \
+               anv_gfx_hw_state_pack_dirty(hw_state,                    \
+                                           ANV_GFX_STATE_##bit,         \
+                                           #state "." #field " change");     \
             }                                                           \
          } while (0)
          SET_VP(VIEWPORT_SF_CLIP, vp_sf_clip.elem[i], ViewportMatrixElementm00);
@@ -2269,7 +2281,8 @@ update_scissors(struct anv_gfx_dynamic_state *hw_state,
    if (BITSET_TEST(hw_state->pack_dirty, ANV_GFX_STATE_SCISSOR) ||
        hw_state->scissor.count < dyn->vp.scissor_count) {
       hw_state->scissor.count = dyn->vp.scissor_count;
-      BITSET_SET(hw_state->pack_dirty, ANV_GFX_STATE_SCISSOR);
+      anv_gfx_hw_state_pack_dirty(hw_state, ANV_GFX_STATE_SCISSOR,
+                                  "scissor count increase");
    }
 }
 
@@ -2452,16 +2465,11 @@ cmd_buffer_flush_gfx_runtime_state(struct anv_gfx_dynamic_state *hw_state,
       update_ps_extra_wm(hw_state, gfx, device);
    }
 
-   if (gfx->dirty &
-#if GFX_VERx10 >= 125
-       ANV_CMD_DIRTY_PS
-#else
-       (ANV_CMD_DIRTY_PS | ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE)
-#endif
-      )
+   if (gfx->dirty & (ANV_CMD_DIRTY_PS | ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE))
       update_ps_extra_has_uav(hw_state, gfx);
 
    if ((gfx->dirty & ANV_CMD_DIRTY_PS) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE))
       update_ps_extra_kills_pixel(hw_state, dyn, gfx);
 
@@ -2486,7 +2494,7 @@ cmd_buffer_flush_gfx_runtime_state(struct anv_gfx_dynamic_state *hw_state,
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDINGS_VALID) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDING_STRIDES))
-      BITSET_SET(hw_state->pack_dirty, ANV_GFX_STATE_VERTEX_INPUT);
+      anv_gfx_hw_state_pack_dirty(hw_state, ANV_GFX_STATE_VERTEX_INPUT, "vertex input change");
 
 #if GFX_VER >= 11
    if (device->vk.enabled_extensions.KHR_fragment_shading_rate &&
@@ -2560,6 +2568,7 @@ cmd_buffer_flush_gfx_runtime_state(struct anv_gfx_dynamic_state *hw_state,
 #if GFX_VER == 9
        /* For the PMA fix */
        (gfx->dirty & ANV_CMD_DIRTY_PS) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP) ||
 #endif
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE) ||
@@ -2588,7 +2597,7 @@ cmd_buffer_flush_gfx_runtime_state(struct anv_gfx_dynamic_state *hw_state,
 
    if ((gfx->dirty & ANV_CMD_DIRTY_INDEX_BUFFER) ||
        (gfx->dirty & ANV_CMD_DIRTY_INDEX_TYPE))
-      BITSET_SET(hw_state->pack_dirty, ANV_GFX_STATE_INDEX_BUFFER);
+      anv_gfx_hw_state_pack_dirty(hw_state, ANV_GFX_STATE_INDEX_BUFFER, "index change");
 
 #if GFX_VERx10 >= 125
    if (gfx->dirty & ANV_CMD_DIRTY_PRERASTER_SHADERS ||
@@ -2839,7 +2848,7 @@ cmd_buffer_repack_gfx_state(struct anv_gfx_dynamic_state *hw_state,
            uint32_t _partial[__anv_cmd_length(cmd)];                    \
            assert(sizeof(hw_state->packed.field) >=                     \
                   4 * __anv_cmd_length(cmd));                           \
-           __anv_cmd_pack(cmd)(NULL, _partial, &name);                  \
+           __anv_cmd_pack(cmd)(&cmd_buffer->batch, _partial, &name);    \
            if (gfx->shaders[stage] != NULL) {                           \
               const struct anv_gfx_state_ptr *_cmd_state =              \
                  &gfx->shaders[stage]->source;                          \
@@ -2869,7 +2878,7 @@ cmd_buffer_repack_gfx_state(struct anv_gfx_dynamic_state *hw_state,
            uint32_t _partial[__anv_cmd_length(cmd)];                    \
            assert(sizeof(hw_state->packed.field) >=                     \
                   4 * __anv_cmd_length(cmd));                           \
-           __anv_cmd_pack(cmd)(NULL, _partial, &name);                  \
+           __anv_cmd_pack(cmd)(&cmd_buffer->batch, _partial, &name);    \
            const struct anv_gfx_state_ptr *_cmd_state =                 \
               gfx->shaders[stage] != NULL ?                             \
               ((cmd_buffer->vk.pool->flags &                            \
@@ -2966,7 +2975,7 @@ cmd_buffer_repack_gfx_state(struct anv_gfx_dynamic_state *hw_state,
 #if GFX_VER >= 12
          ib.L3BypassDisable       = true;
 #endif
-         ib.BufferStartingAddress = anv_address_from_u64(gfx->index_addr);
+         ib.BufferStartingAddress = anv_address_from_u64(device->info, gfx->index_addr);
          ib.BufferSize            = gfx->index_size;
       }
    }
@@ -3966,7 +3975,7 @@ cmd_buffer_gfx_state_emission(struct anv_cmd_buffer *cmd_buffer)
        *    3. Send 3D State SOL with SOL Enabled
        */
       if (intel_needs_workaround(device->info, 16011773973) &&
-          gfx->shaders[gfx->streamout_stage]->xfb_info != NULL)
+          anv_gfx_uses_streamout(gfx))
          anv_batch_emit(batch, GENX(3DSTATE_STREAMOUT), so);
 
       anv_batch_emit_gfx_variable(batch, so_decl_list);
@@ -4260,6 +4269,9 @@ genX(cmd_buffer_flush_gfx_hw_state)(struct anv_cmd_buffer *cmd_buffer)
                 device->gfx_dirty_state);
    }
 
+   if (ANV_DEBUG(GFX_HW_STATE_DIRTY))
+      anv_gfx_hw_state_emit_debug(hw_state);
+
    /**
     * Put potential workarounds here if you need to reemit an instruction
     * because of another one is changing.
@@ -4290,7 +4302,7 @@ genX(cmd_buffer_flush_gfx_hw_state)(struct anv_cmd_buffer *cmd_buffer)
     * it after.
     */
    if (intel_needs_workaround(device->info, 16011773973) &&
-       gfx->shaders[gfx->streamout_stage]->xfb_info != NULL &&
+       anv_gfx_uses_streamout(gfx) &&
        BITSET_TEST(hw_state->emit_dirty, ANV_GFX_STATE_SO_DECL_LIST)) {
       BITSET_SET(hw_state->emit_dirty, ANV_GFX_STATE_STREAMOUT);
    }

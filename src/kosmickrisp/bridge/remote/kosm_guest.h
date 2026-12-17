@@ -377,6 +377,7 @@ struct kosm_cmdbuf {
    uint32_t records, bytes;
    /* encoder state, dropped while the same */
    struct kosm_encoder *encoder;
+   uint32_t compute_used_stages;
    uint32_t table;              /* stream's current table id */
    uint32_t pipeline, depth_stencil;
    uint32_t raster, raster_sent; /* KOSM_RASTER_ARG; sent: +1 */

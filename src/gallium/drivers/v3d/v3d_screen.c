@@ -269,9 +269,14 @@ v3d_init_screen_caps(struct v3d_screen *screen)
         caps->polygon_offset_clamp = true;
         caps->texture_query_lod = true;
         caps->texture_shadow_lod = true;
+        caps->demote_to_helper_invocation = true;
 
         caps->query_timestamp =
         caps->query_time_elapsed = screen->has_cpu_queue && screen->has_multisync;
+        /* We take timestamps on the CPU and the clocks on both Pi4 and Pi5
+         * run at 54MHz.
+         */
+        caps->timer_resolution = 19;
         caps->texture_sampler_independent = false;
 
         /* We can't enable this flag, because it results in load_ubo

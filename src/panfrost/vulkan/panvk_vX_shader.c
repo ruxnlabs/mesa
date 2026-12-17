@@ -527,7 +527,6 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
             nir_shader_get_entrypoint(nir), nir_var_shader_out);
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-   NIR_PASS(_, nir, nir_split_var_copies);
 
    NIR_PASS(_, nir, nir_opt_copy_prop_vars);
    NIR_PASS(_, nir, nir_opt_combine_stores, nir_var_all);
@@ -690,6 +689,47 @@ valhall_lower_get_ssbo_size(struct nir_builder *b,
       .align_mul = PANVK_DESCRIPTOR_SIZE, .align_offset = 4);
 
    nir_def_replace(&intr->def, size);
+   return true;
+}
+
+static bool
+valhall_lower_robust_store_ssbo(struct nir_builder *b,
+                                nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_ssbo)
+      return false;
+
+   const VkPipelineRobustnessBufferBehaviorEXT *storage_buffers = data;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *value = intr->src[0].ssa;
+   nir_def *index = intr->src[1].ssa;
+   nir_def *offset = intr->src[2].ssa;
+
+   nir_def *size = nir_get_ssbo_size(b, 32, index);
+   nir_def *bound = size;
+
+   if (*storage_buffers ==
+       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT) {
+      unsigned bytes = value->num_components * value->bit_size / 8;
+      nir_def *valid = nir_ult(b, nir_iadd_imm(b, offset, bytes - 1), size);
+
+      bound = nir_bcsel(b, valid, size, nir_imm_int(b, 0));
+   }
+
+   nir_def *packed_index =
+      nir_iadd(b, nir_channel(b, index, 0), nir_channel(b, index, 1));
+   nir_def *base =
+      nir_load_ssbo_address(b, 1, 64, packed_index, nir_imm_int(b, 0));
+
+   nir_store_global_bounded(b, value, base, offset, bound,
+                            .write_mask = nir_intrinsic_write_mask(intr),
+                            .access = nir_intrinsic_access(intr),
+                            .align_mul = nir_intrinsic_align_mul(intr),
+                            .align_offset = nir_intrinsic_align_offset(intr));
+
+   nir_instr_remove(&intr->instr);
    return true;
 }
 
@@ -938,7 +978,6 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
    panvk_per_arch(nir_lower_descriptors)(nir, dev, rs, set_layout_count,
                                          set_layouts, state, desc_info);
 
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_memcpy);
 
@@ -954,8 +993,17 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
    /* nir_lower_ssbo lowers SSBO writes to unbounded store_global, so the
     * descriptor-level bounds check Mali HW does for native buffer
     * loads/stores is bypassed. Insert software bounds checks here for SSBO
-    * accesses when robust storage buffer access is requested. */
+    * accesses when robust storage buffer access is requested.
+    *
+    * If the backend has store_global_bounded, stores are turned into that
+    * first. The bounds check is then part of the instruction, and only
+    * atomics are left for the software checks. */
    if (rs->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT) {
+      if (nir->options->has_store_global_bounded)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                  valhall_lower_robust_store_ssbo, nir_metadata_control_flow,
+                  (void *)&rs->storage_buffers);
+
       NIR_PASS(_, nir, nir_lower_robust_access, is_robust_ssbo_intr, NULL);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -1023,7 +1071,7 @@ panvk_lower_nir_io(nir_shader *nir)
 
 static VkResult
 panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
-                  VkShaderCreateFlagsEXT shader_flags,
+                  VkShaderCreateFlagsMESA internal_flags,
                   const struct pan_compile_inputs *compile_input,
                   const struct vk_graphics_pipeline_state *state,
                   const uint32_t *noperspective_varyings,
@@ -1031,7 +1079,7 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
                   struct panvk_shader_variant *shader)
 {
    const bool dump_asm =
-      shader_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
+      internal_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
 
    /* We're going to modify this so make our own copy to be nicer to callers */
    struct pan_compile_inputs input = *compile_input;
@@ -1276,10 +1324,15 @@ panvk_shader_upload(struct panvk_device *dev,
             cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
 #endif
 
+#if PAN_ARCH >= 15
+         cfg.register_count = pan_register_count(shader->info.work_reg_count);
+         cfg.preload.r0_r15 = shader->info.preload;
+#else
          cfg.register_allocation =
             pan_register_allocation(shader->info.work_reg_count);
-         cfg.binary = panvk_shader_variant_get_dev_addr(shader);
          cfg.preload.r48_r63 = (shader->info.preload >> 48);
+#endif
+         cfg.binary = panvk_shader_variant_get_dev_addr(shader);
          cfg.flush_to_zero_mode = shader_ftz_mode(shader);
 
          if (cfg.stage == MALI_SHADER_STAGE_FRAGMENT)
@@ -1295,10 +1348,15 @@ panvk_shader_upload(struct panvk_device *dev,
       panvk_priv_mem_write_desc(shader->spds.all_points, 0, SHADER_PROGRAM,
                                 cfg) {
          cfg.stage = pan_shader_stage(&shader->info);
+#if PAN_ARCH >= 15
+         cfg.register_count = pan_register_count(shader->info.work_reg_count);
+         cfg.preload.r0_r15 = shader->info.preload;
+#else
          cfg.register_allocation =
             pan_register_allocation(shader->info.work_reg_count);
-         cfg.binary = panvk_shader_variant_get_dev_addr(shader);
          cfg.preload.r48_r63 = (shader->info.preload >> 48);
+#endif
+         cfg.binary = panvk_shader_variant_get_dev_addr(shader);
          cfg.flush_to_zero_mode = shader_ftz_mode(shader);
       }
 
@@ -1310,11 +1368,16 @@ panvk_shader_upload(struct panvk_device *dev,
       panvk_priv_mem_write_desc(shader->spds.all_triangles, 0, SHADER_PROGRAM,
                                 cfg) {
          cfg.stage = pan_shader_stage(&shader->info);
+#if PAN_ARCH >= 15
+         cfg.register_count = pan_register_count(shader->info.work_reg_count);
+         cfg.preload.r0_r15 = shader->info.preload;
+#else
          cfg.register_allocation =
             pan_register_allocation(shader->info.work_reg_count);
+         cfg.preload.r48_r63 = (shader->info.preload >> 48);
+#endif
          cfg.binary = panvk_shader_variant_get_dev_addr(shader) +
                       shader->info.vs.no_psiz_offset;
-         cfg.preload.r48_r63 = (shader->info.preload >> 48);
          cfg.flush_to_zero_mode = shader_ftz_mode(shader);
       }
 #else
@@ -1590,7 +1653,6 @@ panvk_compile_shader(struct panvk_device *dev,
             NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
                      nir_shader_get_entrypoint(nir), nir_var_shader_out);
             NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-            NIR_PASS(_, nir, nir_split_var_copies);
          }
 #endif
 
@@ -1627,7 +1689,7 @@ panvk_compile_shader(struct panvk_device *dev,
 
          variant->own_bin = true;
 
-         result = panvk_compile_nir(dev, nir, info->flags, &variant_inputs,
+         result = panvk_compile_nir(dev, nir, info->internal_flags, &variant_inputs,
                                     state, noperspective_varyings,
                                     &shader->desc_info, variant);
 
@@ -1710,7 +1772,7 @@ panvk_compile_shader(struct panvk_device *dev,
             variant_inputs.varying_layout = &varying_layout;
          }
 
-         result = panvk_compile_nir(dev, nir, info->flags,
+         result = panvk_compile_nir(dev, nir, info->internal_flags,
                                     &variant_inputs, state,
                                     noperspective_varyings, &shader->desc_info,
                                     variant);
@@ -1782,8 +1844,8 @@ panvk_compile_shader(struct panvk_device *dev,
 
       variant->own_bin = true;
 
-      result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
-                                 noperspective_varyings,
+      result = panvk_compile_nir(dev, nir, info->internal_flags,
+                                 &inputs, state, noperspective_varyings,
                                  &shader->desc_info, variant);
       if (result != VK_SUCCESS) {
          panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
@@ -1813,8 +1875,8 @@ panvk_compile_shader(struct panvk_device *dev,
                       info->robustness, state, &shader->desc_info);
       variant->own_bin = true;
 
-      result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
-                                 noperspective_varyings,
+      result = panvk_compile_nir(dev, nir, info->internal_flags,
+                                 &inputs, state, noperspective_varyings,
                                  &shader->desc_info, variant);
       if (result != VK_SUCCESS) {
          panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);

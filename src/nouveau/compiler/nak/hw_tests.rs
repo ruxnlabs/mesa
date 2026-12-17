@@ -1036,7 +1036,7 @@ fn test_op_urol() {
     let mut a = Acorn::new();
     let mut data = Vec::new();
     for _ in 0..invocations {
-        data.push([a.get_u32(), a.get_u32() as u32, 0]);
+        data.push([a.get_u32(), a.get_u32(), 0]);
     }
 
     run.run.run(&bin, &mut data).unwrap();
@@ -1045,7 +1045,7 @@ fn test_op_urol() {
         let x = d[0];
         let y = d[1];
         let dst = x.rotate_left(y);
-        assert_eq!(d[2], dst as u32);
+        assert_eq!(d[2], dst);
     }
 }
 
@@ -1070,7 +1070,7 @@ fn test_op_uror() {
     let mut a = Acorn::new();
     let mut data = Vec::new();
     for _ in 0..invocations {
-        data.push([a.get_u32(), a.get_u32() as u32, 0]);
+        data.push([a.get_u32(), a.get_u32(), 0]);
     }
 
     run.run.run(&bin, &mut data).unwrap();
@@ -1079,7 +1079,7 @@ fn test_op_uror() {
         let x = d[0];
         let y = d[1];
         let dst = x.rotate_right(y);
-        assert_eq!(d[2], dst as u32);
+        assert_eq!(d[2], dst);
     }
 }
 
@@ -2211,7 +2211,7 @@ fn test_op_ttu_simple() {
     let unk_ray_control_flags = 0x50400400u32;
 
     let cull_mask = 0xff;
-    let unk000 = 0x00030207u32 | cull_mask << 24;
+    let unk000 = 0x00030207u32 | (cull_mask << 24);
     let unk004 = 0x00055000u32 | (unk_ray_control_flags & 0x5FF00FFF);
     let unk008 = cull_mask << 16;
     let unk00C = cull_mask << 16;
@@ -2223,7 +2223,7 @@ fn test_op_ttu_simple() {
     let direction_z = 0.0f32;
     let tmin = 0.01f32;
     let tmax = 1000.0f32;
-    let unk080 = 0x00030407u32 | cull_mask << 24;
+    let unk080 = 0x00030407u32 | (cull_mask << 24);
     let unk084 = unk_ray_control_flags;
     let unk088 = cull_mask << 16;
     let unk08C = 0u32;
@@ -2355,7 +2355,7 @@ fn test_parallel_qmd_dispatch() -> io::Result<()> {
             eviction_priority: MemEvictionPriority::Normal,
         };
         b.push_op(OpSt {
-            addr: addr.clone().into(),
+            addr: addr.clone(),
             uniform_addr: Src::ZERO,
             data: val.into(),
             offset: 0,
@@ -2364,7 +2364,7 @@ fn test_parallel_qmd_dispatch() -> io::Result<()> {
         });
         let one = b.copy(1.into());
         b.push_op(OpAtom {
-            addr: addr.into(),
+            addr: addr,
             uniform_address: Src::ZERO,
             addr_offset: 4,
             addr_stride: OffsetStride::X1,
@@ -2400,7 +2400,7 @@ fn test_parallel_qmd_dispatch() -> io::Result<()> {
             eviction_priority: MemEvictionPriority::Normal,
         };
         b.push_op(OpSt {
-            addr: addr.clone().into(),
+            addr: addr.clone(),
             uniform_addr: Src::ZERO,
             data: val.into(),
             offset: 0,
@@ -2409,7 +2409,7 @@ fn test_parallel_qmd_dispatch() -> io::Result<()> {
         });
         let one = b.copy(1.into());
         b.push_op(OpAtom {
-            addr: addr.into(),
+            addr: addr,
             uniform_address: Src::ZERO,
             addr_offset: 4,
             addr_stride: OffsetStride::X1,
@@ -2470,7 +2470,7 @@ fn test_qmd_dependencies_simple() -> io::Result<()> {
             eviction_priority: MemEvictionPriority::Normal,
         };
         b.push_op(OpSt {
-            addr: addr.clone().into(),
+            addr: addr.clone(),
             uniform_addr: Src::ZERO,
             data: val.into(),
             offset: 0,
@@ -2479,7 +2479,7 @@ fn test_qmd_dependencies_simple() -> io::Result<()> {
         });
         let one = b.copy(100.into());
         b.push_op(OpAtom {
-            addr: addr.into(),
+            addr: addr,
             uniform_address: Src::ZERO,
             addr_offset: 4,
             addr_stride: OffsetStride::X1,
@@ -2508,7 +2508,7 @@ fn test_qmd_dependencies_simple() -> io::Result<()> {
             eviction_priority: MemEvictionPriority::Normal,
         };
         b.push_op(OpSt {
-            addr: addr.clone().into(),
+            addr: addr.clone(),
             uniform_addr: Src::ZERO,
             data: val.into(),
             offset: 0,
@@ -2517,7 +2517,7 @@ fn test_qmd_dependencies_simple() -> io::Result<()> {
         });
         let five = b.copy(500.into());
         b.push_op(OpAtom {
-            addr: addr.into(),
+            addr: addr,
             uniform_address: Src::ZERO,
             addr_offset: 4,
             addr_stride: OffsetStride::X1,
@@ -2853,7 +2853,7 @@ fn test_qmd_hw_decrement_dependence() -> io::Result<()> {
         });
 
         b.push_op(OpSt {
-            addr: addr.clone().into(),
+            addr: addr.clone(),
             uniform_addr: Src::ZERO,
             data: val.into(),
             offset: 0,
@@ -2862,7 +2862,7 @@ fn test_qmd_hw_decrement_dependence() -> io::Result<()> {
         });
         let one = b.copy(1.into());
         b.push_op(OpAtom {
-            addr: addr.into(),
+            addr: addr,
             uniform_address: Src::ZERO,
             addr_offset: 4,
             addr_stride: OffsetStride::X1,
@@ -2890,7 +2890,7 @@ fn test_qmd_hw_decrement_dependence() -> io::Result<()> {
             eviction_priority: MemEvictionPriority::Normal,
         };
         b.push_op(OpSt {
-            addr: addr.clone().into(),
+            addr: addr.clone(),
             uniform_addr: Src::ZERO,
             data: val.into(),
             offset: 0,
@@ -2899,7 +2899,7 @@ fn test_qmd_hw_decrement_dependence() -> io::Result<()> {
         });
         let one = b.copy(1.into());
         b.push_op(OpAtom {
-            addr: addr.into(),
+            addr: addr,
             uniform_address: Src::ZERO,
             addr_offset: 4,
             addr_stride: OffsetStride::X1,
@@ -3057,24 +3057,39 @@ fn get_foldable_f32(a: &mut Acorn) -> u32 {
         4 => f32::INFINITY.to_bits(),
         3 => (-f32::NAN).to_bits(),
         2 => f32::NAN.to_bits(),
-        _ => (mant | exp << 23) as u32,
+        _ => (mant | (exp << 23)) as u32,
     }
 }
 
 #[test]
 pub fn test_op_fmnmx() {
-    for bits in 0..=0x7 {
-        let op = OpFMnMx {
-            dst: Dst::None,
-            srcs: [0.into(), 0.into()],
-            min: (bits & 0x4 == 0x4).into(),
-            ftz: false,
-            nan: bits & 0x2 == 0x2,
-            xorsign: bits & 0x1 == 0x1,
-        };
+    let run = &RunSingleton::get();
+    let sm = run.sm.sm();
 
-        let mut a = Acorn::new();
-        test_foldable_op_with(op, |_| get_foldable_f32(&mut a));
+    for min in [true, false] {
+        for xorsign in [true, false] {
+            if xorsign && sm < 86 {
+                continue;
+            }
+
+            for nan in [true, false] {
+                if nan && sm < 80 {
+                    continue;
+                }
+
+                let op = OpFMnMx {
+                    dst: Dst::None,
+                    srcs: [0.into(), 0.into()],
+                    min: min.into(),
+                    ftz: false,
+                    nan,
+                    xorsign,
+                };
+
+                let mut a = Acorn::new();
+                test_foldable_op_with(op, |_| get_foldable_f32(&mut a));
+            }
+        }
     }
 }
 

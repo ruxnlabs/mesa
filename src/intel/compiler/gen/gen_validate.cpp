@@ -82,6 +82,21 @@ struct gen_validator {
    }
 
 private:
+   enum : uint32_t {
+      B   = BITFIELD_BIT(GEN_TYPE_B),
+      UB  = BITFIELD_BIT(GEN_TYPE_UB),
+      W   = BITFIELD_BIT(GEN_TYPE_W),
+      UW  = BITFIELD_BIT(GEN_TYPE_UW),
+      D   = BITFIELD_BIT(GEN_TYPE_D),
+      UD  = BITFIELD_BIT(GEN_TYPE_UD),
+      Q   = BITFIELD_BIT(GEN_TYPE_Q),
+      UQ  = BITFIELD_BIT(GEN_TYPE_UQ),
+      HF  = BITFIELD_BIT(GEN_TYPE_HF),
+      BF  = BITFIELD_BIT(GEN_TYPE_BF),
+      F   = BITFIELD_BIT(GEN_TYPE_F),
+      DF  = BITFIELD_BIT(GEN_TYPE_DF),
+   };
+
    static bool
    is_32bit_integer_operand(const gen_operand &op)
    {
@@ -845,6 +860,9 @@ private:
                      (src1_reg_nr <= src0_reg_nr &&
                       src0_reg_nr < src1_reg_nr + ex_mlen),
                      "Split-send payloads must not overlap.");
+
+            ERROR_IF(src0_len == 0, "Non-null sends must send something");
+            ERROR_IF(src1_len == 0, "Non-null sends must send something");
          }
       } else if (gen_inst_is_send(inst)) {
          ERROR_IF(inst->src[0].indirect,
@@ -896,11 +914,30 @@ private:
       }
 
       if (devinfo->ver >= 20 && inst->opcode == GEN_OP_SRND) {
-         const bool valid =
-            inst->dst.type == GEN_TYPE_HF &&
-            inst->src[0].type == GEN_TYPE_F &&
-            inst->src[1].type == GEN_TYPE_F;
-         ERROR_IF(!valid, "SRND requires dst=HF and src0/src1=F.");
+         /* BSpec 67102 (r63368).  max_verx10 == 0 means no limit. */
+         static const struct {
+            int min_verx10, max_verx10;
+            uint32_t dst, src0, src1;
+         } type_combinations[] = {
+            { 200,   0, HF,        F,       F  },
+         };
+
+         bool valid_types = false;
+         for (const auto &types : type_combinations) {
+            if (devinfo->verx10 >= types.min_verx10 &&
+                (!types.max_verx10 || devinfo->verx10 <= types.max_verx10) &&
+                (types.dst & BITFIELD_BIT(inst->dst.type)) &&
+                (types.src0 & BITFIELD_BIT(inst->src[0].type)) &&
+                (types.src1 & BITFIELD_BIT(inst->src[1].type))) {
+               valid_types = true;
+               break;
+            }
+         }
+         ERROR_IF(!valid_types,
+                  "Unsupported SRND type combination: dst=%s, src0=%s, src1=%s.",
+                  gen_reg_type_to_string(inst->dst.type),
+                  gen_reg_type_to_string(inst->src[0].type),
+                  gen_reg_type_to_string(inst->src[1].type));
       }
 
       if (!gen_inst_has_dst(inst->opcode))
@@ -1619,6 +1656,46 @@ private:
    void
    instruction_restrictions()
    {
+      if (inst->opcode == GEN_OP_MOV) {
+         /* BSpec 47429 (r47787) and BSpec 56798 (r77364). */
+         static const struct {
+            int min_verx10;
+            uint32_t dst, src0;
+         } type_combinations[] = {
+            {  90, B | UB | W | UW | D | UD,     B | UB | W | UW | D | UD          },
+            {  90, F | HF,                       B | UB | W | UW | D | UD          },
+            {  90, B | UB | W | UW | D | UD,     F | HF                            },
+            {  90, F | HF,                       F | HF                            },
+            {  90, DF,                           DF | F | Q | UQ | W | UW | D | UD },
+            {  90, F | Q | UQ | W | UW | D | UD, DF                                },
+            {  90, Q | UQ,                       Q | UQ | F | W | UW | D | UD      },
+            {  90, F | W | UW | D | UD,          Q | UQ                            },
+            { 125, BF,                           F                                 },
+            /* Mixed mode rules in BSpec 47273 (r72079) and 56640 (r72078)
+             * allow this.
+             */
+            { 125, F,                            BF                                },
+            { 350, BF,                           BF                                },
+         };
+
+         const gen_reg_type dst_type = inst->dst.type;
+         /* Use the scalar type for vector immediates. */
+         const gen_reg_type src_type =
+            (gen_reg_type)(inst->src[0].type & ~GEN_TYPE_VECTOR);
+         bool valid_types = false;
+         for (const auto &types : type_combinations) {
+            if (devinfo->verx10 >= types.min_verx10 &&
+                (types.dst & BITFIELD_BIT(dst_type)) &&
+                (types.src0 & BITFIELD_BIT(src_type))) {
+               valid_types = true;
+               break;
+            }
+         }
+         ERROR_IF(!valid_types, "Unsupported MOV type combination: dst=%s, src0=%s.",
+                  gen_reg_type_to_string(dst_type),
+                  gen_reg_type_to_string(inst->src[0].type));
+      }
+
       if (inst->opcode == GEN_OP_MUL) {
          const gen_reg_type src0_type = inst->src[0].type;
          const gen_reg_type src1_type = inst->src[1].type;
@@ -1883,48 +1960,36 @@ private:
                      "DPAS RegDist with SBID must use an unspecified or inferred synchronization pipeline.");
          }
 
-         const bool float_mode =
-            gen_type_is_float_or_bfloat(src1_type) ||
-            gen_type_is_float_or_bfloat(src2_type) ||
-            gen_type_is_float_or_bfloat(dst_type) ||
-            gen_type_is_float_or_bfloat(src0_type);
+         static const struct {
+            int min_verx10;
+            uint32_t dst, src0, src1, src2;
+         } type_combinations[] = {
+            { 125, F,      F,      HF,        HF        },
+            { 125, F,      F,      BF,        BF        },
+            { 200, F | HF, F | HF, HF,        HF        },
+            { 200, F | BF, F | BF, BF,        BF        },
+            { 125, D,      D | UD, B | UB,    B | UB    },
+            { 125, UD,     UD,     UB,        UB        },
+         };
 
-         if (float_mode) {
-            ERROR_IF(src1_type != GEN_TYPE_HF && src1_type != GEN_TYPE_BF,
-                     "DPAS src1 type must be HF or BF in floating-point mode.");
-            ERROR_IF(src2_type != GEN_TYPE_HF && src2_type != GEN_TYPE_BF,
-                     "DPAS src2 type must be HF or BF in floating-point mode.");
-            ERROR_IF(src1_type != src2_type,
-                     "DPAS src1 and src2 types must match in floating-point mode.");
-
-            if (devinfo->ver < 20) {
-               ERROR_IF(dst_type != GEN_TYPE_F,
-                        "DPAS destination type must be F before Gfx20 in floating-point mode.");
-               ERROR_IF(src0_type != GEN_TYPE_F,
-                        "DPAS src0 type must be F before Gfx20 in floating-point mode.");
-            } else {
-               ERROR_IF(dst_type != GEN_TYPE_F && dst_type != src1_type,
-                        "DPAS destination type must be F or match src1/src2 on Gfx20+ in floating-point mode.");
-               ERROR_IF(src0_type != GEN_TYPE_F && src0_type != src1_type,
-                        "DPAS src0 type must be F or match src1/src2 on Gfx20+ in floating-point mode.");
-            }
-         } else {
-            ERROR_IF(dst_type != GEN_TYPE_D && dst_type != GEN_TYPE_UD,
-                     "DPAS destination type must be D or UD in integer mode.");
-            ERROR_IF(src0_type != GEN_TYPE_D && src0_type != GEN_TYPE_UD,
-                     "DPAS src0 type must be D or UD in integer mode.");
-            ERROR_IF(src1_type != GEN_TYPE_B && src1_type != GEN_TYPE_UB,
-                     "DPAS src1 type must be B or UB in integer mode.");
-            ERROR_IF(src2_type != GEN_TYPE_B && src2_type != GEN_TYPE_UB,
-                     "DPAS src2 type must be B or UB in integer mode.");
-
-            if (gen_type_is_uint(dst_type)) {
-               ERROR_IF(!gen_type_is_uint(src0_type) ||
-                        !gen_type_is_uint(src1_type) ||
-                        !gen_type_is_uint(src2_type),
-                        "DPAS with an unsigned destination requires all source types to be unsigned.");
+         bool valid_types = false;
+         for (const auto &types : type_combinations) {
+            if (devinfo->verx10 >= types.min_verx10 &&
+                (types.dst  & BITFIELD_BIT(dst_type)) &&
+                (types.src0 & BITFIELD_BIT(src0_type)) &&
+                (types.src1 & BITFIELD_BIT(src1_type)) &&
+                (types.src2 & BITFIELD_BIT(src2_type))) {
+               valid_types = true;
+               break;
             }
          }
+
+         ERROR_IF(!valid_types,
+                  "Unsupported DPAS type combination: dst=%s, src0=%s, src1=%s, src2=%s.",
+                  gen_reg_type_to_string(dst_type),
+                  gen_reg_type_to_string(src0_type),
+                  gen_reg_type_to_string(src1_type),
+                  gen_reg_type_to_string(src2_type));
       }
 
       if (inst->opcode == GEN_OP_AVG) {
@@ -2213,8 +2278,8 @@ private:
 
             } else if (src_idx == 0 && src_size == 1 && dst_size == 2) {
                if ((src_stride < 4) ||
-                   (src_stride == 4 && src_uniform_stride && ((2 * dst_subnr) % 16 == src_subnr / 2)) ||
-                   (src_stride == 8 && src_uniform_stride && ((2 * dst_subnr) % 8 == src_subnr / 4)))
+                   (src_stride == 4 && src_uniform_stride && (2 * (dst_subnr % 16) == src_subnr / 2)) ||
+                   (src_stride == 8 && src_uniform_stride && (2 * (dst_subnr % 8) == src_subnr / 4)))
                   allowed = true;
 
             } else if (src_idx == 0 && src_size == 1 && dst_size == 1 && dst_stride == 2) {

@@ -509,6 +509,7 @@ encoder_new(struct kosm_cmdbuf *cb, bool render)
    e->cb = mtl_retain(cb);
    e->render = render;
    cb->encoder = e;
+   cb->compute_used_stages = 0;
    /* a new encoder starts with no state */
    cb->pipeline = cb->depth_stencil = 0;
    cb->raster = KOSM_RASTER_ARG(MTL_CULL_MODE_NONE, MTL_WINDING_CLOCKWISE,
@@ -545,24 +546,30 @@ s_barrier(void *encoder, uint32_t kind, enum mtl_stages after,
 
 void
 mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
-                         enum mtl_stages before_queue_stages)
+                         enum mtl_stages before_queue_stages,
+                         enum mtl_visibility_options visibility)
 {
+   (void)visibility;
    s_barrier(encoder, KOSM_BARRIER_STAGES, after_stages, before_queue_stages);
 }
 
 void
 mtl_barrier_after_encoder_stages(void *encoder, enum mtl_stages after_stages,
-                                 enum mtl_stages before_queue_stages)
+                                 enum mtl_stages before_stages,
+                                 enum mtl_visibility_options visibility)
 {
+   (void)visibility;
    s_barrier(encoder, KOSM_BARRIER_ENCODER_STAGES, after_stages,
-             before_queue_stages);
+             before_stages);
 }
 
 void
 mtl_barrier_after_queue_stages(void *encoder,
                                enum mtl_stages after_queue_stages,
-                               enum mtl_stages before_stages)
+                               enum mtl_stages before_stages,
+                               enum mtl_visibility_options visibility)
 {
+   (void)visibility;
    s_barrier(encoder, KOSM_BARRIER_QUEUE_STAGES, after_queue_stages,
              before_stages);
 }
@@ -636,6 +643,7 @@ mtl_copy_from_buffer_to_buffer(mtl_compute_encoder *encoder,
                                size_t size)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
+   cb->compute_used_stages |= MTL_STAGE_BLIT;
    for (uint64_t done = 0; done < size;) {
       const uint64_t part = MIN2(size - done, 0x80000000ull);
       bool ok = true;
@@ -656,6 +664,7 @@ s_copy_buffer_texture(struct kosm_cmdbuf *cb, uint32_t op,
                       const struct mtl_buffer_image_copy *data)
 {
    struct kosm_texture *t = data->image;
+   cb->compute_used_stages |= MTL_STAGE_BLIT;
    bool ok = true;
    if (t->samples > 1) {
       /* Metal copies no multisampled texture to or from a buffer */
@@ -707,6 +716,7 @@ mtl_copy_from_texture_to_texture(
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
    struct kosm_texture *src = src_tex_handle, *dst = dst_tex_handle;
+   cb->compute_used_stages |= MTL_STAGE_BLIT;
    if (!cb->dev->v13) {
       kosm_unsupported("texture to texture copies (S_COPY_TEXTURE, 1.3)");
       cb->failed = true;
@@ -786,8 +796,10 @@ void
 mtl_dispatch_threads(mtl_compute_encoder *encoder, struct mtl_size grid_size,
                      struct mtl_size local_size)
 {
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   cb->compute_used_stages |= MTL_STAGE_DISPATCH;
    struct kosm_s_dispatch *r =
-      (void *)s_reserve(CB_OF(encoder), sizeof(struct kosm_s_dispatch));
+      (void *)s_reserve(cb, sizeof(struct kosm_s_dispatch));
    r->hdr = KOSM_HDR(KOSM_OP_S_DISPATCH, KOSM_WORDS(struct kosm_s_dispatch), 0);
    r->grid[0] = (uint32_t)grid_size.x;
    r->grid[1] = (uint32_t)grid_size.y;
@@ -804,6 +816,7 @@ mtl_dispatch_threadgroups_with_indirect_buffer(mtl_compute_encoder *encoder,
                                                struct mtl_size local_size)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
+   cb->compute_used_stages |= MTL_STAGE_DISPATCH;
    if (!cb->dev->v13) {
       kosm_unsupported("indirect dispatches (S_DISPATCH_INDIRECT, 1.3)");
       cb->failed = true;
@@ -824,6 +837,7 @@ mtl_dispatch_threads_with_indirect_buffer(mtl_compute_encoder *encoder,
                                           uint64_t addr)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
+   cb->compute_used_stages |= MTL_STAGE_DISPATCH;
    if (!cb->dev->v13) {
       kosm_unsupported("indirect dispatches (S_DISPATCH_THREADS_INDIRECT, 1.3)");
       cb->failed = true;
@@ -833,6 +847,12 @@ mtl_dispatch_threads_with_indirect_buffer(mtl_compute_encoder *encoder,
    r->hdr = KOSM_HDR(KOSM_OP_S_DISPATCH_THREADS_INDIRECT,
                     KOSM_WORDS(struct kosm_s_indirect), 0);
    r->indirect = kosm_u64_make(addr);
+}
+
+enum mtl_stages
+mtl_compute_used_stages(mtl_compute_encoder *encoder)
+{
+   return CB_OF(encoder)->compute_used_stages;
 }
 
 void
@@ -1636,7 +1656,8 @@ sparse_publish_pages(struct kosm_queue *q, struct kosm_buffer *table,
       mtl_release(cb);
       return false;
    }
-   mtl_barrier_after_queue_stages(enc, MTL_STAGE_ALL, MTL_STAGE_BLIT);
+   mtl_barrier_after_queue_stages(enc, MTL_STAGE_ALL, MTL_STAGE_BLIT,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
    bool ok = true;
    struct kosm_s_fill_buffer *fill = (void *)s_reserve(cb, sizeof(*fill));
    *fill = (struct kosm_s_fill_buffer){
@@ -1645,7 +1666,8 @@ sparse_publish_pages(struct kosm_queue *q, struct kosm_buffer *table,
       .dst = buffer_ref(cb, table, (uint64_t)first * sizeof(uint32_t), &ok),
       .length = count * sizeof(uint32_t),
    };
-   mtl_barrier_after_stages(enc, MTL_STAGE_BLIT, MTL_STAGE_ALL);
+   mtl_barrier_after_stages(enc, MTL_STAGE_BLIT, MTL_STAGE_ALL,
+                            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
    mtl_end_encoding(enc);
    mtl_release(enc);
    mtl_end_command_buffer(cb);

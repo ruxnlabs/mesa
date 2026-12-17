@@ -1536,7 +1536,6 @@ optimize(nir_shader *nir)
    bool progress;
    do {
       progress = false;
-      NIR_PASS(progress, nir, nir_split_var_copies);
       NIR_PASS(progress, nir, nir_lower_var_copies);
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
       NIR_PASS(progress, nir, nir_opt_copy_prop);
@@ -2362,7 +2361,6 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
          return false;
       }
    }
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
    NIR_PASS(_, nir, nir_split_array_vars, nir_var_function_temp);
    NIR_PASS(_, nir, nir_lower_var_copies);

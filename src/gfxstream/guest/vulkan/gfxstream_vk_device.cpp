@@ -144,7 +144,7 @@ static std::vector<const char*> filteredInstanceExtensionNames(uint32_t count,
 // Always provided by guest driver only; never encoded/decoded to/from host
 static const char* const kGuestEmulatedDeviceExtensions[] = {
     VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-#if !DETECT_OS_ANDROID
+#ifndef VK_USE_PLATFORM_ANDROID_KHR
     VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME,
 #endif
     VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
@@ -171,6 +171,9 @@ static std::vector<const char*> filteredDeviceExtensionNames(
             } else {
                 retList.push_back(extName);
             }
+        } else if (!strncmp(extName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
+                            VK_MAX_EXTENSION_NAME_SIZE)) {
+            // Handled on the guest via VirtGpuDevice::getDrmInfo()
         } else if (!isGuestEmulatedDeviceExtension(extName)) {
             retList.push_back(extName);
         }
@@ -212,6 +215,25 @@ static void get_device_extensions(VkPhysicalDevice physDevInternal,
     }
 }
 
+static void get_yuv_format_properties(
+    VkPhysicalDevice physDevInternal,
+    std::vector<std::pair<VkFormat, VkFormatProperties>>& yuvFormatProps) {
+    static constexpr VkFormat kYuvFormats[] = {
+        VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+        VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM,
+        VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+        VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16,
+    };
+    auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
+    yuvFormatProps.reserve(ARRAY_SIZE(kYuvFormats));
+    for (VkFormat format : kYuvFormats) {
+        VkFormatProperties props = {};
+        vkEnc->vkGetPhysicalDeviceFormatProperties(physDevInternal, format, &props,
+                                                   true /* do lock */);
+        yuvFormatProps.emplace_back(format, props);
+    }
+}
+
 static VkResult gfxstream_vk_physical_device_init(
     struct gfxstream_vk_physical_device* physical_device, struct gfxstream_vk_instance* instance) {
     struct vk_physical_device_dispatch_table dispatch_table;
@@ -230,8 +252,19 @@ static VkResult gfxstream_vk_physical_device_init(
         return result;
     }
 
-    get_device_extensions(gfxstream_vk_physical_device_to_handle(physical_device),
-                          &physical_device->base.supported_extensions);
+    VkPhysicalDevice physDevHandle = gfxstream_vk_physical_device_to_handle(physical_device);
+    get_device_extensions(physDevHandle, &physical_device->base.supported_extensions);
+
+    bool supportsYcbcr = physical_device->base.supported_extensions.KHR_sampler_ycbcr_conversion;
+    if (!supportsYcbcr && instance->api_version >= VK_API_VERSION_1_1) {
+        VkPhysicalDeviceProperties props = {};
+        auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
+        vkEnc->vkGetPhysicalDeviceProperties(physDevHandle, &props, true /* do lock */);
+        supportsYcbcr = props.apiVersion >= VK_API_VERSION_1_1;
+    }
+    if (supportsYcbcr) {
+        get_yuv_format_properties(physDevHandle, physical_device->yuv_format_properties);
+    }
 
     // VK_EXT_image_drm_format_modifier support is either emulated, or passthrough using
     // host functionality
@@ -240,6 +273,13 @@ static VkResult gfxstream_vk_physical_device_init(
         physical_device->base.supported_extensions.EXT_image_drm_format_modifier = true;
     } else {
         physical_device->doImageDrmFormatModifierEmulation = false;
+    }
+
+    // VK_EXT_physical_device_drm is provided on the guest when local DRM node info is available
+    VirtGpuDevice* virtGpu = VirtGpuDevice::getInstance();
+    VirtGpuDrmInfo drmInfo = {};
+    if (virtGpu && virtGpu->getDrmInfo(&drmInfo)) {
+        physical_device->base.supported_extensions.EXT_physical_device_drm = true;
     }
 
     // Note: Must use dummy_sync for correct sync object path in WSI operations
@@ -264,7 +304,6 @@ static void gfxstream_vk_destroy_physical_device(struct vk_physical_device* phys
 }
 
 static VkResult gfxstream_vk_enumerate_devices(struct vk_instance* vk_instance) {
-    VkResult result = VK_SUCCESS;
     gfxstream_vk_instance* gfxstream_instance = (gfxstream_vk_instance*)vk_instance;
     VkInstance instance = gfxstream_vk_instance_to_handle(gfxstream_instance);
 
@@ -274,26 +313,46 @@ static VkResult gfxstream_vk_enumerate_devices(struct vk_instance* vk_instance) 
 
     uint32_t deviceCount = 0;
     auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
-    auto resources = gfxstream::vk::ResourceTracker::get();
-    result =
-        resources->on_vkEnumeratePhysicalDevices(vkEnc, VK_SUCCESS, instance, &deviceCount, NULL);
-    if (result != VK_SUCCESS) return result;
-    std::vector<VkPhysicalDevice> physicalDevices(deviceCount);
-    result = resources->on_vkEnumeratePhysicalDevices(vkEnc, VK_SUCCESS, instance, &deviceCount,
-                                                      physicalDevices.data());
+    VkResult result =
+        vkEnc->vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr, true /* do lock */);
+    if (result != VK_SUCCESS) {
+        mesa_loge("%s: failed: could not count host physical devices. Error %d\n", __func__,
+                  result);
+        return result;
+    }
 
-    if (result == VK_SUCCESS) {
-        for (uint32_t i = 0; i < deviceCount; i++) {
-            VK_FROM_HANDLE(gfxstream_vk_physical_device, gfxstream_physicalDevice,
-                           physicalDevices[i]);
-            result =
-                gfxstream_vk_physical_device_init(gfxstream_physicalDevice, gfxstream_instance);
-            if (result == VK_SUCCESS) {
-                list_addtail(&gfxstream_physicalDevice->base.link,
-                             &gfxstream_instance->base.physical_devices.list);
-            } else {
-                break;
-            }
+    if (deviceCount == 0) {
+        return VK_SUCCESS;
+    }
+
+    std::vector<VkPhysicalDevice> physicalDevices(deviceCount);
+    result = vkEnc->vkEnumeratePhysicalDevices(instance, &deviceCount, physicalDevices.data(),
+                                               true /* do lock */);
+    if (result != VK_SUCCESS) {
+        mesa_loge("%s: failed: could not retrieve host physical devices. Error %d\n", __func__,
+                  result);
+    }
+
+    uint32_t initializedCount = 0;
+    for (uint32_t i = 0; result == VK_SUCCESS && i < deviceCount; i++) {
+        VK_FROM_HANDLE(gfxstream_vk_physical_device, gfxstream_physicalDevice, physicalDevices[i]);
+        result = gfxstream_vk_physical_device_init(gfxstream_physicalDevice, gfxstream_instance);
+        if (result != VK_SUCCESS) {
+            break;
+        }
+        list_addtail(&gfxstream_physicalDevice->base.link,
+                     &gfxstream_instance->base.physical_devices.list);
+        initializedCount++;
+    }
+
+    if (result != VK_SUCCESS) {
+        list_for_each_entry_safe(struct vk_physical_device, pdevice,
+                                 &gfxstream_instance->base.physical_devices.list, link) {
+            list_del(&pdevice->link);
+            gfxstream_vk_destroy_physical_device(pdevice);
+        }
+        for (size_t i = initializedCount; i < physicalDevices.size(); i++) {
+            delete_gfxstream_vk_physical_device(instance, physicalDevices[i], nullptr);
         }
     }
 

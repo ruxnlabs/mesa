@@ -521,13 +521,7 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
 
       NIR_PASS(progress, nir, nir_shrink_vec_array_vars, nir_var_function_temp);
       NIR_PASS(progress, nir, nir_opt_deref);
-
-      bool progress_opt_memcpy = false;
-      NIR_PASS(progress_opt_memcpy, nir, nir_opt_memcpy);
-      progress |= progress_opt_memcpy;
-
-      if (progress_opt_memcpy)
-         NIR_PASS(progress, nir, nir_split_var_copies);
+      NIR_PASS(progress, nir, nir_opt_memcpy);
 
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
 
@@ -664,7 +658,6 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_var_shader_out | nir_var_shader_in);
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_split_per_member_structs);
    NIR_PASS(_,
@@ -676,8 +669,6 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_split_array_vars,
             nir_var_function_temp | nir_var_shader_temp);
 
-   pco_nir_opt(ctx, nir, data, true);
-
    NIR_PASS(_,
             nir,
             nir_lower_indirect_derefs_to_if_else_trees,
@@ -685,6 +676,20 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             UINT32_MAX);
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+
+   NIR_PASS(_, nir, nir_opt_find_array_copies);
+   NIR_PASS(_, nir, nir_opt_copy_prop_vars);
+   NIR_PASS(_, nir, nir_opt_dead_write_vars);
+
+   const struct nir_lower_var_copies_options var_copies_options = {
+      .loop_array_copy_modes = nir_var_all,
+      .early_lowering = true
+   };
+   NIR_PASS(_, nir, nir_lower_var_copies_with_options, &var_copies_options);
+   NIR_PASS(_, nir, nir_opt_deref);
+   NIR_PASS(_, nir, nir_opt_dce);
+
+   pco_nir_opt(ctx, nir, data, true);
 
    if (!internal) {
       /* TODO: test with different size_threshold values. */

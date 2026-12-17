@@ -29,6 +29,8 @@ const struct nir_shader_compiler_options brw_scalar_nir_options = {
    .has_pack_32_4x8 = true,
    .has_uclz = true,
    .has_pixel_coord = true,
+   .has_imul_32x16 = true,
+   .has_umul_32x16 = true,
    .float_mul_add16 = nir_float_muladd_support_has_ffma,
    .float_mul_add32 = nir_float_muladd_support_has_ffma,
    .lower_base_vertex = true,
@@ -70,6 +72,7 @@ const struct nir_shader_compiler_options brw_scalar_nir_options = {
    .vectorize_tess_levels = true,
    .vertex_id_zero_based = true,
    .scalarize_ddx = true,
+   .coarse_ddx = true,
    .support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
                               BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
                               BITFIELD_BIT(MESA_SHADER_FRAGMENT),
@@ -194,6 +197,7 @@ brw_compiler_create(void *mem_ctx, const struct intel_device_info *devinfo)
 
    /* jay (>=xe2) shouldn't have this; brw (<=xe1) should */
    nir_options->avoid_ternary_with_two_constants = devinfo->ver < 20;
+   nir_options->lower_extract_word = devinfo->ver >= 20;
 
    nir_options->lower_int64_options = int64_options;
    nir_options->lower_doubles_options = fp64_options;

@@ -195,6 +195,12 @@ struct radv_attachment {
 
    /* iview is an MSRTSS transient image that is rendered to. */
    bool msrtss;
+
+   /* The internal multisampled image of VK_EXT_multisampled_render_to_single_sampled is only resolved
+    * when the store op is VK_ATTACHMENT_STORE_OP_STORE.
+    */
+   bool skip_msrtss_resolve; /* Color or depth. */
+   bool skip_msrtss_stencil_resolve;
 };
 
 struct radv_rendering_state {
@@ -485,6 +491,7 @@ struct radv_cmd_buffer_queue_state {
    uint32_t compute_scratch_waves_wanted;
    uint32_t esgs_ring_size_needed;
    uint32_t gsvs_ring_size_needed;
+   uint32_t task_payload_size_needed;
    bool tess_rings_needed;
    bool task_rings_needed;
    bool mesh_scratch_ring_needed;
@@ -560,6 +567,9 @@ struct radv_cmd_buffer {
          uint32_t follower_value;         /* Current value of the follower. */
          uint32_t emitted_follower_value; /* Last value emitted by the follower. */
       } sem;
+
+      /** Whether it's inside a gang compute begin/end session. */
+      bool compute_active;
    } gang;
 
    /**
@@ -585,6 +595,7 @@ struct radv_cmd_buffer {
    } transfer;
 
    uint32_t sqtt_cb_id;
+   uint64_t sqtt_gfx_api_hash; /* API PSO hash of bound graphics shader objects */
 
    struct set *accel_struct_buffers;
    struct util_dynarray ray_history;
@@ -597,6 +608,7 @@ struct radv_msrtss_transient {
    VkImage image;
    VkDeviceMemory memory;
    VkImageView iview;
+   struct radv_msrtss_transient_memory *shared_memory;
 };
 
 VK_DEFINE_HANDLE_CASTS(radv_cmd_buffer, vk.base, VkCommandBuffer, VK_OBJECT_TYPE_COMMAND_BUFFER)
@@ -767,6 +779,11 @@ struct radv_dispatch_info {
     * must still be aligned.
     */
    uint32_t offsets[3];
+
+   /**
+    * A variable block size if the compute shader declares that it's variable.
+    */
+   uint32_t variable_block_size[3];
 
    /**
     * Whether it's an unaligned compute dispatch.

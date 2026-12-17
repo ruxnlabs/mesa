@@ -41,6 +41,16 @@
 #include "mtl_sync.h"
 #include "mtl_texture.h"
 
+#if !defined(HAVE___BUILTIN_FFSLL) && (defined(__clang__) || defined(__GNUC__))
+/* Standalone libkosm_host builds do not link libmesa_util. */
+int util_ffs64(int64_t val);
+int
+util_ffs64(int64_t val)
+{
+   return __builtin_ffsll(val);
+}
+#endif
+
 #define MAX_TEX_DIM   16384u
 #define MAX_TEX_DEPTH 2048u
 #define MAX_LAYERS    2048u
@@ -2357,7 +2367,8 @@ static void
 held_flush(struct kh_stream *s)
 {
    if (s->held_after && s->enc)
-      mtl_barrier_after_stages(s->enc, s->held_after, s->held_before);
+      mtl_barrier_after_stages(s->enc, s->held_after, s->held_before,
+                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
    s->held_after = s->held_before = 0;
 }
 
@@ -2427,7 +2438,8 @@ pend_take(struct kh_stream *s, uint32_t kind)
       }
       /* with none of its stages left there is nothing to order */
       if (!few || (after && before))
-         mtl_barrier_after_queue_stages(s->enc, after, before);
+         mtl_barrier_after_queue_stages(s->enc, after, before,
+                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       s->q->pend_after = s->q->pend_before = 0;
    }
 }
@@ -3017,11 +3029,14 @@ stream_record(struct kh_stream *s, bool *end)
          s->held_after = b->after;
          s->held_before = b->before;
       } else if (arg == KOSM_BARRIER_STAGES)
-         mtl_barrier_after_stages(s->enc, b->after, b->before);
+         mtl_barrier_after_stages(s->enc, b->after, b->before,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       else if (arg == KOSM_BARRIER_ENCODER_STAGES)
-         mtl_barrier_after_encoder_stages(s->enc, b->after, b->before);
+         mtl_barrier_after_encoder_stages(s->enc, b->after, b->before,
+                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       else
-         mtl_barrier_after_queue_stages(s->enc, b->after, b->before);
+         mtl_barrier_after_queue_stages(s->enc, b->after, b->before,
+                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_BUILD_AS: {

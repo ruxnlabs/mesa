@@ -209,6 +209,19 @@ radv_get_buffer_memory_requirements(struct radv_device *device, VkDeviceSize siz
          pMemoryRequirements->memoryRequirements.alignment = 16;
    }
 
+   /* The base address of the bitstream buffer also needs to be aligned to bitstream_address_alignment. */
+   if (usage & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR) {
+      pMemoryRequirements->memoryRequirements.alignment =
+         MAX2(pMemoryRequirements->memoryRequirements.alignment,
+              pdev->info.video_caps.enc[AC_VIDEO_CODEC_AVC].bitstream_address_alignment);
+   }
+
+   if (usage & VK_BUFFER_USAGE_2_VIDEO_DECODE_SRC_BIT_KHR) {
+      pMemoryRequirements->memoryRequirements.alignment =
+         MAX2(pMemoryRequirements->memoryRequirements.alignment,
+              pdev->info.video_caps.dec[AC_VIDEO_CODEC_AVC].bitstream_address_alignment);
+   }
+
    /* Top level acceleration structures need the bottom 6 bits to store
     * the root ids of instances. The hardware also needs bvh nodes to
     * be 64 byte aligned.
@@ -279,10 +292,7 @@ radv_bo_create(struct radv_device *device, struct vk_object_base *object, uint64
    /* Pad the BO with an extra VM page to mitigate OOB access from SMEM instructions.
     * This doesn't allocate extra memory, just writes an extra page table entry.
     */
-   if (device->compiler_info.key.mitigate_smem_oob && !is_internal)
-      flags |= RADEON_FLAG_VM_PAD_1PAGE;
-
-   if (pdev->info.has_smem_partial_oob_access_bug && !is_internal)
+   if (radv_use_vm_pad_1page(pdev) && !is_internal)
       flags |= RADEON_FLAG_VM_PAD_1PAGE;
 
    result = ws->buffer_create(ws, size, alignment, domain, flags, priority, address, out_bo);

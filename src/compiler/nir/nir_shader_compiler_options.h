@@ -527,12 +527,6 @@ typedef struct nir_shader_compiler_options {
    bool lower_iadd_sat;
 
    /**
-    * Set if imul_32x16 and umul_32x16 should be lowered to simple
-    * arithmetic.
-    */
-   bool lower_mul_32x16;
-
-   /**
     * Set if bf2f and f2bf should be lowered to arithmetic.
     */
    bool lower_bfloat16_conversions;
@@ -627,8 +621,20 @@ typedef struct nir_shader_compiler_options {
    /** Backend supports umul_16x16. */
    bool has_umul_16x16;
 
+   /** Backend supports imul_32x16. */
+   bool has_imul_32x16;
+
+   /** Backend supports umul_32x16. */
+   bool has_umul_32x16;
+
    /** Backend supports 32-bit imad */
    bool has_imad32;
+
+   /** Backend supports 16-bit imad */
+   bool has_imad16;
+
+   /** Backend supports 8-bit imad */
+   bool has_imad8;
 
    /** Backend supports umad24, if not set  umad24 will automatically be lowered
     * to imul with masked inputs and iadd */
@@ -741,6 +747,9 @@ typedef struct nir_shader_compiler_options {
 
    /** Backend supports load_global_bounded intrinsics. */
    bool has_load_global_bounded;
+
+   /** Backend supports store_global_bounded intrinsics. */
+   bool has_store_global_bounded;
 
    /** Backend supports load/store_global_offset*/
    bool has_global_offset;

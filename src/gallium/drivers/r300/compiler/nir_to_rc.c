@@ -2228,8 +2228,13 @@ nir_to_rc(struct nir_shader *s, struct pipe_screen *screen,
             tex_swizzle[i].swizzle_b = GET_SWZ(state.unit[i].texture_swizzle, 2);
             tex_swizzle[i].swizzle_a = GET_SWZ(state.unit[i].texture_swizzle, 3);
          }
-         NIR_PASS(_, s, nir_lower_tex_shadow, num_texture_states, tex_compare_func,
-                  tex_swizzle, true);
+         const nir_lower_tex_shadow_options shadow_options = {
+            .n_states = num_texture_states,
+            .compare_func = tex_compare_func,
+            .tex_swizzles = tex_swizzle,
+            .fixed_point_samplers = ~0u,
+         };
+         NIR_PASS(_, s, nir_lower_tex_shadow, &shadow_options);
       }
 
       NIR_PASS(_, s, ntr_lower_backend_tex, c, &state, is_r500);
@@ -2247,8 +2252,7 @@ nir_to_rc(struct nir_shader *s, struct pipe_screen *screen,
       NIR_PASS(progress, s, nir_opt_constant_folding);
    } while (progress);
 
-   if (s->info.stage == MESA_SHADER_FRAGMENT)
-      NIR_PASS(_, s, nir_opt_reassociate_for_fma);
+   NIR_PASS(_, s, nir_opt_reassociate_for_fma);
 
    do {
       progress = false;
@@ -2293,6 +2297,8 @@ nir_to_rc(struct nir_shader *s, struct pipe_screen *screen,
    if (s->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, s, nir_opt_cse);
    NIR_PASS(_, s, nir_opt_dce);
+   /* Dead uses can hide single-use patterns in the first iteration. */
+   NIR_PASS(_, s, r300_nir_opt_algebraic_late);
    NIR_PASS(_, s, nir_opt_shrink_vectors, false);
    NIR_PASS(_, s, nir_opt_dce);
 

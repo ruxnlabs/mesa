@@ -17,13 +17,13 @@
 #define device_needs_protected(device) \
    ((device)->vk.enabled_features.protectedMemory)
 
-#define anv_gfx_pack(dest, cmd, name) \
+#define anv_gfx_pack(batch, dest, cmd, name) \
    for (struct cmd name = (struct cmd) { __anv_cmd_header(cmd) },       \
            *_dst = (struct cmd *)dest;                                  \
         __builtin_expect(_dst != NULL, 1);                              \
         ({                                                              \
            assert(sizeof(dest) >= 4 * __anv_cmd_length(cmd));           \
-           __anv_cmd_pack(cmd)(NULL, _dst, &name);                      \
+           __anv_cmd_pack(cmd)(batch, _dst, &name);                      \
            _dst = NULL;                                                 \
         }))
 
@@ -329,30 +329,8 @@ emit_ves_vf_instancing(struct anv_batch *batch,
    const uint32_t elements = inputs_read >> VERT_ATTRIB_GENERIC0;
    const uint32_t elements_double = double_inputs_read >> VERT_ATTRIB_GENERIC0;
 
-   for (uint32_t i = 0; i < shader->vs.input_elements; i++) {
-      /* The SKL docs for VERTEX_ELEMENT_STATE say:
-       *
-       *    "All elements must be valid from Element[0] to the last valid
-       *    element. (I.e. if Element[2] is valid then Element[1] and
-       *    Element[0] must also be valid)."
-       *
-       * The SKL docs for 3D_Vertex_Component_Control say:
-       *
-       *    "Don't store this component. (Not valid for Component 0, but can
-       *    be used for Component 1-3)."
-       *
-       * So we can't just leave a vertex element blank and hope for the best.
-       * We have to tell the VF hardware to put something in it; so we just
-       * store a bunch of zero.
-       *
-       * TODO: Compact vertex elements so we never end up with holes.
-       */
-      memcpy(&vertex_element_dws[i * 2],
-             device->physical->gfx_default.empty_vs_input,
-             sizeof(device->physical->gfx_default.empty_vs_input));
-   }
-
-   u_foreach_bit(a, vi->attributes_valid & elements) {
+   uint64_t slots_written = 0;
+   u_foreach_bit64(a, vi->attributes_valid & elements) {
       enum isl_format format = anv_get_vbo_format(
          device->physical, vi->attributes[a].format);
       assume(format < ISL_NUM_FORMATS);
@@ -376,6 +354,31 @@ emit_ves_vf_instancing(struct anv_batch *batch,
       GENX(VERTEX_ELEMENT_STATE_pack)(NULL,
                                       &vertex_element_dws[slot * 2],
                                       &element);
+
+      slots_written |= BITFIELD64_BIT(slot);
+   }
+
+   const uint64_t unwritten_slots =
+      BITFIELD64_MASK(shader->vs.input_elements) & ~slots_written;
+   u_foreach_bit(s, unwritten_slots) {
+      /* The SKL docs for VERTEX_ELEMENT_STATE say:
+       *
+       *    "All elements must be valid from Element[0] to the last valid
+       *    element. (I.e. if Element[2] is valid then Element[1] and
+       *    Element[0] must also be valid)."
+       *
+       * The SKL docs for 3D_Vertex_Component_Control say:
+       *
+       *    "Don't store this component. (Not valid for Component 0, but can
+       *    be used for Component 1-3)."
+       *
+       * So we can't just leave a vertex element blank and hope for the best.
+       * We have to tell the VF hardware to put something in it; so we just
+       * store a bunch of zero.
+       */
+      memcpy(&vertex_element_dws[s * 2],
+             device->physical->gfx_default.empty_vs_input,
+             sizeof(device->physical->gfx_default.empty_vs_input));
    }
 
    u_foreach_bit(a, vi->attributes_valid & elements) {
@@ -1161,8 +1164,13 @@ emit_cs_shader(struct anv_batch *batch,
          .WalkOrder              = walk_order,
          .TileLayout             = walk_order == INTEL_WALK_ORDER_YXZ ?
                                    TL_TileY32bpe : TL_Linear,
+         /* Y order spreads the workgroups of a matrix multiply over the L3
+          * banks.
+          */
          .DispatchWalkOrder      = bin->info.cs.uses_sampler ?
-                                   DWO_Morton2x2XYWalk : DWO_LinearWalk,
+                                   DWO_Morton2x2XYWalk :
+                                   bin->info.wg.uses_systolic ?
+                                   DWO_Yorderwalk : DWO_LinearWalk,
          .ThreadGroupBatchSize   = bin->info.cs.uses_sampler ?
                                    TGBS_TG_BATCH_4 : TGBS_TG_BATCH_1,
          .ExecutionMask          = dispatch.right_mask,
@@ -1193,7 +1201,7 @@ emit_cs_shader(struct anv_batch *batch,
 
       assert(ARRAY_SIZE(shader->cs.gfx350.compute_walker_body_2) >=
              GENX(COMPUTE_WALKER_BODY_2_length));
-      GENX(COMPUTE_WALKER_BODY_2_pack)(NULL,
+      GENX(COMPUTE_WALKER_BODY_2_pack)(batch,
                                        shader->cs.gfx350.compute_walker_body_2,
                                        &walker);
 #endif /* GFX_VERx10 >= 350 */
@@ -1205,8 +1213,13 @@ emit_cs_shader(struct anv_batch *batch,
           * increasing sample address locality within a subslice.
           */
 #if GFX_VER >= 30
+         /* Y order spreads the workgroups of a matrix multiply over the L3
+          * banks.
+          */
          .DispatchWalkOrder              = bin->info.cs.uses_sampler ?
-                                           MortonWalk : LinearWalk,
+                                           MortonWalk :
+                                           bin->info.wg.uses_systolic ?
+                                           Yorderwalk : LinearWalk,
          .ThreadGroupBatchSize           = bin->info.cs.uses_sampler ?
                                            TG_BATCH_4 : TG_BATCH_1,
 #endif
@@ -1244,7 +1257,7 @@ emit_cs_shader(struct anv_batch *batch,
 
       assert(ARRAY_SIZE(shader->cs.gfx125.compute_walker_body) >=
              GENX(COMPUTE_WALKER_BODY_length));
-      GENX(COMPUTE_WALKER_BODY_pack)(NULL,
+      GENX(COMPUTE_WALKER_BODY_pack)(batch,
                                      shader->cs.gfx125.compute_walker_body,
                                      &walker);
 #else
@@ -1333,9 +1346,14 @@ genX(write_cs_descriptor)(struct anv_dgc_cs_descriptor *desc,
    desc->simd_size = dispatch.simd_size;
 
 #if GFX_VERx10 >= 125
+   struct anv_batch batch = {
+      .devinfo = device->info,
+      .relocs = &shader->relocs,
+   };
+
    if (GFX_VERx10 >= 350 && device->physical->uses_efficient_64bit) {
 #if GFX_VERx10 >= 350
-      GENX(COMPUTE_WALKER_2_pack)(NULL, desc->gfx350.compute_walker_2,
+      GENX(COMPUTE_WALKER_2_pack)(&batch, desc->gfx350.compute_walker_2,
                                   &(struct GENX(COMPUTE_WALKER_2)) {
                                      GENX(COMPUTE_WALKER_2_header),
                                      .body = {
@@ -1355,7 +1373,7 @@ genX(write_cs_descriptor)(struct anv_dgc_cs_descriptor *desc,
              bind_map->inline_dwords_count);
 #endif
    } else {
-      GENX(COMPUTE_WALKER_pack)(NULL, desc->gfx125.compute_walker,
+      GENX(COMPUTE_WALKER_pack)(&batch, desc->gfx125.compute_walker,
                                 &(struct GENX(COMPUTE_WALKER)) {
                                    GENX(COMPUTE_WALKER_header),
                                    .body = {
@@ -1401,6 +1419,10 @@ genX(write_cs_descriptor)(struct anv_dgc_cs_descriptor *desc,
 void
 genX(init_instructions)(struct anv_physical_device *device)
 {
+   struct anv_batch batch = {
+      .devinfo = &device->info,
+   };
+
    struct GENX(VERTEX_ELEMENT_STATE) empty_ve = {
       .Valid = true,
       .Component0Control = VFCOMP_STORE_0,
@@ -1411,26 +1433,26 @@ genX(init_instructions)(struct anv_physical_device *device)
    GENX(VERTEX_ELEMENT_STATE_pack)(
       NULL, device->gfx_default.empty_vs_input, &empty_ve);
 
-   anv_gfx_pack(device->gfx_default.vs, GENX(3DSTATE_VS), vs);
-   anv_gfx_pack(device->gfx_default.hs, GENX(3DSTATE_HS), hs);
-   anv_gfx_pack(device->gfx_default.ds, GENX(3DSTATE_DS), ds);
-   anv_gfx_pack(device->gfx_default.gs, GENX(3DSTATE_GS), gs);
-   anv_gfx_pack(device->gfx_default.te, GENX(3DSTATE_TE), te);
-   anv_gfx_pack(device->gfx_default.so, GENX(3DSTATE_STREAMOUT), so);
-   anv_gfx_pack(device->gfx_default.wm, GENX(3DSTATE_WM), wm) {
+   anv_gfx_pack(&batch, device->gfx_default.vs, GENX(3DSTATE_VS), vs);
+   anv_gfx_pack(&batch, device->gfx_default.hs, GENX(3DSTATE_HS), hs);
+   anv_gfx_pack(&batch, device->gfx_default.ds, GENX(3DSTATE_DS), ds);
+   anv_gfx_pack(&batch, device->gfx_default.gs, GENX(3DSTATE_GS), gs);
+   anv_gfx_pack(&batch, device->gfx_default.te, GENX(3DSTATE_TE), te);
+   anv_gfx_pack(&batch, device->gfx_default.so, GENX(3DSTATE_STREAMOUT), so);
+   anv_gfx_pack(&batch, device->gfx_default.wm, GENX(3DSTATE_WM), wm) {
       wm.StatisticsEnable = true;
    }
-   anv_gfx_pack(device->gfx_default.ps, GENX(3DSTATE_PS), ps);
-   anv_gfx_pack(device->gfx_default.ps_extra, GENX(3DSTATE_PS_EXTRA), pse);
-   anv_gfx_pack(device->gfx_default.ps_extra_dep, GENX(3DSTATE_PS_EXTRA), pse) {
+   anv_gfx_pack(&batch, device->gfx_default.ps, GENX(3DSTATE_PS), ps);
+   anv_gfx_pack(&batch, device->gfx_default.ps_extra, GENX(3DSTATE_PS_EXTRA), pse);
+   anv_gfx_pack(&batch, device->gfx_default.ps_extra_dep, GENX(3DSTATE_PS_EXTRA), pse) {
 #if GFX_VERx10 >= 125
       pse.EnablePSDependencyOnCPsizeChange = true;
 #endif
    }
 
 #if GFX_VERx10 >= 125
-   anv_gfx_pack(device->gfx_default.task_control, GENX(3DSTATE_TASK_CONTROL), ts);
-   anv_gfx_pack(device->gfx_default.mesh_control, GENX(3DSTATE_MESH_CONTROL), ms);
+   anv_gfx_pack(&batch, device->gfx_default.task_control, GENX(3DSTATE_TASK_CONTROL), ts);
+   anv_gfx_pack(&batch, device->gfx_default.mesh_control, GENX(3DSTATE_MESH_CONTROL), ms);
 #endif
 }
 

@@ -155,10 +155,6 @@ class ResourceTracker {
                                                      uint32_t* pPropertyCount,
                                                      VkExtensionProperties* pProperties);
 
-    VkResult on_vkEnumeratePhysicalDevices(void* context, VkResult input_result,
-                                           VkInstance instance, uint32_t* pPhysicalDeviceCount,
-                                           VkPhysicalDevice* pPhysicalDevices);
-
     void on_vkGetPhysicalDeviceFeatures2(void* context, VkPhysicalDevice physicalDevice,
                                          VkPhysicalDeviceFeatures2* pFeatures);
 
@@ -472,6 +468,10 @@ class ResourceTracker {
                                                     VkFormatProperties2* pFormatProperties);
 
     VkResult on_vkGetPhysicalDeviceImageFormatProperties2(
+        void* context, VkResult input_result, VkPhysicalDevice physicalDevice,
+        const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo,
+        VkImageFormatProperties2* pImageFormatProperties);
+    VkResult on_vkGetPhysicalDeviceImageFormatProperties2KHR(
         void* context, VkResult input_result, VkPhysicalDevice physicalDevice,
         const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo,
         VkImageFormatProperties2* pImageFormatProperties);
@@ -795,6 +795,7 @@ class ResourceTracker {
     // 32 bits only for now, upper bits may be used later.
     std::atomic<uint32_t> mAtomicId = 0;
 #if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
+    std::atomic<bool> mHostSupportsSemaphoreSyncFdExport = true;
     int mSyncDeviceFd = -1;
 #endif
 

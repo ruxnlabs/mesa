@@ -59,19 +59,6 @@ void gfxstream_vk_GetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDev
     vkEnc->vkGetPhysicalDeviceFormatProperties(physicalDevice, format, pFormatProperties,
                                                true /* do lock */);
 }
-VkResult gfxstream_vk_GetPhysicalDeviceImageFormatProperties(
-    VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling,
-    VkImageUsageFlags usage, VkImageCreateFlags flags,
-    VkImageFormatProperties* pImageFormatProperties) {
-    MESA_TRACE_SCOPE("vkGetPhysicalDeviceImageFormatProperties");
-    VkResult vkGetPhysicalDeviceImageFormatProperties_VkResult_return = (VkResult)0;
-    auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
-    vkGetPhysicalDeviceImageFormatProperties_VkResult_return =
-        vkEnc->vkGetPhysicalDeviceImageFormatProperties(physicalDevice, format, type, tiling, usage,
-                                                        flags, pImageFormatProperties,
-                                                        true /* do lock */);
-    return vkGetPhysicalDeviceImageFormatProperties_VkResult_return;
-}
 void gfxstream_vk_GetPhysicalDeviceQueueFamilyProperties(
     VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount,
     VkQueueFamilyProperties* pQueueFamilyProperties) {
@@ -1978,9 +1965,10 @@ VkResult gfxstream_vk_GetPhysicalDeviceImageFormatProperties2KHR(
     MESA_TRACE_SCOPE("vkGetPhysicalDeviceImageFormatProperties2KHR");
     VkResult vkGetPhysicalDeviceImageFormatProperties2KHR_VkResult_return = (VkResult)0;
     auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
+    auto resources = gfxstream::vk::ResourceTracker::get();
     vkGetPhysicalDeviceImageFormatProperties2KHR_VkResult_return =
-        vkEnc->vkGetPhysicalDeviceImageFormatProperties2KHR(
-            physicalDevice, pImageFormatInfo, pImageFormatProperties, true /* do lock */);
+        resources->on_vkGetPhysicalDeviceImageFormatProperties2KHR(
+            vkEnc, VK_SUCCESS, physicalDevice, pImageFormatInfo, pImageFormatProperties);
     return vkGetPhysicalDeviceImageFormatProperties2KHR_VkResult_return;
 }
 void gfxstream_vk_GetPhysicalDeviceQueueFamilyProperties2KHR(
@@ -2666,6 +2654,19 @@ void gfxstream_vk_GetImageSubresourceLayout2KHR(VkDevice device, VkImage image,
     auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
     vkEnc->vkGetImageSubresourceLayout2KHR(device, image, pSubresource, pLayout,
                                            true /* do lock */);
+}
+#endif
+#ifdef VK_KHR_cooperative_matrix
+VkResult gfxstream_vk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount,
+    VkCooperativeMatrixPropertiesKHR* pProperties) {
+    MESA_TRACE_SCOPE("vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    VkResult vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_VkResult_return = (VkResult)0;
+    auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
+    vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_VkResult_return =
+        vkEnc->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physicalDevice, pPropertyCount,
+                                                                 pProperties, true /* do lock */);
+    return vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_VkResult_return;
 }
 #endif
 #ifdef VK_KHR_line_rasterization
