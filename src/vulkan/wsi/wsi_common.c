@@ -2434,6 +2434,7 @@ wsi_queue_submit2_unordered(const struct wsi_device *wsi,
 struct wsi_image_signal_info {
    uint64_t present_id;
    uint32_t semaphore_count;
+   bool overlay;
    VkSemaphoreSubmitInfo semaphore_infos[2];
    uint32_t fence_count;
    VkFence fences[2];
@@ -2465,6 +2466,15 @@ VkResult
 wsi_common_queue_present(const struct wsi_device *wsi,
                          struct vk_queue *queue,
                          const VkPresentInfoKHR *pPresentInfo)
+{
+   return wsi_common_queue_present_with_overlay(wsi, queue, pPresentInfo, NULL);
+}
+
+VkResult
+wsi_common_queue_present_with_overlay(const struct wsi_device *wsi,
+                                      struct vk_queue *queue,
+                                      const VkPresentInfoKHR *pPresentInfo,
+                                      VkCommandBuffer (*overlay)(VkImage))
 {
    struct vk_device *dev = queue->base.device;
    uint32_t current_frame = p_atomic_fetch_add(&dev->current_frame, 1);
@@ -2715,7 +2725,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
     */
    {
       STACK_ARRAY(VkCommandBufferSubmitInfo, command_buffer_infos,
-                  pPresentInfo->swapchainCount * 2);
+                  pPresentInfo->swapchainCount * (overlay ? 3 : 2));
       STACK_ARRAY(VkSemaphoreSubmitInfo, signal_semaphore_infos,
                   pPresentInfo->swapchainCount *
                   ARRAY_SIZE(image_signal_infos[0].semaphore_infos));
@@ -2772,8 +2782,20 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                .semaphore = swapchain->blit.semaphores[image_index],
             };
-            continue;
          }
+
+         if (overlay) {
+            VkCommandBuffer cmd = overlay(image->image);
+            if (cmd) {
+               image_signal_infos[i].overlay = true;
+               command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                  .commandBuffer = cmd,
+               };
+            }
+         }
+         if (separate_queue_blit)
+            continue;
 
          if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
             command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
@@ -2917,7 +2939,10 @@ wsi_common_queue_present(const struct wsi_device *wsi,
       }
 
       const VkPresentRegionKHR *region = NULL;
-      if (regions && regions->pRegions)
+      /* Damage from the application excludes the overlay, including the
+       * area uncovered on the first frame after hiding it. */
+      if (regions && regions->pRegions &&
+          !image_signal_infos[i].overlay && !swapchain->overlay_visible)
          region = &regions->pRegions[i];
 
       results[i] = swapchain->queue_present(swapchain, image_index,
@@ -2926,6 +2951,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
       if (results[i] != VK_SUCCESS && results[i] != VK_SUBOPTIMAL_KHR)
          continue;
 
+      swapchain->overlay_visible = image_signal_infos[i].overlay;
       if (wsi->set_memory_ownership) {
          VkDeviceMemory mem = swapchain->get_wsi_image(swapchain, image_index)->memory;
          wsi->set_memory_ownership(swapchain->device, mem, false);

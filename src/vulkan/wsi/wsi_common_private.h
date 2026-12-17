@@ -35,6 +35,15 @@ extern "C" {
 struct wsi_image;
 struct wsi_swapchain;
 
+/* The callback runs after the image's previous throttle fence has signalled.
+ * The returned buffer, if any, runs after the application's waits and before
+ * the WSI blit and signals. Its resources belong to the image. */
+VkResult
+wsi_common_queue_present_with_overlay(const struct wsi_device *wsi,
+                                      struct vk_queue *queue,
+                                      const VkPresentInfoKHR *pPresentInfo,
+                                      VkCommandBuffer (*overlay)(VkImage));
+
 #define WSI_DEBUG_BUFFER      (1ull << 0)
 #define WSI_DEBUG_SW          (1ull << 1)
 #define WSI_DEBUG_NOSHM       (1ull << 2)
@@ -238,6 +247,7 @@ struct wsi_swapchain {
     */
    VkSemaphore present_id_timeline;
    bool present_wait_enabled;
+   bool overlay_visible;
 
    int signal_dma_buf_from_semaphore;
    /**
