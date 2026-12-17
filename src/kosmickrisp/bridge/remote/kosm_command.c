@@ -299,6 +299,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    util_dynarray_clear(&cb->hoists);
    cb->hoist_jump = NULL;
    cb->extra_jumps = 0;
+   cb->mesh_body = false;
 
    struct kosm_rec *rec = calloc(1, sizeof(*rec));
    if (!rec) {
@@ -573,7 +574,9 @@ hoist_mark(struct kosm_cmdbuf *cb)
 {
    cb->hoist_jump = NULL;
    util_dynarray_clear(&cb->hoists);
-   if (!hoist_enabled() || cb->failed || !cb->at ||
+   /* The helper replays a mesh range's body once per instance and counts
+    * each jump it takes there, so the body gets none. */
+   if (!hoist_enabled() || cb->failed || !cb->at || cb->mesh_body ||
        stream_jumps(cb) + 3 > KOSM_MAX_STREAM_CHUNKS / 2)
       return;
    struct kosm_s_jump *j = (void *)s_reserve(cb, sizeof(*j));
@@ -1350,6 +1353,7 @@ kosm_mesh_range(mtl_command_buffer *cmd, uint64_t count)
    struct kosm_s_mesh_range *r = (void *)s_reserve(cb, sizeof(*r));
    r->hdr = KOSM_HDR(KOSM_OP_S_MESH_RANGE, KOSM_WORDS(struct kosm_s_mesh_range), 0);
    r->count = kosm_u64_make(count);
+   cb->mesh_body = true;
    /* Replaying the body starts with the bindings left by its last
     * iteration. Seed each binding with an absolute address before
     * allowing deltas or suppressing redundant table updates again. */
@@ -1364,6 +1368,7 @@ kosm_mesh_next(mtl_command_buffer *cmd)
 {
    struct kosm_cmdbuf *cb = cmd;
    *s_reserve(cb, sizeof(uint32_t)) = KOSM_HDR(KOSM_OP_S_MESH_NEXT, 1, 0);
+   cb->mesh_body = false;
 }
 
 void

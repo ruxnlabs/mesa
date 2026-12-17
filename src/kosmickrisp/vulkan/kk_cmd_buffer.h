@@ -442,7 +442,8 @@ void cs_start_render(struct kk_cmd_buffer *cmd);
 void cs_begin_render_pass(struct kk_cmd_buffer *cmd,
                           const struct vk_image *candidate);
 mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
-/* Lab: who asked for the compute encoder that cut a render pass. */
+/* Names who asked for the compute encoder, for the pass profile's count of
+ * who cut a render pass. */
 mtl_compute_encoder *cs_get_compute_from(struct kk_cmd_buffer *cmd,
                                          const char *who, int kernel);
 #define cs_get_compute(cmd) cs_get_compute_from(cmd, __func__, -1)

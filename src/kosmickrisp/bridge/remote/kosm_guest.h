@@ -404,6 +404,7 @@ struct kosm_cmdbuf {
    uint64_t hoist_addr;         /* what its binding 0 was told there */
    bool hoist_addr_sent;
    uint32_t extra_jumps;        /* jumps that do not end a chunk */
+   bool mesh_body;              /* between S_MESH_RANGE and S_MESH_NEXT */
 };
 
 struct kosm_hoist {

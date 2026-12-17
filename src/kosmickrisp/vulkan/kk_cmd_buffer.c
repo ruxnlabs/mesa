@@ -470,6 +470,8 @@ cs_get_compute_from(struct kk_cmd_buffer *cmd, const char *who, int kernel)
 {
    if (cmd->profile && cmd->metal.render) {
       for (unsigned i = 0; i < ARRAY_SIZE(kk_splits); i++) {
+         /* A diagnostic: two callers that claim a free row at the same
+          * moment may count into one row. */
          if (!kk_splits[i].who) {
             kk_splits[i].kernel = kernel;
             kk_splits[i].who = who;
@@ -1074,13 +1076,18 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
    }
 
 #if KK_REMOTE
-   /* A draw's predicates read the application's indirect and count buffers,
-    * which nothing in the pass before the draw can have written but a shader
-    * of the pass itself. Kosmodrom can run them before the render encoder,
-    * which then is not ended for them. */
+   /* The predicate of an indirect-count draw reads the application's
+    * indirect and count buffers, which nothing in the pass before the draw
+    * can have written but a shader of the pass itself. Kosmodrom can run it
+    * before the render encoder, which then is not ended for it. Only this
+    * kernel: conditional rendering's two were not tried. With
+    * KK_KOSM_MERGE_PASSES a joined pass shares its encoder with the pass
+    * before it, and the predicate then runs before that one too. The
+    * profile counts a hoisted predicate as joined. */
+   struct kk_ptr hoisted = {0};
    if (cmd->metal.render && grid.mode == KK_GRID_DIRECT &&
-       idx <= LIBKK_PREDICATE_INDIRECT_NEQ_ZERO) {
-      struct kk_ptr hoisted = kk_pool_upload(cmd, data, data_size, 8u);
+       idx == LIBKK_PREDICATE_INDIRECT_GT_DRAW_ID) {
+      hoisted = kk_pool_upload(cmd, data, data_size, 8u);
       if (unlikely(!hoisted.gpu))
          return;
       struct mtl_size local = {
@@ -1101,7 +1108,13 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
    mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
                                     MTL_STAGE_DISPATCH);
 
+#if KK_REMOTE
+   /* Uploaded above for a hoist that was not taken. */
+   struct kk_ptr data_gpu =
+      hoisted.gpu ? hoisted : kk_pool_upload(cmd, data, data_size, 8u);
+#else
    struct kk_ptr data_gpu = kk_pool_upload(cmd, data, data_size, 8u);
+#endif
    if (unlikely(!data_gpu.gpu))
       return;
 
