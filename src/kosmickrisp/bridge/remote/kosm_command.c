@@ -543,8 +543,10 @@ hoist_enabled(void)
 {
    static int on = -1;
    if (on < 0) {
+      /* On unless KK_KOSM_HOIST=0: the way out for a pass whose own shaders
+       * write the count or indirect buffer before the draw. */
       const char *e = getenv("KK_KOSM_HOIST");
-      on = e && e[0] == '1';
+      on = !(e && e[0] == '0');
    }
    return on;
 }
