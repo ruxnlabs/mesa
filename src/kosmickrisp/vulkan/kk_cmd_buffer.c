@@ -29,7 +29,7 @@
 #include "vk_pipeline_layout.h"
 #include "vk_util.h"
 
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
 #include "util/u_debug.h"
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_small_draws, "KK_KOSM_SMALL_DRAWS", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_multi_draws, "KK_KOSM_MULTI_DRAWS", false)
@@ -51,7 +51,7 @@ debug_get_option_kosm_primary_replay(void)
 bool
 kk_pass_profile_enabled(void)
 {
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    return debug_get_option_kosm_pass_profile();
 #else
    return false;
@@ -61,7 +61,7 @@ kk_pass_profile_enabled(void)
 bool
 kk_pass_merge_enabled(void)
 {
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    return debug_get_option_kosm_merge_passes();
 #else
    return false;
@@ -118,7 +118,7 @@ end_recording(struct kk_cmd_buffer *cmd)
 
    cs_end(cmd);
    mtl_end_command_buffer(cmd->metal.cmd_buf);
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    if (cmd->merge.starts && debug_get_option_kosm_merge_stats())
       fprintf(stderr, "kosm-merge starts=%u joined=%u\n",
               cmd->merge.starts, cmd->merge.joins);
@@ -282,7 +282,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    }
 
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    cmd->merge.enabled = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
                         kk_pass_merge_enabled();
    if (cmd->profile)
