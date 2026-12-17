@@ -134,6 +134,7 @@ pass_profile_emit(struct kk_queue *queue, bool end)
 #undef KK_PRINT
 #undef KK_VALUE
 #undef KK_CUT
+   kk_split_report(kk_profile_out());
    fflush(kk_profile_out());
    queue->profile.last_ms = now;
    queue->profile.submits = queue->profile.buffers = 0;

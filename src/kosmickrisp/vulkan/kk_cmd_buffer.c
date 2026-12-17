@@ -28,6 +28,7 @@
 #include "vk_format.h"
 #include "vk_pipeline_layout.h"
 #include "vk_util.h"
+#include "util/u_atomic.h"
 
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
 #include "util/u_debug.h"
@@ -446,9 +447,39 @@ cs_suspend_render(struct kk_cmd_buffer *cmd)
    }
 }
 
-mtl_compute_encoder *
-cs_get_compute(struct kk_cmd_buffer *cmd)
+static struct {
+   const char *who;
+   int kernel;
+   uint32_t cuts;
+} kk_splits[48];
+
+void
+kk_split_report(FILE *out)
 {
+   fprintf(out, "kosm-split-v1");
+   for (unsigned i = 0; i < ARRAY_SIZE(kk_splits) && kk_splits[i].who; i++) {
+      uint32_t n = p_atomic_xchg(&kk_splits[i].cuts, 0);
+      if (n)
+         fprintf(out, " %s/%d=%u", kk_splits[i].who, kk_splits[i].kernel, n);
+   }
+   fprintf(out, "\n");
+}
+
+mtl_compute_encoder *
+cs_get_compute_from(struct kk_cmd_buffer *cmd, const char *who, int kernel)
+{
+   if (cmd->profile && cmd->metal.render) {
+      for (unsigned i = 0; i < ARRAY_SIZE(kk_splits); i++) {
+         if (!kk_splits[i].who) {
+            kk_splits[i].kernel = kernel;
+            kk_splits[i].who = who;
+         }
+         if (kk_splits[i].who == who && kk_splits[i].kernel == kernel) {
+            p_atomic_inc(&kk_splits[i].cuts);
+            break;
+         }
+      }
+   }
    cs_suspend_render(cmd);
    if (cmd->metal.compute == NULL) {
       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
@@ -1042,7 +1073,7 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
       return;
    }
 
-   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+   mtl_compute_encoder *encoder = cs_get_compute_from(cmd, "libkk", (int)idx);
    mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
                                     MTL_STAGE_DISPATCH);
 

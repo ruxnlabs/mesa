@@ -442,7 +442,11 @@ void cs_start_render(struct kk_cmd_buffer *cmd);
 void cs_begin_render_pass(struct kk_cmd_buffer *cmd,
                           const struct vk_image *candidate);
 mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
-mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+/* Lab: who asked for the compute encoder that cut a render pass. */
+mtl_compute_encoder *cs_get_compute_from(struct kk_cmd_buffer *cmd,
+                                         const char *who, int kernel);
+#define cs_get_compute(cmd) cs_get_compute_from(cmd, __func__, -1)
+void kk_split_report(FILE *out);
 void cs_suspend_render(struct kk_cmd_buffer *cmd);
 void kk_set_view_mask(mtl_render_encoder *encoder, uint32_t view_mask);
 void cs_end(struct kk_cmd_buffer *cmd);
