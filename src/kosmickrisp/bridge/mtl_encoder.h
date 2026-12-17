@@ -9,6 +9,7 @@
 
 #include "mtl_types.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* Common encoder utils */
