@@ -191,8 +191,8 @@ s_reserve(struct kosm_cmdbuf *cb, uint32_t bytes)
       return scratch;
    if (cb->at + bytes + sizeof(struct kosm_s_jump) > cb->end) {
       struct kosm_chunk next;
-      if (util_dynarray_num_elements(&cb->chunks, struct kosm_chunk) >=
-             KOSM_MAX_STREAM_CHUNKS ||
+      if (util_dynarray_num_elements(&cb->chunks, struct kosm_chunk) +
+                cb->extra_jumps >= KOSM_MAX_STREAM_CHUNKS ||
           !kosm_chunk_get(cb->dev, &next)) {
          fprintf(stderr, "kosm: a command buffer's stream has no more room\n");
          cb->failed = true;
@@ -267,6 +267,7 @@ cmdbuf_destroy(struct kosm_object *object)
    util_dynarray_fini(&cb->chunks);
    util_dynarray_fini(&cb->tables);
    util_dynarray_fini(&cb->stamps);
+   util_dynarray_fini(&cb->hoists);
 }
 
 mtl_command_buffer *
@@ -280,6 +281,7 @@ mtl_new_command_buffer(mtl_device *device)
    util_dynarray_init(&cb->chunks, NULL);
    util_dynarray_init(&cb->tables, NULL);
    util_dynarray_init(&cb->stamps, NULL);
+   util_dynarray_init(&cb->hoists, NULL);
    return cb;
 }
 
@@ -294,6 +296,9 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cb->records = cb->bytes = 0;
    cb->table = 0;
    util_dynarray_clear(&cb->stamps);
+   util_dynarray_clear(&cb->hoists);
+   cb->hoist_jump = NULL;
+   cb->extra_jumps = 0;
 
    struct kosm_rec *rec = calloc(1, sizeof(*rec));
    if (!rec) {
@@ -524,6 +529,187 @@ encoder_new(struct kosm_cmdbuf *cb, bool render)
    return e;
 }
 
+/* --- dispatches hoisted before a render encoder --------------------------- */
+
+/* A render pass cannot hold a dispatch, and ending the encoder to run one
+ * costs the pass its attachments' store and load. A dispatch that reads only
+ * what was written before the pass may run before it instead. The stream
+ * allows that with no copy: a jump to the next record stands before each
+ * S_RENDER_BEGIN, the dispatches are written after the encoder's end, and the
+ * jump is turned to them. They end with a jump back to the S_RENDER_BEGIN. */
+
+static bool
+hoist_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("KK_KOSM_HOIST");
+      on = e && e[0] == '1';
+   }
+   return on;
+}
+
+/* The place of a record in the current chunk. */
+static struct kosm_ref
+s_ref(struct kosm_cmdbuf *cb, const void *p)
+{
+   return (struct kosm_ref){
+      cb->cur.region->base.id,
+      (uint32_t)((const uint8_t *)p - cb->cur.region->base.cpu)};
+}
+
+static unsigned
+stream_jumps(struct kosm_cmdbuf *cb)
+{
+   return util_dynarray_num_elements(&cb->chunks, struct kosm_chunk) +
+          cb->extra_jumps;
+}
+
+/* Before an S_RENDER_BEGIN. */
+static void
+hoist_mark(struct kosm_cmdbuf *cb)
+{
+   cb->hoist_jump = NULL;
+   util_dynarray_clear(&cb->hoists);
+   if (!hoist_enabled() || cb->failed || !cb->at ||
+       stream_jumps(cb) + 3 > KOSM_MAX_STREAM_CHUNKS / 2)
+      return;
+   struct kosm_s_jump *j = (void *)s_reserve(cb, sizeof(*j));
+   if (cb->failed)
+      return;
+   /* A chunk keeps room for its own jump, so a record does follow. */
+   cb->hoist_back = s_ref(cb, j + 1);
+   j->hdr = KOSM_HDR(KOSM_OP_S_JUMP, KOSM_WORDS(struct kosm_s_jump), 0);
+   j->next = cb->hoist_back;
+   cb->hoist_jump = (uint32_t *)j;
+   cb->extra_jumps++;
+   /* What the helper holds of the stream's table here: the dispatches leave
+    * it so, as the records after the jump were written for it. */
+   cb->hoist_table = cb->table;
+   cb->hoist_addr_sent = false;
+   util_dynarray_foreach(&cb->tables, struct kosm_table *, t) {
+      if ((*t)->n.h.id == cb->table && (*t)->cb == cb &&
+          (*t)->rec == cb->rec_no && ((*t)->sent_mask & 1)) {
+         cb->hoist_addr_sent = true;
+         cb->hoist_addr = (*t)->sent[0];
+      }
+   }
+}
+
+static void
+hoist_addr(struct kosm_cmdbuf *cb, uint32_t table, uint64_t address)
+{
+   struct kosm_s_addr *r = (void *)s_reserve(cb, sizeof(*r));
+   r->hdr = KOSM_HDR(KOSM_OP_S_ADDR, KOSM_WORDS(struct kosm_s_addr), 0);
+   r->table = table;
+   r->address = kosm_u64_make(address);
+}
+
+static void
+hoist_barrier(struct kosm_cmdbuf *cb, uint32_t kind, uint32_t after,
+              uint32_t before)
+{
+   struct kosm_s_barrier *r = (void *)s_reserve(cb, sizeof(*r));
+   r->hdr = KOSM_HDR(KOSM_OP_S_BARRIER, KOSM_WORDS(struct kosm_s_barrier), kind);
+   r->after = after;
+   r->before = before;
+}
+
+/* After a render encoder's S_END_ENCODER. Records here are written whole:
+ * the encoder state the guest keeps is of the stream's order, which these
+ * do not follow. */
+static void
+hoist_flush(struct kosm_cmdbuf *cb)
+{
+   struct kosm_s_jump *first = (void *)cb->hoist_jump;
+   cb->hoist_jump = NULL;
+   if (!first || cb->failed || !cb->at ||
+       !util_dynarray_num_elements(&cb->hoists, struct kosm_hoist)) {
+      util_dynarray_clear(&cb->hoists);
+      return;
+   }
+   if (stream_jumps(cb) + 2 > KOSM_MAX_STREAM_CHUNKS) {
+      cb->failed = true;
+      return;
+   }
+   cb->extra_jumps += 2;
+
+   struct kosm_s_jump *skip = (void *)s_reserve(cb, sizeof(*skip));
+   uint32_t *begin = s_reserve(cb, 4);
+   if (cb->failed)
+      return;
+   const struct kosm_ref block = s_ref(cb, begin);
+   *begin = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0);
+
+   const struct kosm_hoist *h0 = util_dynarray_begin(&cb->hoists);
+   struct kosm_s_table *t = (void *)s_reserve(cb, sizeof(*t));
+   t->hdr = KOSM_HDR(KOSM_OP_S_COMPUTE_TABLE, KOSM_WORDS(struct kosm_s_table), 0);
+   t->table = h0->table;
+   uint32_t pipeline = 0;
+   util_dynarray_foreach(&cb->hoists, struct kosm_hoist, h) {
+      hoist_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, MTL_STAGE_DISPATCH,
+                    MTL_STAGE_DISPATCH);
+      hoist_addr(cb, h->table, h->root);
+      if (h->pipeline != pipeline) {
+         s_object(cb, KOSM_OP_S_COMPUTE_PIPELINE, h->pipeline);
+         pipeline = h->pipeline;
+      }
+      struct kosm_s_dispatch *d = (void *)s_reserve(cb, sizeof(*d));
+      d->hdr = KOSM_HDR(KOSM_OP_S_DISPATCH, KOSM_WORDS(struct kosm_s_dispatch), 0);
+      memcpy(d->grid, h->grid, sizeof(d->grid));
+      memcpy(d->local, h->local, sizeof(d->local));
+      d->pad = 0;
+   }
+   hoist_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, MTL_STAGE_DISPATCH,
+                 MTL_STAGE_DISPATCH);
+   if (cb->hoist_addr_sent)
+      hoist_addr(cb, h0->table, cb->hoist_addr);
+   hoist_barrier(cb, KOSM_BARRIER_STAGES, MTL_STAGE_ALL, MTL_STAGE_ALL);
+   s_word(cb, KOSM_OP_S_END_ENCODER, 0);
+
+   struct kosm_s_jump *back = (void *)s_reserve(cb, sizeof(*back));
+   util_dynarray_clear(&cb->hoists);
+   if (cb->failed)
+      return;
+   back->hdr = KOSM_HDR(KOSM_OP_S_JUMP, KOSM_WORDS(struct kosm_s_jump), 0);
+   back->next = cb->hoist_back;
+   skip->hdr = KOSM_HDR(KOSM_OP_S_JUMP, KOSM_WORDS(struct kosm_s_jump), 0);
+   skip->next = s_ref(cb, back + 1);
+   first->next = block;
+}
+
+bool
+kosm_hoist_dispatch(mtl_render_encoder *encoder, mtl_argument_table *table,
+                    uint64_t root, mtl_compute_pipeline_state *pipeline,
+                    struct mtl_size grid, struct mtl_size local)
+{
+   struct kosm_encoder *e = encoder;
+   struct kosm_cmdbuf *cb = e->cb;
+   struct kosm_table *t = table;
+   struct kosm_named *p = pipeline;
+   const unsigned n = util_dynarray_num_elements(&cb->hoists, struct kosm_hoist);
+   if (!e->render || cb->encoder != e || !cb->hoist_jump || cb->failed ||
+       !t || !p || n >= 4096)
+      return false;
+   /* One table, and the one the stream had at the jump if it had one. */
+   if (cb->hoist_table && cb->hoist_table != t->n.h.id)
+      return false;
+   if (n && ((const struct kosm_hoist *)util_dynarray_begin(&cb->hoists))->table !=
+               t->n.h.id)
+      return false;
+   struct kosm_hoist h = {
+      .table = t->n.h.id,
+      .pipeline = p->h.id,
+      .root = root,
+      .grid = {(uint32_t)grid.x, (uint32_t)grid.y, (uint32_t)grid.z},
+      .local = {(uint16_t)local.x, (uint16_t)local.y, (uint16_t)local.z},
+   };
+   util_dynarray_append(&cb->hoists, h);
+   s_names(cb, &t->n.h);
+   s_names(cb, &p->h);
+   return true;
+}
+
 void
 mtl_end_encoding(void *encoder)
 {
@@ -531,6 +717,8 @@ mtl_end_encoding(void *encoder)
    s_word(cb, KOSM_OP_S_END_ENCODER, 0);
    if (cb->encoder == encoder)
       cb->encoder = NULL;
+   if (((struct kosm_encoder *)encoder)->render)
+      hoist_flush(cb);
 }
 
 static void
@@ -866,6 +1054,7 @@ mtl_new_render_command_encoder_with_descriptor(
                           atts * sizeof(struct kosm_attachment) + clears +
                           positions * 8;
    const uint32_t arg = mask | (visibility ? 0x400 : 0) | positions << 11;
+   hoist_mark(cb);
    uint8_t *p = (uint8_t *)s_reserve(cb, bytes);
    struct kosm_s_render_begin *b = (void *)p;
    *b = (struct kosm_s_render_begin){

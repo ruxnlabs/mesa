@@ -1073,6 +1073,30 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
       return;
    }
 
+#if KK_REMOTE
+   /* A draw's predicates read the application's indirect and count buffers,
+    * which nothing in the pass before the draw can have written but a shader
+    * of the pass itself. Kosmodrom can run them before the render encoder,
+    * which then is not ended for them. */
+   if (cmd->metal.render && grid.mode == KK_GRID_DIRECT &&
+       idx <= LIBKK_PREDICATE_INDIRECT_NEQ_ZERO) {
+      struct kk_ptr hoisted = kk_pool_upload(cmd, data, data_size, 8u);
+      if (unlikely(!hoisted.gpu))
+         return;
+      struct mtl_size local = {
+         .x = prog->info.workgroup_size[0],
+         .y = prog->info.workgroup_size[1],
+         .z = prog->info.workgroup_size[2],
+      };
+      if (kosm_hoist_dispatch(cmd->metal.render, cmd->argument_table,
+                              hoisted.gpu, pipeline, grid.size, local)) {
+         if (cmd->profile)
+            cmd->profile->counts.joined++;
+         return;
+      }
+   }
+#endif
+
    mtl_compute_encoder *encoder = cs_get_compute_from(cmd, "libkk", (int)idx);
    mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
                                     MTL_STAGE_DISPATCH);
