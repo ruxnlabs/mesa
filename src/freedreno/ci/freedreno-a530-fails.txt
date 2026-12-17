@@ -31,7 +31,6 @@ spec@!opengl 1.0@depth-clear-precision-check,Fail
 spec@!opengl 1.1@polygon-mode,Fail
 spec@!opengl 1.4@gl-1.4-polygon-offset,Fail
 
-spec@!opengl 3.1@primitive-restart-xfb generated,Fail
 spec@!opengl 3.1@primitive-restart-xfb written,Fail
 
 spec@arb_draw_indirect@gl_vertexid used with gldrawarraysindirect,Fail
@@ -81,11 +80,9 @@ glx@glx-read-back-after-swap -rgba,Fail
 glx@glx-read-back-after-swap,Fail
 spec@!opengl 1.1@large-tex,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-refcount,Fail
-spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr1555,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr16161616,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr16161616f,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr2101010,Fail
-spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr4444,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr8888,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_argb1555,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_argb2101010,Fail
@@ -95,7 +92,6 @@ spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_gr88,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_rgb565,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_xbgr16161616,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_xbgr16161616f,Fail
-spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_xbgr2101010,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_xbgr8888,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_xrgb2101010,Fail
 spec@khr_texture_compression_astc@miptree-gl srgb,Fail
@@ -107,7 +103,6 @@ spec@khr_texture_compression_astc@sliced-3d-miptree-gl srgb@sRGB decode,Fail
 spec@khr_texture_compression_astc@sliced-3d-miptree-gles srgb,Fail
 spec@khr_texture_compression_astc@sliced-3d-miptree-gles srgb@sRGB decode,Fail
 spec@arb_shader_image_load_store@invalid,Crash
-spec@!opengl 1.5@gl-1.5-gen-buffers-unique,Crash
 spec@arb_shader_image_load_store@qualifiers,Fail
 spec@arb_shader_image_load_store@qualifiers@r11f_g11f_b10f/permissive layout qualifiers/permissive access qualifiers/permissive binding test,Fail
 spec@arb_shader_image_load_store@qualifiers@r11f_g11f_b10f/permissive layout qualifiers/permissive access qualifiers/strict binding test,Fail

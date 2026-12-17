@@ -27,6 +27,8 @@ kk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(kk_buffer, src, pCopyBufferInfo->srcBuffer);
    VK_FROM_HANDLE(kk_buffer, dst, pCopyBufferInfo->dstBuffer);
 
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_BLIT);
+
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
    for (uint32_t i = 0; i < pCopyBufferInfo->regionCount; i++) {
       const VkBufferCopy2 *region = &pCopyBufferInfo->pRegions[i];
@@ -194,6 +196,8 @@ kk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(kk_buffer, buffer, info->srcBuffer);
    VK_FROM_HANDLE(kk_image, image, info->dstImage);
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_BLIT);
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
    for (unsigned r = 0; r < info->regionCount; r++) {
       const VkBufferImageCopy2 *region = &info->pRegions[r];
@@ -209,6 +213,8 @@ kk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(kk_image, image, info->srcImage);
    VK_FROM_HANDLE(kk_buffer, buffer, info->dstBuffer);
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_BLIT);
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
    for (unsigned r = 0; r < info->regionCount; r++) {
       const VkBufferImageCopy2 *region = &info->pRegions[r];
@@ -253,7 +259,8 @@ copy_sparse_image(struct kk_cmd_buffer *cmd, struct kk_image *src,
    };
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
    copy_buffer_image(encoder, src, &read, buf.buffer, buf.offset, false);
-   mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT);
+   mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
    copy_buffer_image(encoder, dst, &write, buf.buffer, buf.offset, true);
 }
 #endif
@@ -360,7 +367,8 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
       info.mtl_data.options = src_options;
       mtl_copy_from_texture_to_buffer(encoder, &info.mtl_data);
 
-      mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT);
+      mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
       info.mtl_data.image = dst_plane->mtl_handle;
       info.mtl_data.image_size = dst_size;
@@ -373,6 +381,8 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
 
       buffer_offset += info.buffer_slice_size_B;
    }
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_BLIT);
 
    return buffer_offset;
 }
@@ -470,6 +480,8 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(kk_image, src, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(kk_image, dst, pCopyImageInfo->dstImage);
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_BLIT);
 
 #if KK_SPARSE_R64
    if (src->sparse_buffer || dst->sparse_buffer) {

@@ -7,7 +7,7 @@ prog_cbindgen = find_program(
   'cbindgen',
   required : true,
   native : true,
-  version : '>= 0.25'
+  version : '>= 0.29'
 )
 
 dep_paste = dependency(
@@ -101,6 +101,7 @@ nvk_files = files(
 )
 
 nvkcl_files = files(
+  'cl/nvk_clear_r32g32b32.cl',
   'cl/nvk_query.cl',
   'cl/nvk_copy_indirect.cl',
 )

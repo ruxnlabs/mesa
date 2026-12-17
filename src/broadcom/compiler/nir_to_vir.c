@@ -307,6 +307,7 @@ ntq_add_pending_tmu_flush(struct v3d_compile *c,
         assert(!ntq_tmu_fifo_overflow(c, num_components));
 
         if (num_components > 0) {
+                assert(def);
                 c->tmu.output_fifo_size += num_components;
 
                 nir_intrinsic_instr *store = nir_store_reg_for_def(def);
@@ -314,6 +315,9 @@ ntq_add_pending_tmu_flush(struct v3d_compile *c,
                         nir_def *reg = store->src[1].ssa;
                         _mesa_set_add(c->tmu.outstanding_regs, reg);
                 }
+
+                if (vir_in_nonuniform_control_flow(c))
+                        _mesa_set_add(c->nonuniform_tmu_defs, def);
         }
 
         c->tmu.flush[c->tmu.flush_count].def = def;
@@ -2012,8 +2016,63 @@ ntq_emit_alu(struct v3d_compile *c, nir_alu_instr *instr)
 /* Stencil is a single 32-bit write. */
 #define TLB_TYPE_STENCIL_ALPHA     ((2 << 6) | (1 << 4))
 
+static uint8_t
+vir_tlb_color_specifier(struct v3d_compile *c, unsigned rt)
+{
+        nir_variable *var = c->output_color_var[rt];
+        int num_components = glsl_get_vector_elements(var->type);
+        uint8_t spec = 0;
+
+        spec |= c->msaa_per_sample_output ? TLB_SAMPLE_MODE_PER_SAMPLE :
+                                            TLB_SAMPLE_MODE_PER_PIXEL;
+        spec |= (7 - rt) << TLB_RENDER_TARGET_SHIFT;
+
+        if (c->fs_key->swap_color_rb & (1 << rt))
+                num_components = MAX2(num_components, 3);
+        assert(num_components != 0);
+
+        if (c->fs_key->f32_color_rb & (1 << rt)) {
+                spec |= TLB_TYPE_F32_COLOR;
+                spec |= ((num_components - 1) << TLB_VEC_SIZE_MINUS_1_SHIFT);
+        } else {
+                spec |= TLB_TYPE_F16_COLOR;
+                spec |= TLB_F16_SWAP_HI_LO;
+                if (num_components >= 3)
+                        spec |= TLB_VEC_SIZE_4_F16;
+                else
+                        spec |= TLB_VEC_SIZE_2_F16;
+        }
+
+        return spec;
+}
+
+static bool
+vir_tlb_next_uniform(const uint8_t *specs, int num_specs,
+                     int *spec_idx, uint32_t *tlb_reg_state,
+                     uint32_t *out_uniform)
+{
+        int idx = *spec_idx;
+        assert(idx < num_specs);
+
+        bool need_tlbu = ((*tlb_reg_state & 0xff) != specs[idx]);
+        if (need_tlbu) {
+                uint32_t packed = 0xffffffff;
+                for (int j = 0; j < 4 && (idx + j) < num_specs; j++) {
+                        packed &= ~(0xffu << (j * 8));
+                        packed |= ((uint32_t)specs[idx + j]) << (j * 8);
+                }
+                *tlb_reg_state = packed;
+                *out_uniform = packed;
+        }
+
+        *tlb_reg_state = (*tlb_reg_state >> 8) | 0xff000000;
+        *spec_idx = idx + 1;
+        return need_tlbu;
+}
+
 static void
-vir_emit_tlb_color_write(struct v3d_compile *c, unsigned rt)
+vir_emit_tlb_color_write(struct v3d_compile *c, unsigned rt,
+                         bool use_tlbu, uint32_t packed_uniform)
 {
         if (!(c->fs_key->cbufs & (1 << rt)) || !c->output_color_var[rt])
                 return;
@@ -2023,28 +2082,11 @@ vir_emit_tlb_color_write(struct v3d_compile *c, unsigned rt)
 
         nir_variable *var = c->output_color_var[rt];
         int num_components = glsl_get_vector_elements(var->type);
-        uint32_t conf = 0xffffff00;
         struct qinst *inst;
-
-        conf |= c->msaa_per_sample_output ? TLB_SAMPLE_MODE_PER_SAMPLE :
-                                            TLB_SAMPLE_MODE_PER_PIXEL;
-        conf |= (7 - rt) << TLB_RENDER_TARGET_SHIFT;
 
         if (c->fs_key->swap_color_rb & (1 << rt))
                 num_components = MAX2(num_components, 3);
         assert(num_components != 0);
-
-        if (c->fs_key->f32_color_rb & (1 << rt)) {
-                conf |= TLB_TYPE_F32_COLOR;
-                conf |= ((num_components - 1) << TLB_VEC_SIZE_MINUS_1_SHIFT);
-        } else {
-                conf |= TLB_TYPE_F16_COLOR;
-                conf |= TLB_F16_SWAP_HI_LO;
-                if (num_components >= 3)
-                        conf |= TLB_VEC_SIZE_4_F16;
-                else
-                        conf |= TLB_VEC_SIZE_2_F16;
-        }
 
         int num_samples = c->msaa_per_sample_output ? V3D_MAX_SAMPLES : 1;
         for (int i = 0; i < num_samples; i++) {
@@ -2057,7 +2099,7 @@ vir_emit_tlb_color_write(struct v3d_compile *c, unsigned rt)
                 struct qreg b = color[2];
                 struct qreg a = color[3];
 
-                if (c->fs_key->swap_color_rb & (1 << rt))  {
+                if (c->fs_key->swap_color_rb & (1 << rt)) {
                         r = color[2];
                         b = color[0];
                 }
@@ -2066,12 +2108,12 @@ vir_emit_tlb_color_write(struct v3d_compile *c, unsigned rt)
                         a = vir_uniform_f(c, 1.0);
 
                 if (c->fs_key->f32_color_rb & (1 << rt)) {
-                        if (i == 0) {
+                        if (i == 0 && use_tlbu) {
                                 inst = vir_MOV_dest(c, tlbu_reg, r);
                                 inst->uniform =
                                         vir_get_uniform_index(c,
                                                               QUNIFORM_CONSTANT,
-                                                              conf);
+                                                              packed_uniform);
                         } else {
                                 vir_MOV_dest(c, tlb_reg, r);
                         }
@@ -2084,12 +2126,12 @@ vir_emit_tlb_color_write(struct v3d_compile *c, unsigned rt)
                                 vir_MOV_dest(c, tlb_reg, a);
                 } else {
                         inst = vir_VFPACK_dest(c, tlb_reg, r, g);
-                        if (conf != ~0 && i == 0) {
+                        if (i == 0 && use_tlbu) {
                                 inst->dst = tlbu_reg;
                                 inst->uniform =
                                         vir_get_uniform_index(c,
                                                               QUNIFORM_CONSTANT,
-                                                              conf);
+                                                              packed_uniform);
                         }
 
                         if (num_components >= 3)
@@ -2125,17 +2167,21 @@ emit_frag_end(struct v3d_compile *c)
                                         vir_FTOC(c, color[3])));
         }
 
+        struct qreg tlb_reg = vir_magic_reg(V3D_QPU_WADDR_TLB);
         struct qreg tlbu_reg = vir_magic_reg(V3D_QPU_WADDR_TLBU);
 
         /* If the shader has no non-TLB side effects and doesn't write Z
          * we can promote it to enabling early_fragment_tests even
          * if the user didn't.
+         *
+         * We also skip promotion if the shader reads the Z/S tile buffer,
+         * since that would cause the shader to read its own writes.
          */
         if (c->output_position_index == -1 &&
-            !(c->s->info.num_images || c->s->info.num_ssbos) &&
+            !c->s->info.writes_memory &&
+            !c->reads_tlb_zs &&
             !c->fs_key->sample_alpha_to_coverage &&
-            c->output_sample_mask_index == -1 &&
-            has_any_tlb_color_write) {
+            c->output_sample_mask_index == -1) {
                 c->s->info.fs.early_fragment_tests =
                         !c->s->info.fs.uses_discard ||
                         c->fs_key->can_earlyz_with_discard;
@@ -2157,51 +2203,80 @@ emit_frag_end(struct v3d_compile *c)
          * So if c->reads_z is set we always need to write Z, even if it is
          * a passthrough from the Z value produced from FEP.
          */
-        if (!c->s->info.fs.early_fragment_tests || c->reads_z) {
+        bool has_z_write = !c->s->info.fs.early_fragment_tests ||
+                           c->reads_z || !has_any_tlb_color_write;
+        uint8_t z_specifier = TLB_TYPE_DEPTH;
+
+        if (has_z_write) {
                 c->writes_z = true;
-                uint8_t tlb_specifier = TLB_TYPE_DEPTH;
-                struct qinst *inst;
-
                 if (c->output_position_index != -1) {
-                        /* Shader writes to gl_FragDepth, use that */
-                        inst = vir_MOV_dest(c, tlbu_reg,
-                                            c->outputs[c->output_position_index]);
-
-                        tlb_specifier |= (TLB_V42_DEPTH_TYPE_PER_PIXEL |
-                                          TLB_SAMPLE_MODE_PER_PIXEL);
+                        z_specifier |= (TLB_V42_DEPTH_TYPE_PER_PIXEL |
+                                        TLB_SAMPLE_MODE_PER_PIXEL);
                 } else {
-                        /* Shader doesn't write to gl_FragDepth, take Z from
-                         * FEP.
-                         */
                         c->writes_z_from_fep = true;
-                        inst = vir_MOV_dest(c, tlbu_reg, vir_nop_reg());
 
                         /* The spec says the PER_PIXEL flag is ignored for
                          * invariant writes, but the simulator demands it.
                          */
-                        tlb_specifier |= (TLB_V42_DEPTH_TYPE_INVARIANT |
-                                          TLB_SAMPLE_MODE_PER_PIXEL);
+                        z_specifier |= (TLB_V42_DEPTH_TYPE_INVARIANT |
+                                        TLB_SAMPLE_MODE_PER_PIXEL);
 
                         /* Since (single-threaded) fragment shaders always need
                          * a TLB write, if we dond't have any we emit a
                          * passthrouh Z and flag us as potentially discarding,
                          * so that we can use Z as the required TLB write.
                          */
-                        if (!has_any_tlb_color_write)
+                        if (!has_any_tlb_color_write &&
+                            !c->s->info.fs.early_fragment_tests)
                                 c->s->info.fs.uses_discard = true;
                 }
+        }
 
-                inst->uniform = vir_get_uniform_index(c, QUNIFORM_CONSTANT,
-                                                      tlb_specifier |
-                                                      0xffffff00);
+        uint8_t specs[1 + V3D_MAX_DRAW_BUFFERS];
+        int num_specs = 0;
+
+        if (has_z_write)
+                specs[num_specs++] = z_specifier;
+
+        for (int rt = 0; rt < V3D_MAX_DRAW_BUFFERS; rt++) {
+                if ((c->fs_key->cbufs & (1 << rt)) && c->output_color_var[rt])
+                        specs[num_specs++] = vir_tlb_color_specifier(c, rt);
+        }
+
+        uint32_t tlb_reg_state = 0xffffffff;
+        int spec_idx = 0;
+        if (has_z_write) {
+                uint32_t packed = 0;
+                bool use_tlbu = vir_tlb_next_uniform(specs, num_specs,
+                                                     &spec_idx, &tlb_reg_state,
+                                                     &packed);
+                struct qreg dst = use_tlbu ? tlbu_reg : tlb_reg;
+                struct qinst *inst;
+                if (c->output_position_index != -1) {
+                        inst = vir_MOV_dest(c, dst,
+                                            c->outputs[c->output_position_index]);
+                } else {
+                        inst = vir_MOV_dest(c, dst, vir_nop_reg());
+                }
+
+                if (use_tlbu) {
+                        inst->uniform =
+                                vir_get_uniform_index(c, QUNIFORM_CONSTANT,
+                                                      packed);
+                }
                 inst->is_tlb_z_write = true;
         }
 
-        /* XXX: Performance improvement: Merge Z write and color writes TLB
-         * uniform setup
-         */
-        for (int rt = 0; rt < V3D_MAX_DRAW_BUFFERS; rt++)
-                vir_emit_tlb_color_write(c, rt);
+        for (int rt = 0; rt < V3D_MAX_DRAW_BUFFERS; rt++) {
+                if (!(c->fs_key->cbufs & (1 << rt)) || !c->output_color_var[rt])
+                        continue;
+
+                uint32_t packed = 0;
+                bool use_tlbu = vir_tlb_next_uniform(specs, num_specs,
+                                                     &spec_idx, &tlb_reg_state,
+                                                     &packed);
+                vir_emit_tlb_color_write(c, rt, use_tlbu, packed);
+        }
 }
 
 static inline void
@@ -2419,7 +2494,7 @@ v3d_optimize_nir(struct v3d_compile *c, struct nir_shader *s)
         NIR_PASS(progress, s, v3d_nir_lower_algebraic, c);
         NIR_PASS(progress, s, nir_opt_cse);
 
-        nir_opt_uub_options uub_options = {.opt_imul = true};
+        nir_opt_uub_options uub_options = {.opt_imul = false};
         NIR_PASS(progress, s, nir_opt_uub, &uub_options);
 
         nir_move_options sink_opts =
@@ -2885,6 +2960,8 @@ vir_emit_tlb_ds_read(struct v3d_compile *c, nir_intrinsic_instr *instr)
         unsigned sample_index = nir_intrinsic_base(instr);
         assert(sample_index < V3D_MAX_SAMPLES);
         assert(instr->def.num_components == 1);
+
+        c->reads_tlb_zs = true;
 
         unsigned index = location == FRAG_RESULT_DEPTH;
         struct qreg *reads = &c->ds_reads[index * V3D_MAX_SAMPLES];
@@ -3408,13 +3485,24 @@ emit_ldunifa(struct v3d_compile *c, struct qreg *result)
         c->current_unifa_offset += 4;
 }
 
-/* Checks if the value of a nir src is derived from a nir register */
 static bool
-nir_src_derived_from_reg(nir_src src)
+nir_def_might_have_invalid_lanes(struct v3d_compile *c, nir_def *def,
+                                 struct set *visited)
 {
-        nir_def *def = src.ssa;
         if (nir_load_reg_for_def(def))
                 return true;
+
+        if (_mesa_set_search(c->nonuniform_tmu_defs, def))
+                return true;
+
+        /* A def that we already visited doesn't have invalid lanes, or we
+         * would have stopped there. Visiting it again for every use makes
+         * the walk exponential on expressions that share their operands.
+         */
+        bool found;
+        _mesa_set_search_or_add(visited, def, &found);
+        if (found)
+                return false;
 
         nir_instr *parent = nir_def_instr(def);
         switch (parent->type) {
@@ -3422,7 +3510,8 @@ nir_src_derived_from_reg(nir_src src)
                 nir_alu_instr *alu = nir_instr_as_alu(parent);
                 int num_srcs = nir_op_infos[alu->op].num_inputs;
                 for (int i = 0; i < num_srcs; i++) {
-                        if (nir_src_derived_from_reg(alu->src[i].src))
+                        nir_def *src = alu->src[i].src.ssa;
+                        if (nir_def_might_have_invalid_lanes(c, src, visited))
                                 return true;
                 }
                 return false;
@@ -3431,7 +3520,8 @@ nir_src_derived_from_reg(nir_src src)
                 nir_intrinsic_instr *intr = nir_instr_as_intrinsic(parent);
                 int num_srcs = nir_intrinsic_infos[intr->intrinsic].num_srcs;
                 for (int i = 0; i < num_srcs; i++) {
-                        if (nir_src_derived_from_reg(intr->src[i]))
+                        nir_def *src = intr->src[i].ssa;
+                        if (nir_def_might_have_invalid_lanes(c, src, visited))
                                 return true;
                 }
                 return false;
@@ -3446,6 +3536,20 @@ nir_src_derived_from_reg(nir_src src)
                  */
                 return true;
         };
+}
+
+/* Checks if the value of a nir src is derived from a nir register or from
+ * the result of a TMU lookup emitted under non-uniform control flow. Both are
+ * only written for the lanes that are active, so the other lanes may have
+ * invalid values.
+ */
+static bool
+nir_src_might_have_invalid_lanes(struct v3d_compile *c, nir_src src)
+{
+        struct set *visited = _mesa_pointer_set_create(NULL);
+        bool invalid = nir_def_might_have_invalid_lanes(c, src.ssa, visited);
+        _mesa_set_destroy(visited, NULL);
+        return invalid;
 }
 
 static bool
@@ -3474,17 +3578,19 @@ ntq_emit_load_unifa(struct v3d_compile *c, nir_intrinsic_instr *instr)
          * flow. It seems the address that is used to write to the unifa
          * register is taken from the first lane and if that lane is disabled
          * by control flow then the value we read may be bogus and lead to
-         * invalid memory accesses on follow-up ldunifa instructions. However,
-         * ntq_store_def only emits conditional writes for nir registersas long
-         * we can be certain that the offset isn't derived from a load_reg we
-         * should be fine.
+         * invalid memory accesses on follow-up ldunifa instructions. We only
+         * need to worry about defs derived from registers as well as TMU
+         * results: the former are the only ones for which ntq_store_def
+         * emits conditional writes that can cause some lanes to be invalid,
+         * and the latter also program the TMU to only load values for
+         * enabled lanes. Other temps should have all their lanes valid.
          *
          * The following CTS test can be used to trigger the problem, which
          * causes a GMP violations in the sim without this check:
          * dEQP-VK.subgroups.ballot_broadcast.graphics.subgroupbroadcastfirst_int
          */
         if (vir_in_nonuniform_control_flow(c) &&
-            nir_src_derived_from_reg(offset)) {
+            nir_src_might_have_invalid_lanes(c, offset)) {
                 return false;
         }
 

@@ -618,6 +618,12 @@ struct v3d_compile {
          */
         struct hash_table *def_ht;
 
+        /* SSA defs with the result of a TMU lookup emitted under non-uniform
+         * control flow, where the lanes that are not active may not have
+         * done the lookup.
+         */
+        struct set *nonuniform_tmu_defs;
+
         /* For each temp, the instruction generating its value. */
         struct qinst **defs;
         uint32_t defs_array_size;
@@ -678,6 +684,7 @@ struct v3d_compile {
         bool writes_z;
         bool writes_z_from_fep;
         bool reads_z;
+        bool reads_tlb_zs;
         bool uses_implicit_point_line_varyings;
 
         /* True if a fragment shader reads gl_PrimitiveID */

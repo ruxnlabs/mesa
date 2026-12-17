@@ -198,6 +198,10 @@ pub trait AsDef {
     fn is_zero(&self) -> bool {
         self.num_components() == 1 && self.as_uint() == Some(0)
     }
+
+    fn as_undef(&self) -> Option<&nir_undef_instr> {
+        self.as_def().parent_instr().as_undef()
+    }
 }
 
 impl AsDef for nir_def {
@@ -324,6 +328,10 @@ impl nir_intrinsic_instr {
         self.get_const_index(NIR_INTRINSIC_STREAM_ID)
     }
 
+    pub fn binding(&self) -> u32 {
+        self.get_const_index(NIR_INTRINSIC_BINDING)
+    }
+
     pub fn component(&self) -> u32 {
         self.get_const_index(NIR_INTRINSIC_COMPONENT)
     }
@@ -375,6 +383,10 @@ impl nir_intrinsic_instr {
 
     pub fn align_offset(&self) -> u32 {
         self.get_const_index(NIR_INTRINSIC_ALIGN_OFFSET)
+    }
+
+    pub fn offset_shift(&self) -> u32 {
+        self.get_const_index(NIR_INTRINSIC_OFFSET_SHIFT)
     }
 
     pub fn execution_scope(&self) -> mesa_scope {
@@ -433,6 +445,14 @@ impl nir_intrinsic_instr {
 
     pub fn offset_shift_nv(&self) -> u8 {
         self.get_const_index(NIR_INTRINSIC_OFFSET_SHIFT_NV) as u8
+    }
+
+    pub fn submat_a(&self) -> u8 {
+        self.get_const_index(NIR_INTRINSIC_SUBMAT_A) as u8
+    }
+
+    pub fn submat_b(&self) -> u8 {
+        self.get_const_index(NIR_INTRINSIC_SUBMAT_B) as u8
     }
 }
 

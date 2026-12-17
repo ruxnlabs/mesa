@@ -451,3 +451,139 @@ kk_finish_wsi(struct kk_physical_device *pdev)
    pdev->vk.wsi_device = NULL;
    wsi_device_finish(&pdev->wsi_device, &pdev->vk.instance->alloc);
 }
+
+#if KK_PVG
+/* The guest's monitor (Guesthouse's Kosmodrom window, its Monitor page) reads
+ * how fast a program draws from a small record this driver keeps for it:
+ * kosm_monitor_feed.h. Each present puts the time into the record's ring,
+ * and KOSM_MONITOR=0 in the program's environment leaves the record out. */
+#define KOSM_FEED_WRITER
+#include "kosm_monitor_feed.h"
+#if KK_REMOTE && DETECT_OS_LINUX
+#include "kosm_monitor_overlay.h"
+#include "kk_bo.h"
+#endif
+#include "wsi_common_private.h"
+#include "wsi_common_entrypoints.h"
+#include "c11/threads.h"
+#include "git_sha1.h"
+
+static struct kosm_feed *kk_monitor_feed;
+static once_flag kk_monitor_once = ONCE_FLAG_INIT;
+
+static void
+kk_monitor_open(void)
+{
+   kk_monitor_feed = kosm_feed_open(KOSM_FEED_API_VULKAN,
+                                    "kosmickrisp " PACKAGE_VERSION,
+                                    "Vulkan 1.4" MESA_GIT_SHA1);
+}
+
+#if KK_REMOTE && DETECT_OS_LINUX
+/* Keep the staging bytes and command buffer with the swapchain image. WSI
+ * has waited its previous submission before calling us, even for mailbox
+ * presents. No queue idle or second consumption of binary waits is needed. */
+static VkCommandBuffer
+kk_record_overlay(struct kk_image *image, const struct kosm_overlay_picture *pic)
+{
+   struct kk_device *dev = container_of(image->vk.base.device, struct kk_device, vk);
+   VkDevice device = kk_device_to_handle(dev);
+   if (!image->overlay_pool) {
+      const VkCommandPoolCreateInfo pool = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+         .queueFamilyIndex = dev->queue.vk.queue_family_index,
+      };
+      if (kk_CreateCommandPool(device, &pool, NULL, &image->overlay_pool) != VK_SUCCESS)
+         return VK_NULL_HANDLE;
+   }
+   if (!image->overlay_cmd) {
+      const VkCommandBufferAllocateInfo alloc = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = image->overlay_pool,
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 1,
+      };
+      if (dev->vk.dispatch_table.AllocateCommandBuffers(device, &alloc,
+                                                        &image->overlay_cmd) != VK_SUCCESS)
+         return VK_NULL_HANDLE;
+   }
+
+   const size_t bytes = (size_t)pic->stride * pic->height;
+   if (!image->overlay_upload || image->overlay_upload->size_B < bytes) {
+      struct kk_bo *bo;
+      if (kk_alloc_bo(dev, &image->vk.base, bytes, 256, &bo) != VK_SUCCESS)
+         return VK_NULL_HANDLE;
+      if (image->overlay_upload)
+         kk_destroy_bo(dev, image->overlay_upload);
+      image->overlay_upload = bo;
+   }
+   if (!image->overlay_upload->cpu)
+      return VK_NULL_HANDLE;
+   memcpy(image->overlay_upload->cpu, pic->pixels, bytes);
+
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   if (kk_BeginCommandBuffer(image->overlay_cmd, &begin) != VK_SUCCESS)
+      return VK_NULL_HANDLE;
+   struct mtl_buffer_image_copy copy = {
+      .image_size = {pic->width, pic->height, 1},
+      .image_origin = {pic->x, pic->y, 0},
+      .buffer = image->overlay_upload->map,
+      .image = image->planes[0].mtl_handle,
+      .buffer_stride_B = pic->stride,
+   };
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, image->overlay_cmd);
+   mtl_copy_from_buffer_to_texture(cs_get_compute(cmd), &copy);
+   return kk_EndCommandBuffer(image->overlay_cmd) == VK_SUCCESS ?
+          image->overlay_cmd : VK_NULL_HANDLE;
+}
+
+static VkCommandBuffer
+kk_monitor_overlay(VkImage handle)
+{
+   VK_FROM_HANDLE(kk_image, image, handle);
+   if (!image || !image->planes[0].mtl_handle ||
+       (image->vk.format != VK_FORMAT_B8G8R8A8_UNORM &&
+        image->vk.format != VK_FORMAT_B8G8R8A8_SRGB) ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT || image->vk.array_layers != 1)
+      return VK_NULL_HANDLE;
+
+   struct kosm_overlay_picture *pic =
+      kosm_overlay_read(kk_monitor_feed, image->vk.extent.width, image->vk.extent.height);
+   if (!pic)
+      return VK_NULL_HANDLE;
+   VkCommandBuffer cmd = kk_record_overlay(image, pic);
+   kosm_overlay_free(pic);
+   return cmd;
+}
+#endif
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
+{
+   call_once(&kk_monitor_once, kk_monitor_open);
+   VkResult result;
+#if KK_REMOTE && DETECT_OS_LINUX
+   if (unlikely(kosm_overlay_active(kk_monitor_feed))) {
+      VK_FROM_HANDLE(vk_queue, q, queue);
+      result = wsi_common_queue_present_with_overlay(q->base.device->physical->wsi_device,
+                                                     q, pPresentInfo, kk_monitor_overlay);
+   } else
+#endif
+      result = wsi_QueuePresentKHR(queue, pPresentInfo);
+
+   /* A picture that was not taken is none; out of date and suboptimal ones were shown. */
+   if (pPresentInfo->swapchainCount && result != VK_ERROR_DEVICE_LOST &&
+       result != VK_ERROR_SURFACE_LOST_KHR) {
+      VK_FROM_HANDLE(wsi_swapchain, chain, pPresentInfo->pSwapchains[0]);
+      const VkExtent3D *size = &chain->image_info.create.extent;
+
+      kosm_feed_shown(kk_monitor_feed, size->width, size->height,
+                      (uint32_t)chain->present_mode + 1);
+   }
+   return result;
+}
+#endif

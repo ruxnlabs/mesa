@@ -8,6 +8,7 @@ from math import pi
 a = 'a'
 b = 'b'
 c = 'c'
+d = 'd'
 
 opt_bool = [
    # inot is free on xor sources but not dests.
@@ -49,6 +50,22 @@ lower_algebraic = [
     (('i2f32', ('extract_u8', 'a@16', 0)), ('u2f32', ('u2u8', a))),
     (('i2f32', ('extract_u8', 'a@32', 0)), ('u2f32', ('u2u8', a))),
     (('i2f32', ('extract_u16', 'a@32', 0)), ('u2f32', ('u2u16', a))),
+
+    (('unpack_32_2x16_split_x', a), ('unpack_32_2x16.x', a)),
+    (('unpack_32_2x16_split_y', a), ('unpack_32_2x16.y', a)),
+
+    # TODO: Optimize
+    (('pack_32_4x8_split', ('u2u8', 'a@32'), ('u2u8', 'b@32'),
+                           ('u2u8', 'c@32'), ('u2u8', 'd@32')),
+     ('bfi', 0xff000000,   d,
+      ('bfi', 0x00ff0000,  c,
+       ('bfi', 0x0000ff00, b,
+                           a)))),
+    (('pack_32_4x8_split', a, b, c, d),
+     ('bfi', 0xff000000,   ('u2u32', d),
+      ('bfi', 0x00ff0000,  ('u2u32', c),
+       ('bfi', 0x0000ff00, ('u2u32', b),
+                           ('u2u32', a))))),
 ]
 
 # HW masks non-64-bit shift counts with 31.  NIR assumes mask is bit_size-1.
@@ -128,6 +145,9 @@ lower_bool = [
     # Clean up after 1-bit phi lowering
     (('b2b32', ('b2b1', 'a@32')), a),
 
+    # b2b1 needs to match the flag representation
+    (('b2b1', 'a@32'), ('b2b1', ('u2u16', a)), 'flag_bitsize == 16'),
+
     # Turn boolean ops into bitwise logic to simplify the backend
     (('ine', 'a@1', 'b@1'), ('ixor', a, b)),
     (('ieq', 'a@1', 'b@1'), ('ixor', ('inot', a), b)),
@@ -176,7 +196,8 @@ def main() -> None:
             "jay_nir_lower_algebraic", opt_bool + lower_algebraic,
             [("unsigned", "verx10")]).render())
         f.write(nir_algebraic.AlgebraicPass(
-            "jay_nir_lower_bool", lower_bool).render())
+            "jay_nir_lower_bool", lower_bool,
+            [("unsigned", "flag_bitsize")]).render())
         f.write(nir_algebraic.AlgebraicPass(
             "jay_nir_lower_bfloat_math", lower_bfloat_ops).render())
 

@@ -1451,7 +1451,7 @@ anv_shader_lower_nir(struct anv_device *device,
    }
 
    if (nir->info.stage == MESA_SHADER_COMPUTE &&
-       (shader_data->info->flags & VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA)) {
+       (shader_data->info->internal_flags & VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA)) {
       NIR_PASS(_, nir, anv_nir_lower_unaligned_dispatch);
       /* anv_nir_lower_unaligned_dispatch pass uses nir_jump_return that we
        * need to lower it.
@@ -1485,6 +1485,19 @@ anv_shader_lower_nir(struct anv_device *device,
    if (nir->info.stage == MESA_SHADER_COMPUTE &&
        nir->info.cs.has_cooperative_matrix) {
       anv_fixup_subgroup_size(device, shader_data);
+
+      /* The lowering takes 8-row A and result matrices, split taller ones. */
+      const struct nir_lower_coopmat_args coopmat_args = { .m_gran = 8 };
+      bool split = false;
+      NIR_PASS(split, nir, nir_lower_cooperative_matrix_flexible_dimensions,
+               &coopmat_args);
+      if (split) {
+         NIR_PASS(_, nir, nir_opt_deref);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_remove_dead_variables,
+                  nir_var_function_temp | nir_var_shader_temp, NULL);
+      }
+
       NIR_PASS(_, nir, brw_nir_lower_cmat, nir->info.api_subgroup_size);
 
       /* Lowering of nir_instr_type_cmat_call will produce new
@@ -1957,6 +1970,9 @@ anv_debug_archiver_init(void *mem_ctx, struct anv_shader_data *shaders_data,
       struct anv_shader_data *shader_data = &shaders_data[s];
       struct vk_shader_compile_info *info = shader_data->info;
 
+      if (info->nir->info.internal && !INTEL_DEBUG(DEBUG_INTERNAL))
+         continue;
+
       char name[BLAKE3_HEX_LEN + 4] = {};
       {
          blake3_hasher ctx;
@@ -2036,6 +2052,7 @@ set_debug_archive_filename(const struct anv_shader_data *shader_data,
       debug_archiver_set_prefix(
          shader_data->archiver,
          _mesa_shader_stage_to_abbrev(shader_data->info->stage));
+      return;
    }
 
    char directory_name[80];
@@ -2070,6 +2087,7 @@ anv_shader_compile_jay(const struct intel_device_info *devinfo, void *mem_ctx,
       .nir = nir,
       .key = (union brw_any_prog_key *)params->key,
       .source_hash = params->source_hash,
+      .simd_override = params->simd_override,
       .push_layout = params->push_layout,
       .fs.mue_map =
          nir->info.stage == MESA_SHADER_FRAGMENT ? params->fs.mue_map : NULL,
@@ -2316,6 +2334,15 @@ anv_shader_compile(struct vk_device *vk_device,
                                         shader_data->source_hash);
       }
 
+      /* Checked again in anv_shader_create() when loading from a cache. */
+      shader_data->simd_override =
+         intel_simd_override_for_shader(info->stage, shader_data->source_hash);
+      if (unlikely(shader_data->simd_override != 0)) {
+         fprintf(stderr, "INTEL_SIMD_DEBUG_SRCHASH: applying INTEL_SIMD_DEBUG=%s "
+                 "to shader 0x%016" PRIx64 "\n",
+                 os_get_option("INTEL_SIMD_DEBUG"), shader_data->source_hash);
+      }
+
       for (uint32_t i = 0; i < info->set_layout_count; i++) {
          shader_data->dynamic_descriptors[i] =
             info->set_layouts[i] != NULL ?
@@ -2455,6 +2482,7 @@ anv_shader_compile(struct vk_device *vk_device,
          .collect_register_pressure = true,
          .log_data = device,
          .source_hash = shader_data->source_hash,
+         .simd_override = shader_data->simd_override,
          .archiver = shader_data->archiver,
       };
 

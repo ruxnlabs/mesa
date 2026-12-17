@@ -32,6 +32,14 @@ else
   libname_suffix = 'so'
 endif
 
+# X servers and DRI loaders open DRI drivers as <driver>_dri.so, even on
+# Darwin where loadable modules use .so instead of .dylib.
+if host_machine.system() == 'darwin'
+  dri_driver_suffix = 'so'
+else
+  dri_driver_suffix = libname_suffix
+endif
+
 cc = meson.get_compiler('c')
 cpp = meson.get_compiler('cpp')
 fs = import('fs')
@@ -93,6 +101,8 @@ pre_args = [
   '-D__STDC_FORMAT_MACROS',
   '-D__STDC_LIMIT_MACROS',
   '-DPACKAGE_VERSION="@0@"'.format(project_version),
+  # Just the numeric major.minor.patch, without suffixes like -devel or -rc1.
+  '-DPACKAGE_VERSION_NUMERIC="@0@"'.format(meson.project_version().split('-')[0]),
 ]
 # Arguments for c or cpp compiler, can be compiler options
 c_cpp_args = []
@@ -207,7 +217,7 @@ elif gallium_drivers.contains('all')
    gallium_drivers = [
      'r300', 'r600', 'radeonsi', 'crocus', 'v3d', 'vc4', 'freedreno', 'etnaviv', 'i915',
      'nouveau', 'svga', 'tegra', 'virgl', 'lima', 'panfrost', 'llvmpipe', 'softpipe', 'iris',
-     'zink', 'd3d12', 'asahi', 'rocket', 'ethosu'
+     'zink', 'd3d12', 'asahi', 'rocket', 'ethosu', 'earthqaic_experimental'
    ]
 endif
 
@@ -237,6 +247,7 @@ with_gallium_d3d12 = gallium_drivers.contains('d3d12')
 with_gallium_asahi = gallium_drivers.contains('asahi')
 with_gallium_rocket = gallium_drivers.contains('rocket')
 with_gallium_ethosu = gallium_drivers.contains('ethosu')
+with_gallium_earthqaic = gallium_drivers.contains('earthqaic_experimental')
 foreach gallium_driver : gallium_drivers
   pre_args += '-DHAVE_@0@'.format(gallium_driver.to_upper())
 endforeach
@@ -249,7 +260,8 @@ with_llvm = with_llvm \
   .enable_if(with_gallium_i915, error_message : 'i915 Gallium driver requires LLVM for vertex shaders') \
   .enable_if(with_gallium_llvmpipe, error_message : 'LLVMPipe Gallium driver requires LLVM') \
   .enable_if(with_gallium_r300 and r300_needs_draw and draw_with_llvm, error_message : 'R300 Gallium driver requires LLVM for vertex shaders on IGP parts') \
-  .enable_if(with_gallium_radeonsi and amd_with_llvm, error_message : 'RadeonSI Gallium driver configured to require LLVM')
+  .enable_if(with_gallium_radeonsi and amd_with_llvm, error_message : 'RadeonSI Gallium driver configured to require LLVM') \
+  .enable_if(with_gallium_earthqaic, error_message : 'Earthqaic Gallium driver requires LLVM')
 
 # compatibility for "swrast" as an internal-ish driver name
 with_gallium_swrast = with_gallium_softpipe or with_gallium_llvmpipe
@@ -656,10 +668,25 @@ if not have_mtls_dialect
     # The way to specify the TLSDESC dialect is architecture-specific.
     # We probe both because there is not a fallback guaranteed to work for all
     # future architectures.
+    #
+    # The TLS access has to live in a shared library: in an executable the
+    # linker relaxes it, even with -fpic, so the test would pass without libc
+    # support (e.g. glibc on RISC-V, which rejects R_RISCV_TLSDESC).
+    conftest_tlsdesc = files('build-support/conftest-tlsdesc.c')
+    conftest_tlsdesc_dir = join_paths(meson.project_build_root(), 'meson-private')
+    conftest_tlsdesc_lib = join_paths(conftest_tlsdesc_dir, 'libconftest-tlsdesc.so')
     foreach tlsdesc_arg : ['-mtls-dialect=gnu2', '-mtls-dialect=desc']
-      # -fpic to force dynamic tls, otherwise TLS relaxation defeats check
-      tlsdesc_test = cc.run('int __thread x; int main() { return x; }',
-                            args: [tlsdesc_arg, '-fpic'],
+      tlsdesc_lib = run_command(cc.cmd_array(), get_option('c_args'),
+                                get_option('c_link_args'), tlsdesc_arg,
+                                '-fpic', '-shared', '-DCONFTEST_TLSDESC_LIB',
+                                '-o', conftest_tlsdesc_lib, conftest_tlsdesc,
+                                check : false)
+      if tlsdesc_lib.returncode() != 0
+        continue
+      endif
+      tlsdesc_test = cc.run(conftest_tlsdesc,
+                            args: [conftest_tlsdesc_lib,
+                                   '-Wl,-rpath,' + conftest_tlsdesc_dir],
                             name: tlsdesc_arg)
       if tlsdesc_test.returncode() == 0 and (
             # check for lld 13 bug: https://gitlab.freedesktop.org/mesa/mesa/-/issues/5665
@@ -713,7 +740,7 @@ if with_gallium_d3d12 or with_microsoft_clc or with_microsoft_vk
   dep_dxheaders = dependency('directx-headers', required : false)
   if not dep_dxheaders.found()
     dep_dxheaders = dependency('DirectX-Headers',
-      version : '>= 1.619.1',
+      version : '>= 1.620.2',
       fallback : ['DirectX-Headers', 'dep_dxheaders'],
       required : with_gallium_d3d12 or with_microsoft_vk
     )
@@ -940,6 +967,7 @@ with_any_rust = [
   with_panfrost_rust,
   with_tools.contains('etnaviv'),
   with_virtgpu_kumquat,
+  with_gallium_earthqaic,
 ].contains(true)
 
 if with_any_rust
@@ -996,6 +1024,21 @@ if with_any_rust
 
     # Being explicit has value, allow it.
     '-Aclippy::question_mark',
+
+    # While using iter().enumerate() is prefered it shouldn't be linted.
+    '-Aclippy::needless_range_loop',
+
+    # Not important enough to warn about.
+    '-Aclippy::get_first',
+
+    # We know it's bad, no point in complaining.
+    '-Aclippy::too_many_arguments',
+
+    # This is more useful for libraries, we don't care
+    '-Aclippy::new_without_default',
+
+    # This will be a programming bug in 99.9% of all cases
+    '-Dclippy::reversed_empty_ranges',
   ]
 
   rust_2024_lint_args = [
@@ -1153,7 +1196,7 @@ if with_platform_android
   endif
   pre_args += '-DANDROID_API_LEVEL=' + get_option('platform-sdk-version').to_string()
   if get_option('android-strict')
-    pre_args += '-DANDROID_STRICT'
+    pre_args += '-DMESA_ANDROID_STRICT'
   endif
 endif
 
@@ -1403,7 +1446,7 @@ cpp_msvc_compat_args = []
 soong_compat_c_args = []
 soong_compat_cpp_args = []
 ld_args_gc_sections = []
-if cc.get_argument_syntax() == 'msvc'
+if cc.get_argument_syntax() == 'msvc' and cc.get_id() != 'clang-cl'
   _trial = [
     '/wd4018',  # signed/unsigned mismatch
     '/wd4056',  # overflow in floating-point constant arithmetic
@@ -1492,8 +1535,9 @@ else
   # own sections and GC the sections after linking.  This lets drivers
   # drop shared code unused by that specific driver (particularly
   # relevant for Vulkan drivers).
-  if cc.links('static char unused() { return 5; } int main() { return 0; }',
-              args : '-Wl,--gc-sections', name : 'gc-sections')
+  if (cc.get_argument_syntax() != 'msvc' and
+      cc.links('static char unused() { return 5; } int main() { return 0; }',
+               args : '-Wl,--gc-sections', name : 'gc-sections'))
     ld_args_gc_sections += '-Wl,--gc-sections'
     _trial_c += ['-ffunction-sections', '-fdata-sections']
     _trial_cpp += ['-ffunction-sections', '-fdata-sections']
@@ -1853,7 +1897,8 @@ endif
 
 # Check for some linker flags
 ld_args_bsymbolic = []
-if cc.links('int main() { return 0; }', args : '-Wl,-Bsymbolic', name : 'Bsymbolic')
+if host_machine.system() != 'windows' and cc.links('int main() { return 0; }',
+                                                   args : '-Wl,-Bsymbolic', name : 'Bsymbolic')
   ld_args_bsymbolic += '-Wl,-Bsymbolic'
 endif
 ld_args_nodelete = []
@@ -1868,7 +1913,7 @@ if host_machine.system() != 'windows' and cc.links('int main() { return 0; }',
   with_ld_version_script = true
 endif
 with_ld_dynamic_list = false
-if cc.links('int main() { return 0; }',
+if host_machine.system() != 'windows' and cc.links('int main() { return 0; }',
             args : '-Wl,--dynamic-list=@0@'.format(
               join_paths(meson.current_source_dir(), 'build-support/conftest.dyn')),
             name : 'dynamic-list')
@@ -2041,9 +2086,9 @@ else
   llvm_modules += ['mcjit']
 endif
 
-if (with_amd_vk or with_gallium_radeonsi) and amd_with_llvm
+if ((with_amd_vk or with_gallium_radeonsi) and amd_with_llvm) or llvm_with_orcjit
   _llvm_version = '>= 18.0.0'
-elif with_clc or llvm_with_orcjit
+elif with_clc
   _llvm_version = '>= 15.0.0'
 else
   _llvm_version = '>= 8.0.0'

@@ -536,7 +536,6 @@ panfrost_create_shader_state(struct pipe_context *pctx,
       /* We need to lower all the copy_deref's introduced by lower_io_to-
        * _temporaries before calling nir_lower_io.
        */
-      NIR_PASS(_, nir, nir_split_var_copies);
       NIR_PASS(_, nir, nir_lower_var_copies);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
@@ -751,8 +750,14 @@ panfrost_get_compute_state_info(struct pipe_context *pipe, void *cso,
    struct panfrost_compiled_shader *cs =
       util_dynarray_begin(&uncompiled->variants);
 
-   info->max_threads = pan_compute_max_thread_count(&dev->kmod.dev->props,
-                                                    cs->info.work_reg_count);
+   struct pan_kmod_dev_props *props = &dev->kmod.dev->props;
+
+   unsigned threads_per_core =
+      pan_compute_max_threads_per_core(props, cs->info.work_reg_count);
+   unsigned max_threads_per_wg = pan_max_threads_per_wg(props);
+   /* max_threads is "per-block", don't exceed the workgroup size */
+   info->max_threads = MIN2(max_threads_per_wg, threads_per_core);
+
    info->private_memory = cs->info.tls_size;
    info->simd_sizes = pan_subgroup_size(dev->arch);
    info->preferred_simd_size = info->simd_sizes;

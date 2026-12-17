@@ -14,14 +14,17 @@
 /* Common encoder utils */
 void mtl_end_encoding(void *encoder);
 void mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
-                              enum mtl_stages before_queue_stages);
+                              enum mtl_stages before_queue_stages,
+                              enum mtl_visibility_options visibility);
 void mtl_barrier_after_encoder_stages(void *encoder,
                                       enum mtl_stages after_stages,
-                                      enum mtl_stages before_queue_stages);
+                                      enum mtl_stages before_stages,
+                                      enum mtl_visibility_options visibility);
 
 void mtl_barrier_after_queue_stages(void *encoder,
                                     enum mtl_stages after_queue_stages,
-                                    enum mtl_stages before_stages);
+                                    enum mtl_stages before_stages,
+                                    enum mtl_visibility_options visibility);
 
 void mtl_update_fence(void *encoder, mtl_fence *fence,
                       enum mtl_stages after_stages);
@@ -76,6 +79,8 @@ void mtl_dispatch_threadgroups_with_indirect_buffer(
 
 void mtl_dispatch_threads_with_indirect_buffer(mtl_compute_encoder *encoder,
                                                uint64_t addr);
+
+enum mtl_stages mtl_compute_used_stages(mtl_compute_encoder *encoder);
 
 /* MTLRenderEncoder */
 mtl_render_encoder *mtl_new_render_command_encoder_with_descriptor(
@@ -132,7 +137,9 @@ void mtl_render_set_argument_table(mtl_render_encoder *encoder,
                                    enum mtl_render_stages stages);
 
 /* Kosmodrom: a compute dispatch that runs before the render encoder that is
- * open, which goes on. `root` is binding 0 of `table` for the dispatch.
+ * open, which goes on. `root` is binding 0 of `table` for the dispatch. The
+ * block it runs in waits for all that came before and makes its writes
+ * visible to all that follows.
  * False when it cannot: the caller ends the render encoder as before. */
 bool kosm_hoist_dispatch(mtl_render_encoder *encoder, mtl_argument_table *table,
                          uint64_t root, mtl_compute_pipeline_state *pipeline,

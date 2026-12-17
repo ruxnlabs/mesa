@@ -162,6 +162,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .SampleRateShading = true,
    .Shader = true,
    .ShaderClockKHR = true,
+   .ShaderEarlyAndLateFragmentTestsEXT = true,
    .ShaderEnqueueAMDX = true,
    .ShaderLayer = true,
    .ShaderNonUniformEXT = true,
@@ -5435,6 +5436,10 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
 
    case SpvExecutionModeStencilRefReplacingEXT:
       vtn_assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
+      if (b->shader->info.fs.stencil_front_layout == FRAG_STENCIL_LAYOUT_NONE)
+         b->shader->info.fs.stencil_front_layout = FRAG_STENCIL_LAYOUT_ANY;
+      if (b->shader->info.fs.stencil_back_layout == FRAG_STENCIL_LAYOUT_NONE)
+         b->shader->info.fs.stencil_back_layout = FRAG_STENCIL_LAYOUT_ANY;
       break;
 
    case SpvExecutionModeDerivativeGroupQuadsKHR:
@@ -5562,6 +5567,7 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
       break;
 
    case SpvExecutionModeEarlyAndLateFragmentTestsAMD:
+   case SpvExecutionModeEarlyAndLateFragmentTestsEXT:
       vtn_assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
       b->shader->info.fs.early_and_late_fragment_tests = true;
       break;
@@ -5602,8 +5608,8 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
       break;
 
    case SpvExecutionModeQuadDerivativesKHR:
-      vtn_assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
-      b->shader->info.fs.quad_derivatives = true;
+      if (b->shader->info.stage == MESA_SHADER_FRAGMENT)
+         b->shader->info.fs.quad_derivatives = true;
       break;
 
    case SpvExecutionModeCoalescingAMDX:

@@ -127,7 +127,7 @@ applegl_swap_buffers(Display *dpy, GLXDrawable drawable)
 
    if (gc != &dummyContext &&
        apple_glx_is_current_drawable(dpy, gc->driContext, drawable))
-      apple_glx_swap_buffers(gc->driContext);
+      apple_glx_swap_buffers(dpy, gc->driContext);
    else
       __glXSendError(dpy, GLXBadCurrentWindow, 0, X_GLXSwapBuffers, false);
 }
@@ -550,6 +550,11 @@ applegl_create_screen(int screen, struct glx_display * priv)
    __glXForceEnableExtension(psc, "GLX_SGI_swap_control");
    __glXForceEnableExtension(psc, "GLX_MESA_swap_control");
    __glXForceEnableExtension(psc, "GLX_EXT_swap_control");
+
+   /* All rendering goes through CGL in the client.  An indirect context would go to the X server, which does not know
+    * client-side drawables such as GLX pixmaps.
+    */
+   psc->force_direct_context = true;
 
    priv->driver = GLX_DRIVER_APPLEGL;
 

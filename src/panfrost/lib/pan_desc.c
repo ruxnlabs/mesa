@@ -741,6 +741,16 @@ get_yuv_rt_formats(enum pipe_format pfmt, uint32_t *writeback,
 
    switch (pfmt) {
 #if PAN_ARCH >= 9
+   case PIPE_FORMAT_R8_G8B8_420_UNORM:
+      *internal = MALI_COLOR_BUFFER_INTERNAL_FORMAT_R8G8B8A8;
+      *writeback = MALI_YUV_WRITEBACK_FORMAT_Y8_U8V8_420;
+      *yuv_swizzle = MALI_YUV_SWIZZLE_YUVA;
+      break;
+   case PIPE_FORMAT_R8_B8G8_420_UNORM:
+      *internal = MALI_COLOR_BUFFER_INTERNAL_FORMAT_R8G8B8A8;
+      *writeback = MALI_YUV_WRITEBACK_FORMAT_Y8_U8V8_420;
+      *yuv_swizzle = MALI_YUV_SWIZZLE_YVUA;
+      break;
    case PIPE_FORMAT_G8_B8R8_420_UNORM:
       *internal = MALI_COLOR_BUFFER_INTERNAL_FORMAT_R8G8B8A8;
       *writeback = MALI_YUV_WRITEBACK_FORMAT_Y8_U8V8_420;
@@ -765,7 +775,7 @@ get_yuv_rt_formats(enum pipe_format pfmt, uint32_t *writeback,
 static void
 emit_yuv_color_attachment(const struct pan_attachment_info *att, void *payload)
 {
-#if PAN_ARCH >= 10
+#if PAN_ARCH >= 9
    const struct pan_image_view *iview = att->iview;
    assert(pan_format_is_yuv(iview->format));
 
@@ -781,12 +791,13 @@ emit_yuv_color_attachment(const struct pan_attachment_info *att, void *payload)
    }
 
    pan_cast_and_pack(payload, YUV_RENDER_TARGET, cfg) {
+      cfg.yuv_enable = true;
       cfg.write_enable = true;
       cfg.writeback_block_format = MALI_BLOCK_FORMAT_LINEAR;
       get_yuv_rt_formats(iview->format, &cfg.writeback_format,
                          &cfg.internal_format, &cfg.swizzle, &cfg.yuv_swizzle);
       cfg.conversion_mode = MALI_YUV_CONVERSION_MODE_NO_CONVERSION;
-      cfg.full_range = true;
+      cfg.full_range = att->yuv_full_range;
       cfg.unsigned_cr_range = true;
       cfg.cr_siting = MALI_YUV_CR_SITING_CENTER;
       cfg.plane_0_base = base[0];
@@ -1141,6 +1152,7 @@ pan_emit_rt(const struct pan_fb_info *fb, unsigned layer_idx, unsigned idx,
       .iview = fb->rts[idx].view,
       .layer_or_z_slice = layer_idx + rt->first_layer_or_z_slice,
       .fb_tile_size_px = fb->tile_size,
+      .yuv_full_range = fb->rts[idx].yuv_full_range,
    };
 
    struct mali_render_target_packed desc;

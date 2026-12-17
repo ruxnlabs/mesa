@@ -1409,6 +1409,10 @@ fill_sparse_image_format_properties(struct radv_physical_device *pdev, VkImageTy
    if (pdev->info.gfx_level < GFX9)
       prop->flags |= VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT;
 
+   /* Indicate that mip levels whose size is unaligned are placed in the mip tail. */
+   if (!pdev->info.has_sparse_unaligned_mip_size)
+      prop->flags |= VK_SPARSE_IMAGE_FORMAT_ALIGNED_MIP_SIZE_BIT;
+
    unsigned w, h;
    unsigned d = 1;
    if (type == VK_IMAGE_TYPE_3D) {
@@ -1534,7 +1538,7 @@ radv_GetDeviceImageSparseMemoryRequirements(VkDevice device, const VkDeviceImage
                                             uint32_t *pSparseMemoryRequirementCount,
                                             VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
 {
-   UNUSED VkResult result;
+   VkResult result;
    VkImage image;
 
    /* Determining the image size/alignment require to create a surface, which isn't really possible
@@ -1542,7 +1546,10 @@ radv_GetDeviceImageSparseMemoryRequirements(VkDevice device, const VkDeviceImage
     */
    result =
       radv_image_create(device, &(struct radv_image_create_info){.vk_info = pInfo->pCreateInfo}, NULL, &image, true);
-   assert(result == VK_SUCCESS);
+   if (result != VK_SUCCESS) {
+      *pSparseMemoryRequirementCount = 0;
+      return;
+   }
 
    VkImageSparseMemoryRequirementsInfo2 info2 = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,

@@ -245,14 +245,8 @@ panfrost_query_compression_rates(struct pipe_screen *screen,
    *count = pan_afrc_query_rates(format, max, rates);
 }
 
-struct panfrost_yuv_format_lowering {
-   unsigned nres;
-   enum pipe_format res_formats[3];
-};
-
-static struct panfrost_yuv_format_lowering
-panfrost_lower_yuv_format(struct panfrost_device *dev,
-                          enum pipe_format format)
+struct panfrost_yuv_format_lowering
+panfrost_lower_yuv_format(struct panfrost_device *dev, enum pipe_format format)
 {
    assert(util_format_is_yuv(format));
 
@@ -639,7 +633,7 @@ panfrost_init_compute_caps(struct panfrost_screen *screen)
     * the GLES3.1 spec minimum is 128, so we report 128 and limit
     * the register allocation of affected compute kernels.
     */
-   unsigned max_wg_size = dev->kmod.dev->props.max_threads_per_wg;
+   unsigned max_wg_size = pan_max_threads_per_wg(&dev->kmod.dev->props);
 
    if (dev->arch < 6)
       max_wg_size = 128;

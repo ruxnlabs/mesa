@@ -668,6 +668,7 @@ enum pipe_vertex_input_alignment {
    PIPE_VERTEX_INPUT_ALIGNMENT_NONE,
    PIPE_VERTEX_INPUT_ALIGNMENT_4BYTE,
    PIPE_VERTEX_INPUT_ALIGNMENT_ELEMENT,
+   PIPE_VERTEX_INPUT_ALIGNMENT_FORMAT_MAX_4BYTE,
 };
 
 
@@ -825,7 +826,6 @@ struct pipe_shader_caps {
    unsigned max_hw_atomic_counter_buffers;
    unsigned supported_irs;
 
-   bool cont_supported;
    bool indirect_temp_addr;
    bool indirect_const_addr;
    bool subroutines; /* BGNSUB, ENDSUB, CAL, RET */
@@ -1493,6 +1493,17 @@ enum pipe_perf_counter_data_type
 #define PIPE_ASTC_DECODE_FORMAT_FLOAT16 0
 #define PIPE_ASTC_DECODE_FORMAT_UNORM8  1
 #define PIPE_ASTC_DECODE_FORMAT_RGB9E5  2
+
+/**
+ * Location of the chroma samples of a subsampled YUV format relative to the
+ * luma samples, along one axis.
+ */
+enum pipe_chroma_siting
+{
+   PIPE_CHROMA_SITING_DEFAULT,
+   PIPE_CHROMA_SITING_0,
+   PIPE_CHROMA_SITING_0_5,
+};
 
 #define PIPE_UUID_SIZE 16
 #define PIPE_LUID_SIZE 8

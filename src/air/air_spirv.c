@@ -83,7 +83,6 @@ air_spirv_to_nir(const uint32_t *words, size_t word_count,
 
    NIR_PASS(_, nir, nir_lower_variable_initializers, ~0);
 
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_per_member_structs);
 
    NIR_PASS(_, nir, nir_remove_dead_variables,
