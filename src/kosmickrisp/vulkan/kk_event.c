@@ -145,7 +145,7 @@ kk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    enum mtl_stages before_stages = 0u;
 
-   for (uint i = 0u; i < eventCount; i++) {
+   for (unsigned i = 0u; i < eventCount; i++) {
       if (!(pDependencyInfos[i].dependencyFlags &
             VK_DEPENDENCY_ASYMMETRIC_EVENT_BIT_KHR))
          continue;

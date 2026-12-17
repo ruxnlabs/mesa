@@ -32,8 +32,26 @@
 #ifndef _WIN32
 #include <unistd.h>
 #endif
+#ifdef _WIN32
+#include <process.h>
+#endif
 
-#if KK_REMOTE && defined(__linux__)
+/* Where the profile's lines go: a program with windows has no stderr on
+ * Windows, so KK_KOSM_PASS_FILE names a file to append them to. */
+static FILE *
+kk_profile_out(void)
+{
+   static FILE *out;
+   if (!out) {
+      const char *path = getenv("KK_KOSM_PASS_FILE");
+      out = path && path[0] ? fopen(path, "a") : NULL;
+      if (!out)
+         out = stderr;
+   }
+   return out;
+}
+
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
 #include "util/u_debug.h"
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_pass_buffers, "KK_KOSM_PASS_BUFFERS", false)
 
@@ -56,7 +74,7 @@ pass_buffers_finish(struct kk_queue *queue)
       return;
    for (unsigned i = 0; i < trace->used; ++i) {
       const struct kk_buffer_sample *s = &trace->samples[i];
-      fprintf(stderr,
+      fprintf(kk_profile_out(),
               "kosm-buffer-v1 pid=%d q=%u n=%u ns=%" PRIu64 " window=%" PRIu64
               " sections=%" PRIu64 " swap=%" PRIu64 " render=%" PRIu64
               " split_compute=%" PRIu64 " gs_prerast=%" PRIu64 " fast_draws=%" PRIu64 "\n",
@@ -104,7 +122,7 @@ pass_profile_emit(struct kk_queue *queue, bool end)
 #define KK_PRINT(name) " " #name "=%" PRIu64
 #define KK_VALUE(name) , c->name
 #define KK_CUT(name) , c->boundary[KK_PASS_##name]
-   fprintf(stderr,
+   fprintf(kk_profile_out(),
            "kosm-pass-v1 pid=%d q=%u seq=%" PRIu64 " ms=%" PRIu64
            " end=%d merge=%d submits=%" PRIu64 " buffers=%" PRIu64
            " reused=%" PRIu64 " chains=%" PRIu64
@@ -116,6 +134,8 @@ pass_profile_emit(struct kk_queue *queue, bool end)
 #undef KK_PRINT
 #undef KK_VALUE
 #undef KK_CUT
+   kk_split_report(kk_profile_out());
+   fflush(kk_profile_out());
    queue->profile.last_ms = now;
    queue->profile.submits = queue->profile.buffers = 0;
    queue->profile.reused = queue->profile.chains = 0;
@@ -483,7 +503,7 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
        * submissions. Kosmodrom's helper encodes a committed stream again
        * (bridge/remote/PROTOCOL.md 2): there it is committed as it is. */
       const bool rerecord = cmd_buffer->submitted && !KK_REMOTE;
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
       if (cmd_buffer->profile && kk_cmd_buffer_has_work(cmd_buffer))
          pass_profile_add(queue, cmd_buffer->profile);
 #endif
@@ -548,7 +568,7 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (batch_count > 0u)
       kk_queue_commit_batch(queue, batch, batch_count, commit_callback, dev);
 
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    if (queue->profile.id) {
       queue->profile.submits++;
       pass_profile_emit(queue, false);
@@ -636,7 +656,7 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
    mtl_command_queue_add_residency_set(queue->mtl_handle,
                                        dev->residency_set.handle);
 
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    memset(&queue->profile, 0, sizeof(queue->profile));
    if (kk_pass_profile_enabled()) {
       static uint32_t next_id;
@@ -668,7 +688,7 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
    mtx_destroy(&queue->mutex);
 
    vk_queue_finish(&queue->vk);
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    if (queue->profile.id && (queue->profile.seq || queue->profile.submits))
       pass_profile_emit(queue, true);
    pass_buffers_finish(queue);

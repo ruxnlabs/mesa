@@ -395,6 +395,24 @@ struct kosm_cmdbuf {
    /* timestamps: where each resolved one goes, uint64_t * into a
     * region's mapping; the guest writes the commit's end time there */
    struct util_dynarray stamps;
+   /* Dispatches to run before the open render encoder
+    * (kosm_hoist_dispatch): they are written after the encoder ends, and
+    * the jump that stands before its S_RENDER_BEGIN is turned to them. */
+   struct util_dynarray hoists; /* struct kosm_hoist */
+   uint32_t *hoist_jump;        /* that jump, or NULL: nothing can be hoisted */
+   struct kosm_ref hoist_back;  /* the record after it */
+   uint32_t hoist_table;        /* the stream's table at the jump, and */
+   uint64_t hoist_addr;         /* what its binding 0 was told there */
+   bool hoist_addr_sent;
+   uint32_t extra_jumps;        /* jumps that do not end a chunk */
+   bool mesh_body;              /* between S_MESH_RANGE and S_MESH_NEXT */
+};
+
+struct kosm_hoist {
+   uint32_t table, pipeline;
+   uint64_t root;               /* the table's binding 0 for this dispatch */
+   uint32_t grid[3];
+   uint16_t local[3];
 };
 
 /* A commit waiting for the helper. */

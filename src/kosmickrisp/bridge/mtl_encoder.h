@@ -136,6 +136,14 @@ void mtl_render_set_argument_table(mtl_render_encoder *encoder,
                                    mtl_argument_table *table,
                                    enum mtl_render_stages stages);
 
+/* Kosmodrom: a compute dispatch that runs before the render encoder that is
+ * open, which goes on. `root` is binding 0 of `table` for the dispatch. The
+ * block it runs in waits for all that came before and makes its writes
+ * visible to all that follows.
+ * False when it cannot: the caller ends the render encoder as before. */
+bool kosm_hoist_dispatch(mtl_render_encoder *encoder, mtl_argument_table *table,
+                         uint64_t root, mtl_compute_pipeline_state *pipeline,
+                         struct mtl_size grid, struct mtl_size local);
 void kosm_mesh_range(mtl_command_buffer *cmd, uint64_t count);
 void kosm_mesh_next(mtl_command_buffer *cmd);
 void kosm_draw_mesh(mtl_render_encoder *encoder, const uint32_t grid[3],

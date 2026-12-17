@@ -422,15 +422,15 @@ vk_dependency_info_to_mtl(const struct VkDependencyInfo *pDependencyInfo,
 {
    VkPipelineStageFlagBits2 src_stages_temp = 0u;
    VkPipelineStageFlagBits2 dst_stages_temp = 0u;
-   for (uint i = 0u; i < pDependencyInfo->memoryBarrierCount; i++) {
+   for (unsigned i = 0u; i < pDependencyInfo->memoryBarrierCount; i++) {
       src_stages_temp |= pDependencyInfo->pMemoryBarriers[i].srcStageMask;
       dst_stages_temp |= pDependencyInfo->pMemoryBarriers[i].dstStageMask;
    }
-   for (uint i = 0u; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+   for (unsigned i = 0u; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
       src_stages_temp |= pDependencyInfo->pImageMemoryBarriers[i].srcStageMask;
       dst_stages_temp |= pDependencyInfo->pImageMemoryBarriers[i].dstStageMask;
    }
-   for (uint i = 0u; i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
+   for (unsigned i = 0u; i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
       src_stages_temp |= pDependencyInfo->pBufferMemoryBarriers[i].srcStageMask;
       dst_stages_temp |= pDependencyInfo->pBufferMemoryBarriers[i].dstStageMask;
    }

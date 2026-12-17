@@ -28,8 +28,9 @@
 #include "vk_format.h"
 #include "vk_pipeline_layout.h"
 #include "vk_util.h"
+#include "util/u_atomic.h"
 
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
 #include "util/u_debug.h"
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_small_draws, "KK_KOSM_SMALL_DRAWS", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_multi_draws, "KK_KOSM_MULTI_DRAWS", false)
@@ -51,7 +52,7 @@ debug_get_option_kosm_primary_replay(void)
 bool
 kk_pass_profile_enabled(void)
 {
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    return debug_get_option_kosm_pass_profile();
 #else
    return false;
@@ -61,7 +62,7 @@ kk_pass_profile_enabled(void)
 bool
 kk_pass_merge_enabled(void)
 {
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    return debug_get_option_kosm_merge_passes();
 #else
    return false;
@@ -121,7 +122,7 @@ end_recording(struct kk_cmd_buffer *cmd)
    /* Add a barrier for all dependency chain stages for which we haven't seen
     * actual work because we can only track within the command buffer. */
    enum mtl_stages chained_stages_after = 0u;
-   for (uint i = 0u; i < ARRAY_SIZE(cmd->barrier.chained_stages); i++) {
+   for (unsigned i = 0u; i < ARRAY_SIZE(cmd->barrier.chained_stages); i++) {
       if (!cmd->barrier.chained_stages[i])
          continue;
 
@@ -148,7 +149,7 @@ end_recording(struct kk_cmd_buffer *cmd)
 
    cs_end(cmd);
    mtl_end_command_buffer(cmd->metal.cmd_buf);
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    if (cmd->merge.starts && debug_get_option_kosm_merge_stats())
       fprintf(stderr, "kosm-merge starts=%u joined=%u\n",
               cmd->merge.starts, cmd->merge.joins);
@@ -318,7 +319,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    }
 
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    cmd->merge.enabled = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
                         kk_pass_merge_enabled();
    if (cmd->profile)
@@ -400,7 +401,7 @@ kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
       u_foreach_bit(i, (uint32_t)cmd->barrier.pending.before) {
          /* We won't need consumer barriers for these stages in the future. */
          enum mtl_stages stage = (enum mtl_stages)(1u << i);
-         uint index = mtl_stage_to_index(stage);
+         unsigned index = mtl_stage_to_index(stage);
          cmd->barrier.needs_consumer_barrier[index] &=
             ~cmd->barrier.pending.after;
       }
@@ -518,9 +519,41 @@ cs_suspend_render(struct kk_cmd_buffer *cmd)
    }
 }
 
-mtl_compute_encoder *
-cs_get_compute(struct kk_cmd_buffer *cmd)
+static struct {
+   const char *who;
+   int kernel;
+   uint32_t cuts;
+} kk_splits[48];
+
+void
+kk_split_report(FILE *out)
 {
+   fprintf(out, "kosm-split-v1");
+   for (unsigned i = 0; i < ARRAY_SIZE(kk_splits) && kk_splits[i].who; i++) {
+      uint32_t n = p_atomic_xchg(&kk_splits[i].cuts, 0);
+      if (n)
+         fprintf(out, " %s/%d=%u", kk_splits[i].who, kk_splits[i].kernel, n);
+   }
+   fprintf(out, "\n");
+}
+
+mtl_compute_encoder *
+cs_get_compute_from(struct kk_cmd_buffer *cmd, const char *who, int kernel)
+{
+   if (cmd->profile && cmd->metal.render) {
+      for (unsigned i = 0; i < ARRAY_SIZE(kk_splits); i++) {
+         /* A diagnostic: two callers that claim a free row at the same
+          * moment may count into one row. */
+         if (!kk_splits[i].who) {
+            kk_splits[i].kernel = kernel;
+            kk_splits[i].who = who;
+         }
+         if (kk_splits[i].who == who && kk_splits[i].kernel == kernel) {
+            p_atomic_inc(&kk_splits[i].cuts);
+            break;
+         }
+      }
+   }
    cs_suspend_render(cmd);
    if (cmd->metal.compute == NULL) {
       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
@@ -529,7 +562,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
       kk_encoder_update_debug(cmd, cmd->metal.compute);
 
-      for (uint i = 0u; i < ARRAY_SIZE(cmd->barrier.needs_consumer_barrier);
+      for (unsigned i = 0u; i < ARRAY_SIZE(cmd->barrier.needs_consumer_barrier);
            i++) {
          cmd->barrier.needs_consumer_barrier[i] = MTL_STAGE_ALL;
       }
@@ -598,7 +631,7 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
          /* Look for stage->stage combinations for which we haven't emitted a
           * consumer barrier in this encoder. */
          enum mtl_stages stage = (enum mtl_stages)(1u << i);
-         uint index = mtl_stage_to_index(stage);
+         unsigned index = mtl_stage_to_index(stage);
          consumer_after_stages |=
             after_stages & cmd->barrier.needs_consumer_barrier[index];
          cmd->barrier.needs_consumer_barrier[index] &= ~after_stages;
@@ -659,14 +692,14 @@ kk_cmd_add_chained_barrier_stages(struct kk_cmd_buffer *cmd,
    enum mtl_stages chained_stages = 0u;
    u_foreach_bit(i, (uint32_t)after_stages) {
       enum mtl_stages stage = (enum mtl_stages)(1u << i);
-      uint index = mtl_stage_to_index(stage);
+      unsigned index = mtl_stage_to_index(stage);
       chained_stages |= cmd->barrier.chained_stages[index];
    }
 
    /* Add all chained stages to each of the stage we delay */
    u_foreach_bit(i, (uint32_t)before_stages) {
       enum mtl_stages stage = (enum mtl_stages)(1u << i);
-      uint index = mtl_stage_to_index(stage);
+      unsigned index = mtl_stage_to_index(stage);
       cmd->barrier.chained_stages[index] |=
          (after_stages | chained_stages) & ~stage;
    }
@@ -1269,9 +1302,46 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
       return;
    }
 
-   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+#if KK_REMOTE
+   /* The predicate of an indirect-count draw reads the application's
+    * indirect and count buffers, which nothing in the pass before the draw
+    * can have written but a shader of the pass itself. Kosmodrom can run it
+    * before the render encoder, which then is not ended for it. Only this
+    * kernel: conditional rendering's two were not tried. With
+    * KK_KOSM_MERGE_PASSES a joined pass shares its encoder with the pass
+    * before it, and the predicate then runs before that one too. The
+    * profile counts a hoisted predicate as joined. The block it runs in
+    * carries its own barriers, toward what came before and toward the pass,
+    * so the callers add none when the render encoder is still open. */
+   struct kk_ptr hoisted = {0};
+   if (cmd->metal.render && grid.mode == KK_GRID_DIRECT &&
+       idx == LIBKK_PREDICATE_INDIRECT_GT_DRAW_ID) {
+      hoisted = kk_pool_upload(cmd, data, data_size, 8u);
+      if (unlikely(!hoisted.gpu))
+         return;
+      struct mtl_size local = {
+         .x = prog->info.workgroup_size[0],
+         .y = prog->info.workgroup_size[1],
+         .z = prog->info.workgroup_size[2],
+      };
+      if (kosm_hoist_dispatch(cmd->metal.render, cmd->argument_table,
+                              hoisted.gpu, pipeline, grid.size, local)) {
+         if (cmd->profile)
+            cmd->profile->counts.joined++;
+         return;
+      }
+   }
+#endif
 
+   mtl_compute_encoder *encoder = cs_get_compute_from(cmd, "libkk", (int)idx);
+
+#if KK_REMOTE
+   /* Uploaded above for a hoist that was not taken. */
+   struct kk_ptr data_gpu =
+      hoisted.gpu ? hoisted : kk_pool_upload(cmd, data, data_size, 8u);
+#else
    struct kk_ptr data_gpu = kk_pool_upload(cmd, data, data_size, 8u);
+#endif
    if (unlikely(!data_gpu.gpu))
       return;
 

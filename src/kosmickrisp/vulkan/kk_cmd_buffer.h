@@ -451,7 +451,12 @@ void cs_start_render(struct kk_cmd_buffer *cmd);
 void cs_begin_render_pass(struct kk_cmd_buffer *cmd,
                           const struct vk_image *candidate);
 mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
-mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+/* Names who asked for the compute encoder, for the pass profile's count of
+ * who cut a render pass. */
+mtl_compute_encoder *cs_get_compute_from(struct kk_cmd_buffer *cmd,
+                                         const char *who, int kernel);
+#define cs_get_compute(cmd) cs_get_compute_from(cmd, __func__, -1)
+void kk_split_report(FILE *out);
 void cs_suspend_render(struct kk_cmd_buffer *cmd);
 void kk_set_view_mask(mtl_render_encoder *encoder, uint32_t view_mask);
 void cs_end(struct kk_cmd_buffer *cmd);
@@ -480,11 +485,11 @@ void kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
 /**
  * Turns a single MTLStage into an index.
  */
-static inline uint
+static inline unsigned
 mtl_stage_to_index(enum mtl_stages stage)
 {
    assert(__builtin_popcount(stage) == 1u);
-   uint index = ffs(stage) - 1u;
+   unsigned index = ffs(stage) - 1u;
    /* The MTLStage bit mask has a large gap. MTL_STAGE_RESOURCE_STATE is bit 27
     * and there are no entries for bits 5-26. So subtract those 21 bits. */
    if (index >= 26u)
@@ -502,7 +507,7 @@ kk_cmd_barrier_chain_clear_stage(struct kk_cmd_buffer *cmd,
 {
    /* We have seen work for the given stage.
     * Clear the mask of stages which we'd have to wait for otherwise. */
-   uint index = mtl_stage_to_index(stage);
+   unsigned index = mtl_stage_to_index(stage);
    cmd->barrier.chained_stages[index] = 0u;
 }
 

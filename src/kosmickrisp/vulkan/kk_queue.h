@@ -32,7 +32,7 @@ struct kk_queue {
    uint32_t commits_in_flight;
    mtx_t mutex;
    cnd_t cond;
-#if KK_REMOTE && defined(__linux__)
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    struct {
       uint32_t id;
       uint64_t seq, last_ms;

@@ -481,6 +481,12 @@ stream's dialect, 0 today) and ends with
 written once and read once by the helper in place: no copy, no intermediate buffer. A stream has at
 most `KOSM_MAX_STREAM_CHUNKS` (1,024) chunks; the helper refuses the context at the jump past it, so a
 jump cycle cannot keep an encode thread busy.
+`S_JUMP` may also name a record in the middle of a chunk, the jump's own chunk included, and the
+guest may point a jump it has written somewhere else until the stream is committed. The guest uses
+this to run a draw's count predicate before the render encoder it was asked in: a jump stands
+before `S_RENDER_BEGIN`, the dispatches are written after the encoder's end with a jump back, and
+the first jump is turned to them. The helper counts every jump it takes against the same limit, a
+mesh range's body once per replay, so the guest puts none inside a body and stops at half the limit.
 `COMMIT` names each command buffer by the place of its first chunk. A stream may be committed again
 unchanged (Vulkan's resubmission of a command buffer): the helper encodes it again; the guest does
 not re-record. The guest reuses a chunk once `consumed` (context header) has passed the `COMMIT`

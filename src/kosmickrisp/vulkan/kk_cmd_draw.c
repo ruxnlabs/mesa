@@ -2145,10 +2145,13 @@ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
       /* Make the indirect commands visible for future compute work.
        * There will be a future barrier that makes it visible for the vertex
-       * stage. */
-      mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
-                                       MTL_STAGE_DISPATCH,
-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+       * stage. A predicate Kosmodrom ran before the pass (kk_dispatch_precomp)
+       * opened no compute encoder. */
+      if (cmd->metal.compute)
+         mtl_barrier_after_encoder_stages(cmd->metal.compute,
+                                          MTL_STAGE_DISPATCH,
+                                          MTL_STAGE_DISPATCH,
+                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
    }
 
    data->indirect_command.addr = patched.gpu;
@@ -3250,6 +3253,11 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    bool draw_was_predicated = data->predicate_count > 0;
    if (data->predicate_count > 0 && !kk_predicate_draws(cmd, data))
       return;
+   /* Any predicate that ran here ended the render encoder. One still open
+    * means Kosmodrom ran them all before the pass, in a block that makes
+    * their output visible to it: no barrier and no cut for them below. */
+   if (draw_was_predicated && cmd->metal.render)
+      draw_was_predicated = false;
 
    kk_count_draw(cmd, data, 0);
 
