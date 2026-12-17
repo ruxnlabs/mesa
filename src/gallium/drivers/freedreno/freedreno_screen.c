@@ -265,8 +265,6 @@ fd_init_shader_caps(struct fd_screen *screen)
 
       caps->max_const_buffers = is_ir3(screen) ? 16 : 1;
 
-      caps->cont_supported = true;
-
       /* a2xx compiler doesn't handle indirect: */
       caps->indirect_temp_addr =
       caps->indirect_const_addr = is_ir3(screen);
@@ -398,7 +396,7 @@ fd_init_compute_caps(struct fd_screen *screen)
    if (screen->info->props.supports_double_threadsize)
       caps->subgroup_sizes |= 2 * screen->info->threadsize_base;
 
-   caps->max_subgroups = screen->info->max_waves;
+   caps->max_subgroups = screen->info->max_wg_waves;
 
    caps->max_variable_threads_per_block = compiler->max_variable_workgroup_size;
 }
@@ -888,8 +886,16 @@ fd_screen_query_dmabuf_modifiers(struct pipe_screen *pscreen,
          if (modifiers)
             modifiers[num] = all_modifiers[i];
 
-         if (external_only)
-            external_only[num] = !is_rendering_supported(pscreen, format);
+         /* YUV formats must be sampled through samplerExternalOES: the
+          * state tracker only lowers the YUV to RGB conversion (and adds the
+          * per-plane views) for external samplers, so a plain sampler2D on a
+          * YUV image returns raw plane values.  Being renderable (for
+          * GL_EXT_YUV_target) says nothing about sampling it as RGB.
+          */
+         if (external_only) {
+            external_only[num] = util_format_is_yuv(format) ||
+                                 !is_rendering_supported(pscreen, format);
+         }
       }
 
       num++;
@@ -1017,6 +1023,7 @@ fd_screen_create(int fd,
       DBG("could not get GMEM size");
       goto fail;
    }
+   uint32_t kernel_gmem_size = val;
    screen->gmemsize_bytes = debug_get_num_option("FD_MESA_GMEM", val);
 
    if (fd_device_version(dev) >= FD_VERSION_GMEM_BASE) {
@@ -1037,6 +1044,7 @@ fd_screen_create(int fd,
       screen->has_timestamp = true;
 
    screen->dev_id = fd_pipe_dev_id(screen->pipe);
+   fd_dev_check_gmem_size(screen->dev_id, kernel_gmem_size);
 
    if (fd_pipe_get_param(screen->pipe, FD_GPU_ID, &val)) {
       DBG("could not get gpu-id");
@@ -1206,6 +1214,9 @@ fd_screen_create(int fd,
    pscreen->fence_reference = _fd_fence_ref;
    pscreen->fence_finish = fd_pipe_fence_finish;
    pscreen->fence_get_fd = fd_pipe_fence_get_fd;
+
+   if (screen->has_syncobj)
+      pscreen->semaphore_create = fd_pipe_semaphore_create;
 
    pscreen->query_dmabuf_modifiers = fd_screen_query_dmabuf_modifiers;
    pscreen->is_dmabuf_modifier_supported =

@@ -50,6 +50,9 @@ struct radv_image {
    unsigned queue_family_mask;
    bool exclusive;
    bool dcc_sign_reinterpret;
+
+   bool support_image_fast_clear;
+   bool support_attachment_fast_clear;
    bool support_comp_to_single;
 
    struct radv_image_binding bindings[3];
@@ -407,9 +410,7 @@ bool radv_image_use_dcc_predication(const struct radv_device *device, const stru
 void radv_compose_swizzle(const struct util_format_description *desc, const VkComponentMapping *mapping,
                           enum pipe_swizzle swizzle[4]);
 
-void radv_image_bo_set_metadata(struct radv_device *device, struct radv_image *image, struct radeon_winsys_bo *bo);
-
-bool radv_image_can_fast_clear(const struct radv_device *device, const struct radv_image *image);
+bool radv_image_bo_set_metadata(struct radv_device *device, struct radv_image *image, struct radeon_winsys_bo *bo);
 
 struct ac_surf_info radv_get_ac_surf_info(struct radv_device *device, const struct radv_image *image);
 
@@ -463,7 +464,7 @@ enum radv_fmask_compression radv_layout_fmask_compression(const struct radv_devi
 
 unsigned radv_image_queue_family_mask(const struct radv_image *image, enum radv_queue_family qf);
 
-bool radv_image_is_renderable(const struct radv_physical_device *pdev, const struct radv_image *image);
+bool radv_image_is_renderable(const struct radv_image *image);
 
 bool radv_image_is_l2_coherent(const struct radv_device *device, const struct radv_image *image,
                                const VkImageSubresourceRange *range);

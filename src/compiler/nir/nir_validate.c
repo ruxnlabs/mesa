@@ -673,6 +673,14 @@ validate_intrinsic_instr(nir_intrinsic_instr *instr, validate_state *state)
       validate_assert(state, glsl_get_bare_type(dst->type) ==
                                 glsl_get_bare_type(src->type));
       validate_assert(state, !nir_deref_mode_may_be(dst, nir_var_read_only_modes));
+
+      /* Copies get split in nir_builder when the deref is added so we should
+       * never see anything other than a vector or scalar type.  There may,
+       * however, be array wildcard derefs.
+       */
+      validate_assert(state, glsl_type_is_vector_or_scalar(dst->type));
+      validate_assert(state, glsl_type_is_vector_or_scalar(src->type));
+
       /* FIXME: now that we track if the var copies were lowered, it would be
        * good to validate here that no new copy derefs were added. Right now
        * we can't as there are some specific cases where copies are added even
@@ -740,6 +748,7 @@ validate_intrinsic_instr(nir_intrinsic_instr *instr, validate_state *state)
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_store_shared:
    case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
    case nir_intrinsic_store_scratch:
       /* These memory store operations must also have alignments */
       validate_assert(state,
@@ -1170,7 +1179,8 @@ validate_tex_instr(nir_tex_instr *instr, validate_state *state)
          validate_assert(state, instr->op != nir_texop_tex &&
                                    instr->op != nir_texop_txb &&
                                    instr->op != nir_texop_txd &&
-                                   instr->op != nir_texop_lod);
+                                   instr->op != nir_texop_lod &&
+                                   instr->op != nir_texop_fragment_mask_fetch_amd);
          break;
 
       case nir_tex_src_ddx:
@@ -1227,12 +1237,15 @@ validate_tex_instr(nir_tex_instr *instr, validate_state *state)
          validate_assert(state, instr->op == nir_texop_box_filter_qcom);
          break;
 
+      case nir_tex_src_ms_index:
+         validate_assert(state, instr->op != nir_texop_fragment_mask_fetch_amd);
+         break;
+
       case nir_tex_src_coord:
       case nir_tex_src_ref_coord:
       case nir_tex_src_projector:
       case nir_tex_src_offset:
       case nir_tex_src_min_lod:
-      case nir_tex_src_ms_index:
       case nir_tex_src_texture_offset:
       case nir_tex_src_sampler_offset:
       case nir_tex_src_plane:
@@ -1718,6 +1731,21 @@ validate_block(nir_block *block, validate_state *state)
          }
       }
    }
+
+   nir_block *expected_cf_tree_next, *expected_cf_tree_prev;
+   if (state->impl->structured) {
+      expected_cf_tree_next = nir_block_cf_tree_next_for_validation(block);
+      expected_cf_tree_prev = nir_block_cf_tree_prev_for_validation(block);
+   } else {
+      expected_cf_tree_next = (nir_block*) nir_cf_node_next(&block->cf_node);
+      expected_cf_tree_prev = (nir_block*) nir_cf_node_prev(&block->cf_node);
+   }
+   nir_block *actual_cf_tree_next
+      = exec_node_data_next(nir_block, block, cf_tree_order);
+   nir_block *actual_cf_tree_prev
+      = exec_node_data_prev(nir_block, block, cf_tree_order);
+   validate_assert(state, actual_cf_tree_next == expected_cf_tree_next);
+   validate_assert(state, actual_cf_tree_prev == expected_cf_tree_prev);
 }
 
 static void
@@ -2392,6 +2420,8 @@ validate_function_impl(nir_function_impl *impl, validate_state *state)
 
    state->impl = impl;
    state->parent_node = &impl->cf_node;
+
+   exec_list_validate(&impl->cf_tree_order);
 
    exec_list_validate(&impl->locals);
    nir_foreach_function_temp_variable(var, impl) {

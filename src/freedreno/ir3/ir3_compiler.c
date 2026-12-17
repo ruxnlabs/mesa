@@ -126,6 +126,7 @@ static const nir_shader_compiler_options ir3_base_options = {
    .lower_fmod = true,
    .lower_fdiv = true,
    .lower_isign = true,
+   .lower_find_lsb = true,
    .lower_ifind_msb = true,
    .lower_ufind_msb = true,
    .lower_mul_high = true,
@@ -157,9 +158,18 @@ static const nir_shader_compiler_options ir3_base_options = {
    .lower_pack_64_4x16 = true,
    .lower_to_scalar = true,
    .has_find_msb_rev = true,
+   .has_imad8 = true,
+   .has_imad16 = true,
    .has_imul24 = true,
    .has_umul24 = true,
-   .has_umul_16x16 = true,
+   .has_umad24 = true,
+
+    /* umul24 can be fused to umad24, there is no known umad version
+     * that does 16bit * 16bit + 32bit.
+     */
+   .has_umul_16x16 = false,
+
+   .has_umul_32x16 = true,
    .has_icsel_eqz32 = true,
    .has_icsel_eqz16 = true,
    .has_fsub = true,
@@ -356,10 +366,8 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
          compiler->info->wave_granularity + compiler->info->cs_shared_mem_size;
    }
 
-   /* This is just a guess for a4xx. */
+   /* MEMSIZEPERITEM units; matches the a3xx/a4xx blobs' frame sizes. */
    compiler->pvtmem_per_fiber_align = compiler->gen >= 4 ? 512 : 128;
-   /* TODO: implement private memory on earlier gen's */
-   compiler->has_pvtmem = compiler->gen >= 5;
 
    compiler->has_isam_ssbo = compiler->gen >= 6;
 
@@ -433,7 +441,7 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
          compiler->nir_options.max_workgroup_count[1] =
          compiler->nir_options.max_workgroup_count[2] = 65535;
       compiler->nir_options.max_workgroup_invocations =
-         dev_info->threadsize_base * dev_info->max_waves;
+         dev_info->threadsize_base * dev_info->max_wg_waves;
       if ((compiler->gen >= 6) && dev_info->props.supports_double_threadsize)
          compiler->nir_options.max_workgroup_invocations *= 2;
 

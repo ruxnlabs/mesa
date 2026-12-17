@@ -394,6 +394,7 @@ struct ac_fmask_state {
    uint32_t num_samples : 5;
    uint32_t num_storage_samples : 4;
    uint32_t tc_compat_cmask : 1;
+   uint32_t fmask_as_integer : 1;
 };
 
 void
@@ -544,6 +545,11 @@ struct ac_ds_surface {
    uint32_t db_stencil_info;
 
    union {
+      struct {
+         uint64_t db_htile_data_base;
+         uint32_t db_htile_surface;
+      } gfx13;
+
       struct {
          uint64_t hiz_base;
          uint32_t hiz_info;

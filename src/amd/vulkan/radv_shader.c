@@ -18,6 +18,7 @@
 #include "spirv/nir_spirv.h"
 #include "tools/radv_debug_hang.h"
 #include "tools/radv_debug_nir.h"
+#include "tools/radv_sqtt.h"
 #include "util/memstream.h"
 #include "util/mesa-blake3.h"
 #include "util/streaming-load-memcpy.h"
@@ -272,7 +273,6 @@ radv_optimize_nir_algebraic_early(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
       NIR_PASS(_, nir, nir_opt_undef);
       NIR_PASS(_, nir, nir_opt_phi_to_bool);
-      NIR_PASS(_, nir, nir_opt_generate_bfi);
       NIR_PASS(progress, nir, nir_opt_remove_phis);
       NIR_PASS(progress, nir, nir_opt_dead_cf);
       NIR_PASS(progress, nir, nir_opt_algebraic);
@@ -476,6 +476,45 @@ ycbcr_conversion_lookup(const void *data, uint32_t set, uint32_t binding, uint32
    }
 }
 
+void
+radv_shader_stage_key_init(const struct radv_compiler_info *compiler_info, uint32_t required_subgroup_size,
+                           struct radv_shader_stage_key *key)
+{
+   memset(key, 0, sizeof(*key));
+
+   key->keep_shader_arg_info = compiler_info->debug.keep_shader_info;
+   key->keep_statistic_info = compiler_info->debug.capture_shader_stats;
+   key->keep_executable_info = compiler_info->debug.capture_shaders;
+
+   switch (required_subgroup_size) {
+   case 0:
+      break;
+   case 32:
+      key->subgroup_required_size = RADV_REQUIRED_WAVE32;
+      break;
+   case 64:
+      key->subgroup_required_size = RADV_REQUIRED_WAVE64;
+      break;
+   default:
+      UNREACHABLE("Unsupported required subgroup size.");
+   }
+}
+
+void
+radv_shader_stage_init(VkShaderStageFlagBits stage, const char *entrypoint, const VkSpecializationInfo *spec_info,
+                       const void *pNext, const struct radv_shader_stage_key *key, struct radv_shader_stage *out_stage)
+{
+   memset(out_stage, 0, sizeof(*out_stage));
+
+   out_stage->stage = vk_to_mesa_shader_stage(stage);
+   out_stage->next_stage = MESA_SHADER_NONE;
+   out_stage->entrypoint = entrypoint;
+   out_stage->spec_info = spec_info;
+   out_stage->feedback.flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+   out_stage->key = *key;
+   out_stage->layout.mapping = vk_find_struct_const(pNext, SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
+}
+
 nir_shader *
 radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stage,
                          const struct radv_spirv_to_nir_options *options, bool is_internal)
@@ -638,7 +677,6 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
       /* Split member structs.  We do this before lower_io_to_temporaries so that
        * it doesn't lower system values to temporaries by accident.
        */
-      NIR_PASS(_, nir, nir_split_var_copies);
       NIR_PASS(_, nir, nir_split_per_member_structs);
 
       if (nir->info.stage == MESA_SHADER_FRAGMENT)
@@ -720,12 +758,14 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
+   bool lowered_shared_vars = false;
    if (nir->info.ray_queries > 0) {
       /* Lower shared variables early to prevent the over allocation of shared memory in
        * radv_nir_lower_ray_queries.  */
       if (nir->info.stage == MESA_SHADER_COMPUTE) {
          NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared, shared_var_info);
          NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
+         lowered_shared_vars = true;
       }
 
       NIR_PASS(_, nir, nir_opt_ray_queries);
@@ -765,8 +805,6 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
               nir->info.stage == MESA_SHADER_FRAGMENT) {
       NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir), nir_var_shader_out);
    }
-
-   NIR_PASS(_, nir, nir_split_var_copies);
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
@@ -813,10 +851,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
 
       NIR_PASS(_, nir, nir_opt_scalar_array_vars_to_vec, nir_var_function_temp | nir_var_mem_shared);
 
-      bool memcpy_progress = false;
-      NIR_PASS(memcpy_progress, nir, nir_opt_memcpy);
-      if (memcpy_progress)
-         NIR_PASS(_, nir, nir_split_var_copies);
+      NIR_PASS(_, nir, nir_opt_memcpy);
       NIR_PASS(_, nir, nir_opt_deref);
    }
 
@@ -856,7 +891,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
    /* Lower deref operations for compute shared memory. */
    if (nir->info.stage == MESA_SHADER_COMPUTE || nir->info.stage == MESA_SHADER_TASK ||
        nir->info.stage == MESA_SHADER_MESH) {
-      nir_variable_mode var_modes = nir_var_mem_shared;
+      nir_variable_mode var_modes = lowered_shared_vars ? 0 : nir_var_mem_shared;
 
       if (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH)
          var_modes |= nir_var_mem_task_payload;
@@ -1633,7 +1668,10 @@ radv_precompute_registers_pgm(const struct radv_device *device, struct radv_shad
       regs->pgm_lo = R_00B830_COMPUTE_PGM_LO;
       regs->pgm_rsrc1 = R_00B848_COMPUTE_PGM_RSRC1;
       regs->pgm_rsrc2 = R_00B84C_COMPUTE_PGM_RSRC2;
-      regs->pgm_rsrc3 = R_00B8A0_COMPUTE_PGM_RSRC3;
+      if (gfx_level >= GFX13)
+         regs->pgm_rsrc3 = R_00B88C_COMPUTE_PGM_RSRC3;
+      else
+         regs->pgm_rsrc3 = R_00B8A0_COMPUTE_PGM_RSRC3;
       break;
    default:
       UNREACHABLE("invalid hw stage");
@@ -1767,12 +1805,18 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
    config->num_sgprs = num_sgprs;
    config->num_shared_vgprs = num_shared_vgprs;
 
-   config->rsrc2 = S_00B12C_USER_SGPR(args->num_user_sgprs) | S_00B12C_SCRATCH_EN(scratch_enabled) |
-                   S_00B12C_TRAP_PRESENT(trap_present);
+   const bool is_compute_stage =
+      stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_TASK || mesa_shader_stage_is_rt(stage);
+   config->rsrc2 = S_00B12C_SCRATCH_EN(scratch_enabled) | S_00B12C_TRAP_PRESENT(trap_present);
+   if (gfx_level >= GFX13 && is_compute_stage)
+      config->rsrc2 |= S_00B84C_USER_SGPR_GFX13(args->num_user_sgprs);
+   else
+      config->rsrc2 |= S_00B12C_USER_SGPR(args->num_user_sgprs);
 
    if (trap_enabled) {
       /* Configure the shader exceptions like memory violation, etc. */
-      if (compiler_info->debug.trap_excp_flags & RADV_TRAP_EXCP_MEM_VIOL) {
+      /* On GFX13, the bit changed the meaning to "sNaN or qNaN is consumed". */
+      if (gfx_level < GFX13 && compiler_info->debug.trap_excp_flags & RADV_TRAP_EXCP_MEM_VIOL) {
          excp_en |= 1 << 8;     /* for the graphics stages */
          excp_en_msb |= 1 << 1; /* for the compute stage */
       }
@@ -1797,11 +1841,17 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
                        S_00B12C_SO_EN(!!info->so.enabled_stream_buffers_mask);
    }
 
-   config->rsrc1 = S_00B848_VGPRS((num_vgprs - 1) / (info->wave_size == 32 ? 8 : 4)) | S_00B848_DX10_CLAMP(dx10_clamp) |
-                   S_00B848_FLOAT_MODE(config->float_mode);
+   if (gfx_level >= GFX13)
+      config->rsrc1 = S_00B848_VGPRS_GFX13((num_vgprs - 1) / (info->wave_size == 32 ? 8 : 4)) |
+                      S_00B848_DX10_CLAMP(dx10_clamp) | S_00B848_FLOAT_MODE(config->float_mode);
+   else
+      config->rsrc1 = S_00B848_VGPRS_GFX6((num_vgprs - 1) / (info->wave_size == 32 ? 8 : 4)) |
+                      S_00B848_DX10_CLAMP(dx10_clamp) | S_00B848_FLOAT_MODE(config->float_mode);
 
    if (gfx_level >= GFX10) {
-      config->rsrc2 |= S_00B22C_USER_SGPR_MSB_GFX10(args->num_user_sgprs >> 5);
+      /* Compute doesn't have this field. */
+      if (!is_compute_stage)
+         config->rsrc2 |= S_00B22C_USER_SGPR_MSB_GFX10(args->num_user_sgprs >> 5);
    } else {
       config->rsrc1 |= S_00B228_SGPRS((num_sgprs - 1) / 8);
       config->rsrc2 |= S_00B22C_USER_SGPR_MSB_GFX9(args->num_user_sgprs >> 5);
@@ -1825,7 +1875,8 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
       }
    }
 
-   assert(config->lds_size <= compiler_info->ac->lds_size_per_workgroup);
+   bool wgp_mode = radv_should_use_wgp_mode(gfx_level, stage, info);
+   assert(config->lds_size <= ac_get_max_lds_size_per_wg(gfx_level, stage, wgp_mode));
    unsigned lds_alloc = ac_shader_encode_lds_size(config->lds_size, gfx_level, stage);
 
    switch (stage) {
@@ -1847,7 +1898,8 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
             config->rsrc1 |= S_00B128_MEM_ORDERED(config->mem_ordered);
          config->rsrc2 |= S_00B12C_OC_LDS_EN(1) | S_00B12C_EXCP_EN(excp_en);
       }
-      config->rsrc2 |= S_00B22C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
+      if (gfx_level < GFX13)
+         config->rsrc2 |= S_00B22C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
       break;
    case MESA_SHADER_TESS_CTRL:
       if (gfx_level >= GFX9) {
@@ -1872,7 +1924,8 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
       if (gfx_level >= GFX10 && gfx_level <= GFX11_7)
          config->rsrc1 |= S_00B428_MEM_ORDERED(config->mem_ordered);
       config->rsrc1 |= S_00B428_WGP_MODE(config->wgp_mode);
-      config->rsrc2 |= S_00B42C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
+      if (gfx_level < GFX13)
+         config->rsrc2 |= S_00B42C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
       break;
    case MESA_SHADER_VERTEX:
       if (info->is_ngg) {
@@ -1909,24 +1962,31 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
          if (gfx_level >= GFX10 && gfx_level <= GFX11_7)
             config->rsrc1 |= S_00B128_MEM_ORDERED(config->mem_ordered);
       }
-      config->rsrc2 |= S_00B12C_SHARED_VGPR_CNT(num_shared_vgpr_blocks) | S_00B12C_EXCP_EN(excp_en);
+      config->rsrc2 |= S_00B12C_EXCP_EN(excp_en);
+      if (gfx_level < GFX13)
+         config->rsrc2 |= S_00B12C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
       break;
    case MESA_SHADER_MESH:
       if (gfx_level >= GFX10 && gfx_level <= GFX11_7)
          config->rsrc1 |= S_00B228_MEM_ORDERED(config->mem_ordered);
-      config->rsrc2 |= S_00B12C_SHARED_VGPR_CNT(num_shared_vgpr_blocks) | S_00B12C_EXCP_EN(excp_en);
+      config->rsrc2 |= S_00B12C_EXCP_EN(excp_en);
+      if (gfx_level < GFX13)
+         config->rsrc2 |= S_00B12C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
       break;
    case MESA_SHADER_FRAGMENT:
       if (gfx_level >= GFX10 && gfx_level <= GFX11_7)
          config->rsrc1 |= S_00B028_MEM_ORDERED(config->mem_ordered);
       config->rsrc1 |= S_00B028_LOAD_PROVOKING_VTX(info->ps.load_provoking_vtx);
-      config->rsrc2 |= S_00B02C_SHARED_VGPR_CNT(num_shared_vgpr_blocks) | S_00B02C_EXCP_EN(excp_en) |
-                       S_00B02C_LOAD_COLLISION_WAVEID(info->ps.pops && gfx_level < GFX11);
+      config->rsrc2 |= S_00B02C_EXCP_EN(excp_en) | S_00B02C_LOAD_COLLISION_WAVEID(info->ps.pops && gfx_level < GFX11);
+      if (gfx_level < GFX13)
+         config->rsrc2 |= S_00B02C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
       break;
    case MESA_SHADER_GEOMETRY:
       if (gfx_level >= GFX10 && gfx_level <= GFX11_7)
          config->rsrc1 |= S_00B228_MEM_ORDERED(config->mem_ordered);
-      config->rsrc2 |= S_00B22C_SHARED_VGPR_CNT(num_shared_vgpr_blocks) | S_00B22C_EXCP_EN(excp_en);
+      config->rsrc2 |= S_00B22C_EXCP_EN(excp_en);
+      if (gfx_level < GFX13)
+         config->rsrc2 |= S_00B22C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
       break;
    case MESA_SHADER_RAYGEN:
    case MESA_SHADER_CLOSEST_HIT:
@@ -1946,9 +2006,12 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
                                                                             : 0) |
                        S_00B84C_TG_SIZE_EN(info->cs.uses_local_invocation_idx) | S_00B84C_LDS_SIZE(lds_alloc) |
                        S_00B84C_EXCP_EN(excp_en) | S_00B84C_EXCP_EN_MSB(excp_en_msb);
-      config->rsrc3 |= S_00B8A0_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
+      if (gfx_level < GFX13)
+         config->rsrc3 |= S_00B8A0_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
 
-      if (gfx_level >= GFX12)
+      if (gfx_level >= GFX13)
+         config->rsrc3 |= S_00B88C_INST_PREF_SIZE(radv_get_inst_pref_size(compiler_info, exec_size));
+      else if (gfx_level >= GFX12)
          config->rsrc3 |= S_00B8A0_INST_PREF_SIZE_GFX12(radv_get_inst_pref_size(compiler_info, exec_size));
       else if (gfx_level >= GFX11)
          config->rsrc3 |= S_00B8A0_INST_PREF_SIZE_GFX11(radv_get_inst_pref_size(compiler_info, exec_size));
@@ -2241,7 +2304,7 @@ radv_shader_dma_get_submission(struct radv_device *device, struct radeon_winsys_
          goto fail;
    }
 
-   radv_sdma_copy_memory(device, cs, radv_buffer_get_va(submission->bo), va, size, false);
+   radv_sdma_copy_memory(device, cs, radv_buffer_get_va(submission->bo), va, size);
    radv_cs_add_buffer(ws, cs->b, submission->bo);
    radv_cs_add_buffer(ws, cs->b, bo);
 
@@ -2373,9 +2436,12 @@ radv_get_max_waves(const struct radv_device *device, const struct ac_shader_conf
       simd_per_cu_wgp *= 2;
 
    if (lds_per_workgroup) {
-      unsigned lds_per_cu_wgp =
-         gpu_info->compiler_info.lds_size_per_workgroup * (gfx_level >= GFX10 && conf->wgp_mode ? 2 : 1);
-      unsigned max_cu_wgp_waves = lds_per_cu_wgp / lds_per_workgroup * waves_per_workgroup;
+      /* Use MESA_SHADER_COMPUTE because that's the maximum allocatable LDS size for occupancy calculations.
+       * Other shaders can allocate less per workgroup, but multiple workgroups can still allocate
+       * the maximum.
+       */
+      unsigned max_lds_size = ac_get_max_lds_size_per_wg(gfx_level, MESA_SHADER_COMPUTE, conf->wgp_mode);
+      unsigned max_cu_wgp_waves = max_lds_size / lds_per_workgroup * waves_per_workgroup;
       max_simd_waves = MIN2(max_simd_waves, DIV_ROUND_UP(max_cu_wgp_waves, simd_per_cu_wgp));
    }
 
@@ -2575,8 +2641,12 @@ radv_shader_part_create(struct radv_device *device, struct radv_shader_part_bina
 
    shader_part->ref_count = 1;
    shader_part->code_size = binary->code_size;
-   shader_part->rsrc1 =
-      S_00B848_VGPRS((binary->num_vgprs - 1) / (wave_size == 32 ? 8 : 4)) | S_00B228_SGPRS((binary->num_sgprs - 1) / 8);
+   if (pdev->info.gfx_level >= GFX13) {
+      shader_part->rsrc1 = S_00B848_VGPRS_GFX13((binary->num_vgprs - 1) / (wave_size == 32 ? 8 : 4));
+   } else {
+      shader_part->rsrc1 = S_00B848_VGPRS_GFX6((binary->num_vgprs - 1) / (wave_size == 32 ? 8 : 4)) |
+                           S_00B228_SGPRS((binary->num_sgprs - 1) / 8);
+   }
    shader_part->disasm_string = binary->disasm_size ? strdup((const char *)(binary->data + binary->code_size)) : NULL;
 
    shader_part->spi_shader_col_format = binary->info.spi_shader_col_format;
@@ -2820,6 +2890,7 @@ radv_fill_llvm_compiler_options(struct radv_llvm_compiler_options *options,
    options->wgp_mode = should_use_wgp;
    options->dump_shader = can_dump_shader;
    options->dump_preoptir = options->dump_shader && compiler_info->debug.dump_preopt_ir;
+   options->record_asm = keep_shader_info || can_dump_shader;
    options->record_ir = keep_shader_info;
    options->check_ir = compiler_info->debug.check_ir;
 }
@@ -3144,11 +3215,13 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
    if (compiler_info->key.mitigate_smem_oob)
       NIR_PASS(_, stage->nir, ac_nir_fixup_mem_access_gfx6, &stage->args.ac, 4096, true, true);
 
-   bool opt_intrinsics = false;
+   /* Necessary to clean up code created by radv_nir_opt_tid_function's opt_alu_of_shuffle_lohi_to_xor() */
+   NIR_PASS(_, stage->nir, nir_opt_algebraic_sorts);
+
    if (gfx_level >= GFX11)
-      NIR_PASS(opt_intrinsics, stage->nir, ac_nir_opt_flip_if_for_mem_loads);
-   if (opt_intrinsics) /* optimize inot(inverse_ballot) */
-      NIR_PASS(_, stage->nir, nir_opt_intrinsics);
+      NIR_PASS(_, stage->nir, ac_nir_opt_flip_if_for_mem_loads);
+
+   NIR_PASS(_, stage->nir, nir_opt_intrinsics);
 
    NIR_PASS(_, stage->nir, nir_opt_uub, &(nir_opt_uub_options){0});
 
@@ -3442,6 +3515,9 @@ void
 radv_shader_part_destroy(struct radv_device *device, struct radv_shader_part *shader_part)
 {
    assert(shader_part->ref_count == 0);
+
+   if (device->sqtt.bo)
+      radv_sqtt_unregister_shader_part(device, shader_part);
 
    if (device->shader_use_invisible_vram) {
       /* Wait for any pending upload to complete, or we'll be writing into freed shader memory. */

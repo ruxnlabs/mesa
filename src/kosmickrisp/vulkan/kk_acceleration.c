@@ -203,7 +203,8 @@ kk_CmdBuildAccelerationStructuresKHR(
       mtl_compute_encoder *enc = cs_get_compute(cmd);
       const enum mtl_stages compute =
           MTL_STAGE_DISPATCH | MTL_STAGE_BLIT | MTL_STAGE_ACCELERATION_STRUCTURE;
-      mtl_barrier_after_encoder_stages(enc, compute, MTL_STAGE_DISPATCH);
+      mtl_barrier_after_encoder_stages(enc, compute, MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       if (shape == KOSM_AS_INSTANCES) {
          const VkAccelerationStructureGeometryInstancesDataKHR *in =
              &g->geometry.instances;
