@@ -451,3 +451,47 @@ kk_finish_wsi(struct kk_physical_device *pdev)
    pdev->vk.wsi_device = NULL;
    wsi_device_finish(&pdev->wsi_device, &pdev->vk.instance->alloc);
 }
+
+#if KK_PVG
+/* The guest's monitor (Guesthouse's Kosmodrom window, its Monitor page) reads
+ * how fast a program draws from a small record this driver keeps for it:
+ * kosm_monitor_feed.h. Each present puts the time into the record's ring,
+ * which costs a read of the clock and two stores in shared memory; nothing
+ * else is done for it, and KOSM_MONITOR=0 in the program's environment
+ * leaves the record out. */
+#define KOSM_FEED_WRITER
+#include "kosm_monitor_feed.h"
+#include "wsi_common_private.h"
+#include "wsi_common_entrypoints.h"
+#include "c11/threads.h"
+#include "git_sha1.h"
+
+static struct kosm_feed *kk_monitor_feed;
+static once_flag kk_monitor_once = ONCE_FLAG_INIT;
+
+static void
+kk_monitor_open(void)
+{
+   kk_monitor_feed = kosm_feed_open(KOSM_FEED_API_VULKAN,
+                                    "kosmickrisp " PACKAGE_VERSION,
+                                    "Vulkan 1.4" MESA_GIT_SHA1);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
+{
+   VkResult result = wsi_QueuePresentKHR(queue, pPresentInfo);
+
+   /* A picture that was not taken is none; out of date and suboptimal ones were shown. */
+   if (pPresentInfo->swapchainCount && result != VK_ERROR_DEVICE_LOST &&
+       result != VK_ERROR_SURFACE_LOST_KHR) {
+      VK_FROM_HANDLE(wsi_swapchain, chain, pPresentInfo->pSwapchains[0]);
+      const VkExtent3D *size = &chain->image_info.create.extent;
+
+      call_once(&kk_monitor_once, kk_monitor_open);
+      kosm_feed_shown(kk_monitor_feed, size->width, size->height,
+                      (uint32_t)chain->present_mode + 1);
+   }
+   return result;
+}
+#endif
