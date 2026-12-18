@@ -227,14 +227,22 @@ kh_x_clock(void *device, struct kosm_device_page *dp, int64_t counter_offset)
       mach_timebase_info_data_t tb;
       mach_timebase_info(&tb);
       uint64_t ts_freq = dp->caps.timestamp_frequency;
-      dp->clock_seq = 1;
+      _Atomic uint32_t *seq = (_Atomic uint32_t *)&dp->clock_seq;
+      uint32_t odd = atomic_load_explicit(seq, memory_order_relaxed) | 1u;
+      atomic_store_explicit(seq, odd, memory_order_relaxed);
       atomic_thread_fence(memory_order_release);
-      dp->host_counter = mach_absolute_time();
-      dp->gpu_ts = ts_freq ? (uint64_t)((__uint128_t)gpu * ts_freq / 1000000000ull) : gpu;
-      dp->counter_offset = counter_offset;
-      dp->counter_frequency = 1000000000ull * tb.denom / tb.numer;
-      atomic_thread_fence(memory_order_release);
-      dp->clock_seq = 2;
+      atomic_store_explicit((_Atomic uint64_t *)&dp->host_counter,
+                            mach_absolute_time(), memory_order_relaxed);
+      atomic_store_explicit(
+         (_Atomic uint64_t *)&dp->gpu_ts,
+         ts_freq ? (uint64_t)((__uint128_t)gpu * ts_freq / 1000000000ull) : gpu,
+         memory_order_relaxed);
+      atomic_store_explicit((_Atomic int64_t *)&dp->counter_offset,
+                            counter_offset, memory_order_relaxed);
+      atomic_store_explicit((_Atomic uint64_t *)&dp->counter_frequency,
+                            1000000000ull * tb.denom / tb.numer,
+                            memory_order_relaxed);
+      atomic_store_explicit(seq, odd + 1u, memory_order_release);
    }
 }
 

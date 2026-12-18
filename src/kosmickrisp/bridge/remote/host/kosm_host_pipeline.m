@@ -134,6 +134,7 @@ struct kosm_host_pipelines {
    dispatch_group_t inflight;    /* builds, archiver work and the stats timer */
    os_unfair_lock lib_lock;
    NSMutableDictionary<NSData *, id<MTLLibrary>> *libraries;
+   os_unfair_lock recent_lock;
    struct recent_render *recent;
    unsigned recent_cap;
    uint64_t recent_clock;
@@ -604,6 +605,7 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       p->device = (__bridge id<MTLDevice>)device;
       p->url = archive_url(archive_path);
       p->lib_lock = OS_UNFAIR_LOCK_INIT;
+      p->recent_lock = OS_UNFAIR_LOCK_INIT;
       p->libraries = [NSMutableDictionary dictionary];
       p->inflight = dispatch_group_create();
       p->queue = dispatch_queue_create("kosm.pipelines",
@@ -680,6 +682,35 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
 
 /* Libraries */
 
+static NSData *
+library_key(const struct kosm_create_library *rec, const void *bytes,
+            uint8_t out[CC_SHA256_DIGEST_LENGTH + 16])
+{
+   uint32_t kind = kosm_hdr_arg(rec->hdr);
+   uint32_t extra[4] = {kind, rec->msl_version, rec->math_mode, rec->math_fp_functions};
+   CC_SHA256(bytes, rec->size, out);
+   memcpy(out + CC_SHA256_DIGEST_LENGTH, extra, sizeof(extra));
+   return [NSData dataWithBytes:out length:CC_SHA256_DIGEST_LENGTH + 16];
+}
+
+mtl_library *
+kosm_host_library_lookup(struct kosm_host_pipelines *p, const struct kosm_create_library *rec,
+                         const void *bytes)
+{
+   @autoreleasepool {
+      uint8_t key[CC_SHA256_DIGEST_LENGTH + 16];
+      NSData *k = library_key(rec, bytes, key);
+      os_unfair_lock_lock(&p->lib_lock);
+      id<MTLLibrary> lib = p->libraries[k];
+      os_unfair_lock_unlock(&p->lib_lock);
+      if (lib) {
+         atomic_fetch_add(&p->st.library_hits, 1);
+         return (__bridge_retained void *)lib;
+      }
+      return NULL;
+   }
+}
+
 mtl_library *
 kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_library *rec,
                      const void *bytes)
@@ -687,10 +718,7 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
    @autoreleasepool {
       uint32_t kind = kosm_hdr_arg(rec->hdr);
       uint8_t key[CC_SHA256_DIGEST_LENGTH + 16];
-      uint32_t extra[4] = {kind, rec->msl_version, rec->math_mode, rec->math_fp_functions};
-      CC_SHA256(bytes, rec->size, key);
-      memcpy(key + CC_SHA256_DIGEST_LENGTH, extra, sizeof(extra));
-      NSData *k = [NSData dataWithBytes:key length:sizeof(key)];
+      NSData *k = library_key(rec, bytes, key);
 
       os_unfair_lock_lock(&p->lib_lock);
       id<MTLLibrary> lib = p->libraries[k];
@@ -724,6 +752,8 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
                  kind, err ? err.localizedDescription.UTF8String : "unknown kind");
          return NULL;
       }
+      if (p->dump)
+         objc_setAssociatedObject(lib, &dump_key_tag, k, OBJC_ASSOCIATION_RETAIN);
       os_unfair_lock_lock(&p->lib_lock);
       id<MTLLibrary> had = p->libraries[k];
       if (had)
@@ -732,7 +762,6 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
          p->libraries[k] = lib;
       os_unfair_lock_unlock(&p->lib_lock);
       if (p->dump && !had) {
-         objc_setAssociatedObject(lib, &dump_key_tag, k, OBJC_ASSOCIATION_RETAIN);
          NSString *name = hex(key, sizeof(key));
          [[NSData dataWithBytes:bytes length:rec->size]
             writeToFile:[NSString stringWithFormat:@"%@/lib-%@.bin", p->dump_dir, name] atomically:YES];
@@ -1068,11 +1097,17 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
    if (p->dump)
       dump_line(p, [NSString stringWithFormat:@"R %@ %@ %@", hex(&r, sizeof(r)), dump_function(vs),
                                               dump_function(fs)]);
-   struct recent_render *slot = p->recent ? render_slot(p, r, vs, fs) : NULL;
-   if (slot && slot->pipeline) {
-      atomic_fetch_add(&p->st.render_hits, 1);
-      kosm_host_pipeline_retain(slot->pipeline);
-      return slot->pipeline;
+   struct recent_render *slot = NULL;
+   if (p->recent) {
+      os_unfair_lock_lock(&p->recent_lock);
+      slot = render_slot(p, r, vs, fs);
+      if (slot && slot->pipeline) {
+         struct kosm_host_pipeline *hit = slot->pipeline;
+         kosm_host_pipeline_retain(hit);
+         os_unfair_lock_unlock(&p->recent_lock);
+         atomic_fetch_add(&p->st.render_hits, 1);
+         return hit;
+      }
    }
    struct kosm_host_pipeline *pl = pipeline_new(p);
    pl->start = ^{
@@ -1133,6 +1168,8 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
       kosm_host_pipeline_retain(pl);
       slot->pipeline = pl;
    }
+   if (p->recent)
+      os_unfair_lock_unlock(&p->recent_lock);
    pipeline_submit(p, pl);
    return pl;
 }
@@ -1264,11 +1301,17 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
    MTL4FunctionDescriptor *fn = (__bridge MTL4FunctionDescriptor *)function;
    if (p->dump)
       dump_line(p, [NSString stringWithFormat:@"C %u %@", max_threads, dump_function(fn)]);
-   struct recent_compute *slot = p->compute ? compute_slot(p, fn, max_threads) : NULL;
-   if (slot && slot->pipeline) {
-      atomic_fetch_add(&p->st.compute_hits, 1);
-      kosm_host_pipeline_retain(slot->pipeline);
-      return slot->pipeline;
+   struct recent_compute *slot = NULL;
+   if (p->compute) {
+      os_unfair_lock_lock(&p->recent_lock);
+      slot = compute_slot(p, fn, max_threads);
+      if (slot && slot->pipeline) {
+         struct kosm_host_pipeline *hit = slot->pipeline;
+         kosm_host_pipeline_retain(hit);
+         os_unfair_lock_unlock(&p->recent_lock);
+         atomic_fetch_add(&p->st.compute_hits, 1);
+         return hit;
+      }
    }
    struct kosm_host_pipeline *pl = pipeline_new(p);
    pl->start = ^{
@@ -1296,6 +1339,8 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
       kosm_host_pipeline_retain(pl);
       slot->pipeline = pl;
    }
+   if (p->compute)
+      os_unfair_lock_unlock(&p->recent_lock);
    pipeline_submit(p, pl);
    return pl;
 }

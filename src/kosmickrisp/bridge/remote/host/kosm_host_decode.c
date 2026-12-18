@@ -416,6 +416,9 @@ kh_obj_release(struct kh_obj *o)
 {
    if (!o)
       return;
+   if (atomic_load_explicit(&o->async_refs, memory_order_relaxed) != 0 &&
+       atomic_fetch_sub_explicit(&o->async_refs, 1, memory_order_acq_rel) != 1)
+      return;
    if (o->as) {
       if (atomic_fetch_sub(&o->as->refs, 1) != 1)
          return;
@@ -697,6 +700,7 @@ region_answer(struct kh_ctx *c, const struct kosm_k_region_new *rn, uint64_t gpu
 }
 
 #include "kosm_host_map.h"
+#include "kosm_host_pipe_async.h"
 
 void
 kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
@@ -826,6 +830,9 @@ new_obj(struct kh_ctx *c, uint32_t id, uint32_t kind, struct kh_obj **out)
    o->kind = kind;
    o->id = id;
    o->ctx = c;
+   if (kind == KH_LIBRARY || kind == KH_FUNCTION ||
+       kind == KH_RENDER_PIPELINE || kind == KH_COMPUTE_PIPELINE)
+      atomic_init(&o->async_refs, 1);
    *out = o;
    return KOSM_ERR_NONE;
 }
@@ -1471,7 +1478,7 @@ metallib_ok(struct kh_ctx *c, const uint8_t *b, uint64_t size)
 
 static uint32_t
 create_library(struct kh_ctx *c, const struct kosm_create_library *l,
-               uint32_t arg)
+               uint32_t arg, uint64_t pos)
 {
    if (arg > KOSM_LIBRARY_MSL || l->pad)
       return KOSM_ERR_OP;
@@ -1510,6 +1517,32 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
       return KOSM_ERR_RANGE;
    }
    struct kosm_create_library rec = *l;
+   if (c->host->pipe_async) {
+      /* Fast hit stays synchronous on the ring thread. */
+      o->mtl = kosm_host_library_lookup(c->host->pipelines, &rec, copy);
+      if (o->mtl) {
+         free(copy);
+         return publish(c, o);
+      }
+      struct kh_pipe_job *j = calloc(1, sizeof(*j));
+      if (j) {
+         atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
+         err = publish(c, o);
+         if (err) {
+            free(j);
+            free(copy);
+            return err;
+         }
+         j->obj = o;
+         j->kind = KH_PIPE_JOB_LIBRARY;
+         j->ring_pos = pos;
+         j->u.lib.rec = rec;
+         j->u.lib.copy = copy;
+         pipe_obj_retain(o);
+         pipe_enqueue(c, KH_PIPE_LANE_LIB, j);
+         return KOSM_ERR_NONE;
+      }
+   }
    o->mtl = kosm_host_library_get(c->host->pipelines, &rec, copy);
    free(copy);
    if (!o->mtl)
@@ -1518,7 +1551,7 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
 }
 
 static uint32_t
-create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words)
+create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint64_t pos)
 {
    const struct kosm_create_function *f = (const void *)rec;
    if (words < KOSM_WORDS(*f) + 1)
@@ -1534,6 +1567,36 @@ create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words)
    struct kh_obj *lib = kh_obj_get(c, f->library, KH_LIBRARY);
    if (!lib)
       return KOSM_ERR_ID;
+   uint32_t lib_st = atomic_load_explicit(&lib->state, memory_order_acquire);
+   if (lib_st == KH_OBJ_FAILED)
+      return KOSM_ERR_ID;
+   if (lib_st == KH_OBJ_PENDING && c->host->pipe_async) {
+      struct kh_obj *o;
+      uint32_t err = new_obj(c, f->id, KH_FUNCTION, &o);
+      if (err)
+         return err;
+      struct kh_pipe_job *j = calloc(1, sizeof(*j));
+      if (!j) {
+         free(o);
+         return KOSM_ERR_NO_MEMORY;
+      }
+      atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
+      err = publish(c, o);
+      if (err) {
+         free(j);
+         return err;
+      }
+      j->obj = o;
+      j->kind = KH_PIPE_JOB_FUNCTION;
+      j->ring_pos = pos;
+      j->u.fn.lib = lib;
+      j->u.fn.lib_id = f->library;
+      memcpy(j->u.fn.name, name, f->name_bytes);
+      pipe_obj_retain(o);
+      pipe_obj_retain(lib);
+      pipe_enqueue(c, KH_PIPE_LANE_FN, j);
+      return KOSM_ERR_NONE;
+   }
    /* Metal looks the name up only when a pipeline is built, and asserts
     * there ("vertexFunction must not be nil") on a name the library lacks:
     * looked up here. A library Metal refused has no functions to look up;
@@ -1589,7 +1652,7 @@ pipeline_color_check(const uint16_t color_format[KOSM_MAX_COLOR],
 static uint32_t
 create_render_pipeline(struct kh_ctx *c,
                        const struct kosm_create_render_pipeline *p,
-                       uint32_t arg)
+                       uint32_t arg, uint64_t pos)
 {
    if (arg & KOSM_PL_LOGIC_ENABLE) {
       if (!(c->host->dp->caps.features & KOSM_FEATURE_LOGIC_OP) ||
@@ -1606,10 +1669,16 @@ create_render_pipeline(struct kh_ctx *c,
       p->fragment ? kh_obj_get(c, p->fragment, KH_FUNCTION) : NULL;
    if ((p->vertex && !vs) || (p->fragment && !fs) || !vs)
       return KOSM_ERR_ID;
+   uint32_t vs_st = atomic_load_explicit(&vs->state, memory_order_acquire);
+   uint32_t fs_st = fs ? atomic_load_explicit(&fs->state, memory_order_acquire) : KH_OBJ_READY;
+   if (vs_st == KH_OBJ_FAILED || fs_st == KH_OBJ_FAILED)
+      return KOSM_ERR_ID;
+   const bool pending = vs_st == KH_OBJ_PENDING || fs_st == KH_OBJ_PENDING;
    /* a function of another kind in a stage is no function for Metal, which
     * asserts on it when it builds the pipeline */
-   if ((vs->fn_type && vs->fn_type != KH_FN_VERTEX) ||
-       (fs && fs->fn_type && fs->fn_type != KH_FN_FRAGMENT)) {
+   if (!pending &&
+       ((vs->fn_type && vs->fn_type != KH_FN_VERTEX) ||
+        (fs && fs->fn_type && fs->fn_type != KH_FN_FRAGMENT))) {
       kh_why(c, "vertex %u is of function type %u, fragment %u of %u (1, 2 wanted)",
              p->vertex, vs->fn_type, p->fragment, fs ? fs->fn_type : 0);
       return KOSM_ERR_ID;
@@ -1631,6 +1700,30 @@ create_render_pipeline(struct kh_ctx *c,
    /* the raster sample count the pipeline is built with (checked
     * against the pass's at its first draw) */
    o->samples = p->raster_samples ? p->raster_samples : 1;
+   if (pending && c->host->pipe_async) {
+      struct kh_pipe_job *j = calloc(1, sizeof(*j));
+      if (!j) {
+         free(o);
+         return KOSM_ERR_NO_MEMORY;
+      }
+      atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
+      err = publish(c, o);
+      if (err) {
+         free(j);
+         return err;
+      }
+      j->obj = o;
+      j->kind = KH_PIPE_JOB_RENDER_PIPELINE;
+      j->ring_pos = pos;
+      j->u.render.rec = rec;
+      j->u.render.vs = vs;
+      j->u.render.fs = fs;
+      pipe_obj_retain(o);
+      pipe_obj_retain(vs);
+      pipe_obj_retain(fs);
+      pipe_enqueue(c, KH_PIPE_LANE_PSO, j);
+      return KOSM_ERR_NONE;
+   }
    o->pl = kosm_host_pipeline_render(c->host->pipelines, &rec, vs->mtl,
                                     fs ? fs->mtl : NULL);
    return publish(c, o);
@@ -1639,7 +1732,7 @@ create_render_pipeline(struct kh_ctx *c,
 static uint32_t
 create_mesh_pipeline(struct kh_ctx *c,
                      const struct kosm_create_mesh_pipeline *p,
-                     uint32_t arg)
+                     uint32_t arg, uint64_t pos)
 {
    if (p->pad || (arg & ~(0xfu | KOSM_PL_LOGIC_ENABLE | KOSM_PL_LOGIC_MASK)))
       return KOSM_ERR_OP;
@@ -1655,9 +1748,17 @@ create_mesh_pipeline(struct kh_ctx *c,
    struct kh_obj *ff = p->fragment_fn ? kh_obj_get(c, p->fragment_fn, KH_FUNCTION) : NULL;
    if ((p->object_fn && !of) || !mf || (p->fragment_fn && !ff))
       return KOSM_ERR_ID;
-   if ((of && of->fn_type && of->fn_type != KH_FN_OBJECT) ||
-       (mf->fn_type && mf->fn_type != KH_FN_MESH) ||
-       (ff && ff->fn_type && ff->fn_type != KH_FN_FRAGMENT)) {
+   uint32_t of_st = of ? atomic_load_explicit(&of->state, memory_order_acquire) : KH_OBJ_READY;
+   uint32_t mf_st = atomic_load_explicit(&mf->state, memory_order_acquire);
+   uint32_t ff_st = ff ? atomic_load_explicit(&ff->state, memory_order_acquire) : KH_OBJ_READY;
+   if (of_st == KH_OBJ_FAILED || mf_st == KH_OBJ_FAILED || ff_st == KH_OBJ_FAILED)
+      return KOSM_ERR_ID;
+   const bool pending =
+      of_st == KH_OBJ_PENDING || mf_st == KH_OBJ_PENDING || ff_st == KH_OBJ_PENDING;
+   if (!pending &&
+       ((of && of->fn_type && of->fn_type != KH_FN_OBJECT) ||
+        (mf->fn_type && mf->fn_type != KH_FN_MESH) ||
+        (ff && ff->fn_type && ff->fn_type != KH_FN_FRAGMENT))) {
       kh_why(c, "mesh pipeline fn types object %u mesh %u frag %u (8, 7, 2 wanted)",
              of ? of->fn_type : 0, mf->fn_type, ff ? ff->fn_type : 0);
       return KOSM_ERR_ID;
@@ -1675,6 +1776,32 @@ create_mesh_pipeline(struct kh_ctx *c,
       return err;
    struct kosm_create_mesh_pipeline rec = *p;
    o->samples = p->raster_samples ? p->raster_samples : 1;
+   if (pending && c->host->pipe_async) {
+      struct kh_pipe_job *j = calloc(1, sizeof(*j));
+      if (!j) {
+         free(o);
+         return KOSM_ERR_NO_MEMORY;
+      }
+      atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
+      err = publish(c, o);
+      if (err) {
+         free(j);
+         return err;
+      }
+      j->obj = o;
+      j->kind = KH_PIPE_JOB_MESH_PIPELINE;
+      j->ring_pos = pos;
+      j->u.mesh.rec = rec;
+      j->u.mesh.of = of;
+      j->u.mesh.mf = mf;
+      j->u.mesh.ff = ff;
+      pipe_obj_retain(o);
+      pipe_obj_retain(of);
+      pipe_obj_retain(mf);
+      pipe_obj_retain(ff);
+      pipe_enqueue(c, KH_PIPE_LANE_PSO, j);
+      return KOSM_ERR_NONE;
+   }
    o->pl = kosm_host_pipeline_mesh(c->host->pipelines, &rec,
                                    of ? of->mtl : NULL, mf->mtl,
                                    ff ? ff->mtl : NULL);
@@ -1683,12 +1810,17 @@ create_mesh_pipeline(struct kh_ctx *c,
 
 static uint32_t
 create_compute_pipeline(struct kh_ctx *c,
-                        const struct kosm_create_compute_pipeline *p)
+                        const struct kosm_create_compute_pipeline *p,
+                        uint64_t pos)
 {
    struct kh_obj *fn = kh_obj_get(c, p->function, KH_FUNCTION);
    if (!fn)
       return KOSM_ERR_ID;
-   if (fn->fn_type && fn->fn_type != KH_FN_KERNEL) {
+   uint32_t fn_st = atomic_load_explicit(&fn->state, memory_order_acquire);
+   if (fn_st == KH_OBJ_FAILED)
+      return KOSM_ERR_ID;
+   const bool pending = fn_st == KH_OBJ_PENDING;
+   if (!pending && fn->fn_type && fn->fn_type != KH_FN_KERNEL) {
       kh_why(c, "function %u is of function type %u, not a kernel (3)",
              p->function, fn->fn_type);
       return KOSM_ERR_ID;
@@ -1700,6 +1832,28 @@ create_compute_pipeline(struct kh_ctx *c,
    if (err)
       return err;
    struct kosm_create_compute_pipeline rec = *p;
+   if (pending && c->host->pipe_async) {
+      struct kh_pipe_job *j = calloc(1, sizeof(*j));
+      if (!j) {
+         free(o);
+         return KOSM_ERR_NO_MEMORY;
+      }
+      atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
+      err = publish(c, o);
+      if (err) {
+         free(j);
+         return err;
+      }
+      j->obj = o;
+      j->kind = KH_PIPE_JOB_COMPUTE_PIPELINE;
+      j->ring_pos = pos;
+      j->u.compute.rec = rec;
+      j->u.compute.fn = fn;
+      pipe_obj_retain(o);
+      pipe_obj_retain(fn);
+      pipe_enqueue(c, KH_PIPE_LANE_PSO, j);
+      return KOSM_ERR_NONE;
+   }
    o->pl = kosm_host_pipeline_compute(c->host->pipelines, &rec, fn->mtl);
    return publish(c, o);
 }
@@ -2307,17 +2461,17 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
       return create_sampler(c, (const void *)rec);
    case KOSM_OP_CREATE_LIBRARY:
       FIXED(struct kosm_create_library);
-      return create_library(c, (const void *)rec, arg);
+      return create_library(c, (const void *)rec, arg, pos);
    case KOSM_OP_CREATE_FUNCTION:
       if (arg)
          return KOSM_ERR_OP;
-      return create_function(c, rec, words);
+      return create_function(c, rec, words, pos);
    case KOSM_OP_CREATE_RENDER_PIPELINE:
       FIXED(struct kosm_create_render_pipeline);
-      return create_render_pipeline(c, (const void *)rec, arg);
+      return create_render_pipeline(c, (const void *)rec, arg, pos);
    case KOSM_OP_CREATE_MESH_PIPELINE:
       FIXED(struct kosm_create_mesh_pipeline);
-      return create_mesh_pipeline(c, (const void *)rec, arg);
+      return create_mesh_pipeline(c, (const void *)rec, arg, pos);
    case KOSM_OP_CREATE_COUNTER_HEAP:
       FIXED(struct kosm_create_counter_heap);
       return create_counter_heap(c, (const void *)rec, arg);
@@ -2325,7 +2479,7 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
       FIXED(struct kosm_create_compute_pipeline);
       if (arg)
          return KOSM_ERR_OP;
-      return create_compute_pipeline(c, (const void *)rec);
+      return create_compute_pipeline(c, (const void *)rec, pos);
    case KOSM_OP_CREATE_DEPTH_STENCIL:
       FIXED(struct kosm_create_depth_stencil);
       return create_depth_stencil(c, (const void *)rec, arg);
@@ -3094,7 +3248,9 @@ draw_ready(struct kh_stream *s)
    if (s->enc_kind != 1 || !s->render_pipeline)
       return false;
    if (!s->render_pipeline_set) {
-      void *p = s->render_pipeline->pl ? kosm_host_pipeline_get_unless(s->render_pipeline->pl, &s->c->refused) : NULL;
+      void *p = (kh_obj_wait(s->c, s->render_pipeline) && s->render_pipeline->pl)
+                   ? kosm_host_pipeline_get_unless(s->render_pipeline->pl, &s->c->refused)
+                   : NULL;
       /* a pipeline of another raster sample count than the pass's
        * never reaches the GPU (Metal's validation layer refuses it; the GPU
        * without it may fault) */
@@ -3123,7 +3279,9 @@ compute_ready(struct kh_stream *s, uint64_t local, uint32_t *err_out)
       return false;
    }
    if (!s->compute_pipeline_set) {
-      void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused) : NULL;
+      void *p = (kh_obj_wait(s->c, s->compute_pipeline) && s->compute_pipeline->pl)
+                   ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused)
+                   : NULL;
       if (p)
          mtl_compute_set_pipeline_state(s->enc, p);
       s->compute_pipeline_set = true;
@@ -3421,6 +3579,7 @@ stream_record(struct kh_stream *s, bool *end)
       struct kh_obj *p = kh_obj_get(c, id, KH_RENDER_PIPELINE);
       if (!p)
          return KOSM_ERR_ID;
+      (void)kh_obj_wait(c, p);
       if (p != s->render_pipeline || !s->render_pipeline_set) {
          s->render_pipeline = p;
          s->render_pipeline_set = false;
@@ -3435,6 +3594,7 @@ stream_record(struct kh_stream *s, bool *end)
       struct kh_obj *p = kh_obj_get(c, id, KH_COMPUTE_PIPELINE);
       if (!p)
          return KOSM_ERR_ID;
+      (void)kh_obj_wait(c, p);
       s->compute_pipeline = p;
       s->compute_pipeline_set = false;
       return KOSM_ERR_NONE;
@@ -3808,7 +3968,9 @@ stream_record(struct kh_stream *s, bool *end)
       if (!s->compute_pipeline)
          return KOSM_ERR_STREAM;
       if (!s->compute_pipeline_set) {
-         void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused) : NULL;
+         void *p = (kh_obj_wait(s->c, s->compute_pipeline) && s->compute_pipeline->pl)
+                      ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused)
+                      : NULL;
          if (p)
             mtl_compute_set_pipeline_state(s->enc, p);
          s->compute_pipeline_set = true;
@@ -4377,6 +4539,11 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
                      what, s.why);
       kh_x_pool_drain(&pool);
       kh_commit_skipped(q, w); /* any AS prefix has already completed */
+      return;
+   }
+   if (atomic_load_explicit(&c->refused, memory_order_acquire)) {
+      kh_x_pool_drain(&pool);
+      kh_commit_skipped(q, w);
       return;
    }
    if (kh_no_gpu) {

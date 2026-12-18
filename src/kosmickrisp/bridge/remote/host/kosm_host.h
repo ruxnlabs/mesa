@@ -35,6 +35,11 @@
  * and residency changes before decoding the affected context. Surfaces,
  * record dumps and requests that do not fit the queue stay synchronous.
  *
+ * GUESTHOUSE_KOSM_PIPE_ASYNC (default 1; set 0 to disable) offloads library
+ * compilation cache misses and dependent function/pipeline creation to a
+ * dedicated worker pool so the ring thread, display flips and other contexts
+ * are not stalled during shader compilation.
+ *
  * Every pointer handed in stays owned by the caller and must stay mapped
  * until kosm_host_stop() returned. All callbacks may be called from the
  * dylib's own threads, concurrently.
@@ -242,6 +247,11 @@ void *kosm_host_own_surface_texture(struct kosm_host *host, uint32_t mapping_id,
 
 /* The dylib's id<MTLDevice>, not retained: valid until kosm_host_stop(). */
 void *kosm_host_metal_device(struct kosm_host *host);
+
+/* Updates the device page's clock seqlock with a new counter_offset
+ * (Mac counter - guest counter). Optional symbol; safe from any thread
+ * between kosm_host_start() and kosm_host_stop(). */
+void kosm_host_set_clock(struct kosm_host *host, int64_t counter_offset);
 
 /* Stops the threads, lets running commits finish, releases every Metal
  * object, sets helper_state to KOSM_HELPER_GONE in the device page, calls

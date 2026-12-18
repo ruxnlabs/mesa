@@ -38,6 +38,7 @@ ctx_detach(struct kosm_host *h, struct kh_ctx *c)
       if (c->q[i].done_waiting)
          pthread_cond_signal(&c->q[i].done_cond);
    pthread_mutex_unlock(&c->compl_lock);
+   kh_ctx_compile_wake(c);
    for (uint32_t i = 0; i < c->queues; i++) {
       struct kh_queue *q = &c->q[i];
       pthread_mutex_lock(&q->lock);
@@ -70,6 +71,8 @@ ctx_close_due(struct kh_ctx *c, uint64_t now)
     * release covers every earlier one, even across a reopen of this index.
     * A GPU timeout must never release guest pages under a running map. */
    if (c->maps_tail && !atomic_load_explicit(&c->maps_tail->done, memory_order_acquire))
+      return false;
+   if (atomic_load_explicit(&c->pending_compiles, memory_order_acquire))
       return false;
    const uint64_t left = ctx_outstanding(c);
    if (!left)
@@ -147,8 +150,14 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
       struct timespec ts = {0, 10000};
       nanosleep(&ts, NULL);
    }
+   while (atomic_load_explicit(&c->pending_compiles, memory_order_acquire)) {
+      struct timespec ts = {0, 10000};
+      nanosleep(&ts, NULL);
+   }
    kh_ctx_release_all(c);
    mtl_release(c->residency);
+   pthread_cond_destroy(&c->compile_cond);
+   pthread_mutex_destroy(&c->compile_lock);
    pthread_mutex_destroy(&c->buf_lock);
    free(c->regions);
    c->regions = NULL;

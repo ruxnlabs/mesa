@@ -6,6 +6,7 @@
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
+ *        kosm_host_fuzz pipe-async                    async library/function/pipeline pool stress
  *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice|overlap|callbacks]
  *        kosm_host_fuzz close [nested|reopen|busy|lives|switches]  closes in a nested drain, a reopen,
  *                                                     a close with commits running, short lives
@@ -1931,6 +1932,268 @@ test_queue_wait_ctx(void)
    return 0;
 }
 
+static void
+pipe_submit_msl(uint32_t ctx_idx, uint32_t region_off, uint32_t lib_id,
+                uint32_t fn_id, const char *fn_name, const char *msl)
+{
+   uint32_t len = (uint32_t)strlen(msl);
+   region_write(ctx_idx, 1, region_off, msl, len);
+   struct kosm_create_library lib = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_LIBRARY, KOSM_WORDS(struct kosm_create_library),
+                      KOSM_LIBRARY_MSL),
+      .id = lib_id,
+      .blob = {1, region_off},
+      .size = len,
+   };
+   rput(ctx_idx, &lib, sizeof(lib));
+
+   uint32_t name_bytes = (uint32_t)strlen(fn_name) + 1;
+   uint32_t name_words = (name_bytes + 3) / 4;
+   uint32_t fn_buf[64] = {0};
+   struct kosm_create_function *fn = (void *)fn_buf;
+   fn->hdr = KOSM_HDR(KOSM_OP_CREATE_FUNCTION,
+                      KOSM_WORDS(struct kosm_create_function) + name_words, 0);
+   fn->id = fn_id;
+   fn->library = lib_id;
+   fn->name_bytes = name_bytes;
+   memcpy(fn + 1, fn_name, name_bytes);
+   rput(ctx_idx, fn_buf, (KOSM_WORDS(struct kosm_create_function) + name_words) * 4);
+}
+
+static void
+pipe_submit_compute(uint32_t ctx_idx, uint32_t pl_id, uint32_t fn_id)
+{
+   struct kosm_create_compute_pipeline cp = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_COMPUTE_PIPELINE,
+                      KOSM_WORDS(struct kosm_create_compute_pipeline), 0),
+      .id = pl_id,
+      .function = fn_id,
+      .max_threads = 64,
+   };
+   rput(ctx_idx, &cp, sizeof(cp));
+}
+
+static void
+pipe_submit_render(uint32_t ctx_idx, uint32_t pl_id, uint32_t vs_id, uint32_t fs_id)
+{
+   struct kosm_create_render_pipeline rp = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_RENDER_PIPELINE,
+                      KOSM_WORDS(struct kosm_create_render_pipeline), 0),
+      .id = pl_id,
+      .vertex = vs_id,
+      .fragment = fs_id,
+      .topology_class = MTL_PRIMITIVE_TOPOLOGY_CLASS_TRIANGLE,
+      .raster_samples = 1,
+      .rasterization = 1,
+      .max_amplification = 1,
+      .color_format = {KH_SHOW_BGRA8},
+   };
+   rput(ctx_idx, &rp, sizeof(rp));
+}
+
+static int
+test_pipe_async(void)
+{
+   setenv("GUESTHOUSE_KOSM_PIPE_ASYNC", "1", 1);
+   start_helper(true);
+   if (!H->pipe_async)
+      fail("pipe-async worker pool did not start");
+
+   /* Verify kosm_host_set_clock updates the device page seqlock live. */
+   const uint32_t seq0 = ld32(&H->dp->clock_seq);
+   kosm_host_set_clock(H, 0x123456789abcLL);
+   const uint32_t seq1 = ld32(&H->dp->clock_seq);
+   if (seq1 <= seq0 || (seq1 & 1u) || H->dp->counter_offset != 0x123456789abcLL)
+      fail("kosm_host_set_clock did not update clock seqlock");
+
+   /* 1. Async CREATE_LIBRARY -> CREATE_FUNCTION -> CREATE_PIPELINE -> S_PIPELINE
+    *    with concurrent K_SHOW not stalled behind library compilation. */
+   const uint32_t X = 40;
+   struct kh_ctx *cx = ctx_open_at(X, 512ull << 20, 401, 64u << 10);
+
+   /* Private 16x16 BGRA8 render target on X (id=10). */
+   struct kosm_create_texture rt = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_TEXTURE, KOSM_WORDS(struct kosm_create_texture), 0),
+      .id = 10, .serial = 1, .type = MTL_TEXTURE_TYPE_2D, .pixel_format = KH_SHOW_BGRA8,
+      .width = 16, .height = 16, .depth = 1, .layers = 1, .levels = 1, .samples = 1,
+      .usage = 0x04 /* RenderTarget */, .memory = {KOSM_REGION_PRIVATE, 0},
+   };
+   rput(X, &rt, sizeof(rt));
+   ctx_read(X);
+   if (ctx_dead(cx))
+      fail("render target creation refused");
+
+   const char *vs_src =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "vertex float4 vs_main(uint vid [[vertex_id]]) { /* tag 1 */ return float4(0,0,0,1); }\n";
+   const char *fs_src =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "fragment float4 fs_main() { /* tag 2 */ return float4(1,0,0,1); }\n";
+   const char *cs_src =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "kernel void cs_main(uint tid [[thread_position_in_grid]]) { /* tag 3 */ (void)tid; }\n";
+
+   kh_pipe_async_test_hold_ms = 120;
+   pipe_submit_msl(X, 8192, 1, 2, "vs_main", vs_src);
+   pipe_submit_msl(X, 12288, 3, 4, "fs_main", fs_src);
+   pipe_submit_render(X, 5, 2, 4);
+   pipe_submit_msl(X, 16384, 6, 7, "cs_main", cs_src);
+   pipe_submit_compute(X, 8, 7);
+
+   /* K_SHOW queued right behind the 3 slow library compiles must not stall. */
+   struct kosm_k_show sh = {KOSM_HDR(KOSM_OP_K_SHOW, 8, 0), 7, 64, 64, 256, 80,
+                            {(uint32_t)++show_seq, 0}};
+   const uint64_t show_t0 = now_ns();
+   kpub(&sh, sizeof(sh));
+   kosm_host_kick(H);
+   WAIT("K_SHOW during async compile", ld(&kb->shown_seq) == show_seq);
+   const double show_ms = (now_ns() - show_t0) / 1e6;
+   if (show_ms > 80.0)
+      fail("K_SHOW stalled behind async library compilation");
+   if (!sentinel_ok())
+      fail("sentinel stalled during async compilation");
+
+   /* Commit using both async pipelines: encode thread waits cleanly until ready. */
+   struct {
+      struct kosm_s_begin begin;
+      uint32_t c_begin;
+      uint32_t c_pipe;
+      struct kosm_s_dispatch disp;
+      uint32_t c_end;
+      struct kosm_s_render_begin r_begin;
+      struct kosm_attachment att;
+      uint32_t r_pipe;
+      struct kosm_s_draw_short draw;
+      uint32_t r_end;
+      uint32_t end;
+   } stream = {
+      .begin.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin), 0),
+      .c_begin = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0),
+      .c_pipe = KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 1, 8),
+      .disp = {
+         .hdr = KOSM_HDR(KOSM_OP_S_DISPATCH, KOSM_WORDS(struct kosm_s_dispatch), 0),
+         .grid = {1, 1, 1}, .local = {1, 1, 1},
+      },
+      .c_end = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .r_begin = {
+         .hdr = KOSM_HDR(KOSM_OP_S_RENDER_BEGIN,
+                         KOSM_WORDS(struct kosm_s_render_begin) + KOSM_WORDS(struct kosm_attachment),
+                         1u /* color 0 */),
+         .width = 16, .height = 16, .layers = 1, .samples = 1,
+      },
+      .att = {
+         .texture = 10,
+         .actions = (0u << KOSM_ATT_LOAD_SHIFT) | (1u << KOSM_ATT_STORE_SHIFT),
+      },
+      .r_pipe = KOSM_HDR(KOSM_OP_S_RENDER_PIPELINE, 1, 5),
+      .draw = {
+         .hdr = KOSM_HDR(KOSM_OP_S_DRAW_SHORT, KOSM_WORDS(struct kosm_s_draw_short),
+                         MTL_PRIMITIVE_TYPE_TRIANGLE),
+         .vertex_start = 0, .vertex_count = 3,
+      },
+      .r_end = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .end = KOSM_HDR(KOSM_OP_S_END, 1, 0),
+   };
+   region_write(X, 1, 0, &stream, sizeof(stream));
+   uint32_t cm[6] = {KOSM_OP_COMMIT | 6u << 8, 0, 1, 0, 1, 0};
+   rput(X, cm, sizeof(cm));
+   WAIT("async pipeline commit", ctx_dead(cx) || ld(&cx->hdr->completed[0]) >= 1);
+   ctx_consumed(X);
+   if (ctx_dead(cx) || atomic_load(&H->st.refusals) != 0)
+      fail("async pipeline commit refused or skipped draws");
+
+   /* 2. Early DESTROY while library/function/pipeline are still pending. */
+   const char *cs_early =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "kernel void cs_main(uint tid [[thread_position_in_grid]]) { /* early destroy 4 */ (void)tid; }\n";
+   kh_pipe_async_test_hold_ms = 80;
+   pipe_submit_msl(X, 20480, 20, 21, "cs_main", cs_early);
+   pipe_submit_compute(X, 22, 21);
+   uint32_t drop[4] = {KOSM_HDR(KOSM_OP_DESTROY, 4, 3), 20, 21, 22};
+   rput(X, drop, sizeof(drop));
+   ctx_read(X);
+   ctx_consumed(X);
+   if (ctx_dead(cx) || !sentinel_ok())
+      fail("early destroy of pending pipeline objects failed");
+   ctx_close_at(X, 401);
+
+   /* 3. Async refusal on missing function name while library is pending. */
+   const uint32_t Y = 41;
+   struct kh_ctx *cy = ctx_open_at(Y, 640ull << 20, 411, 64u << 10);
+   const char *cs_bad =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "kernel void cs_main(uint tid [[thread_position_in_grid]]) { /* bad fn 5 */ (void)tid; }\n";
+   kh_pipe_async_test_hold_ms = 30;
+   pipe_submit_msl(Y, 8192, 1, 2, "missing_entrypoint", cs_bad);
+   pipe_submit_compute(Y, 3, 2);
+   ctx_consumed(Y);
+   if (!ctx_dead(cy) || cy->hdr->error != KOSM_ERR_ID ||
+       cy->hdr->error_op != KOSM_OP_CREATE_FUNCTION)
+      fail("async bad function name did not refuse context cleanly");
+   ctx_close_at(Y, 411);
+
+   /* 4. ctx_close while compiles and an encode-thread wait are pending. */
+   const uint32_t Z = 42;
+   ctx_open_at(Z, 768ull << 20, 421, 64u << 10);
+   kh_pipe_async_test_hold_ms = 150;
+   for (uint32_t i = 0; i < 4; i++) {
+      char src[256];
+      snprintf(src, sizeof(src),
+               "#include <metal_stdlib>\nusing namespace metal;\n"
+               "kernel void cs_main(uint tid [[thread_position_in_grid]]) { /* close %u */ (void)tid; }\n",
+               i);
+      pipe_submit_msl(Z, 8192 + i * 1024, 10 + i * 3, 11 + i * 3, "cs_main", src);
+      pipe_submit_compute(Z, 12 + i * 3, 11 + i * 3);
+   }
+   struct {
+      struct kosm_s_begin begin;
+      uint32_t c_begin, c_pipe;
+      struct kosm_s_dispatch disp;
+      uint32_t c_end, end;
+   } cstream = {
+      .begin.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin), 0),
+      .c_begin = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0),
+      .c_pipe = KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 1, 12),
+      .disp = {
+         .hdr = KOSM_HDR(KOSM_OP_S_DISPATCH, KOSM_WORDS(struct kosm_s_dispatch), 0),
+         .grid = {1, 1, 1}, .local = {1, 1, 1},
+      },
+      .c_end = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .end = KOSM_HDR(KOSM_OP_S_END, 1, 0),
+   };
+   region_write(Z, 1, 0, &cstream, sizeof(cstream));
+   uint32_t zcm[6] = {KOSM_OP_COMMIT | 6u << 8, 0, 1, 0, 1, 0};
+   rput(Z, zcm, sizeof(zcm));
+   ctx_read(Z);
+   ctx_close_at(Z, 421);
+   if (!sentinel_ok())
+      fail("sentinel failed after ctx_close with pending compiles");
+
+   /* 5. kosm_host_stop while compiles and an encode-thread wait are pending. */
+   const uint32_t W = 43;
+   ctx_open_at(W, 896ull << 20, 431, 64u << 10);
+   kh_pipe_async_test_hold_ms = 200;
+   for (uint32_t i = 0; i < 4; i++) {
+      char src[256];
+      snprintf(src, sizeof(src),
+               "#include <metal_stdlib>\nusing namespace metal;\n"
+               "kernel void cs_main(uint tid [[thread_position_in_grid]]) { /* stop %u */ (void)tid; }\n",
+               i);
+      pipe_submit_msl(W, 8192 + i * 1024, 10 + i * 3, 11 + i * 3, "cs_main", src);
+      pipe_submit_compute(W, 12 + i * 3, 11 + i * 3);
+   }
+   region_write(W, 1, 0, &cstream, sizeof(cstream));
+   rput(W, zcm, sizeof(zcm));
+   ctx_read(W);
+   kosm_host_stop(H);
+   kh_pipe_async_test_hold_ms = 0;
+
+   printf("PASS pipe-async: K_SHOW %.2f ms during 120 ms compiles, end-to-end render+compute, "
+          "early destroy, async refusal, close-while-pending, stop-while-pending, set_clock\n",
+          show_ms);
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1954,6 +2217,8 @@ main(int argc, char **argv)
       return test_queue_wait_ctx();
    if (!strcmp(argv[1], "pipeline-quit"))
       return test_pipeline_quit();
+   if (!strcmp(argv[1], "pipe-async"))
+      return test_pipe_async();
    if (!strcmp(argv[1], "closex"))
       return test_closex(argc - 2, argv + 2);
    if (!strcmp(argv[1], "close"))

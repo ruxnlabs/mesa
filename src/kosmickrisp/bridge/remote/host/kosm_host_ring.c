@@ -251,6 +251,7 @@ kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
       if (c->q[i].done_waiting)
          pthread_cond_signal(&c->q[i].done_cond);
    pthread_mutex_unlock(&c->compl_lock);
+   kh_ctx_compile_wake(c);
    /* Wake started encode threads (and unblock any unstarted queue's show_event)
     * so display waits on unsubmitted commits never stall after refusal. */
    for (uint32_t i = 0; i < c->queues; i++) {
@@ -296,18 +297,23 @@ kh_refuse_rec(struct kh_ctx *c, uint32_t err, uint64_t pos, const uint32_t *rec,
 /* true when consumed moved: the caller, out of the lock, wakes a W6 waiter
  * (kh_maybe_irq KOSM_WAIT_CONSUMED; without it a full ring slept to the end
  * of its 100 ms slice) */
-static bool
-update_consumed(struct kh_ctx *c)
+bool
+kh_update_consumed_locked(struct kh_ctx *c)
 {
    /* compl_lock held: the ring position up to which records and their
-    * streams are decoded: our tail, or the oldest queue still behind. */
+    * streams are decoded: our tail, or the oldest queue or async compile still behind. */
    if (atomic_load_explicit(&c->gone, memory_order_relaxed))
       return false;
-   uint64_t consumed = c->tail;
+   uint64_t consumed = c->decoded_tail;
    for (uint32_t q = 0; q < c->queues; q++)
       if (c->encoded_pos[q] < c->pending_pos[q] &&
           c->encoded_pos[q] < consumed)
          consumed = c->encoded_pos[q];
+   if (c->pipe_jobs_head) {
+      uint64_t pos = kh_pipe_job_pos(c->pipe_jobs_head);
+      if (pos < consumed)
+         consumed = pos;
+   }
    uint64_t old = atomic_load_explicit((_Atomic uint64_t *)&c->hdr->consumed,
                                        memory_order_relaxed);
    if (consumed > old) {
@@ -563,7 +569,7 @@ encode_main(void *arg)
       pthread_mutex_lock(&c->compl_lock);
       c->encoded_pos[q->index] = w->ring_end;
       atomic_fetch_add_explicit(&c->reap_seq, 1, memory_order_release);
-      const bool moved = update_consumed(c);
+      const bool moved = kh_update_consumed_locked(c);
       pthread_mutex_unlock(&c->compl_lock);
       if (moved)
          kh_maybe_irq(c, KOSM_WAIT_CONSUMED);
@@ -695,6 +701,8 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
    c->kctx = kctx;
    pthread_mutex_init(&c->compl_lock, NULL);
    pthread_mutex_init(&c->buf_lock, NULL);
+   pthread_mutex_init(&c->compile_lock, NULL);
+   pthread_cond_init(&c->compile_cond, NULL);
    if (pieces) {
       char why[160] = "";
       c->block = kh_pieces_map(h, index, 0, kosm_u64_get(o->gpa), o->pad,
@@ -717,6 +725,10 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
          h->cfg.unmap(h->cfg.user, index, 0, c->block, o->size);
       if (c->residency)
          mtl_release(c->residency);
+      pthread_cond_destroy(&c->compile_cond);
+      pthread_mutex_destroy(&c->compile_lock);
+      pthread_mutex_destroy(&c->buf_lock);
+      pthread_mutex_destroy(&c->compl_lock);
       free(c->regions);
       free(c);
       return;
@@ -1225,7 +1237,8 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
    atomic_store_explicit((_Atomic uint64_t *)&c->hdr->ring_tail, c->tail,
                          memory_order_release);
    pthread_mutex_lock(&c->compl_lock);
-   const bool moved = update_consumed(c);
+   c->decoded_tail = c->tail;
+   const bool moved = kh_update_consumed_locked(c);
    pthread_mutex_unlock(&c->compl_lock);
    uint32_t irq_bits = moved ? KOSM_WAIT_CONSUMED : 0;
    if (c->values_dirty) {
@@ -1461,6 +1474,7 @@ kosm_host_start(const struct kosm_host_config *config)
    h->kb = config->kernel_block;
    pthread_mutex_init(&h->irq_lock, NULL);
    pthread_mutex_init(&h->ctx_lock, NULL);
+   pthread_mutex_init(&h->clock_lock, NULL);
 
    /* the kernel ring as the kernel set it up at probe */
    uint32_t ko = h->kb->kring_offset, ks = h->kb->kring_size;
@@ -1550,10 +1564,13 @@ kosm_host_start(const struct kosm_host_config *config)
    pthread_mutex_init(&h->gpu_history.lock, NULL);
    closer_start(h);
    kh_mapper_start(h);
+   kh_pipe_async_start(h);
    if (pthread_create(&h->ring_thread, NULL, ring_main, h) != 0) {
+      kh_pipe_async_stop(h);
       kh_mapper_stop(h);
       closer_stop(h);
       pthread_mutex_destroy(&h->gpu_history.lock);
+      pthread_mutex_destroy(&h->clock_lock);
       kh_log(h, KOSM_HOST_LOG_ERROR, "no ring thread");
       kosm_host_pipelines_destroy(h->pipelines);
       mtl_release(h->device);
@@ -1563,6 +1580,17 @@ kosm_host_start(const struct kosm_host_config *config)
    kh_log(h, KOSM_HOST_LOG_INFO, "started: %s, protocol %u.%u",
           dp->caps.name, KOSM_VERSION_MAJOR, KOSM_VERSION_MINOR);
    return h;
+}
+
+__attribute__((visibility("default"))) void
+kosm_host_set_clock(struct kosm_host *h, int64_t counter_offset)
+{
+   if (!h || !h->device || !h->dp)
+      return;
+   pthread_mutex_lock(&h->clock_lock);
+   h->cfg.counter_offset = counter_offset;
+   kh_x_clock(h->device, h->dp, counter_offset);
+   pthread_mutex_unlock(&h->clock_lock);
 }
 
 __attribute__((visibility("default"))) void
@@ -1582,6 +1610,7 @@ kosm_host_stop(struct kosm_host *h)
    atomic_store(&h->stop, true);
    kosm_host_kick(h);
    pthread_join(h->ring_thread, NULL);
+   kh_pipe_async_stop(h);
    kh_mapper_stop(h);
    closer_stop(h);
    for (uint32_t i = 0; i < KOSM_MAX_CONTEXTS; i++)
@@ -1601,6 +1630,7 @@ kosm_host_stop(struct kosm_host *h)
       close(h->kick_pipe[1]);
    }
    pthread_mutex_destroy(&h->gpu_history.lock);
+   pthread_mutex_destroy(&h->clock_lock);
    pthread_mutex_destroy(&h->ctx_lock);
    free(h);
 }

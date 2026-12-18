@@ -28,6 +28,14 @@
 
 struct kosm_host_pipelines;
 struct kosm_host_pipeline;
+struct kh_pipe_async;
+struct kh_pipe_job;
+
+enum kh_obj_state {
+   KH_OBJ_READY = 0,
+   KH_OBJ_PENDING = 1,
+   KH_OBJ_FAILED = 2,
+};
 
 /* Object kinds in a context's id table. */
 enum kh_kind {
@@ -79,6 +87,8 @@ struct kh_batch {
 struct kh_obj {
    uint32_t kind;
    uint32_t id;
+   _Atomic uint32_t state;            /* enum kh_obj_state: 0 (READY) by default */
+   _Atomic uint32_t async_refs;       /* 0 for sync objects; >= 1 for library/fn/pipeline */
    void *mtl;                         /* retained Metal object, or NULL */
    struct kosm_host_pipeline *pl;      /* pipelines */
    uint32_t fn_type;                  /* functions: KH_FN_*, 0 with no library */
@@ -291,7 +301,8 @@ struct kh_ctx {
    struct kh_map_job *maps, *maps_tail; /* ring thread until detach, then closer */
 
    uint64_t head_seen;                /* ring_head read in this pass */
-   uint64_t tail;                     /* our read position */
+   uint64_t tail;                     /* ring thread: our read position */
+   uint64_t decoded_tail;             /* compl_lock: tail published to hdr->ring_tail */
    _Atomic bool refused;
    bool decoding;                     /* ring thread: currently inside ctx_decode */
    bool residency_dirty;
@@ -313,12 +324,16 @@ struct kh_ctx {
    void *residency;
    struct kh_queue q[KOSM_MAX_QUEUES];
 
-   pthread_mutex_t compl_lock;        /* completions, consumed, graves */
+   pthread_mutex_t compl_lock;        /* completions, consumed, graves, pipe_jobs */
    _Atomic bool has_graves;           /* true while graves != NULL (updated under compl_lock) */
    _Atomic uint64_t reap_seq;         /* bumped under compl_lock on bury / done_upto / encoded_pos */
    uint64_t reap_seen;                /* ring thread: reap_seq at last kh_reap() scan */
    struct kh_grave *graves;
    struct kh_grave **graves_tail;     /* the last grave's next (NULL: &graves) */
+   pthread_mutex_t compile_lock;      /* async library/function/pipeline waiters */
+   pthread_cond_t compile_cond;
+   _Atomic uint32_t pending_compiles; /* in-flight async compile jobs for this ctx */
+   struct kh_pipe_job *pipe_jobs_head, *pipe_jobs_tail; /* under compl_lock, ordered by ring_pos */
    pthread_mutex_t buf_lock;          /* live KH_BUFFER gpu ranges (addr_check) */
    struct kh_buf_range *bufs;
    uint32_t buf_count, buf_cap;
@@ -363,6 +378,8 @@ struct kosm_host {
       struct kh_ctx *head, **tail;        /* handed, not yet taken */
    } closer;
    struct kh_mapper *mapper;          /* NULL unless explicitly enabled */
+   struct kh_pipe_async *pipe_async;  /* async library/function/pipeline worker pool */
+   pthread_mutex_t clock_lock;        /* serializes kosm_host_set_clock updates */
    uint64_t as_generation;            /* ring thread: latest issued AS generation */
    pthread_mutex_t irq_lock;
    uint64_t next_mem_ns, next_gpu_ns;
@@ -412,6 +429,7 @@ void *kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
                             uint32_t prod_queue, uint32_t prod_serial,
                             uint64_t commit_no, bool is_show,
                             uint64_t seq_or_ctx);
+bool kh_update_consumed_locked(struct kh_ctx *c);
 
 /* the record dump (kosm_host_dump.h), kosm_host_ring.c */
 bool kh_dump_on(void);
@@ -432,6 +450,23 @@ void kh_region_free(struct kh_ctx *c, const struct kosm_k_region_free *r);
 void kh_mapper_start(struct kosm_host *h);
 void kh_mapper_stop(struct kosm_host *h);
 bool kh_maps_finish(struct kh_ctx *c, bool publish);
+void kh_pipe_async_start(struct kosm_host *h);
+void kh_pipe_async_stop(struct kosm_host *h);
+void kh_ctx_compile_wake(struct kh_ctx *c);
+uint64_t kh_pipe_job_pos(const struct kh_pipe_job *j);
+bool kh_obj_wait_slow(struct kh_ctx *c, struct kh_obj *o);
+extern uint32_t kh_pipe_async_test_hold_ms;
+
+static inline bool
+kh_obj_wait(struct kh_ctx *c, struct kh_obj *o)
+{
+   uint32_t st = atomic_load_explicit(&o->state, memory_order_acquire);
+   if (__builtin_expect(st == KH_OBJ_READY, 1))
+      return true;
+   if (st == KH_OBJ_FAILED)
+      return false;
+   return kh_obj_wait_slow(c, o);
+}
 void kh_obj_release(struct kh_obj *o);
 void kh_region_release(struct kh_ctx *c, struct kh_region *r);
 void kh_ctx_release_all(struct kh_ctx *c);
