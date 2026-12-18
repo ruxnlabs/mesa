@@ -864,6 +864,29 @@ ks_submit_one(struct ks_queue *q,
          };
          memcpy(dst, &ref, sizeof(ref));
          dst += sizeof(ref);
+
+         if (util_dynarray_num_elements(&cb->query_ops, struct ks_cb_query_op) > 0) {
+            util_dynarray_foreach(&cb->query_ops, struct ks_cb_query_op, qop) {
+               struct ks_query_pool *qp = qop->pool;
+               if (!qp || !qp->shadow || qop->first_query >= qp->query_count)
+                  continue;
+               uint32_t end = MIN2(qp->query_count, qop->first_query + qop->query_count);
+               mtx_lock(&qp->lock);
+               if (qop->is_reset) {
+                  for (uint32_t qi = qop->first_query; qi < end; qi++) {
+                     qp->query_state[qi] = KS_QUERY_STATE_RESET;
+                     qp->written_commit[qi] = 0;
+                  }
+               } else {
+                  for (uint32_t qi = qop->first_query; qi < end; qi++) {
+                     qp->query_state[qi] = KS_QUERY_STATE_WRITTEN;
+                     qp->written_commit[qi] = q->commit_no;
+                     qp->written_queue[qi] = (uint8_t)q->queue_index;
+                  }
+               }
+               mtx_unlock(&qp->lock);
+            }
+         }
       }
       if (s_n > 0) {
          memcpy(dst, signals, s_n * sizeof(struct kvk_sem_op));

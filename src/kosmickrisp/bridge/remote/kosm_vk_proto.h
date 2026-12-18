@@ -438,6 +438,7 @@ KOSM_STATIC_ASSERT(sizeof(struct kvk_init_reply) == 448, "kvk_init_reply");
 #define KVK_EXT_FEAT3_SUBGROUP_ROTATE   (1u << 6)
 #define KVK_EXT_FEAT3_SUBGROUP_UNIF_CF  (1u << 7)
 #define KVK_EXT_FEAT3_WG_MEM_EXPLICIT   (1u << 8)
+#define KVK_EXT_FEAT3_QUERY_SHADOW      (1u << 9)
 
 /* ------------------------------------------------------------------------
  * Control/API record bodies (each begins with struct kvk_rec_hdr)
@@ -1195,6 +1196,14 @@ struct kvk_op_signal_semaphore {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kvk_op_signal_semaphore) == 24, "kvk_op_signal_semaphore");
 
+#define KVK_QP_FLAG_SHADOW              (1u << 0)
+
+struct kvk_query_shadow_entry {
+   uint64_t value;
+   uint64_t done_commit;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_query_shadow_entry) == 16, "kvk_query_shadow_entry");
+
 struct kvk_op_create_query_pool {
    struct kvk_rec_hdr hdr;
    uint32_t dev_id;
@@ -1205,6 +1214,13 @@ struct kvk_op_create_query_pool {
    uint32_t pipeline_stats;
 };
 KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_query_pool) == 32, "kvk_op_create_query_pool");
+
+struct kvk_op_create_query_pool_shadow {
+   struct kvk_op_create_query_pool base;
+   uint32_t shadow_region;
+   uint32_t shadow_offset;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_query_pool_shadow) == 40, "kvk_op_create_query_pool_shadow");
 
 struct kvk_op_get_query_results {
    struct kvk_rec_hdr hdr;

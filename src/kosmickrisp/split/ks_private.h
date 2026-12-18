@@ -46,6 +46,9 @@
 #define KS_EVENTS_COUNT          4096u
 #define KS_COMPL_COUNT           1024u
 #define KS_REPLY_REGION_SIZE     (2u * 1024u * 1024u)
+#define KS_QUERY_SHADOW_SIZE     (1024u * 1024u)
+#define KS_QUERY_STATE_RESET     0u
+#define KS_QUERY_STATE_WRITTEN   1u
 
 #define KS_CHUNK_SIZE            (128u * 1024u)
 #define KS_CHUNK_TAIL_RESERVE    16u
@@ -184,6 +187,14 @@ struct ks_ctx {
    uint32_t next_event_slot;
    uint32_t usable_event_slots;
    struct util_dynarray free_event_slots;
+
+   mtx_t query_shadow_lock;
+   uint32_t query_shadow_region;
+   uint32_t query_shadow_serial;
+   uint8_t *query_shadow_cpu;
+   uint64_t query_shadow_size;
+   struct util_vma_heap query_shadow_vma;
+   bool query_shadow_ready;
 };
 
 struct ks_instance {
@@ -283,6 +294,7 @@ struct ks_buffer {
    uint64_t size;
    VkBufferUsageFlags usage;
    VkBufferCreateFlags flags;
+   uint64_t bda;
 };
 
 struct ks_buffer_view {
@@ -398,6 +410,15 @@ struct ks_command_pool {
    struct list_head cmd_buffers;
 };
 
+struct ks_query_pool;
+
+struct ks_cb_query_op {
+   struct ks_query_pool *pool;
+   uint32_t first_query;
+   uint32_t query_count;
+   uint8_t is_reset;
+};
+
 struct ks_command_buffer {
    struct vk_object_base base;
    struct list_head pool_link;
@@ -411,6 +432,9 @@ struct ks_command_buffer {
    uint32_t chunk_cap;
    uint32_t *cur;
    uint32_t *end;
+
+   struct util_dynarray query_ops;
+   uint32_t cur_view_count;
 
    uint64_t last_submit_pos;
    bool used_in_primary;
@@ -452,6 +476,14 @@ struct ks_query_pool {
    uint32_t id;
    VkQueryType query_type;
    uint32_t query_count;
+
+   mtx_t lock;
+   struct kvk_query_shadow_entry *shadow;
+   uint32_t shadow_offset;
+   uint32_t shadow_bytes;
+   uint64_t *written_commit;
+   uint8_t *written_queue;
+   uint8_t *query_state;
 };
 
 VK_DEFINE_HANDLE_CASTS(ks_instance, vk.base, VkInstance, VK_OBJECT_TYPE_INSTANCE)
@@ -529,6 +561,11 @@ void ks_free_id(struct ks_ctx *ctx, uint32_t id);
 
 uint32_t ks_alloc_event_slot(struct ks_ctx *ctx);
 void ks_free_event_slot(struct ks_ctx *ctx, uint32_t slot);
+
+bool ks_query_shadow_alloc(struct ks_ctx *ctx, uint32_t bytes,
+                           uint32_t *region_out, uint32_t *offset_out,
+                           struct kvk_query_shadow_entry **cpu_out);
+void ks_query_shadow_free(struct ks_ctx *ctx, uint32_t offset, uint32_t bytes);
 
 /* Memory slab cleanup (ks_memory.c) */
 void ks_device_memory_fini(struct ks_device *dev);

@@ -142,6 +142,7 @@ struct kh_region {
    struct kosm_host *host;            /* for async unpin after context close */
    uint32_t ctx_index;
    _Atomic uint32_t refs;             /* the table's + texture/vk pins */
+   _Atomic bool buried;               /* true once queued in ctx->graves */
 };
 
 /* Something released after commits complete. */

@@ -403,7 +403,26 @@ struct kvk_tl_signal {
    uint64_t value;
 };
 
-#define KVK_COALESCE_MAX_FENCES 16u
+#define KVK_COALESCE_MAX_FENCES  16u
+#define KVK_COALESCE_MAX_WAITS   16u
+#define KVK_COALESCE_MAX_SIGNALS 16u
+#define KVK_COALESCE_MAX_QUERIES 64u
+
+struct kvk_host_query_pool {
+   struct kvk_host_dev *hdev;
+   VkQueryPool qp;
+   uint32_t query_type;
+   uint32_t query_count;
+   uint32_t shadow_region;
+   uint32_t shadow_offset;
+   _Atomic uint32_t refs;
+};
+
+struct kvk_submit_query_range {
+   struct kvk_host_query_pool *hqp;
+   uint32_t first_query;
+   uint32_t last_query; /* inclusive */
+};
 
 struct kvk_host_queue {
    struct kvk_host_dev *hdev;
@@ -428,8 +447,14 @@ struct kvk_host_queue {
    uint32_t coalesce_count;
    uint64_t coalesce_last_commit;
    uint32_t coalesce_queue_idx;
+   uint32_t coalesce_wait_count;
+   struct kvk_sem_op coalesce_waits[KVK_COALESCE_MAX_WAITS];
+   uint32_t coalesce_signal_count;
+   struct kvk_sem_op coalesce_signals[KVK_COALESCE_MAX_SIGNALS];
    uint32_t coalesce_fence_count;
    struct kvk_tl_signal coalesce_fences[KVK_COALESCE_MAX_FENCES];
+   uint32_t coalesce_query_count;
+   struct kvk_submit_query_range coalesce_queries[KVK_COALESCE_MAX_QUERIES];
 };
 
 struct kvk_host_desc_pool {
@@ -499,6 +524,8 @@ struct kvk_pending_submit {
    uint32_t fence_slot;
    uint64_t fence_val;
    bool failed;
+   uint32_t query_count;
+   struct kvk_submit_query_range *queries;
    uint32_t tl_count;
    struct kvk_tl_signal tl_signals[];
 };
@@ -538,6 +565,10 @@ struct kh_vk_ctx {
    /* Wave 3A: Host submit coalescing state & telemetry */
    bool coalesce_enabled;
    uint32_t coalesce_max;
+   uint64_t idle_spin_ns;
+   uint64_t coalesce_spin_ns;
+   uint8_t *blob_scratch;
+   uint32_t blob_scratch_cap;
    struct kvk_host_queue *open_queues[16];
    uint32_t open_queue_count;
    _Atomic uint64_t flush_wanted[KOSM_MAX_QUEUES];
@@ -588,18 +619,18 @@ kvk_raw_ext_supported(const struct kh_vk_host *vk, const char *name)
    return false;
 }
 
-static struct kvk_host_obj *
+static inline struct kvk_host_obj *
 kvk_obj_get(struct kh_vk_ctx *vk, uint32_t id, enum kvk_obj_kind kind)
 {
-   if (id == KVK_ID_NONE || id > KVK_ID_MAX)
+   if (__builtin_expect(id == KVK_ID_NONE || id > KVK_ID_MAX, 0))
       return NULL;
    struct kvk_host_obj *page = vk->pages[id >> KVK_OBJ_PAGE_BITS];
-   if (!page)
+   if (__builtin_expect(!page, 0))
       return NULL;
    struct kvk_host_obj *o = &page[id & (KVK_OBJ_PAGE_SIZE - 1u)];
-   if (o->kind == KVK_OBJ_NONE)
+   if (__builtin_expect(o->kind == KVK_OBJ_NONE, 0))
       return NULL;
-   if (kind != KVK_OBJ_NONE && o->kind != (uint8_t)kind)
+   if (__builtin_expect(kind != KVK_OBJ_NONE && o->kind != (uint8_t)kind, 0))
       return NULL;
    return o;
 }
@@ -679,6 +710,42 @@ kvk_ref_handle_release(struct kvk_ref_handle *rh)
       }
    }
    free(rh);
+}
+
+static struct kvk_host_query_pool *
+kvk_qp_new(struct kvk_host_dev *hdev, VkQueryPool qp, uint32_t query_type,
+           uint32_t query_count, uint32_t shadow_region, uint32_t shadow_offset)
+{
+   struct kvk_host_query_pool *hqp = calloc(1, sizeof(*hqp));
+   if (!hqp)
+      return NULL;
+   hqp->hdev = hdev;
+   hqp->qp = qp;
+   hqp->query_type = query_type;
+   hqp->query_count = query_count;
+   hqp->shadow_region = shadow_region;
+   hqp->shadow_offset = shadow_offset;
+   atomic_init(&hqp->refs, 1u);
+   return hqp;
+}
+
+static inline void
+kvk_qp_retain(struct kvk_host_query_pool *hqp)
+{
+   if (hqp)
+      atomic_fetch_add_explicit(&hqp->refs, 1u, memory_order_relaxed);
+}
+
+static void
+kvk_qp_release(struct kvk_host_query_pool *hqp)
+{
+   if (!hqp)
+      return;
+   if (atomic_fetch_sub_explicit(&hqp->refs, 1u, memory_order_acq_rel) != 1u)
+      return;
+   if (hqp->hdev && hqp->hdev->dev && hqp->qp && hqp->hdev->fn.DestroyQueryPool)
+      hqp->hdev->fn.DestroyQueryPool(hqp->hdev->dev, hqp->qp, NULL);
+   free(hqp);
 }
 
 static void kvk_compile_job_run(struct kvk_compile_pool *pool, struct kvk_compile_job *j);
@@ -855,9 +922,10 @@ kh_vk_region_unpin(void *user)
    if (!r)
       return;
    struct kosm_host *h = r->host;
-   uint32_t prev = atomic_fetch_sub_explicit(&r->refs, 1, memory_order_acq_rel);
+   uint32_t prev = atomic_fetch_sub_explicit(&r->refs, 1, memory_order_seq_cst);
    if (prev != 1) {
-      if (h) {
+      if (prev == 2 && h &&
+          atomic_load_explicit(&r->buried, memory_order_acquire)) {
          atomic_fetch_add_explicit(&h->vk_unpin_seq, 1, memory_order_release);
          if (h->dp &&
              atomic_load_explicit((_Atomic uint32_t *)&h->dp->helper_sleeping,
@@ -1388,6 +1456,7 @@ kh_vk_host_init(struct kosm_host *h)
       vk->ext_feature_bits3 |= KVK_EXT_FEAT3_SUBGROUP_UNIF_CF;
    if (vk->has_khr_wg_mem_explicit && vk->feats_wg_mem_explicit.workgroupMemoryExplicitLayout)
       vk->ext_feature_bits3 |= KVK_EXT_FEAT3_WG_MEM_EXPLICIT;
+   vk->ext_feature_bits3 |= KVK_EXT_FEAT3_QUERY_SHADOW;
 
    vk->GetPhysicalDeviceMemoryProperties(vk->phys, &vk->mem_props);
 
@@ -1858,6 +1927,9 @@ kvk_destroy_host_queue(struct kvk_host_queue *hq)
       if (hq->timeline_sem)
          hdev->fn.DestroySemaphore(hdev->dev, hq->timeline_sem, NULL);
    }
+   for (uint32_t i = 0; i < hq->coalesce_query_count; i++)
+      kvk_qp_release(hq->coalesce_queries[i].hqp);
+   hq->coalesce_query_count = 0;
    for (uint32_t i = 0; i < KVK_CB_SLOTS; i++)
       free(hq->slot_cbs[i]);
    free(hq);
@@ -2045,7 +2117,9 @@ kvk_destroy_device_and_children(struct kh_vk_ctx *vk, uint32_t dev_id, bool wait
                   hdev->fn.DestroySampler(hdev->dev, (VkSampler)(uintptr_t)o->vk_handle, NULL);
                break;
             case KVK_OBJ_QUERY_POOL:
-               if (o->vk_handle && hdev->fn.DestroyQueryPool)
+               if (o->extra)
+                  kvk_qp_release((struct kvk_host_query_pool *)o->extra);
+               else if (o->vk_handle && hdev->fn.DestroyQueryPool)
                   hdev->fn.DestroyQueryPool(hdev->dev, (VkQueryPool)(uintptr_t)o->vk_handle, NULL);
                break;
             case KVK_OBJ_IMAGE:
@@ -3234,9 +3308,7 @@ kvk_op_needs_flush(uint16_t op)
    case KVK_OP_DESTROY_DESC_POOL:
    case KVK_OP_RESET_DESC_POOL:
    case KVK_OP_FREE_DESC_SETS:
-   case KVK_OP_UPDATE_DESC_SETS:
    case KVK_OP_DESTROY_DESC_TEMPLATE:
-   case KVK_OP_UPDATE_DESC_TEMPLATE:
    case KVK_OP_DESTROY_RENDER_PASS:
    case KVK_OP_DESTROY_FRAMEBUFFER:
    case KVK_OP_DESTROY_SHADER_MODULE:
@@ -4128,13 +4200,20 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       size_t per_set = r.has_var_counts ? 12u : 8u;
       if (r.count > (size - sizeof(r)) / per_set)
          return VK_ERROR_INITIALIZATION_FAILED;
-      VkDescriptorSetLayout *sls = calloc(r.count, sizeof(VkDescriptorSetLayout));
-      VkDescriptorSet *sets = calloc(r.count, sizeof(VkDescriptorSet));
-      uint32_t *var_counts = r.has_var_counts ? calloc(r.count, sizeof(uint32_t)) : NULL;
+      VkDescriptorSetLayout stack_sls[16];
+      VkDescriptorSet stack_sets[16];
+      uint32_t stack_vc[16];
+      VkDescriptorSetLayout *sls =
+         r.count <= 16 ? stack_sls : calloc(r.count, sizeof(VkDescriptorSetLayout));
+      VkDescriptorSet *sets =
+         r.count <= 16 ? stack_sets : calloc(r.count, sizeof(VkDescriptorSet));
+      uint32_t *var_counts = NULL;
+      if (r.has_var_counts)
+         var_counts = r.count <= 16 ? stack_vc : calloc(r.count, sizeof(uint32_t));
       if (!sls || !sets || (r.has_var_counts && !var_counts)) {
-         free(sls);
-         free(sets);
-         free(var_counts);
+         if (sls != stack_sls) free(sls);
+         if (sets != stack_sets) free(sets);
+         if (var_counts && var_counts != stack_vc) free(var_counts);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
       const uint8_t *lp = buf + sizeof(r);
@@ -4145,9 +4224,9 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          memcpy(&lid, lp + i * 4u, 4);
          struct kvk_host_obj *lo = kvk_obj_get(vk, lid, KVK_OBJ_DESC_SET_LAYOUT);
          if (!lo) {
-            free(sls);
-            free(sets);
-            free(var_counts);
+            if (sls != stack_sls) free(sls);
+            if (sets != stack_sets) free(sets);
+            if (var_counts && var_counts != stack_vc) free(var_counts);
             return VK_ERROR_INITIALIZATION_FAILED;
          }
          sls[i] = (VkDescriptorSetLayout)(uintptr_t)lo->vk_handle;
@@ -4177,9 +4256,9 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
             kvk_desc_pool_add_set(dp, sid);
          }
       }
-      free(sls);
-      free(sets);
-      free(var_counts);
+      if (sls != stack_sls) free(sls);
+      if (sets != stack_sets) free(sets);
+      if (var_counts && var_counts != stack_vc) free(var_counts);
       return res;
    }
 
@@ -4194,7 +4273,9 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          return VK_SUCCESS;
       if ((size_t)r.count * 4u > size - sizeof(r))
          return VK_ERROR_INITIALIZATION_FAILED;
-      VkDescriptorSet *sets = calloc(r.count, sizeof(VkDescriptorSet));
+      VkDescriptorSet stack_sets[16];
+      VkDescriptorSet *sets =
+         r.count <= 16 ? stack_sets : calloc(r.count, sizeof(VkDescriptorSet));
       if (!sets)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       uint32_t valid = 0;
@@ -4215,7 +4296,7 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          res = hdev->fn.FreeDescriptorSets(hdev->dev,
                                            (VkDescriptorPool)(uintptr_t)po->vk_handle,
                                            valid, sets);
-      free(sets);
+      if (sets != stack_sets) free(sets);
       return res;
    }
 
@@ -4258,20 +4339,34 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       if ((size_t)r.copy_count * sizeof(struct kvk_copy_desc_set) > (size_t)(end - p))
          return VK_ERROR_INITIALIZATION_FAILED;
 
+      VkWriteDescriptorSet stack_w[32];
+      VkCopyDescriptorSet stack_c[16];
+      VkDescriptorImageInfo stack_img[32];
+      VkDescriptorBufferInfo stack_buf[32];
+      VkBufferView stack_tb[16];
+
       VkWriteDescriptorSet *writes =
-         r.write_count ? calloc(r.write_count, sizeof(*writes)) : NULL;
+         !r.write_count ? NULL :
+         (r.write_count <= 32 ? stack_w : calloc(r.write_count, sizeof(*writes)));
       VkCopyDescriptorSet *copies =
-         r.copy_count ? calloc(r.copy_count, sizeof(*copies)) : NULL;
-      VkDescriptorImageInfo *imgs = n_img ? calloc(n_img, sizeof(*imgs)) : NULL;
-      VkDescriptorBufferInfo *bufs = n_buf ? calloc(n_buf, sizeof(*bufs)) : NULL;
-      VkBufferView *tbs = n_tb ? calloc(n_tb, sizeof(*tbs)) : NULL;
+         !r.copy_count ? NULL :
+         (r.copy_count <= 16 ? stack_c : calloc(r.copy_count, sizeof(*copies)));
+      VkDescriptorImageInfo *imgs =
+         !n_img ? NULL :
+         (n_img <= 32 ? stack_img : calloc(n_img, sizeof(*imgs)));
+      VkDescriptorBufferInfo *bufs =
+         !n_buf ? NULL :
+         (n_buf <= 32 ? stack_buf : calloc(n_buf, sizeof(*bufs)));
+      VkBufferView *tbs =
+         !n_tb ? NULL :
+         (n_tb <= 16 ? stack_tb : calloc(n_tb, sizeof(*tbs)));
       if ((r.write_count && !writes) || (r.copy_count && !copies) ||
           (n_img && !imgs) || (n_buf && !bufs) || (n_tb && !tbs)) {
-         free(writes);
-         free(copies);
-         free(imgs);
-         free(bufs);
-         free(tbs);
+         if (writes && writes != stack_w) free(writes);
+         if (copies && copies != stack_c) free(copies);
+         if (imgs && imgs != stack_img) free(imgs);
+         if (bufs && bufs != stack_buf) free(bufs);
+         if (tbs && tbs != stack_tb) free(tbs);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
 
@@ -4286,11 +4381,15 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          struct kvk_host_obj *dso = kvk_obj_get(vk, w.dst_set, KVK_OBJ_DESC_SET);
          VkWriteDescriptorSet *dst = &writes[valid_writes];
          dst->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+         dst->pNext = NULL;
          dst->dstSet = dso ? (VkDescriptorSet)(uintptr_t)dso->vk_handle : VK_NULL_HANDLE;
          dst->dstBinding = w.dst_binding;
          dst->dstArrayElement = w.dst_array_element;
          dst->descriptorCount = w.descriptor_count;
          dst->descriptorType = (VkDescriptorType)w.descriptor_type;
+         dst->pImageInfo = NULL;
+         dst->pBufferInfo = NULL;
+         dst->pTexelBufferView = NULL;
 
          if (w.payload_kind == 0) {
             dst->pImageInfo = &imgs[ii];
@@ -4345,6 +4444,7 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          if (sso && dso) {
             VkCopyDescriptorSet *c = &copies[valid_copies++];
             c->sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+            c->pNext = NULL;
             c->srcSet = (VkDescriptorSet)(uintptr_t)sso->vk_handle;
             c->srcBinding = kc.src_binding;
             c->srcArrayElement = kc.src_array_element;
@@ -4358,11 +4458,11 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       if (valid_writes || valid_copies)
          hdev->fn.UpdateDescriptorSets(hdev->dev, valid_writes, writes, valid_copies, copies);
 
-      free(writes);
-      free(copies);
-      free(imgs);
-      free(bufs);
-      free(tbs);
+      if (writes && writes != stack_w) free(writes);
+      if (copies && copies != stack_c) free(copies);
+      if (imgs && imgs != stack_img) free(imgs);
+      if (bufs && bufs != stack_buf) free(bufs);
+      if (tbs && tbs != stack_tb) free(tbs);
       return VK_SUCCESS;
    }
 
@@ -5406,6 +5506,27 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       struct kvk_host_dev *hdev = kvk_dev_get(vk, r.dev_id);
       if (!hdev)
          return VK_ERROR_DEVICE_LOST;
+      uint32_t shadow_region = 0, shadow_offset = 0;
+      if ((hdr.flags & KVK_QP_FLAG_SHADOW) &&
+          size >= sizeof(struct kvk_op_create_query_pool_shadow) &&
+          r.query_count > 0 && r.query_count <= 16384u &&
+          (r.query_type == VK_QUERY_TYPE_OCCLUSION ||
+           r.query_type == VK_QUERY_TYPE_TIMESTAMP)) {
+         struct kvk_op_create_query_pool_shadow rs;
+         memcpy(&rs, buf, sizeof(rs));
+         if (rs.shadow_region != 0 && (rs.shadow_offset & 15u) == 0) {
+            struct kh_region *sr = kvk_region_pin(vk->ctx, rs.shadow_region);
+            if (sr) {
+               uint64_t need = (uint64_t)r.query_count * sizeof(struct kvk_query_shadow_entry);
+               if (sr->ptr && (uint64_t)rs.shadow_offset <= sr->size &&
+                   need <= sr->size - rs.shadow_offset) {
+                  shadow_region = rs.shadow_region;
+                  shadow_offset = rs.shadow_offset;
+               }
+               kh_vk_region_unpin(sr);
+            }
+         }
+      }
       VkQueryPoolCreateInfo qpci = {
          .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
          .flags = r.flags,
@@ -5415,9 +5536,18 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       };
       VkQueryPool qp = VK_NULL_HANDLE;
       VkResult res = hdev->fn.CreateQueryPool(hdev->dev, &qpci, NULL, &qp);
-      if (res == VK_SUCCESS)
-         kvk_obj_insert(vk, r.pool_id, KVK_OBJ_QUERY_POOL, r.dev_id,
-                        (uint64_t)(uintptr_t)qp, 0, NULL);
+      if (res == VK_SUCCESS) {
+         struct kvk_host_query_pool *hqp =
+            kvk_qp_new(hdev, qp, r.query_type, r.query_count, shadow_region, shadow_offset);
+         if (!hqp || !kvk_obj_insert(vk, r.pool_id, KVK_OBJ_QUERY_POOL, r.dev_id,
+                                     (uint64_t)(uintptr_t)qp, 0, hqp)) {
+            if (hqp)
+               kvk_qp_release(hqp);
+            else if (hdev->fn.DestroyQueryPool)
+               hdev->fn.DestroyQueryPool(hdev->dev, qp, NULL);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+      }
       return res;
    }
 
@@ -5429,9 +5559,13 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       struct kvk_host_dev *hdev = kvk_dev_get(vk, r.dev_id);
       struct kvk_host_obj *o = kvk_obj_get(vk, r.obj_id, KVK_OBJ_QUERY_POOL);
       if (hdev && o) {
-         if (o->vk_handle)
-            hdev->fn.DestroyQueryPool(hdev->dev, (VkQueryPool)(uintptr_t)o->vk_handle, NULL);
+         struct kvk_host_query_pool *hqp = o->extra;
+         VkQueryPool qp = (VkQueryPool)(uintptr_t)o->vk_handle;
          kvk_obj_clear(vk, r.obj_id);
+         if (hqp)
+            kvk_qp_release(hqp);
+         else if (qp && hdev->fn.DestroyQueryPool)
+            hdev->fn.DestroyQueryPool(hdev->dev, qp, NULL);
       }
       return VK_SUCCESS;
    }
@@ -5680,7 +5814,42 @@ kvk_exec_stream(struct kh_vk_ctx *vk, const uint8_t *data, uint32_t bytes,
 struct kvk_replay_state {
    bool gfx_pipe_invalid;
    bool cs_pipe_invalid;
+   struct kvk_host_queue *hq;
+   uint32_t cur_view_count;
 };
+
+static void
+kvk_hq_note_query_write(struct kvk_host_queue *hq, struct kvk_host_query_pool *hqp,
+                        uint32_t first_query, uint32_t count)
+{
+   if (!hq || !hqp || !hqp->shadow_region || count == 0 || first_query >= hqp->query_count)
+      return;
+   uint32_t last_query = first_query + count - 1u;
+   if (last_query >= hqp->query_count)
+      last_query = hqp->query_count - 1u;
+
+   /* Coalesce overlapping or strictly adjacent ranges on the same query pool. */
+   for (uint32_t i = 0; i < hq->coalesce_query_count; i++) {
+      struct kvk_submit_query_range *qr = &hq->coalesce_queries[i];
+      if (qr->hqp == hqp &&
+          first_query <= qr->last_query + 1u &&
+          last_query + 1u >= qr->first_query) {
+         if (first_query < qr->first_query)
+            qr->first_query = first_query;
+         if (last_query > qr->last_query)
+            qr->last_query = last_query;
+         return;
+      }
+   }
+   if (hq->coalesce_query_count < KVK_COALESCE_MAX_QUERIES) {
+      kvk_qp_retain(hqp);
+      hq->coalesce_queries[hq->coalesce_query_count++] = (struct kvk_submit_query_range){
+         .hqp = hqp,
+         .first_query = first_query,
+         .last_query = last_query,
+      };
+   }
+}
 
 static void
 kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
@@ -5693,6 +5862,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
    struct kosm_ref cur = first;
    struct kh_region *r = NULL;
    uint64_t pos = 0;
+   _Alignas(8) uint8_t stack_rec[4096];
 
    for (uint32_t chunks = 0; chunks < KVK_MAX_CHUNKS_PER_CB; chunks++) {
       if (r)
@@ -5722,7 +5892,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
          const uint8_t *body;
          uint32_t body_bytes;
          bool extended = (words == 0);
-         if (extended) {
+         if (__builtin_expect(extended, 0)) {
             if (pos + 8u > r->size) {
                kh_vk_region_unpin(r);
                return;
@@ -5738,7 +5908,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             body_bytes = total_bytes - 8u;
          } else {
             total_bytes = words * 4u;
-            if ((uint64_t)total_bytes > r->size - pos) {
+            if (__builtin_expect((uint64_t)total_bytes > r->size - pos, 0)) {
                kh_vk_region_unpin(r);
                return;
             }
@@ -5747,21 +5917,28 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
          }
 
          /* Copy into local scratch buffer for safe single-read access. */
-         _Alignas(8) uint8_t stack_rec[4096];
          uint8_t *heap_rec = NULL;
          uint8_t *rec = stack_rec;
          uint32_t rec_len = 4u + body_bytes;
-         if (rec_len > sizeof(stack_rec)) {
-            heap_rec = malloc(rec_len);
-            if (!heap_rec) {
-               kh_vk_region_unpin(r);
-               return;
+         if (__builtin_expect(!extended && total_bytes <= 64u, 1)) {
+            uint32_t *dst32 = (uint32_t *)stack_rec;
+            const uint32_t *src32 = (const uint32_t *)(r->ptr + pos);
+            dst32[0] = hdr;
+            for (uint32_t wi = 1u; wi < words; wi++)
+               dst32[wi] = src32[wi];
+         } else {
+            if (__builtin_expect(rec_len > sizeof(stack_rec), 0)) {
+               heap_rec = malloc(rec_len);
+               if (!heap_rec) {
+                  kh_vk_region_unpin(r);
+                  return;
+               }
+               rec = heap_rec;
             }
-            rec = heap_rec;
+            memcpy(rec, &hdr, 4);
+            if (body_bytes)
+               memcpy(rec + 4u, body, body_bytes);
          }
-         memcpy(rec, &hdr, 4);
-         if (body_bytes)
-            memcpy(rec + 4u, body, body_bytes);
          pos += total_bytes;
 
          uint32_t rec_words = rec_len / 4u;
@@ -6009,6 +6186,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
                      .pStencilAttachment = cmd.has_stencil ? &stencil_att : NULL,
                   };
                   hdev->fn.CmdBeginRendering(cb, &ri);
+                  rst->cur_view_count = cmd.view_mask ? (uint32_t)__builtin_popcount(cmd.view_mask) : 1u;
                }
             }
             break;
@@ -6016,6 +6194,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
          case KVK_CMD_END_RENDERING:
             if (hdev->fn.CmdEndRendering)
                hdev->fn.CmdEndRendering(cb);
+            rst->cur_view_count = 1u;
             break;
 
          case KVK_CMD_DRAW:
@@ -6513,8 +6692,12 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
                struct kvk_cmd_query cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                struct kvk_host_obj *qo = kvk_obj_get(vk, cmd.pool_id, KVK_OBJ_QUERY_POOL);
-               if (qo)
+               if (qo) {
                   hdev->fn.CmdEndQuery(cb, (VkQueryPool)(uintptr_t)qo->vk_handle, cmd.first_query);
+                  kvk_hq_note_query_write(rst->hq, (struct kvk_host_query_pool *)qo->extra,
+                                          cmd.first_query,
+                                          rst->cur_view_count ? rst->cur_view_count : 1u);
+               }
             }
             break;
 
@@ -6523,10 +6706,14 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
                struct kvk_cmd_query cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                struct kvk_host_obj *qo = kvk_obj_get(vk, cmd.pool_id, KVK_OBJ_QUERY_POOL);
-               if (qo)
+               if (qo) {
                   hdev->fn.CmdWriteTimestamp(
                      cb, (VkPipelineStageFlagBits)(cmd.count_or_stage ? cmd.count_or_stage : arg),
                      (VkQueryPool)(uintptr_t)qo->vk_handle, cmd.first_query);
+                  kvk_hq_note_query_write(rst->hq, (struct kvk_host_query_pool *)qo->extra,
+                                          cmd.first_query,
+                                          rst->cur_view_count ? rst->cur_view_count : 1u);
+               }
             }
             break;
 
@@ -7303,9 +7490,13 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
                struct kvk_cmd_query_indexed cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                struct kvk_host_obj *qo = kvk_obj_get(vk, cmd.pool_id, KVK_OBJ_QUERY_POOL);
-               if (qo)
+               if (qo) {
                   hdev->fn.CmdEndQueryIndexedEXT(cb, (VkQueryPool)(uintptr_t)qo->vk_handle,
                                                  cmd.query, cmd.index);
+                  kvk_hq_note_query_write(rst->hq, (struct kvk_host_query_pool *)qo->extra,
+                                          cmd.query,
+                                          rst->cur_view_count ? rst->cur_view_count : 1u);
+               }
             }
             break;
 
@@ -7893,7 +8084,9 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
                         const struct kvk_tl_signal *extra_fences,
                         uint32_t extra_fence_count,
                         const struct kvk_sem_op *waits, uint32_t wait_count,
-                        const struct kvk_sem_op *signals, uint32_t signal_count)
+                        const struct kvk_sem_op *signals, uint32_t signal_count,
+                        const struct kvk_submit_query_range *queries,
+                        uint32_t query_count)
 {
    struct kh_ctx *c = vk->ctx;
    struct kvk_host_dev *hdev = hq->hdev;
@@ -7918,6 +8111,8 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
       if (wvals != stack_wval) free(wvals);
       if (ssems != stack_ssem) free(ssems);
       if (svals != stack_sval) free(svals);
+      for (uint32_t i = 0; i < query_count; i++)
+         kvk_qp_release(queries[i].hqp);
       return KOSM_ERR_NO_MEMORY;
    }
 
@@ -7959,14 +8154,18 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
    scnt++;
 
    uint32_t total_tl = tl_cnt + extra_fence_count;
-   struct kvk_pending_submit *item =
-      calloc(1, sizeof(*item) + (size_t)total_tl * sizeof(struct kvk_tl_signal));
+   size_t item_sz = sizeof(struct kvk_pending_submit) +
+                    (size_t)total_tl * sizeof(struct kvk_tl_signal) +
+                    (size_t)query_count * sizeof(struct kvk_submit_query_range);
+   struct kvk_pending_submit *item = calloc(1, item_sz);
    if (!item) {
       if (wsems != stack_wsem) free(wsems);
       if (wstages != stack_wstage) free(wstages);
       if (wvals != stack_wval) free(wvals);
       if (ssems != stack_ssem) free(ssems);
       if (svals != stack_sval) free(svals);
+      for (uint32_t i = 0; i < query_count; i++)
+         kvk_qp_release(queries[i].hqp);
       return KOSM_ERR_NO_MEMORY;
    }
    item->hq = hq;
@@ -7975,6 +8174,11 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
    item->queue_idx = q_idx;
    item->fence_slot = fence_slot;
    item->fence_val = fence_val;
+   item->query_count = query_count;
+   if (query_count > 0) {
+      item->queries = (struct kvk_submit_query_range *)(item->tl_signals + total_tl);
+      memcpy(item->queries, queries, (size_t)query_count * sizeof(*queries));
+   }
    item->tl_count = 0;
    for (uint32_t i = 0; i < extra_fence_count && item->tl_count < total_tl; i++) {
       if (extra_fences[i].event_slot != KVK_SYNC_NONE &&
@@ -8073,10 +8277,7 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
 }
 
 static uint32_t
-kvk_queue_flush_coalesced(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
-                          uint32_t fence_slot, uint64_t fence_val,
-                          const struct kvk_sem_op *waits, uint32_t wait_count,
-                          const struct kvk_sem_op *signals, uint32_t signal_count)
+kvk_queue_flush_coalesced(struct kh_vk_ctx *vk, struct kvk_host_queue *hq)
 {
    if (!hq || !hq->coalesce_open)
       return KOSM_ERR_NONE;
@@ -8084,27 +8285,47 @@ kvk_queue_flush_coalesced(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
    uint32_t cb_count = hq->coalesce_cb_count;
    uint32_t q_idx = hq->coalesce_queue_idx;
    uint64_t last_commit = hq->coalesce_last_commit;
+   uint32_t wait_n = hq->coalesce_wait_count;
+   uint32_t sig_n = hq->coalesce_signal_count;
    uint32_t extra_fences_n = hq->coalesce_fence_count;
+   uint32_t query_n = hq->coalesce_query_count;
+   struct kvk_sem_op waits[KVK_COALESCE_MAX_WAITS];
+   struct kvk_sem_op signals[KVK_COALESCE_MAX_SIGNALS];
    struct kvk_tl_signal extra_fences[KVK_COALESCE_MAX_FENCES];
+   struct kvk_submit_query_range queries[KVK_COALESCE_MAX_QUERIES];
+   if (wait_n > 0)
+      memcpy(waits, hq->coalesce_waits, wait_n * sizeof(waits[0]));
+   if (sig_n > 0)
+      memcpy(signals, hq->coalesce_signals, sig_n * sizeof(signals[0]));
    if (extra_fences_n > 0)
       memcpy(extra_fences, hq->coalesce_fences,
              extra_fences_n * sizeof(extra_fences[0]));
+   if (query_n > 0)
+      memcpy(queries, hq->coalesce_queries, query_n * sizeof(queries[0]));
    hq->coalesce_open = false;
    hq->coalesce_cb_count = 0;
    hq->coalesce_count = 0;
+   hq->coalesce_wait_count = 0;
+   hq->coalesce_signal_count = 0;
    hq->coalesce_fence_count = 0;
+   hq->coalesce_query_count = 0;
    kvk_open_queues_remove(vk, hq);
 
    struct kh_ctx *c = vk->ctx;
    if (atomic_load_explicit(&c->refused, memory_order_acquire) ||
-       atomic_load_explicit(&c->host->stop, memory_order_acquire))
+       atomic_load_explicit(&c->host->stop, memory_order_acquire)) {
+      for (uint32_t i = 0; i < query_n; i++)
+         kvk_qp_release(queries[i].hqp);
       return KOSM_ERR_NONE;
+   }
 
    return kvk_queue_submit_native(vk, hq, q_idx, hq->slot_cbs[slot], cb_count, slot,
-                                  last_commit, fence_slot, fence_val,
+                                  last_commit, KVK_SYNC_NONE, 0,
                                   extra_fences_n ? extra_fences : NULL,
                                   extra_fences_n,
-                                  waits, wait_count, signals, signal_count);
+                                  wait_n ? waits : NULL, wait_n,
+                                  sig_n ? signals : NULL, sig_n,
+                                  query_n ? queries : NULL, query_n);
 }
 
 static void
@@ -8112,7 +8333,7 @@ kvk_flush_all_coalesced(struct kh_vk_ctx *vk)
 {
    while (vk->open_queue_count > 0) {
       struct kvk_host_queue *hq = vk->open_queues[vk->open_queue_count - 1];
-      kvk_queue_flush_coalesced(vk, hq, KVK_SYNC_NONE, 0, NULL, 0, NULL, 0);
+      kvk_queue_flush_coalesced(vk, hq);
    }
 }
 
@@ -8122,7 +8343,144 @@ kvk_flush_dev_coalesced(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev)
    for (uint32_t i = vk->open_queue_count; i > 0; i--) {
       struct kvk_host_queue *hq = vk->open_queues[i - 1];
       if (hq->hdev == hdev)
-         kvk_queue_flush_coalesced(vk, hq, KVK_SYNC_NONE, 0, NULL, 0, NULL, 0);
+         kvk_queue_flush_coalesced(vk, hq);
+   }
+}
+
+/* Check whether an incoming submit on the same host queue can merge into the
+ * currently open coalesced batch. All incoming wait semaphores must already be
+ * satisfied by hq->coalesce_signals (binary signals are canceled on wait;
+ * timeline signals must reach >= wait value), and incoming signals must fit
+ * without duplicating an unconsumed binary semaphore. */
+static bool
+kvk_can_coalesce_into_open(const struct kvk_host_queue *hq, uint32_t q_idx,
+                           uint32_t cb_count, uint32_t fence_slot,
+                           const struct kvk_sem_op *waits, uint32_t wait_count,
+                           const struct kvk_sem_op *signals, uint32_t signal_count,
+                           uint32_t coalesce_max, uint32_t *consumed_bin_mask_out)
+{
+   if (!hq->coalesce_open || hq->coalesce_queue_idx != q_idx)
+      return false;
+   if (hq->coalesce_count >= coalesce_max ||
+       hq->coalesce_cb_count + cb_count > 64u)
+      return false;
+   if (fence_slot != KVK_SYNC_NONE &&
+       hq->coalesce_fence_count >= KVK_COALESCE_MAX_FENCES)
+      return false;
+
+   uint32_t consumed_bin_mask = 0;
+   for (uint32_t w = 0; w < wait_count; w++) {
+      struct kvk_sem_op wop;
+      memcpy(&wop, &waits[w], sizeof(wop));
+      if (wop.sem_id == KVK_ID_NONE)
+         continue;
+      bool matched = false;
+      for (uint32_t s = 0; s < hq->coalesce_signal_count; s++) {
+         const struct kvk_sem_op *sop = &hq->coalesce_signals[s];
+         if (sop->sem_id != wop.sem_id)
+            continue;
+         if (wop.event_slot == KVK_SYNC_NONE) {
+            if (sop->event_slot == KVK_SYNC_NONE && !(consumed_bin_mask & (1u << s))) {
+               consumed_bin_mask |= (1u << s);
+               matched = true;
+               break;
+            }
+         } else {
+            if (sop->event_slot != KVK_SYNC_NONE &&
+                kosm_u64_get(sop->value) >= kosm_u64_get(wop.value)) {
+               matched = true;
+               break;
+            }
+         }
+      }
+      if (!matched)
+         return false;
+   }
+
+   /* Count surviving signals after canceling matched binary signals and verify
+    * incoming signals fit without duplicating any live binary semaphore. */
+   uint32_t live_sigs = 0;
+   for (uint32_t s = 0; s < hq->coalesce_signal_count; s++) {
+      if (!(consumed_bin_mask & (1u << s)))
+         live_sigs++;
+   }
+
+   uint32_t added = 0;
+   for (uint32_t i = 0; i < signal_count; i++) {
+      struct kvk_sem_op sop;
+      memcpy(&sop, &signals[i], sizeof(sop));
+      if (sop.sem_id == KVK_ID_NONE)
+         continue;
+      bool dup_tl = false;
+      for (uint32_t s = 0; s < hq->coalesce_signal_count; s++) {
+         if (consumed_bin_mask & (1u << s))
+            continue;
+         if (hq->coalesce_signals[s].sem_id == sop.sem_id) {
+            if (sop.event_slot == KVK_SYNC_NONE)
+               return false; /* binary semaphore signaled twice without wait */
+            dup_tl = true;
+            break;
+         }
+      }
+      if (!dup_tl) {
+         /* Also reject duplicate binary semaphore within signals[] itself. */
+         for (uint32_t j = 0; j < i; j++) {
+            struct kvk_sem_op prev;
+            memcpy(&prev, &signals[j], sizeof(prev));
+            if (prev.sem_id == sop.sem_id) {
+               if (sop.event_slot == KVK_SYNC_NONE)
+                  return false;
+               dup_tl = true;
+               break;
+            }
+         }
+         if (!dup_tl)
+            added++;
+      }
+   }
+
+   if (live_sigs + added > KVK_COALESCE_MAX_SIGNALS)
+      return false;
+
+   *consumed_bin_mask_out = consumed_bin_mask;
+   return true;
+}
+
+static void
+kvk_coalesce_apply_sems(struct kvk_host_queue *hq, uint32_t consumed_bin_mask,
+                        const struct kvk_sem_op *signals, uint32_t signal_count)
+{
+   /* Compact out consumed binary signals. */
+   if (consumed_bin_mask) {
+      uint32_t dst = 0;
+      for (uint32_t s = 0; s < hq->coalesce_signal_count; s++) {
+         if (!(consumed_bin_mask & (1u << s)))
+            hq->coalesce_signals[dst++] = hq->coalesce_signals[s];
+      }
+      hq->coalesce_signal_count = dst;
+   }
+
+   /* Merge incoming signals (timeline semaphores keep max value). */
+   for (uint32_t i = 0; i < signal_count; i++) {
+      struct kvk_sem_op sop;
+      memcpy(&sop, &signals[i], sizeof(sop));
+      if (sop.sem_id == KVK_ID_NONE)
+         continue;
+      bool merged = false;
+      if (sop.event_slot != KVK_SYNC_NONE) {
+         for (uint32_t s = 0; s < hq->coalesce_signal_count; s++) {
+            if (hq->coalesce_signals[s].sem_id == sop.sem_id) {
+               uint64_t cur_v = kosm_u64_get(hq->coalesce_signals[s].value);
+               uint64_t new_v = kosm_u64_get(sop.value);
+               if (new_v > cur_v)
+                  hq->coalesce_signals[s].value = sop.value;
+               merged = true;
+               break;
+            }
+         }
+      }
+      if (!merged && hq->coalesce_signal_count < KVK_COALESCE_MAX_SIGNALS)
+         hq->coalesce_signals[hq->coalesce_signal_count++] = sop;
    }
 }
 
@@ -8162,51 +8520,60 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
    uint64_t guest_commit = kosm_u64_get(sub.commit_no);
    uint64_t fence_val = kosm_u64_get(sub.fence_val);
 
-   /* If this submit has wait semaphores (or targets a different guest queue index),
-    * flush any already-open coalesced CB first so earlier work is never delayed
-    * behind this submit's semaphore waits. */
-   if (hq->coalesce_open && (sub.wait_count > 0 || hq->coalesce_queue_idx != q_idx)) {
-      uint32_t ferr = kvk_queue_flush_coalesced(vk, hq, KVK_SYNC_NONE, 0, NULL, 0, NULL, 0);
-      if (ferr)
-         return ferr;
+   uint32_t consumed_bin_mask = 0;
+   bool join_open = false;
+   if (hq->coalesce_open) {
+      if (vk->coalesce_enabled &&
+          kvk_can_coalesce_into_open(hq, q_idx, sub.cb_count, sub.fence_slot,
+                                     waits, sub.wait_count, signals, sub.signal_count,
+                                     vk->coalesce_max, &consumed_bin_mask)) {
+         join_open = true;
+      } else {
+         uint32_t ferr = kvk_queue_flush_coalesced(vk, hq);
+         if (ferr)
+            return ferr;
+      }
    }
 
    /* Empty command-buffer submit (pure sync / semaphore / fence submit) */
    if (sub.cb_count == 0) {
-      if (hq->coalesce_open) {
+      if (join_open) {
+         kvk_coalesce_apply_sems(hq, consumed_bin_mask, signals, sub.signal_count);
          if (guest_commit > hq->coalesce_last_commit)
             hq->coalesce_last_commit = guest_commit;
          hq->coalesce_count++;
          vk->guest_submits++;
          vk->coalesced_submits++;
-         uint32_t flush_fence_slot = sub.fence_slot;
-         uint64_t flush_fence_val = fence_val;
          if (sub.fence_slot != KVK_SYNC_NONE &&
              hq->coalesce_fence_count < KVK_COALESCE_MAX_FENCES) {
             hq->coalesce_fences[hq->coalesce_fence_count].event_slot = sub.fence_slot;
             hq->coalesce_fences[hq->coalesce_fence_count].value = fence_val;
             hq->coalesce_fence_count++;
-            flush_fence_slot = KVK_SYNC_NONE;
-            flush_fence_val = 0;
          }
          uint64_t wanted = atomic_load_explicit(&vk->flush_wanted[q_idx], memory_order_acquire);
          uint64_t handed = atomic_load_explicit(&c->q[q_idx].handed, memory_order_relaxed);
-         if (!vk->coalesce_enabled || flush_fence_slot != KVK_SYNC_NONE ||
-             sub.signal_count > 0 || hq->coalesce_count >= vk->coalesce_max ||
+         if (hq->coalesce_count >= vk->coalesce_max ||
              hq->coalesce_fence_count >= KVK_COALESCE_MAX_FENCES ||
              (wanted > handed && hq->coalesce_last_commit >= wanted)) {
-            return kvk_queue_flush_coalesced(vk, hq, flush_fence_slot, flush_fence_val,
-                                             NULL, 0, signals, sub.signal_count);
+            return kvk_queue_flush_coalesced(vk, hq);
          }
          return KOSM_ERR_NONE;
       }
       vk->guest_submits++;
       return kvk_queue_submit_native(vk, hq, q_idx, NULL, 0, 0, guest_commit,
                                      sub.fence_slot, fence_val, NULL, 0,
-                                     waits, sub.wait_count, signals, sub.signal_count);
+                                     waits, sub.wait_count, signals, sub.signal_count,
+                                     NULL, 0);
    }
 
    /* Open a fresh native CB slot if not currently coalescing on this queue. */
+   const bool need_chain_barrier = join_open && (sub.wait_count > 0);
+   const bool fit_in_coalesce =
+      vk->coalesce_enabled &&
+      sub.wait_count <= KVK_COALESCE_MAX_WAITS &&
+      sub.signal_count <= KVK_COALESCE_MAX_SIGNALS &&
+      sub.cb_count <= 64u;
+
    if (!hq->coalesce_open) {
       if (vk->open_queue_count >= 16u)
          kvk_flush_all_coalesced(vk);
@@ -8238,9 +8605,16 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
       hq->coalesce_slot = slot;
       hq->coalesce_cb_count = 0;
       hq->coalesce_count = 0;
+      hq->coalesce_wait_count = 0;
+      hq->coalesce_signal_count = 0;
       hq->coalesce_fence_count = 0;
+      hq->coalesce_query_count = 0;
       hq->coalesce_last_commit = guest_commit;
       hq->coalesce_queue_idx = q_idx;
+      if (fit_in_coalesce && sub.wait_count > 0) {
+         memcpy(hq->coalesce_waits, waits, sub.wait_count * sizeof(waits[0]));
+         hq->coalesce_wait_count = sub.wait_count;
+      }
       kvk_open_queues_add(vk, hq);
    }
 
@@ -8257,9 +8631,23 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
          return KOSM_ERR_NO_MEMORY;
       hq->coalesce_cb_count++;
       hdev->fn.BeginCommandBuffer(cb, &cbbi);
+      if (i == 0 && need_chain_barrier && hdev->fn.CmdPipelineBarrier) {
+         VkMemoryBarrier mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+         };
+         hdev->fn.CmdPipelineBarrier(cb,
+                                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     0, 1, &mb, 0, NULL, 0, NULL);
+      }
       struct kosm_ref cref;
       memcpy(&cref, &cb_chunks[i], sizeof(cref));
-      struct kvk_replay_state rst = {0};
+      struct kvk_replay_state rst = {
+         .hq = hq,
+         .cur_view_count = 1u,
+      };
       kvk_replay_cb_chain(vk, hdev, cb, cref, 0, &rst);
       hdev->fn.EndCommandBuffer(cb);
    }
@@ -8271,31 +8659,44 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
    if (hq->coalesce_count > 1u)
       vk->coalesced_submits++;
 
-   uint32_t flush_fence_slot = sub.fence_slot;
-   uint64_t flush_fence_val = fence_val;
+   if (!join_open && !fit_in_coalesce) {
+      /* Oversized submit (or coalescing disabled): flush immediately with raw waits/signals. */
+      uint32_t slot = hq->coalesce_slot;
+      uint32_t cb_count = hq->coalesce_cb_count;
+      uint32_t query_n = hq->coalesce_query_count;
+      struct kvk_submit_query_range queries[KVK_COALESCE_MAX_QUERIES];
+      if (query_n > 0)
+         memcpy(queries, hq->coalesce_queries, query_n * sizeof(queries[0]));
+      hq->coalesce_open = false;
+      hq->coalesce_cb_count = 0;
+      hq->coalesce_count = 0;
+      hq->coalesce_wait_count = 0;
+      hq->coalesce_signal_count = 0;
+      hq->coalesce_fence_count = 0;
+      hq->coalesce_query_count = 0;
+      kvk_open_queues_remove(vk, hq);
+      return kvk_queue_submit_native(vk, hq, q_idx, hq->slot_cbs[slot], cb_count, slot,
+                                     guest_commit, sub.fence_slot, fence_val, NULL, 0,
+                                     waits, sub.wait_count, signals, sub.signal_count,
+                                     query_n ? queries : NULL, query_n);
+   }
+
+   kvk_coalesce_apply_sems(hq, consumed_bin_mask, signals, sub.signal_count);
    if (sub.fence_slot != KVK_SYNC_NONE &&
        hq->coalesce_fence_count < KVK_COALESCE_MAX_FENCES) {
       hq->coalesce_fences[hq->coalesce_fence_count].event_slot = sub.fence_slot;
       hq->coalesce_fences[hq->coalesce_fence_count].value = fence_val;
       hq->coalesce_fence_count++;
-      flush_fence_slot = KVK_SYNC_NONE;
-      flush_fence_val = 0;
    }
 
    uint64_t wanted = atomic_load_explicit(&vk->flush_wanted[q_idx], memory_order_acquire);
    uint64_t handed = atomic_load_explicit(&c->q[q_idx].handed, memory_order_relaxed);
-   const bool flush_now = !vk->coalesce_enabled ||
-                          flush_fence_slot != KVK_SYNC_NONE ||
-                          sub.signal_count > 0 ||
-                          sub.wait_count > 0 ||
-                          hq->coalesce_count >= vk->coalesce_max ||
+   const bool flush_now = hq->coalesce_count >= vk->coalesce_max ||
                           hq->coalesce_cb_count >= 64u ||
                           hq->coalesce_fence_count >= KVK_COALESCE_MAX_FENCES ||
                           (wanted > handed && hq->coalesce_last_commit >= wanted);
-   if (flush_now) {
-      return kvk_queue_flush_coalesced(vk, hq, flush_fence_slot, flush_fence_val,
-                                       waits, sub.wait_count, signals, sub.signal_count);
-   }
+   if (flush_now)
+      return kvk_queue_flush_coalesced(vk, hq);
    return KOSM_ERR_NONE;
 }
 
@@ -8384,6 +8785,53 @@ kvk_retire_submit(struct kh_vk_ctx *vk, struct kvk_pending_submit *item)
 {
    struct kh_ctx *c = vk->ctx;
    bool kick_reap = false;
+
+   /* Populate guest-visible query shadow memory BEFORE publishing fences,
+    * timeline semaphores, or completed[] so guest vkGetQueryPoolResults can
+    * read completed results directly from shared memory without a sync RPC. */
+   if (!item->failed && item->query_count > 0 &&
+       !atomic_load_explicit(&c->gone, memory_order_acquire)) {
+      uint64_t stack_pairs[256]; /* up to 128 queries (value + avail) */
+      for (uint32_t qi = 0; qi < item->query_count; qi++) {
+         struct kvk_host_query_pool *hqp = item->queries[qi].hqp;
+         uint32_t first = item->queries[qi].first_query;
+         uint32_t last = item->queries[qi].last_query;
+         if (!hqp || !hqp->shadow_region || !hqp->hdev || !hqp->hdev->dev ||
+             !hqp->hdev->fn.GetQueryPoolResults || first > last || last >= hqp->query_count)
+            continue;
+         uint32_t cnt = last - first + 1u;
+         uint64_t *pairs = (cnt <= 128u) ? stack_pairs : malloc((size_t)cnt * 16u);
+         if (!pairs)
+            continue;
+         VkResult qres = hqp->hdev->fn.GetQueryPoolResults(
+            hqp->hdev->dev, hqp->qp, first, cnt, (size_t)cnt * 16u, pairs, 16u,
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+         if (qres == VK_SUCCESS || qres == VK_NOT_READY) {
+            struct kh_region *sr = kvk_region_pin_once(c, hqp->shadow_region);
+            if (sr) {
+               uint64_t need = (uint64_t)(last + 1u) * sizeof(struct kvk_query_shadow_entry);
+               if (sr->ptr && (uint64_t)hqp->shadow_offset <= sr->size &&
+                   need <= sr->size - hqp->shadow_offset) {
+                  struct kvk_query_shadow_entry *entries =
+                     (struct kvk_query_shadow_entry *)(sr->ptr + hqp->shadow_offset);
+                  for (uint32_t k = 0; k < cnt; k++) {
+                     if (pairs[2u * k + 1u] != 0) {
+                        entries[first + k].value = pairs[2u * k];
+                        atomic_store_explicit(
+                           (_Atomic uint64_t *)&entries[first + k].done_commit,
+                           item->guest_commit, memory_order_release);
+                     }
+                  }
+               }
+               kh_vk_region_unpin(sr);
+            }
+         }
+         if (pairs != stack_pairs)
+            free(pairs);
+      }
+   }
+   for (uint32_t qi = 0; qi < item->query_count; qi++)
+      kvk_qp_release(item->queries[qi].hqp);
 
    pthread_mutex_lock(&c->compl_lock);
    const bool gone = atomic_load_explicit(&c->gone, memory_order_relaxed);
@@ -8558,6 +9006,7 @@ kvk_decode_main(void *arg)
    pthread_setname_np("kvk-decode");
    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
+   bool had_work = false;
    for (;;) {
       if (atomic_load_explicit(&vk->stop, memory_order_acquire) ||
           atomic_load_explicit(&c->refused, memory_order_acquire) ||
@@ -8569,15 +9018,17 @@ kvk_decode_main(void *arg)
                                            memory_order_acquire);
       if (head == vk->tail) {
          if (vk->open_queue_count > 0) {
-            if (!kvk_has_flush_wanted(vk)) {
-               uint64_t spin_end = kh_now_ns() + 20000ull; /* 20 us mid-frame spin */
-               while (kh_now_ns() < spin_end) {
+            if (!kvk_has_flush_wanted(vk) && vk->coalesce_spin_ns > 0) {
+               uint64_t spin_end = kh_now_ns() + vk->coalesce_spin_ns;
+               for (uint32_t iter = 0;; iter++) {
                   head = atomic_load_explicit((_Atomic uint64_t *)&c->hdr->ring_head,
                                               memory_order_acquire);
                   if (head != vk->tail || kvk_has_flush_wanted(vk) ||
                       atomic_load_explicit(&vk->stop, memory_order_acquire) ||
                       atomic_load_explicit(&c->refused, memory_order_acquire) ||
                       atomic_load_explicit(&h->stop, memory_order_acquire))
+                     break;
+                  if ((iter & 63u) == 63u && kh_now_ns() >= spin_end)
                      break;
                   __asm__ __volatile__("yield");
                }
@@ -8597,21 +9048,27 @@ kvk_decode_main(void *arg)
                                      memory_order_relaxed) != vk->tail)
                kvk_publish_tail(vk);
 
-            /* Brief intra-frame spin so consecutive guest publishes do not pay
-             * a doorbell VMEXIT + kosm-ring wakeup + cond_signal round-trip. */
-            uint64_t idle_spin_end = kh_now_ns() + 25000ull; /* 25 us */
-            while (kh_now_ns() < idle_spin_end) {
-               head = atomic_load_explicit((_Atomic uint64_t *)&c->hdr->ring_head,
-                                           memory_order_acquire);
-               if (head != vk->tail ||
-                   atomic_load_explicit(&vk->stop, memory_order_acquire) ||
-                   atomic_load_explicit(&c->refused, memory_order_acquire) ||
-                   atomic_load_explicit(&h->stop, memory_order_acquire))
-                  break;
-               __asm__ __volatile__("yield");
+            /* Brief adaptive intra-frame spin only right after active work so
+             * back-to-back guest publishes skip doorbell VMEXITs without burning
+             * P-core time on idle/spurious wakeups or tight mach_absolute_time loops. */
+            if (had_work && vk->idle_spin_ns > 0) {
+               had_work = false;
+               uint64_t idle_spin_end = kh_now_ns() + vk->idle_spin_ns;
+               for (uint32_t iter = 0;; iter++) {
+                  head = atomic_load_explicit((_Atomic uint64_t *)&c->hdr->ring_head,
+                                              memory_order_acquire);
+                  if (head != vk->tail ||
+                      atomic_load_explicit(&vk->stop, memory_order_acquire) ||
+                      atomic_load_explicit(&c->refused, memory_order_acquire) ||
+                      atomic_load_explicit(&h->stop, memory_order_acquire))
+                     break;
+                  if ((iter & 63u) == 63u && kh_now_ns() >= idle_spin_end)
+                     break;
+                  __asm__ __volatile__("yield");
+               }
+               if (head != vk->tail)
+                  continue;
             }
-            if (head != vk->tail)
-               continue;
 
             pthread_mutex_lock(&vk->decode_lock);
             atomic_store_explicit((_Atomic uint32_t *)&c->hdr->vk_sleeping, 1u,
@@ -8708,12 +9165,34 @@ kvk_decode_main(void *arg)
                err = KOSM_ERR_REGION;
                break;
             }
-            /* Copy blob data once out of guest memory before decoding. */
-            uint8_t *copy = malloc(blob.data_bytes ? blob.data_bytes : 1u);
-            if (!copy) {
-               kh_vk_region_unpin(br);
-               err = KOSM_ERR_NO_MEMORY;
-               break;
+            /* Copy blob data once out of guest memory before decoding,
+             * reusing vk->blob_scratch for normal <= 256 KiB descriptor batches. */
+            uint8_t *copy = NULL;
+            bool free_copy = false;
+            uint32_t need_bytes = blob.data_bytes ? blob.data_bytes : 1u;
+            if (need_bytes <= 262144u) {
+               if (need_bytes > vk->blob_scratch_cap) {
+                  uint32_t ncap = vk->blob_scratch_cap ? vk->blob_scratch_cap : 16384u;
+                  while (ncap < need_bytes)
+                     ncap *= 2u;
+                  uint8_t *nb = realloc(vk->blob_scratch, ncap);
+                  if (!nb) {
+                     kh_vk_region_unpin(br);
+                     err = KOSM_ERR_NO_MEMORY;
+                     break;
+                  }
+                  vk->blob_scratch = nb;
+                  vk->blob_scratch_cap = ncap;
+               }
+               copy = vk->blob_scratch;
+            } else {
+               copy = malloc(need_bytes);
+               if (!copy) {
+                  kh_vk_region_unpin(br);
+                  err = KOSM_ERR_NO_MEMORY;
+                  break;
+               }
+               free_copy = true;
             }
             if (blob.data_bytes)
                memcpy(copy, br->ptr + blob.data.offset, blob.data_bytes);
@@ -8721,7 +9200,8 @@ kvk_decode_main(void *arg)
             err = kvk_handle_call_or_blob(vk, copy, blob.data_bytes,
                                           did_sync, blob.sync_slot, blob.sync_serial,
                                           blob.reply_offset, blob.reply_capacity);
-            free(copy);
+            if (free_copy)
+               free(copy);
             break;
          }
 
@@ -8782,6 +9262,7 @@ kvk_decode_main(void *arg)
 
       kh_x_pool_drain(&pool);
       if (processed) {
+         had_work = true;
          atomic_fetch_add(&h->st.records, processed);
          kvk_publish_tail(vk);
       }
@@ -8951,6 +9432,16 @@ kh_vk_ctx_init(struct kosm_host *h, struct kh_ctx *c,
       if (mv < 1) mv = 1;
       if (mv > 64) mv = 64;
       vk->coalesce_max = (uint32_t)mv;
+      const char *ispin = getenv("KOSM_VK_IDLE_SPIN_US");
+      long iv = (ispin && *ispin) ? strtol(ispin, NULL, 10) : 8;
+      if (iv < 0) iv = 0;
+      if (iv > 100) iv = 100;
+      vk->idle_spin_ns = (uint64_t)iv * 1000ull;
+      const char *cspin = getenv("KOSM_VK_COALESCE_SPIN_US");
+      long cv = (cspin && *cspin) ? strtol(cspin, NULL, 10) : 15;
+      if (cv < 0) cv = 0;
+      if (cv > 100) cv = 100;
+      vk->coalesce_spin_ns = (uint64_t)cv * 1000ull;
    }
 
    pthread_mutex_init(&vk->decode_lock, NULL);
@@ -9167,9 +9658,14 @@ kh_vk_ctx_destroy(struct kh_ctx *c)
    while (vk->complete_head) {
       struct kvk_pending_submit *it = vk->complete_head;
       vk->complete_head = it->next;
+      for (uint32_t qi = 0; qi < it->query_count; qi++)
+         kvk_qp_release(it->queries[qi].hqp);
       free(it);
    }
    vk->complete_tail = NULL;
+   free(vk->blob_scratch);
+   vk->blob_scratch = NULL;
+   vk->blob_scratch_cap = 0;
 
    /* 4. Destroy all remaining devices and their child objects in reverse order */
    for (uint32_t p = 0; p < KVK_OBJ_PAGES; p++) {

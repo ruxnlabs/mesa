@@ -13,6 +13,31 @@
  * ------------------------------------------------------------------------ */
 
 static void
+ks_cb_note_query_op(struct ks_command_buffer *cb, struct ks_query_pool *qp,
+                    uint32_t first_query, uint32_t query_count, uint8_t is_reset)
+{
+   if (!qp || !qp->shadow || query_count == 0)
+      return;
+   unsigned n = util_dynarray_num_elements(&cb->query_ops, struct ks_cb_query_op);
+   if (n > 0) {
+      struct ks_cb_query_op *last =
+         util_dynarray_element(&cb->query_ops, struct ks_cb_query_op, n - 1);
+      if (last->pool == qp && last->is_reset == is_reset &&
+          last->first_query + last->query_count == first_query) {
+         last->query_count += query_count;
+         return;
+      }
+   }
+   struct ks_cb_query_op op = {
+      .pool = qp,
+      .first_query = first_query,
+      .query_count = query_count,
+      .is_reset = is_reset,
+   };
+   util_dynarray_append(&cb->query_ops, op);
+}
+
+static void
 ks_cb_release_chunks(struct ks_command_buffer *cb, bool keep_first)
 {
    struct ks_ctx *ctx = cb->dev->ctx;
@@ -187,6 +212,7 @@ ks_DestroyCommandPool(VkDevice _device,
 
    list_for_each_entry_safe(struct ks_command_buffer, cb, &pool->cmd_buffers, pool_link) {
       ks_cb_release_chunks(cb, false);
+      util_dynarray_fini(&cb->query_ops);
       free(cb->chunks);
       list_del(&cb->pool_link);
       vk_object_free(&dev->vk, NULL, cb);
@@ -205,6 +231,8 @@ ks_ResetCommandPool(VkDevice _device,
 
    list_for_each_entry(struct ks_command_buffer, cb, &pool->cmd_buffers, pool_link) {
       ks_cb_release_chunks(cb, !release);
+      util_dynarray_clear(&cb->query_ops);
+      cb->cur_view_count = 1u;
       cb->recording = false;
       cb->ended = false;
       cb->oom = false;
@@ -250,6 +278,8 @@ ks_AllocateCommandBuffers(VkDevice _device,
       cb->dev = dev;
       cb->pool = pool;
       cb->level = pAllocateInfo->level;
+      cb->query_ops = UTIL_DYNARRAY_INIT;
+      cb->cur_view_count = 1u;
       list_addtail(&cb->pool_link, &pool->cmd_buffers);
       pCommandBuffers[i] = ks_command_buffer_to_handle(cb);
    }
@@ -269,6 +299,7 @@ ks_FreeCommandBuffers(VkDevice _device,
       if (!cb)
          continue;
       ks_cb_release_chunks(cb, false);
+      util_dynarray_fini(&cb->query_ops);
       free(cb->chunks);
       list_del(&cb->pool_link);
       vk_object_free(&dev->vk, NULL, cb);
@@ -282,6 +313,8 @@ ks_BeginCommandBuffer(VkCommandBuffer _commandBuffer,
    KS_FROM_HANDLE(ks_command_buffer, cb, _commandBuffer);
 
    ks_cb_release_chunks(cb, true);
+   util_dynarray_clear(&cb->query_ops);
+   cb->cur_view_count = 1u;
    cb->oom = false;
    cb->ended = false;
    cb->usage_flags = pBeginInfo ? pBeginInfo->flags : 0;
@@ -319,6 +352,8 @@ ks_ResetCommandBuffer(VkCommandBuffer _commandBuffer,
    bool release = (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) != 0;
 
    ks_cb_release_chunks(cb, !release);
+   util_dynarray_clear(&cb->query_ops);
+   cb->cur_view_count = 1u;
    cb->recording = false;
    cb->ended = false;
    cb->oom = false;
@@ -349,6 +384,8 @@ ks_CmdExecuteCommands(VkCommandBuffer _commandBuffer,
       };
       memcpy(p, &call, sizeof(call));
       sec->used_in_primary = true;
+      util_dynarray_foreach(&sec->query_ops, struct ks_cb_query_op, qop)
+         ks_cb_note_query_op(cb, qop->pool, qop->first_query, qop->query_count, qop->is_reset);
    }
 }
 
@@ -1538,6 +1575,7 @@ ks_CmdBeginRendering(VkCommandBuffer _commandBuffer,
       ks_pack_rendering_att(dst++, pRenderingInfo->pDepthAttachment);
    if (has_stencil)
       ks_pack_rendering_att(dst++, pRenderingInfo->pStencilAttachment);
+   cb->cur_view_count = pRenderingInfo->viewMask ? (uint32_t)util_bitcount(pRenderingInfo->viewMask) : 1u;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1548,6 +1586,7 @@ ks_CmdEndRendering(VkCommandBuffer _commandBuffer)
    if (!p)
       return;
    p[0] = KVK_CMD_HDR(KVK_CMD_END_RENDERING, 1, 0);
+   cb->cur_view_count = 1u;
 }
 
 /* ------------------------------------------------------------------------
@@ -2786,6 +2825,7 @@ ks_CmdResetQueryPool(VkCommandBuffer _commandBuffer,
       .count_or_stage = queryCount,
    };
    memcpy(p, &cmd, sizeof(cmd));
+   ks_cb_note_query_op(cb, qp, firstQuery, queryCount, 1u);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2825,6 +2865,7 @@ ks_CmdEndQuery(VkCommandBuffer _commandBuffer,
       .count_or_stage = 0,
    };
    memcpy(p, &cmd, sizeof(cmd));
+   ks_cb_note_query_op(cb, qp, query, cb->cur_view_count ? cb->cur_view_count : 1u, 0u);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2845,6 +2886,7 @@ ks_CmdWriteTimestamp(VkCommandBuffer _commandBuffer,
       .count_or_stage = (uint32_t)pipelineStage,
    };
    memcpy(p, &cmd, sizeof(cmd));
+   ks_cb_note_query_op(cb, qp, query, cb->cur_view_count ? cb->cur_view_count : 1u, 0u);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2899,6 +2941,7 @@ ks_CmdEndQueryIndexedEXT(VkCommandBuffer _commandBuffer,
       .pad = 0,
    };
    memcpy(p, &cmd, sizeof(cmd));
+   ks_cb_note_query_op(cb, qp, query, cb->cur_view_count ? cb->cur_view_count : 1u, 0u);
 }
 
 VKAPI_ATTR void VKAPI_CALL

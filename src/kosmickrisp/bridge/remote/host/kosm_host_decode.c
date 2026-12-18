@@ -521,6 +521,8 @@ kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
    g->obj = o;
    g->region = r;
    g->free_seq = free_seq;
+   if (r)
+      atomic_store_explicit(&r->buried, true, memory_order_seq_cst);
    bury_grave(c, g);
 }
 

@@ -5,6 +5,7 @@
 
 #include "ks_private.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -145,6 +146,7 @@ ks_BindBufferMemory(VkDevice _device,
    KS_FROM_HANDLE(ks_buffer, buf, _buffer);
    KS_FROM_HANDLE(ks_device_memory, mem, _memory);
 
+   buf->bda = 0;
    uint64_t wire_offset = mem->slab_offset + memoryOffset;
    struct kvk_op_bind_mem op = {
       .hdr = { .op = KVK_OP_BIND_BUFFER_MEM, .flags = 0, .size = sizeof(op) },
@@ -180,6 +182,10 @@ ks_GetBufferDeviceAddress(VkDevice _device,
    KS_FROM_HANDLE(ks_device, dev, _device);
    KS_FROM_HANDLE(ks_buffer, buf, pInfo->buffer);
 
+   uint64_t cached = KS_LOAD_ACQ(&buf->bda);
+   if (cached != 0)
+      return cached;
+
    struct kvk_op_get_bda op = {
       .hdr = { .op = KVK_OP_GET_BUFFER_DEVICE_ADDR, .flags = 0, .size = sizeof(op) },
       .dev_id = dev->id,
@@ -190,7 +196,10 @@ ks_GetBufferDeviceAddress(VkDevice _device,
                                &reply, sizeof(reply), NULL);
    if (res != VK_SUCCESS)
       return 0;
-   return kosm_u64_get(reply.value);
+   uint64_t bda = kosm_u64_get(reply.value);
+   if (bda != 0)
+      KS_STORE_REL(&buf->bda, bda);
+   return bda;
 }
 
 VKAPI_ATTR uint64_t VKAPI_CALL
@@ -1450,17 +1459,70 @@ ks_CreateQueryPool(VkDevice _device,
 
    qp->query_type = pCreateInfo->queryType;
    qp->query_count = pCreateInfo->queryCount;
+   mtx_init(&qp->lock, mtx_plain);
 
-   struct kvk_op_create_query_pool op = {
-      .hdr = { .op = KVK_OP_CREATE_QUERY_POOL, .flags = 0, .size = sizeof(op) },
-      .dev_id = dev->id,
-      .pool_id = qp->id,
-      .flags = pCreateInfo->flags,
-      .query_type = pCreateInfo->queryType,
-      .query_count = pCreateInfo->queryCount,
-      .pipeline_stats = pCreateInfo->pipelineStatistics,
-   };
-   ks_call_async(dev->ctx, &op, sizeof(op), false);
+   uint32_t shadow_region = 0, shadow_offset = 0;
+   bool use_shadow =
+      (dev->pdev->ext_feature_bits3 & KVK_EXT_FEAT3_QUERY_SHADOW) != 0 &&
+      (pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION ||
+       pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP) &&
+      pCreateInfo->queryCount > 0 && pCreateInfo->queryCount <= 16384u;
+
+   if (use_shadow) {
+      uint32_t sbytes = pCreateInfo->queryCount * (uint32_t)sizeof(struct kvk_query_shadow_entry);
+      struct kvk_query_shadow_entry *scpu = NULL;
+      if (ks_query_shadow_alloc(dev->ctx, sbytes, &shadow_region, &shadow_offset, &scpu)) {
+         qp->written_commit = calloc(pCreateInfo->queryCount, sizeof(uint64_t));
+         qp->written_queue = calloc(pCreateInfo->queryCount, sizeof(uint8_t));
+         qp->query_state = calloc(pCreateInfo->queryCount, sizeof(uint8_t));
+         if (qp->written_commit && qp->written_queue && qp->query_state) {
+            qp->shadow = scpu;
+            qp->shadow_offset = shadow_offset;
+            qp->shadow_bytes = sbytes;
+         } else {
+            free(qp->written_commit);
+            free(qp->written_queue);
+            free(qp->query_state);
+            qp->written_commit = NULL;
+            qp->written_queue = NULL;
+            qp->query_state = NULL;
+            ks_query_shadow_free(dev->ctx, shadow_offset, sbytes);
+            use_shadow = false;
+         }
+      } else {
+         use_shadow = false;
+      }
+   }
+
+   if (use_shadow) {
+      struct kvk_op_create_query_pool_shadow op = {
+         .base = {
+            .hdr = { .op = KVK_OP_CREATE_QUERY_POOL,
+                     .flags = KVK_QP_FLAG_SHADOW,
+                     .size = sizeof(op) },
+            .dev_id = dev->id,
+            .pool_id = qp->id,
+            .flags = pCreateInfo->flags,
+            .query_type = pCreateInfo->queryType,
+            .query_count = pCreateInfo->queryCount,
+            .pipeline_stats = pCreateInfo->pipelineStatistics,
+         },
+         .shadow_region = shadow_region,
+         .shadow_offset = shadow_offset,
+      };
+      ks_call_async(dev->ctx, &op, sizeof(op), false);
+   } else {
+      struct kvk_op_create_query_pool op = {
+         .hdr = { .op = KVK_OP_CREATE_QUERY_POOL, .flags = 0, .size = sizeof(op) },
+         .dev_id = dev->id,
+         .pool_id = qp->id,
+         .flags = pCreateInfo->flags,
+         .query_type = pCreateInfo->queryType,
+         .query_count = pCreateInfo->queryCount,
+         .pipeline_stats = pCreateInfo->pipelineStatistics,
+      };
+      ks_call_async(dev->ctx, &op, sizeof(op), false);
+   }
 
    *pQueryPool = ks_query_pool_to_handle(qp);
    return VK_SUCCESS;
@@ -1478,7 +1540,27 @@ ks_DestroyQueryPool(VkDevice _device,
 
    ks_send_destroy(dev->ctx, KVK_OP_DESTROY_QUERY_POOL, dev->id, qp->id);
    ks_free_id(dev->ctx, qp->id);
+   if (qp->shadow) {
+      ks_query_shadow_free(dev->ctx, qp->shadow_offset, qp->shadow_bytes);
+      qp->shadow = NULL;
+   }
+   free(qp->written_commit);
+   free(qp->written_queue);
+   free(qp->query_state);
+   mtx_destroy(&qp->lock);
    vk_object_free(&dev->vk, pAllocator, qp);
+}
+
+static inline void
+ks_write_query_val(void *dst, uint32_t idx, bool is64, uint64_t val)
+{
+   if (is64) {
+      uint64_t *d64 = dst;
+      d64[idx] = val;
+   } else {
+      uint32_t *d32 = dst;
+      d32[idx] = (uint32_t)val;
+   }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1496,6 +1578,128 @@ ks_GetQueryPoolResults(VkDevice _device,
 
    if (queryCount == 0 || dataSize == 0)
       return VK_SUCCESS;
+
+   /* Zero-sync fast path via host-populated shared-memory query shadow. */
+   if (qp->shadow && pData &&
+       !(flags & VK_QUERY_RESULT_PARTIAL_BIT) &&
+       firstQuery < qp->query_count &&
+       queryCount <= qp->query_count - firstQuery) {
+      const bool is64 = (flags & VK_QUERY_RESULT_64_BIT) != 0;
+      const bool with_avail = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+      const bool wait = (flags & VK_QUERY_RESULT_WAIT_BIT) != 0;
+      const size_t elem_sz = (is64 ? 8u : 4u) * (with_avail ? 2u : 1u);
+      const size_t need_sz =
+         (queryCount == 1u) ? elem_sz : ((size_t)(queryCount - 1u) * (size_t)stride + elem_sz);
+
+      if (need_sz <= dataSize) {
+         if (!wait) {
+            bool any_not_ready = false;
+            mtx_lock(&qp->lock);
+            for (uint32_t i = 0; i < queryCount; i++) {
+               uint32_t q = firstQuery + i;
+               void *dst = (uint8_t *)pData + (size_t)i * (size_t)stride;
+               bool ready = false;
+               uint64_t val = 0;
+               if (qp->query_state[q] == KS_QUERY_STATE_WRITTEN) {
+                  uint64_t need_c = qp->written_commit[q];
+                  uint64_t got_c = KS_LOAD_ACQ(&qp->shadow[q].done_commit);
+                  if (got_c >= need_c) {
+                     val = qp->shadow[q].value;
+                     ready = true;
+                  }
+               }
+               if (ready) {
+                  ks_write_query_val(dst, 0, is64, val);
+                  if (with_avail)
+                     ks_write_query_val(dst, 1, is64, 1u);
+               } else {
+                  any_not_ready = true;
+                  if (with_avail)
+                     ks_write_query_val(dst, 1, is64, 0u);
+               }
+            }
+            mtx_unlock(&qp->lock);
+            if (!any_not_ready)
+               return VK_SUCCESS;
+            if (!ks_ctx_ok(dev->ctx))
+               return VK_ERROR_DEVICE_LOST;
+            return VK_NOT_READY;
+         }
+
+         /* VK_QUERY_RESULT_WAIT_BIT path: check if all queries are written & ready,
+          * or wait on the owning queue's completed[] commit without a sync RPC. */
+         bool can_shadow_wait = true;
+         bool all_ready = true;
+         uint64_t wait_commits[KOSM_MAX_QUEUES] = {0};
+
+         mtx_lock(&qp->lock);
+         for (uint32_t i = 0; i < queryCount; i++) {
+            uint32_t q = firstQuery + i;
+            if (qp->query_state[q] != KS_QUERY_STATE_WRITTEN) {
+               can_shadow_wait = false;
+               break;
+            }
+            uint64_t need_c = qp->written_commit[q];
+            uint64_t got_c = KS_LOAD_ACQ(&qp->shadow[q].done_commit);
+            if (got_c < need_c) {
+               all_ready = false;
+               uint32_t qi = qp->written_queue[q];
+               if (qi < KOSM_MAX_QUEUES && need_c > wait_commits[qi])
+                  wait_commits[qi] = need_c;
+            }
+         }
+         if (can_shadow_wait && all_ready) {
+            for (uint32_t i = 0; i < queryCount; i++) {
+               uint32_t q = firstQuery + i;
+               void *dst = (uint8_t *)pData + (size_t)i * (size_t)stride;
+               ks_write_query_val(dst, 0, is64, qp->shadow[q].value);
+               if (with_avail)
+                  ks_write_query_val(dst, 1, is64, 1u);
+            }
+            mtx_unlock(&qp->lock);
+            return VK_SUCCESS;
+         }
+         mtx_unlock(&qp->lock);
+
+         if (can_shadow_wait) {
+            bool wait_ok = true;
+            for (uint32_t qi = 0; qi < KOSM_MAX_QUEUES; qi++) {
+               if (wait_commits[qi] > 0) {
+                  int ret = ks_wait(dev->ctx, KOSM_WAIT_QUEUE, qi,
+                                    wait_commits[qi], 5000000000ll);
+                  if (ret == -EIO)
+                     return VK_ERROR_DEVICE_LOST;
+                  if (ret != 0)
+                     wait_ok = false;
+               }
+            }
+            if (wait_ok) {
+               mtx_lock(&qp->lock);
+               bool now_ready = true;
+               for (uint32_t i = 0; i < queryCount; i++) {
+                  uint32_t q = firstQuery + i;
+                  if (qp->query_state[q] != KS_QUERY_STATE_WRITTEN ||
+                      KS_LOAD_ACQ(&qp->shadow[q].done_commit) < qp->written_commit[q]) {
+                     now_ready = false;
+                     break;
+                  }
+               }
+               if (now_ready) {
+                  for (uint32_t i = 0; i < queryCount; i++) {
+                     uint32_t q = firstQuery + i;
+                     void *dst = (uint8_t *)pData + (size_t)i * (size_t)stride;
+                     ks_write_query_val(dst, 0, is64, qp->shadow[q].value);
+                     if (with_avail)
+                        ks_write_query_val(dst, 1, is64, 1u);
+                  }
+                  mtx_unlock(&qp->lock);
+                  return VK_SUCCESS;
+               }
+               mtx_unlock(&qp->lock);
+            }
+         }
+      }
+   }
 
    /* Host caps a single KVK_OP_GET_QUERY_POOL_RESULTS RPC at 16384 bytes;
     * chunk larger reads transparently by stride. */
@@ -1593,6 +1797,16 @@ ks_ResetQueryPool(VkDevice _device,
    KS_FROM_HANDLE(ks_query_pool, qp, _queryPool);
    if (!qp || queryCount == 0)
       return;
+
+   if (qp->shadow && firstQuery < qp->query_count) {
+      uint32_t end = MIN2(qp->query_count, firstQuery + queryCount);
+      mtx_lock(&qp->lock);
+      for (uint32_t q = firstQuery; q < end; q++) {
+         qp->query_state[q] = KS_QUERY_STATE_RESET;
+         qp->written_commit[q] = 0;
+      }
+      mtx_unlock(&qp->lock);
+   }
 
    struct kvk_op_reset_query_pool op = {
       .hdr = { .op = KVK_OP_RESET_QUERY_POOL, .flags = 0, .size = sizeof(op) },

@@ -300,6 +300,7 @@ ks_ctx_open(struct ks_ctx *ctx)
    mtx_init(&ctx->stream_lock, mtx_plain);
    mtx_init(&ctx->id_lock, mtx_plain);
    mtx_init(&ctx->event_lock, mtx_plain);
+   mtx_init(&ctx->query_shadow_lock, mtx_plain);
 
    ctx->batch_len = 0;
    ctx->fence_info_unavail = 0;
@@ -340,6 +341,7 @@ fail_reply:
 fail_locks:
    util_dynarray_fini(&ctx->free_ids);
    util_dynarray_fini(&ctx->free_event_slots);
+   mtx_destroy(&ctx->query_shadow_lock);
    mtx_destroy(&ctx->event_lock);
    mtx_destroy(&ctx->id_lock);
    mtx_destroy(&ctx->stream_lock);
@@ -386,6 +388,17 @@ ks_ctx_close(struct ks_ctx *ctx)
    }
    mtx_unlock(&ctx->stream_lock);
 
+   if (ctx->query_shadow_region) {
+      if (ctx->query_shadow_ready) {
+         util_vma_heap_finish(&ctx->query_shadow_vma);
+         ctx->query_shadow_ready = false;
+      }
+      ks_region_free(ctx, ctx->query_shadow_region, ctx->query_shadow_serial,
+                     ctx->query_shadow_cpu, ctx->query_shadow_size);
+      ctx->query_shadow_region = 0;
+      ctx->query_shadow_cpu = NULL;
+   }
+
    if (ctx->reply_region) {
       ks_region_free(ctx, ctx->reply_region, ctx->reply_serial,
                      ctx->reply_cpu, ctx->reply_size);
@@ -396,6 +409,7 @@ ks_ctx_close(struct ks_ctx *ctx)
    util_dynarray_fini(&ctx->free_ids);
    util_dynarray_fini(&ctx->free_event_slots);
 
+   mtx_destroy(&ctx->query_shadow_lock);
    mtx_destroy(&ctx->event_lock);
    mtx_destroy(&ctx->id_lock);
    mtx_destroy(&ctx->stream_lock);
@@ -1116,4 +1130,55 @@ ks_free_event_slot(struct ks_ctx *ctx, uint32_t slot)
    mtx_lock(&ctx->event_lock);
    util_dynarray_append(&ctx->free_event_slots, slot);
    mtx_unlock(&ctx->event_lock);
+}
+
+bool
+ks_query_shadow_alloc(struct ks_ctx *ctx, uint32_t bytes,
+                      uint32_t *region_out, uint32_t *offset_out,
+                      struct kvk_query_shadow_entry **cpu_out)
+{
+   if (bytes == 0 || bytes > KS_QUERY_SHADOW_SIZE - 16u)
+      return false;
+
+   uint32_t aligned = align(bytes, 16u);
+   mtx_lock(&ctx->query_shadow_lock);
+   if (!ctx->query_shadow_ready) {
+      void *cpu = NULL;
+      uint64_t rsz = 0;
+      if (ks_region_alloc(ctx, KS_QUERY_SHADOW_SIZE, 0,
+                          &ctx->query_shadow_region, &ctx->query_shadow_serial,
+                          &cpu, &rsz) != 0) {
+         mtx_unlock(&ctx->query_shadow_lock);
+         return false;
+      }
+      ctx->query_shadow_cpu = cpu;
+      ctx->query_shadow_size = rsz;
+      util_vma_heap_init(&ctx->query_shadow_vma, 16u, rsz - 16u);
+      ctx->query_shadow_ready = true;
+   }
+
+   uint64_t off = util_vma_heap_alloc(&ctx->query_shadow_vma, aligned, 16u);
+   if (off == 0 || off + aligned > ctx->query_shadow_size) {
+      mtx_unlock(&ctx->query_shadow_lock);
+      return false;
+   }
+
+   *region_out = ctx->query_shadow_region;
+   *offset_out = (uint32_t)off;
+   *cpu_out = (struct kvk_query_shadow_entry *)(ctx->query_shadow_cpu + off);
+   memset(*cpu_out, 0, aligned);
+   mtx_unlock(&ctx->query_shadow_lock);
+   return true;
+}
+
+void
+ks_query_shadow_free(struct ks_ctx *ctx, uint32_t offset, uint32_t bytes)
+{
+   if (offset == 0 || bytes == 0)
+      return;
+   uint32_t aligned = align(bytes, 16u);
+   mtx_lock(&ctx->query_shadow_lock);
+   if (ctx->query_shadow_ready)
+      util_vma_heap_free(&ctx->query_shadow_vma, offset, aligned);
+   mtx_unlock(&ctx->query_shadow_lock);
 }
