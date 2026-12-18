@@ -771,12 +771,12 @@ value slot is written only after its object exists).
   type has no region; the guest gives it bytes the helper owns, in one of three ways
   (`KOSM_PRIVATE_BUFFERS` in the guest's environment):
   - `pages`, the default with a 1.6 helper. The memory is a heap of kind `KOSM_HEAP_RANGE`, made at
-    the first buffer bound to it that needs an address; each bound buffer is a `CREATE_BUFFER` over
-    the 16 KiB pages its bytes cover, and lies in it at its offset within its first page. The bytes
-    are the memory's own at the buffer's offset: buffers bound over the same bytes share them
-    however they overlap and whichever came first, and bytes stay when a buffer goes, as Vulkan
-    promises. The Mac holds only the pages a buffer lay over (Counter-Strike 2: about 5,500 such
-    buffers over 12 memories of 2.1 GB, Metal's allocated size at its peak 4.0 GiB against 5.5).
+    the first buffer bound to it that needs an address. Buffers wholly inside a 2 MiB aligned slab
+    share one on-demand `CREATE_BUFFER` for that slab (clamped at the range end; disabled with
+    `KOSM_RANGE_SLABS=0`); buffers crossing a slab boundary or larger than 2 MiB get a `CREATE_BUFFER`
+    over the exact 16 KiB pages they cover. Because both cover pages of the same `KOSM_HEAP_RANGE`,
+    buffers bound over the same bytes share them however they overlap and whichever came first, and
+    bytes stay when a buffer goes, as Vulkan promises, while untouched slabs cost nothing.
   - `heap`, the default before 1.6. One private buffer as large as the whole memory, made at the
     first buffer bound to it, each bound buffer at its offset in it. The same promises, but Metal
     backs a private buffer (and a private placement heap, and a buffer over untouched pages) whole
@@ -791,9 +791,16 @@ value slot is written only after its object exists).
 
   In each way the buffer's GPU address and its place in copies and linear textures
   (`KOSM_REF_BUFFER_BIT`) are those of the helper buffer it lies in.
-- **Arenas.** The guest driver asks the kernel for regions in arena sizes (64 MiB suggested, larger
-  ones on demand), keeps one spare, and places `mtl_new_heap` inside them (its own sub-allocator, as
-  `bridge/pvg`'s slabs). Only a heap bigger than an arena gets a region of its own.
+- **Arenas.** The guest suballocates heaps up to 32 MiB from 64 MiB regions. Larger heaps get
+  their own region. By default the driver tries to reserve the next arena when every arena
+  is over 75% full. An empty arena is returned unless it is the last one. On Linux,
+  `KOSM_COMPACT_ARENAS=1` at device creation selects 32 MiB regions when fewer than two arenas
+  are live. If the first heap on the device is at most 64 KiB after page alignment, the first
+  region grows by its size so that a full 32 MiB still fits after the device table. Compact
+  clients grow on demand at all sizes, so a new arena can incur a W1 wait. The 32 MiB heap
+  limit stays the same.
+  On 32-bit Windows the guest uses 4 MiB arenas without advance allocation and gives heaps of
+  2 MiB or more their own region.
 - **Textures.** Linear textures (tiling linear, texel buffers, staging) are made over the region's
   `MTLBuffer` at the offset with the row stride (`newTextureWithDescriptor:offset:bytesPerRow:`), same
   bytes. Optimal textures live in memory the helper owns alone (`KOSM_REGION_PRIVATE`): the guest

@@ -242,6 +242,21 @@ struct kh_buf_range {
    struct kh_obj *obj;
 };
 
+/* Private until done. The worker takes jobs in FIFO order under its lock
+ * (queued), the ring keeps a separate FIFO per context (next). Only the
+ * ring touches free_seq and superseded. No guest ring pointers survive
+ * the drain that queued this copy of K_REGION_NEW. */
+struct kh_map_job {
+   struct kh_map_job *queued, *next;
+   struct kh_ctx *ctx;
+   struct kosm_k_region_new rn;
+   struct kh_region *region;
+   uint32_t free_seq;
+   bool superseded;
+   uint32_t status;
+   _Atomic bool done;
+};
+
 struct kh_ctx {
    struct kosm_host *host;
    uint32_t index;
@@ -271,6 +286,7 @@ struct kh_ctx {
    _Atomic(struct kh_region *) *regions; /* regions_count entries */
    uint32_t pending_free_seq;         /* highest free_seq answered */
    uint32_t announced_free_seq;       /* highest free_seq K_REGION_FREE named */
+   struct kh_map_job *maps, *maps_tail; /* ring thread until detach, then closer */
 
    uint64_t head_seen;                /* ring_head read in this pass */
    uint64_t tail;                     /* our read position */
@@ -343,6 +359,7 @@ struct kosm_host {
       pthread_cond_t cond;
       struct kh_ctx *head, **tail;        /* handed, not yet taken */
    } closer;
+   struct kh_mapper *mapper;          /* NULL unless explicitly enabled */
    uint64_t as_generation;            /* ring thread: latest issued AS generation */
    pthread_mutex_t irq_lock;
    uint64_t next_mem_ns, next_gpu_ns;
@@ -404,6 +421,9 @@ uint32_t kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
                         uint64_t pos);
 void kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *r);
 void kh_region_free(struct kh_ctx *c, const struct kosm_k_region_free *r);
+void kh_mapper_start(struct kosm_host *h);
+void kh_mapper_stop(struct kosm_host *h);
+bool kh_maps_finish(struct kh_ctx *c, bool publish);
 void kh_obj_release(struct kh_obj *o);
 void kh_region_release(struct kh_ctx *c, struct kh_region *r);
 void kh_ctx_release_all(struct kh_ctx *c);

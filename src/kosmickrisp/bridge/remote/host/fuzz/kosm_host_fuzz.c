@@ -1573,6 +1573,153 @@ test_ray_query(void)
 
 #include "kosm_host_close_tests.h"
 
+/* map-life free|close|stop, one per process. Observe the usual mapping
+ * callback without delaying it. At piece 2 the first remap has finished,
+ * at the last piece the final remap and Metal buffer creation still follow. */
+static struct {
+   _Atomic uint64_t second;
+   uint32_t pieces, count, closed;
+   uint64_t last, tail, freed;
+   bool stop;
+} life;
+
+static void *
+life_map(void *user, uint32_t ctx, uint32_t region, uint32_t kind, uint64_t where,
+         uint64_t size)
+{
+   void *p = map_cb(user, ctx, region, kind, where, size);
+   if (region == 2 && size == KOSM_HOST_PAGE) {
+      if (++life.pieces == 2)
+         atomic_store(&life.second, now_ns());
+      if (life.pieces == life.count) {
+         life.tail = ld(&kb->kring_tail);
+         life.stop = atomic_load(&H->stop);
+         life.freed = ld(&kb->ctx[ctx].free_done);
+         life.closed = ld32(&kb->ctx[ctx].closed);
+         life.last = now_ns();
+      }
+   }
+   return p;
+}
+
+static int
+test_map_life(const char *action, struct kh_ctx *c, struct kosm_k_region_new r,
+              struct kosm_region_slot *slot)
+{
+   const bool stop = !strcmp(action, "stop"), close = !strcmp(action, "close");
+   if (!H->mapper || (!stop && !close && strcmp(action, "free")))
+      fail("GUESTHOUSE_KOSM_MAP_ASYNC=1 required for map-life free|close|stop");
+   const uint32_t index = c->index, serial = c->open_serial;
+   struct kosm_device_page *dp = H->dp;
+   struct kosm_kernel_ctx *k = &kb->ctx[index];
+   life.count = r.mapping_id;
+   H->cfg.map = life_map; /* setup drained, before publishing the only large region */
+   r.flags = 0;
+   kput_raw(&r, sizeof(r));
+   WAIT("first page remapped", atomic_load(&life.second));
+   const uint64_t begin = atomic_load(&life.second), request = now_ns();
+   if (stop) {
+      kosm_host_stop(H);
+   } else {
+      struct kosm_k_region_free f =
+         {KOSM_HDR(KOSM_OP_K_REGION_FREE, 4, index), 2, r.serial, 1};
+      kput_raw(&f, sizeof(f));
+      if (close) {
+         ctx_close_at(index, serial);
+      } else {
+         /* A later free of an idle, already mapped region must wait too. */
+         f.region = f.serial = 1;
+         f.free_seq = 2;
+         kput_raw(&f, sizeof(f));
+         WAIT("both frees", ld(&k->free_done) == 2);
+         if (ld32(&slot->serial) != r.serial || slot->status != KOSM_ERR_REGION ||
+             slot->gpu_base || kh_region_get(c, 2) || kh_region_get(c, 1) || ctx_dead(c))
+            fail("freed mapping published or context lost");
+      }
+   }
+   const uint64_t end = now_ns(), target = khead, freed = ld(&k->free_done);
+   const uint32_t closed = ld32(&k->closed);
+   if (!stop) {
+      if (!close)
+         ctx_close_at(index, serial);
+      if (!sentinel_ok() || atomic_load(&H->st.refused))
+         fail("context refused or sentinel failed");
+      kosm_host_stop(H);
+   }
+   /* Mapper joined. Only the harness's pages and observations remain. */
+   printf("%s from piece 2: request_ns=%llu last_piece_ns=%llu end_ns=%llu "
+          "pieces=%u tail=%llu/%llu stop=%u free_done=%llu->%llu closed=%u->%u\n",
+          action, request - begin, life.last - begin, end - begin, life.pieces,
+          life.tail, target, life.stop, life.freed, freed, life.closed, closed);
+   if (life.pieces != life.count || life.tail != target || life.stop != stop ||
+       life.last < request || life.last > end)
+      fail("no overlap witnessed");
+   if (life.freed || life.closed || freed != (stop ? 0 : close ? 1 : 2) ||
+       closed != (close ? serial : 0) || dp->helper_state != KOSM_HELPER_GONE ||
+       atomic_load(&kept_lines))
+      fail("early or missing acknowledgement, or incomplete shutdown");
+   return 0;
+}
+
+/* map-show: time a display acknowledgement queued directly behind a 64 MiB
+ * mapping, then wait for both. The display callback acknowledges immediately.
+ * The first pair warms up the device. Run with GUESTHOUSE_KOSM_MAP_ASYNC=0
+ * and =1 in separate processes with the same build. */
+static int
+test_map(const char *action)
+{
+   const uint32_t index = 50, bytes = 64u << 20;
+   const uint64_t table = 1100ull << 20, pool = 1536ull << 20;
+   const uint32_t count = bytes / KOSM_HOST_PAGE;
+   if (action)
+      log_level = KOSM_HOST_LOG_INFO;
+   start_helper(true);
+   const char *opt = getenv("GUESTHOUSE_KOSM_MAP_ASYNC");
+   if ((H->mapper != NULL) != (opt && !strcmp(opt, "1")))
+      fail("unexpected mapping mode");
+   struct kh_ctx *c = ctx_open_at(index, 1ull << 30, 710, 64u << 10);
+   struct kosm_region_slot *slot =
+      (struct kosm_region_slot *)(c->block + c->regions_offset) + 2;
+   struct kosm_region_piece *pieces = (void *)(ram + table);
+   for (uint32_t i = 0; i < count; i++) {
+      uint64_t gpa = pool + (count - 1 - i) * 2ull * KOSM_HOST_PAGE;
+      pieces[i] = (struct kosm_region_piece){{(uint32_t)gpa, 0}, 1, 0};
+      memset(ram + gpa, 0x5a, KOSM_HOST_PAGE);
+   }
+   if (!action)
+      puts("mode,trial,show_ns,both_ns");
+   for (uint32_t n = 0; n <= 8; n++) {
+      struct kosm_k_region_new r;
+      region_rec(&r, index, 2, table, bytes);
+      r.kind = KOSM_REGION_PAGES;
+      r.mapping_id = count;
+      r.serial = 100 + n;
+      if (action)
+         return test_map_life(action, c, r, slot);
+      struct kosm_k_show sh = {KOSM_HDR(KOSM_OP_K_SHOW, 8, 0), 7, 64, 64, 256, 80,
+                               {(uint32_t)++show_seq, 0}};
+      const uint64_t begin = now_ns();
+      kpub(&r, sizeof(r));
+      kpub(&sh, sizeof(sh));
+      kosm_host_kick(H);
+      WAIT("display acknowledgement", ld(&kb->shown_seq) == show_seq);
+      const uint64_t shown = now_ns();
+      WAIT("mapping answer", ld32(&slot->serial) == r.serial);
+      const uint64_t both = now_ns();
+      if (slot->status != KOSM_ERR_NONE || ld(&kb->show_refused) || !sentinel_ok())
+         fail("map-show did not complete successfully");
+      printf("%s,%u,%llu,%llu\n", H->mapper ? "async" : "inline", n,
+             (unsigned long long)(shown - begin), (unsigned long long)(both - begin));
+      struct kosm_k_region_free f =
+         {KOSM_HDR(KOSM_OP_K_REGION_FREE, 4, index), 2, r.serial, n + 1};
+      kput_raw(&f, sizeof(f));
+      WAIT("map-show free", ld(&kb->ctx[index].free_done) == n + 1);
+   }
+   ctx_close_at(index, 710);
+   kosm_host_stop(H);
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1584,6 +1731,10 @@ main(int argc, char **argv)
    const char *lv = getenv("KOSM_FUZZ_LOG");
    if (lv)
       log_level = atoi(lv);
+   if (!strcmp(argv[1], "map-show"))
+      return test_map(NULL);
+   if (!strcmp(argv[1], "map-life") && argc == 3)
+      return test_map(argv[2]);
    if (!strcmp(argv[1], "gpu-busy"))
       return test_gpu_busy();
    if (!strcmp(argv[1], "ray-query"))

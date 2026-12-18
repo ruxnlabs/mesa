@@ -39,6 +39,16 @@ heap_destroy(struct kosm_object *object)
    if (!heap->region) {
       if (heap->priv_buf.id)
          kosm_hobj_release(dev, &heap->priv_buf);
+      if (heap->range_slabs) {
+         for (uint32_t i = 0; i < heap->range_slab_count; i++) {
+            struct kosm_pchunk *slab = heap->range_slabs[i].chunk;
+            if (slab) {
+               kosm_hobj_release(dev, &slab->buf);
+               free(slab);
+            }
+         }
+         free(heap->range_slabs);
+      }
       if (heap->range.id)
          kosm_hobj_release(dev, &heap->range);
       __atomic_sub_fetch(&dev->private_bytes, heap->size, __ATOMIC_RELAXED);
@@ -84,6 +94,9 @@ heap_destroy(struct kosm_object *object)
                               empty_arena->region.serial,
                               empty_arena->region.cpu,
                               empty_arena->region.size);
+      kosm_log("arena returned id=%u serial=%u bytes=%llu\n",
+               empty_arena->region.id, empty_arena->region.serial,
+               (unsigned long long)empty_arena->region.size);
       util_vma_heap_finish(&empty_arena->vma);
       free(empty_arena);
    }
@@ -91,12 +104,26 @@ heap_destroy(struct kosm_object *object)
 }
 
 static struct kosm_arena *
-arena_new(struct kosm_device *dev)
+arena_new(struct kosm_device *dev, uint64_t first_bytes)
 {
    struct kosm_arena *a = calloc(1, sizeof(*a));
    if (!a)
       return NULL;
-   struct kosm_region *r = kosm_region_new(dev, KOSM_ARENA_BYTES, 0);
+   uint64_t bytes = KOSM_ARENA_BYTES;
+#ifdef __linux__
+   if (dev->compact_arenas) {
+      unsigned count = util_dynarray_num_elements(&dev->arenas, struct kosm_arena *);
+      if (count < 2)
+         bytes /= 2;
+      /* Keep a full 32 MiB available after the small device table. The
+       * triggering heap is already page aligned. Cap the extra backing. */
+      if (!count && first_bytes <= 64 * 1024)
+         bytes += first_bytes;
+   }
+#else
+   (void)first_bytes;
+#endif
+   struct kosm_region *r = kosm_region_new(dev, bytes, 0);
    if (!r) {
       free(a);
       return NULL;
@@ -105,8 +132,10 @@ arena_new(struct kosm_device *dev)
    if (r->id < dev->k.regions_count)
       dev->regions[r->id] = &a->region;
    free(r);
-   util_vma_heap_init(&a->vma, KOSM_ARENA_BASE, KOSM_ARENA_BYTES);
+   util_vma_heap_init(&a->vma, KOSM_ARENA_BASE, a->region.size);
    util_dynarray_append(&dev->arenas, a);
+   kosm_log("arena allocated id=%u serial=%u bytes=%llu\n",
+            a->region.id, a->region.serial, (unsigned long long)a->region.size);
    return a;
 }
 
@@ -165,7 +194,7 @@ mtl_new_heap(mtl_device *device, uint64_t size,
       }
    }
    if (!arena) {
-      arena = arena_new(dev);
+      arena = arena_new(dev, heap->size);
       if (arena)
          at = util_vma_heap_alloc(&arena->vma, heap->size, KOSM_HOST_PAGE);
    }
@@ -179,13 +208,18 @@ mtl_new_heap(mtl_device *device, uint64_t size,
    heap->region = &arena->region;
    heap->offset = at - KOSM_ARENA_BASE;
 #if !(defined(_WIN32) && !defined(_WIN64))
-   /* the next arena before this one is full, so that a new heap seldom
-    * waits for a region's base (W1) */
-   bool spare = arena->used * 4 > KOSM_ARENA_BYTES * 3;
-   util_dynarray_foreach(&dev->arenas, struct kosm_arena *, a)
-      spare &= (*a)->used * 4 > KOSM_ARENA_BYTES * 3;
-   if (spare)
-      arena_new(dev);
+   /* A spare can stay pinned after a burst. Compact clients grow on
+    * demand and may wait for the new region's GPU address (W1). */
+#ifdef __linux__
+   if (!dev->compact_arenas)
+#endif
+   {
+      bool spare = true;
+      util_dynarray_foreach(&dev->arenas, struct kosm_arena *, a)
+         spare &= (*a)->used * 4 > (*a)->region.size * 3;
+      if (spare)
+         arena_new(dev, 0);
+   }
 #endif
    pthread_mutex_unlock(&dev->mem_lock);
    __atomic_add_fetch(&dev->paged_bytes, heap->size, __ATOMIC_RELAXED);
@@ -443,6 +477,7 @@ mtl_resource_set_label(mtl_resource *resource, const char *label)
 #define KOSM_PCHUNK_SMALL (KOSM_PCHUNK_BYTES / 4)
 #define KOSM_PCHUNK_BASE  (1ull << 32) /* vma offsets: 0 means none */
 #define KOSM_PBUF_ALIGN   256u
+#define KOSM_RANGE_SLAB   (2ull * 1024 * 1024)
 
 /* Wait for the new VA. A regular buffer can be private or placed over a
  * range. A sparse buffer names its placement heap and starts unmapped. */
@@ -497,10 +532,12 @@ pchunk_new(struct kosm_device *dev, uint64_t size, bool shared)
 /* KOSM_PRIVATE_PAGES: the buffer's bytes are the memory's own, at the
  * buffer's offset in it. The memory is a range of the helper's addresses
  * (a heap of kind KOSM_HEAP_RANGE, made at the memory's first such buffer)
- * with nothing behind it; the buffer is a helper buffer over the pages it
- * covers. So buffers bound over the same bytes of a memory share them,
- * whichever is bound first and however they overlap, bytes stay when a
- * buffer goes, and the Mac holds only pages a buffer lay over.
+ * with nothing behind it. Buffers wholly within a 2 MiB aligned slab share
+ * one on-demand helper buffer for that slab (eliminating per-VkBuffer W2
+ * round-trips when KOSM_RANGE_SLABS is not 0); buffers crossing a slab
+ * boundary or larger than 2 MiB get an exact [lo, hi) helper buffer over the
+ * same range. Because both cover pages of the same KOSM_HEAP_RANGE mapping,
+ * Vulkan aliasing holds identically and untouched 2 MiB slabs cost nothing.
  *
  * Called with priv_lock held; releases priv_lock across private_buffer_new()
  * so concurrent threads binding different buffers do not serialize on the
@@ -509,6 +546,40 @@ static bool
 buffer_place_pages(struct kosm_device *dev, struct kosm_buffer *b)
 {
    struct kosm_heap *heap = b->heap;
+   const uint64_t range_size = align64(heap->size, KOSM_HOST_PAGE);
+   const uint64_t lo = b->offset & ~(uint64_t)(KOSM_HOST_PAGE - 1);
+   const uint64_t hi = align64(b->offset + MAX2(b->length, 1), KOSM_HOST_PAGE);
+   const uint64_t slab_idx = lo / KOSM_RANGE_SLAB;
+   const uint64_t slab_lo = slab_idx * KOSM_RANGE_SLAB;
+   const uint64_t slab_hi = MIN2(slab_lo + KOSM_RANGE_SLAB, range_size);
+   bool use_slab = dev->range_slabs &&
+                   slab_idx == (hi - 1) / KOSM_RANGE_SLAB &&
+                   hi <= slab_hi;
+
+   if (use_slab) {
+      if (!heap->range_slabs) {
+         uint64_t count = (range_size - 1) / KOSM_RANGE_SLAB + 1;
+         if (count > UINT32_MAX) {
+            use_slab = false;
+         } else {
+            heap->range_slabs = calloc((size_t)count, sizeof(*heap->range_slabs));
+            if (!heap->range_slabs)
+               use_slab = false;
+            else
+               heap->range_slab_count = (uint32_t)count;
+         }
+      }
+      if (use_slab) {
+         struct kosm_range_slab *slot = &heap->range_slabs[slab_idx];
+         if (slot->chunk) {
+            b->priv_size = slot->chunk->size;
+            b->priv_offset = b->offset - slab_lo;
+            STORE_REL(&b->priv, slot->chunk);
+            return true;
+         }
+      }
+   }
+
    if (!heap->range.id) {
       uint32_t id = kosm_new_id(dev, false);
       if (!id)
@@ -517,7 +588,7 @@ buffer_place_pages(struct kosm_device *dev, struct kosm_buffer *b)
          .hdr = KOSM_HDR(KOSM_OP_CREATE_HEAP,
                          KOSM_WORDS(struct kosm_create_heap), 0),
          .id = id,
-         .size = kosm_u64_make(align64(heap->size, KOSM_HOST_PAGE)),
+         .size = kosm_u64_make(range_size),
          .kind = KOSM_HEAP_RANGE,
       };
       /* Published together with the CREATE_BUFFER below in one doorbell. */
@@ -525,8 +596,42 @@ buffer_place_pages(struct kosm_device *dev, struct kosm_buffer *b)
       heap->range.id = id;
    }
    const uint32_t range_id = heap->range.id;
-   const uint64_t lo = b->offset & ~(uint64_t)(KOSM_HOST_PAGE - 1);
-   const uint64_t hi = align64(b->offset + MAX2(b->length, 1), KOSM_HOST_PAGE);
+
+   if (use_slab) {
+      struct kosm_range_slab *slot = &heap->range_slabs[slab_idx];
+      b->priv_creating = true;
+      while (!slot->chunk && slot->creating)
+         pthread_cond_wait(&dev->priv_cond, &dev->priv_lock);
+      if (!slot->chunk) {
+         slot->creating = true;
+         pthread_mutex_unlock(&dev->priv_lock);
+
+         struct kosm_pchunk *chunk = calloc(1, sizeof(*chunk));
+         const uint64_t slab_len = slab_hi - slab_lo;
+         bool ok = chunk && private_buffer_new(dev, range_id, slab_lo, slab_len,
+                                               false, &chunk->buf, &chunk->gpu);
+
+         pthread_mutex_lock(&dev->priv_lock);
+         if (ok) {
+            chunk->size = slab_len;
+            chunk->slab = true;
+            slot->chunk = chunk;
+         } else {
+            free(chunk);
+         }
+         slot->creating = false;
+      }
+      bool ok = slot->chunk != NULL;
+      if (ok) {
+         b->priv_size = slot->chunk->size;
+         b->priv_offset = b->offset - slab_lo;
+         STORE_REL(&b->priv, slot->chunk);
+      }
+      b->priv_creating = false;
+      pthread_cond_broadcast(&dev->priv_cond);
+      return ok;
+   }
+
    b->priv_creating = true;
    pthread_mutex_unlock(&dev->priv_lock);
 
@@ -590,7 +695,7 @@ buffer_destroy(struct kosm_object *object)
    if (b->sparse.id)
       kosm_hobj_release(b->heap->dev, &b->sparse);
    struct kosm_pchunk *chunk = b->priv;
-   if (chunk) {
+   if (chunk && !chunk->slab) {
       struct kosm_device *dev = b->heap->dev;
       pthread_mutex_lock(&dev->priv_lock);
       chunk->used -= b->priv_size;

@@ -528,6 +528,16 @@ kh_reap(struct kh_ctx *c)
    const uint64_t seq = atomic_load_explicit(&c->reap_seq, memory_order_relaxed);
    struct kh_grave **p = &c->graves;
    bool blocked_free = false;
+   /* A map freed before publication belongs only to its job. Its grave
+    * has no region pointer. Hold this and all later acknowledgements
+    * until the job has released its pages, even if a grave allocation
+    * failed or the mapper is processing the frees in a different order. */
+   uint32_t mapping_free = 0;
+   if (*p) {
+      for (struct kh_map_job *j = c->maps; j; j = j->next)
+         if (j->free_seq && (!mapping_free || j->free_seq < mapping_free))
+            mapping_free = j->free_seq;
+   }
    while (*p) {
       struct kh_grave *g = *p;
       bool done = true;
@@ -539,10 +549,12 @@ kh_reap(struct kh_ctx *c)
          if (c->q[q].done_upto < g->after[q] || c->encoded_pos[q] < g->pos[q])
             done = false;
       /* region frees stay in order behind an earlier one still in use */
-      if (g->free_seq && blocked_free)
+      const bool region_free = g->region || g->free_seq;
+      if (region_free &&
+          (blocked_free || (mapping_free && g->free_seq >= mapping_free)))
          done = false;
       if (!done) {
-         if (g->free_seq)
+         if (region_free)
             blocked_free = true;
          p = &g->next;
          continue;
@@ -615,6 +627,77 @@ value_write(struct kh_ctx *c, uint32_t id, uint32_t serial, uint64_t value,
  * Regions (kernel ring)
  * ------------------------------------------------------------------------ */
 
+/* Only touches this private region and immutable host/context fields.
+ * The kernel keeps a PAGES table and its pages through free_done/closed.
+ * kh_pieces_map copies the table once before checking and remapping it. */
+static uint32_t
+region_map(struct kh_ctx *c, const struct kosm_k_region_new *rn, struct kh_region *r)
+{
+   struct kosm_host *h = c->host;
+   if (rn->kind == KOSM_REGION_PAGES) {
+      char why[160] = "";
+      r->ptr = kh_pieces_map(h, c->index, r->id, kosm_u64_get(rn->where),
+                             rn->mapping_id, rn->size, why, sizeof(why));
+      r->pieces = r->ptr != NULL;
+      if (!r->ptr)
+         kh_log(h, KOSM_HOST_LOG_WARN, "ctx %u: region %u refused: %s",
+                c->index, r->id, why);
+   } else {
+      r->ptr = h->cfg.map(h->cfg.user, c->index, r->id, rn->kind,
+                          kosm_u64_get(rn->where), rn->size);
+   }
+   if (!r->ptr || ((uintptr_t)r->ptr & (KOSM_HOST_PAGE - 1)))
+      return KOSM_ERR_REGION;
+   r->buffer = kh_x_buffer_nocopy(h->device, r->ptr, r->size,
+                                  rn->flags & KOSM_REGION_WRITE_COMBINED);
+   if (!r->buffer)
+      return KOSM_ERR_NO_MEMORY;
+   r->gpu = mtl_buffer_get_gpu_address(r->buffer);
+   return KOSM_ERR_NONE;
+}
+
+/* A region which never entered the table or residency set. */
+static void
+region_discard(struct kh_ctx *c, struct kh_region *r)
+{
+   struct kosm_host *h = c->host;
+   if (r->surface)
+      kosm_host_surface_close(r->surface);
+   if (r->over)
+      mtl_release(r->over);
+   if (r->buffer)
+      mtl_release(r->buffer);
+   if (r->pieces)
+      kh_pieces_unmap(r->ptr, r->size);
+   else if (r->ptr && h->cfg.unmap)
+      h->cfg.unmap(h->cfg.user, c->index, r->id, r->ptr, r->size);
+   free(r);
+}
+
+static void
+region_publish(struct kh_ctx *c, struct kh_region *r)
+{
+   mtl_residency_set_add_allocation(c->residency, r->buffer);
+   c->residency_dirty = true;
+   atomic_store_explicit(&c->regions[r->id], r, memory_order_release);
+}
+
+static void
+region_answer(struct kh_ctx *c, const struct kosm_k_region_new *rn, uint64_t gpu,
+              uint32_t status)
+{
+   struct kosm_region_slot *slot =
+      (struct kosm_region_slot *)(c->block + c->regions_offset) + rn->region;
+   slot->gpu_base = gpu;
+   slot->size = rn->size;
+   slot->status = status;
+   atomic_store_explicit((_Atomic uint32_t *)&slot->serial, rn->serial,
+                         memory_order_release);
+   kh_values_bumped(c);
+}
+
+#include "kosm_host_map.h"
+
 void
 kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
 {
@@ -625,12 +708,13 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
              c->index, id);
       return;
    }
-   struct kosm_region_slot *slot =
-      (struct kosm_region_slot *)(c->block + c->regions_offset) + id;
    uint32_t status = KOSM_ERR_NONE;
    struct kh_region *r = NULL;
 
-   if (kh_region_get(c, id)) {
+   struct kh_map_job *prior = c->maps ? map_find(c, id) : NULL;
+   if (prior)
+      prior->superseded = true; /* never overwrite this newer slot answer */
+   if (kh_region_get(c, id) || (prior && !prior->free_seq)) {
       status = KOSM_ERR_REGION; /* still live: the kernel broke its rule */
       goto answer;
    }
@@ -687,55 +771,18 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
       atomic_store_explicit(&c->regions[id], r, memory_order_release);
       goto answer;
    }
-   if (rn->kind == KOSM_REGION_PAGES) {
-      /* pieces of guest RAM, shown here in a row (kosm_host_pieces.c) */
-      char why[160] = "";
-      r->ptr = kh_pieces_map(h, c->index, id, kosm_u64_get(rn->where),
-                             rn->mapping_id, rn->size, why, sizeof(why));
-      r->pieces = r->ptr != NULL;
-      if (!r->ptr)
-         kh_log(h, KOSM_HOST_LOG_WARN, "ctx %u: region %u refused: %s",
-                c->index, id, why);
-   } else {
-      r->ptr = h->cfg.map(h->cfg.user, c->index, id, rn->kind,
-                          kosm_u64_get(rn->where), rn->size);
-   }
-   if (!r->ptr || ((uintptr_t)r->ptr & (KOSM_HOST_PAGE - 1))) {
-      status = KOSM_ERR_REGION;
-      goto answer;
-   }
-   r->buffer = kh_x_buffer_nocopy(h->device, r->ptr, r->size,
-                                  rn->flags & KOSM_REGION_WRITE_COMBINED);
-   if (!r->buffer) {
-      status = KOSM_ERR_NO_MEMORY;
-      goto answer;
-   }
-   r->gpu = mtl_buffer_get_gpu_address(r->buffer);
-   mtl_residency_set_add_allocation(c->residency, r->buffer);
-   c->residency_dirty = true;
-   atomic_store_explicit(&c->regions[id], r, memory_order_release);
+   if (h->mapper && rn->size >= KH_MAP_MIN && map_queue(c, rn, r))
+      return;
+   status = region_map(c, rn, r);
+   if (status == KOSM_ERR_NONE)
+      region_publish(c, r);
 
 answer:
    if (status != KOSM_ERR_NONE && r) {
-      if (r->surface)
-         kosm_host_surface_close(r->surface);
-      if (r->over)
-         mtl_release(r->over);
-      if (r->buffer)
-         mtl_release(r->buffer);
-      if (r->pieces)
-         kh_pieces_unmap(r->ptr, r->size);
-      else if (r->ptr && h->cfg.unmap)
-         h->cfg.unmap(h->cfg.user, c->index, id, r->ptr, r->size);
-      free(r);
+      region_discard(c, r);
       r = NULL;
    }
-   slot->gpu_base = r ? r->gpu : 0;
-   slot->size = rn->size;
-   slot->status = status;
-   atomic_store_explicit((_Atomic uint32_t *)&slot->serial, rn->serial,
-                         memory_order_release);
-   kh_values_bumped(c);
+   region_answer(c, rn, r ? r->gpu : 0, status);
 }
 
 void
@@ -747,6 +794,11 @@ kh_region_free(struct kh_ctx *c, const struct kosm_k_region_free *rf)
    if (r)
       atomic_store_explicit(&c->regions[rf->region], NULL,
                             memory_order_release);
+   else if (c->maps && rf->free_seq) {
+      struct kh_map_job *j = map_find(c, rf->region);
+      if (j && !j->free_seq && j->rn.serial == rf->serial)
+         j->free_seq = rf->free_seq;
+   }
    if (rf->free_seq > c->announced_free_seq)
       c->announced_free_seq = rf->free_seq;
    /* answered in order through the graves, even for an unknown region */

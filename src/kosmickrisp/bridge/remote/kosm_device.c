@@ -428,6 +428,9 @@ kosm_rec_done(struct kosm_device *dev, struct kosm_rec *rec)
    pthread_mutex_lock(&dev->life_lock);
    _mesa_hash_table_u64_remove(dev->recs, rec->no);
    pthread_mutex_unlock(&dev->life_lock);
+   util_dynarray_foreach(&rec->retained, void *, obj)
+      mtl_release(*obj);
+   util_dynarray_fini(&rec->retained);
    due_destroy(dev, util_dynarray_begin(&rec->deferred),
                util_dynarray_num_elements(&rec->deferred, uint32_t));
    util_dynarray_fini(&rec->deferred);
@@ -910,6 +913,10 @@ mtl_device_create(void)
    util_dynarray_init(&dev->free_value_ids, NULL);
    util_dynarray_init(&dev->free_ids, NULL);
    util_dynarray_init(&dev->arenas, NULL);
+#ifdef __linux__
+   const char *compact = getenv("KOSM_COMPACT_ARENAS");
+   dev->compact_arenas = compact && strcmp(compact, "1") == 0;
+#endif
    util_dynarray_init(&dev->pchunks, NULL);
    /* pages where the helper has them (1.6), else one buffer a memory;
     * KOSM_PRIVATE_BUFFERS=heap, own or pages says otherwise */
@@ -919,6 +926,8 @@ mtl_device_create(void)
       dev->private_mode = KOSM_PRIVATE_HEAP;
    else if (pbufs && strcmp(pbufs, "own") == 0)
       dev->private_mode = KOSM_PRIVATE_OWN;
+   const char *rslabs = getenv("KOSM_RANGE_SLABS");
+   dev->range_slabs = !(rslabs && strcmp(rslabs, "0") == 0);
    list_inithead(&dev->partial_streams);
    list_inithead(&dev->idle_streams);
    util_dynarray_init(&dev->returning_chunks, NULL);

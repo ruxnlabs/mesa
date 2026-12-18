@@ -66,6 +66,11 @@ ctx_detach(struct kosm_host *h, struct kh_ctx *c)
 static bool
 ctx_close_due(struct kh_ctx *c, uint64_t now)
 {
+   /* Detach sets refused, so the mapper skips queued jobs. The last job's
+    * release covers every earlier one, even across a reopen of this index.
+    * A GPU timeout must never release guest pages under a running map. */
+   if (c->maps_tail && !atomic_load_explicit(&c->maps_tail->done, memory_order_acquire))
+      return false;
    const uint64_t left = ctx_outstanding(c);
    if (!left)
       return true;
@@ -92,6 +97,8 @@ static void
 ctx_finish(struct kosm_host *h, struct kh_ctx *c)
 {
    void *pool = kh_x_pool_push();
+   if (c->maps)
+      kh_maps_finish(c, false);
    for (uint32_t i = 0; i < c->queues; i++) {
       struct kh_queue *q = &c->q[i];
       pthread_mutex_lock(&q->lock);

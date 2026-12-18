@@ -196,6 +196,7 @@ stream_drop(struct kosm_cmdbuf *cb)
       rec_close(dev, cb->rec);
       cb->rec = NULL;
    }
+   cb->last_retained = NULL;
    cb->committed = false;
    cb->at = cb->end = NULL;
 }
@@ -248,6 +249,20 @@ static inline void
 s_names(struct kosm_cmdbuf *cb, struct kosm_hobj *h)
 {
    h->last_rec = cb->rec_no;
+}
+
+static inline void
+rec_retain_obj(struct kosm_cmdbuf *cb, void *obj)
+{
+   if (!cb->rec || !obj || cb->last_retained == obj)
+      return;
+   cb->last_retained = obj;
+   util_dynarray_foreach(&cb->rec->retained, void *, p) {
+      if (*p == obj)
+         return;
+   }
+   mtl_retain(obj);
+   util_dynarray_append(&cb->rec->retained, obj);
 }
 
 /* One-word form with the id in arg below 0x10000, else two words. */
@@ -314,6 +329,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    struct kosm_device *dev = cb->dev;
    stream_drop(cb);
    cb->failed = cb->ended = false;
+   cb->last_retained = NULL;
    cb->records = cb->bytes = 0;
    cb->table = 0;
    util_dynarray_clear(&cb->stamps);
@@ -328,6 +344,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
       return;
    }
    util_dynarray_init(&rec->deferred, NULL);
+   util_dynarray_init(&rec->retained, NULL);
    pthread_mutex_lock(&dev->life_lock);
    rec->no = dev->next_rec++;
    _mesa_hash_table_u64_insert(dev->recs, rec->no, rec);
@@ -865,7 +882,13 @@ buffer_ref(struct kosm_cmdbuf *cb, struct kosm_buffer *b, uint64_t offset,
          *ok = false;
          return (struct kosm_ref){0, 0};
       }
-      s_names(cb, named);
+      struct kosm_pchunk *priv = LOAD_ACQ(&b->priv);
+      void *owner =
+         ((priv && priv->slab) ||
+          (!b->sparse.id && cb->dev->private_mode == KOSM_PRIVATE_HEAP))
+            ? (void *)b->heap
+            : (void *)b;
+      rec_retain_obj(cb, owner);
       return (struct kosm_ref){KOSM_REF_BUFFER_BIT | named->id,
                              (uint32_t)(at + offset)};
    }

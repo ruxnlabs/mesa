@@ -30,6 +30,11 @@
  * PROTOCOL.md section 5 says) and one encode thread per context queue, and
  * calls Metal through this tree's bridge/ *.m files.
  *
+ * GUESTHOUSE_KOSM_MAP_ASYNC=1 enables one mapping worker for data regions
+ * of 8 MiB and above. The ring thread still publishes the GPU addresses
+ * and residency changes before decoding the affected context. Surfaces,
+ * record dumps and requests that do not fit the queue stay synchronous.
+ *
  * Every pointer handed in stays owned by the caller and must stay mapped
  * until kosm_host_stop() returned. All callbacks may be called from the
  * dylib's own threads, concurrently.

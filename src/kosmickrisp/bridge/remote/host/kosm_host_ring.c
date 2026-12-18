@@ -1077,6 +1077,10 @@ out:
 static bool
 ctx_decode(struct kosm_host *h, struct kh_ctx *c)
 {
+   /* A COMMIT can name a new region inside a stream, beyond the ring
+    * decoder's view. Publish first and sample a fresh head next pass. */
+   if (c->maps)
+      return kh_maps_finish(c, true);
    if (atomic_load(&c->refused))
       return false;
    uint64_t head = c->head_seen;
@@ -1140,6 +1144,8 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
              * reopen of its index): then it is decoded no further */
             if (atomic_load(&c->refused))
                return true;
+            if (c->maps)
+               break; /* retry this record at the same tail after publication */
             err = kh_decode_ring(c, rec, words, c->tail);
          }
       }
@@ -1175,6 +1181,12 @@ heads_new(struct kosm_host *h)
    bool any = false;
    for (uint32_t k = 0; k < h->nopen; k++) {
       struct kh_ctx *c = h->ctx[h->open[k]];
+      if (c && c->maps) {
+         /* Its unread records are not runnable yet. Recheck completion
+          * before sleeping as well as waking on the mapper's kick. */
+         any |= atomic_load_explicit(&c->maps->done, memory_order_acquire);
+         continue;
+      }
       if (!c || atomic_load(&c->refused))
          continue;
       uint64_t head = atomic_load_explicit(
@@ -1481,7 +1493,9 @@ kosm_host_start(const struct kosm_host_config *config)
 
    pthread_mutex_init(&h->gpu_history.lock, NULL);
    closer_start(h);
+   kh_mapper_start(h);
    if (pthread_create(&h->ring_thread, NULL, ring_main, h) != 0) {
+      kh_mapper_stop(h);
       closer_stop(h);
       pthread_mutex_destroy(&h->gpu_history.lock);
       kh_log(h, KOSM_HOST_LOG_ERROR, "no ring thread");
@@ -1512,6 +1526,7 @@ kosm_host_stop(struct kosm_host *h)
    atomic_store(&h->stop, true);
    kosm_host_kick(h);
    pthread_join(h->ring_thread, NULL);
+   kh_mapper_stop(h);
    closer_stop(h);
    for (uint32_t i = 0; i < KOSM_MAX_CONTEXTS; i++)
       if (h->ctx[i]) {

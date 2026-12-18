@@ -155,6 +155,13 @@ struct kosm_arena {
    uint64_t named_pos;
 };
 
+struct kosm_pchunk;
+
+struct kosm_range_slab {
+   struct kosm_pchunk *chunk;
+   bool creating;
+};
+
 struct kosm_heap {
    struct kosm_object base;
    struct kosm_device *dev;
@@ -171,18 +178,22 @@ struct kosm_heap {
    uint64_t priv_gpu;
    struct kosm_hobj range;    /* lazy 1.6 heap of kind KOSM_HEAP_RANGE: the
                                  helper's addresses for this memory */
+   struct kosm_range_slab *range_slabs; /* lazy 2 MiB slabs under priv_lock */
+   uint32_t range_slab_count;
 };
 
 /* A buffer of the helper's own (protocol 1.4, no guest pages) that buffers
  * bound to private memory lie in: small ones share a chunk, a large one has
- * one to itself. With KOSM_PRIVATE_PAGES it is the helper's buffer over the
- * pages of the memory that one bound buffer covers (never shared). */
+ * one to itself. With KOSM_PRIVATE_PAGES it is either a 2 MiB slab shared
+ * across buffers in the same range (slab == true, owned by the heap) or a
+ * helper buffer over the exact pages of a crossing or larger buffer. */
 struct kosm_pchunk {
    struct kosm_hobj buf;
    uint64_t gpu;
    uint64_t size;
    uint64_t used;
    bool shared;
+   bool slab;
    struct util_vma_heap vma; /* shared chunks */
 };
 
@@ -364,6 +375,7 @@ struct kosm_rec {
    uint32_t in_flight;
    bool closed;
    struct util_dynarray deferred; /* uint32_t ids released meanwhile */
+   struct util_dynarray retained; /* void * guest objects kept until rec done */
 };
 
 struct kosm_encoder {
@@ -377,6 +389,7 @@ struct kosm_cmdbuf {
    struct kosm_device *dev;
    struct kosm_rec *rec;     /* the open recording, or NULL */
    uint64_t rec_no;
+   void *last_retained;
    bool ended, committed, failed;
    struct util_dynarray tables; /* struct kosm_table *, retained */
    /* the stream */
@@ -488,6 +501,9 @@ struct kosm_device {
    pthread_mutex_t mem_lock;
    struct kosm_region **regions; /* by id */
    struct util_dynarray arenas;  /* struct kosm_arena * */
+#ifdef __linux__
+   bool compact_arenas;
+#endif
    struct list_head partial_streams;      /* regions with available chunks */
    struct list_head idle_streams;         /* wholly free, newest first */
    struct util_dynarray returning_chunks; /* struct kosm_returning */
@@ -512,6 +528,7 @@ struct kosm_device {
    uint64_t sparse_used;
    uint8_t private_mode; /* KOSM_PRIVATE_*: where a buffer bound to private
                             memory has its bytes (kosm_resource.c) */
+   bool range_slabs;     /* 2 MiB on-demand slabs in KOSM_PRIVATE_PAGES */
 
    /* queues and completions: under queue_lock */
    pthread_mutex_t queue_lock;
