@@ -810,6 +810,12 @@ mtl_device_sysmem_heap_size(mtl_device *dev)
 }
 
 uint64_t
+mtl_device_hostmem_bytes(mtl_device *dev)
+{
+   return 0;
+}
+
+uint64_t
 mtl_device_current_allocated_size(mtl_device *dev)
 {
    struct pvg_device *pdev = dev;

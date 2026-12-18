@@ -100,10 +100,12 @@ struct kk_physical_device {
    uint64_t texture_heap_B;
 
    /* The Linux guest's heap (kk_physical_device.c, kk_guest_heap): its size,
-    * and whether the size and the budget follow the guest's memory, which
-    * KK_PVG_HEAP_MB takes back. */
+    * whether the size and the budget follow the guest's memory (which
+    * KK_PVG_HEAP_MB takes back), or whether Heap 0 is backed by the BAR 2
+    * host-memory window. */
    uint64_t guest_heap_B;
    bool guest_heap_by_rule;
+   bool guest_heap_by_hostmem;
 
    // Emulated binary sync type
    struct vk_sync_binary_type sync_binary_type;

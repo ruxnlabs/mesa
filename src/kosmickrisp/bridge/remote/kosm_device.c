@@ -1094,6 +1094,15 @@ mtl_device_sysmem_heap_size(mtl_device *dev)
 }
 
 uint64_t
+mtl_device_hostmem_bytes(mtl_device *dev)
+{
+   struct kosm_device *kdev = dev;
+   if (!(kdev->caps->features & KOSM_FEATURE_HOSTMEM_BAR))
+      return 0;
+   return LOAD_ACQ(&kdev->k.page->hostmem_bytes);
+}
+
+uint64_t
 mtl_device_current_allocated_size(mtl_device *dev)
 {
    /* V: all contexts together, a number that may be a frame old */

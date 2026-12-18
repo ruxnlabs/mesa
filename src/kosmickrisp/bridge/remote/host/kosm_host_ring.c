@@ -361,14 +361,19 @@ kh_raise_irq(struct kosm_host *h)
 
 /* Raise vector 2 if the kernel says someone waits for one of bits. */
 void
-kh_maybe_irq(struct kh_ctx *c, uint32_t bits)
+kh_maybe_irq_index(struct kosm_host *h, uint32_t index, uint32_t bits)
 {
-   struct kosm_host *h = c->host;
    atomic_thread_fence(memory_order_seq_cst);
    uint32_t w = atomic_load_explicit(
-      (_Atomic uint32_t *)&h->kb->ctx_wait[c->index], memory_order_acquire);
+      (_Atomic uint32_t *)&h->kb->ctx_wait[index], memory_order_acquire);
    if (w & bits)
       kh_raise_irq_fenced(h);
+}
+
+void
+kh_maybe_irq(struct kh_ctx *c, uint32_t bits)
+{
+   kh_maybe_irq_index(c->host, c->index, bits);
 }
 
 void
@@ -1806,6 +1811,9 @@ kosm_host_start(const struct kosm_host_config *config)
    if (config->struct_size < offsetof(struct kosm_host_config, show_wait) +
                              sizeof(h->cfg.show_wait))
       h->cfg.show_wait = NULL;
+   if (config->struct_size < offsetof(struct kosm_host_config, hostmem_bytes) +
+                             sizeof(h->cfg.hostmem_bytes))
+      h->cfg.hostmem_bytes = 0;
    h->dp = config->device_page;
    h->kb = config->kernel_block;
    pthread_mutex_init(&h->irq_lock, NULL);
@@ -1873,6 +1881,10 @@ kosm_host_start(const struct kosm_host_config *config)
       dp->caps.features |= KOSM_FEATURE_DISPLAY_ALL;
    if (h->cfg.show_wait)
       dp->caps.features |= KOSM_FEATURE_SHOW_WAIT;
+   if (h->cfg.hostmem_bytes > 0) {
+      dp->caps.features |= KOSM_FEATURE_HOSTMEM_BAR;
+      dp->hostmem_bytes = h->cfg.hostmem_bytes;
+   }
    dp->caps.features |= KOSM_FEATURE_QUEUE_WAIT_CTX;
    /* Surfaces of the helper's own keeping, where the kernel's block has the
     * line their frees are answered in. */

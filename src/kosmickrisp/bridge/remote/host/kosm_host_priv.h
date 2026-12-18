@@ -503,6 +503,7 @@ void kh_mark_encoded(struct kh_ctx *c, struct kh_queue *q, uint64_t ring_end);
 void kh_values_bumped(struct kh_ctx *c);
 uint64_t kh_now_ns(void);
 void kh_raise_irq(struct kosm_host *h);
+void kh_maybe_irq_index(struct kosm_host *h, uint32_t index, uint32_t bits);
 void kh_maybe_irq(struct kh_ctx *c, uint32_t bits);
 bool kh_ensure_residency(struct kh_ctx *c);
 bool kh_queue_start(struct kh_ctx *c, uint32_t index);

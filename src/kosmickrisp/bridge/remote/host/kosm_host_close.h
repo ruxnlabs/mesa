@@ -14,6 +14,9 @@
 
 /* A close waits this long after its last completion (ctx_close_due). */
 #define CLOSE_LIMIT_NS 2000000000ull
+/* Hard bound on waiting for stuck async compiles or callbacks so one context
+ * never blocks closer_main() indefinitely for other closing contexts. */
+#define CLOSE_STUCK_LIMIT_NS 5000000000ull
 
 static uint64_t
 ctx_outstanding(struct kh_ctx *c)
@@ -72,7 +75,8 @@ ctx_close_due(struct kh_ctx *c, uint64_t now)
     * A GPU timeout must never release guest pages under a running map. */
    if (c->maps_tail && !atomic_load_explicit(&c->maps_tail->done, memory_order_acquire))
       return false;
-   if (atomic_load_explicit(&c->pending_compiles, memory_order_acquire))
+   if (atomic_load_explicit(&c->pending_compiles, memory_order_acquire) &&
+       now - c->close_begin < CLOSE_STUCK_LIMIT_NS)
       return false;
    const uint64_t left = ctx_outstanding(c);
    if (!left)
@@ -145,19 +149,42 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
    /* Even on timeout a callback that published a completion can still be
     * using the host outside compl_lock. Later callbacks only touch c. */
    ctx_mark_gone(c);
-   const bool done = ctx_outstanding(c) == 0;
+   const uint64_t wait_deadline = kh_now_ns() + CLOSE_STUCK_LIMIT_NS;
    while (atomic_load_explicit(&c->callbacks, memory_order_acquire)) {
+      if (kh_now_ns() >= wait_deadline) {
+         kh_log(h, KOSM_HOST_LOG_WARN,
+                "ctx %u (pid %u): %u callbacks still running %.1f s after close; "
+                "proceeding without waiting",
+                c->index, c->pid,
+                atomic_load_explicit(&c->callbacks, memory_order_acquire),
+                (kh_now_ns() - c->close_begin) / 1e9);
+         break;
+      }
       struct timespec ts = {0, 10000};
       nanosleep(&ts, NULL);
    }
    while (atomic_load_explicit(&c->pending_compiles, memory_order_acquire)) {
+      if (kh_now_ns() >= wait_deadline) {
+         kh_log(h, KOSM_HOST_LOG_WARN,
+                "ctx %u (pid %u): %u async compiles still running %.1f s after close; "
+                "proceeding without waiting",
+                c->index, c->pid,
+                atomic_load_explicit(&c->pending_compiles, memory_order_acquire),
+                (kh_now_ns() - c->close_begin) / 1e9);
+         break;
+      }
       struct timespec ts = {0, 10000};
       nanosleep(&ts, NULL);
    }
+   const bool cbs_done = atomic_load_explicit(&c->callbacks, memory_order_acquire) == 0;
+   const bool compiles_done = atomic_load_explicit(&c->pending_compiles, memory_order_acquire) == 0;
+   const bool done = ctx_outstanding(c) == 0 && cbs_done && compiles_done;
    kh_ctx_release_all(c);
    mtl_release(c->residency);
-   pthread_cond_destroy(&c->compile_cond);
-   pthread_mutex_destroy(&c->compile_lock);
+   if (compiles_done) {
+      pthread_cond_destroy(&c->compile_cond);
+      pthread_mutex_destroy(&c->compile_lock);
+   }
    pthread_mutex_destroy(&c->buf_lock);
    free(c->regions);
    c->regions = NULL;
@@ -369,10 +396,16 @@ ctx_close_record(struct kosm_host *h, uint32_t index, uint32_t serial)
    if (!c) {
       /* A failed open still needs an answer. A duplicate close must wait
        * for the original one to finish. */
+      bool answered = false;
       pthread_mutex_lock(&h->ctx_lock);
-      if (!h->closing[index])
-         atomic_store((_Atomic uint32_t *)&h->kb->ctx[index].closed, serial);
+      if (!h->closing[index]) {
+         atomic_store_explicit((_Atomic uint32_t *)&h->kb->ctx[index].closed,
+                               serial, memory_order_release);
+         answered = true;
+      }
       pthread_mutex_unlock(&h->ctx_lock);
+      if (answered)
+         kh_maybe_irq_index(h, index, KOSM_WAIT_CLOSE);
       return;
    }
    ctx_detach(h, c);
