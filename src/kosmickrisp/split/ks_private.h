@@ -347,6 +347,7 @@ struct ks_descriptor_set {
    struct vk_object_base base;
    struct list_head pool_link;
    uint32_t id;
+   uint32_t desc_count;
    uint64_t imm_sampler_mask[4];
 };
 

@@ -424,6 +424,9 @@ ks_AllocateDescriptorSets(VkDevice _device,
       }
 
       KS_FROM_HANDLE(ks_descriptor_set_layout, dsl_i, pAllocateInfo->pSetLayouts[i]);
+      set->desc_count = dsl_i ? dsl_i->total_descs : 0;
+      if (has_var_counts)
+         set->desc_count += var_info->pDescriptorCounts[i];
       if (dsl_i)
          memcpy(set->imm_sampler_mask, dsl_i->imm_sampler_mask,
                 sizeof(dsl_i->imm_sampler_mask));
@@ -455,16 +458,16 @@ ks_AllocateDescriptorSets(VkDevice _device,
    ((struct kvk_rec_hdr *)bb.data)->size = bb.size;
 
    /* Fall back to synchronous allocation only when the pool could actually
-    * exhaust or fragment (nearing set/descriptor capacity, or >50% full after
-    * individual frees). Fresh/reset pools with ample headroom stay async. */
+    * exhaust or fragment (exceeding set/descriptor capacity, or >=90% full
+    * after individual frees). */
    const bool need_sync =
       (pool->alloc_sets + count > pool->max_sets) ||
       (pool->total_descs > 0 &&
-       (uint64_t)pool->used_descs + added_descs > (uint64_t)pool->total_descs * 3u / 4u) ||
+       (uint64_t)pool->used_descs + added_descs > (uint64_t)pool->total_descs) ||
       (pool->ever_freed_sets > 0 &&
-       ((pool->alloc_sets + count > pool->max_sets / 2u) ||
+       ((pool->alloc_sets + count > (pool->max_sets * 9u) / 10u) ||
         (pool->total_descs > 0 &&
-         (uint64_t)pool->used_descs + added_descs > (uint64_t)pool->total_descs / 2u)));
+         (uint64_t)pool->used_descs + added_descs > ((uint64_t)pool->total_descs * 9u) / 10u)));
 
    if (need_sync) {
       struct kvk_reply_hdr rep = {0};
@@ -546,6 +549,9 @@ ks_FreeDescriptorSets(VkDevice _device,
       vk_object_free(&dev->vk, NULL, set);
       if (pool->alloc_sets > 0)
          pool->alloc_sets--;
+      pool->used_descs = (pool->used_descs > set->desc_count)
+                            ? (pool->used_descs - set->desc_count)
+                            : 0;
       pool->ever_freed_sets++;
    }
    return VK_SUCCESS;
