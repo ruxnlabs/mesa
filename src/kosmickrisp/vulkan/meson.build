@@ -6,10 +6,13 @@
 # to src/air, since a guest has no Metal compiler.
 # Kosmodrom (bridge/remote) is the same guest with another way to the Mac:
 # AIR, the card node, dma-bufs; KK_REMOTE says what differs.
-kk_remote = get_option('kosmickrisp-bridge') == 'kosm'
-kk_air = get_option('kosmickrisp-bridge') == 'pvg' or kk_remote
+kk_bridge_opt = get_option('kosmickrisp-bridge')
+kk_remote = kk_bridge_opt == 'kosm'
+kk_air = kk_bridge_opt == 'pvg' or kk_remote
+kk_metal = kk_bridge_opt == 'metal' or (kk_bridge_opt == 'auto' and host_machine.system() == 'darwin')
 kk_c_args = ['-DKK_AIR=@0@'.format(kk_air ? 1 : 0)]
 kk_c_args += ['-DKK_REMOTE=@0@'.format(kk_remote ? 1 : 0)]
+kk_c_args += ['-DKK_METAL=@0@'.format(kk_metal ? 1 : 0)]
 # What else only that bridge has: the display through its card node, and
 # memory that goes out as a dma-buf.
 kk_c_args += ['-DKK_PVG=@0@'.format(kk_air ? 1 : 0)]
@@ -96,6 +99,8 @@ kk_files = files(
   'kk_event.c',
   'kk_format.h',
   'kk_format.c',
+  'kk_host_bridge.h',
+  'kk_host_bridge.c',
   'kk_image_layout.h',
   'kk_image_layout.c',
   'kk_image_view.h',
@@ -142,6 +147,9 @@ if kk_ray_query
 endif
 if kk_air
   kk_files += files('kk_air.c', 'kk_air.h')
+endif
+if kk_metal
+  kk_files += files('kk_mtl_archive.h', 'kk_mtl_archive.m')
 endif
 
 kk_drirc = custom_target(
@@ -197,6 +205,11 @@ if host_machine.system() == 'windows'
     cc.find_library('gdi32'),
     cc.find_library('uuid'),
   ]
+elif host_machine.system() == 'darwin'
+  kk_deps += dependency(
+    'appleframeworks',
+    modules : ['CoreGraphics', 'Foundation', 'Metal', 'QuartzCore'],
+  )
 endif
 
 libkk = static_library(
@@ -213,6 +226,7 @@ libkk = static_library(
   ],
   dependencies : [kk_deps],
   c_args : kk_c_args,
+  objc_args : kk_c_args + ['-Wno-unguarded-availability-new'],
   gnu_symbol_visibility : 'hidden',
 )
 

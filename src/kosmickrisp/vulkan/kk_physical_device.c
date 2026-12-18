@@ -175,7 +175,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_texture_compression_astc_hdr =
          pdev->info.supports_astc_texture_compression,
       /* Seen with Kosmodrom only. */
-      .EXT_transform_feedback = KK_REMOTE,
+      .EXT_transform_feedback = KK_REMOTE || KK_METAL,
 #if KK_REMOTE && !defined(_WIN32)
       .EXT_mesh_shader = debug_get_bool_option("KK_KOSM_MESH", false) &&
                          kosm_device_supports_mesh(pdev->mtl_dev_handle),
@@ -245,10 +245,12 @@ kk_get_device_extensions(const struct kk_instance *instance,
       /* Custom borders are the shader's (kk_nir_lower_custom_border.c) and
        * need two samplers of the bridge's, so Kosmodrom has them at any
        * helper; upstream and the pvg bridge only behind the flag. */
-      .EXT_border_color_swizzle = KK_REMOTE || KK_EXPERIMENTAL(CUSTOM_BORDER),
+      .EXT_border_color_swizzle =
+         KK_REMOTE || KK_METAL || KK_EXPERIMENTAL(CUSTOM_BORDER),
       .EXT_calibrated_timestamps = true,
       .EXT_conditional_rendering = true,
-      .EXT_custom_border_color = KK_REMOTE || KK_EXPERIMENTAL(CUSTOM_BORDER),
+      .EXT_custom_border_color =
+         KK_REMOTE || KK_METAL || KK_EXPERIMENTAL(CUSTOM_BORDER),
       .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
       .EXT_depth_clip_control = true,

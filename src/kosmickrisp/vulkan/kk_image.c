@@ -26,6 +26,16 @@
 #include "vk_format.h"
 #include "wsi_common_private.h"
 
+extern uint32_t kk_host_take_next_linear_image_pitch(void);
+
+static const VkExternalMemoryProperties kk_mtlbuffer_mem_props = {
+   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+   .exportFromImportedHandleTypes =
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT,
+   .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT,
+};
+
 static bool
 vk_format_is_bc(VkFormat format)
 {
@@ -299,7 +309,7 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
     * into a linear 2D texture. Zink makes a GBM buffer of GBM_BO_USE_LINEAR a
     * linear image with colour attachment usage and got none (EINVAL). */
    if (va_format->color &&
-       (tiling != VK_IMAGE_TILING_LINEAR || KK_REMOTE) &&
+       (tiling != VK_IMAGE_TILING_LINEAR || KK_REMOTE || KK_METAL) &&
        vk_format != VK_FORMAT_A8_UNORM) {
       features |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
       features |= VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
@@ -592,10 +602,9 @@ kk_GetPhysicalDeviceImageFormatProperties2(
     * used as an input attachment, and Metal disallows arrays for linear
     * textures.
     */
-#if KK_REMOTE
-   /* On Kosmodrom a linear 2D image may be a colour attachment, and an input
-    * attachment too: one layer, which the helper makes a 2D texture of and
-    * reads through 2D-array views (kosm_resource.c). */
+#if KK_REMOTE || KK_METAL
+   /* On Kosmodrom and native Metal a linear 2D image may be a colour
+    * attachment, and an input attachment too: one layer, 2D texture. */
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
        ((all_usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
         ((all_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -688,6 +697,14 @@ kk_GetPhysicalDeviceImageFormatProperties2(
       switch (external_info->handleType) {
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT:
          ext_mem_props = &kk_mtlheap_mem_props;
+         break;
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT:
+         if (pImageFormatInfo->tiling != VK_IMAGE_TILING_LINEAR ||
+             pImageFormatInfo->type != VK_IMAGE_TYPE_2D) {
+            return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                             "MTLBuffer import image must be linear 2D");
+         }
+         ext_mem_props = &kk_mtlbuffer_mem_props;
          break;
 #if KK_PVG
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
@@ -894,7 +911,8 @@ kk_GetPhysicalDeviceSparseImageFormatProperties2(
 
 static VkResult
 kk_image_init(struct kk_device *dev, struct kk_image *image,
-              const VkImageCreateInfo *pCreateInfo)
+              const VkImageCreateInfo *pCreateInfo,
+              uint32_t linear_pitch_override)
 {
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
 
@@ -1031,6 +1049,26 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
                            &image->planes[plane].layout);
    }
 
+#if KK_METAL
+   if (linear_pitch_override > 0 && image->plane_count == 1 &&
+       image->vk.image_type == VK_IMAGE_TYPE_2D &&
+       image->planes[0].layout.linear) {
+      struct kk_image_layout *layout = &image->planes[0].layout;
+      if (linear_pitch_override >= layout->linear_stride_B &&
+          (layout->align_B == 0 ||
+           (linear_pitch_override % layout->align_B) == 0)) {
+         layout->linear_stride_B = linear_pitch_override;
+         layout->layer_stride_B =
+            (uint64_t)layout->linear_stride_B * layout->height_px;
+         layout->size_B = layout->layer_stride_B;
+         layout->level_offsets_B[0] = 0;
+         layout->level_offsets_B[1] = layout->layer_stride_B;
+      }
+   }
+#else
+   (void)linear_pitch_override;
+#endif
+
 #if KK_PVG
    if (image->scanout) {
       /* A surface's texture is not a texture over a buffer, whatever the
@@ -1093,6 +1131,7 @@ kk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    struct kk_physical_device *pdev = kk_device_physical(dev);
    struct kk_image *image;
    VkResult result;
+   uint32_t linear_pitch_override = kk_host_take_next_linear_image_pitch();
 
    if (wsi_common_is_swapchain_image(pCreateInfo))
       return wsi_common_create_swapchain_image(&pdev->wsi_device, pCreateInfo,
@@ -1103,7 +1142,7 @@ kk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    if (!image)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   result = kk_image_init(dev, image, pCreateInfo);
+   result = kk_image_init(dev, image, pCreateInfo, linear_pitch_override);
    if (result != VK_SUCCESS) {
       vk_free2(&dev->vk.alloc, pAllocator, image);
       return result;
@@ -1270,7 +1309,7 @@ kk_GetDeviceImageMemoryRequirements(VkDevice device,
    ASSERTED VkResult result;
    struct kk_image image = {0};
 
-   result = kk_image_init(dev, &image, pInfo->pCreateInfo);
+   result = kk_image_init(dev, &image, pInfo->pCreateInfo, 0);
    assert(result == VK_SUCCESS);
 
    const VkImageAspectFlags aspects =
@@ -1329,7 +1368,7 @@ kk_GetDeviceImageSparseMemoryRequirements(
       /* Apply the same extent, mip and external-memory checks as creation.
        * Initialization alone does not reserve a sparse virtual address. */
       struct kk_image image = {0};
-      if (kk_image_init(dev, &image, ci) == VK_SUCCESS) {
+      if (kk_image_init(dev, &image, ci, 0) == VK_SUCCESS) {
          sparse_requirements(&image, pSparseMemoryRequirementCount,
                              pSparseMemoryRequirements);
          kk_image_finish(dev, &image, NULL);
@@ -1398,7 +1437,7 @@ kk_GetDeviceImageSubresourceLayoutKHR(
    ASSERTED VkResult result;
    struct kk_image image = {0};
 
-   result = kk_image_init(dev, &image, pInfo->pCreateInfo);
+   result = kk_image_init(dev, &image, pInfo->pCreateInfo, 0);
    assert(result == VK_SUCCESS);
 
    kk_get_image_subresource_layout(dev, &image, pInfo->pSubresource, pLayout);

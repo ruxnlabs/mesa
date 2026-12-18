@@ -20,6 +20,8 @@ struct kk_sync_timeline {
 
 extern const struct vk_sync_type kk_sync_type;
 
+mtl_shared_event *kk_sync_retain_mtl_shared_event(struct vk_sync *sync);
+
 #if KK_PVG && !defined(_WIN32)
 /* A binary payload that is a sync_file of the kernel driver, for semaphores
  * and fences shared as SYNC_FD: Zink's implicit sync on dma-bufs and Mesa's
