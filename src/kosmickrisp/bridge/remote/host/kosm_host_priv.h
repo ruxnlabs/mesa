@@ -28,6 +28,14 @@
 
 struct kosm_host_pipelines;
 struct kosm_host_pipeline;
+struct kh_pipe_async;
+struct kh_pipe_job;
+
+enum kh_obj_state {
+   KH_OBJ_READY = 0,
+   KH_OBJ_PENDING = 1,
+   KH_OBJ_FAILED = 2,
+};
 
 /* Object kinds in a context's id table. */
 enum kh_kind {
@@ -79,6 +87,8 @@ struct kh_batch {
 struct kh_obj {
    uint32_t kind;
    uint32_t id;
+   _Atomic uint32_t state;            /* enum kh_obj_state: 0 (READY) by default */
+   _Atomic uint32_t async_refs;       /* 0 for sync objects; >= 1 for library/fn/pipeline */
    void *mtl;                         /* retained Metal object, or NULL */
    struct kosm_host_pipeline *pl;      /* pipelines */
    uint32_t fn_type;                  /* functions: KH_FN_*, 0 with no library */
@@ -157,6 +167,7 @@ struct kh_work {
    union {
       struct kh_obj *event;
       struct kh_obj *sparse_buffer;
+      void *wait_event;               /* retained id<MTLSharedEvent> for KOSM_OP_QUEUE_WAIT_CTX */
    };
    union {
       struct kosm_ref chunk[16];
@@ -177,20 +188,39 @@ struct kh_work {
 #define KH_SHOW_FP16 115u             /* MTLPixelFormatRGBA16Float */
 #define KH_AHEAD 128u                 /* commits in flight a queue, at most */
 #define KH_WINDOW 256u                /* completions held out of order, > AHEAD */
+#define KH_BUF_CACHE 4u               /* encode-thread KH_BUFFER address cache */
+
+struct kh_buf_hit {
+   uint64_t gpu;
+   uint64_t size;
+   uint32_t id;
+};
 
 struct kh_ctx;
+
+struct kh_feedback {
+   struct kh_ctx *ctx;
+   uint32_t queue;
+   uint32_t flags;
+   uint64_t commit_no;
+   double prefix_start, prefix_end;
+};
 
 struct kh_queue {
    struct kh_ctx *ctx;
    uint32_t index;
    void *mtl_queue;
+   void *show_event;                  /* id<MTLSharedEvent> signaled per commit (SHOW_WAIT / QUEUE_WAIT_CTX) */
+   _Atomic uint64_t show_wait_max;    /* highest commit_no handed to show_wait / queue_wait_ctx */
+   uint64_t show_signaled;            /* encode thread: highest value signaled on show_event */
+   uint64_t show_cpu_signaled;        /* highest value CPU-signaled on show_event */
    pthread_t thread;
    _Atomic mach_port_t thread_port;
    bool thread_started;
    pthread_mutex_t lock;
    pthread_cond_t cond;
    struct kh_work *head, *tail;
-   bool stop;
+   _Atomic bool stop;
    /* ring thread only */
    uint64_t handed;                   /* last commit_no handed */
    /* encode thread only */
@@ -199,22 +229,44 @@ struct kh_queue {
    uint32_t allocator_used[KH_ALLOCATORS];   /* commits since its reset */
    uint32_t cur_allocator;
    void *cmdbuf[16];
+   void *rp_desc;                     /* reusable MTL4RenderPassDescriptor */
+   struct kh_buf_hit buf_hit[KH_BUF_CACHE];
+   uint32_t buf_hit_next;
    bool pending_event_wait;           /* queue wait preceding a synchronous AS build */
    /* late barriers: an encoder's last barrierAfterStages, moved to the
     * next encoder of this queue as barrierAfterQueueStages */
    uint32_t pend_after, pend_before;
    /* completion (Metal's feedback thread, under ctx->compl_lock) */
+   pthread_cond_t done_cond;          /* signaled under ctx->compl_lock when done_upto moves or refused */
+   bool done_waiting;                 /* encode thread waiting on done_cond (under ctx->compl_lock) */
    uint64_t done_upto;
    uint8_t done[KH_WINDOW];
    uint8_t done_flags[KH_WINDOW];
    uint32_t done_error[KH_WINDOW];
    uint64_t done_start[KH_WINDOW], done_end[KH_WINDOW];
+   struct kh_feedback fb[KH_WINDOW];  /* fixed per-in-flight feedback slots (commit_no % KH_WINDOW) */
 };
 
 struct kh_buf_range {
    uint64_t gpu;
    uint64_t size;
+   uint64_t max_end;                  /* max(gpu + size) over bufs[0..i] */
    struct kh_obj *obj;
+};
+
+/* Private until done. The worker takes jobs in FIFO order under its lock
+ * (queued), the ring keeps a separate FIFO per context (next). Only the
+ * ring touches free_seq and superseded. No guest ring pointers survive
+ * the drain that queued this copy of K_REGION_NEW. */
+struct kh_map_job {
+   struct kh_map_job *queued, *next;
+   struct kh_ctx *ctx;
+   struct kosm_k_region_new rn;
+   struct kh_region *region;
+   uint32_t free_seq;
+   bool superseded;
+   uint32_t status;
+   _Atomic bool done;
 };
 
 struct kh_ctx {
@@ -246,11 +298,15 @@ struct kh_ctx {
    _Atomic(struct kh_region *) *regions; /* regions_count entries */
    uint32_t pending_free_seq;         /* highest free_seq answered */
    uint32_t announced_free_seq;       /* highest free_seq K_REGION_FREE named */
+   struct kh_map_job *maps, *maps_tail; /* ring thread until detach, then closer */
 
    uint64_t head_seen;                /* ring_head read in this pass */
-   uint64_t tail;                     /* our read position */
+   uint64_t tail;                     /* ring thread: our read position */
+   uint64_t decoded_tail;             /* compl_lock: tail published to hdr->ring_tail */
    _Atomic bool refused;
+   bool decoding;                     /* ring thread: currently inside ctx_decode */
    bool residency_dirty;
+   bool values_dirty;                 /* ring thread: value_write() pending KOSM_WAIT_VALUE IRQ */
    /* Close (kosm_host_close.h). After detach the closer thread owns the
     * context, but a reopen may still mark it gone under compl_lock while
     * holding ctx_lock. Metal's completions still come until the
@@ -268,9 +324,16 @@ struct kh_ctx {
    void *residency;
    struct kh_queue q[KOSM_MAX_QUEUES];
 
-   pthread_mutex_t compl_lock;        /* completions, consumed, graves */
+   pthread_mutex_t compl_lock;        /* completions, consumed, graves, pipe_jobs */
+   _Atomic bool has_graves;           /* true while graves != NULL (updated under compl_lock) */
+   _Atomic uint64_t reap_seq;         /* bumped under compl_lock on bury / done_upto / encoded_pos */
+   uint64_t reap_seen;                /* ring thread: reap_seq at last kh_reap() scan */
    struct kh_grave *graves;
    struct kh_grave **graves_tail;     /* the last grave's next (NULL: &graves) */
+   pthread_mutex_t compile_lock;      /* async library/function/pipeline waiters */
+   pthread_cond_t compile_cond;
+   _Atomic uint32_t pending_compiles; /* in-flight async compile jobs for this ctx */
+   struct kh_pipe_job *pipe_jobs_head, *pipe_jobs_tail; /* under compl_lock, ordered by ring_pos */
    pthread_mutex_t buf_lock;          /* live KH_BUFFER gpu ranges (addr_check) */
    struct kh_buf_range *bufs;
    uint32_t buf_count, buf_cap;
@@ -304,9 +367,9 @@ struct kosm_host {
    struct kh_ctx *closing[KOSM_MAX_CONTEXTS]; /* owns this index's close answer (ctx_lock) */
    uint32_t nopen;
    pthread_mutex_t ctx_lock;
-   struct kh_ctx *decoding;              /* ring thread: the context in ctx_decode */
+   uint32_t decode_depth;                /* ring thread: active ctx_decode nesting depth */
    struct kh_ctx *deferred;              /* ring thread: closed in a nested drain of
-                                            the context decoded, handed on after it */
+                                            a context being decoded, handed on after it */
    struct {                              /* the closer thread (kosm_host_close.h) */
       pthread_t thread;
       bool started, stop;
@@ -314,6 +377,9 @@ struct kosm_host {
       pthread_cond_t cond;
       struct kh_ctx *head, **tail;        /* handed, not yet taken */
    } closer;
+   struct kh_mapper *mapper;          /* NULL unless explicitly enabled */
+   struct kh_pipe_async *pipe_async;  /* async library/function/pipeline worker pool */
+   pthread_mutex_t clock_lock;        /* serializes kosm_host_set_clock updates */
    uint64_t as_generation;            /* ring thread: latest issued AS generation */
    pthread_mutex_t irq_lock;
    uint64_t next_mem_ns, next_gpu_ns;
@@ -321,7 +387,8 @@ struct kosm_host {
    uint64_t mem_last;                    /* allocated_bytes last written */
    struct {
       _Atomic uint64_t passes, sleeps, doorbells, records, kernel_records,
-         stream_records, commits, completed, irqs, refused, refusals;
+         stream_records, commits, completed, irqs, irqs_coalesced, refused,
+         refusals;
    } st;
    uint64_t show_seq;                    /* ring thread: the last K_SHOW's seq */
    /* surfaces of the helper's own keeping (kosm_host_own.c); own is NULL
@@ -337,6 +404,7 @@ struct kosm_host {
    uint32_t own_live;
    uint64_t own_made;
    uint32_t show_complaints;             /* ring thread: refusals logged */
+   uint32_t ctx_wait_complaints;         /* ring thread: unarrived QUEUE_WAIT_CTX logged */
    _Atomic uint64_t encode_cpu_retired;  /* CPU of encode threads that ended */
    uint64_t encode_cpu_reported;         /* kosm_host_stats' last (ctx_lock) */
 };
@@ -356,8 +424,14 @@ void kh_refuse_rec(struct kh_ctx *c, uint32_t err, uint64_t pos,
 void kh_commit_skipped(struct kh_queue *q, const struct kh_work *w);
 void kh_values_bumped(struct kh_ctx *c);
 uint64_t kh_now_ns(void);
+void kh_raise_irq(struct kosm_host *h);
 void kh_maybe_irq(struct kh_ctx *c, uint32_t bits);
 bool kh_queue_start(struct kh_ctx *c, uint32_t index);
+void *kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
+                            uint32_t prod_queue, uint32_t prod_serial,
+                            uint64_t commit_no, bool is_show,
+                            uint64_t seq_or_ctx);
+bool kh_update_consumed_locked(struct kh_ctx *c);
 
 /* the record dump (kosm_host_dump.h), kosm_host_ring.c */
 bool kh_dump_on(void);
@@ -375,6 +449,26 @@ uint32_t kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
                         uint64_t pos);
 void kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *r);
 void kh_region_free(struct kh_ctx *c, const struct kosm_k_region_free *r);
+void kh_mapper_start(struct kosm_host *h);
+void kh_mapper_stop(struct kosm_host *h);
+bool kh_maps_finish(struct kh_ctx *c, bool publish);
+void kh_pipe_async_start(struct kosm_host *h);
+void kh_pipe_async_stop(struct kosm_host *h);
+void kh_ctx_compile_wake(struct kh_ctx *c);
+uint64_t kh_pipe_job_pos(const struct kh_pipe_job *j);
+bool kh_obj_wait_slow(struct kh_ctx *c, struct kh_obj *o);
+extern uint32_t kh_pipe_async_test_hold_ms;
+
+static inline bool
+kh_obj_wait(struct kh_ctx *c, struct kh_obj *o)
+{
+   uint32_t st = atomic_load_explicit(&o->state, memory_order_acquire);
+   if (__builtin_expect(st == KH_OBJ_READY, 1))
+      return true;
+   if (st == KH_OBJ_FAILED)
+      return false;
+   return kh_obj_wait_slow(c, o);
+}
 void kh_obj_release(struct kh_obj *o);
 void kh_region_release(struct kh_ctx *c, struct kh_region *r);
 void kh_ctx_release_all(struct kh_ctx *c);
@@ -447,9 +541,12 @@ uint32_t kh_x_function_type(void *library, const char *name);
 #define KH_FN_OBJECT   8u
 void kh_x_depth_store(void *encoder, uint32_t action);
 void kh_x_stencil_store(void *encoder, uint32_t action);
+void kh_x_rp_desc_reset(void *descriptor, uint32_t color_mask, bool has_depth,
+                        bool has_stencil, bool has_vis, bool has_positions);
 void *kh_x_listen(void *shared_event, void *ctx_slot_target);
 void kh_x_notify(void *listener, void *shared_event, uint64_t value);
 void kh_x_unlisten(void *listener);
+void kh_x_signal_event_cpu(void *shared_event, uint64_t value);
 uint64_t kh_x_allocated(void *device);
 void kh_x_pool_drain(void **pool);
 void *kh_x_pool_push(void);
@@ -468,6 +565,9 @@ bool kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w);
 void kh_commit_gpu_time(struct kh_ctx *c, double start, double end);
 void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                     uint32_t flags, uint32_t error, double start, double end);
+void kh_commit_complete(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
+                        uint32_t flags, uint32_t error, double start, double end,
+                        double gpu_start, double gpu_end);
 void *kh_x_new_buffer(void *device, void *heap, uint64_t offset, uint64_t size,
                       uint32_t options);
 void *kh_x_texture_heap(void *heap, uint64_t offset,

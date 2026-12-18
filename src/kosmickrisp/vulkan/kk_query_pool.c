@@ -347,6 +347,13 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
       pvg_command_buffer_note_query_range(cmd->metal.cmd_buf, lo, lo + queryCount);
    }
 #endif
+   if (kk_pool_is_ts(pool) && queryCount > 0) {
+      /* Ensure any preceding resolveCounterHeap (MTLStageBlit, including from
+       * earlier command buffers) completes before the reset compute dispatch. */
+      mtl_barrier_after_queue_stages(cs_get_compute(cmd), MTL_STAGE_BLIT,
+                                     MTL_STAGE_DISPATCH,
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
 
    /* The Vulkan spec section on vkCmdResetQueryPool states:
     * This command defines an execution dependency between other query commands

@@ -508,6 +508,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_init;
    }
 
+#if !KK_REMOTE
    /* We need to initialize the device residency set before any bo is created. */
    simple_mtx_init(&dev->residency_set.mutex, mtx_plain);
    dev->residency_set.handle = mtl_new_residency_set(dev->mtl_handle);
@@ -515,6 +516,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto fail_residency_mutex;
    }
+#endif
    kk_device_init_buffer_pages(dev);
 
    if (pCreateInfo->queueCreateInfoCount > 0) {
@@ -600,9 +602,11 @@ fail_queue:
    }
 fail_vab_memory:
    kk_device_finish_buffer_pages(dev);
+#if !KK_REMOTE
    mtl_release(dev->residency_set.handle);
 fail_residency_mutex:
    simple_mtx_destroy(&dev->residency_set.mutex);
+#endif
    kk_release_compiler(dev);
 fail_init:
 #if KK_REMOTE
@@ -655,9 +659,11 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    kk_device_finish_buffer_pages(dev);
 
+#if !KK_REMOTE
    /* Release the residency set last once all BOs are released. */
    mtl_release(dev->residency_set.handle);
    simple_mtx_destroy(&dev->residency_set.mutex);
+#endif
 
    kk_release_compiler(dev);
    kk_put_mtl_device(dev);
@@ -693,6 +699,7 @@ kk_GetDeviceProcAddr(VkDevice _device, const char *pName)
    return kk_device_get_proc_addr(device, pName);
 }
 
+#if !KK_REMOTE
 void
 kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap)
 {
@@ -734,6 +741,7 @@ kk_device_make_resources_resident(struct kk_device *dev)
    mtl_residency_set_request_residency(dev->residency_set.handle);
    simple_mtx_unlock(&dev->residency_set.mutex);
 }
+#endif
 
 enum mtl_stages
 kk_enabled_stages(struct kk_device *dev)

@@ -2560,7 +2560,7 @@ unroll_reason(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
  * these topologies. Validate the entire batch before changing any state. */
 static unsigned
 direct_triangle_vertices(const struct kk_draw_command *data,
-                         enum kk_unroll_reason reason)
+                         enum kk_unroll_reason reason, unsigned limit)
 {
    if (data->indexed || data->indirect)
       return 0;
@@ -2571,12 +2571,21 @@ direct_triangle_vertices(const struct kk_draw_command *data,
    unsigned longest = 0;
    for (unsigned i = 0; i < data->draw_count; ++i) {
       const VkDrawIndirectCommand *d = &data->draws[i];
-      if (d->vertexCount < 3 || d->firstVertex > INT32_MAX ||
+      if (d->vertexCount < 3 || d->vertexCount > limit ||
+          d->firstVertex > INT32_MAX ||
           (data->restart && data->restart_index < d->vertexCount))
          return 0;
       longest = MAX2(longest, d->vertexCount);
    }
    return longest;
+}
+
+static unsigned
+small_draw_slot(const struct kk_draw_command *data)
+{
+   if (data->prim == MESA_PRIM_TRIANGLE_FAN)
+      return data->flatshade_first ? 0 : 1;
+   return data->prim == MESA_PRIM_TRIANGLES ? 2 : 3;
 }
 
 static bool
@@ -2585,29 +2594,37 @@ small_draw_indices(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
 {
    const enum mesa_prim mode = data->prim;
    const bool first = data->flatshade_first;
-   const unsigned slot = mode == MESA_PRIM_TRIANGLE_FAN ? (first ? 0 : 1)
-                         : mode == MESA_PRIM_TRIANGLES ? 2 : 3;
+   const unsigned slot = small_draw_slot(data);
    /* Grow lazily. Previously recorded draws retain their upload until reset. */
    unsigned capacity = MAX2(cmd->small_capacity[slot], 16u);
    while (capacity < longest)
       capacity *= 2;
    const unsigned max_prims = u_decomposed_prims_for_vertices(mode, capacity);
-   const unsigned bytes = 3 * max_prims * sizeof(uint32_t);
+   /* Only local indices (0..255) go in the table. firstVertex remains
+    * the separate signed base, and 0xffff can never be a restart. */
+   const unsigned size = cmd->auto_draws ? sizeof(uint16_t) : sizeof(uint32_t);
+   const unsigned bytes = 3 * max_prims * size;
    if (capacity > cmd->small_capacity[slot]) {
-      struct kk_ptr ptr = kk_pool_alloc(cmd, bytes, 16);
+      /* kk_sanitize_index_range may round the end up for workaround 12. */
+      struct kk_ptr ptr = kk_pool_alloc(cmd, align(bytes, 4), 16);
       if (unlikely(!ptr.cpu || !ptr.gpu)) {
          if (!vk_command_buffer_has_error(&cmd->vk))
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return false;
       }
-      uint32_t *indices = ptr.cpu;
       for (unsigned i = 0; i < max_prims; ++i) {
          for (unsigned v = 0; v < 3; ++v) {
             unsigned out = poly_output_vertex_id_for_topology(mode, first, true, v);
-            indices[3 * i + out] =
+            unsigned index =
                poly_vertex_id_for_topology(mode, first, i, v, max_prims);
+            if (cmd->auto_draws)
+               ((uint16_t *)ptr.cpu)[3 * i + out] = index;
+            else
+               ((uint32_t *)ptr.cpu)[3 * i + out] = index;
          }
       }
+      if (bytes & 2)
+         ((uint16_t *)ptr.cpu)[3 * max_prims] = 0;
       cmd->small_capacity[slot] = capacity;
       cmd->small_indices[slot] = ptr.gpu;
       if (cmd->profile)
@@ -2621,7 +2638,7 @@ small_draw_indices(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
       .addr = cmd->small_indices[slot],
       .range = bytes,
    };
-   data->index_buffer_el_size_B = sizeof(uint32_t);
+   data->index_buffer_el_size_B = size;
    return true;
 }
 
@@ -2629,15 +2646,19 @@ static bool
 unroll_and_profile(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
                    enum kk_unroll_reason reason)
 {
-   if (!cmd->small_draw_limit && !cmd->profile)
-      return kk_unroll_geometry(cmd, data);
-
    const bool indexed = data->indexed;
    const bool direct = !indexed && !data->indirect;
+   if (!cmd->profile && (!cmd->small_draw_limit || !direct))
+      return kk_unroll_geometry(cmd, data);
+
    const bool multi = direct && data->draw_count > 1;
-   const bool check = !multi || (cmd->small_draw_limit && cmd->multi_draws);
-   const unsigned longest = check ? direct_triangle_vertices(data, reason) : 0;
-   if (longest && longest <= cmd->small_draw_limit) {
+   const unsigned limit = multi && !cmd->multi_draws ? 0 : cmd->small_draw_limit;
+
+   /* Only the profiler needs the exact size of a rejected single draw. */
+   const unsigned scan_limit = cmd->profile && !multi ? UINT32_MAX : limit;
+   const unsigned longest =
+      scan_limit ? direct_triangle_vertices(data, reason, scan_limit) : 0;
+   if (longest && longest <= limit) {
       bool ok = small_draw_indices(cmd, data, longest);
       if (ok && cmd->profile)
          cmd->profile->counts.fast_draws += data->draw_count;

@@ -34,10 +34,8 @@ mtl_drawable_get_texture(void *drawable_ptr)
 void *
 mtl_retain(void *handle)
 {
-   @autoreleasepool {
-      NSObject *obj = (NSObject *)handle;
-      return [obj retain];
-   }
+   NSObject *obj = (NSObject *)handle;
+   return [obj retain];
 }
 
 void

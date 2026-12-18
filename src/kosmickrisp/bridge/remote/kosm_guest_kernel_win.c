@@ -443,6 +443,21 @@ kosm_kernel_gate(struct kosm_kernel *k, int fd, uint32_t *event,
    return -EOPNOTSUPP;
 }
 
+int
+kosm_kernel_fence_info(struct kosm_kernel *k, int fd, uint32_t *flags_out,
+                       uint32_t *ctx_index, uint32_t *queue,
+                       uint32_t *open_serial, uint64_t *commit_no)
+{
+   (void)k;
+   (void)fd;
+   (void)flags_out;
+   (void)ctx_index;
+   (void)queue;
+   (void)open_serial;
+   (void)commit_no;
+   return -EOPNOTSUPP;
+}
+
 void
 kosm_kernel_ring_doorbell(struct kosm_kernel *k)
 {

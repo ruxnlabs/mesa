@@ -71,9 +71,7 @@ own_answer(struct kosm_host *h, uint64_t free_seq)
    h->own_free_done = upto;
    atomic_store_explicit((_Atomic uint64_t *)&h->ks->free_done, upto,
                          memory_order_release);
-   atomic_fetch_add(&h->st.irqs, 1);
-   if (h->cfg.raise_irq)
-      h->cfg.raise_irq(h->cfg.user);
+   kh_raise_irq(h);
 }
 
 /* A hold on the surface's range goes; with the last the range does. */

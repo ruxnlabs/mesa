@@ -251,9 +251,6 @@ kosm_wait(struct kosm_device *dev, uint32_t what, uint32_t index, uint64_t value
    }
 }
 
-static void
-flush_destroys_locked(struct kosm_device *dev);
-
 /* Room for a record of `bytes` at the head, under ring_lock: a record never
  * wraps (PAD to the end), and a full ring waits for the helper (W6). */
 void *
@@ -278,9 +275,9 @@ kosm_ring_reserve(struct kosm_device *dev, uint32_t bytes)
       }
       /* W6: the helper is a whole ring behind */
       kosm_publish_locked(dev);
+      const uint64_t wait_pos = dev->head + need - size;
       pthread_mutex_unlock(&dev->ring_lock);
-      int ret = kosm_wait(dev, KOSM_WAIT_CONSUMED, 0,
-                         dev->head + need - size, 1000000000ll);
+      int ret = kosm_wait(dev, KOSM_WAIT_CONSUMED, 0, wait_pos, 1000000000ll);
       pthread_mutex_lock(&dev->ring_lock);
       if (ret == -EIO) {
          /* the context is lost and nobody reads the ring: records go to a
@@ -312,7 +309,7 @@ kosm_ring_write(struct kosm_device *dev, const void *rec, uint32_t bytes,
                bool publish)
 {
    pthread_mutex_lock(&dev->ring_lock);
-   flush_destroys_locked(dev);
+   kosm_flush_destroys_locked(dev);
    void *p = kosm_ring_reserve(dev, bytes);
    memcpy(p, rec, bytes);
    kosm_ring_commit(dev, publish);
@@ -362,13 +359,18 @@ kosm_ring_read_wait(struct kosm_device *dev, uint64_t pos)
 
 /* DESTROY records for the ids due one, up to 250 a record; the ids are free
  * again right after (PROTOCOL.md 3). */
-static void
-flush_destroys_locked(struct kosm_device *dev)
+void
+kosm_flush_destroys_locked(struct kosm_device *dev)
 {
    unsigned n = util_dynarray_num_elements(&dev->destroys, uint32_t);
    if (n == 0)
       return;
-   uint32_t *ids = util_dynarray_begin(&dev->destroys);
+   /* Detach into a private batch before reserving ring space: kosm_ring_reserve
+    * may release ring_lock on a full ring, allowing another thread to append or
+    * flush dev->destroys concurrently. */
+   struct util_dynarray batch = dev->destroys;
+   dev->destroys = UTIL_DYNARRAY_INIT;
+   uint32_t *ids = util_dynarray_begin(&batch);
    for (unsigned i = 0; i < n; i += 250) {
       unsigned c = MIN2(n - i, 250);
       uint32_t *p = kosm_ring_reserve(dev, 4 + 4 * c);
@@ -384,7 +386,7 @@ flush_destroys_locked(struct kosm_device *dev)
          util_dynarray_append(&dev->free_ids, ids[i]);
    }
    pthread_mutex_unlock(&dev->id_lock);
-   util_dynarray_clear(&dev->destroys);
+   util_dynarray_fini(&batch);
 }
 
 static void
@@ -395,7 +397,7 @@ due_destroy(struct kosm_device *dev, const uint32_t *ids, unsigned n)
    pthread_mutex_lock(&dev->ring_lock);
    util_dynarray_append_array(&dev->destroys, uint32_t, ids, n);
    if (util_dynarray_num_elements(&dev->destroys, uint32_t) >= 250)
-      flush_destroys_locked(dev);
+      kosm_flush_destroys_locked(dev);
    pthread_mutex_unlock(&dev->ring_lock);
 }
 
@@ -405,34 +407,56 @@ kosm_hobj_release(struct kosm_device *dev, struct kosm_hobj *h)
 {
    if (!h->id)
       return;
-   if (h->last_rec) {
-      pthread_mutex_lock(&dev->life_lock);
-      struct kosm_rec *rec = _mesa_hash_table_u64_search(dev->recs, h->last_rec);
-      if (rec) {
-         util_dynarray_append(&rec->deferred, h->id);
-         pthread_mutex_unlock(&dev->life_lock);
-         return;
-      }
-      pthread_mutex_unlock(&dev->life_lock);
-   }
    due_destroy(dev, &h->id, 1);
 }
 
+static void
+as_destroy(struct kosm_object *object)
+{
+   struct kosm_named *n = (struct kosm_named *)object;
+   kosm_hobj_release(n->dev, &n->h);
+}
+
+struct kosm_named *
+kosm_as_new(struct kosm_device *dev, uint32_t id)
+{
+   struct kosm_named *n =
+      kosm_object_new(sizeof(*n), KOSM_T_ACCELERATION_STRUCTURE, as_destroy);
+   if (!n)
+      return NULL;
+   n->dev = dev;
+   n->h.id = id;
+   return n;
+}
+
 /* A recording completed, or was dropped without a commit: what it held
- * back may go. */
+ * back may go. Called with no locks held so object destroy callbacks cannot
+ * invert lock order. */
 void
 kosm_rec_done(struct kosm_device *dev, struct kosm_rec *rec)
 {
-   pthread_mutex_lock(&dev->life_lock);
-   _mesa_hash_table_u64_remove(dev->recs, rec->no);
-   pthread_mutex_unlock(&dev->life_lock);
-   due_destroy(dev, util_dynarray_begin(&rec->deferred),
-               util_dynarray_num_elements(&rec->deferred, uint32_t));
-   util_dynarray_fini(&rec->deferred);
+   (void)dev;
+   util_dynarray_foreach(&rec->retained, void *, obj)
+      mtl_release(*obj);
+   util_dynarray_fini(&rec->retained);
    free(rec);
 }
 
 /* --- completions --------------------------------------------------------- */
+
+static inline uint64_t
+kosm_mul_div_u64(uint64_t a, uint64_t b, uint64_t c, bool round_up)
+{
+#ifdef __SIZEOF_INT128__
+   unsigned __int128 num = (unsigned __int128)a * b + (round_up ? c - 1 : 0);
+   return (uint64_t)(num / c);
+#else
+   uint64_t q = a / c;
+   uint64_t r = a % c;
+   uint64_t rem = r * b + (round_up ? c - 1 : 0);
+   return q * b + rem / c;
+#endif
+}
 
 static void
 pending_free(struct kosm_device *dev, struct kosm_pending *p,
@@ -447,6 +471,9 @@ pending_free(struct kosm_device *dev, struct kosm_pending *p,
    if (util_dynarray_num_elements(&p->stamps, uint64_t *)) {
       if (!error && !(p->have_record && p->record.error)) {
          uint64_t t = p->have_record ? p->record.gpu_end_ns : 0;
+         const uint64_t ts_freq = dev->caps->timestamp_frequency;
+         if (t && ts_freq && ts_freq != 1000000000ull)
+            t = kosm_mul_div_u64(t, ts_freq, 1000000000ull, false);
          uint64_t last = LOAD_ACQ(&dev->last_stamp);
          do {
             if (t <= last)
@@ -489,29 +516,33 @@ kosm_device_poll(struct kosm_device *dev)
    struct util_dynarray done;
    util_dynarray_init(&done, NULL);
    const bool ok = kosm_device_ok(dev);
+   bool progress = !ok;
 
    pthread_mutex_lock(&dev->queue_lock);
    uint64_t head = LOAD_ACQ(&h->compl_head);
    if (head - dev->compl_tail > dev->k.compl_count)
       head = dev->compl_tail; /* nonsense from the helper: ignore */
-   for (; dev->compl_tail < head; dev->compl_tail++) {
-      const struct kosm_completion *c =
-         &dev->k.compl[dev->compl_tail & (dev->k.compl_count - 1)];
-      if (c->queue >= KOSM_MAX_QUEUES || !dev->queues[c->queue])
-         continue;
-      struct kosm_queue *q = dev->queues[c->queue];
-      unsigned n = util_dynarray_num_elements(&q->pending, struct kosm_pending *);
-      for (unsigned i = q->pending_head; i < n; i++) {
-         struct kosm_pending *p =
-            *util_dynarray_element(&q->pending, struct kosm_pending *, i);
-         if (p->commit_no == c->commit_no) {
-            p->record = *c;
-            p->have_record = true;
-            break;
+   if (dev->compl_tail < head) {
+      progress = true;
+      for (; dev->compl_tail < head; dev->compl_tail++) {
+         const struct kosm_completion *c =
+            &dev->k.compl[dev->compl_tail & (dev->k.compl_count - 1)];
+         if (c->queue >= KOSM_MAX_QUEUES || !dev->queues[c->queue])
+            continue;
+         struct kosm_queue *q = dev->queues[c->queue];
+         unsigned n = util_dynarray_num_elements(&q->pending, struct kosm_pending *);
+         for (unsigned i = q->pending_head; i < n; i++) {
+            struct kosm_pending *p =
+               *util_dynarray_element(&q->pending, struct kosm_pending *, i);
+            if (p->commit_no == c->commit_no) {
+               p->record = *c;
+               p->have_record = true;
+               break;
+            }
          }
       }
+      STORE_REL(&h->compl_tail, dev->compl_tail);
    }
-   STORE_REL(&h->compl_tail, dev->compl_tail);
    for (unsigned qi = 0; qi < KOSM_MAX_QUEUES; qi++) {
       struct kosm_queue *q = dev->queues[qi];
       if (!q)
@@ -527,13 +558,15 @@ kosm_device_poll(struct kosm_device *dev)
             dev->feedback_in_flight--;
          util_dynarray_append(&done, p);
          q->pending_head++;
+         progress = true;
       }
       if (q->pending_head == n) {
          util_dynarray_clear(&q->pending);
          q->pending_head = 0;
       }
    }
-   pthread_cond_broadcast(&dev->queue_cond);
+   if (progress)
+      pthread_cond_broadcast(&dev->queue_cond);
    pthread_mutex_unlock(&dev->queue_lock);
 
    util_dynarray_foreach(&done, struct kosm_pending *, p)
@@ -541,9 +574,11 @@ kosm_device_poll(struct kosm_device *dev)
                                : MTL_COMMAND_QUEUE_ERROR_INTERNAL);
    util_dynarray_fini(&done);
 
-   pthread_mutex_lock(&dev->mem_lock);
-   kosm_chunks_reclaim_locked(dev);
-   pthread_mutex_unlock(&dev->mem_lock);
+   if (LOAD_ACQ(&dev->reclaim_pending)) {
+      pthread_mutex_lock(&dev->mem_lock);
+      kosm_chunks_reclaim_locked(dev);
+      pthread_mutex_unlock(&dev->mem_lock);
+   }
 }
 
 /* The drain thread: sleeps until the newest commit is done and runs the
@@ -733,13 +768,14 @@ kosm_value_wait(struct kosm_device *dev, uint32_t id, uint32_t serial)
    }
 }
 
-/* Bytes a record names by kosm_ref (library code), under ring_lock: the
- * region they lie in comes back once consumed passes the ring's head of
- * the moment the region is full. */
-#define KOSM_BLOB_REGION (4u * 1024u * 1024u)
+/* Bytes a record names by kosm_ref (library code): allocated and copied
+ * without ring_lock (and copied without mem_lock). blob_writers keeps the
+ * region pinned until every writer has written its ring record and called
+ * kosm_blob_written() with the record's end position, so the region is never
+ * retired or freed before the helper has read every record that names it. */
 bool
-kosm_blob(struct kosm_device *dev, const void *data, size_t size,
-         struct kosm_ref *ref)
+kosm_blob_prepare(struct kosm_device *dev, const void *data, size_t size,
+                  struct kosm_ref *ref, struct kosm_region **region_out)
 {
    const uint64_t need = align64(size, 16);
    pthread_mutex_lock(&dev->mem_lock);
@@ -750,19 +786,26 @@ kosm_blob(struct kosm_device *dev, const void *data, size_t size,
          pthread_mutex_unlock(&dev->mem_lock);
          return false;
       }
-      memcpy(own->cpu, data, size);
-      struct kosm_returning r = {
-         .pos = dev->head + dev->k.ring_size + 1024, .blob = own};
-      /* given back after its record was read: the record follows at once */
-      util_dynarray_append(&dev->returning_blobs, r);
-      *ref = (struct kosm_ref){own->id, 0};
+      own->blob_writers = 1;
+      own->blob_retired = true;
+      own->blob_pos = 0;
       pthread_mutex_unlock(&dev->mem_lock);
+      memcpy(own->cpu, data, size);
+      *ref = (struct kosm_ref){own->id, 0};
+      *region_out = own;
       return true;
    }
    if (!dev->blob || dev->blob_used + need > dev->blob->size) {
       if (dev->blob) {
-         struct kosm_returning r = {.pos = dev->head, .blob = dev->blob};
-         util_dynarray_append(&dev->returning_blobs, r);
+         dev->blob->blob_retired = true;
+         if (dev->blob->blob_writers == 0) {
+            struct kosm_returning r = {
+               .pos = dev->blob->blob_pos,
+               .blob = dev->blob,
+            };
+            util_dynarray_append(&dev->returning_blobs, r);
+            STORE_REL(&dev->reclaim_pending, true);
+         }
          dev->blob = NULL;
       }
       /* a blob region given back and read past already? */
@@ -787,12 +830,35 @@ kosm_blob(struct kosm_device *dev, const void *data, size_t size,
          pthread_mutex_unlock(&dev->mem_lock);
          return false;
       }
+      dev->blob->blob_writers = 0;
+      dev->blob->blob_retired = false;
+      dev->blob->blob_pos = 0;
    }
-   memcpy(dev->blob->cpu + dev->blob_used, data, size);
-   *ref = (struct kosm_ref){dev->blob->id, (uint32_t)dev->blob_used};
+   struct kosm_region *region = dev->blob;
+   const uint64_t offset = dev->blob_used;
    dev->blob_used += need;
+   region->blob_writers++;
    pthread_mutex_unlock(&dev->mem_lock);
+   memcpy(region->cpu + offset, data, size);
+   *ref = (struct kosm_ref){region->id, (uint32_t)offset};
+   *region_out = region;
    return true;
+}
+
+void
+kosm_blob_written(struct kosm_device *dev, struct kosm_region *region,
+                  uint64_t ring_end)
+{
+   pthread_mutex_lock(&dev->mem_lock);
+   if (ring_end > region->blob_pos)
+      region->blob_pos = ring_end;
+   assert(region->blob_writers > 0);
+   if (--region->blob_writers == 0 && region->blob_retired) {
+      struct kosm_returning r = {.pos = region->blob_pos, .blob = region};
+      util_dynarray_append(&dev->returning_blobs, r);
+      STORE_REL(&dev->reclaim_pending, true);
+   }
+   pthread_mutex_unlock(&dev->mem_lock);
 }
 
 /* --- the device ---------------------------------------------------------- */
@@ -854,6 +920,13 @@ mtl_device_create(void)
               (dev->k.page->version & 0xffff) >= 4;
    dev->v16 = (dev->k.page->version >> 16) == KOSM_VERSION_MAJOR &&
               (dev->k.page->version & 0xffff) >= 6;
+#if defined(__linux__) && defined(__aarch64__)
+   const char *hw_ts = getenv("KOSM_HW_TIMESTAMPS");
+   dev->hw_timestamps = (dev->caps->features & KOSM_FEATURE_TIMESTAMPS) != 0 &&
+                        !(hw_ts && strcmp(hw_ts, "0") == 0);
+#else
+   dev->hw_timestamps = false;
+#endif
    if (!kosm_first_caps)
       kosm_first_caps = dev->caps;
    pthread_mutex_init(&dev->ring_lock, NULL);
@@ -861,6 +934,7 @@ mtl_device_create(void)
    pthread_mutex_init(&dev->life_lock, NULL);
    pthread_mutex_init(&dev->mem_lock, NULL);
    pthread_mutex_init(&dev->priv_lock, NULL);
+   pthread_cond_init(&dev->priv_cond, NULL);
    pthread_mutex_init(&dev->queue_lock, NULL);
    pthread_mutex_init(&dev->ds_lock, NULL);
    pthread_cond_init(&dev->queue_cond, NULL);
@@ -868,6 +942,10 @@ mtl_device_create(void)
    util_dynarray_init(&dev->free_value_ids, NULL);
    util_dynarray_init(&dev->free_ids, NULL);
    util_dynarray_init(&dev->arenas, NULL);
+#ifdef __linux__
+   const char *compact = getenv("KOSM_COMPACT_ARENAS");
+   dev->compact_arenas = compact && strcmp(compact, "1") == 0;
+#endif
    util_dynarray_init(&dev->pchunks, NULL);
    /* pages where the helper has them (1.6), else one buffer a memory;
     * KOSM_PRIVATE_BUFFERS=heap, own or pages says otherwise */
@@ -877,13 +955,14 @@ mtl_device_create(void)
       dev->private_mode = KOSM_PRIVATE_HEAP;
    else if (pbufs && strcmp(pbufs, "own") == 0)
       dev->private_mode = KOSM_PRIVATE_OWN;
+   const char *rslabs = getenv("KOSM_RANGE_SLABS");
+   dev->range_slabs = !(rslabs && strcmp(rslabs, "0") == 0);
    list_inithead(&dev->partial_streams);
    list_inithead(&dev->idle_streams);
    util_dynarray_init(&dev->returning_chunks, NULL);
    util_dynarray_init(&dev->returning_blobs, NULL);
    util_dynarray_init(&dev->surface_heaps, NULL);
    util_dynarray_init(&dev->free_event_slots, NULL);
-   dev->recs = _mesa_hash_table_u64_create(NULL);
    dev->next_value_id = 1;
    dev->next_id = MAX2(dev->k.values_count, 1);
    dev->next_rec = 1;
@@ -1146,12 +1225,16 @@ mtl_device_timestamp_frequency(mtl_device *dev)
    return CAPS(dev)->timestamp_frequency;
 }
 
-/* V (1.1): the guest's counter and the device page's clock line. */
+/* V (1.1): the guest's counter and the device page's clock line.
+ * Returns nanoseconds (matching bridge/mtl_device.m): kk_get_timestamp() scales
+ * the result by mtl_device_timestamp_frequency() / 1e9 into raw GPU ticks. */
 uint64_t
 mtl_device_get_gpu_timestamp(mtl_device *device)
 {
    struct kosm_device *dev = device;
    const struct kosm_device_page *p = dev->k.page;
+   const uint64_t ts_freq = dev->caps->timestamp_frequency;
+   uint64_t ts;
 #if defined(__aarch64__)
    for (;;) {
       uint32_t seq = LOAD_ACQ(&p->clock_seq);
@@ -1165,23 +1248,60 @@ mtl_device_get_gpu_timestamp(mtl_device *device)
          continue;
       uint64_t c;
       __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(c));
-      if (!freq)
-         return gpu;
-      int64_t ticks = (int64_t)(c + offset - host);
-      return gpu + (int64_t)((__int128)ticks * dev->caps->timestamp_frequency /
-                             (int64_t)freq);
+      if (!freq) {
+         ts = gpu;
+      } else {
+         int64_t ticks = (int64_t)(c + offset - host);
+         ts = gpu + (int64_t)((__int128)ticks * ts_freq / (int64_t)freq);
+      }
+      break;
    }
 #else
    kosm_unsupported("GPU timestamps outside aarch64");
-   return p->gpu_ts;
+   ts = p->gpu_ts;
 #endif
+   if (ts_freq && ts_freq != 1000000000ull)
+      return kosm_mul_div_u64(ts, 1000000000ull, ts_freq,
+                              ts_freq < 1000000000ull);
+   return ts;
 }
 
-/* Timestamps the PVG way: nothing on the Mac. A resolve names where a
- * value goes, and the guest writes the commit's GPU end time there when its
- * completion comes (kosm_command.c, mtl_command_resolve_counter_heap). */
-mtl_counter_heap *
-mtl_new_timestamp_counter_heap(mtl_device *dev, uint32_t count)
+static void
+counter_heap_destroy(struct kosm_object *object)
 {
-   return kosm_object_new(sizeof(struct kosm_object), KOSM_T_COUNTER_HEAP, NULL);
+   struct kosm_counter_heap *ch = (struct kosm_counter_heap *)object;
+   kosm_hobj_release(ch->dev, &ch->h);
+}
+
+/* Protocol 1.10 MTL4CounterHeap when the host advertises KOSM_FEATURE_TIMESTAMPS
+ * (and KOSM_HW_TIMESTAMPS != 0 and count fits within the host's 65536 limit).
+ * Otherwise falls back to a guest-only object whose resolves stamp the commit's
+ * GPU end time on completion (kosm_command.c). */
+mtl_counter_heap *
+mtl_new_timestamp_counter_heap(mtl_device *device, uint32_t count)
+{
+   struct kosm_device *dev = device;
+   struct kosm_counter_heap *ch =
+      kosm_object_new(sizeof(*ch), KOSM_T_COUNTER_HEAP, counter_heap_destroy);
+   if (!ch)
+      return NULL;
+   ch->dev = dev;
+   ch->count = count;
+   if (dev->hw_timestamps && count > 0 && count <= 65536u) {
+      uint32_t id = kosm_new_id(dev, false);
+      if (!id) {
+         mtl_release(ch);
+         return NULL;
+      }
+      ch->h.id = id;
+      struct kosm_create_counter_heap r = {
+         .hdr = KOSM_HDR(KOSM_OP_CREATE_COUNTER_HEAP,
+                         KOSM_WORDS(struct kosm_create_counter_heap), 0),
+         .id = id,
+         .count = count,
+         .pad = 0,
+      };
+      kosm_ring_write(dev, &r, sizeof(r), false);
+   }
+   return ch;
 }

@@ -21,10 +21,8 @@ void
 mtl_set_max_buffer_binding_count(mtl_argument_table_descriptor *descriptor,
                                  uint32_t count)
 {
-   @autoreleasepool {
-      MTL4ArgumentTableDescriptor *desc = (MTL4ArgumentTableDescriptor *)descriptor;
-      desc.maxBufferBindCount = count;
-   }
+   MTL4ArgumentTableDescriptor *desc = (MTL4ArgumentTableDescriptor *)descriptor;
+   desc.maxBufferBindCount = count;
 }
 
 /* MTLArgumentTable */
@@ -42,8 +40,6 @@ mtl_new_argument_table(mtl_device *device,
 void
 mtl_set_address(mtl_argument_table *table, uint64_t address, uint32_t binding)
 {
-   @autoreleasepool {
-      id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
-      [t setAddress:address atIndex:binding];
-   }
+   id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
+   [t setAddress:address atIndex:binding];
 }

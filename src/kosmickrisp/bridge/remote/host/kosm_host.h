@@ -30,6 +30,16 @@
  * PROTOCOL.md section 5 says) and one encode thread per context queue, and
  * calls Metal through this tree's bridge/ *.m files.
  *
+ * GUESTHOUSE_KOSM_MAP_ASYNC=1 enables one mapping worker for data regions
+ * of 8 MiB and above. The ring thread still publishes the GPU addresses
+ * and residency changes before decoding the affected context. Surfaces,
+ * record dumps and requests that do not fit the queue stay synchronous.
+ *
+ * GUESTHOUSE_KOSM_PIPE_ASYNC (default 1; set 0 to disable) offloads library
+ * compilation cache misses and dependent function/pipeline creation to a
+ * dedicated worker pool so the ring thread, display flips and other contexts
+ * are not stalled during shader compilation.
+ *
  * Every pointer handed in stays owned by the caller and must stay mapped
  * until kosm_host_stop() returned. All callbacks may be called from the
  * dylib's own threads, concurrently.
@@ -93,6 +103,16 @@ typedef void (*kosm_host_show_fn)(void *user, uint32_t mapping_id,
                                  uint32_t width, uint32_t height,
                                  uint32_t pitch, uint32_t format,
                                  uint64_t seq);
+
+/* K_SHOW with optional GPU wait event (KOSM_FEATURE_SHOW_WAIT): like
+ * kosm_host_show_fn, plus wait_event (a retained id<MTLSharedEvent> (+1) that
+ * the callee releases via CFRelease/mtl_release, or NULL when no wait is
+ * needed) and wait_value (nonzero iff wait_event != NULL). */
+typedef void (*kosm_host_show_wait_fn)(void *user, uint32_t mapping_id,
+                                      uint32_t width, uint32_t height,
+                                      uint32_t pitch, uint32_t format,
+                                      uint64_t seq, void *wait_event,
+                                      uint64_t wait_value);
 
 /* The rest of the display (protocol 1.8): what the guest's kernel says of it
  * besides its frames, in the kernel ring's order, on the ring thread; must
@@ -173,6 +193,9 @@ struct kosm_host_config {
                                    show takes a surface of any size. */
    uint64_t owned_scanout_flags; /* With show: KOSM_HOST_OWNED_SCANOUT_*.
                                    Omitted or zero: BGRA8 only. */
+   kosm_host_show_wait_fn show_wait; /* Optional: enables KOSM_FEATURE_SHOW_WAIT
+                                   and receives all K_SHOW calls with an
+                                   optional retained MTLSharedEvent to wait on. */
 };
 
 /* struct_size of a caller that knows nothing after retain_surface. */
@@ -224,6 +247,11 @@ void *kosm_host_own_surface_texture(struct kosm_host *host, uint32_t mapping_id,
 
 /* The dylib's id<MTLDevice>, not retained: valid until kosm_host_stop(). */
 void *kosm_host_metal_device(struct kosm_host *host);
+
+/* Updates the device page's clock seqlock with a new counter_offset
+ * (Mac counter - guest counter). Optional symbol; safe from any thread
+ * between kosm_host_start() and kosm_host_stop(). */
+void kosm_host_set_clock(struct kosm_host *host, int64_t counter_offset);
 
 /* Stops the threads, lets running commits finish, releases every Metal
  * object, sets helper_state to KOSM_HELPER_GONE in the device page, calls

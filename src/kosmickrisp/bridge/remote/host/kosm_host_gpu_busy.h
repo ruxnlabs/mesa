@@ -6,6 +6,7 @@
 #define KOSM_HOST_GPU_BUSY_H
 
 #include <math.h>
+#include <os/lock.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -20,9 +21,11 @@ struct kh_gpu_interval {
 
 struct kh_gpu_history {
    pthread_mutex_t lock;
+   os_unfair_lock scratch_lock; /* zero-init safe; guards scratch[] outside lock */
    size_t next, count;
    double newest_end, newest_evicted_end;
    struct kh_gpu_interval intervals[KH_GPU_HISTORY];
+   struct kh_gpu_interval scratch[KH_GPU_HISTORY];
 };
 
 static inline void
@@ -58,20 +61,19 @@ kh_gpu_percent(struct kh_gpu_history *history, double now)
     * covers one second of completed GPU work across all guest queues. */
    double through = now - 0.1, from = through - 1.0;
    size_t count = 0;
+   os_unfair_lock_lock(&history->scratch_lock);
    pthread_mutex_lock(&history->lock);
    if (!history->count || history->newest_evicted_end > from) {
       pthread_mutex_unlock(&history->lock);
+      os_unfair_lock_unlock(&history->scratch_lock);
       return -1;
    }
    if (history->newest_end <= from) {
       pthread_mutex_unlock(&history->lock);
+      os_unfair_lock_unlock(&history->scratch_lock);
       return 0;
    }
-   struct kh_gpu_interval *recent = malloc(history->count * sizeof(*recent));
-   if (!recent) {
-      pthread_mutex_unlock(&history->lock);
-      return -1;
-   }
+   struct kh_gpu_interval *recent = history->scratch;
    for (size_t i = 0; i < history->count; i++) {
       struct kh_gpu_interval span = history->intervals[i];
       if (span.end <= from || span.start >= through)
@@ -90,7 +92,7 @@ kh_gpu_percent(struct kh_gpu_history *history, double now)
          last = recent[i].end;
       }
    }
-   free(recent);
+   os_unfair_lock_unlock(&history->scratch_lock);
    return fmin(100.0, 100.0 * busy);
 }
 #endif

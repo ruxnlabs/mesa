@@ -138,7 +138,9 @@ kk_bo_from_surface_heap(struct kk_device *dev, mtl_heap *heap,
    bo->size_B = size_B;
    bo->map = map;
    bo->gpu = gpu_mapped ? mtl_buffer_get_gpu_address(map) : 0;
+#if !KK_REMOTE
    bo->cpu = mtl_get_contents(map);
+#endif
    kk_device_add_heap_to_residency_set(dev, heap);
    if (image) {
       image->scanout_pitch_B = pitch_B;

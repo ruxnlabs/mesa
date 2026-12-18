@@ -98,6 +98,7 @@ struct recent_render {
    id<MTLLibrary> vs_lib, fs_lib;
    NSString *vs_name, *fs_name;
    struct kosm_host_pipeline *pipeline;
+   uint64_t used;
 };
 
 #define KOSM_RECENT_COMPUTE 16
@@ -106,6 +107,7 @@ struct recent_compute {
    NSString *name;
    uint32_t max_threads;
    struct kosm_host_pipeline *pipeline;
+   uint64_t used;
 };
 
 struct kosm_host_pipelines {
@@ -132,10 +134,13 @@ struct kosm_host_pipelines {
    dispatch_group_t inflight;    /* builds, archiver work and the stats timer */
    os_unfair_lock lib_lock;
    NSMutableDictionary<NSData *, id<MTLLibrary>> *libraries;
+   os_unfair_lock recent_lock;
    struct recent_render *recent;
-   unsigned next_render;
+   unsigned recent_cap;
+   uint64_t recent_clock;
    struct recent_compute *compute;
-   unsigned next_compute;
+   unsigned compute_cap;
+   uint64_t compute_clock;
    _Atomic uint64_t dirty;       /* builds since the last save */
    _Atomic uint64_t generation;  /* bumps at each build end, for the save delay */
    _Atomic int pending;          /* builds and archiver builds not ended */
@@ -182,8 +187,8 @@ max_store(_Atomic uint64_t *a, uint64_t v)
 static uint64_t
 file_size(NSURL *url)
 {
-   NSNumber *n = [[NSFileManager defaultManager] attributesOfItemAtPath:url.path error:nil][NSFileSize];
-   return n.unsignedLongLongValue;
+   struct stat st;
+   return stat(url.fileSystemRepresentation, &st) == 0 ? (uint64_t)st.st_size : 0;
 }
 
 static NSURL *
@@ -239,42 +244,69 @@ file_hash(NSURL *url)
    return s;
 }
 
-static NSDate *
-file_used(NSURL *url)
+struct store_entry {
+   NSUInteger idx;
+   double mtime;
+};
+
+static int
+store_entry_newest_first(const void *a, const void *b)
 {
-   return [[NSFileManager defaultManager] attributesOfItemAtPath:url.path error:nil][NSFileModificationDate]
-             ?: [NSDate distantPast];
+   const struct store_entry *x = a, *y = b;
+   return (y->mtime > x->mtime) - (y->mtime < x->mtime);
+}
+
+static double
+file_mtime(NSURL *url)
+{
+   struct stat st;
+   if (stat(url.fileSystemRepresentation, &st) != 0)
+      return -1e30;
+   return (double)st.st_mtimespec.tv_sec + (double)st.st_mtimespec.tv_nsec * 1e-9;
 }
 
 /* The store's generations, most recently used first; what is not a
- * generation (a write that never ended, a marker without its file) goes. */
+ * generation (a write that never ended, a marker without its file) goes.
+ * Stats each file once (O(N)) rather than inside the sort comparator. */
 static NSMutableArray<NSURL *> *
 store_files(struct kosm_host_pipelines *p)
 {
    NSFileManager *fm = [NSFileManager defaultManager];
-   NSMutableArray<NSURL *> *files = [NSMutableArray array];
-   for (NSURL *u in [fm contentsOfDirectoryAtURL:p->store includingPropertiesForKeys:nil options:0 error:nil]) {
-      if ([u.pathExtension isEqual:@KOSM_PIPELINE_EXT])
-         [files addObject:u];
-      else if ([u.pathExtension isEqual:@"opening"] ? ![fm fileExistsAtPath:u.path.stringByDeletingPathExtension]
-                                                    : [file_used(u) timeIntervalSinceNow] < -3600)
+   NSArray<NSURL *> *all = [fm contentsOfDirectoryAtURL:p->store includingPropertiesForKeys:nil options:0 error:nil];
+   NSMutableArray<NSURL *> *raw = [NSMutableArray arrayWithCapacity:all.count];
+   struct store_entry *entries = all.count ? calloc(all.count, sizeof(*entries)) : NULL;
+   const double cutoff = (double)time(NULL) - 3600.0;
+   size_t n = 0;
+   for (NSURL *u in all) {
+      if ([u.pathExtension isEqual:@KOSM_PIPELINE_EXT]) {
+         if (entries)
+            entries[n] = (struct store_entry){raw.count, file_mtime(u)};
+         [raw addObject:u];
+         n++;
+      } else if ([u.pathExtension isEqual:@"opening"] ? ![fm fileExistsAtPath:u.path.stringByDeletingPathExtension]
+                                                      : file_mtime(u) < cutoff) {
          [fm removeItemAtURL:u error:nil];
+      }
    }
-   [files sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
-      return [file_used(b) compare:file_used(a)];
-   }];
+   if (entries && n > 1)
+      qsort(entries, n, sizeof(*entries), store_entry_newest_first);
+   NSMutableArray<NSURL *> *files = [NSMutableArray arrayWithCapacity:n];
+   for (size_t i = 0; i < n; i++)
+      [files addObject:raw[entries ? entries[i].idx : i]];
+   free(entries);
    return files;
 }
 
 /* Removes the least recently used generations beyond the caps, never
- * `keep` (this process's own). */
-static void
+ * `keep` (this process's own). Returns the kept generations, newest first. */
+static NSMutableArray<NSURL *> *
 store_trim(struct kosm_host_pipelines *p, NSURL *keep)
 {
    NSFileManager *fm = [NSFileManager defaultManager];
    uint64_t bytes = keep ? file_size(keep) : 0;
    unsigned count = keep ? 1 : 0;
    bool full = false;
+   NSMutableArray<NSURL *> *kept = [NSMutableArray array];
    for (NSURL *u in store_files(p)) {
       if (keep && [u.lastPathComponent isEqual:keep.lastPathComponent])
          continue;
@@ -288,7 +320,9 @@ store_trim(struct kosm_host_pipelines *p, NSURL *keep)
       }
       bytes += n;
       count++;
+      [kept addObject:u];
    }
+   return kept;
 }
 
 /* Archives of the layout before the store (ARCHIVE and ARCHIVE.<n> beside
@@ -357,50 +391,92 @@ store_open(struct kosm_host_pipelines *p)
       if (![u.lastPathComponent isEqual:p->store.lastPathComponent])
          [fm removeItemAtURL:u error:nil];
    store_adopt(p);
-   store_trim(p, nil);
+   NSArray<NSURL *> *files = store_trim(p, nil);
+   const size_t nfiles = files.count;
+   void **pins = nfiles ? calloc(nfiles, sizeof(void *)) : NULL;
+   uint64_t *sizes = nfiles ? calloc(nfiles, sizeof(uint64_t)) : NULL;
+   if (nfiles && (!pins || !sizes)) {
+      free(pins);
+      free(sizes);
+      return;
+   }
 
-   NSMutableArray<id<MTL4Archive>> *out = [NSMutableArray array];
-   NSMutableArray<NSURL *> *urls = [NSMutableArray array];
-   for (NSURL *u in store_files(p)) {
+   /* Pin and verify SHA-256 across generations in parallel so large multi-file
+    * stores open quickly without relaxing the corruption checks. Opening-marker
+    * ownership is claimed atomically in the serial open pass below. */
+   if (nfiles) {
+      dispatch_apply(nfiles, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+         @autoreleasepool {
+            NSURL *u = files[i];
+            const char *name = u.lastPathComponent.UTF8String;
+            /* Pin before hashing. If eviction won the race, this is a cache miss.
+             * Never pass a shared path to Metal, even when linking is unavailable. */
+            NSURL *pin = [p->work URLByAppendingPathComponent:u.lastPathComponent];
+            if (link(u.fileSystemRepresentation, pin.fileSystemRepresentation) != 0)
+               return;
+            if (![file_hash(pin) isEqual:u.lastPathComponent.stringByDeletingPathExtension]) {
+               fprintf(stderr, "kosm: pipeline archive %s removed: its bytes are not what was written\n", name);
+               unlink(pin.fileSystemRepresentation);
+               unlink(u.fileSystemRepresentation);
+               return;
+            }
+            sizes[i] = file_size(pin);
+            pins[i] = (__bridge_retained void *)pin;
+         }
+      });
+   }
+
+   NSMutableArray<id<MTL4Archive>> *out = [NSMutableArray arrayWithCapacity:nfiles];
+   NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:nfiles];
+   for (size_t i = 0; i < nfiles; i++) {
+      if (!pins[i])
+         continue;
+      NSURL *u = files[i];
+      NSURL *pin = (__bridge_transfer NSURL *)pins[i];
       const char *name = u.lastPathComponent.UTF8String;
-      /* The marker of an open that did not return: Metal died in it. One
-       * of a process that still runs (it is opening now) is left alone. */
+      /* Atomically claim the .opening crash marker before calling Metal.
+       * If another process still owns it, skip; if its owner died, remove the
+       * generation and its stale marker. */
       NSURL *marker = [u URLByAppendingPathExtension:@"opening"];
-      NSString *by = [NSString stringWithContentsOfURL:marker encoding:NSUTF8StringEncoding error:nil];
-      if (by) {
-         if (by.intValue > 0 && by.intValue != getpid() && (kill(by.intValue, 0) == 0 || errno != ESRCH))
-            continue;
-         fprintf(stderr, "kosm: pipeline archive %s removed: its last open did not return\n", name);
-         [fm removeItemAtURL:u error:nil];
-         [fm removeItemAtURL:marker error:nil];
+      const char *mpath = marker.fileSystemRepresentation;
+      int mfd = open(mpath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+      if (mfd < 0) {
+         if (errno == EEXIST) {
+            NSString *by = [NSString stringWithContentsOfURL:marker encoding:NSUTF8StringEncoding error:nil];
+            if (by && by.intValue > 0 && by.intValue != getpid() &&
+                (kill(by.intValue, 0) == 0 || errno != ESRCH)) {
+               unlink(pin.fileSystemRepresentation);
+               continue;
+            }
+            fprintf(stderr, "kosm: pipeline archive %s removed: its last open did not return\n", name);
+            unlink(pin.fileSystemRepresentation);
+            unlink(u.fileSystemRepresentation);
+            unlink(mpath);
+         } else {
+            unlink(pin.fileSystemRepresentation);
+         }
          continue;
       }
-      /* Pin before hashing. If eviction won the race, this is a cache miss.
-       * Never pass a shared path to Metal, even when linking is unavailable. */
-      NSURL *pin = [p->work URLByAppendingPathComponent:u.lastPathComponent];
-      if (link(u.fileSystemRepresentation, pin.fileSystemRepresentation) != 0)
-         continue;
-      if (![file_hash(pin) isEqual:u.lastPathComponent.stringByDeletingPathExtension]) {
-         fprintf(stderr, "kosm: pipeline archive %s removed: its bytes are not what was written\n", name);
-         [fm removeItemAtURL:pin error:nil];
-         [fm removeItemAtURL:u error:nil];
-         continue;
-      }
-      [[NSString stringWithFormat:@"%d", getpid()] writeToURL:marker atomically:NO encoding:NSUTF8StringEncoding
-                                                        error:nil];
+      char pidbuf[32];
+      int pidlen = snprintf(pidbuf, sizeof(pidbuf), "%d", getpid());
+      if (pidlen > 0)
+         (void)write(mfd, pidbuf, (size_t)pidlen);
+      close(mfd);
       NSError *err = nil;
       id<MTL4Archive> a = [p->device newArchiveWithURL:pin error:&err];
-      [fm removeItemAtURL:marker error:nil];
+      unlink(mpath);
       if (!a) {
          fprintf(stderr, "kosm: pipeline archive %s removed: %s\n", name, err.localizedDescription.UTF8String);
-         [fm removeItemAtURL:pin error:nil];
-         [fm removeItemAtURL:u error:nil];
+         unlink(pin.fileSystemRepresentation);
+         unlink(u.fileSystemRepresentation);
          continue;
       }
       [out addObject:a];
       [urls addObject:pin]; /* utimes on the link updates the shared generation too */
-      bytes += file_size(pin);
+      bytes += sizes[i];
    }
+   free(pins);
+   free(sizes);
    p->archive_used = calloc(out.count + 1, 1);
    p->archive_urls = urls;
    p->archives = out;
@@ -529,6 +605,7 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       p->device = (__bridge id<MTLDevice>)device;
       p->url = archive_url(archive_path);
       p->lib_lock = OS_UNFAIR_LOCK_INIT;
+      p->recent_lock = OS_UNFAIR_LOCK_INIT;
       p->libraries = [NSMutableDictionary dictionary];
       p->inflight = dispatch_group_create();
       p->queue = dispatch_queue_create("kosm.pipelines",
@@ -578,11 +655,25 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
          });
       }
       const char *reuse = getenv("GUESTHOUSE_KOSM_REUSE_RENDER");
-      if (reuse && !strcmp(reuse, "1"))
-         p->recent = calloc(KOSM_RECENT_RENDER, sizeof(*p->recent));
+      if (reuse && *reuse) {
+         char *end = NULL;
+         errno = 0;
+         unsigned long cap = strtoul(reuse, &end, 10);
+         if (errno == 0 && end != reuse && *end == '\0' && cap > 0) {
+            p->recent_cap = cap == 1 ? KOSM_RECENT_RENDER : (cap > 1024 ? 1024u : (unsigned)cap);
+            p->recent = calloc(p->recent_cap, sizeof(*p->recent));
+         }
+      }
       reuse = getenv("GUESTHOUSE_KOSM_REUSE_COMPUTE");
-      if (reuse && !strcmp(reuse, "1"))
-         p->compute = calloc(KOSM_RECENT_COMPUTE, sizeof(*p->compute));
+      if (reuse && *reuse) {
+         char *end = NULL;
+         errno = 0;
+         unsigned long cap = strtoul(reuse, &end, 10);
+         if (errno == 0 && end != reuse && *end == '\0' && cap > 0) {
+            p->compute_cap = cap == 1 ? KOSM_RECENT_COMPUTE : (cap > 256 ? 256u : (unsigned)cap);
+            p->compute = calloc(p->compute_cap, sizeof(*p->compute));
+         }
+      }
       dump_start(p);
       report_start(p);
       return p;
@@ -591,6 +682,35 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
 
 /* Libraries */
 
+static NSData *
+library_key(const struct kosm_create_library *rec, const void *bytes,
+            uint8_t out[CC_SHA256_DIGEST_LENGTH + 16])
+{
+   uint32_t kind = kosm_hdr_arg(rec->hdr);
+   uint32_t extra[4] = {kind, rec->msl_version, rec->math_mode, rec->math_fp_functions};
+   CC_SHA256(bytes, rec->size, out);
+   memcpy(out + CC_SHA256_DIGEST_LENGTH, extra, sizeof(extra));
+   return [NSData dataWithBytes:out length:CC_SHA256_DIGEST_LENGTH + 16];
+}
+
+mtl_library *
+kosm_host_library_lookup(struct kosm_host_pipelines *p, const struct kosm_create_library *rec,
+                         const void *bytes)
+{
+   @autoreleasepool {
+      uint8_t key[CC_SHA256_DIGEST_LENGTH + 16];
+      NSData *k = library_key(rec, bytes, key);
+      os_unfair_lock_lock(&p->lib_lock);
+      id<MTLLibrary> lib = p->libraries[k];
+      os_unfair_lock_unlock(&p->lib_lock);
+      if (lib) {
+         atomic_fetch_add(&p->st.library_hits, 1);
+         return (__bridge_retained void *)lib;
+      }
+      return NULL;
+   }
+}
+
 mtl_library *
 kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_library *rec,
                      const void *bytes)
@@ -598,10 +718,7 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
    @autoreleasepool {
       uint32_t kind = kosm_hdr_arg(rec->hdr);
       uint8_t key[CC_SHA256_DIGEST_LENGTH + 16];
-      uint32_t extra[4] = {kind, rec->msl_version, rec->math_mode, rec->math_fp_functions};
-      CC_SHA256(bytes, rec->size, key);
-      memcpy(key + CC_SHA256_DIGEST_LENGTH, extra, sizeof(extra));
-      NSData *k = [NSData dataWithBytes:key length:sizeof(key)];
+      NSData *k = library_key(rec, bytes, key);
 
       os_unfair_lock_lock(&p->lib_lock);
       id<MTLLibrary> lib = p->libraries[k];
@@ -620,7 +737,8 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
          NSString *src = [[NSString alloc] initWithBytes:bytes length:strnlen(bytes, rec->size)
                                                 encoding:NSUTF8StringEncoding];
          MTLCompileOptions *o = [MTLCompileOptions new];
-         o.languageVersion = (MTLLanguageVersion)rec->msl_version;
+         if (rec->msl_version)
+            o.languageVersion = (MTLLanguageVersion)rec->msl_version;
          o.mathMode = (MTLMathMode)rec->math_mode;
          o.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)rec->math_fp_functions;
          MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
@@ -634,6 +752,8 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
                  kind, err ? err.localizedDescription.UTF8String : "unknown kind");
          return NULL;
       }
+      if (p->dump)
+         objc_setAssociatedObject(lib, &dump_key_tag, k, OBJC_ASSOCIATION_RETAIN);
       os_unfair_lock_lock(&p->lib_lock);
       id<MTLLibrary> had = p->libraries[k];
       if (had)
@@ -642,7 +762,6 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
          p->libraries[k] = lib;
       os_unfair_lock_unlock(&p->lib_lock);
       if (p->dump && !had) {
-         objc_setAssociatedObject(lib, &dump_key_tag, k, OBJC_ASSOCIATION_RETAIN);
          NSString *name = hex(key, sizeof(key));
          [[NSData dataWithBytes:bytes length:rec->size]
             writeToFile:[NSString stringWithFormat:@"%@/lib-%@.bin", p->dump_dir, name] atomically:YES];
@@ -869,16 +988,31 @@ render_slot(struct kosm_host_pipelines *p, struct kosm_create_render_pipeline st
       return NULL;
 
    state.id = state.vertex = state.fragment = 0;
-   for (unsigned i = 0; i < KOSM_RECENT_RENDER; i++) {
+   struct recent_render *victim = NULL;
+   for (unsigned i = 0; i < p->recent_cap; i++) {
       struct recent_render *slot = &p->recent[i];
+      if (!slot->pipeline) {
+         if (!victim || victim->pipeline)
+            victim = slot;
+         continue;
+      }
+      if (atomic_load(&slot->pipeline->state) == PL_REFUSED) {
+         if (!victim || (victim->pipeline && atomic_load(&victim->pipeline->state) != PL_REFUSED))
+            victim = slot;
+         continue;
+      }
       if (slot->vs_lib == vl && slot->fs_lib == fl &&
           !memcmp(&slot->state, &state, sizeof(state)) &&
-          [slot->vs_name isEqualToString:vn] && (!fs || [slot->fs_name isEqualToString:fn]) &&
-          atomic_load(&slot->pipeline->state) != PL_REFUSED)
+          [slot->vs_name isEqualToString:vn] && (!fs || [slot->fs_name isEqualToString:fn])) {
+         slot->used = ++p->recent_clock;
          return slot;
+      }
+      if (!victim || (victim->pipeline && atomic_load(&victim->pipeline->state) != PL_REFUSED &&
+                      slot->used < victim->used))
+         victim = slot;
    }
 
-   struct recent_render *slot = &p->recent[p->next_render++ % KOSM_RECENT_RENDER];
+   struct recent_render *slot = victim ? victim : &p->recent[0];
    if (slot->pipeline)
       kosm_host_pipeline_release(slot->pipeline);
    slot->pipeline = NULL;
@@ -887,6 +1021,7 @@ render_slot(struct kosm_host_pipelines *p, struct kosm_create_render_pipeline st
    slot->fs_lib = fl;
    slot->vs_name = [vn copy];
    slot->fs_name = [fn copy];
+   slot->used = ++p->recent_clock;
    return slot;
 }
 
@@ -962,11 +1097,17 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
    if (p->dump)
       dump_line(p, [NSString stringWithFormat:@"R %@ %@ %@", hex(&r, sizeof(r)), dump_function(vs),
                                               dump_function(fs)]);
-   struct recent_render *slot = p->recent ? render_slot(p, r, vs, fs) : NULL;
-   if (slot && slot->pipeline) {
-      atomic_fetch_add(&p->st.render_hits, 1);
-      kosm_host_pipeline_retain(slot->pipeline);
-      return slot->pipeline;
+   struct recent_render *slot = NULL;
+   if (p->recent) {
+      os_unfair_lock_lock(&p->recent_lock);
+      slot = render_slot(p, r, vs, fs);
+      if (slot && slot->pipeline) {
+         struct kosm_host_pipeline *hit = slot->pipeline;
+         kosm_host_pipeline_retain(hit);
+         os_unfair_lock_unlock(&p->recent_lock);
+         atomic_fetch_add(&p->st.render_hits, 1);
+         return hit;
+      }
    }
    struct kosm_host_pipeline *pl = pipeline_new(p);
    pl->start = ^{
@@ -1027,6 +1168,8 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
       kosm_host_pipeline_retain(pl);
       slot->pipeline = pl;
    }
+   if (p->recent)
+      os_unfair_lock_unlock(&p->recent_lock);
    pipeline_submit(p, pl);
    return pl;
 }
@@ -1096,7 +1239,7 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
          [p->compiler newRenderPipelineStateWithDescriptor:d
                                        compilerTaskOptions:p->options
                                          completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
-                                            pipeline_ended(pl, s, e, "mesh", nil);
+                                            pipeline_ended(pl, s, e, "mesh", d);
                                          }];
       }
    };
@@ -1117,19 +1260,36 @@ compute_slot(struct kosm_host_pipelines *p, MTL4FunctionDescriptor *function, ui
    NSString *name = desc.name;
    if (!library || !name)
       return NULL;
-   for (unsigned i = 0; i < KOSM_RECENT_COMPUTE; i++) {
+   struct recent_compute *victim = NULL;
+   for (unsigned i = 0; i < p->compute_cap; i++) {
       struct recent_compute *slot = &p->compute[i];
+      if (!slot->pipeline) {
+         if (!victim || victim->pipeline)
+            victim = slot;
+         continue;
+      }
+      if (atomic_load(&slot->pipeline->state) == PL_REFUSED) {
+         if (!victim || (victim->pipeline && atomic_load(&victim->pipeline->state) != PL_REFUSED))
+            victim = slot;
+         continue;
+      }
       if (slot->library == library && slot->max_threads == max_threads &&
-          [slot->name isEqualToString:name] && atomic_load(&slot->pipeline->state) != PL_REFUSED)
+          [slot->name isEqualToString:name]) {
+         slot->used = ++p->compute_clock;
          return slot;
+      }
+      if (!victim || (victim->pipeline && atomic_load(&victim->pipeline->state) != PL_REFUSED &&
+                      slot->used < victim->used))
+         victim = slot;
    }
-   struct recent_compute *slot = &p->compute[p->next_compute++ % KOSM_RECENT_COMPUTE];
+   struct recent_compute *slot = victim ? victim : &p->compute[0];
    if (slot->pipeline)
       kosm_host_pipeline_release(slot->pipeline);
    slot->pipeline = NULL;
    slot->library = library;
    slot->name = [name copy];
    slot->max_threads = max_threads;
+   slot->used = ++p->compute_clock;
    return slot;
 }
 
@@ -1141,11 +1301,17 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
    MTL4FunctionDescriptor *fn = (__bridge MTL4FunctionDescriptor *)function;
    if (p->dump)
       dump_line(p, [NSString stringWithFormat:@"C %u %@", max_threads, dump_function(fn)]);
-   struct recent_compute *slot = p->compute ? compute_slot(p, fn, max_threads) : NULL;
-   if (slot && slot->pipeline) {
-      atomic_fetch_add(&p->st.compute_hits, 1);
-      kosm_host_pipeline_retain(slot->pipeline);
-      return slot->pipeline;
+   struct recent_compute *slot = NULL;
+   if (p->compute) {
+      os_unfair_lock_lock(&p->recent_lock);
+      slot = compute_slot(p, fn, max_threads);
+      if (slot && slot->pipeline) {
+         struct kosm_host_pipeline *hit = slot->pipeline;
+         kosm_host_pipeline_retain(hit);
+         os_unfair_lock_unlock(&p->recent_lock);
+         atomic_fetch_add(&p->st.compute_hits, 1);
+         return hit;
+      }
    }
    struct kosm_host_pipeline *pl = pipeline_new(p);
    pl->start = ^{
@@ -1173,6 +1339,8 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
       kosm_host_pipeline_retain(pl);
       slot->pipeline = pl;
    }
+   if (p->compute)
+      os_unfair_lock_unlock(&p->recent_lock);
    pipeline_submit(p, pl);
    return pl;
 }
@@ -1300,7 +1468,7 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
       fclose(p->dump);
    @autoreleasepool {
       if (p->recent) {
-         for (unsigned i = 0; i < KOSM_RECENT_RENDER; i++) {
+         for (unsigned i = 0; i < p->recent_cap; i++) {
             struct recent_render *slot = &p->recent[i];
             if (slot->pipeline)
                kosm_host_pipeline_release(slot->pipeline);
@@ -1310,7 +1478,7 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
          free(p->recent);
       }
       if (p->compute) {
-         for (unsigned i = 0; i < KOSM_RECENT_COMPUTE; i++) {
+         for (unsigned i = 0; i < p->compute_cap; i++) {
             struct recent_compute *slot = &p->compute[i];
             if (slot->pipeline)
                kosm_host_pipeline_release(slot->pipeline);

@@ -64,14 +64,23 @@ library_new(struct kosm_device *dev, uint32_t kind, const void *data,
 {
    if (size == 0 || size > UINT32_MAX)
       return NULL;
-   struct kosm_named *lib = named_new(dev, KOSM_T_LIBRARY, sizeof(*lib));
-   if (!lib)
+   /* Prepare and copy the blob before allocating an object ID or locking
+    * ring_lock, so blob preparation failure leaks no object ID. */
+   struct kosm_ref blob_ref;
+   struct kosm_region *blob_region = NULL;
+   if (!kosm_blob_prepare(dev, data, size, &blob_ref, &blob_region))
       return NULL;
+   struct kosm_named *lib = named_new(dev, KOSM_T_LIBRARY, sizeof(*lib));
+   if (!lib) {
+      kosm_blob_written(dev, blob_region, 0);
+      return NULL;
+   }
    const uint64_t hash = XXH64(data, size, 0);
    struct kosm_create_library r = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_LIBRARY,
                      KOSM_WORDS(struct kosm_create_library), kind),
       .id = lib->h.id,
+      .blob = blob_ref,
       .size = (uint32_t)size,
       .msl_version = msl_version,
       .math_mode = math_mode,
@@ -79,18 +88,8 @@ library_new(struct kosm_device *dev, uint32_t kind, const void *data,
       .hash_lo = (uint32_t)hash,
       .hash_hi = (uint32_t)(hash >> 32),
    };
-   /* the bytes and the record under one ring lock, so that the blob's
-    * region is given back only after its record was read */
-   pthread_mutex_lock(&dev->ring_lock);
-   if (!kosm_blob(dev, data, size, &r.blob)) {
-      pthread_mutex_unlock(&dev->ring_lock);
-      free(lib);
-      return NULL;
-   }
-   void *p = kosm_ring_reserve(dev, sizeof(r));
-   memcpy(p, &r, sizeof(r));
-   kosm_ring_commit(dev, false);
-   pthread_mutex_unlock(&dev->ring_lock);
+   const uint64_t end = kosm_ring_write(dev, &r, sizeof(r), false);
+   kosm_blob_written(dev, blob_region, end);
    return lib;
 }
 

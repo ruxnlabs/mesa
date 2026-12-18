@@ -70,7 +70,8 @@ kh_obj_get(struct kh_ctx *c, uint32_t id, uint32_t kind)
 {
    if (id == 0 || id > KOSM_ID_MAX)
       return NULL;
-   _Atomic(struct kh_obj *) *page = c->pages[id >> KH_PAGE_BITS];
+   _Atomic(struct kh_obj *) *page =
+      atomic_load_explicit(&c->pages[id >> KH_PAGE_BITS], memory_order_acquire);
    if (!page)
       return NULL;
    struct kh_obj *o =
@@ -86,12 +87,15 @@ static bool
 obj_put(struct kh_ctx *c, uint32_t id, struct kh_obj *o)
 {
    uint32_t p = id >> KH_PAGE_BITS;
-   if (!c->pages[p]) {
-      c->pages[p] = calloc(1u << KH_PAGE_BITS, sizeof(*c->pages[p]));
-      if (!c->pages[p])
+   _Atomic(struct kh_obj *) *page =
+      atomic_load_explicit(&c->pages[p], memory_order_relaxed);
+   if (!page) {
+      page = calloc(1u << KH_PAGE_BITS, sizeof(*page));
+      if (!page)
          return false;
+      atomic_store_explicit(&c->pages[p], page, memory_order_release);
    }
-   atomic_store_explicit(&c->pages[p][id & ((1u << KH_PAGE_BITS) - 1)], o,
+   atomic_store_explicit(&page[id & ((1u << KH_PAGE_BITS) - 1)], o,
                          memory_order_release);
    return true;
 }
@@ -167,6 +171,12 @@ resident_run(const _Atomic uint8_t *pages, uint64_t offset, uint32_t *length)
    return mapped;
 }
 
+static uint64_t
+buf_range_end(uint64_t gpu, uint64_t size)
+{
+   return size <= UINT64_MAX - gpu ? gpu + size : UINT64_MAX;
+}
+
 static bool
 buf_range_add(struct kh_ctx *c, struct kh_obj *o)
 {
@@ -181,7 +191,24 @@ buf_range_add(struct kh_ctx *c, struct kh_obj *o)
       c->bufs = m;
       c->buf_cap = cap;
    }
-   c->bufs[c->buf_count++] = (struct kh_buf_range){o->gpu, o->size, o};
+   uint32_t lo = 0, hi = c->buf_count;
+   while (lo < hi) {
+      uint32_t mid = lo + (hi - lo) / 2;
+      if (c->bufs[mid].gpu <= o->gpu)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   if (lo < c->buf_count)
+      memmove(&c->bufs[lo + 1], &c->bufs[lo],
+              (c->buf_count - lo) * sizeof(*c->bufs));
+   uint64_t prev = lo ? c->bufs[lo - 1].max_end : 0;
+   uint64_t end = buf_range_end(o->gpu, o->size);
+   uint64_t max_end = end > prev ? end : prev;
+   c->bufs[lo] = (struct kh_buf_range){o->gpu, o->size, max_end, o};
+   c->buf_count++;
+   for (uint32_t i = lo + 1; i < c->buf_count && c->bufs[i].max_end < max_end; i++)
+      c->bufs[i].max_end = max_end;
    pthread_mutex_unlock(&c->buf_lock);
    return true;
 }
@@ -190,9 +217,29 @@ static void
 buf_range_remove(struct kh_ctx *c, struct kh_obj *o)
 {
    pthread_mutex_lock(&c->buf_lock);
-   for (uint32_t i = 0; i < c->buf_count; i++) {
+   uint32_t lo = 0, hi = c->buf_count;
+   while (lo < hi) {
+      uint32_t mid = lo + (hi - lo) / 2;
+      if (c->bufs[mid].gpu < o->gpu)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   for (uint32_t i = lo; i < c->buf_count && c->bufs[i].gpu == o->gpu; i++) {
       if (c->bufs[i].obj == o) {
-         c->bufs[i] = c->bufs[--c->buf_count];
+         c->buf_count--;
+         if (i < c->buf_count)
+            memmove(&c->bufs[i], &c->bufs[i + 1],
+                    (c->buf_count - i) * sizeof(*c->bufs));
+         uint64_t max_end = i ? c->bufs[i - 1].max_end : 0;
+         for (uint32_t k = i; k < c->buf_count; k++) {
+            uint64_t end = buf_range_end(c->bufs[k].gpu, c->bufs[k].size);
+            if (end > max_end)
+               max_end = end;
+            if (c->bufs[k].max_end == max_end)
+               break;
+            c->bufs[k].max_end = max_end;
+         }
          break;
       }
    }
@@ -369,6 +416,9 @@ kh_obj_release(struct kh_obj *o)
 {
    if (!o)
       return;
+   if (atomic_load_explicit(&o->async_refs, memory_order_relaxed) != 0 &&
+       atomic_fetch_sub_explicit(&o->async_refs, 1, memory_order_acq_rel) != 1)
+      return;
    if (o->as) {
       if (atomic_fetch_sub(&o->as->refs, 1) != 1)
          return;
@@ -449,6 +499,8 @@ bury_grave(struct kh_ctx *c, struct kh_grave *g)
       c->graves_tail = &c->graves;
    *c->graves_tail = g;
    c->graves_tail = &g->next;
+   atomic_store_explicit(&c->has_graves, true, memory_order_release);
+   atomic_fetch_add_explicit(&c->reap_seq, 1, memory_order_release);
    pthread_mutex_unlock(&c->compl_lock);
 }
 
@@ -472,10 +524,23 @@ kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
 void
 kh_reap(struct kh_ctx *c)
 {
+   if (!atomic_load_explicit(&c->has_graves, memory_order_acquire))
+      return;
    struct kh_grave *ready = NULL, **tail = &ready;
    pthread_mutex_lock(&c->compl_lock);
+   const uint64_t seq = atomic_load_explicit(&c->reap_seq, memory_order_relaxed);
    struct kh_grave **p = &c->graves;
    bool blocked_free = false;
+   /* A map freed before publication belongs only to its job. Its grave
+    * has no region pointer. Hold this and all later acknowledgements
+    * until the job has released its pages, even if a grave allocation
+    * failed or the mapper is processing the frees in a different order. */
+   uint32_t mapping_free = 0;
+   if (*p) {
+      for (struct kh_map_job *j = c->maps; j; j = j->next)
+         if (j->free_seq && (!mapping_free || j->free_seq < mapping_free))
+            mapping_free = j->free_seq;
+   }
    while (*p) {
       struct kh_grave *g = *p;
       bool done = true;
@@ -487,10 +552,12 @@ kh_reap(struct kh_ctx *c)
          if (c->q[q].done_upto < g->after[q] || c->encoded_pos[q] < g->pos[q])
             done = false;
       /* region frees stay in order behind an earlier one still in use */
-      if (g->region && blocked_free)
+      const bool region_free = g->region || g->free_seq;
+      if (region_free &&
+          (blocked_free || (mapping_free && g->free_seq >= mapping_free)))
          done = false;
       if (!done) {
-         if (g->region)
+         if (region_free)
             blocked_free = true;
          p = &g->next;
          continue;
@@ -501,6 +568,8 @@ kh_reap(struct kh_ctx *c)
       tail = &g->next;
    }
    c->graves_tail = p; /* the next of the last grave kept, or &graves */
+   atomic_store_explicit(&c->has_graves, c->graves != NULL, memory_order_release);
+   c->reap_seen = seq;
    pthread_mutex_unlock(&c->compl_lock);
 
    bool freed = false;
@@ -510,8 +579,9 @@ kh_reap(struct kh_ctx *c)
       ready = g->next;
       release_as_children(g->as_children);
       kh_obj_release(g->obj);
-      if (g->region) {
+      if (g->region)
          kh_region_release(c, g->region);
+      if (g->free_seq) {
          if (g->free_seq > c->pending_free_seq)
             c->pending_free_seq = g->free_seq;
          freed = true;
@@ -549,12 +619,88 @@ value_write(struct kh_ctx *c, uint32_t id, uint32_t serial, uint64_t value,
    s->status = status;
    atomic_store_explicit((_Atomic uint32_t *)&s->serial, serial,
                          memory_order_release);
-   kh_values_bumped(c);
+   atomic_fetch_add_explicit((_Atomic uint64_t *)&c->hdr->values_seq, 1,
+                             memory_order_release);
+   atomic_fetch_add_explicit((_Atomic uint64_t *)&c->kctx->values_seq, 1,
+                             memory_order_release);
+   c->values_dirty = true;
 }
 
 /* ------------------------------------------------------------------------
  * Regions (kernel ring)
  * ------------------------------------------------------------------------ */
+
+/* Only touches this private region and immutable host/context fields.
+ * The kernel keeps a PAGES table and its pages through free_done/closed.
+ * kh_pieces_map copies the table once before checking and remapping it. */
+static uint32_t
+region_map(struct kh_ctx *c, const struct kosm_k_region_new *rn, struct kh_region *r)
+{
+   struct kosm_host *h = c->host;
+   if (rn->kind == KOSM_REGION_PAGES) {
+      char why[160] = "";
+      r->ptr = kh_pieces_map(h, c->index, r->id, kosm_u64_get(rn->where),
+                             rn->mapping_id, rn->size, why, sizeof(why));
+      r->pieces = r->ptr != NULL;
+      if (!r->ptr)
+         kh_log(h, KOSM_HOST_LOG_WARN, "ctx %u: region %u refused: %s",
+                c->index, r->id, why);
+   } else {
+      r->ptr = h->cfg.map(h->cfg.user, c->index, r->id, rn->kind,
+                          kosm_u64_get(rn->where), rn->size);
+   }
+   if (!r->ptr || ((uintptr_t)r->ptr & (KOSM_HOST_PAGE - 1)))
+      return KOSM_ERR_REGION;
+   r->buffer = kh_x_buffer_nocopy(h->device, r->ptr, r->size,
+                                  rn->flags & KOSM_REGION_WRITE_COMBINED);
+   if (!r->buffer)
+      return KOSM_ERR_NO_MEMORY;
+   r->gpu = mtl_buffer_get_gpu_address(r->buffer);
+   return KOSM_ERR_NONE;
+}
+
+/* A region which never entered the table or residency set. */
+static void
+region_discard(struct kh_ctx *c, struct kh_region *r)
+{
+   struct kosm_host *h = c->host;
+   if (r->surface)
+      kosm_host_surface_close(r->surface);
+   if (r->over)
+      mtl_release(r->over);
+   if (r->buffer)
+      mtl_release(r->buffer);
+   if (r->pieces)
+      kh_pieces_unmap(r->ptr, r->size);
+   else if (r->ptr && h->cfg.unmap)
+      h->cfg.unmap(h->cfg.user, c->index, r->id, r->ptr, r->size);
+   free(r);
+}
+
+static void
+region_publish(struct kh_ctx *c, struct kh_region *r)
+{
+   mtl_residency_set_add_allocation(c->residency, r->buffer);
+   c->residency_dirty = true;
+   atomic_store_explicit(&c->regions[r->id], r, memory_order_release);
+}
+
+static void
+region_answer(struct kh_ctx *c, const struct kosm_k_region_new *rn, uint64_t gpu,
+              uint32_t status)
+{
+   struct kosm_region_slot *slot =
+      (struct kosm_region_slot *)(c->block + c->regions_offset) + rn->region;
+   slot->gpu_base = gpu;
+   slot->size = rn->size;
+   slot->status = status;
+   atomic_store_explicit((_Atomic uint32_t *)&slot->serial, rn->serial,
+                         memory_order_release);
+   kh_values_bumped(c);
+}
+
+#include "kosm_host_map.h"
+#include "kosm_host_pipe_async.h"
 
 void
 kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
@@ -566,12 +712,13 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
              c->index, id);
       return;
    }
-   struct kosm_region_slot *slot =
-      (struct kosm_region_slot *)(c->block + c->regions_offset) + id;
    uint32_t status = KOSM_ERR_NONE;
    struct kh_region *r = NULL;
 
-   if (kh_region_get(c, id)) {
+   struct kh_map_job *prior = c->maps ? map_find(c, id) : NULL;
+   if (prior)
+      prior->superseded = true; /* never overwrite this newer slot answer */
+   if (kh_region_get(c, id) || (prior && !prior->free_seq)) {
       status = KOSM_ERR_REGION; /* still live: the kernel broke its rule */
       goto answer;
    }
@@ -628,55 +775,18 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
       atomic_store_explicit(&c->regions[id], r, memory_order_release);
       goto answer;
    }
-   if (rn->kind == KOSM_REGION_PAGES) {
-      /* pieces of guest RAM, shown here in a row (kosm_host_pieces.c) */
-      char why[160] = "";
-      r->ptr = kh_pieces_map(h, c->index, id, kosm_u64_get(rn->where),
-                             rn->mapping_id, rn->size, why, sizeof(why));
-      r->pieces = r->ptr != NULL;
-      if (!r->ptr)
-         kh_log(h, KOSM_HOST_LOG_WARN, "ctx %u: region %u refused: %s",
-                c->index, id, why);
-   } else {
-      r->ptr = h->cfg.map(h->cfg.user, c->index, id, rn->kind,
-                          kosm_u64_get(rn->where), rn->size);
-   }
-   if (!r->ptr || ((uintptr_t)r->ptr & (KOSM_HOST_PAGE - 1))) {
-      status = KOSM_ERR_REGION;
-      goto answer;
-   }
-   r->buffer = kh_x_buffer_nocopy(h->device, r->ptr, r->size,
-                                  rn->flags & KOSM_REGION_WRITE_COMBINED);
-   if (!r->buffer) {
-      status = KOSM_ERR_NO_MEMORY;
-      goto answer;
-   }
-   r->gpu = mtl_buffer_get_gpu_address(r->buffer);
-   mtl_residency_set_add_allocation(c->residency, r->buffer);
-   c->residency_dirty = true;
-   atomic_store_explicit(&c->regions[id], r, memory_order_release);
+   if (h->mapper && rn->size >= KH_MAP_MIN && map_queue(c, rn, r))
+      return;
+   status = region_map(c, rn, r);
+   if (status == KOSM_ERR_NONE)
+      region_publish(c, r);
 
 answer:
    if (status != KOSM_ERR_NONE && r) {
-      if (r->surface)
-         kosm_host_surface_close(r->surface);
-      if (r->over)
-         mtl_release(r->over);
-      if (r->buffer)
-         mtl_release(r->buffer);
-      if (r->pieces)
-         kh_pieces_unmap(r->ptr, r->size);
-      else if (r->ptr && h->cfg.unmap)
-         h->cfg.unmap(h->cfg.user, c->index, id, r->ptr, r->size);
-      free(r);
+      region_discard(c, r);
       r = NULL;
    }
-   slot->gpu_base = r ? r->gpu : 0;
-   slot->size = rn->size;
-   slot->status = status;
-   atomic_store_explicit((_Atomic uint32_t *)&slot->serial, rn->serial,
-                         memory_order_release);
-   kh_values_bumped(c);
+   region_answer(c, rn, r ? r->gpu : 0, status);
 }
 
 void
@@ -688,6 +798,11 @@ kh_region_free(struct kh_ctx *c, const struct kosm_k_region_free *rf)
    if (r)
       atomic_store_explicit(&c->regions[rf->region], NULL,
                             memory_order_release);
+   else if (c->maps && rf->free_seq) {
+      struct kh_map_job *j = map_find(c, rf->region);
+      if (j && !j->free_seq && j->rn.serial == rf->serial)
+         j->free_seq = rf->free_seq;
+   }
    if (rf->free_seq > c->announced_free_seq)
       c->announced_free_seq = rf->free_seq;
    /* answered in order through the graves, even for an unknown region */
@@ -715,6 +830,9 @@ new_obj(struct kh_ctx *c, uint32_t id, uint32_t kind, struct kh_obj **out)
    o->kind = kind;
    o->id = id;
    o->ctx = c;
+   if (kind == KH_LIBRARY || kind == KH_FUNCTION ||
+       kind == KH_RENDER_PIPELINE || kind == KH_COMPUTE_PIPELINE)
+      atomic_init(&o->async_refs, 1);
    *out = o;
    return KOSM_ERR_NONE;
 }
@@ -1360,12 +1478,21 @@ metallib_ok(struct kh_ctx *c, const uint8_t *b, uint64_t size)
 
 static uint32_t
 create_library(struct kh_ctx *c, const struct kosm_create_library *l,
-               uint32_t arg)
+               uint32_t arg, uint64_t pos)
 {
    if (arg > KOSM_LIBRARY_MSL || l->pad)
       return KOSM_ERR_OP;
    if (arg == KOSM_LIBRARY_METALLIB &&
        (l->msl_version || l->math_mode || l->math_fp_functions))
+      return KOSM_ERR_OP;
+   if (arg == KOSM_LIBRARY_MSL &&
+       (l->math_mode > MTL_MATH_MODE_FAST ||
+        l->math_fp_functions > MTL_MATH_FLOATING_POINT_FUNCTIONS_PRECISE ||
+        (l->msl_version != 0 &&
+         !(l->msl_version >= 0x10001 && l->msl_version <= 0x10002) &&
+         !(l->msl_version >= 0x20000 && l->msl_version <= 0x20004) &&
+         !(l->msl_version >= 0x30000 && l->msl_version <= 0x30002) &&
+         !(l->msl_version >= 0x40000 && l->msl_version <= 0x40001))))
       return KOSM_ERR_OP;
    if (l->size == 0 || l->size > MAX_BLOB)
       return KOSM_ERR_RANGE;
@@ -1389,12 +1516,34 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
       free(o);
       return KOSM_ERR_RANGE;
    }
-   if (arg == KOSM_LIBRARY_METALLIB) {
-      struct kosm_create_library rec = *l;
-      o->mtl = kosm_host_library_get(c->host->pipelines, &rec, copy);
-   } else {
-      o->mtl = kh_x_library(c->host->device, arg, copy, l->size);
+   struct kosm_create_library rec = *l;
+   if (c->host->pipe_async) {
+      /* Fast hit stays synchronous on the ring thread. */
+      o->mtl = kosm_host_library_lookup(c->host->pipelines, &rec, copy);
+      if (o->mtl) {
+         free(copy);
+         return publish(c, o);
+      }
+      struct kh_pipe_job *j = calloc(1, sizeof(*j));
+      if (j) {
+         atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
+         err = publish(c, o);
+         if (err) {
+            free(j);
+            free(copy);
+            return err;
+         }
+         j->obj = o;
+         j->kind = KH_PIPE_JOB_LIBRARY;
+         j->ring_pos = pos;
+         j->u.lib.rec = rec;
+         j->u.lib.copy = copy;
+         pipe_obj_retain(o);
+         pipe_enqueue(c, KH_PIPE_LANE_LIB, j);
+         return KOSM_ERR_NONE;
+      }
    }
+   o->mtl = kosm_host_library_get(c->host->pipelines, &rec, copy);
    free(copy);
    if (!o->mtl)
       atomic_fetch_add(&c->host->st.refusals, 1);
@@ -1402,7 +1551,7 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
 }
 
 static uint32_t
-create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words)
+create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint64_t pos)
 {
    const struct kosm_create_function *f = (const void *)rec;
    if (words < KOSM_WORDS(*f) + 1)
@@ -1418,6 +1567,36 @@ create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words)
    struct kh_obj *lib = kh_obj_get(c, f->library, KH_LIBRARY);
    if (!lib)
       return KOSM_ERR_ID;
+   uint32_t lib_st = atomic_load_explicit(&lib->state, memory_order_acquire);
+   if (lib_st == KH_OBJ_FAILED)
+      return KOSM_ERR_ID;
+   if (lib_st == KH_OBJ_PENDING && c->host->pipe_async) {
+      struct kh_obj *o;
+      uint32_t err = new_obj(c, f->id, KH_FUNCTION, &o);
+      if (err)
+         return err;
+      struct kh_pipe_job *j = calloc(1, sizeof(*j));
+      if (!j) {
+         free(o);
+         return KOSM_ERR_NO_MEMORY;
+      }
+      atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
+      err = publish(c, o);
+      if (err) {
+         free(j);
+         return err;
+      }
+      j->obj = o;
+      j->kind = KH_PIPE_JOB_FUNCTION;
+      j->ring_pos = pos;
+      j->u.fn.lib = lib;
+      j->u.fn.lib_id = f->library;
+      memcpy(j->u.fn.name, name, f->name_bytes);
+      pipe_obj_retain(o);
+      pipe_obj_retain(lib);
+      pipe_enqueue(c, KH_PIPE_LANE_FN, j);
+      return KOSM_ERR_NONE;
+   }
    /* Metal looks the name up only when a pipeline is built, and asserts
     * there ("vertexFunction must not be nil") on a name the library lacks:
     * looked up here. A library Metal refused has no functions to look up;
@@ -1473,7 +1652,7 @@ pipeline_color_check(const uint16_t color_format[KOSM_MAX_COLOR],
 static uint32_t
 create_render_pipeline(struct kh_ctx *c,
                        const struct kosm_create_render_pipeline *p,
-                       uint32_t arg)
+                       uint32_t arg, uint64_t pos)
 {
    if (arg & KOSM_PL_LOGIC_ENABLE) {
       if (!(c->host->dp->caps.features & KOSM_FEATURE_LOGIC_OP) ||
@@ -1490,10 +1669,16 @@ create_render_pipeline(struct kh_ctx *c,
       p->fragment ? kh_obj_get(c, p->fragment, KH_FUNCTION) : NULL;
    if ((p->vertex && !vs) || (p->fragment && !fs) || !vs)
       return KOSM_ERR_ID;
+   uint32_t vs_st = atomic_load_explicit(&vs->state, memory_order_acquire);
+   uint32_t fs_st = fs ? atomic_load_explicit(&fs->state, memory_order_acquire) : KH_OBJ_READY;
+   if (vs_st == KH_OBJ_FAILED || fs_st == KH_OBJ_FAILED)
+      return KOSM_ERR_ID;
+   const bool pending = vs_st == KH_OBJ_PENDING || fs_st == KH_OBJ_PENDING;
    /* a function of another kind in a stage is no function for Metal, which
     * asserts on it when it builds the pipeline */
-   if ((vs->fn_type && vs->fn_type != KH_FN_VERTEX) ||
-       (fs && fs->fn_type && fs->fn_type != KH_FN_FRAGMENT)) {
+   if (!pending &&
+       ((vs->fn_type && vs->fn_type != KH_FN_VERTEX) ||
+        (fs && fs->fn_type && fs->fn_type != KH_FN_FRAGMENT))) {
       kh_why(c, "vertex %u is of function type %u, fragment %u of %u (1, 2 wanted)",
              p->vertex, vs->fn_type, p->fragment, fs ? fs->fn_type : 0);
       return KOSM_ERR_ID;
@@ -1515,6 +1700,30 @@ create_render_pipeline(struct kh_ctx *c,
    /* the raster sample count the pipeline is built with (checked
     * against the pass's at its first draw) */
    o->samples = p->raster_samples ? p->raster_samples : 1;
+   if (pending && c->host->pipe_async) {
+      struct kh_pipe_job *j = calloc(1, sizeof(*j));
+      if (!j) {
+         free(o);
+         return KOSM_ERR_NO_MEMORY;
+      }
+      atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
+      err = publish(c, o);
+      if (err) {
+         free(j);
+         return err;
+      }
+      j->obj = o;
+      j->kind = KH_PIPE_JOB_RENDER_PIPELINE;
+      j->ring_pos = pos;
+      j->u.render.rec = rec;
+      j->u.render.vs = vs;
+      j->u.render.fs = fs;
+      pipe_obj_retain(o);
+      pipe_obj_retain(vs);
+      pipe_obj_retain(fs);
+      pipe_enqueue(c, KH_PIPE_LANE_PSO, j);
+      return KOSM_ERR_NONE;
+   }
    o->pl = kosm_host_pipeline_render(c->host->pipelines, &rec, vs->mtl,
                                     fs ? fs->mtl : NULL);
    return publish(c, o);
@@ -1523,7 +1732,7 @@ create_render_pipeline(struct kh_ctx *c,
 static uint32_t
 create_mesh_pipeline(struct kh_ctx *c,
                      const struct kosm_create_mesh_pipeline *p,
-                     uint32_t arg)
+                     uint32_t arg, uint64_t pos)
 {
    if (p->pad || (arg & ~(0xfu | KOSM_PL_LOGIC_ENABLE | KOSM_PL_LOGIC_MASK)))
       return KOSM_ERR_OP;
@@ -1539,9 +1748,17 @@ create_mesh_pipeline(struct kh_ctx *c,
    struct kh_obj *ff = p->fragment_fn ? kh_obj_get(c, p->fragment_fn, KH_FUNCTION) : NULL;
    if ((p->object_fn && !of) || !mf || (p->fragment_fn && !ff))
       return KOSM_ERR_ID;
-   if ((of && of->fn_type && of->fn_type != KH_FN_OBJECT) ||
-       (mf->fn_type && mf->fn_type != KH_FN_MESH) ||
-       (ff && ff->fn_type && ff->fn_type != KH_FN_FRAGMENT)) {
+   uint32_t of_st = of ? atomic_load_explicit(&of->state, memory_order_acquire) : KH_OBJ_READY;
+   uint32_t mf_st = atomic_load_explicit(&mf->state, memory_order_acquire);
+   uint32_t ff_st = ff ? atomic_load_explicit(&ff->state, memory_order_acquire) : KH_OBJ_READY;
+   if (of_st == KH_OBJ_FAILED || mf_st == KH_OBJ_FAILED || ff_st == KH_OBJ_FAILED)
+      return KOSM_ERR_ID;
+   const bool pending =
+      of_st == KH_OBJ_PENDING || mf_st == KH_OBJ_PENDING || ff_st == KH_OBJ_PENDING;
+   if (!pending &&
+       ((of && of->fn_type && of->fn_type != KH_FN_OBJECT) ||
+        (mf->fn_type && mf->fn_type != KH_FN_MESH) ||
+        (ff && ff->fn_type && ff->fn_type != KH_FN_FRAGMENT))) {
       kh_why(c, "mesh pipeline fn types object %u mesh %u frag %u (8, 7, 2 wanted)",
              of ? of->fn_type : 0, mf->fn_type, ff ? ff->fn_type : 0);
       return KOSM_ERR_ID;
@@ -1559,6 +1776,32 @@ create_mesh_pipeline(struct kh_ctx *c,
       return err;
    struct kosm_create_mesh_pipeline rec = *p;
    o->samples = p->raster_samples ? p->raster_samples : 1;
+   if (pending && c->host->pipe_async) {
+      struct kh_pipe_job *j = calloc(1, sizeof(*j));
+      if (!j) {
+         free(o);
+         return KOSM_ERR_NO_MEMORY;
+      }
+      atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
+      err = publish(c, o);
+      if (err) {
+         free(j);
+         return err;
+      }
+      j->obj = o;
+      j->kind = KH_PIPE_JOB_MESH_PIPELINE;
+      j->ring_pos = pos;
+      j->u.mesh.rec = rec;
+      j->u.mesh.of = of;
+      j->u.mesh.mf = mf;
+      j->u.mesh.ff = ff;
+      pipe_obj_retain(o);
+      pipe_obj_retain(of);
+      pipe_obj_retain(mf);
+      pipe_obj_retain(ff);
+      pipe_enqueue(c, KH_PIPE_LANE_PSO, j);
+      return KOSM_ERR_NONE;
+   }
    o->pl = kosm_host_pipeline_mesh(c->host->pipelines, &rec,
                                    of ? of->mtl : NULL, mf->mtl,
                                    ff ? ff->mtl : NULL);
@@ -1567,12 +1810,17 @@ create_mesh_pipeline(struct kh_ctx *c,
 
 static uint32_t
 create_compute_pipeline(struct kh_ctx *c,
-                        const struct kosm_create_compute_pipeline *p)
+                        const struct kosm_create_compute_pipeline *p,
+                        uint64_t pos)
 {
    struct kh_obj *fn = kh_obj_get(c, p->function, KH_FUNCTION);
    if (!fn)
       return KOSM_ERR_ID;
-   if (fn->fn_type && fn->fn_type != KH_FN_KERNEL) {
+   uint32_t fn_st = atomic_load_explicit(&fn->state, memory_order_acquire);
+   if (fn_st == KH_OBJ_FAILED)
+      return KOSM_ERR_ID;
+   const bool pending = fn_st == KH_OBJ_PENDING;
+   if (!pending && fn->fn_type && fn->fn_type != KH_FN_KERNEL) {
       kh_why(c, "function %u is of function type %u, not a kernel (3)",
              p->function, fn->fn_type);
       return KOSM_ERR_ID;
@@ -1584,6 +1832,28 @@ create_compute_pipeline(struct kh_ctx *c,
    if (err)
       return err;
    struct kosm_create_compute_pipeline rec = *p;
+   if (pending && c->host->pipe_async) {
+      struct kh_pipe_job *j = calloc(1, sizeof(*j));
+      if (!j) {
+         free(o);
+         return KOSM_ERR_NO_MEMORY;
+      }
+      atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
+      err = publish(c, o);
+      if (err) {
+         free(j);
+         return err;
+      }
+      j->obj = o;
+      j->kind = KH_PIPE_JOB_COMPUTE_PIPELINE;
+      j->ring_pos = pos;
+      j->u.compute.rec = rec;
+      j->u.compute.fn = fn;
+      pipe_obj_retain(o);
+      pipe_obj_retain(fn);
+      pipe_enqueue(c, KH_PIPE_LANE_PSO, j);
+      return KOSM_ERR_NONE;
+   }
    o->pl = kosm_host_pipeline_compute(c->host->pipelines, &rec, fn->mtl);
    return publish(c, o);
 }
@@ -1952,6 +2222,8 @@ hand(struct kh_ctx *c, uint32_t queue, struct kh_work *w)
 {
    struct kh_queue *q = &c->q[queue];
    if (!kh_queue_start(c, queue)) {
+      if (w->op == KOSM_OP_QUEUE_WAIT_CTX && w->wait_event)
+         mtl_release(w->wait_event);
       free(w);
       return KOSM_ERR_NO_MEMORY;
    }
@@ -2060,6 +2332,48 @@ queue_event(struct kh_ctx *c, const struct kosm_queue_event *e, uint32_t op,
 }
 
 static uint32_t
+queue_wait_ctx(struct kh_ctx *c, const struct kosm_queue_wait_ctx *r,
+               uint32_t arg, uint64_t end)
+{
+   if (r->pad)
+      return KOSM_ERR_OP;
+   if (arg >= c->queues)
+      return arg & ~0xfu ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+   if (r->producer_ctx >= KOSM_MAX_CONTEXTS ||
+       r->producer_queue >= KOSM_MAX_QUEUES)
+      return KOSM_ERR_RANGE;
+   const uint64_t commit_no = kosm_u64_get(r->producer_commit_no);
+   struct kosm_host *h = c->host;
+   struct kh_ctx *prod = h->ctx[r->producer_ctx];
+   if (!commit_no || !prod || prod->open_serial != r->producer_open_serial ||
+       r->producer_queue >= prod->queues ||
+       atomic_load_explicit(&prod->refused, memory_order_acquire))
+      return KOSM_ERR_NONE;
+   /* Metal queues are already FIFO in commit order: same context & queue needs no wait. */
+   if (prod == c && r->producer_queue == arg)
+      return KOSM_ERR_NONE;
+   void *ev = kh_acquire_wait_event(h, r->producer_ctx, r->producer_queue,
+                                    r->producer_open_serial, commit_no, false,
+                                    c->index);
+   if (!ev)
+      return KOSM_ERR_NONE;
+   if (atomic_load_explicit(&c->refused, memory_order_acquire)) {
+      mtl_release(ev);
+      return KOSM_ERR_NONE;
+   }
+   struct kh_work *w = calloc(1, sizeof(*w));
+   if (!w) {
+      mtl_release(ev);
+      return KOSM_ERR_NO_MEMORY;
+   }
+   w->op = KOSM_OP_QUEUE_WAIT_CTX;
+   w->wait_event = ev;
+   w->value = commit_no;
+   w->ring_end = end;
+   return hand(c, arg, w);
+}
+
+static uint32_t
 event_set(struct kh_ctx *c, const struct kosm_event_set *e, uint32_t arg)
 {
    if (arg)
@@ -2147,17 +2461,17 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
       return create_sampler(c, (const void *)rec);
    case KOSM_OP_CREATE_LIBRARY:
       FIXED(struct kosm_create_library);
-      return create_library(c, (const void *)rec, arg);
+      return create_library(c, (const void *)rec, arg, pos);
    case KOSM_OP_CREATE_FUNCTION:
       if (arg)
          return KOSM_ERR_OP;
-      return create_function(c, rec, words);
+      return create_function(c, rec, words, pos);
    case KOSM_OP_CREATE_RENDER_PIPELINE:
       FIXED(struct kosm_create_render_pipeline);
-      return create_render_pipeline(c, (const void *)rec, arg);
+      return create_render_pipeline(c, (const void *)rec, arg, pos);
    case KOSM_OP_CREATE_MESH_PIPELINE:
       FIXED(struct kosm_create_mesh_pipeline);
-      return create_mesh_pipeline(c, (const void *)rec, arg);
+      return create_mesh_pipeline(c, (const void *)rec, arg, pos);
    case KOSM_OP_CREATE_COUNTER_HEAP:
       FIXED(struct kosm_create_counter_heap);
       return create_counter_heap(c, (const void *)rec, arg);
@@ -2165,7 +2479,7 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
       FIXED(struct kosm_create_compute_pipeline);
       if (arg)
          return KOSM_ERR_OP;
-      return create_compute_pipeline(c, (const void *)rec);
+      return create_compute_pipeline(c, (const void *)rec, pos);
    case KOSM_OP_CREATE_DEPTH_STENCIL:
       FIXED(struct kosm_create_depth_stencil);
       return create_depth_stencil(c, (const void *)rec, arg);
@@ -2206,6 +2520,9 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
    case KOSM_OP_QUEUE_WAIT_GATE:
       FIXED(struct kosm_queue_event);
       return queue_event(c, (const void *)rec, op, arg, end);
+   case KOSM_OP_QUEUE_WAIT_CTX:
+      FIXED(struct kosm_queue_wait_ctx);
+      return queue_wait_ctx(c, (const void *)rec, arg, end);
    case KOSM_OP_EVENT_SET:
       FIXED(struct kosm_event_set);
       return event_set(c, (const void *)rec, arg);
@@ -2221,6 +2538,12 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
  * ------------------------------------------------------------------------ */
 
 #define MAX_TABLES 8u
+
+struct kh_table_state {
+   struct kh_obj *table;
+   uint64_t last[31];
+   uint32_t set;                    /* bit per binding */
+};
 
 struct kh_stream {
    struct kh_ctx *c;
@@ -2243,14 +2566,12 @@ struct kh_stream {
    struct kh_obj *render_pipeline, *compute_pipeline;
    bool render_pipeline_set, compute_pipeline_set;
    bool skip_draws;
+   uint8_t raster_state;
+   bool raster_set;
    uint32_t compute_max_threads;      /* the set pipeline's */
    bool said_threads;
-   struct kh_obj *cur_table;
-   struct {
-      struct kh_obj *table;
-      uint64_t last[31];
-      uint32_t set;                    /* bit per binding */
-   } tables[MAX_TABLES];
+   struct kh_table_state *cur_table;
+   struct kh_table_state tables[MAX_TABLES];
    uint32_t tables_used;
    uint64_t index_addr[4], index_len[4];
    uint32_t index_set;
@@ -2272,11 +2593,12 @@ struct kh_stream {
  * queue waits for this one through the chain. The switch: late_barrier(). */
 
 /* A switch of the helper: an environment variable (else deflt), which a
- * switch file holding a number overrides, read again at most every 250 ms,
- * for an A/B inside one running game. The variable file_env names the file.
- * When neither variable is set, look in GUESTHOUSE_SUPPORT_DIR/kosm/<name>,
- * or ~/Library/Application Support/Guesthouse/kosm/<name> if no support
- * folder was set. GUESTHOUSE_KOSM_NO_SWITCH_FILES=1 disables all switch files. */
+ * switch file holding a number overrides. Only an explicit file_env variable
+ * is polled dynamically (every 250 ms, for an A/B inside one running game) so
+ * normal runs do zero clock/file syscalls on the hot path. When neither
+ * variable is set, GUESTHOUSE_SUPPORT_DIR/kosm/<name> (or
+ * ~/Library/Application Support/Guesthouse/kosm/<name>) is checked once at
+ * initialization. GUESTHOUSE_KOSM_NO_SWITCH_FILES=1 disables all switch files. */
 struct kh_switch {
    const char *env, *file_env, *name;
    int deflt;
@@ -2286,17 +2608,42 @@ struct kh_switch {
    char path[1024];
 };
 
-/* Called once per switch, under the initialization lock. */
+static bool
+switch_files_disabled(void)
+{
+   const char *disabled = getenv("GUESTHOUSE_KOSM_NO_SWITCH_FILES");
+   return disabled && strcmp(disabled, "1") == 0;
+}
+
+static bool
+switch_read_file(const char *path, int *out)
+{
+   FILE *f = fopen(path, "r");
+   if (!f)
+      return false;
+   int x = 0;
+   bool ok = fscanf(f, "%d", &x) == 1;
+   fclose(f);
+   if (ok)
+      *out = x > 0 ? x : 0;
+   return ok;
+}
+
+/* Called once per switch, under the initialization lock.
+ * Returns a dynamically watched path only when sw->file_env is explicitly set. */
 static const char *
 switch_file(struct kh_switch *sw, const char *e)
 {
-   const char *disabled = getenv("GUESTHOUSE_KOSM_NO_SWITCH_FILES");
-   if (disabled && strcmp(disabled, "1") == 0)
+   (void)e;
+   if (switch_files_disabled())
       return NULL;
    const char *file = getenv(sw->file_env);
-   if (file || e)
-      return file;
+   return (file && *file) ? file : NULL;
+}
 
+static const char *
+switch_fallback_path(struct kh_switch *sw)
+{
    const char *support = getenv("GUESTHOUSE_SUPPORT_DIR");
    const char *base = support ? support : getenv("HOME");
    if (!base || !*base)
@@ -2310,31 +2657,35 @@ static int
 switch_value(struct kh_switch *sw)
 {
    int now = atomic_load_explicit(&sw->v, memory_order_acquire);
-   if (now < 0) {
+   if (__builtin_expect(now < 0, 0)) {
       static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
       pthread_mutex_lock(&init_lock);
       now = atomic_load_explicit(&sw->v, memory_order_relaxed);
       if (now < 0) {
          const char *e = getenv(sw->env);
-         sw->file = switch_file(sw, e);
+         const char *file_env = getenv(sw->file_env);
+         const char *file = switch_file(sw, e);
+         sw->file = file;
          now = e ? atoi(e) : sw->deflt;
          if (now < 0)
             now = 0;
-         atomic_store(&sw->v, now);
+         /* Preserve explicit empty *_FILE suppression (do not fall back to the
+          * support folder when the env var is present but empty). */
+         if (!file_env && !e && !switch_files_disabled()) {
+            const char *fallback = switch_fallback_path(sw);
+            if (fallback)
+               switch_read_file(fallback, &now);
+         }
+         atomic_store_explicit(&sw->v, now, memory_order_release);
       }
       pthread_mutex_unlock(&init_lock);
    }
-   if (sw->file && *sw->file) {
+   if (__builtin_expect(sw->file != NULL, 0)) {
       uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
       if (t >= atomic_load_explicit(&sw->next_ns, memory_order_relaxed)) {
-         atomic_store(&sw->next_ns, t + 250000000ull);
-         FILE *f = fopen(sw->file, "r");
-         if (f) {
-            int x = 0;
-            if (fscanf(f, "%d", &x) == 1)
-               atomic_store(&sw->v, now = x > 0 ? x : 0);
-            fclose(f);
-         }
+         atomic_store_explicit(&sw->next_ns, t + 250000000ull, memory_order_relaxed);
+         if (switch_read_file(sw->file, &now))
+            atomic_store_explicit(&sw->v, now, memory_order_release);
       }
    }
    return now;
@@ -2457,6 +2808,21 @@ addr_resolve(struct kh_stream *s, uint64_t addr, uint64_t bytes, void **buffer)
          *buffer = r->buffer;
       return KOSM_ERR_NONE;
    }
+   if (s->q) {
+      for (uint32_t i = 0; i < KH_BUF_CACHE; i++) {
+         struct kh_buf_hit *h = &s->q->buf_hit[i];
+         if (h->size && addr >= h->gpu && bytes <= h->size &&
+             addr - h->gpu <= h->size - bytes) {
+            struct kh_obj *live = kh_obj_get(s->c, h->id, KH_BUFFER);
+            if (live && live->gpu == h->gpu && live->size == h->size) {
+               if (buffer)
+                  *buffer = live->mtl;
+               return KOSM_ERR_NONE;
+            }
+            h->size = 0;
+         }
+      }
+   }
    for (uint32_t i = 0; i < s->c->regions_count; i++) {
       r = kh_region_get(s->c, i);
       if (r && r->buffer && r->gpu && addr >= r->gpu && bytes <= r->size &&
@@ -2468,16 +2834,32 @@ addr_resolve(struct kh_stream *s, uint64_t addr, uint64_t bytes, void **buffer)
       }
    }
    pthread_mutex_lock(&s->c->buf_lock);
-   for (uint32_t i = 0; i < s->c->buf_count; i++) {
-      struct kh_buf_range b = s->c->bufs[i];
+   uint32_t lo = 0, hi = s->c->buf_count;
+   while (lo < hi) {
+      uint32_t mid = lo + (hi - lo) / 2;
+      if (s->c->bufs[mid].gpu <= addr)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   for (uint32_t i = lo; i > 0; i--) {
+      struct kh_buf_range b = s->c->bufs[i - 1];
+      if (bytes > b.max_end || addr > b.max_end - bytes)
+         break;
       if (addr >= b.gpu && bytes <= b.size && addr - b.gpu <= b.size - bytes) {
-         if (buffer) {
-            /* The range can outlive its table entry until older commits
-             * finish. Resolve the live allocation, including after ID reuse. */
-            if (kh_obj_get(s->c, b.obj->id, KH_BUFFER) != b.obj)
-               continue;
-            *buffer = b.obj->mtl;
+         bool live = kh_obj_get(s->c, b.obj->id, KH_BUFFER) == b.obj;
+         if (buffer && !live)
+            continue;
+         if (live && s->q) {
+            uint32_t slot = s->q->buf_hit_next++ % KH_BUF_CACHE;
+            s->q->buf_hit[slot] = (struct kh_buf_hit){
+               .gpu = b.gpu,
+               .size = b.size,
+               .id = b.obj->id,
+            };
          }
+         if (buffer)
+            *buffer = b.obj->mtl;
          pthread_mutex_unlock(&s->c->buf_lock);
          return KOSM_ERR_NONE;
       }
@@ -2532,27 +2914,20 @@ stream_at(struct kh_stream *s, struct kosm_ref ref)
    return KOSM_ERR_NONE;
 }
 
-static uint64_t *
-table_last(struct kh_stream *s, struct kh_obj *t)
+static struct kh_table_state *
+table_state(struct kh_stream *s, struct kh_obj *t)
 {
+   if (s->cur_table && s->cur_table->table == t)
+      return s->cur_table;
    for (uint32_t i = 0; i < s->tables_used; i++)
       if (s->tables[i].table == t)
-         return s->tables[i].last;
+         return &s->tables[i];
    if (s->tables_used == MAX_TABLES)
       return NULL;
    uint32_t i = s->tables_used++;
    s->tables[i].table = t;
    s->tables[i].set = 0;
-   return s->tables[i].last;
-}
-
-static uint32_t *
-table_set_mask(struct kh_stream *s, struct kh_obj *t)
-{
-   for (uint32_t i = 0; i < s->tables_used; i++)
-      if (s->tables[i].table == t)
-         return &s->tables[i].set;
-   return NULL;
+   return &s->tables[i];
 }
 
 static void
@@ -2572,6 +2947,7 @@ end_encoder(struct kh_stream *s)
    s->vis = NULL;
    s->vis_region = 0;
    s->render_pipeline_set = s->compute_pipeline_set = false;
+   s->raster_set = false;
 }
 
 static uint32_t
@@ -2726,7 +3102,19 @@ render_begin(struct kh_stream *s)
    if (b->width > max_dim(s->c) || b->height > max_dim(s->c) ||
        !samples_offered(s->c, b->samples))
       return KOSM_ERR_RANGE;
-   mtl_render_pass_descriptor *d = mtl_new_render_pass_descriptor();
+   mtl_render_pass_descriptor *d = NULL;
+   if (s->q) {
+      if (!s->q->rp_desc)
+         s->q->rp_desc = mtl_new_render_pass_descriptor();
+      d = s->q->rp_desc;
+   } else {
+      d = mtl_new_render_pass_descriptor();
+   }
+   if (!d)
+      return KOSM_ERR_NO_MEMORY;
+   uint32_t touched_color = 0;
+   bool touched_depth = false, touched_stencil = false;
+   bool touched_vis = false, touched_positions = false;
    const uint32_t *clear = s->rec + KOSM_WORDS(*b) + n * 4;
    uint32_t ai = 0, err = KOSM_ERR_NONE, samples = 0;
    for (uint32_t i = 0; i < KOSM_MAX_COLOR && !err; i++) {
@@ -2735,6 +3123,7 @@ render_begin(struct kh_stream *s)
       const struct kosm_attachment *a = &att[ai++];
       mtl_render_pass_attachment_descriptor *ad =
          mtl_render_pass_descriptor_get_color_attachment(d, i);
+      touched_color |= 1u << i;
       err = att_setup(s, ad, a, false, b, &samples);
       if (!err && (a->actions & KOSM_ATT_CLEAR)) {
          struct kh_obj *t = kh_obj_get(s->c, a->texture, KH_TEXTURE);
@@ -2760,6 +3149,7 @@ render_begin(struct kh_stream *s)
       const struct kosm_attachment *a = &att[ai++];
       mtl_render_pass_attachment_descriptor *ad =
          mtl_render_pass_descriptor_get_depth_attachment(d);
+      touched_depth = true;
       err = att_setup(s, ad, a, true, b, &samples);
       if (!err && (a->actions & KOSM_ATT_CLEAR)) {
          float fl;
@@ -2774,6 +3164,7 @@ render_begin(struct kh_stream *s)
       const struct kosm_attachment *a = &att[ai++];
       mtl_render_pass_attachment_descriptor *ad =
          mtl_render_pass_descriptor_get_stencil_attachment(d);
+      touched_stencil = true;
       err = att_setup(s, ad, a, true, b, &samples);
       if (!err && (a->actions & KOSM_ATT_CLEAR))
          mtl_render_pass_attachment_descriptor_set_clear_stencil(ad, *clear++ & 0xff);
@@ -2797,6 +3188,7 @@ render_begin(struct kh_stream *s)
       mtl_render_pass_descriptor_set_render_target_height(d, b->height);
       mtl_render_pass_descriptor_set_render_target_array_length(d, b->layers);
       if (vis_buf) {
+         touched_vis = true;
          mtl_render_pass_descriptor_set_visibility_buffer(d, vis_buf);
          kosm_host_visibility_accumulate(d);
       }
@@ -2808,8 +3200,10 @@ render_begin(struct kh_stream *s)
             if (!(pos[i].x >= 0.0f && pos[i].x < 1.0f && pos[i].y >= 0.0f &&
                   pos[i].y < 1.0f))
                err = KOSM_ERR_RANGE;
-         if (!err)
+         if (!err) {
+            touched_positions = true;
             mtl_render_pass_descriptor_set_sample_positions(d, pos, positions);
+         }
       }
    }
    if (!err) {
@@ -2824,7 +3218,11 @@ render_begin(struct kh_stream *s)
       s->rt_height = b->height;
       s->rt_samples = raster;
    }
-   mtl_release(d);
+   if (s->q)
+      kh_x_rp_desc_reset(d, touched_color, touched_depth, touched_stencil,
+                         touched_vis, touched_positions);
+   else
+      mtl_release(d);
    return err;
 }
 
@@ -2850,7 +3248,9 @@ draw_ready(struct kh_stream *s)
    if (s->enc_kind != 1 || !s->render_pipeline)
       return false;
    if (!s->render_pipeline_set) {
-      void *p = s->render_pipeline->pl ? kosm_host_pipeline_get_unless(s->render_pipeline->pl, &s->c->refused) : NULL;
+      void *p = (kh_obj_wait(s->c, s->render_pipeline) && s->render_pipeline->pl)
+                   ? kosm_host_pipeline_get_unless(s->render_pipeline->pl, &s->c->refused)
+                   : NULL;
       /* a pipeline of another raster sample count than the pass's
        * never reaches the GPU (Metal's validation layer refuses it; the GPU
        * without it may fault) */
@@ -2879,7 +3279,9 @@ compute_ready(struct kh_stream *s, uint64_t local, uint32_t *err_out)
       return false;
    }
    if (!s->compute_pipeline_set) {
-      void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused) : NULL;
+      void *p = (kh_obj_wait(s->c, s->compute_pipeline) && s->compute_pipeline->pl)
+                   ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused)
+                   : NULL;
       if (p)
          mtl_compute_set_pipeline_state(s->enc, p);
       s->compute_pipeline_set = true;
@@ -3113,9 +3515,10 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_ID;
       if (arg >= t->max_buffers)
          return KOSM_ERR_RANGE;
-      if (!table_last(s, t))
+      struct kh_table_state *ts = table_state(s, t);
+      if (!ts)
          return KOSM_ERR_LIMIT;
-      *table_set_mask(s, t) &= ~(1u << arg);
+      ts->set &= ~(1u << arg);
       kh_x_bind_as(t->mtl, o->mtl, arg);
       return KOSM_ERR_NONE;
    }
@@ -3127,13 +3530,13 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_ID;
       if (arg >= t->max_buffers)
          return KOSM_ERR_RANGE;
-      uint64_t *last = table_last(s, t);
-      if (!last)
+      struct kh_table_state *ts = table_state(s, t);
+      if (!ts)
          return KOSM_ERR_LIMIT;
       uint64_t addr = kosm_u64_get(a->address);
-      last[arg] = addr;
-      *table_set_mask(s, t) |= 1u << arg;
-      s->cur_table = t;
+      ts->last[arg] = addr;
+      ts->set |= 1u << arg;
+      s->cur_table = ts;
       /* GPU addresses are not checked (PROTOCOL.md section 9) */
       mtl_set_address(t->mtl, addr, arg);
       return KOSM_ERR_NONE;
@@ -3141,13 +3544,11 @@ stream_record(struct kh_stream *s, bool *end)
    case KOSM_OP_S_ADDR_DELTA: {
       WANT(1);
       uint32_t binding = arg >> 14, step = arg & KOSM_ADDR_DELTA_MAX_STEP;
-      struct kh_obj *t = s->cur_table;
-      if (!t || binding >= t->max_buffers ||
-          !(*table_set_mask(s, t) & (1u << binding)))
+      struct kh_table_state *ts = s->cur_table;
+      if (!ts || binding >= ts->table->max_buffers || !(ts->set & (1u << binding)))
          return KOSM_ERR_STREAM;
-      uint64_t *last = table_last(s, t);
-      last[binding] += 16ull * step;
-      mtl_set_address(t->mtl, last[binding], binding);
+      ts->last[binding] += 16ull * step;
+      mtl_set_address(ts->table->mtl, ts->last[binding], binding);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_RENDER_TABLE:
@@ -3178,6 +3579,7 @@ stream_record(struct kh_stream *s, bool *end)
       struct kh_obj *p = kh_obj_get(c, id, KH_RENDER_PIPELINE);
       if (!p)
          return KOSM_ERR_ID;
+      (void)kh_obj_wait(c, p);
       if (p != s->render_pipeline || !s->render_pipeline_set) {
          s->render_pipeline = p;
          s->render_pipeline_set = false;
@@ -3192,6 +3594,7 @@ stream_record(struct kh_stream *s, bool *end)
       struct kh_obj *p = kh_obj_get(c, id, KH_COMPUTE_PIPELINE);
       if (!p)
          return KOSM_ERR_ID;
+      (void)kh_obj_wait(c, p);
       s->compute_pipeline = p;
       s->compute_pipeline_set = false;
       return KOSM_ERR_NONE;
@@ -3212,9 +3615,22 @@ stream_record(struct kh_stream *s, bool *end)
       RENDER();
       if ((arg & 3) > 2 || (arg >> 4))
          return (arg >> 4) ? KOSM_ERR_OP : KOSM_ERR_RANGE;
-      mtl_set_cull_mode(s->enc, arg & 3);
-      mtl_set_front_face_winding(s->enc, (arg >> 2) & 1);
-      mtl_set_depth_clip_mode(s->enc, (arg >> 3) & 1);
+      if (!s->raster_set) {
+         mtl_set_cull_mode(s->enc, arg & 3);
+         mtl_set_front_face_winding(s->enc, (arg >> 2) & 1);
+         mtl_set_depth_clip_mode(s->enc, (arg >> 3) & 1);
+         s->raster_state = (uint8_t)arg;
+         s->raster_set = true;
+      } else if (arg != s->raster_state) {
+         uint8_t prev = s->raster_state;
+         if ((arg & 3) != (prev & 3))
+            mtl_set_cull_mode(s->enc, arg & 3);
+         if (((arg >> 2) & 1) != ((prev >> 2) & 1))
+            mtl_set_front_face_winding(s->enc, (arg >> 2) & 1);
+         if (((arg >> 3) & 1) != ((prev >> 3) & 1))
+            mtl_set_depth_clip_mode(s->enc, (arg >> 3) & 1);
+         s->raster_state = (uint8_t)arg;
+      }
       return KOSM_ERR_NONE;
    case KOSM_OP_S_STENCIL_REF:
       RENDER();
@@ -3552,7 +3968,9 @@ stream_record(struct kh_stream *s, bool *end)
       if (!s->compute_pipeline)
          return KOSM_ERR_STREAM;
       if (!s->compute_pipeline_set) {
-         void *p = s->compute_pipeline->pl ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused) : NULL;
+         void *p = (kh_obj_wait(s->c, s->compute_pipeline) && s->compute_pipeline->pl)
+                      ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused)
+                      : NULL;
          if (p)
             mtl_compute_set_pipeline_state(s->enc, p);
          s->compute_pipeline_set = true;
@@ -3918,25 +4336,20 @@ encode_stream(struct kh_stream *s, struct kosm_ref first)
    return KOSM_ERR_NONE;
 }
 
-struct kh_feedback {
-   struct kh_ctx *ctx;
-   uint32_t queue;
-   uint32_t flags;
-   uint64_t commit_no;
-   double prefix_start, prefix_end;
-};
-
 static void
 feedback(struct mtl_feedback_data *d)
 {
    struct kh_feedback *f = d->user_data;
+   struct kh_ctx *ctx = f->ctx;
+   const uint32_t queue = f->queue;
+   const uint32_t flags = f->flags;
+   const uint64_t commit_no = f->commit_no;
+   const double start = f->prefix_start ? f->prefix_start : d->gpu_start;
+   const double end = d->gpu_end ? d->gpu_end : f->prefix_end;
    /* The guest completion spans the whole commit. Only the suffix ran
     * during this Metal submission; prefixes recorded their own feedback. */
-   kh_commit_gpu_time(f->ctx, d->gpu_start, d->gpu_end);
-   kh_commit_done(f->ctx, f->queue, f->commit_no, f->flags, d->error,
-                  f->prefix_start ? f->prefix_start : d->gpu_start,
-                  d->gpu_end ? d->gpu_end : f->prefix_end);
-   free(f);
+   kh_commit_complete(ctx, queue, commit_no, flags, d->error, start, end,
+                      d->gpu_start, d->gpu_end);
 }
 
 /* Encoding ahead. A commit was encoded only when the commit eight before
@@ -4032,16 +4445,35 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
     * back pressure (the ring fills behind it) and keeps completions inside
     * KH_WINDOW; a frame's commits do not reach it. */
    const uint32_t ahead = kh_ahead();
-   uint64_t done;
-   while (w->commit_no - (done = atomic_load_explicit(
-                             (_Atomic uint64_t *)&q->done_upto,
-                             memory_order_acquire)) > ahead) {
-      if (atomic_load(&c->refused) || q->stop) {
-         kh_commit_skipped(q, w);
-         return;
+   uint64_t done = atomic_load_explicit((_Atomic uint64_t *)&q->done_upto,
+                                        memory_order_acquire);
+   if (w->commit_no - done > ahead) {
+      pthread_mutex_lock(&c->compl_lock);
+      q->done_waiting = true;
+      while (w->commit_no - (done = atomic_load_explicit(
+                                (_Atomic uint64_t *)&q->done_upto,
+                                memory_order_relaxed)) > ahead) {
+         if (atomic_load(&c->refused) || q->stop) {
+            q->done_waiting = false;
+            pthread_mutex_unlock(&c->compl_lock);
+            kh_commit_skipped(q, w);
+            return;
+         }
+         struct timespec ts;
+         clock_gettime(CLOCK_REALTIME, &ts);
+         ts.tv_nsec += 20000000; /* 20 ms: wake for close/stop if commits stall */
+         if (ts.tv_nsec >= 1000000000) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000;
+         }
+         pthread_cond_timedwait(&q->done_cond, &c->compl_lock, &ts);
       }
-      struct timespec ts = {0, 20000};
-      nanosleep(&ts, NULL);
+      q->done_waiting = false;
+      pthread_mutex_unlock(&c->compl_lock);
+   }
+   if (atomic_load(&c->refused) || atomic_load(&q->stop)) {
+      kh_commit_skipped(q, w);
+      return;
    }
    if (w->flags & KOSM_COMMIT_SPARSE_BUFFER) {
       /* Linux submits sparse updates and blits on the same Vulkan queue.
@@ -4050,9 +4482,15 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       for (uint32_t i = 0; i < w->bind.page_count; ++i)
          atomic_store_explicit(&w->sparse_buffer->sparse_pages[w->bind.first_page + i],
                                w->bind.heap_page != KOSM_SPARSE_UNMAP, memory_order_relaxed);
-      if (kh_no_gpu)
+      if (kh_no_gpu) {
+         if (q->show_event) {
+            kh_x_signal_event_cpu(q->show_event, w->commit_no);
+            q->show_signaled = w->commit_no;
+            if (w->commit_no > q->show_cpu_signaled)
+               q->show_cpu_signaled = w->commit_no;
+         }
          kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
-      else if (!kh_x_sparse_bind(q, w)) {
+      } else if (!kh_x_sparse_bind(q, w)) {
          kh_refuse_text(c, KOSM_ERR_NO_MEMORY, w->ring_end, KOSM_OP_COMMIT, "",
                         "sparse buffer mapping submission");
          kh_commit_skipped(q, w);
@@ -4103,13 +4541,24 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       kh_commit_skipped(q, w); /* any AS prefix has already completed */
       return;
    }
+   if (atomic_load_explicit(&c->refused, memory_order_acquire)) {
+      kh_x_pool_drain(&pool);
+      kh_commit_skipped(q, w);
+      return;
+   }
    if (kh_no_gpu) {
       /* the fuzz harness: encoded, never run (fuzz/kosm_host_fuzz.c) */
+      if (q->show_event) {
+         kh_x_signal_event_cpu(q->show_event, w->commit_no);
+         q->show_signaled = w->commit_no;
+         if (w->commit_no > q->show_cpu_signaled)
+            q->show_cpu_signaled = w->commit_no;
+      }
       kh_x_pool_drain(&pool);
       kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
       return;
    }
-   struct kh_feedback *f = malloc(sizeof(*f));
+   struct kh_feedback *f = &q->fb[w->commit_no % KH_WINDOW];
    f->ctx = c;
    f->queue = q->index;
    f->flags = w->flags;
@@ -4119,6 +4568,10 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    mtl_commit_options *opt = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(opt, feedback, f);
    mtl_command_queue_commit(q->mtl_queue, batch.cmds, batch.count, opt);
+   if (q->show_event) {
+      mtl_signal_event(q->mtl_queue, q->show_event, w->commit_no);
+      q->show_signaled = w->commit_no;
+   }
    mtl_release(opt);
    kh_x_pool_drain(&pool);
 }
@@ -4146,6 +4599,12 @@ kh_ctx_release_all(struct kh_ctx *c)
       kh_obj_release(g->obj);
       kh_region_release(c, g->region);
       free(g);
+   }
+   for (uint32_t i = 0; i < c->queues; i++) {
+      if (c->q[i].rp_desc) {
+         mtl_release(c->q[i].rp_desc);
+         c->q[i].rp_desc = NULL;
+      }
    }
    free(c->bufs);
    c->bufs = NULL;

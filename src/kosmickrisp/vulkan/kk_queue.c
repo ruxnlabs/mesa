@@ -15,8 +15,11 @@
 #include "kk_sync.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
-#if KK_REMOTE && !defined(_WIN32)
+#if KK_REMOTE
+#include "kosmickrisp/bridge/remote/kosm_queue.h"
+#ifndef _WIN32
 #include "kosmickrisp/bridge/remote/kosm_sparse.h"
+#endif
 #endif
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 #if KK_PVG
@@ -426,6 +429,13 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (vk_queue_is_lost(&queue->vk))
       return VK_ERROR_DEVICE_LOST;
 
+   VkResult result = VK_SUCCESS;
+   bool had_timeline_wait = false;
+   bool emitted_commit = false;
+#if KK_REMOTE
+   kosm_queue_submit_begin(queue->mtl_handle);
+#endif
+
    for (struct vk_sync_wait *wait = submit->waits,
                             *end = submit->waits + submit->wait_count;
         wait != end; ++wait) {
@@ -438,17 +448,31 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          struct kk_sync_file *file =
             container_of(wait->sync, struct kk_sync_file, base);
          if (file->fd >= 0 && submit->command_buffer_count &&
-             mtl_device_add_fence_in(dev->mtl_handle, file->fd))
+#if KK_REMOTE
+             kosm_queue_add_fence_in(queue->mtl_handle, file->fd)
+#else
+             mtl_device_add_fence_in(dev->mtl_handle, file->fd)
+#endif
+         )
             continue;
-         VkResult result = vk_sync_wait(&dev->vk, wait->sync, 0, 0,
-                                        OS_TIMEOUT_INFINITE);
-         if (result != VK_SUCCESS)
-            return vk_queue_set_lost(&queue->vk, "a sync_file wait failed");
+         result = vk_sync_wait(&dev->vk, wait->sync, 0, 0,
+                               OS_TIMEOUT_INFINITE);
+         if (result != VK_SUCCESS) {
+            result = vk_queue_set_lost(&queue->vk, "a sync_file wait failed");
+            goto out;
+         }
          continue;
       }
 #endif
       struct kk_sync_timeline *sync =
          container_of(wait->sync, struct kk_sync_timeline, base);
+#if KK_REMOTE
+      if (!kosm_queue_wait_covered(queue->mtl_handle, sync->mtl_handle,
+                                   wait->wait_value))
+         had_timeline_wait = true;
+#else
+      had_timeline_wait = true;
+#endif
       mtl_wait_for_event(queue->mtl_handle, sync->mtl_handle, wait->wait_value);
    }
 
@@ -459,8 +483,10 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
 #if KK_REMOTE && !defined(_WIN32)
 #if !KK_SPARSE_R64
-   if (submit->image_bind_count || submit->image_opaque_bind_count)
-      return vk_queue_set_lost(vk_queue, "unsupported sparse image bind");
+   if (submit->image_bind_count || submit->image_opaque_bind_count) {
+      result = vk_queue_set_lost(vk_queue, "unsupported sparse image bind");
+      goto out;
+   }
 #endif
 
    /* The runtime already split VkBindSparseInfo batches and translated their
@@ -468,26 +494,33 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    for (uint32_t i = 0; i < submit->buffer_bind_count; i++) {
       const VkSparseBufferMemoryBindInfo *info = &submit->buffer_binds[i];
       VK_FROM_HANDLE(kk_buffer, buf, info->buffer);
-      if (!(buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
-         return vk_queue_set_lost(vk_queue, "non-sparse buffer");
-      VkResult result = bind_sparse_pages(queue, buf->metal.handle, buf->vk.size,
-                                          info->bindCount, info->pBinds);
+      if (!(buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)) {
+         result = vk_queue_set_lost(vk_queue, "non-sparse buffer");
+         goto out;
+      }
+      result = bind_sparse_pages(queue, buf->metal.handle, buf->vk.size,
+                                 info->bindCount, info->pBinds);
       if (result != VK_SUCCESS)
-         return result;
+         goto out;
+      if (info->bindCount)
+         emitted_commit = true;
    }
 #if KK_SPARSE_R64
    for (uint32_t i = 0; i < submit->image_bind_count; i++) {
-      VkResult result = bind_sparse_tiles(queue, &submit->image_binds[i]);
+      result = bind_sparse_tiles(queue, &submit->image_binds[i]);
       if (result != VK_SUCCESS)
-         return result;
+         goto out;
+      emitted_commit = true;
    }
    for (uint32_t i = 0; i < submit->image_opaque_bind_count; i++) {
       const VkSparseImageOpaqueMemoryBindInfo *info = &submit->image_opaque_binds[i];
       VK_FROM_HANDLE(kk_image, image, info->image);
-      VkResult result = bind_sparse_pages(queue, image->sparse_buffer, image->sparse_size,
-                                          info->bindCount, info->pBinds);
+      result = bind_sparse_pages(queue, image->sparse_buffer, image->sparse_size,
+                                 info->bindCount, info->pBinds);
       if (result != VK_SUCCESS)
-         return result;
+         goto out;
+      if (info->bindCount)
+         emitted_commit = true;
    }
 #endif
 #endif
@@ -513,6 +546,7 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
             kk_queue_commit_batch(queue, batch, batch_count, commit_callback,
                                   dev);
             batch_count = 0u;
+            emitted_commit = true;
          }
 
          if (cmd_buffer->drawable) {
@@ -528,14 +562,16 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 #if KK_PVG
             uint64_t rerecording = pvg_wait_start();
 #endif
-            VkResult result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
+            result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
 #if KK_PVG
             pvg_wait_end(PVG_WAIT_vk_rerecord, rerecording);
 #endif
             if (result != VK_SUCCESS)
-               return result;
+               goto out;
+            emitted_commit = true;
          } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
             kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
+            emitted_commit = true;
          }
 
          cmd_buffer->submitted = true;
@@ -559,14 +595,17 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
             kk_queue_commit_batch(queue, batch, batch_count, commit_callback,
                                   dev);
             batch_count = 0u;
+            emitted_commit = true;
          }
       }
 
       cmd_buffer->submitted = true;
    }
 
-   if (batch_count > 0u)
+   if (batch_count > 0u) {
       kk_queue_commit_batch(queue, batch, batch_count, commit_callback, dev);
+      emitted_commit = true;
+   }
 
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    if (queue->profile.id) {
@@ -583,7 +622,32 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       if (signal->sync->type == &kk_sync_file_type) {
          struct kk_sync_file *file =
             container_of(signal->sync, struct kk_sync_file, base);
+#if KK_REMOTE
+         /* Wait-only submission with an exportable sync_file fence: emit an
+          * ordered empty-stream commit so last_commit_no covers the preceding
+          * QUEUE_WAIT instead of returning an earlier commit or signalled. */
+         if (had_timeline_wait && !emitted_commit) {
+            mtl_command_buffer *empty = mtl_new_command_buffer(dev->mtl_handle);
+            if (!empty) {
+               result = vk_queue_set_lost(&queue->vk,
+                                          "failed to allocate fence commit");
+               goto out;
+            }
+            mtl_begin_command_buffer(empty, NULL);
+            mtl_end_command_buffer(empty);
+            mtl_command_queue_commit(queue->mtl_handle, &empty, 1, NULL);
+            mtl_release(empty);
+            emitted_commit = true;
+         }
+         int fd = kosm_queue_get_last_fence(queue->mtl_handle);
+         if (fd < -1) {
+            result = vk_queue_set_lost(&queue->vk,
+                                       "failed to export sync_file fence");
+            goto out;
+         }
+#else
          int fd = mtl_device_get_last_fence(dev->mtl_handle);
+#endif
          if (file->fd >= 0)
             close(file->fd);
          file->fd = fd;
@@ -597,7 +661,11 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                        signal->signal_value);
    }
 
-   return VK_SUCCESS;
+out:
+#if KK_REMOTE
+   kosm_queue_submit_end(queue->mtl_handle);
+#endif
+   return result;
 }
 
 VkResult
@@ -653,8 +721,18 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
    cnd_init(&queue->cond);
 
    queue->mtl_handle = mtl_new_command_queue(dev->mtl_handle);
+   if (!queue->mtl_handle) {
+      cnd_destroy(&queue->cond);
+      mtx_destroy(&queue->mutex);
+      util_dynarray_fini(&queue->free_cmd_buffers);
+      kk_DestroyCommandPool(kk_device_to_handle(dev), pool_handle, NULL);
+      vk_queue_finish(&queue->vk);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+#if !KK_REMOTE
    mtl_command_queue_add_residency_set(queue->mtl_handle,
                                        dev->residency_set.handle);
+#endif
 
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    memset(&queue->profile, 0, sizeof(queue->profile));
@@ -677,8 +755,10 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
    /* There may be in-flight command buffers, wait for them to finish. */
    kk_queue_wait_for_commits(queue);
 
+#if !KK_REMOTE
    mtl_command_queue_remove_residency_set(queue->mtl_handle,
                                           dev->residency_set.handle);
+#endif
    mtl_release(queue->mtl_handle);
 
    kk_DestroyCommandPool(kk_device_to_handle(dev),

@@ -33,6 +33,19 @@ static void
 ctx_detach(struct kosm_host *h, struct kh_ctx *c)
 {
    atomic_store(&c->refused, true);
+   pthread_mutex_lock(&c->compl_lock);
+   for (uint32_t i = 0; i < c->queues; i++)
+      if (c->q[i].done_waiting)
+         pthread_cond_signal(&c->q[i].done_cond);
+   pthread_mutex_unlock(&c->compl_lock);
+   kh_ctx_compile_wake(c);
+   for (uint32_t i = 0; i < c->queues; i++) {
+      struct kh_queue *q = &c->q[i];
+      pthread_mutex_lock(&q->lock);
+      if (q->thread_started)
+         pthread_cond_signal(&q->cond);
+      pthread_mutex_unlock(&q->lock);
+   }
    pthread_mutex_lock(&h->ctx_lock);
    h->ctx[c->index] = NULL;
    pthread_mutex_unlock(&h->ctx_lock);
@@ -54,6 +67,13 @@ ctx_detach(struct kosm_host *h, struct kh_ctx *c)
 static bool
 ctx_close_due(struct kh_ctx *c, uint64_t now)
 {
+   /* Detach sets refused, so the mapper skips queued jobs. The last job's
+    * release covers every earlier one, even across a reopen of this index.
+    * A GPU timeout must never release guest pages under a running map. */
+   if (c->maps_tail && !atomic_load_explicit(&c->maps_tail->done, memory_order_acquire))
+      return false;
+   if (atomic_load_explicit(&c->pending_compiles, memory_order_acquire))
+      return false;
    const uint64_t left = ctx_outstanding(c);
    if (!left)
       return true;
@@ -80,6 +100,8 @@ static void
 ctx_finish(struct kosm_host *h, struct kh_ctx *c)
 {
    void *pool = kh_x_pool_push();
+   if (c->maps)
+      kh_maps_finish(c, false);
    for (uint32_t i = 0; i < c->queues; i++) {
       struct kh_queue *q = &c->q[i];
       pthread_mutex_lock(&q->lock);
@@ -94,6 +116,8 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
       while (q->head) {
          struct kh_work *w = q->head;
          q->head = w->next;
+         if (w->op == KOSM_OP_QUEUE_WAIT_CTX && w->wait_event)
+            mtl_release(w->wait_event);
          free(w);
       }
       for (uint32_t a = 0; a < KH_ALLOCATORS; a++)
@@ -106,6 +130,17 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
          mtl_command_queue_remove_residency_set(q->mtl_queue, c->residency);
          mtl_release(q->mtl_queue);
       }
+      if (q->show_event) {
+         uint64_t target = q->handed;
+         uint64_t wait_max = atomic_load_explicit(&q->show_wait_max,
+                                                  memory_order_acquire);
+         if (wait_max > target)
+            target = wait_max;
+         if (target > 0)
+            kh_x_signal_event_cpu(q->show_event, target);
+         mtl_release(q->show_event);
+         q->show_event = NULL;
+      }
    }
    /* Even on timeout a callback that published a completion can still be
     * using the host outside compl_lock. Later callbacks only touch c. */
@@ -115,8 +150,14 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
       struct timespec ts = {0, 10000};
       nanosleep(&ts, NULL);
    }
+   while (atomic_load_explicit(&c->pending_compiles, memory_order_acquire)) {
+      struct timespec ts = {0, 10000};
+      nanosleep(&ts, NULL);
+   }
    kh_ctx_release_all(c);
    mtl_release(c->residency);
+   pthread_cond_destroy(&c->compile_cond);
+   pthread_mutex_destroy(&c->compile_lock);
    pthread_mutex_destroy(&c->buf_lock);
    free(c->regions);
    c->regions = NULL;
@@ -258,11 +299,12 @@ ctx_let_go(struct kosm_host *h, struct kh_ctx *c)
 
 /* Ring thread: a context the kernel ring took away (close or reopen) while
  * that very context is being decoded (a nested drain for a region not yet
- * known) is handed on once ctx_decode is out of it; any other at once. */
+ * known, or a nested producer drain) is handed on once its ctx_decode is out;
+ * any other at once. */
 static void
 ctx_hand_on(struct kosm_host *h, struct kh_ctx *c)
 {
-   if (c == h->decoding) {
+   if (c->decoding) {
       c->close_next = h->deferred;
       h->deferred = c;
       kh_log(h, KOSM_HOST_LOG_INFO,
@@ -271,6 +313,22 @@ ctx_hand_on(struct kosm_host *h, struct kh_ctx *c)
       return;
    }
    ctx_let_go(h, c);
+}
+
+static void
+drain_deferred(struct kosm_host *h)
+{
+   struct kh_ctx **p = &h->deferred;
+   while (*p) {
+      struct kh_ctx *d = *p;
+      if (d->decoding) {
+         p = &d->close_next;
+         continue;
+      }
+      *p = d->close_next;
+      d->close_next = NULL;
+      ctx_let_go(h, d);
+   }
 }
 
 /* Ring thread. A reopen can replace a live context or one already closing.

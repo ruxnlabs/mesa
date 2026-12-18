@@ -79,7 +79,10 @@ ctx_open_at(uint32_t index, uint64_t gpa, uint32_t serial, uint32_t bytes)
       fail("a test context was refused");
    struct kosm_k_region_new r;
    region_rec(&r, index, 1, gpa + (1u << 20), bytes);
+   struct kosm_region_slot *slot =
+      (struct kosm_region_slot *)(c->block + c->regions_offset) + 1;
    kput_raw(&r, sizeof(r));
+   WAIT("test region mapped", ld32(&slot->serial) == r.serial);
    if (!kh_region_get(c, 1))
       fail("a test context's region was refused");
    return c;

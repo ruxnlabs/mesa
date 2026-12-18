@@ -32,15 +32,20 @@
 
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
 #include "util/u_debug.h"
-DEBUG_GET_ONCE_BOOL_OPTION(kosm_small_draws, "KK_KOSM_SMALL_DRAWS", false)
-DEBUG_GET_ONCE_BOOL_OPTION(kosm_multi_draws, "KK_KOSM_MULTI_DRAWS", false)
-DEBUG_GET_ONCE_NUM_OPTION(kosm_draw_limit, "KK_KOSM_SMALL_DRAW_LIMIT", 16)
+/* Auto supplies defaults only. Explicit disables and limits still apply. */
+DEBUG_GET_ONCE_BOOL_OPTION(kosm_auto_draws, "KK_KOSM_AUTO_DRAWS", false)
+DEBUG_GET_ONCE_BOOL_OPTION(kosm_small_draws, "KK_KOSM_SMALL_DRAWS",
+                           debug_get_option_kosm_auto_draws())
+DEBUG_GET_ONCE_BOOL_OPTION(kosm_multi_draws, "KK_KOSM_MULTI_DRAWS",
+                           debug_get_option_kosm_auto_draws())
+DEBUG_GET_ONCE_NUM_OPTION(kosm_draw_limit, "KK_KOSM_SMALL_DRAW_LIMIT",
+                          debug_get_option_kosm_auto_draws() ? 256 : 16)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_pass_profile, "KK_KOSM_PASS_PROFILE", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_passes, "KK_KOSM_MERGE_PASSES", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_stats, "KK_KOSM_MERGE_STATS", false)
 /* kk_queue_submit_now resubmits the remote stream directly. Secondary
  * buffers still need their queue for vkCmdExecuteCommands. */
-DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", true)
+DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", false)
 #else
 static bool
 debug_get_option_kosm_primary_replay(void)
@@ -255,6 +260,10 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
+   /* Discard pending timestamp resolves before closing an unsubmitted/reset
+    * recording: the referenced VkQueryPool may already have been destroyed. */
+   util_dynarray_clear(&cmd->ts_resolves);
+
    /* Ensure closed command buffer so we can start it again */
    end_recording(cmd);
    kk_cmd_release_resources(dev, cmd);
@@ -330,12 +339,14 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
        debug_get_option_kosm_small_draws()) {
       cmd->small_draw_limit = CLAMP(debug_get_option_kosm_draw_limit(), 16, 256);
       cmd->multi_draws = debug_get_option_kosm_multi_draws();
+      cmd->auto_draws = debug_get_option_kosm_auto_draws();
       memset(cmd->small_capacity, 0, sizeof(cmd->small_capacity));
    }
 #endif
    cmd->enqueue_for_replay =
-      !(pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
-      debug_get_option_kosm_primary_replay();
+      cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+      (!(pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
+       debug_get_option_kosm_primary_replay());
    cmd->one_time_submit =
       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
    cmd->simultaneous_use =

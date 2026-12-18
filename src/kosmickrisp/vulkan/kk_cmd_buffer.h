@@ -402,6 +402,7 @@ struct kk_cmd_buffer {
    } merge;
    struct kk_pass_profile *profile;
    bool multi_draws;
+   bool auto_draws;
    uint16_t small_draw_limit;
    uint16_t small_capacity[4];
    uint64_t small_indices[4]; /* per recording, owned by the uploader */

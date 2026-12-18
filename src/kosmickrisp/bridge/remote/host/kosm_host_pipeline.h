@@ -65,6 +65,13 @@ kosm_host_library_get(struct kosm_host_pipelines *p,
                      const struct kosm_create_library *rec,
                      const void *bytes);
 
+/* Cache-only lookup for a library (never compiles). Returns a retained
+ * mtl_library on hit, or NULL on miss. */
+mtl_library *
+kosm_host_library_lookup(struct kosm_host_pipelines *p,
+                         const struct kosm_create_library *rec,
+                         const void *bytes);
+
 /* Pipelines. vertex/fragment/function are function descriptors from
  * mtl_new_library_function_descriptor() (NULL: none); the module retains what
  * it needs. Never NULL (a refused build is a handle whose get() is NULL). The

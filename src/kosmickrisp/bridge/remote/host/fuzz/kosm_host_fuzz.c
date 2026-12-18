@@ -4,8 +4,10 @@
  *
  * usage: kosm_host_fuzz run [--gpu] FILE.kdmp...      play dumps, one after another
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
+ *        kosm_host_fuzz irq-armed                     control-plane IRQ coalescing and Dekker race
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
+ *        kosm_host_fuzz pipe-async                    async library/function/pipeline pool stress
  *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice|overlap|callbacks]
  *        kosm_host_fuzz close [nested|reopen|busy|lives|switches]  closes in a nested drain, a reopen,
  *                                                     a close with commits running, short lives
@@ -54,6 +56,7 @@
 #include <mach-o/dyld.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -403,7 +406,9 @@ kput(const struct ev *e)
       return;
    if (op >= KOSM_OP_K_CTX_OPEN && op <= KOSM_OP_K_REGION_FREE && arg == SENT)
       return;
-   if (op == KOSM_OP_K_SHOW && e->bytes == sizeof(struct kosm_k_show)) {
+   if (op == KOSM_OP_K_SHOW &&
+       (e->bytes == sizeof(struct kosm_k_show) ||
+        e->bytes == sizeof(struct kosm_k_show_wait))) {
       struct kosm_k_show *s = (void *)rec;
       s->seq.lo = (uint32_t)++show_seq;
       s->seq.hi = (uint32_t)(show_seq >> 32);
@@ -1571,6 +1576,791 @@ test_ray_query(void)
 
 #include "kosm_host_close_tests.h"
 
+/* map-life free|close|stop, one per process. Observe the usual mapping
+ * callback without delaying it. At piece 2 the first remap has finished,
+ * at the last piece the final remap and Metal buffer creation still follow. */
+static struct {
+   _Atomic uint64_t second;
+   uint32_t pieces, count, closed;
+   uint64_t last, tail, freed;
+   bool stop;
+} life;
+
+static void *
+life_map(void *user, uint32_t ctx, uint32_t region, uint32_t kind, uint64_t where,
+         uint64_t size)
+{
+   void *p = map_cb(user, ctx, region, kind, where, size);
+   if (region == 2 && size == KOSM_HOST_PAGE) {
+      if (++life.pieces == 2)
+         atomic_store(&life.second, now_ns());
+      if (life.pieces == life.count) {
+         life.tail = ld(&kb->kring_tail);
+         life.stop = atomic_load(&H->stop);
+         life.freed = ld(&kb->ctx[ctx].free_done);
+         life.closed = ld32(&kb->ctx[ctx].closed);
+         life.last = now_ns();
+      }
+   }
+   return p;
+}
+
+static int
+test_map_life(const char *action, struct kh_ctx *c, struct kosm_k_region_new r,
+              struct kosm_region_slot *slot)
+{
+   const bool stop = !strcmp(action, "stop"), close = !strcmp(action, "close");
+   if (!H->mapper || (!stop && !close && strcmp(action, "free")))
+      fail("GUESTHOUSE_KOSM_MAP_ASYNC=1 required for map-life free|close|stop");
+   const uint32_t index = c->index, serial = c->open_serial;
+   struct kosm_device_page *dp = H->dp;
+   struct kosm_kernel_ctx *k = &kb->ctx[index];
+   life.count = r.mapping_id;
+   H->cfg.map = life_map; /* setup drained, before publishing the only large region */
+   r.flags = 0;
+   kput_raw(&r, sizeof(r));
+   WAIT("first page remapped", atomic_load(&life.second));
+   const uint64_t begin = atomic_load(&life.second), request = now_ns();
+   if (stop) {
+      kosm_host_stop(H);
+   } else {
+      struct kosm_k_region_free f =
+         {KOSM_HDR(KOSM_OP_K_REGION_FREE, 4, index), 2, r.serial, 1};
+      kput_raw(&f, sizeof(f));
+      if (close) {
+         ctx_close_at(index, serial);
+      } else {
+         /* A later free of an idle, already mapped region must wait too. */
+         f.region = f.serial = 1;
+         f.free_seq = 2;
+         kput_raw(&f, sizeof(f));
+         WAIT("both frees", ld(&k->free_done) == 2);
+         if (ld32(&slot->serial) != r.serial || slot->status != KOSM_ERR_REGION ||
+             slot->gpu_base || kh_region_get(c, 2) || kh_region_get(c, 1) || ctx_dead(c))
+            fail("freed mapping published or context lost");
+      }
+   }
+   const uint64_t end = now_ns(), target = khead, freed = ld(&k->free_done);
+   const uint32_t closed = ld32(&k->closed);
+   if (!stop) {
+      if (!close)
+         ctx_close_at(index, serial);
+      if (!sentinel_ok() || atomic_load(&H->st.refused))
+         fail("context refused or sentinel failed");
+      kosm_host_stop(H);
+   }
+   /* Mapper joined. Only the harness's pages and observations remain. */
+   printf("%s from piece 2: request_ns=%llu last_piece_ns=%llu end_ns=%llu "
+          "pieces=%u tail=%llu/%llu stop=%u free_done=%llu->%llu closed=%u->%u\n",
+          action, request - begin, life.last - begin, end - begin, life.pieces,
+          life.tail, target, life.stop, life.freed, freed, life.closed, closed);
+   if (life.pieces != life.count || life.tail != target || life.stop != stop ||
+       life.last < request || life.last > end)
+      fail("no overlap witnessed");
+   if (life.freed || life.closed || freed != (stop ? 0 : close ? 1 : 2) ||
+       closed != (close ? serial : 0) || dp->helper_state != KOSM_HELPER_GONE ||
+       atomic_load(&kept_lines))
+      fail("early or missing acknowledgement, or incomplete shutdown");
+   return 0;
+}
+
+/* map-show: time a display acknowledgement queued directly behind a 64 MiB
+ * mapping, then wait for both. The display callback acknowledges immediately.
+ * The first pair warms up the device. Run with GUESTHOUSE_KOSM_MAP_ASYNC=0
+ * and =1 in separate processes with the same build. */
+static int
+test_map(const char *action)
+{
+   const uint32_t index = 50, bytes = 64u << 20;
+   const uint64_t table = 1100ull << 20, pool = 1536ull << 20;
+   const uint32_t count = bytes / KOSM_HOST_PAGE;
+   if (action)
+      log_level = KOSM_HOST_LOG_INFO;
+   start_helper(true);
+   const char *opt = getenv("GUESTHOUSE_KOSM_MAP_ASYNC");
+   if ((H->mapper != NULL) != (opt && !strcmp(opt, "1")))
+      fail("unexpected mapping mode");
+   struct kh_ctx *c = ctx_open_at(index, 1ull << 30, 710, 64u << 10);
+   struct kosm_region_slot *slot =
+      (struct kosm_region_slot *)(c->block + c->regions_offset) + 2;
+   struct kosm_region_piece *pieces = (void *)(ram + table);
+   for (uint32_t i = 0; i < count; i++) {
+      uint64_t gpa = pool + (count - 1 - i) * 2ull * KOSM_HOST_PAGE;
+      pieces[i] = (struct kosm_region_piece){{(uint32_t)gpa, 0}, 1, 0};
+      memset(ram + gpa, 0x5a, KOSM_HOST_PAGE);
+   }
+   if (!action)
+      puts("mode,trial,show_ns,both_ns");
+   for (uint32_t n = 0; n <= 8; n++) {
+      struct kosm_k_region_new r;
+      region_rec(&r, index, 2, table, bytes);
+      r.kind = KOSM_REGION_PAGES;
+      r.mapping_id = count;
+      r.serial = 100 + n;
+      if (action)
+         return test_map_life(action, c, r, slot);
+      struct kosm_k_show sh = {KOSM_HDR(KOSM_OP_K_SHOW, 8, 0), 7, 64, 64, 256, 80,
+                               {(uint32_t)++show_seq, 0}};
+      const uint64_t begin = now_ns();
+      kpub(&r, sizeof(r));
+      kpub(&sh, sizeof(sh));
+      kosm_host_kick(H);
+      WAIT("display acknowledgement", ld(&kb->shown_seq) == show_seq);
+      const uint64_t shown = now_ns();
+      WAIT("mapping answer", ld32(&slot->serial) == r.serial);
+      const uint64_t both = now_ns();
+      if (slot->status != KOSM_ERR_NONE || ld(&kb->show_refused) || !sentinel_ok())
+         fail("map-show did not complete successfully");
+      printf("%s,%u,%llu,%llu\n", H->mapper ? "async" : "inline", n,
+             (unsigned long long)(shown - begin), (unsigned long long)(both - begin));
+      struct kosm_k_region_free f =
+         {KOSM_HDR(KOSM_OP_K_REGION_FREE, 4, index), 2, r.serial, n + 1};
+      kput_raw(&f, sizeof(f));
+      WAIT("map-show free", ld(&kb->ctx[index].free_done) == n + 1);
+   }
+   ctx_close_at(index, 710);
+   kosm_host_stop(H);
+   return 0;
+}
+
+static void
+write_fill_stream(uint32_t ctx_idx, uint8_t byte_val)
+{
+   struct {
+      struct kosm_s_begin begin;
+      uint32_t compute;
+      struct kosm_s_fill_buffer fill;
+      uint32_t end_encoder, end;
+   } stream = {
+      .begin.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin), 0),
+      .compute = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0),
+      .fill = {
+         .hdr = KOSM_HDR(KOSM_OP_S_FILL_BUFFER, KOSM_WORDS(struct kosm_s_fill_buffer), byte_val),
+         .dst = {1, 4096}, .length = 4096,
+      },
+      .end_encoder = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .end = KOSM_HDR(KOSM_OP_S_END, 1, 0),
+   };
+   region_write(ctx_idx, 1, 0, &stream, sizeof(stream));
+}
+
+static void
+send_commit(uint32_t ctx_idx, uint32_t queue, uint64_t commit_no, bool kick)
+{
+   uint32_t rec[6] = {
+      KOSM_HDR(KOSM_OP_COMMIT, 6, queue), 0,
+      (uint32_t)commit_no, (uint32_t)(commit_no >> 32), 1, 0,
+   };
+   if (kick)
+      rput(ctx_idx, rec, sizeof(rec));
+   else
+      rpub(ctx_idx, rec, sizeof(rec));
+}
+
+static void
+send_wait_ctx(uint32_t ctx_idx, uint32_t queue, uint32_t prod_ctx,
+              uint32_t prod_queue, uint32_t prod_serial, uint64_t commit_no,
+              uint32_t pad, bool kick)
+{
+   struct kosm_queue_wait_ctx w = {
+      .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT_CTX, KOSM_WORDS(w), queue),
+      .producer_ctx = prod_ctx,
+      .producer_queue = prod_queue,
+      .producer_open_serial = prod_serial,
+      .producer_commit_no = kosm_u64_make(commit_no),
+      .pad = pad,
+   };
+   if (kick)
+      rput(ctx_idx, &w, sizeof(w));
+   else
+      rpub(ctx_idx, &w, sizeof(w));
+}
+
+static int
+test_queue_wait_ctx(void)
+{
+   start_helper(true);
+   if (!(H->dp->caps.features & KOSM_FEATURE_QUEUE_WAIT_CTX))
+      fail("KOSM_FEATURE_QUEUE_WAIT_CTX not advertised");
+
+   const uint32_t P = 10, C = 11, P2 = 12, BAD = 13;
+   const uint32_t PS = 100, CS = 200, P2S = 300, BADS = 400;
+   struct kh_ctx *cp = ctx_open_at(P, 64ull << 20, PS, 64u << 10);
+   struct kh_ctx *cc = ctx_open_at(C, 128ull << 20, CS, 64u << 10);
+   if (!cp->q[0].show_event || !cc->q[0].show_event)
+      fail("show_event not initialized on started queue");
+   write_fill_stream(P, 0xaa);
+   write_fill_stream(C, 0xbb);
+
+   /* 1. Real cross-context GPU wait: hold P q0 behind shared event 1, then
+    *    make C q0 wait on P q0 commit 1 and prove C blocks until P signals. */
+   struct kosm_create_sync cs = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(cs), KOSM_SYNC_SHARED_EVENT),
+      .id = 1, .slot = 0, .pad = 0, .initial = kosm_u64_make(0),
+   };
+   struct kosm_queue_event qw = {
+      .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT, KOSM_WORDS(qw), 0),
+      .event = 1, .value = kosm_u64_make(1),
+   };
+   rput(P, &cs, sizeof(cs));
+   rput(P, &qw, sizeof(qw));
+   send_commit(P, 0, 1, true);
+   ctx_read(P);
+   WAIT("P handed commit 1", cp->q[0].handed == 1);
+   if (ld(&cp->hdr->completed[0]) != 0)
+      fail("P commit 1 completed before event set");
+
+   send_wait_ctx(C, 0, P, 0, PS, 1, 0, true);
+   send_commit(C, 0, 1, true);
+   ctx_read(C);
+   WAIT("C handed commit 1", cc->q[0].handed == 1);
+   usleep(20000);
+   if (ld(&cc->hdr->completed[0]) != 0)
+      fail("C commit 1 ran ahead of blocked P commit 1");
+
+   struct kosm_event_set es = {
+      .hdr = KOSM_HDR(KOSM_OP_EVENT_SET, KOSM_WORDS(es), 0),
+      .event = 1, .value = kosm_u64_make(1),
+   };
+   rput(P, &es, sizeof(es));
+   WAIT("P commit 1 done", ld(&cp->hdr->completed[0]) >= 1);
+   WAIT("C commit 1 done", ld(&cc->hdr->completed[0]) >= 1);
+   if (ctx_dead(cp) || ctx_dead(cc))
+      fail("P or C died on valid cross-ctx wait");
+
+   /* 2. Producer commit published in ring right before consumer wait (bounded
+    *    producer drain path without waiting for P first). */
+   send_commit(P, 0, 2, false);
+   send_wait_ctx(C, 0, P, 0, PS, 2, 0, false);
+   send_commit(C, 0, 2, false);
+   kosm_host_kick(H);
+   WAIT("P commit 2 done", ld(&cp->hdr->completed[0]) >= 2);
+   WAIT("C commit 2 done", ld(&cc->hdr->completed[0]) >= 2);
+
+   /* 3. Already-completed commit: clean no-op. */
+   send_wait_ctx(C, 0, P, 0, PS, 1, 0, true);
+   send_commit(C, 0, 3, true);
+   WAIT("C commit 3 done (already completed)", ld(&cc->hdr->completed[0]) >= 3);
+
+   /* 4. Unarrived commit: logged & skipped safely (never stalls/refuses). */
+   send_wait_ctx(C, 0, P, 0, PS, 999, 0, true);
+   send_commit(C, 0, 4, true);
+   WAIT("C commit 4 done (unarrived skipped)", ld(&cc->hdr->completed[0]) >= 4);
+
+   /* 5. Wrong open_serial: clean no-op. */
+   send_wait_ctx(C, 0, P, 0, PS + 77, 999, 0, true);
+   send_commit(C, 0, 5, true);
+   WAIT("C commit 5 done (wrong serial)", ld(&cc->hdr->completed[0]) >= 5);
+
+   /* 6. Self-same queue skip (even for future commit_no). */
+   send_wait_ctx(C, 0, C, 0, CS, 999, 0, true);
+   send_commit(C, 0, 6, true);
+   WAIT("C commit 6 done (self-queue skip)", ld(&cc->hdr->completed[0]) >= 6);
+
+   /* 7. Same context, different queue (C q1 waiting on C q0). */
+   cs.id = 2;
+   cs.slot = 1;
+   qw.event = 2;
+   rput(C, &cs, sizeof(cs));
+   rput(C, &qw, sizeof(qw));
+   send_commit(C, 0, 7, true);
+   ctx_read(C);
+   send_wait_ctx(C, 1, C, 0, CS, 7, 0, true);
+   send_commit(C, 1, 1, true);
+   ctx_read(C);
+   usleep(20000);
+   if (ld(&cc->hdr->completed[1]) != 0)
+      fail("C q1 ran ahead of blocked C q0");
+   es.event = 2;
+   rput(C, &es, sizeof(es));
+   WAIT("C q0 commit 7 done", ld(&cc->hdr->completed[0]) >= 7);
+   WAIT("C q1 commit 1 done", ld(&cc->hdr->completed[1]) >= 1);
+
+   /* 8. Refused producer unblocked via CPU signal without closing producer. */
+   struct kh_ctx *cp2 = ctx_open_at(P2, 192ull << 20, P2S, 64u << 10);
+   write_fill_stream(P2, 0xcc);
+   cs.id = 1;
+   cs.slot = 0;
+   qw.event = 1;
+   rput(P2, &cs, sizeof(cs));
+   rput(P2, &qw, sizeof(qw));
+   send_commit(P2, 0, 1, true);
+   ctx_consumed(P2); /* wait until P2 encode thread has submitted commit 1 */
+
+   send_wait_ctx(C, 0, P2, 0, P2S, 1, 0, true);
+   send_commit(C, 0, 8, true);
+   ctx_read(C);
+   usleep(20000);
+   if (ld(&cc->hdr->completed[0]) >= 8)
+      fail("C commit 8 ran ahead of blocked P2 commit 1");
+
+   /* Refuse P2 with an invalid op; P2's encode thread must CPU-signal show_event. */
+   uint32_t bad_op = KOSM_HDR(0xfe, 1, 0);
+   rput(P2, &bad_op, sizeof(bad_op));
+   WAIT("P2 refused", ld32(&cp2->hdr->state) == KOSM_STATE_REFUSED);
+   WAIT("C commit 8 unblocked on P2 refusal", ld(&cc->hdr->completed[0]) >= 8);
+
+   /* Wait on already-refused producer: clean no-op. */
+   send_wait_ctx(C, 0, P2, 0, P2S, 1, 0, true);
+   send_commit(C, 0, 9, true);
+   WAIT("C commit 9 done (refused producer)", ld(&cc->hdr->completed[0]) >= 9);
+
+   /* 9. Closed producer: clean no-op. */
+   ctx_close_at(P, PS);
+   send_wait_ctx(C, 0, P, 0, PS, 1, 0, true);
+   send_commit(C, 0, 10, true);
+   WAIT("C commit 10 done (closed producer)", ld(&cc->hdr->completed[0]) >= 10);
+   if (ctx_dead(cc))
+      fail("consumer C unexpectedly refused");
+
+   /* 10. Nonzero pad refuses consumer context (zero rule). */
+   struct kh_ctx *cbad = ctx_open_at(BAD, 256ull << 20, BADS, 64u << 10);
+   send_wait_ctx(BAD, 0, C, 0, CS, 10, 1, true);
+   WAIT("BAD refused on pad != 0", ld32(&cbad->hdr->state) == KOSM_STATE_REFUSED);
+   if (cbad->hdr->error != KOSM_ERR_OP)
+      fail("expected KOSM_ERR_OP for nonzero pad");
+
+   /* Unblock P2's Metal queue event before close so close finishes fast. */
+   struct kh_obj *ev = kh_obj_get(cp2, 1, KH_SHARED_EVENT);
+   if (ev && ev->mtl)
+      kh_x_signal_event_cpu(ev->mtl, 1);
+   ctx_close_at(P2, P2S);
+   ctx_close_at(C, CS);
+   ctx_close_at(BAD, BADS);
+   if (!sentinel_ok())
+      fail("sentinel lost after queue-wait-ctx test");
+   kosm_host_stop(H);
+   puts("PASS queue-wait-ctx: cross-ctx GPU wait, drain, completed, unarrived, serial, self-queue, refusal unblock, closed, pad");
+   return 0;
+}
+
+static void
+pipe_submit_msl(uint32_t ctx_idx, uint32_t region_off, uint32_t lib_id,
+                uint32_t fn_id, const char *fn_name, const char *msl)
+{
+   uint32_t len = (uint32_t)strlen(msl);
+   region_write(ctx_idx, 1, region_off, msl, len);
+   struct kosm_create_library lib = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_LIBRARY, KOSM_WORDS(struct kosm_create_library),
+                      KOSM_LIBRARY_MSL),
+      .id = lib_id,
+      .blob = {1, region_off},
+      .size = len,
+   };
+   rput(ctx_idx, &lib, sizeof(lib));
+
+   uint32_t name_bytes = (uint32_t)strlen(fn_name) + 1;
+   uint32_t name_words = (name_bytes + 3) / 4;
+   uint32_t fn_buf[64] = {0};
+   struct kosm_create_function *fn = (void *)fn_buf;
+   fn->hdr = KOSM_HDR(KOSM_OP_CREATE_FUNCTION,
+                      KOSM_WORDS(struct kosm_create_function) + name_words, 0);
+   fn->id = fn_id;
+   fn->library = lib_id;
+   fn->name_bytes = name_bytes;
+   memcpy(fn + 1, fn_name, name_bytes);
+   rput(ctx_idx, fn_buf, (KOSM_WORDS(struct kosm_create_function) + name_words) * 4);
+}
+
+static void
+pipe_submit_compute(uint32_t ctx_idx, uint32_t pl_id, uint32_t fn_id)
+{
+   struct kosm_create_compute_pipeline cp = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_COMPUTE_PIPELINE,
+                      KOSM_WORDS(struct kosm_create_compute_pipeline), 0),
+      .id = pl_id,
+      .function = fn_id,
+      .max_threads = 64,
+   };
+   rput(ctx_idx, &cp, sizeof(cp));
+}
+
+static void
+pipe_submit_render(uint32_t ctx_idx, uint32_t pl_id, uint32_t vs_id, uint32_t fs_id)
+{
+   struct kosm_create_render_pipeline rp = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_RENDER_PIPELINE,
+                      KOSM_WORDS(struct kosm_create_render_pipeline), 0),
+      .id = pl_id,
+      .vertex = vs_id,
+      .fragment = fs_id,
+      .topology_class = MTL_PRIMITIVE_TOPOLOGY_CLASS_TRIANGLE,
+      .raster_samples = 1,
+      .rasterization = 1,
+      .max_amplification = 1,
+      .color_format = {KH_SHOW_BGRA8},
+   };
+   rput(ctx_idx, &rp, sizeof(rp));
+}
+
+static int
+test_pipe_async(void)
+{
+   setenv("GUESTHOUSE_KOSM_PIPE_ASYNC", "1", 1);
+   start_helper(true);
+   if (!H->pipe_async)
+      fail("pipe-async worker pool did not start");
+
+   /* Verify kosm_host_set_clock updates the device page seqlock live. */
+   const uint32_t seq0 = ld32(&H->dp->clock_seq);
+   kosm_host_set_clock(H, 0x123456789abcLL);
+   const uint32_t seq1 = ld32(&H->dp->clock_seq);
+   if (seq1 <= seq0 || (seq1 & 1u) || H->dp->counter_offset != 0x123456789abcLL)
+      fail("kosm_host_set_clock did not update clock seqlock");
+
+   /* 1. Async CREATE_LIBRARY -> CREATE_FUNCTION -> CREATE_PIPELINE -> S_PIPELINE
+    *    with concurrent K_SHOW not stalled behind library compilation. */
+   const uint32_t X = 40;
+   struct kh_ctx *cx = ctx_open_at(X, 512ull << 20, 401, 64u << 10);
+
+   /* Private 16x16 BGRA8 render target on X (id=10). */
+   struct kosm_create_texture rt = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_TEXTURE, KOSM_WORDS(struct kosm_create_texture), 0),
+      .id = 10, .serial = 1, .type = MTL_TEXTURE_TYPE_2D, .pixel_format = KH_SHOW_BGRA8,
+      .width = 16, .height = 16, .depth = 1, .layers = 1, .levels = 1, .samples = 1,
+      .usage = 0x04 /* RenderTarget */, .memory = {KOSM_REGION_PRIVATE, 0},
+   };
+   rput(X, &rt, sizeof(rt));
+   ctx_read(X);
+   if (ctx_dead(cx))
+      fail("render target creation refused");
+
+   const char *vs_src =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "vertex float4 vs_main(uint vid [[vertex_id]]) { /* tag 1 */ return float4(0,0,0,1); }\n";
+   const char *fs_src =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "fragment float4 fs_main() { /* tag 2 */ return float4(1,0,0,1); }\n";
+   const char *cs_src =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "kernel void cs_main(uint tid [[thread_position_in_grid]]) { /* tag 3 */ (void)tid; }\n";
+
+   kh_pipe_async_test_hold_ms = 120;
+   pipe_submit_msl(X, 8192, 1, 2, "vs_main", vs_src);
+   pipe_submit_msl(X, 12288, 3, 4, "fs_main", fs_src);
+   pipe_submit_render(X, 5, 2, 4);
+   pipe_submit_msl(X, 16384, 6, 7, "cs_main", cs_src);
+   pipe_submit_compute(X, 8, 7);
+
+   /* K_SHOW queued right behind the 3 slow library compiles must not stall. */
+   struct kosm_k_show sh = {KOSM_HDR(KOSM_OP_K_SHOW, 8, 0), 7, 64, 64, 256, 80,
+                            {(uint32_t)++show_seq, 0}};
+   const uint64_t show_t0 = now_ns();
+   kpub(&sh, sizeof(sh));
+   kosm_host_kick(H);
+   WAIT("K_SHOW during async compile", ld(&kb->shown_seq) == show_seq);
+   const double show_ms = (now_ns() - show_t0) / 1e6;
+   if (show_ms > 80.0)
+      fail("K_SHOW stalled behind async library compilation");
+   if (!sentinel_ok())
+      fail("sentinel stalled during async compilation");
+
+   /* Commit using both async pipelines: encode thread waits cleanly until ready. */
+   struct {
+      struct kosm_s_begin begin;
+      uint32_t c_begin;
+      uint32_t c_pipe;
+      struct kosm_s_dispatch disp;
+      uint32_t c_end;
+      struct kosm_s_render_begin r_begin;
+      struct kosm_attachment att;
+      uint32_t r_pipe;
+      struct kosm_s_draw_short draw;
+      uint32_t r_end;
+      uint32_t end;
+   } stream = {
+      .begin.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin), 0),
+      .c_begin = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0),
+      .c_pipe = KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 1, 8),
+      .disp = {
+         .hdr = KOSM_HDR(KOSM_OP_S_DISPATCH, KOSM_WORDS(struct kosm_s_dispatch), 0),
+         .grid = {1, 1, 1}, .local = {1, 1, 1},
+      },
+      .c_end = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .r_begin = {
+         .hdr = KOSM_HDR(KOSM_OP_S_RENDER_BEGIN,
+                         KOSM_WORDS(struct kosm_s_render_begin) + KOSM_WORDS(struct kosm_attachment),
+                         1u /* color 0 */),
+         .width = 16, .height = 16, .layers = 1, .samples = 1,
+      },
+      .att = {
+         .texture = 10,
+         .actions = (0u << KOSM_ATT_LOAD_SHIFT) | (1u << KOSM_ATT_STORE_SHIFT),
+      },
+      .r_pipe = KOSM_HDR(KOSM_OP_S_RENDER_PIPELINE, 1, 5),
+      .draw = {
+         .hdr = KOSM_HDR(KOSM_OP_S_DRAW_SHORT, KOSM_WORDS(struct kosm_s_draw_short),
+                         MTL_PRIMITIVE_TYPE_TRIANGLE),
+         .vertex_start = 0, .vertex_count = 3,
+      },
+      .r_end = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .end = KOSM_HDR(KOSM_OP_S_END, 1, 0),
+   };
+   region_write(X, 1, 0, &stream, sizeof(stream));
+   uint32_t cm[6] = {KOSM_OP_COMMIT | 6u << 8, 0, 1, 0, 1, 0};
+   rput(X, cm, sizeof(cm));
+   WAIT("async pipeline commit", ctx_dead(cx) || ld(&cx->hdr->completed[0]) >= 1);
+   ctx_consumed(X);
+   if (ctx_dead(cx) || atomic_load(&H->st.refusals) != 0)
+      fail("async pipeline commit refused or skipped draws");
+
+   /* 2. Early DESTROY while library/function/pipeline are still pending. */
+   const char *cs_early =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "kernel void cs_main(uint tid [[thread_position_in_grid]]) { /* early destroy 4 */ (void)tid; }\n";
+   kh_pipe_async_test_hold_ms = 80;
+   pipe_submit_msl(X, 20480, 20, 21, "cs_main", cs_early);
+   pipe_submit_compute(X, 22, 21);
+   uint32_t drop[4] = {KOSM_HDR(KOSM_OP_DESTROY, 4, 3), 20, 21, 22};
+   rput(X, drop, sizeof(drop));
+   ctx_read(X);
+   ctx_consumed(X);
+   if (ctx_dead(cx) || !sentinel_ok())
+      fail("early destroy of pending pipeline objects failed");
+   ctx_close_at(X, 401);
+
+   /* 3. Async refusal on missing function name while library is pending. */
+   const uint32_t Y = 41;
+   struct kh_ctx *cy = ctx_open_at(Y, 640ull << 20, 411, 64u << 10);
+   const char *cs_bad =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "kernel void cs_main(uint tid [[thread_position_in_grid]]) { /* bad fn 5 */ (void)tid; }\n";
+   kh_pipe_async_test_hold_ms = 30;
+   pipe_submit_msl(Y, 8192, 1, 2, "missing_entrypoint", cs_bad);
+   pipe_submit_compute(Y, 3, 2);
+   ctx_consumed(Y);
+   if (!ctx_dead(cy) || cy->hdr->error != KOSM_ERR_ID ||
+       cy->hdr->error_op != KOSM_OP_CREATE_FUNCTION)
+      fail("async bad function name did not refuse context cleanly");
+   ctx_close_at(Y, 411);
+
+   /* 4. ctx_close while compiles and an encode-thread wait are pending. */
+   const uint32_t Z = 42;
+   ctx_open_at(Z, 768ull << 20, 421, 64u << 10);
+   kh_pipe_async_test_hold_ms = 150;
+   for (uint32_t i = 0; i < 4; i++) {
+      char src[256];
+      snprintf(src, sizeof(src),
+               "#include <metal_stdlib>\nusing namespace metal;\n"
+               "kernel void cs_main(uint tid [[thread_position_in_grid]]) { /* close %u */ (void)tid; }\n",
+               i);
+      pipe_submit_msl(Z, 8192 + i * 1024, 10 + i * 3, 11 + i * 3, "cs_main", src);
+      pipe_submit_compute(Z, 12 + i * 3, 11 + i * 3);
+   }
+   struct {
+      struct kosm_s_begin begin;
+      uint32_t c_begin, c_pipe;
+      struct kosm_s_dispatch disp;
+      uint32_t c_end, end;
+   } cstream = {
+      .begin.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin), 0),
+      .c_begin = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0),
+      .c_pipe = KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 1, 12),
+      .disp = {
+         .hdr = KOSM_HDR(KOSM_OP_S_DISPATCH, KOSM_WORDS(struct kosm_s_dispatch), 0),
+         .grid = {1, 1, 1}, .local = {1, 1, 1},
+      },
+      .c_end = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .end = KOSM_HDR(KOSM_OP_S_END, 1, 0),
+   };
+   region_write(Z, 1, 0, &cstream, sizeof(cstream));
+   uint32_t zcm[6] = {KOSM_OP_COMMIT | 6u << 8, 0, 1, 0, 1, 0};
+   rput(Z, zcm, sizeof(zcm));
+   ctx_read(Z);
+   ctx_close_at(Z, 421);
+   if (!sentinel_ok())
+      fail("sentinel failed after ctx_close with pending compiles");
+
+   /* 5. kosm_host_stop while compiles and an encode-thread wait are pending. */
+   const uint32_t W = 43;
+   ctx_open_at(W, 896ull << 20, 431, 64u << 10);
+   kh_pipe_async_test_hold_ms = 200;
+   for (uint32_t i = 0; i < 4; i++) {
+      char src[256];
+      snprintf(src, sizeof(src),
+               "#include <metal_stdlib>\nusing namespace metal;\n"
+               "kernel void cs_main(uint tid [[thread_position_in_grid]]) { /* stop %u */ (void)tid; }\n",
+               i);
+      pipe_submit_msl(W, 8192 + i * 1024, 10 + i * 3, 11 + i * 3, "cs_main", src);
+      pipe_submit_compute(W, 12 + i * 3, 11 + i * 3);
+   }
+   region_write(W, 1, 0, &cstream, sizeof(cstream));
+   rput(W, zcm, sizeof(zcm));
+   ctx_read(W);
+   kosm_host_stop(H);
+   kh_pipe_async_test_hold_ms = 0;
+
+   printf("PASS pipe-async: K_SHOW %.2f ms during 120 ms compiles, end-to-end render+compute, "
+          "early destroy, async refusal, close-while-pending, stop-while-pending, set_clock\n",
+          show_ms);
+   return 0;
+}
+
+static struct {
+   pthread_mutex_t lock;
+   pthread_cond_t cond;
+   bool pending;
+   _Atomic uint64_t next_seq;
+   uint64_t target;
+   bool missed;
+   uint64_t isr_runs;
+} irq_stress;
+
+static void
+irq_stress_hook(void)
+{
+   pthread_mutex_lock(&irq_stress.lock);
+   irq_stress.pending = true;
+   pthread_cond_signal(&irq_stress.cond);
+   pthread_mutex_unlock(&irq_stress.lock);
+}
+
+static void *
+irq_stress_producer(void *arg)
+{
+   uint32_t count = *(uint32_t *)arg;
+   for (uint32_t i = 0; i < count; i++) {
+      uint64_t seq = atomic_fetch_add_explicit(&irq_stress.next_seq, 1,
+                                               memory_order_relaxed) + 1;
+      kosm_host_shown(H, seq, 1);
+      if ((i & 63u) == 0)
+         sched_yield();
+   }
+   return NULL;
+}
+
+static void *
+irq_stress_guest(void *arg)
+{
+   (void)arg;
+   uint64_t seen = 0;
+   while (seen < irq_stress.target) {
+      pthread_mutex_lock(&irq_stress.lock);
+      while (!irq_stress.pending) {
+         struct timespec ts;
+         clock_gettime(CLOCK_REALTIME, &ts);
+         ts.tv_sec += 2;
+         if (pthread_cond_timedwait(&irq_stress.cond, &irq_stress.lock, &ts) ==
+             ETIMEDOUT) {
+            irq_stress.missed = true;
+            pthread_mutex_unlock(&irq_stress.lock);
+            return NULL;
+         }
+      }
+      irq_stress.pending = false;
+      pthread_mutex_unlock(&irq_stress.lock);
+
+      /* Mirror pvg_kosm_irq(): arm + full barrier BEFORE reading host state. */
+      atomic_store_explicit((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_ARMED,
+                            memory_order_relaxed);
+      atomic_thread_fence(memory_order_seq_cst);
+      seen = atomic_load_explicit((_Atomic uint64_t *)&kb->shown_seq,
+                                  memory_order_acquire);
+      irq_stress.isr_runs++;
+   }
+   return NULL;
+}
+
+static int
+test_irq_armed(void)
+{
+   start_helper(true);
+   if (!(H->dp->caps.features & KOSM_FEATURE_IRQ_ARMED))
+      fail("KOSM_FEATURE_IRQ_ARMED not advertised");
+
+   /* 1. Legacy mode (irq_state == 0): every event fires raise_irq unconditionally. */
+   atomic_store_explicit((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_LEGACY,
+                         memory_order_seq_cst);
+   uint64_t cb0 = atomic_load(&irq_cb_count);
+   uint64_t st0 = atomic_load(&H->st.irqs);
+   uint64_t coal0 = atomic_load(&H->st.irqs_coalesced);
+   uint64_t seq = atomic_load_explicit((_Atomic uint64_t *)&kb->shown_seq,
+                                       memory_order_acquire);
+   for (int i = 0; i < 10; i++)
+      kosm_host_shown(H, ++seq, 1);
+   if (atomic_load(&irq_cb_count) - cb0 != 10 ||
+       atomic_load(&H->st.irqs) - st0 != 10 ||
+       atomic_load(&H->st.irqs_coalesced) != coal0 ||
+       atomic_load_explicit((_Atomic uint32_t *)&kb->irq_state,
+                            memory_order_acquire) != KOSM_IRQ_LEGACY)
+      fail("legacy irq_state=0 did not fire unconditionally");
+
+   /* 2. Armed mode (1 -> 2): fires once, coalesces subsequent events until re-armed. */
+   atomic_store_explicit((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_ARMED,
+                         memory_order_relaxed);
+   atomic_thread_fence(memory_order_seq_cst);
+   cb0 = atomic_load(&irq_cb_count);
+   st0 = atomic_load(&H->st.irqs);
+   coal0 = atomic_load(&H->st.irqs_coalesced);
+   atomic_store_explicit((_Atomic uint32_t *)&kb->ctx_wait[SENT],
+                         KOSM_WAIT_QUEUE, memory_order_release);
+   for (int i = 0; i < 15; i++)
+      kosm_host_shown(H, ++seq, 1);
+   for (int i = 0; i < 5; i++)
+      kh_maybe_irq(H->ctx[SENT], KOSM_WAIT_QUEUE);
+   atomic_store_explicit((_Atomic uint32_t *)&kb->ctx_wait[SENT], 0,
+                         memory_order_release);
+   if (atomic_load(&irq_cb_count) - cb0 != 1 ||
+       atomic_load(&H->st.irqs) - st0 != 1 ||
+       atomic_load(&H->st.irqs_coalesced) - coal0 != 19 ||
+       atomic_load_explicit((_Atomic uint32_t *)&kb->irq_state,
+                            memory_order_acquire) != KOSM_IRQ_FIRED)
+      fail("armed irq_state 1->2 coalescing mismatch");
+
+   /* Re-arming allows the next IRQ to fire once again. */
+   atomic_store_explicit((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_ARMED,
+                         memory_order_relaxed);
+   atomic_thread_fence(memory_order_seq_cst);
+   kosm_host_shown(H, ++seq, 1);
+   if (atomic_load(&irq_cb_count) - cb0 != 2 ||
+       atomic_load_explicit((_Atomic uint32_t *)&kb->irq_state,
+                            memory_order_acquire) != KOSM_IRQ_FIRED)
+      fail("re-armed irq_state did not fire");
+
+   /* 3. Dekker race stress test: 2 concurrent host producers vs guest ISR loop. */
+   memset(&irq_stress, 0, sizeof(irq_stress));
+   pthread_mutex_init(&irq_stress.lock, NULL);
+   pthread_cond_init(&irq_stress.cond, NULL);
+   uint32_t per_producer = 10000;
+   atomic_store(&irq_stress.next_seq, seq);
+   irq_stress.target = seq + 2ull * per_producer;
+   irq_hook = irq_stress_hook;
+   atomic_store_explicit((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_ARMED,
+                         memory_order_relaxed);
+   atomic_thread_fence(memory_order_seq_cst);
+   coal0 = atomic_load(&H->st.irqs_coalesced);
+   st0 = atomic_load(&H->st.irqs);
+
+   pthread_t guest = 0, p1 = 0, p2 = 0;
+   if (pthread_create(&guest, NULL, irq_stress_guest, NULL) ||
+       pthread_create(&p1, NULL, irq_stress_producer, &per_producer) ||
+       pthread_create(&p2, NULL, irq_stress_producer, &per_producer))
+      fail("pthread_create failed in irq-armed stress test");
+   pthread_join(p1, NULL);
+   pthread_join(p2, NULL);
+   pthread_join(guest, NULL);
+   irq_hook = NULL;
+   pthread_cond_destroy(&irq_stress.cond);
+   pthread_mutex_destroy(&irq_stress.lock);
+
+   uint64_t fired = atomic_load(&H->st.irqs) - st0;
+   uint64_t coalesced = atomic_load(&H->st.irqs_coalesced) - coal0;
+   if (irq_stress.missed)
+      fail("Dekker race stress test missed a wakeup");
+   if (fired + coalesced != 2ull * per_producer || coalesced == 0)
+      fail("Dekker race stress test counts inconsistent");
+   /* Restore legacy before sentinel/stop so normal teardown runs cleanly. */
+   atomic_store_explicit((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_LEGACY,
+                         memory_order_seq_cst);
+   if (!sentinel_ok())
+      fail("sentinel failed after irq-armed test");
+   kosm_host_stop(H);
+   printf("PASS irq-armed: events=%u fired=%llu coalesced=%llu isr_runs=%llu\n",
+          2u * per_producer, (unsigned long long)fired,
+          (unsigned long long)coalesced, (unsigned long long)irq_stress.isr_runs);
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1582,12 +2372,22 @@ main(int argc, char **argv)
    const char *lv = getenv("KOSM_FUZZ_LOG");
    if (lv)
       log_level = atoi(lv);
+   if (!strcmp(argv[1], "map-show"))
+      return test_map(NULL);
+   if (!strcmp(argv[1], "map-life") && argc == 3)
+      return test_map(argv[2]);
    if (!strcmp(argv[1], "gpu-busy"))
       return test_gpu_busy();
+   if (!strcmp(argv[1], "irq-armed"))
+      return test_irq_armed();
    if (!strcmp(argv[1], "ray-query"))
       return test_ray_query();
+   if (!strcmp(argv[1], "queue-wait-ctx"))
+      return test_queue_wait_ctx();
    if (!strcmp(argv[1], "pipeline-quit"))
       return test_pipeline_quit();
+   if (!strcmp(argv[1], "pipe-async"))
+      return test_pipe_async();
    if (!strcmp(argv[1], "closex"))
       return test_closex(argc - 2, argv + 2);
    if (!strcmp(argv[1], "close"))

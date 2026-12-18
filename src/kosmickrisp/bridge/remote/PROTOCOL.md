@@ -18,6 +18,85 @@ protocol's working name.
 
 ## Version history
 
+### Control-plane IRQ coalescing (`KOSM_FEATURE_IRQ_ARMED`)
+
+The optional `KOSM_FEATURE_IRQ_ARMED` (bit 22) enables self-negotiating
+coalescing of MSI vector 2 interrupts through `kosm_kernel_block.irq_state`
+(line 0, offset 16, carved from `pad0`, preserving all existing offsets and
+`sizeof(struct kosm_kernel_block)`).
+
+`irq_state` uses three states:
+
+- `KOSM_IRQ_LEGACY` (`0`): default on zero-initialized kernel blocks and older
+  guests; the helper always raises vector 2 unconditionally.
+- `KOSM_IRQ_ARMED` (`1`): the guest is ready to receive vector 2; the helper
+  atomically compares-and-exchanges `1 -> 2` and raises vector 2 once.
+- `KOSM_IRQ_FIRED` (`2`): vector 2 is already in flight or being serviced; the
+  helper suppresses further vector 2 raises until the guest re-arms.
+
+A guest that observes `KOSM_FEATURE_IRQ_ARMED` sets `irq_state = KOSM_IRQ_ARMED`
+with release semantics and a full memory barrier after setup (and after restart
+after clearing `gone`) and at the start of its vector 2 interrupt handler,
+before reading `shown_seq`, `modes_seq`, surface `free_done`, reap counters,
+`ctx_wait[]`, `completed[]`, `events_seq`, `values_seq`, `consumed`,
+`compl_head`, or `state`. The helper issues a sequentially consistent fence
+after publishing state and before loading or CASing `irq_state`, guaranteeing
+zero lost wakeups by Dekker's protocol.
+
+### Direct cross-context GPU-wait (`KOSM_FEATURE_QUEUE_WAIT_CTX`)
+
+The optional `KOSM_FEATURE_QUEUE_WAIT_CTX` (bit 21) adds context-ring record
+`KOSM_OP_QUEUE_WAIT_CTX` (0x1b, 7 words, `struct kosm_queue_wait_ctx`, 28 bytes,
+4-byte aligned, `arg` = consumer queue index). It orders a consumer queue's
+subsequent Metal commits directly after a producer context/queue's
+`producer_commit_no` on the host GPU using the producer queue's per-commit
+monotonic `MTLSharedEvent`, eliminating the `BYPASS_GATE` event slot,
+`dma_fence` callback, guest completion IRQ, and gate doorbell round trip.
+
+Fields: `hdr` (`op = 0x1b`, `words = 7`, `arg = consumer_queue`), `producer_ctx`
+(`0..KOSM_MAX_CONTEXTS-1`), `producer_queue` (`0..KOSM_MAX_QUEUES-1`),
+`producer_open_serial` (`K_CTX_OPEN.open_serial`), `producer_commit_no`
+(`kosm_u64`), and `pad` (must be zero per the zero rule). Invalid
+`consumer_queue`, nonzero `pad`, or out-of-range `producer_ctx`/`producer_queue`
+refuse the consumer context (`KOSM_ERR_OP`/`KOSM_ERR_RANGE`).
+
+If `producer_commit_no` is zero, or the producer context is absent, reopened
+(`open_serial` mismatch), refused, has fewer queues than `producer_queue + 1`,
+is already completed through `producer_commit_no`, or names the same
+`(context, queue)` as the consumer (Metal queues are already FIFO in commit
+order), the record is a clean no-op and never refuses the consumer context. If
+`producer_commit_no` has not yet been handed on the producer queue, the ring
+thread drains the producer's ring in a bounded loop first; if the commit has
+still not arrived, the helper logs a rate-limited warning and skips the wait so
+a consumer can never stall on an unarrived commit. Refused or closing producer
+contexts advance their per-queue `MTLSharedEvent` from the CPU so pending
+cross-context waits never deadlock.
+
+### Display GPU-fence pipelining (`KOSM_FEATURE_SHOW_WAIT`)
+
+The optional `KOSM_FEATURE_SHOW_WAIT` (bit 20) allows `K_SHOW` to carry a
+producer queue commit dependency so the host display exporter orders its GPU
+read after the guest's render commit on Metal without stalling the guest CPU on
+a `BYPASS_FENCE` completion IRQ before sending `K_SHOW`.
+
+Ordinary `K_SHOW` records (`arg` bit 1 clear, 8 words, `struct kosm_k_show`)
+are unchanged, including `KOSM_SHOW_PQ` (`arg` bit 0). When `KOSM_SHOW_WAIT_COMMIT`
+(`arg` bit 1) is set, the record is 14 words (`struct kosm_k_show_wait`, 56 bytes),
+extending `struct kosm_k_show` with `wait_ctx`, `wait_queue`, `wait_commit_no`,
+`wait_open_serial` and `pad` (must be zero per the zero rule). It may be combined
+with `KOSM_SHOW_PQ` and is sent only to a helper advertising `KOSM_FEATURE_SHOW_WAIT`.
+
+The helper keeps a per-queue `MTLSharedEvent` signaled to each commit's
+`commit_no` on that queue's `MTL4CommandQueue`. On `K_SHOW` with
+`KOSM_SHOW_WAIT_COMMIT`, if `wait_commit_no` is nonzero and `wait_ctx` names a
+live, unrefused context matching `wait_open_serial` whose `wait_queue` has not
+yet completed `wait_commit_no`, the helper passes the retained shared event and
+`wait_commit_no` to the display exporter, which encodes
+`encodeWaitForEvent:value:` before reading the surface. If the context is gone,
+reopened, refused, or already completed through `wait_commit_no`, the surface is
+shown without a GPU wait. Skipped commits, refused contexts, and context closes
+advance the shared event monotonically so pending display waits never stall.
+
 ### Output merger logic operations
 
 The optional `KOSM_FEATURE_LOGIC_OP` (bit 23) enables D3D bitwise output merging on
@@ -746,12 +825,12 @@ value slot is written only after its object exists).
   type has no region; the guest gives it bytes the helper owns, in one of three ways
   (`KOSM_PRIVATE_BUFFERS` in the guest's environment):
   - `pages`, the default with a 1.6 helper. The memory is a heap of kind `KOSM_HEAP_RANGE`, made at
-    the first buffer bound to it that needs an address; each bound buffer is a `CREATE_BUFFER` over
-    the 16 KiB pages its bytes cover, and lies in it at its offset within its first page. The bytes
-    are the memory's own at the buffer's offset: buffers bound over the same bytes share them
-    however they overlap and whichever came first, and bytes stay when a buffer goes, as Vulkan
-    promises. The Mac holds only the pages a buffer lay over (Counter-Strike 2: about 5,500 such
-    buffers over 12 memories of 2.1 GB, Metal's allocated size at its peak 4.0 GiB against 5.5).
+    the first buffer bound to it that needs an address. Buffers wholly inside a 2 MiB aligned slab
+    share one on-demand `CREATE_BUFFER` for that slab (clamped at the range end; disabled with
+    `KOSM_RANGE_SLABS=0`); buffers crossing a slab boundary or larger than 2 MiB get a `CREATE_BUFFER`
+    over the exact 16 KiB pages they cover. Because both cover pages of the same `KOSM_HEAP_RANGE`,
+    buffers bound over the same bytes share them however they overlap and whichever came first, and
+    bytes stay when a buffer goes, as Vulkan promises, while untouched slabs cost nothing.
   - `heap`, the default before 1.6. One private buffer as large as the whole memory, made at the
     first buffer bound to it, each bound buffer at its offset in it. The same promises, but Metal
     backs a private buffer (and a private placement heap, and a buffer over untouched pages) whole
@@ -766,9 +845,16 @@ value slot is written only after its object exists).
 
   In each way the buffer's GPU address and its place in copies and linear textures
   (`KOSM_REF_BUFFER_BIT`) are those of the helper buffer it lies in.
-- **Arenas.** The guest driver asks the kernel for regions in arena sizes (64 MiB suggested, larger
-  ones on demand), keeps one spare, and places `mtl_new_heap` inside them (its own sub-allocator, as
-  `bridge/pvg`'s slabs). Only a heap bigger than an arena gets a region of its own.
+- **Arenas.** The guest suballocates heaps up to 32 MiB from 64 MiB regions. Larger heaps get
+  their own region. By default the driver tries to reserve the next arena when every arena
+  is over 75% full. An empty arena is returned unless it is the last one. On Linux,
+  `KOSM_COMPACT_ARENAS=1` at device creation selects 32 MiB regions when fewer than two arenas
+  are live. If the first heap on the device is at most 64 KiB after page alignment, the first
+  region grows by its size so that a full 32 MiB still fits after the device table. Compact
+  clients grow on demand at all sizes, so a new arena can incur a W1 wait. The 32 MiB heap
+  limit stays the same.
+  On 32-bit Windows the guest uses 4 MiB arenas without advance allocation and gives heaps of
+  2 MiB or more their own region.
 - **Textures.** Linear textures (tiling linear, texel buffers, staging) are made over the region's
   `MTLBuffer` at the offset with the row stride (`newTextureWithDescriptor:offset:bytesPerRow:`), same
   bytes. Optimal textures live in memory the helper owns alone (`KOSM_REGION_PRIVATE`): the guest
