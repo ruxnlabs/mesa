@@ -321,6 +321,20 @@ mtl_new_command_buffer(mtl_device *device)
    return cb;
 }
 
+static inline void
+rec_retain_ts_heap(struct kosm_cmdbuf *cb, struct kosm_counter_heap *ch)
+{
+   if (!cb->rec || cb->last_ts_heap == ch)
+      return;
+   cb->last_ts_heap = ch;
+   util_dynarray_foreach(&cb->rec->retained, void *, obj) {
+      if (*obj == ch)
+         return;
+   }
+   mtl_retain(ch);
+   util_dynarray_append(&cb->rec->retained, (void *)ch);
+}
+
 void
 mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
                          mtl_command_allocator *allocator)
@@ -330,6 +344,8 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    stream_drop(cb);
    cb->failed = cb->ended = false;
    cb->last_retained = NULL;
+   cb->encoder_has_ts = false;
+   cb->last_ts_heap = NULL;
    cb->records = cb->bytes = 0;
    cb->table = 0;
    util_dynarray_clear(&cb->stamps);
@@ -379,11 +395,37 @@ mtl_command_resolve_counter_heap(mtl_command_buffer *command_buffer,
                                  mtl_counter_heap *heap, uint32_t first_index,
                                  uint32_t count, uint64_t dst_addr)
 {
-   /* The PVG way: no record. Each of `count` 64-bit values at dst_addr
-    * on gets the commit's GPU end time, written by the guest when the
-    * commit's completion comes (kosm_device.c, pending_free). So every
-    * timestamp of one commit has the same time. */
    struct kosm_cmdbuf *cb = command_buffer;
+   struct kosm_counter_heap *ch = heap;
+   if (!count)
+      return;
+
+   if (ch && ch->h.id) {
+      if (first_index >= ch->count || count > ch->count - first_index)
+         return;
+      if (cb->encoder || !dst_addr || (dst_addr & 7u)) {
+         cb->failed = true;
+         return;
+      }
+      const uint64_t dst_len = (uint64_t)count * sizeof(uint64_t);
+      struct kosm_s_resolve_counters *r = (void *)s_reserve(cb, sizeof(*r));
+      r->hdr = KOSM_HDR(KOSM_OP_S_RESOLVE_COUNTERS,
+                        KOSM_WORDS(struct kosm_s_resolve_counters), 0);
+      r->heap = ch->h.id;
+      r->start = first_index;
+      r->count = count;
+      r->dst_address = kosm_u64_make(dst_addr);
+      r->dst_length = kosm_u64_make(dst_len);
+      r->wait_fence = 0;
+      r->update_fence = 0;
+      rec_retain_ts_heap(cb, ch);
+      return;
+   }
+
+   /* Fallback when the host lacks KOSM_FEATURE_TIMESTAMPS (or KOSM_HW_TIMESTAMPS=0
+    * or count > 65536): no stream record. Each of `count` 64-bit values at
+    * dst_addr gets the commit's GPU end time, written by the guest when the
+    * commit's completion arrives (kosm_device.c, pending_free). */
    struct kosm_device *dev = cb->dev;
    pthread_mutex_lock(&dev->mem_lock);
    for (uint32_t i = 0; i < count; i++) {
@@ -548,6 +590,7 @@ encoder_state_reset(struct kosm_cmdbuf *cb)
 {
    /* a new encoder starts with Metal's default state */
    cb->compute_used_stages = 0;
+   cb->encoder_has_ts = false;
    cb->pipeline = cb->depth_stencil = 0;
    memset(cb->render_tables, 0, sizeof(cb->render_tables));
    cb->compute_table = 0;
@@ -779,6 +822,12 @@ void
 mtl_end_encoding(void *encoder)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
+   if (cb->encoder_has_ts) {
+      /* Flush any held producer barrier on the host before S_END_ENCODER so
+       * command-buffer-level S_RESOLVE_COUNTERS (MTLStageBlit) is strictly
+       * ordered after this encoder's timestamp writes. */
+      s_word(cb, KOSM_OP_PAD, 0);
+   }
    s_word(cb, KOSM_OP_S_END_ENCODER, 0);
    encoder_state_reset(cb);
    if (cb->encoder == encoder)
@@ -1121,7 +1170,17 @@ void
 mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
                             mtl_counter_heap *heap, uint32_t index)
 {
-   /* nothing on the Mac: the resolve writes the commit's end time */
+   struct kosm_counter_heap *ch = heap;
+   if (!ch || !ch->h.id || index >= ch->count)
+      return;
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   struct kosm_s_timestamp *r = (void *)s_reserve(cb, sizeof(*r));
+   r->hdr = KOSM_HDR(KOSM_OP_S_COMPUTE_TIMESTAMP,
+                     KOSM_WORDS(struct kosm_s_timestamp), 0);
+   r->heap = ch->h.id;
+   r->index = index;
+   rec_retain_ts_heap(cb, ch);
+   cb->encoder_has_ts = true;
 }
 
 /* --- render encoders ----------------------------------------------------- */
@@ -1659,7 +1718,20 @@ mtl_render_write_timestamp(mtl_render_encoder *encoder,
                            enum mtl_render_stages stage,
                            mtl_counter_heap *heap, uint32_t index)
 {
-   /* nothing on the Mac: the resolve writes the commit's end time */
+   struct kosm_counter_heap *ch = heap;
+   if (!ch || !ch->h.id || index >= ch->count)
+      return;
+   uint32_t stages = (uint32_t)stage & 0x1fu;
+   if (!stages)
+      stages = MTL_RENDER_STAGE_TILE;
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   struct kosm_s_timestamp *r = (void *)s_reserve(cb, sizeof(*r));
+   r->hdr = KOSM_HDR(KOSM_OP_S_RENDER_TIMESTAMP,
+                     KOSM_WORDS(struct kosm_s_timestamp), stages);
+   r->heap = ch->h.id;
+   r->index = index;
+   rec_retain_ts_heap(cb, ch);
+   cb->encoder_has_ts = true;
 }
 
 void

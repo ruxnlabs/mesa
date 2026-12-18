@@ -254,6 +254,13 @@ struct kosm_named {
    struct kosm_hobj h;
 };
 
+struct kosm_counter_heap {
+   struct kosm_object base;
+   struct kosm_device *dev;
+   struct kosm_hobj h; /* id == 0: CPU fallback (no host counter heap) */
+   uint32_t count;     /* entries in the heap */
+};
+
 struct kosm_render_pipeline_descriptor {
    struct kosm_object base;
    struct kosm_create_render_pipeline rec;
@@ -403,6 +410,8 @@ struct kosm_cmdbuf {
    /* encoder state, dropped while the same */
    struct kosm_encoder *encoder;
    uint32_t compute_used_stages;
+   bool encoder_has_ts;
+   struct kosm_counter_heap *last_ts_heap;         /* encoder wrote a hardware GPU timestamp */
    uint32_t table;              /* stream's current table id */
    uint32_t render_tables[5];   /* bound table id per render stage (bits 0..4) */
    uint32_t compute_table;      /* bound compute table id */
@@ -550,6 +559,7 @@ struct kosm_device {
    bool v13; /* the helper takes protocol 1.3's records */
    bool v14; /* the helper takes protocol 1.4's records */
    bool v16; /* and 1.6's heaps of kind KOSM_HEAP_RANGE */
+   bool hw_timestamps; /* protocol 1.10 MTL4CounterHeap GPU timestamps */
    bool lost; /* ring writes go to scratch */
    uint32_t scratch[256];
 };

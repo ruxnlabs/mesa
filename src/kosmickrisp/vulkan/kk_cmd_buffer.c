@@ -260,6 +260,10 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
+   /* Discard pending timestamp resolves before closing an unsubmitted/reset
+    * recording: the referenced VkQueryPool may already have been destroyed. */
+   util_dynarray_clear(&cmd->ts_resolves);
+
    /* Ensure closed command buffer so we can start it again */
    end_recording(cmd);
    kk_cmd_release_resources(dev, cmd);

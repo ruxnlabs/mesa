@@ -439,6 +439,20 @@ kosm_rec_done(struct kosm_device *dev, struct kosm_rec *rec)
 
 /* --- completions --------------------------------------------------------- */
 
+static inline uint64_t
+kosm_mul_div_u64(uint64_t a, uint64_t b, uint64_t c, bool round_up)
+{
+#ifdef __SIZEOF_INT128__
+   unsigned __int128 num = (unsigned __int128)a * b + (round_up ? c - 1 : 0);
+   return (uint64_t)(num / c);
+#else
+   uint64_t q = a / c;
+   uint64_t r = a % c;
+   uint64_t rem = r * b + (round_up ? c - 1 : 0);
+   return q * b + rem / c;
+#endif
+}
+
 static void
 pending_free(struct kosm_device *dev, struct kosm_pending *p,
              enum mtl_command_queue_error error)
@@ -452,6 +466,9 @@ pending_free(struct kosm_device *dev, struct kosm_pending *p,
    if (util_dynarray_num_elements(&p->stamps, uint64_t *)) {
       if (!error && !(p->have_record && p->record.error)) {
          uint64_t t = p->have_record ? p->record.gpu_end_ns : 0;
+         const uint64_t ts_freq = dev->caps->timestamp_frequency;
+         if (t && ts_freq && ts_freq != 1000000000ull)
+            t = kosm_mul_div_u64(t, ts_freq, 1000000000ull, false);
          uint64_t last = LOAD_ACQ(&dev->last_stamp);
          do {
             if (t <= last)
@@ -898,6 +915,13 @@ mtl_device_create(void)
               (dev->k.page->version & 0xffff) >= 4;
    dev->v16 = (dev->k.page->version >> 16) == KOSM_VERSION_MAJOR &&
               (dev->k.page->version & 0xffff) >= 6;
+#if defined(__linux__) && defined(__aarch64__)
+   const char *hw_ts = getenv("KOSM_HW_TIMESTAMPS");
+   dev->hw_timestamps = (dev->caps->features & KOSM_FEATURE_TIMESTAMPS) != 0 &&
+                        !(hw_ts && strcmp(hw_ts, "0") == 0);
+#else
+   dev->hw_timestamps = false;
+#endif
    if (!kosm_first_caps)
       kosm_first_caps = dev->caps;
    pthread_mutex_init(&dev->ring_lock, NULL);
@@ -1197,12 +1221,16 @@ mtl_device_timestamp_frequency(mtl_device *dev)
    return CAPS(dev)->timestamp_frequency;
 }
 
-/* V (1.1): the guest's counter and the device page's clock line. */
+/* V (1.1): the guest's counter and the device page's clock line.
+ * Returns nanoseconds (matching bridge/mtl_device.m): kk_get_timestamp() scales
+ * the result by mtl_device_timestamp_frequency() / 1e9 into raw GPU ticks. */
 uint64_t
 mtl_device_get_gpu_timestamp(mtl_device *device)
 {
    struct kosm_device *dev = device;
    const struct kosm_device_page *p = dev->k.page;
+   const uint64_t ts_freq = dev->caps->timestamp_frequency;
+   uint64_t ts;
 #if defined(__aarch64__)
    for (;;) {
       uint32_t seq = LOAD_ACQ(&p->clock_seq);
@@ -1216,23 +1244,60 @@ mtl_device_get_gpu_timestamp(mtl_device *device)
          continue;
       uint64_t c;
       __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(c));
-      if (!freq)
-         return gpu;
-      int64_t ticks = (int64_t)(c + offset - host);
-      return gpu + (int64_t)((__int128)ticks * dev->caps->timestamp_frequency /
-                             (int64_t)freq);
+      if (!freq) {
+         ts = gpu;
+      } else {
+         int64_t ticks = (int64_t)(c + offset - host);
+         ts = gpu + (int64_t)((__int128)ticks * ts_freq / (int64_t)freq);
+      }
+      break;
    }
 #else
    kosm_unsupported("GPU timestamps outside aarch64");
-   return p->gpu_ts;
+   ts = p->gpu_ts;
 #endif
+   if (ts_freq && ts_freq != 1000000000ull)
+      return kosm_mul_div_u64(ts, 1000000000ull, ts_freq,
+                              ts_freq < 1000000000ull);
+   return ts;
 }
 
-/* Timestamps the PVG way: nothing on the Mac. A resolve names where a
- * value goes, and the guest writes the commit's GPU end time there when its
- * completion comes (kosm_command.c, mtl_command_resolve_counter_heap). */
-mtl_counter_heap *
-mtl_new_timestamp_counter_heap(mtl_device *dev, uint32_t count)
+static void
+counter_heap_destroy(struct kosm_object *object)
 {
-   return kosm_object_new(sizeof(struct kosm_object), KOSM_T_COUNTER_HEAP, NULL);
+   struct kosm_counter_heap *ch = (struct kosm_counter_heap *)object;
+   kosm_hobj_release(ch->dev, &ch->h);
+}
+
+/* Protocol 1.10 MTL4CounterHeap when the host advertises KOSM_FEATURE_TIMESTAMPS
+ * (and KOSM_HW_TIMESTAMPS != 0 and count fits within the host's 65536 limit).
+ * Otherwise falls back to a guest-only object whose resolves stamp the commit's
+ * GPU end time on completion (kosm_command.c). */
+mtl_counter_heap *
+mtl_new_timestamp_counter_heap(mtl_device *device, uint32_t count)
+{
+   struct kosm_device *dev = device;
+   struct kosm_counter_heap *ch =
+      kosm_object_new(sizeof(*ch), KOSM_T_COUNTER_HEAP, counter_heap_destroy);
+   if (!ch)
+      return NULL;
+   ch->dev = dev;
+   ch->count = count;
+   if (dev->hw_timestamps && count > 0 && count <= 65536u) {
+      uint32_t id = kosm_new_id(dev, false);
+      if (!id) {
+         mtl_release(ch);
+         return NULL;
+      }
+      ch->h.id = id;
+      struct kosm_create_counter_heap r = {
+         .hdr = KOSM_HDR(KOSM_OP_CREATE_COUNTER_HEAP,
+                         KOSM_WORDS(struct kosm_create_counter_heap), 0),
+         .id = id,
+         .count = count,
+         .pad = 0,
+      };
+      kosm_ring_write(dev, &r, sizeof(r), false);
+   }
+   return ch;
 }
