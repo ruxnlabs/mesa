@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -245,6 +246,7 @@ ks_AllocateMemory(VkDevice _device,
 
       ks_send_mem_import(dev->ctx, dev->id, mem->id, mem->region_id,
                          0, (uint32_t)surf_size, KVK_MEM_IMPORT_SURFACE);
+      p_atomic_add(&dev->pdev->heap_usage[1], surf_size);
 
       /* Per Vulkan spec, successful fd import transfers ownership of fd. */
       if (import_fd_info->fd >= 0)
@@ -280,6 +282,12 @@ ks_AllocateMemory(VkDevice _device,
          vk_object_free(&dev->vk, pAllocator, mem);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
+      if (dedicated_img && bo.pitch && dedicated_img->wsi_pitch_B &&
+          bo.pitch != dedicated_img->wsi_pitch_B) {
+         fprintf(stderr, "kosm-split: WARNING WSI surface bo.pitch=%u != image pitch=%u (%ux%u)\n",
+                 bo.pitch, dedicated_img->wsi_pitch_B,
+                 dedicated_img->extent.width, dedicated_img->extent.height);
+      }
 
       struct drm_pvg_bypass_region r = {
          .size = 0,
@@ -313,6 +321,7 @@ ks_AllocateMemory(VkDevice _device,
 
       ks_send_mem_import(dev->ctx, dev->id, mem->id, mem->region_id,
                          0, (uint32_t)surf_size, KVK_MEM_IMPORT_SURFACE);
+      p_atomic_add(&dev->pdev->heap_usage[1], surf_size);
 
       *pMemory = ks_device_memory_to_handle(mem);
       return VK_SUCCESS;
@@ -337,6 +346,7 @@ ks_AllocateMemory(VkDevice _device,
          .dedicated_buffer = dedicated_buffer,
       };
       ks_call_async(dev->ctx, &op, sizeof(op), false);
+      p_atomic_add(&dev->pdev->heap_usage[0], mem->size);
       *pMemory = ks_device_memory_to_handle(mem);
       return VK_SUCCESS;
    }
@@ -380,6 +390,7 @@ ks_AllocateMemory(VkDevice _device,
       mem->slab_offset = addr - KS_MEM_SLAB_VMA_BASE;
       mem->cpu = chosen->cpu + mem->slab_offset;
       mem->region_size = alloc_size;
+      p_atomic_add(&dev->pdev->heap_usage[1], alloc_size);
 
       *pMemory = ks_device_memory_to_handle(mem);
       return VK_SUCCESS;
@@ -407,9 +418,24 @@ ks_AllocateMemory(VkDevice _device,
 
    ks_send_mem_import(dev->ctx, dev->id, mem->id, mem->region_id,
                       0, (uint32_t)aligned, 0);
+   p_atomic_add(&dev->pdev->heap_usage[1], aligned);
 
    *pMemory = ks_device_memory_to_handle(mem);
    return VK_SUCCESS;
+}
+
+static inline void
+ks_heap_usage_sub(uint64_t *slot, uint64_t delta)
+{
+   if (!delta)
+      return;
+   uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+   while (cur > 0) {
+      uint64_t next = (cur > delta) ? (cur - delta) : 0;
+      if (__atomic_compare_exchange_n(slot, &cur, next, true,
+                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+         return;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -430,9 +456,11 @@ ks_FreeMemory(VkDevice _device,
       ks_region_free(dev->ctx, mem->region_id, mem->region_serial, NULL, 0);
       ks_gem_close(dev->ctx->drm_fd, mem->gem_handle);
       ks_free_id(dev->ctx, mem->id);
+      ks_heap_usage_sub(&dev->pdev->heap_usage[1], mem->region_size);
    } else if (mem->memory_type_index == 0) {
       ks_send_destroy(dev->ctx, KVK_OP_FREE_DEVICE_MEM, dev->id, mem->id);
       ks_free_id(dev->ctx, mem->id);
+      ks_heap_usage_sub(&dev->pdev->heap_usage[0], mem->size);
    } else if (mem->is_slab) {
       mtx_lock(&dev->slab_lock);
       struct ks_mem_slab *slab = mem->slab;
@@ -450,12 +478,14 @@ ks_FreeMemory(VkDevice _device,
             ks_mem_slab_destroy_locked(dev, slab);
       }
       mtx_unlock(&dev->slab_lock);
+      ks_heap_usage_sub(&dev->pdev->heap_usage[1], mem->region_size);
    } else {
       uint64_t pos = ks_send_mem_release(dev->ctx, dev->id, mem->id);
       ks_wait_consumed(dev->ctx, pos);
       ks_region_free(dev->ctx, mem->region_id, mem->region_serial,
                      mem->cpu, mem->region_size);
       ks_free_id(dev->ctx, mem->id);
+      ks_heap_usage_sub(&dev->pdev->heap_usage[1], mem->region_size);
    }
 
    vk_object_free(&dev->vk, pAllocator, mem);

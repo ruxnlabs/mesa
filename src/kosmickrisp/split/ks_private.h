@@ -53,8 +53,8 @@
 #define KS_STREAM_SLAB_SIZE      (KS_CHUNK_SIZE * KS_SLAB_CHUNKS)
 
 #define KS_MEM_SLAB_SIZE         (16u * 1024u * 1024u)
-#define KS_MEM_SLAB_ALIGN        4096u
-#define KS_MEM_SLAB_VMA_BASE     4096ull
+#define KS_MEM_SLAB_ALIGN        16384u
+#define KS_MEM_SLAB_VMA_BASE     16384ull
 
 #define KS_MAX_INLINE_CALL_BYTES 960u
 #define KS_MAX_RING_RECORD_BYTES 1020u
@@ -70,9 +70,17 @@
 #endif
 
 static inline uint32_t
+ks_surface_pitch_aligned(uint32_t width, uint32_t align_B)
+{
+   uint32_t a = align_B >= 16u ? align_B : 16u;
+   uint32_t raw = (width ? width : 1u) * 4u;
+   return align(raw, a);
+}
+
+static inline uint32_t
 ks_surface_pitch(uint32_t width)
 {
-   return align(width ? width : 1u, 4u) * 4u;
+   return ks_surface_pitch_aligned(width, 16u);
 }
 
 static inline bool
@@ -191,6 +199,8 @@ struct ks_physical_device {
    VkPhysicalDeviceFeatures features_1_0;
    struct kvk_format_props format_props[KVK_FORMAT_PROPS_COUNT];
    uint32_t format_props_count;
+   struct kvk_ext_format_props ext_format_props[KVK_EXT_FORMAT_PROPS_MAX];
+   uint32_t ext_format_props_count;
    struct vk_device_extension_table host_extensions;
 
    uint32_t queue_family_count;
@@ -202,9 +212,14 @@ struct ks_physical_device {
    uint32_t max_multi_draw_count;
    uint32_t ext_feature_bits;
    uint32_t ext_feature_bits2;
+   uint32_t ext_feature_bits3;
    uint32_t max_xfb_streams;
    uint32_t max_xfb_buffers;
    uint32_t max_push_descriptors;
+   uint32_t wsi_linear_align_B;
+   uint64_t max_buffer_size;
+   uint32_t max_custom_border_samplers;
+   uint64_t heap_usage[2];
 };
 
 struct ks_mem_slab {
@@ -304,17 +319,25 @@ struct ks_sampler {
 struct ks_descriptor_set_layout {
    struct vk_object_base base;
    uint32_t id;
+   uint32_t total_descs;
+   uint64_t imm_sampler_mask[4];
 };
 
 struct ks_pipeline_layout {
    struct vk_object_base base;
    uint32_t id;
+   uint32_t set_count;
+   uint64_t set_imm_masks[32][4];
 };
 
 struct ks_descriptor_pool {
    struct vk_object_base base;
    uint32_t id;
    VkDescriptorPoolCreateFlags flags;
+   uint32_t max_sets;
+   uint32_t alloc_sets;
+   uint32_t total_descs;
+   uint32_t used_descs;
    struct list_head sets;
 };
 
@@ -322,6 +345,7 @@ struct ks_descriptor_set {
    struct vk_object_base base;
    struct list_head pool_link;
    uint32_t id;
+   uint64_t imm_sampler_mask[4];
 };
 
 struct ks_descriptor_update_template {
@@ -330,6 +354,7 @@ struct ks_descriptor_update_template {
    VkPipelineBindPoint bind_point;
    uint32_t entry_count;
    VkDescriptorUpdateTemplateEntry *entries;
+   uint64_t imm_sampler_mask[4];
 };
 
 struct ks_render_pass {
@@ -594,6 +619,71 @@ ks_descriptor_payload_kind(VkDescriptorType type)
    default:
       return 1; /* buffer */
    }
+}
+
+static inline void
+ks_imm_mask_set(uint64_t mask[4], uint32_t binding)
+{
+   if (binding < 256u)
+      mask[binding >> 6] |= 1ull << (binding & 63u);
+}
+
+static inline bool
+ks_imm_mask_test(const uint64_t mask[4], uint32_t binding)
+{
+   return binding < 256u && ((mask[binding >> 6] & (1ull << (binding & 63u))) != 0);
+}
+
+static inline struct kvk_desc_img_info
+ks_pack_desc_img_info(VkDescriptorType type,
+                      const VkDescriptorImageInfo *ii,
+                      bool immutable_sampler)
+{
+   struct kvk_desc_img_info kii = {0};
+   if (!ii)
+      return kii;
+
+   if ((type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+        type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
+       !immutable_sampler) {
+      KS_FROM_HANDLE(ks_sampler, s, ii->sampler);
+      kii.sampler_id = s ? s->id : KVK_ID_NONE;
+   }
+
+   if (type != VK_DESCRIPTOR_TYPE_SAMPLER) {
+      KS_FROM_HANDLE(ks_image_view, iv, ii->imageView);
+      kii.image_view_id = iv ? iv->id : KVK_ID_NONE;
+      kii.image_layout = ii->imageLayout;
+   }
+
+   return kii;
+}
+
+static inline VkPipelineStageFlags
+ks_stage2_to_stage1(VkPipelineStageFlags2 s)
+{
+   if (s == VK_PIPELINE_STAGE_2_NONE)
+      return 0;
+   VkPipelineStageFlags r = (VkPipelineStageFlags)(s & 0x0001ffffull);
+   if (s & (VK_PIPELINE_STAGE_2_COPY_BIT |
+            VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+            VK_PIPELINE_STAGE_2_BLIT_BIT |
+            VK_PIPELINE_STAGE_2_CLEAR_BIT |
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT))
+      r |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+   if (s & (VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT))
+      r |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+   if (s & VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT)
+      r |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+           VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+           VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
+           VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+   if (s & VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT)
+      r |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
+   if (!r && s)
+      r = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+   return r;
 }
 
 #endif /* KS_PRIVATE_H */

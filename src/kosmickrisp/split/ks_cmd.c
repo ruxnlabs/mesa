@@ -117,6 +117,31 @@ ks_cmd_reserve(struct ks_command_buffer *cb, uint32_t words)
    return ks_cmd_grow(cb, words);
 }
 
+/* Reserve a command packet of `logical_words` (including its 1-word header).
+ * Automatically emits an extended-length header (words=0 + ext_words) when
+ * logical_words > 4095 so 12-bit KVK_CMD_WORDS can never wrap around.
+ * Writes p[0] (and p[1] if extended) and returns pointer to payload word 1
+ * (the field immediately following hdr in the wire struct). */
+static inline uint32_t *
+ks_cmd_reserve_hdr(struct ks_command_buffer *cb, uint32_t op,
+                   uint32_t logical_words, uint32_t arg)
+{
+   if (likely(logical_words <= 4095u)) {
+      uint32_t *p = ks_cmd_reserve(cb, logical_words);
+      if (!p)
+         return NULL;
+      p[0] = KVK_CMD_HDR(op, logical_words, arg);
+      return p + 1;
+   }
+   uint32_t ext_words = logical_words + 1u;
+   uint32_t *p = ks_cmd_reserve(cb, ext_words);
+   if (!p)
+      return NULL;
+   p[0] = KVK_CMD_HDR(op, 0u, arg);
+   p[1] = ext_words;
+   return p + 2;
+}
+
 static inline uint32_t
 ks_f2u(float f)
 {
@@ -479,7 +504,20 @@ ks_CmdBindIndexBuffer2(VkCommandBuffer _commandBuffer,
                        VkDeviceSize size,
                        VkIndexType indexType)
 {
-   ks_CmdBindIndexBuffer(_commandBuffer, _buffer, offset, indexType);
+   KS_FROM_HANDLE(ks_command_buffer, cb, _commandBuffer);
+   KS_FROM_HANDLE(ks_buffer, buf, _buffer);
+
+   uint32_t *p = ks_cmd_reserve(cb, 7);
+   if (!p)
+      return;
+   struct kvk_cmd_bind_ib2 cmd = {
+      .hdr = KVK_CMD_HDR(KVK_CMD_BIND_INDEX_BUFFER2, 7, 0),
+      .buf_id = buf ? buf->id : KVK_ID_NONE,
+      .index_type = (uint32_t)indexType,
+      .offset = kosm_u64_make(offset),
+      .size = kosm_u64_make(size),
+   };
+   memcpy(p, &cmd, sizeof(cmd));
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1072,16 +1110,13 @@ ks_CmdPushDescriptorSet(VkCommandBuffer _commandBuffer,
          out += sizeof(kw);
 
          if (kind == 0) {
+            bool imm_samp = layout && set < 32u &&
+                            ks_imm_mask_test(layout->set_imm_masks[set], w->dstBinding);
             for (uint32_t j = 0; j < w->descriptorCount; j++) {
-               struct kvk_desc_img_info kii = {0};
-               if (w->pImageInfo) {
-                  const VkDescriptorImageInfo *ii = &w->pImageInfo[j];
-                  KS_FROM_HANDLE(ks_sampler, s, ii->sampler);
-                  KS_FROM_HANDLE(ks_image_view, iv, ii->imageView);
-                  kii.sampler_id = s ? s->id : KVK_ID_NONE;
-                  kii.image_view_id = iv ? iv->id : KVK_ID_NONE;
-                  kii.image_layout = ii->imageLayout;
-               }
+               struct kvk_desc_img_info kii =
+                  ks_pack_desc_img_info(w->descriptorType,
+                                        w->pImageInfo ? &w->pImageInfo[j] : NULL,
+                                        imm_samp);
                memcpy(out, &kii, sizeof(kii));
                out += sizeof(kii);
             }
@@ -1159,18 +1194,14 @@ ks_CmdPushDescriptorSetWithTemplate(
       const VkDescriptorUpdateTemplateEntry *e = &templ->entries[i];
       uint32_t kind = ks_descriptor_payload_kind(e->descriptorType);
 
+      bool imm_samp = ks_imm_mask_test(templ->imm_sampler_mask, e->dstBinding) ||
+                      (layout && set < 8u &&
+                       ks_imm_mask_test(layout->set_imm_masks[set], e->dstBinding));
       for (uint32_t j = 0; j < e->descriptorCount; j++) {
          const uint8_t *elem = src_bytes + e->offset + (size_t)j * e->stride;
          if (kind == 0) {
-            const VkDescriptorImageInfo *ii = (const VkDescriptorImageInfo *)elem;
-            KS_FROM_HANDLE(ks_sampler, s, ii->sampler);
-            KS_FROM_HANDLE(ks_image_view, iv, ii->imageView);
-            struct kvk_desc_img_info kii = {
-               .sampler_id = s ? s->id : KVK_ID_NONE,
-               .image_view_id = iv ? iv->id : KVK_ID_NONE,
-               .image_layout = ii->imageLayout,
-               .pad = 0,
-            };
+            struct kvk_desc_img_info kii = ks_pack_desc_img_info(
+               e->descriptorType, (const VkDescriptorImageInfo *)elem, imm_samp);
             memcpy(out, &kii, sizeof(kii));
             out += sizeof(kii);
          } else if (kind == 1) {
@@ -1323,14 +1354,64 @@ ks_CmdBeginRenderPass(VkCommandBuffer _commandBuffer,
    KS_FROM_HANDLE(ks_render_pass, rp, pRenderPassBegin->renderPass);
    KS_FROM_HANDLE(ks_framebuffer, fb, pRenderPassBegin->framebuffer);
 
+   const VkRenderPassAttachmentBeginInfo *att_begin = NULL;
+   vk_foreach_struct_const(sType, ext, pRenderPassBegin->pNext) {
+      if (sType == VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) {
+         att_begin = ext;
+         break;
+      }
+   }
+
    uint32_t clear_count = pRenderPassBegin->clearValueCount;
+   uint32_t view_count =
+      (att_begin && att_begin->attachmentCount > 0 && att_begin->pAttachments)
+         ? att_begin->attachmentCount
+         : 0u;
+
+   if (view_count > 0) {
+      uint32_t words = 9u + clear_count * 4u + view_count;
+      uint32_t *body = ks_cmd_reserve_hdr(cb, KVK_CMD_BEGIN_RENDER_PASS_EXT,
+                                          words, (uint32_t)contents);
+      if (!body)
+         return;
+      struct kvk_cmd_begin_rp_ext cmd = {
+         .hdr = 0,
+         .rp_id = rp ? rp->id : KVK_ID_NONE,
+         .fb_id = fb ? fb->id : KVK_ID_NONE,
+         .area = {
+            .x = pRenderPassBegin->renderArea.offset.x,
+            .y = pRenderPassBegin->renderArea.offset.y,
+            .width = pRenderPassBegin->renderArea.extent.width,
+            .height = pRenderPassBegin->renderArea.extent.height,
+         },
+         .clear_count = clear_count,
+         .attachment_view_count = view_count,
+      };
+      memcpy(body, (const uint8_t *)&cmd + 4u, sizeof(cmd) - 4u);
+      uint8_t *out = (uint8_t *)(body + 8);
+      if (clear_count > 0 && pRenderPassBegin->pClearValues) {
+         for (uint32_t i = 0; i < clear_count; i++) {
+            memcpy(out, &pRenderPassBegin->pClearValues[i], sizeof(struct kvk_clear_value));
+            out += sizeof(struct kvk_clear_value);
+         }
+      }
+      for (uint32_t i = 0; i < view_count; i++) {
+         KS_FROM_HANDLE(ks_image_view, iv, att_begin->pAttachments[i]);
+         uint32_t vid = iv ? iv->id : KVK_ID_NONE;
+         memcpy(out, &vid, 4);
+         out += 4;
+      }
+      return;
+   }
+
    uint32_t words = 8u + clear_count * 4u;
-   uint32_t *p = ks_cmd_reserve(cb, words);
-   if (!p)
+   uint32_t *body = ks_cmd_reserve_hdr(cb, KVK_CMD_BEGIN_RENDER_PASS,
+                                       words, (uint32_t)contents);
+   if (!body)
       return;
 
    struct kvk_cmd_begin_rp cmd = {
-      .hdr = KVK_CMD_HDR(KVK_CMD_BEGIN_RENDER_PASS, words, (uint32_t)contents),
+      .hdr = 0,
       .rp_id = rp ? rp->id : KVK_ID_NONE,
       .fb_id = fb ? fb->id : KVK_ID_NONE,
       .area = {
@@ -1341,10 +1422,10 @@ ks_CmdBeginRenderPass(VkCommandBuffer _commandBuffer,
       },
       .clear_count = clear_count,
    };
-   memcpy(p, &cmd, sizeof(cmd));
+   memcpy(body, (const uint8_t *)&cmd + 4u, sizeof(cmd) - 4u);
 
    if (clear_count > 0 && pRenderPassBegin->pClearValues) {
-      struct kvk_clear_value *dst = (struct kvk_clear_value *)(p + 8);
+      struct kvk_clear_value *dst = (struct kvk_clear_value *)(body + 7);
       for (uint32_t i = 0; i < clear_count; i++)
          memcpy(&dst[i], &pRenderPassBegin->pClearValues[i], sizeof(struct kvk_clear_value));
    }
@@ -1630,21 +1711,21 @@ ks_CmdDrawMultiEXT(VkCommandBuffer _commandBuffer,
    const uint8_t *base = (const uint8_t *)pVertexInfo;
    uint32_t done = 0;
    while (done < drawCount) {
-      uint32_t n = MIN2(drawCount - done, 2000u);
+      uint32_t n = MIN2(drawCount - done, 16000u);
       uint32_t words = 4u + n * 2u;
-      uint32_t *p = ks_cmd_reserve(cb, words);
-      if (!p)
+      uint32_t *body = ks_cmd_reserve_hdr(cb, KVK_CMD_DRAW_MULTI_EXT, words, 0);
+      if (!body)
          return;
 
       struct kvk_cmd_draw_multi cmd = {
-         .hdr = KVK_CMD_HDR(KVK_CMD_DRAW_MULTI_EXT, words, 0),
+         .hdr = 0,
          .draw_count = n,
          .instance_count = instanceCount,
          .first_instance = firstInstance,
       };
-      memcpy(p, &cmd, sizeof(cmd));
+      memcpy(body, (const uint8_t *)&cmd + 4u, sizeof(cmd) - 4u);
 
-      struct kvk_multi_draw_info *out = (struct kvk_multi_draw_info *)(p + 4);
+      struct kvk_multi_draw_info *out = (struct kvk_multi_draw_info *)(body + 3);
       for (uint32_t i = 0; i < n; i++) {
          const VkMultiDrawInfoEXT *info =
             (const VkMultiDrawInfoEXT *)(base + (size_t)(done + i) * stride);
@@ -1674,23 +1755,24 @@ ks_CmdDrawMultiIndexedEXT(VkCommandBuffer _commandBuffer,
 
    uint32_t done = 0;
    while (done < drawCount) {
-      uint32_t n = MIN2(drawCount - done, 1300u);
+      uint32_t n = MIN2(drawCount - done, 10000u);
       uint32_t words = 5u + n * 3u;
-      uint32_t *p = ks_cmd_reserve(cb, words);
-      if (!p)
+      uint32_t *body = ks_cmd_reserve_hdr(cb, KVK_CMD_DRAW_MULTI_INDEXED_EXT,
+                                          words, has_common);
+      if (!body)
          return;
 
       struct kvk_cmd_draw_multi_indexed cmd = {
-         .hdr = KVK_CMD_HDR(KVK_CMD_DRAW_MULTI_INDEXED_EXT, words, has_common),
+         .hdr = 0,
          .draw_count = n,
          .instance_count = instanceCount,
          .first_instance = firstInstance,
          .common_vertex_offset = common_voff,
       };
-      memcpy(p, &cmd, sizeof(cmd));
+      memcpy(body, (const uint8_t *)&cmd + 4u, sizeof(cmd) - 4u);
 
       struct kvk_multi_draw_indexed_info *out =
-         (struct kvk_multi_draw_indexed_info *)(p + 5);
+         (struct kvk_multi_draw_indexed_info *)(body + 4);
       for (uint32_t i = 0; i < n; i++) {
          const VkMultiDrawIndexedInfoEXT *info =
             (const VkMultiDrawIndexedInfoEXT *)(base + (size_t)(done + i) * stride);
@@ -2461,24 +2543,6 @@ ks_CmdResolveImage2(VkCommandBuffer _commandBuffer,
  * Barriers
  * ------------------------------------------------------------------------ */
 
-static uint32_t
-ks_stage2_to_stage1(VkPipelineStageFlags2 s2)
-{
-   if (s2 == 0)
-      return VK_PIPELINE_STAGE_NONE;
-   uint32_t s1 = (uint32_t)(s2 & 0x0001ffffull);
-   if (s2 & (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
-             VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT))
-      s1 |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-   if (s2 & (VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT))
-      s1 |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-   if (s2 & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
-      s1 |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-   if (s2 & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)
-      s1 |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
-   return s1 ? s1 : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-}
-
 VKAPI_ATTR void VKAPI_CALL
 ks_CmdPipelineBarrier(VkCommandBuffer _commandBuffer,
                       VkPipelineStageFlags srcStageMask,
@@ -2493,15 +2557,38 @@ ks_CmdPipelineBarrier(VkCommandBuffer _commandBuffer,
 {
    KS_FROM_HANDLE(ks_command_buffer, cb, _commandBuffer);
 
-   uint32_t words = 6u + memoryBarrierCount * 2u +
-                    bufferMemoryBarrierCount * 9u +
-                    imageMemoryBarrierCount * 12u;
-   uint32_t *p = ks_cmd_reserve(cb, words);
-   if (!p)
+   uint64_t words64 = 6ull + (uint64_t)memoryBarrierCount * 2ull +
+                      (uint64_t)bufferMemoryBarrierCount * 9ull +
+                      (uint64_t)imageMemoryBarrierCount * 12ull;
+   uint32_t max_words = (KS_CHUNK_SIZE - KS_CHUNK_TAIL_RESERVE) / 4u - 2u;
+   if (words64 > max_words || memoryBarrierCount > 0xffffu ||
+       bufferMemoryBarrierCount > 0xffffu || imageMemoryBarrierCount > 0xffffu) {
+      /* Split huge barrier calls cleanly without overflowing chunk or uint16 counts. */
+      for (uint32_t off = 0; off < memoryBarrierCount; off += 1024u) {
+         uint32_t n = MIN2(1024u, memoryBarrierCount - off);
+         ks_CmdPipelineBarrier(_commandBuffer, srcStageMask, dstStageMask, dependencyFlags,
+                               n, pMemoryBarriers + off, 0, NULL, 0, NULL);
+      }
+      for (uint32_t off = 0; off < bufferMemoryBarrierCount; off += 256u) {
+         uint32_t n = MIN2(256u, bufferMemoryBarrierCount - off);
+         ks_CmdPipelineBarrier(_commandBuffer, srcStageMask, dstStageMask, dependencyFlags,
+                               0, NULL, n, pBufferMemoryBarriers + off, 0, NULL);
+      }
+      for (uint32_t off = 0; off < imageMemoryBarrierCount; off += 256u) {
+         uint32_t n = MIN2(256u, imageMemoryBarrierCount - off);
+         ks_CmdPipelineBarrier(_commandBuffer, srcStageMask, dstStageMask, dependencyFlags,
+                               0, NULL, 0, NULL, n, pImageMemoryBarriers + off);
+      }
+      return;
+   }
+
+   uint32_t words = (uint32_t)words64;
+   uint32_t *body = ks_cmd_reserve_hdr(cb, KVK_CMD_PIPELINE_BARRIER, words, 0);
+   if (!body)
       return;
 
    struct kvk_cmd_pipeline_barrier cmd = {
-      .hdr = KVK_CMD_HDR(KVK_CMD_PIPELINE_BARRIER, words, 0),
+      .hdr = 0,
       .src_stage_mask = srcStageMask,
       .dst_stage_mask = dstStageMask,
       .dep_flags = dependencyFlags,
@@ -2510,9 +2597,9 @@ ks_CmdPipelineBarrier(VkCommandBuffer _commandBuffer,
       .img_count = (uint16_t)imageMemoryBarrierCount,
       .pad = 0,
    };
-   memcpy(p, &cmd, sizeof(cmd));
+   memcpy(body, (const uint8_t *)&cmd + 4u, sizeof(cmd) - 4u);
 
-   uint8_t *out = (uint8_t *)(p + 6);
+   uint8_t *out = (uint8_t *)(body + 5);
    for (uint32_t i = 0; i < memoryBarrierCount; i++) {
       struct kvk_mem_barrier mb = {
          .src_access = pMemoryBarriers[i].srcAccessMask,
@@ -3039,3 +3126,139 @@ ks_CmdWaitEvents2(VkCommandBuffer _commandBuffer,
    for (uint32_t i = 0; i < eventCount; i++)
       ks_CmdPipelineBarrier2(_commandBuffer, &pDependencyInfos[i]);
 }
+
+/* Safe overrides for vk_common_Cmd* entrypoints that otherwise cast
+ * VkCommandBuffer to struct vk_command_buffer (ks_command_buffer embeds
+ * struct vk_object_base only). */
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdBeginDebugUtilsLabelEXT(VkCommandBuffer _commandBuffer,
+                              const VkDebugUtilsLabelEXT *pLabelInfo)
+{
+   (void)_commandBuffer;
+   (void)pLabelInfo;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdEndDebugUtilsLabelEXT(VkCommandBuffer _commandBuffer)
+{
+   (void)_commandBuffer;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdInsertDebugUtilsLabelEXT(VkCommandBuffer _commandBuffer,
+                               const VkDebugUtilsLabelEXT *pLabelInfo)
+{
+   (void)_commandBuffer;
+   (void)pLabelInfo;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdDebugMarkerBeginEXT(VkCommandBuffer _commandBuffer,
+                          const VkDebugMarkerMarkerInfoEXT *pMarkerInfo)
+{
+   (void)_commandBuffer;
+   (void)pMarkerInfo;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdDebugMarkerEndEXT(VkCommandBuffer _commandBuffer)
+{
+   (void)_commandBuffer;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdDebugMarkerInsertEXT(VkCommandBuffer _commandBuffer,
+                           const VkDebugMarkerMarkerInfoEXT *pMarkerInfo)
+{
+   (void)_commandBuffer;
+   (void)pMarkerInfo;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetDeviceMask(VkCommandBuffer _commandBuffer, uint32_t deviceMask)
+{
+   (void)_commandBuffer;
+   (void)deviceMask;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdDispatchBase(VkCommandBuffer _commandBuffer,
+                   uint32_t baseGroupX, uint32_t baseGroupY, uint32_t baseGroupZ,
+                   uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
+{
+   KS_FROM_HANDLE(ks_command_buffer, cb, _commandBuffer);
+   uint32_t *p = ks_cmd_reserve(cb, 7);
+   if (!p)
+      return;
+   struct kvk_cmd_dispatch_base cmd = {
+      .hdr = KVK_CMD_HDR(KVK_CMD_DISPATCH_BASE, 7, 0),
+      .base_x = baseGroupX,
+      .base_y = baseGroupY,
+      .base_z = baseGroupZ,
+      .count_x = groupCountX,
+      .count_y = groupCountY,
+      .count_z = groupCountZ,
+   };
+   memcpy(p, &cmd, sizeof(cmd));
+}
+
+/* Safe overrides for the 14 unadvertised VK_EXT_extended_dynamic_state3
+ * setters so vkGetDeviceProcAddr never falls back to vk_common_CmdSet*EXT
+ * (which casts VkCommandBuffer to struct vk_command_buffer and smashes heap). */
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetTessellationDomainOriginEXT(VkCommandBuffer _cb, VkTessellationDomainOrigin o)
+{ (void)_cb; (void)o; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetRasterizationSamplesEXT(VkCommandBuffer _cb, VkSampleCountFlagBits s)
+{ (void)_cb; (void)s; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetSampleMaskEXT(VkCommandBuffer _cb, VkSampleCountFlagBits s, const VkSampleMask *m)
+{ (void)_cb; (void)s; (void)m; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetAlphaToCoverageEnableEXT(VkCommandBuffer _cb, VkBool32 e)
+{ (void)_cb; (void)e; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetAlphaToOneEnableEXT(VkCommandBuffer _cb, VkBool32 e)
+{ (void)_cb; (void)e; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetDepthClipEnableEXT(VkCommandBuffer _cb, VkBool32 e)
+{ (void)_cb; (void)e; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetColorBlendAdvancedEXT(VkCommandBuffer _cb, uint32_t f, uint32_t c,
+                               const VkColorBlendAdvancedEXT *p)
+{ (void)_cb; (void)f; (void)c; (void)p; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetRasterizationStreamEXT(VkCommandBuffer _cb, uint32_t s)
+{ (void)_cb; (void)s; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetConservativeRasterizationModeEXT(VkCommandBuffer _cb,
+                                          VkConservativeRasterizationModeEXT m)
+{ (void)_cb; (void)m; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetExtraPrimitiveOverestimationSizeEXT(VkCommandBuffer _cb, float sz)
+{ (void)_cb; (void)sz; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetDepthClipNegativeOneToOneEXT(VkCommandBuffer _cb, VkBool32 n)
+{ (void)_cb; (void)n; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetLineRasterizationModeEXT(VkCommandBuffer _cb, VkLineRasterizationModeEXT m)
+{ (void)_cb; (void)m; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetLineStippleEnableEXT(VkCommandBuffer _cb, VkBool32 e)
+{ (void)_cb; (void)e; }
+
+VKAPI_ATTR void VKAPI_CALL
+ks_CmdSetSampleLocationsEnableEXT(VkCommandBuffer _cb, VkBool32 e)
+{ (void)_cb; (void)e; }

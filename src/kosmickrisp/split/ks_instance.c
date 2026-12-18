@@ -117,6 +117,7 @@ ks_populate_supported_extensions(struct ks_physical_device *pdev,
    const struct vk_device_extension_table *h = &pdev->host_extensions;
    const uint32_t f1 = pdev->ext_feature_bits;
    const uint32_t f2 = pdev->ext_feature_bits2;
+   const uint32_t f3 = pdev->ext_feature_bits3;
 
    /* Guest-implemented WSI, DMA-BUF, DRM, SYNC_FD, PrivateData & MemoryBudget */
    table->KHR_swapchain = true;
@@ -161,7 +162,7 @@ ks_populate_supported_extensions(struct ks_physical_device *pdev,
    table->KHR_maintenance2 = h->KHR_maintenance2;
    table->KHR_maintenance3 = h->KHR_maintenance3;
    table->KHR_maintenance4 = h->KHR_maintenance4;
-   table->KHR_maintenance5 = h->KHR_maintenance5;
+   table->KHR_maintenance5 = h->KHR_maintenance5 && (f3 & KVK_EXT_FEAT3_MAINTENANCE5);
    table->KHR_map_memory2 = h->KHR_map_memory2;
    table->KHR_multiview = h->KHR_multiview;
    table->KHR_relaxed_block_layout = h->KHR_relaxed_block_layout;
@@ -171,13 +172,15 @@ ks_populate_supported_extensions(struct ks_physical_device *pdev,
       h->KHR_shader_draw_parameters || (f1 & KVK_EXT_FEAT_SHADER_DRAW_PARAMS);
    table->KHR_shader_float16_int8 = h->KHR_shader_float16_int8;
    table->KHR_shader_float_controls = h->KHR_shader_float_controls;
-   table->KHR_shader_float_controls2 = h->KHR_shader_float_controls2;
+   table->KHR_shader_float_controls2 =
+      h->KHR_shader_float_controls2 && (f3 & KVK_EXT_FEAT3_FLOAT_CONTROLS2);
    table->KHR_shader_integer_dot_product = h->KHR_shader_integer_dot_product;
    table->KHR_shader_non_semantic_info = h->KHR_shader_non_semantic_info;
    table->KHR_shader_subgroup_extended_types = h->KHR_shader_subgroup_extended_types;
-   table->KHR_shader_subgroup_rotate = h->KHR_shader_subgroup_rotate;
+   table->KHR_shader_subgroup_rotate =
+      h->KHR_shader_subgroup_rotate && (f3 & KVK_EXT_FEAT3_SUBGROUP_ROTATE);
    table->KHR_shader_subgroup_uniform_control_flow =
-      h->KHR_shader_subgroup_uniform_control_flow;
+      h->KHR_shader_subgroup_uniform_control_flow && (f3 & KVK_EXT_FEAT3_SUBGROUP_UNIF_CF);
    table->KHR_shader_terminate_invocation = h->KHR_shader_terminate_invocation;
    table->KHR_spirv_1_4 = h->KHR_spirv_1_4;
    table->KHR_storage_buffer_storage_class = h->KHR_storage_buffer_storage_class;
@@ -188,7 +191,8 @@ ks_populate_supported_extensions(struct ks_physical_device *pdev,
    table->KHR_uniform_buffer_standard_layout = h->KHR_uniform_buffer_standard_layout;
    table->KHR_variable_pointers = h->KHR_variable_pointers;
    table->KHR_vulkan_memory_model = h->KHR_vulkan_memory_model;
-   table->KHR_workgroup_memory_explicit_layout = h->KHR_workgroup_memory_explicit_layout;
+   table->KHR_workgroup_memory_explicit_layout =
+      h->KHR_workgroup_memory_explicit_layout && (f3 & KVK_EXT_FEAT3_WG_MEM_EXPLICIT);
    table->KHR_zero_initialize_workgroup_memory = h->KHR_zero_initialize_workgroup_memory;
 
    /* Wave 2 extensions */
@@ -242,15 +246,14 @@ ks_populate_supported_extensions(struct ks_physical_device *pdev,
    table->EXT_index_type_uint8 = false;
    table->EXT_primitive_topology_list_restart =
       h->EXT_primitive_topology_list_restart && (f2 & KVK_EXT_FEAT2_LIST_RESTART);
-   table->EXT_inline_uniform_block =
-      h->EXT_inline_uniform_block && (f2 & KVK_EXT_FEAT2_INLINE_UBO);
+   table->EXT_inline_uniform_block = false;
 
-   /* Pure-shader / pure-state host extensions requiring no extra wire opcodes */
+   /* Pure-shader / pure-state host extensions gated by host capability bits */
    table->EXT_scalar_block_layout = h->EXT_scalar_block_layout;
    table->EXT_separate_stencil_usage = h->EXT_separate_stencil_usage;
-   table->EXT_4444_formats = h->EXT_4444_formats;
+   table->EXT_4444_formats = h->EXT_4444_formats && (f3 & KVK_EXT_FEAT3_4444_FORMATS);
    table->EXT_image_robustness = h->EXT_image_robustness;
-   table->EXT_pipeline_creation_cache_control = h->EXT_pipeline_creation_cache_control;
+   table->EXT_pipeline_creation_cache_control = false;
    table->EXT_shader_demote_to_helper_invocation = h->EXT_shader_demote_to_helper_invocation;
    table->EXT_shader_stencil_export = h->EXT_shader_stencil_export;
    table->EXT_shader_subgroup_ballot = h->EXT_shader_subgroup_ballot;
@@ -258,11 +261,15 @@ ks_populate_supported_extensions(struct ks_physical_device *pdev,
    table->EXT_shader_viewport_index_layer = h->EXT_shader_viewport_index_layer;
    table->EXT_subgroup_size_control = h->EXT_subgroup_size_control;
    table->EXT_texel_buffer_alignment = h->EXT_texel_buffer_alignment;
-   table->EXT_sampler_filter_minmax = h->EXT_sampler_filter_minmax;
+   table->EXT_sampler_filter_minmax =
+      h->EXT_sampler_filter_minmax && (f2 & KVK_EXT_FEAT2_SAMPLER_MINMAX);
    table->EXT_post_depth_coverage = h->EXT_post_depth_coverage;
-   table->EXT_shader_atomic_float = h->EXT_shader_atomic_float;
-   table->EXT_image_2d_view_of_3d = h->EXT_image_2d_view_of_3d;
-   table->EXT_vertex_attribute_robustness = h->EXT_vertex_attribute_robustness;
+   table->EXT_shader_atomic_float =
+      h->EXT_shader_atomic_float && (f3 & KVK_EXT_FEAT3_ATOMIC_FLOAT);
+   table->EXT_image_2d_view_of_3d =
+      h->EXT_image_2d_view_of_3d && (f3 & KVK_EXT_FEAT3_IMAGE_2D_OF_3D);
+   table->EXT_vertex_attribute_robustness =
+      h->EXT_vertex_attribute_robustness && (f3 & KVK_EXT_FEAT3_VERTEX_ATTR_ROB);
    table->GOOGLE_decorate_string = h->GOOGLE_decorate_string;
    table->GOOGLE_hlsl_functionality1 = h->GOOGLE_hlsl_functionality1;
    table->GOOGLE_user_type = h->GOOGLE_user_type;
@@ -448,6 +455,34 @@ ks_populate_features_and_props(struct ks_physical_device *pdev,
    vk_props->driverUUID[1] ^= 0x33u;
 
    vk_props->timestampPeriod = pdev->props.limits.timestampPeriod;
+   /* Populate core 1.0 limits on vk_props for Mesa common/WSI helpers */
+   vk_props->maxImageDimension1D = pdev->props.limits.maxImageDimension1D;
+   vk_props->maxImageDimension2D = pdev->props.limits.maxImageDimension2D;
+   vk_props->maxImageDimension3D = pdev->props.limits.maxImageDimension3D;
+   vk_props->maxImageDimensionCube = pdev->props.limits.maxImageDimensionCube;
+   vk_props->maxImageArrayLayers = pdev->props.limits.maxImageArrayLayers;
+   vk_props->maxTexelBufferElements = pdev->props.limits.maxTexelBufferElements;
+   vk_props->maxUniformBufferRange = pdev->props.limits.maxUniformBufferRange;
+   vk_props->maxStorageBufferRange = pdev->props.limits.maxStorageBufferRange;
+   vk_props->maxPushConstantsSize = pdev->props.limits.maxPushConstantsSize;
+   vk_props->maxMemoryAllocationCount = pdev->props.limits.maxMemoryAllocationCount;
+   vk_props->maxSamplerAllocationCount = pdev->props.limits.maxSamplerAllocationCount;
+   vk_props->bufferImageGranularity = pdev->props.limits.bufferImageGranularity;
+   vk_props->maxBoundDescriptorSets = pdev->props.limits.maxBoundDescriptorSets;
+   vk_props->minMemoryMapAlignment = pdev->props.limits.minMemoryMapAlignment;
+   vk_props->minTexelBufferOffsetAlignment = pdev->props.limits.minTexelBufferOffsetAlignment;
+   vk_props->minUniformBufferOffsetAlignment = pdev->props.limits.minUniformBufferOffsetAlignment;
+   vk_props->minStorageBufferOffsetAlignment = pdev->props.limits.minStorageBufferOffsetAlignment;
+   vk_props->nonCoherentAtomSize = pdev->props.limits.nonCoherentAtomSize;
+   vk_props->framebufferColorSampleCounts = pdev->props.limits.framebufferColorSampleCounts;
+   vk_props->framebufferDepthSampleCounts = pdev->props.limits.framebufferDepthSampleCounts;
+   vk_props->framebufferStencilSampleCounts = pdev->props.limits.framebufferStencilSampleCounts;
+   vk_props->framebufferNoAttachmentsSampleCounts = pdev->props.limits.framebufferNoAttachmentsSampleCounts;
+   vk_props->sampledImageColorSampleCounts = pdev->props.limits.sampledImageColorSampleCounts;
+   vk_props->sampledImageIntegerSampleCounts = pdev->props.limits.sampledImageIntegerSampleCounts;
+   vk_props->sampledImageDepthSampleCounts = pdev->props.limits.sampledImageDepthSampleCounts;
+   vk_props->sampledImageStencilSampleCounts = pdev->props.limits.sampledImageStencilSampleCounts;
+   vk_props->storageImageSampleCounts = pdev->props.limits.storageImageSampleCounts;
    vk_props->driverID = VK_DRIVER_ID_MESA_KOSMICKRISP;
    snprintf(vk_props->driverName, sizeof(vk_props->driverName), "KosmicKrisp");
    snprintf(vk_props->driverInfo, sizeof(vk_props->driverInfo),
@@ -530,17 +565,20 @@ ks_populate_features_and_props(struct ks_physical_device *pdev,
    vk_props->maxSubgroupSize = 32;
    vk_props->maxComputeWorkgroupSubgroups = 32;
    vk_props->requiredSubgroupSizeStages = 0;
-   vk_props->maxInlineUniformBlockSize = 65536;
-   vk_props->maxPerStageDescriptorInlineUniformBlocks = 32;
-   vk_props->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 32;
-   vk_props->maxDescriptorSetInlineUniformBlocks = 192;
-   vk_props->maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 192;
-   vk_props->maxInlineUniformTotalSize = 65536;
+   if (exts->EXT_inline_uniform_block) {
+      vk_props->maxInlineUniformBlockSize = 65536;
+      vk_props->maxPerStageDescriptorInlineUniformBlocks = 32;
+      vk_props->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 32;
+      vk_props->maxDescriptorSetInlineUniformBlocks = 192;
+      vk_props->maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 192;
+      vk_props->maxInlineUniformTotalSize = 65536;
+   }
    vk_props->storageTexelBufferOffsetAlignmentBytes = 16;
    vk_props->storageTexelBufferOffsetSingleTexelAlignment = false;
    vk_props->uniformTexelBufferOffsetAlignmentBytes = 16;
    vk_props->uniformTexelBufferOffsetSingleTexelAlignment = false;
-   vk_props->maxBufferSize = pdev->device_local_heap_size;
+   vk_props->maxBufferSize =
+      pdev->max_buffer_size ? pdev->max_buffer_size : pdev->device_local_heap_size;
 
    /* VK_KHR_maintenance5 properties */
    vk_props->earlyFragmentMultisampleCoverageAfterSampleCounting = true;
@@ -569,7 +607,8 @@ ks_populate_features_and_props(struct ks_physical_device *pdev,
    vk_props->transformFeedbackRasterizationStreamSelect = true;
    vk_props->transformFeedbackDraw = true;
 
-   vk_props->maxCustomBorderColorSamplers = 4000;
+   vk_props->maxCustomBorderColorSamplers =
+      pdev->max_custom_border_samplers ? pdev->max_custom_border_samplers : 4000u;
    vk_props->maxVertexAttribDivisor = UINT32_MAX;
    vk_props->supportsNonZeroFirstInstance = true;
    vk_props->maxPushDescriptors =
@@ -623,7 +662,8 @@ ks_enumerate_physical_devices(struct vk_instance *vk_instance)
       return VK_SUCCESS;
    }
 
-   pdev->props.apiVersion = rep->api_version ? rep->api_version : KS_API_VERSION;
+   pdev->props.apiVersion =
+      rep->api_version ? MIN2(rep->api_version, KS_API_VERSION) : KS_API_VERSION;
    pdev->props.driverVersion = rep->driver_version;
    pdev->props.vendorID = rep->vendor_id;
    pdev->props.deviceID = rep->device_id;
@@ -656,6 +696,15 @@ ks_enumerate_physical_devices(struct vk_instance *vk_instance)
          pdev->format_props_count = cnt;
       }
    }
+   if (rep->ext_format_props_offset && rep->ext_format_props_count) {
+      uint32_t ecnt = MIN2(rep->ext_format_props_count, KVK_EXT_FORMAT_PROPS_MAX);
+      if ((uint64_t)rep->ext_format_props_offset +
+             (uint64_t)ecnt * sizeof(struct kvk_ext_format_props) <= reply_bytes) {
+         memcpy(pdev->ext_format_props, base + rep->ext_format_props_offset,
+                ecnt * sizeof(struct kvk_ext_format_props));
+         pdev->ext_format_props_count = ecnt;
+      }
+   }
 
    pdev->queue_family_count = rep->queue_family_count ? 1 : 1;
    pdev->queue_family_props = (VkQueueFamilyProperties){
@@ -685,9 +734,13 @@ ks_enumerate_physical_devices(struct vk_instance *vk_instance)
    pdev->max_multi_draw_count = rep->max_multi_draw_count;
    pdev->ext_feature_bits = rep->ext_feature_bits;
    pdev->ext_feature_bits2 = rep->ext_feature_bits2;
+   pdev->ext_feature_bits3 = rep->ext_feature_bits3;
    pdev->max_xfb_streams = rep->max_xfb_streams;
    pdev->max_xfb_buffers = rep->max_xfb_buffers;
    pdev->max_push_descriptors = rep->max_push_descriptors;
+   pdev->wsi_linear_align_B = rep->wsi_linear_align_B ? rep->wsi_linear_align_B : 16u;
+   pdev->max_buffer_size = kosm_u64_get(rep->max_buffer_size);
+   pdev->max_custom_border_samplers = rep->max_custom_border_samplers;
 
    struct vk_device_extension_table supported_extensions;
    memset(&supported_extensions, 0, sizeof(supported_extensions));
@@ -864,6 +917,8 @@ ks_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
          memset(budget->heapUsage, 0, sizeof(budget->heapUsage));
          budget->heapBudget[0] = pdev->device_local_heap_size;
          budget->heapBudget[1] = pdev->host_visible_heap_size;
+         budget->heapUsage[0] = p_atomic_read(&pdev->heap_usage[0]);
+         budget->heapUsage[1] = p_atomic_read(&pdev->heap_usage[1]);
       }
    }
 }
@@ -880,6 +935,18 @@ ks_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
    vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
       p->queueFamilyProperties = pdev->queue_family_props;
    }
+}
+
+static const struct kvk_format_props *
+ks_lookup_format_props(const struct ks_physical_device *pdev, VkFormat format)
+{
+   if ((uint32_t)format < pdev->format_props_count)
+      return &pdev->format_props[format];
+   for (uint32_t i = 0; i < pdev->ext_format_props_count; i++) {
+      if (pdev->ext_format_props[i].format == (uint32_t)format)
+         return &pdev->ext_format_props[i].props;
+   }
+   return NULL;
 }
 
 static VkFormatFeatureFlags2
@@ -905,10 +972,11 @@ ks_linear_modifier_features(const struct ks_physical_device *pdev,
               VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
    }
 
-   if ((uint32_t)format < pdev->format_props_count) {
-      VkFormatFeatureFlags opt = pdev->format_props[format].optimal_tiling_features;
+   const struct kvk_format_props *src = ks_lookup_format_props(pdev, format);
+   if (src) {
+      VkFormatFeatureFlags2 opt = kosm_u64_get(src->optimal_tiling_features);
       if (opt)
-         base &= (VkFormatFeatureFlags2)opt |
+         base &= opt |
                  VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
                  VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
    }
@@ -922,13 +990,19 @@ ks_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
 {
    KS_FROM_HANDLE(ks_physical_device, pdev, physicalDevice);
 
-   VkFormatProperties fp = {0};
-   if ((uint32_t)format < pdev->format_props_count) {
-      const struct kvk_format_props *src = &pdev->format_props[format];
-      fp.linearTilingFeatures = src->linear_tiling_features;
-      fp.optimalTilingFeatures = src->optimal_tiling_features;
-      fp.bufferFeatures = src->buffer_features;
+   VkFormatFeatureFlags2 lin2 = 0, opt2 = 0, buf2 = 0;
+   const struct kvk_format_props *src = ks_lookup_format_props(pdev, format);
+   if (src) {
+      lin2 = kosm_u64_get(src->linear_tiling_features);
+      opt2 = kosm_u64_get(src->optimal_tiling_features);
+      buf2 = kosm_u64_get(src->buffer_features);
    }
+
+   VkFormatProperties fp = {
+      .linearTilingFeatures = (VkFormatFeatureFlags)(lin2 & 0xffffffffu),
+      .optimalTilingFeatures = (VkFormatFeatureFlags)(opt2 & 0xffffffffu),
+      .bufferFeatures = (VkFormatFeatureFlags)(buf2 & 0xffffffffu),
+   };
    pFormatProperties->formatProperties = fp;
 
    VkFormatFeatureFlags2 mod_features = ks_linear_modifier_features(pdev, format);
@@ -937,9 +1011,9 @@ ks_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
       switch (sType) {
       case VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3: {
          VkFormatProperties3 *fp3 = ext;
-         VkFormatFeatureFlags2 lin = fp.linearTilingFeatures;
-         VkFormatFeatureFlags2 opt = fp.optimalTilingFeatures;
-         VkFormatFeatureFlags2 buf = fp.bufferFeatures;
+         VkFormatFeatureFlags2 lin = lin2;
+         VkFormatFeatureFlags2 opt = opt2;
+         VkFormatFeatureFlags2 buf = buf2;
          if (pdev->features_1_0.shaderStorageImageReadWithoutFormat) {
             if (lin & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)
                lin |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
@@ -1003,6 +1077,9 @@ ks_GetPhysicalDeviceImageFormatProperties2(
 {
    KS_FROM_HANDLE(ks_physical_device, pdev, physicalDevice);
 
+   memset(&pImageFormatProperties->imageFormatProperties, 0,
+          sizeof(pImageFormatProperties->imageFormatProperties));
+
    const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info = NULL;
    const VkPhysicalDeviceExternalImageFormatInfo *ext_info = NULL;
    VkImageUsageFlags2KHR usage2 = pImageFormatInfo->usage;
@@ -1017,7 +1094,12 @@ ks_GetPhysicalDeviceImageFormatProperties2(
          break;
       case VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR: {
          const VkImageUsageFlags2CreateInfoKHR *u2 = ext;
-         usage2 |= u2->usage;
+         usage2 = u2->usage;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO: {
+         const VkImageStencilUsageCreateInfo *su = ext;
+         usage2 |= su->stencilUsage;
          break;
       }
       default:
@@ -1032,37 +1114,58 @@ ks_GetPhysicalDeviceImageFormatProperties2(
    if (is_drm_mod) {
       if (!mod_info || mod_info->drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
           pImageFormatInfo->type != VK_IMAGE_TYPE_2D ||
-          !ks_is_surface_format(pImageFormatInfo->format)) {
-         memset(&pImageFormatProperties->imageFormatProperties, 0,
-                sizeof(pImageFormatProperties->imageFormatProperties));
+          !ks_is_surface_format(pImageFormatInfo->format))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
-      }
       features = ks_linear_modifier_features(pdev, pImageFormatInfo->format);
-   } else if ((uint32_t)pImageFormatInfo->format < pdev->format_props_count) {
-      const struct kvk_format_props *src = &pdev->format_props[pImageFormatInfo->format];
-      features = (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)
-                    ? src->linear_tiling_features
-                    : src->optimal_tiling_features;
+   } else {
+      const struct kvk_format_props *src =
+         ks_lookup_format_props(pdev, pImageFormatInfo->format);
+      if (src) {
+         features = (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)
+                       ? kosm_u64_get(src->linear_tiling_features)
+                       : kosm_u64_get(src->optimal_tiling_features);
+      }
    }
 
-   if (features == 0) {
-      memset(&pImageFormatProperties->imageFormatProperties, 0,
-             sizeof(pImageFormatProperties->imageFormatProperties));
+   if (features == 0)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   }
 
-   if ((usage2 & VK_IMAGE_USAGE_SAMPLED_BIT) &&
-       !(features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT))
+   const bool is_ds_fmt =
+      (features & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+   const bool is_color_att =
+      (features & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) != 0;
+
+   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR) {
+      if (is_ds_fmt || pImageFormatInfo->type == VK_IMAGE_TYPE_3D)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+   if (pImageFormatInfo->type == VK_IMAGE_TYPE_3D && is_ds_fmt)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if ((usage2 & VK_IMAGE_USAGE_STORAGE_BIT) &&
-       !(features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if ((usage2 & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
-       !(features & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if ((usage2 & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
-       !(features & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   if (!(pImageFormatInfo->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)) {
+      if ((usage2 & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+          !(features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage2 & VK_IMAGE_USAGE_STORAGE_BIT) &&
+          !(features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage2 & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+          !(features & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage2 & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+          !(features & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage2 & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+          !(features & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage2 & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+          !(features & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage2 & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
+          !(features & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+                        VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
 
    VkExternalMemoryProperties ext_mem_props = {0};
    if (ext_info && ext_info->handleType != 0) {
@@ -1071,11 +1174,8 @@ ks_GetPhysicalDeviceImageFormatProperties2(
          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
       if (!(ext_info->handleType & surf_types) ||
           pImageFormatInfo->type != VK_IMAGE_TYPE_2D ||
-          !ks_is_surface_format(pImageFormatInfo->format)) {
-         memset(&pImageFormatProperties->imageFormatProperties, 0,
-                sizeof(pImageFormatProperties->imageFormatProperties));
+          !ks_is_surface_format(pImageFormatInfo->format))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
-      }
       ext_mem_props = (VkExternalMemoryProperties){
          .externalMemoryFeatures =
             VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT |
@@ -1086,24 +1186,40 @@ ks_GetPhysicalDeviceImageFormatProperties2(
       };
    }
 
-   VkExtent3D max_ext = { 16384, 16384, 1 };
-   uint32_t max_mip = 15;
-   uint32_t max_layers = 2048;
+   uint32_t max_dim_2d = pdev->props.limits.maxImageDimension2D
+                            ? pdev->props.limits.maxImageDimension2D
+                            : 16384u;
+   uint32_t max_dim_3d = pdev->props.limits.maxImageDimension3D
+                            ? pdev->props.limits.maxImageDimension3D
+                            : 2048u;
+   uint32_t max_layers_lim = pdev->props.limits.maxImageArrayLayers
+                                ? pdev->props.limits.maxImageArrayLayers
+                                : 2048u;
+   VkExtent3D max_ext = { max_dim_2d, max_dim_2d, 1 };
+   uint32_t max_mip = util_logbase2(max_dim_2d) + 1u;
+   uint32_t max_layers = max_layers_lim;
    VkSampleCountFlags samples = VK_SAMPLE_COUNT_1_BIT;
 
    switch (pImageFormatInfo->type) {
    case VK_IMAGE_TYPE_1D:
-      max_ext = (VkExtent3D){ 16384, 1, 1 };
+      max_ext = (VkExtent3D){ max_dim_2d, 1, 1 };
       break;
    case VK_IMAGE_TYPE_2D:
-      max_ext = (VkExtent3D){ 16384, 16384, 1 };
+      max_ext = (VkExtent3D){ max_dim_2d, max_dim_2d, 1 };
       if (pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
-          !(pImageFormatInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT))
-         samples = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+          !(pImageFormatInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+          !(usage2 & VK_IMAGE_USAGE_STORAGE_BIT) &&
+          (is_color_att || is_ds_fmt)) {
+         VkSampleCountFlags dev_samples = is_ds_fmt
+            ? pdev->props.limits.framebufferDepthSampleCounts
+            : pdev->props.limits.framebufferColorSampleCounts;
+         samples = dev_samples ? (dev_samples | VK_SAMPLE_COUNT_1_BIT)
+                               : (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
+      }
       break;
    case VK_IMAGE_TYPE_3D:
-      max_ext = (VkExtent3D){ 2048, 2048, 2048 };
-      max_mip = 12;
+      max_ext = (VkExtent3D){ max_dim_3d, max_dim_3d, max_dim_3d };
+      max_mip = util_logbase2(max_dim_3d) + 1u;
       max_layers = 1;
       break;
    default:
@@ -1122,7 +1238,7 @@ ks_GetPhysicalDeviceImageFormatProperties2(
       .maxMipLevels = max_mip,
       .maxArrayLayers = max_layers,
       .sampleCounts = samples,
-      .maxResourceSize = pdev->device_local_heap_size,
+      .maxResourceSize = UINT32_MAX,
    };
 
    vk_foreach_struct(sType, ext, pImageFormatProperties->pNext) {

@@ -79,8 +79,12 @@ ks_CreateDescriptorSetLayout(VkDevice _device,
          .immutable_sampler_offset = has_imm ? imm_cursor : 0xffffffffu,
          .binding_flags = bflags,
       };
-      if (has_imm)
+      if (has_imm) {
          imm_cursor += b->descriptorCount;
+         ks_imm_mask_set(dsl->imm_sampler_mask, b->binding);
+      }
+      if (!(bflags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT))
+         dsl->total_descs += b->descriptorCount;
       ks_bb_append(&bb, &kb, sizeof(kb), inline_buf);
    }
 
@@ -177,9 +181,13 @@ ks_CreatePipelineLayout(VkDevice _device,
    };
    ks_bb_append(&bb, &op, sizeof(op), inline_buf);
 
+   layout->set_count = pCreateInfo->setLayoutCount;
    for (uint32_t i = 0; i < pCreateInfo->setLayoutCount; i++) {
       KS_FROM_HANDLE(ks_descriptor_set_layout, dsl, pCreateInfo->pSetLayouts[i]);
       uint32_t dsl_id = dsl ? dsl->id : KVK_ID_NONE;
+      if (dsl && i < 32u)
+         memcpy(layout->set_imm_masks[i], dsl->imm_sampler_mask,
+                sizeof(dsl->imm_sampler_mask));
       ks_bb_append(&bb, &dsl_id, sizeof(dsl_id), inline_buf);
    }
 
@@ -244,6 +252,10 @@ ks_CreateDescriptorPool(VkDevice _device,
    }
 
    pool->flags = pCreateInfo->flags;
+   pool->max_sets = pCreateInfo->maxSets;
+   pool->alloc_sets = 0;
+   pool->total_descs = 0;
+   pool->used_descs = 0;
    list_inithead(&pool->sets);
 
    uint8_t inline_buf[512];
@@ -266,6 +278,7 @@ ks_CreateDescriptorPool(VkDevice _device,
          .type = pCreateInfo->pPoolSizes[i].type,
          .count = pCreateInfo->pPoolSizes[i].descriptorCount,
       };
+      pool->total_descs += ps.count;
       ks_bb_append(&bb, &ps, sizeof(ps), inline_buf);
    }
 
@@ -305,8 +318,10 @@ ks_DestroyDescriptorPool(VkDevice _device,
    if (!pool)
       return;
 
-   ks_descriptor_pool_free_local_sets(dev, pool);
+   /* Enqueue host destroy BEFORE releasing any set/pool IDs to prevent
+    * multi-threaded ID recycle from clobbering newly created objects. */
    ks_send_destroy(dev->ctx, KVK_OP_DESTROY_DESC_POOL, dev->id, pool->id);
+   ks_descriptor_pool_free_local_sets(dev, pool);
    ks_free_id(dev->ctx, pool->id);
    vk_object_free(&dev->vk, pAllocator, pool);
 }
@@ -319,8 +334,6 @@ ks_ResetDescriptorPool(VkDevice _device,
    KS_FROM_HANDLE(ks_device, dev, _device);
    KS_FROM_HANDLE(ks_descriptor_pool, pool, _descriptorPool);
 
-   ks_descriptor_pool_free_local_sets(dev, pool);
-
    struct kvk_op_reset_desc_pool op = {
       .hdr = { .op = KVK_OP_RESET_DESC_POOL, .flags = 0, .size = sizeof(op) },
       .dev_id = dev->id,
@@ -329,6 +342,9 @@ ks_ResetDescriptorPool(VkDevice _device,
       .pad = 0,
    };
    ks_call_async(dev->ctx, &op, sizeof(op), false);
+   ks_descriptor_pool_free_local_sets(dev, pool);
+   pool->alloc_sets = 0;
+   pool->used_descs = 0;
    return VK_SUCCESS;
 }
 
@@ -344,6 +360,16 @@ ks_AllocateDescriptorSets(VkDevice _device,
    if (count == 0)
       return VK_SUCCESS;
 
+   const VkDescriptorSetVariableDescriptorCountAllocateInfo *var_info = NULL;
+   vk_foreach_struct_const(sType, ext, pAllocateInfo->pNext) {
+      if (sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO) {
+         var_info = ext;
+         break;
+      }
+   }
+   bool has_var_counts = (var_info && var_info->descriptorSetCount >= count &&
+                          var_info->pDescriptorCounts != NULL);
+
    uint8_t inline_buf[512];
    struct ks_buf_builder bb;
    ks_bb_init(&bb, inline_buf, sizeof(inline_buf));
@@ -353,13 +379,16 @@ ks_AllocateDescriptorSets(VkDevice _device,
       .dev_id = dev->id,
       .pool_id = pool->id,
       .count = count,
-      .pad = 0,
+      .has_var_counts = has_var_counts ? 1u : 0u,
    };
    ks_bb_append(&bb, &op, sizeof(op), inline_buf);
 
+   uint32_t added_descs = 0;
    for (uint32_t i = 0; i < count; i++) {
       KS_FROM_HANDLE(ks_descriptor_set_layout, dsl, pAllocateInfo->pSetLayouts[i]);
       uint32_t dsl_id = dsl ? dsl->id : KVK_ID_NONE;
+      if (dsl)
+         added_descs += dsl->total_descs;
       ks_bb_append(&bb, &dsl_id, sizeof(dsl_id), inline_buf);
    }
 
@@ -393,9 +422,21 @@ ks_AllocateDescriptorSets(VkDevice _device,
          return vk_error(dev, VK_ERROR_OUT_OF_POOL_MEMORY);
       }
 
+      KS_FROM_HANDLE(ks_descriptor_set_layout, dsl_i, pAllocateInfo->pSetLayouts[i]);
+      if (dsl_i)
+         memcpy(set->imm_sampler_mask, dsl_i->imm_sampler_mask,
+                sizeof(dsl_i->imm_sampler_mask));
       list_addtail(&set->pool_link, &pool->sets);
       pDescriptorSets[i] = ks_descriptor_set_to_handle(set);
       ks_bb_append(&bb, &set->id, sizeof(set->id), inline_buf);
+   }
+
+   if (has_var_counts) {
+      for (uint32_t i = 0; i < count; i++) {
+         uint32_t vc = var_info->pDescriptorCounts[i];
+         added_descs += vc;
+         ks_bb_append(&bb, &vc, sizeof(vc), inline_buf);
+      }
    }
 
    if (bb.oom) {
@@ -411,8 +452,42 @@ ks_AllocateDescriptorSets(VkDevice _device,
    }
 
    ((struct kvk_rec_hdr *)bb.data)->size = bb.size;
+
+   /* Fall back to synchronous allocation whenever the pool could exhaust or
+    * fragment (freeable pools, variable-count sets, or approaching set/descriptor
+    * capacity) so engines reliably receive VK_ERROR_OUT_OF_POOL_MEMORY. */
+   const bool need_sync =
+      has_var_counts ||
+      (pool->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT) != 0 ||
+      (pool->alloc_sets + count > pool->max_sets) ||
+      (pool->total_descs > 0 &&
+       (uint64_t)pool->used_descs + added_descs > (uint64_t)pool->total_descs * 3u / 4u);
+
+   if (need_sync) {
+      struct kvk_reply_hdr rep = {0};
+      uint32_t rep_bytes = 0;
+      VkResult res = ks_call_sync(dev->ctx, bb.data, bb.size,
+                                  &rep, sizeof(rep), &rep_bytes);
+      ks_bb_fini(&bb, inline_buf);
+      if (res != VK_SUCCESS) {
+         for (uint32_t i = 0; i < count; i++) {
+            KS_FROM_HANDLE(ks_descriptor_set, s, pDescriptorSets[i]);
+            list_del(&s->pool_link);
+            ks_free_id(dev->ctx, s->id);
+            vk_object_free(&dev->vk, NULL, s);
+            pDescriptorSets[i] = VK_NULL_HANDLE;
+         }
+         return res;
+      }
+      pool->alloc_sets += count;
+      pool->used_descs += added_descs;
+      return VK_SUCCESS;
+   }
+
    ks_call_async(dev->ctx, bb.data, bb.size, false);
    ks_bb_fini(&bb, inline_buf);
+   pool->alloc_sets += count;
+   pool->used_descs += added_descs;
    return VK_SUCCESS;
 }
 
@@ -447,12 +522,10 @@ ks_FreeDescriptorSets(VkDevice _device,
       if (!set)
          continue;
       ks_bb_append(&bb, &set->id, sizeof(set->id), inline_buf);
-      list_del(&set->pool_link);
-      ks_free_id(dev->ctx, set->id);
-      vk_object_free(&dev->vk, NULL, set);
       actual++;
    }
 
+   /* Enqueue host free BEFORE freeing set IDs to avoid multi-threaded ID reuse races. */
    if (actual > 0 && !bb.oom) {
       struct kvk_op_free_desc_sets *hdr = (struct kvk_op_free_desc_sets *)bb.data;
       hdr->count = actual;
@@ -460,6 +533,17 @@ ks_FreeDescriptorSets(VkDevice _device,
       ks_call_async(dev->ctx, bb.data, bb.size, false);
    }
    ks_bb_fini(&bb, inline_buf);
+
+   for (uint32_t i = 0; i < descriptorSetCount; i++) {
+      KS_FROM_HANDLE(ks_descriptor_set, set, pDescriptorSets[i]);
+      if (!set)
+         continue;
+      list_del(&set->pool_link);
+      ks_free_id(dev->ctx, set->id);
+      vk_object_free(&dev->vk, NULL, set);
+      if (pool->alloc_sets > 0)
+         pool->alloc_sets--;
+   }
    return VK_SUCCESS;
 }
 
@@ -503,16 +587,12 @@ ks_UpdateDescriptorSets(VkDevice _device,
       ks_bb_append(&bb, &kw, sizeof(kw), inline_buf);
 
       if (kind == 0) {
+         bool imm_samp = dst && ks_imm_mask_test(dst->imm_sampler_mask, w->dstBinding);
          for (uint32_t j = 0; j < w->descriptorCount; j++) {
-            struct kvk_desc_img_info kii = {0};
-            if (w->pImageInfo) {
-               const VkDescriptorImageInfo *ii = &w->pImageInfo[j];
-               KS_FROM_HANDLE(ks_sampler, s, ii->sampler);
-               KS_FROM_HANDLE(ks_image_view, iv, ii->imageView);
-               kii.sampler_id = s ? s->id : KVK_ID_NONE;
-               kii.image_view_id = iv ? iv->id : KVK_ID_NONE;
-               kii.image_layout = ii->imageLayout;
-            }
+            struct kvk_desc_img_info kii =
+               ks_pack_desc_img_info(w->descriptorType,
+                                     w->pImageInfo ? &w->pImageInfo[j] : NULL,
+                                     imm_samp);
             ks_bb_append(&bb, &kii, sizeof(kii), inline_buf);
          }
       } else if (kind == 1) {
@@ -600,7 +680,23 @@ ks_CreateDescriptorUpdateTemplate(
 
    templ->bind_point = pCreateInfo->pipelineBindPoint;
 
-   KS_FROM_HANDLE(ks_descriptor_set_layout, dsl, pCreateInfo->descriptorSetLayout);
+   uint32_t dsl_id = KVK_ID_NONE;
+   if (pCreateInfo->templateType ==
+       VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS) {
+      if (pCreateInfo->pipelineLayout != VK_NULL_HANDLE) {
+         KS_FROM_HANDLE(ks_pipeline_layout, pl, pCreateInfo->pipelineLayout);
+         if (pl && pCreateInfo->set < 32u)
+            memcpy(templ->imm_sampler_mask, pl->set_imm_masks[pCreateInfo->set],
+                   sizeof(templ->imm_sampler_mask));
+      }
+   } else {
+      KS_FROM_HANDLE(ks_descriptor_set_layout, dsl, pCreateInfo->descriptorSetLayout);
+      if (dsl) {
+         dsl_id = dsl->id;
+         memcpy(templ->imm_sampler_mask, dsl->imm_sampler_mask,
+                sizeof(dsl->imm_sampler_mask));
+      }
+   }
 
    uint8_t inline_buf[1024];
    struct ks_buf_builder bb;
@@ -612,7 +708,7 @@ ks_CreateDescriptorUpdateTemplate(
                .size = 0 },
       .dev_id = dev->id,
       .tmpl_id = templ->id,
-      .dsl_id = dsl ? dsl->id : KVK_ID_NONE,
+      .dsl_id = dsl_id,
       .entry_count = templ->entry_count,
    };
    ks_bb_append(&bb, &op, sizeof(op), inline_buf);
@@ -694,18 +790,13 @@ ks_UpdateDescriptorSetWithTemplate(
       const VkDescriptorUpdateTemplateEntry *e = &templ->entries[i];
       uint32_t kind = ks_descriptor_payload_kind(e->descriptorType);
 
+      bool imm_samp = ks_imm_mask_test(templ->imm_sampler_mask, e->dstBinding) ||
+                      (dst && ks_imm_mask_test(dst->imm_sampler_mask, e->dstBinding));
       for (uint32_t j = 0; j < e->descriptorCount; j++) {
          const uint8_t *elem = src_bytes + e->offset + (size_t)j * e->stride;
          if (kind == 0) {
-            const VkDescriptorImageInfo *ii = (const VkDescriptorImageInfo *)elem;
-            KS_FROM_HANDLE(ks_sampler, s, ii->sampler);
-            KS_FROM_HANDLE(ks_image_view, iv, ii->imageView);
-            struct kvk_desc_img_info kii = {
-               .sampler_id = s ? s->id : KVK_ID_NONE,
-               .image_view_id = iv ? iv->id : KVK_ID_NONE,
-               .image_layout = ii->imageLayout,
-               .pad = 0,
-            };
+            struct kvk_desc_img_info kii = ks_pack_desc_img_info(
+               e->descriptorType, (const VkDescriptorImageInfo *)elem, imm_samp);
             ks_bb_append(&bb, &kii, sizeof(kii), inline_buf);
          } else if (kind == 1) {
             const VkDescriptorBufferInfo *bi = (const VkDescriptorBufferInfo *)elem;

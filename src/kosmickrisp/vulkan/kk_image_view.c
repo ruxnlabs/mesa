@@ -284,9 +284,9 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
       }
    }
 
-#if KK_PVG
-   /* The pvg bridge makes no texture when the task has no object number
-    * left (1023 a task): the view is refused then, not made with holes. */
+#if KK_PVG || KK_METAL
+   /* Refuse views with missing required native handles rather than returning
+    * VK_SUCCESS with a null texture / zero gpu_resource_id. */
    const VkImageUsageFlags attachment =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
@@ -299,6 +299,9 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
            !view->planes[plane].mtl_handle_input) ||
           ((view->vk.usage & attachment) &&
            !view->planes[plane].mtl_handle_render)) {
+         mesa_loge("kk_image_view_init: nil Metal view handle (fmt=%u usage=0x%x img_fmt=%u img_usage=0x%x)",
+                   (unsigned)view->vk.format, (unsigned)view->vk.usage,
+                   (unsigned)image->vk.format, (unsigned)image->vk.usage);
          kk_image_view_finish(dev, view);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }

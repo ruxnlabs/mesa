@@ -661,23 +661,51 @@ ks_DestroyEvent(VkDevice _device,
 VKAPI_ATTR VkResult VKAPI_CALL
 ks_GetEventStatus(VkDevice _device, VkEvent _event)
 {
+   KS_FROM_HANDLE(ks_device, dev, _device);
    KS_FROM_HANDLE(ks_event, ev, _event);
-   return ev->signaled ? VK_EVENT_SET : VK_EVENT_RESET;
+   if (!ev)
+      return VK_EVENT_RESET;
+   struct kvk_op_event_ctrl op = {
+      .hdr = { .op = KVK_OP_GET_EVENT_STATUS, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .event_id = ev->id,
+   };
+   struct kvk_reply_hdr rep = {0};
+   uint32_t written = 0;
+   return ks_call_sync(dev->ctx, &op, sizeof(op), &rep, sizeof(rep), &written);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
 ks_SetEvent(VkDevice _device, VkEvent _event)
 {
+   KS_FROM_HANDLE(ks_device, dev, _device);
    KS_FROM_HANDLE(ks_event, ev, _event);
+   if (!ev)
+      return VK_SUCCESS;
    ev->signaled = 1;
+   struct kvk_op_event_ctrl op = {
+      .hdr = { .op = KVK_OP_SET_EVENT, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .event_id = ev->id,
+   };
+   ks_call_async(dev->ctx, &op, sizeof(op), true);
    return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
 ks_ResetEvent(VkDevice _device, VkEvent _event)
 {
+   KS_FROM_HANDLE(ks_device, dev, _device);
    KS_FROM_HANDLE(ks_event, ev, _event);
+   if (!ev)
+      return VK_SUCCESS;
    ev->signaled = 0;
+   struct kvk_op_event_ctrl op = {
+      .hdr = { .op = KVK_OP_RESET_EVENT, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .event_id = ev->id,
+   };
+   ks_call_async(dev->ctx, &op, sizeof(op), true);
    return VK_SUCCESS;
 }
 
@@ -969,7 +997,7 @@ ks_QueueSubmit2(VkQueue _queue,
          waits[w_out++] = (struct kvk_sem_op){
             .sem_id = sem ? sem->id : KVK_ID_NONE,
             .event_slot = sem ? sem->event_slot : KVK_SYNC_NONE,
-            .stage_mask = (uint32_t)(si->stageMask & 0xffffffffu),
+            .stage_mask = ks_stage2_to_stage1(si->stageMask),
             .pad = 0,
             .value = kosm_u64_make(si->value),
          };
@@ -985,7 +1013,7 @@ ks_QueueSubmit2(VkQueue _queue,
          signals[sig] = (struct kvk_sem_op){
             .sem_id = sem ? sem->id : KVK_ID_NONE,
             .event_slot = sem ? sem->event_slot : KVK_SYNC_NONE,
-            .stage_mask = (uint32_t)(si->stageMask & 0xffffffffu),
+            .stage_mask = ks_stage2_to_stage1(si->stageMask),
             .pad = 0,
             .value = kosm_u64_make(si->value),
          };
@@ -1007,4 +1035,17 @@ ks_QueueSubmit2(VkQueue _queue,
    }
 
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_QueueBindSparse(VkQueue _queue,
+                   uint32_t bindInfoCount,
+                   const VkBindSparseInfo *pBindInfo,
+                   VkFence _fence)
+{
+   KS_FROM_HANDLE(ks_queue, q, _queue);
+   KS_FROM_HANDLE(ks_fence, fence, _fence);
+   if (bindInfoCount == 0 && fence)
+      return ks_submit_one(q, 0, NULL, 0, NULL, 0, NULL, NULL, fence);
+   return VK_ERROR_FEATURE_NOT_PRESENT;
 }

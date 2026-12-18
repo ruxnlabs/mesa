@@ -1063,6 +1063,12 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
          layout->size_B = layout->layer_stride_B;
          layout->level_offsets_B[0] = 0;
          layout->level_offsets_B[1] = layout->layer_stride_B;
+      } else {
+         mesa_loge("kk_image_init: rejected linear_pitch_override=%u (min_stride=%u align=%llu fmt=%u %ux%u)",
+                   linear_pitch_override, layout->linear_stride_B,
+                   (unsigned long long)layout->align_B,
+                   (unsigned)image->vk.format, image->vk.extent.width,
+                   image->vk.extent.height);
       }
    }
 #else

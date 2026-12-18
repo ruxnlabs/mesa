@@ -380,10 +380,28 @@ ks_CreateGraphicsPipelines(VkDevice _device,
       KS_FROM_HANDLE(ks_render_pass, rp, ci->renderPass);
 
       const VkPipelineRenderingCreateInfo *dyn_ren = NULL;
+      bool has_flags2 = false;
+      VkPipelineCreateFlags2 flags2 = 0;
       vk_foreach_struct_const(sType, ext, ci->pNext) {
          if (sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
-            dyn_ren = ext;
-            break;
+            if (ci->renderPass == VK_NULL_HANDLE)
+               dyn_ren = ext;
+         } else if (sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO) {
+            const VkPipelineCreateFlags2CreateInfo *f2 = ext;
+            has_flags2 = true;
+            flags2 = f2->flags & ~(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT |
+                                   VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT);
+         }
+      }
+
+      bool dyn_vp = false, dyn_sc = false;
+      if (ci->pDynamicState && ci->pDynamicState->pDynamicStates) {
+         for (uint32_t d = 0; d < ci->pDynamicState->dynamicStateCount; d++) {
+            VkDynamicState ds = ci->pDynamicState->pDynamicStates[d];
+            if (ds == VK_DYNAMIC_STATE_VIEWPORT || ds == VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT)
+               dyn_vp = true;
+            if (ds == VK_DYNAMIC_STATE_SCISSOR || ds == VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT)
+               dyn_sc = true;
          }
       }
 
@@ -406,7 +424,10 @@ ks_CreateGraphicsPipelines(VkDevice _device,
       op.hdr.op = KVK_OP_CREATE_GRAPHICS_PIPELINE;
       op.dev_id = dev->id;
       op.pipe_id = pipe->id;
-      op.flags = ci->flags;
+      op.flags = ci->flags & ~(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT |
+                               VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT);
+      op.has_flags2 = has_flags2 ? 1u : 0u;
+      op.flags2 = kosm_u64_make(flags2);
       op.layout_id = layout ? layout->id : KVK_ID_NONE;
       op.rp_id = rp ? rp->id : KVK_ID_NONE;
       op.subpass = ci->subpass;
@@ -430,10 +451,10 @@ ks_CreateGraphicsPipelines(VkDevice _device,
       if (ci->pViewportState) {
          op.has_viewport_state = 1;
          op.viewport_count = ci->pViewportState->viewportCount;
-         op.has_viewports = (ci->pViewportState->pViewports != NULL &&
+         op.has_viewports = (!dyn_vp && ci->pViewportState->pViewports != NULL &&
                              ci->pViewportState->viewportCount > 0) ? 1u : 0u;
          op.scissor_count = ci->pViewportState->scissorCount;
-         op.has_scissors = (ci->pViewportState->pScissors != NULL &&
+         op.has_scissors = (!dyn_sc && ci->pViewportState->pScissors != NULL &&
                             ci->pViewportState->scissorCount > 0) ? 1u : 0u;
 
          vk_foreach_struct_const(sType, ext, ci->pViewportState->pNext) {
@@ -529,6 +550,21 @@ ks_CreateGraphicsPipelines(VkDevice _device,
          op.logic_op = cb->logicOp;
          op.blend_att_count = cb->attachmentCount;
          memcpy(op.blend_constants, cb->blendConstants, sizeof(op.blend_constants));
+
+         vk_foreach_struct_const(sType, ext, cb->pNext) {
+            if (sType == VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT) {
+               const VkPipelineColorWriteCreateInfoEXT *cw = ext;
+               op.has_color_write_enable = 1u;
+               op.color_write_enable_count = MIN2(cw->attachmentCount, 32u);
+               uint32_t mask = 0;
+               for (uint32_t k = 0; k < op.color_write_enable_count; k++) {
+                  if (cw->pColorWriteEnables && cw->pColorWriteEnables[k])
+                     mask |= 1u << k;
+               }
+               op.color_write_enable_mask = mask;
+               break;
+            }
+         }
       }
 
       if (ci->pDynamicState) {
@@ -700,6 +736,7 @@ ks_CreateComputePipelines(VkDevice _device,
                           VkPipeline *pPipelines)
 {
    KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_pipeline_cache, cache, pipelineCache);
 
    for (uint32_t i = 0; i < createInfoCount; i++)
       pPipelines[i] = VK_NULL_HANDLE;
@@ -721,6 +758,18 @@ ks_CreateComputePipelines(VkDevice _device,
 
       KS_FROM_HANDLE(ks_pipeline_layout, layout, ci->layout);
 
+      bool has_flags2 = false;
+      VkPipelineCreateFlags2 flags2 = 0;
+      vk_foreach_struct_const(sType, ext, ci->pNext) {
+         if (sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO) {
+            const VkPipelineCreateFlags2CreateInfo *f2 = ext;
+            has_flags2 = true;
+            flags2 = f2->flags & ~(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT |
+                                   VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT);
+            break;
+         }
+      }
+
       uint8_t inline_buf[512];
       struct ks_buf_builder bb;
       ks_bb_init(&bb, inline_buf, sizeof(inline_buf));
@@ -729,8 +778,12 @@ ks_CreateComputePipelines(VkDevice _device,
          .hdr = { .op = KVK_OP_CREATE_COMPUTE_PIPELINE, .flags = 0, .size = 0 },
          .dev_id = dev->id,
          .pipe_id = pipe->id,
-         .flags = ci->flags,
+         .flags = ci->flags & ~(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT |
+                                VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT),
          .layout_id = layout ? layout->id : KVK_ID_NONE,
+         .pipe_cache_id = cache ? cache->id : KVK_ID_NONE,
+         .has_flags2 = has_flags2 ? 1u : 0u,
+         .flags2 = kosm_u64_make(flags2),
       };
       ks_bb_append(&bb, &op, sizeof(op), inline_buf);
       VkShaderModule temp_mod = VK_NULL_HANDLE;

@@ -61,6 +61,7 @@ struct kh_vk_host {
    PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
    PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
    PFN_vkGetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties;
+   PFN_vkGetPhysicalDeviceFormatProperties2 GetPhysicalDeviceFormatProperties2;
    PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties;
    PFN_vkCreateDevice CreateDevice;
    PFN_vkGetDeviceProcAddr GetDeviceProcAddr;
@@ -92,11 +93,25 @@ struct kh_vk_host {
    VkPhysicalDeviceIndexTypeUint8Features feats_index_uint8;
    VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT feats_list_restart;
    VkPhysicalDeviceInlineUniformBlockFeatures feats_inline_ubo;
+   /* Audit: 9 missing advertised extension features + extra properties */
+   VkPhysicalDeviceMaintenance5Features feats_maint5;
+   VkPhysicalDeviceShaderAtomicFloatFeaturesEXT feats_atomic_float;
+   VkPhysicalDevice4444FormatsFeaturesEXT feats_4444_formats;
+   VkPhysicalDeviceImage2DViewOf3DFeaturesEXT feats_image_2d_of_3d;
+   VkPhysicalDeviceVertexAttributeRobustnessFeaturesEXT feats_vertex_attr_rob;
+   VkPhysicalDeviceShaderFloatControls2Features feats_float_controls2;
+   VkPhysicalDeviceShaderSubgroupRotateFeatures feats_subgroup_rotate;
+   VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR feats_subgroup_unif_cf;
+   VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR feats_wg_mem_explicit;
+   VkPhysicalDeviceVulkan13Properties props13;
+   VkPhysicalDeviceCustomBorderColorPropertiesEXT props_custom_border;
    bool has_feats2;
    VkPhysicalDeviceMemoryProperties mem_props;
    VkQueueFamilyProperties qf_props[8];
    uint32_t qf_count;
    struct kvk_format_props fmt_props[KVK_FORMAT_PROPS_COUNT];
+   struct kvk_ext_format_props ext_fmt_props[KVK_EXT_FORMAT_PROPS_MAX];
+   uint32_t ext_fmt_props_count;
 
    /* Filtered device extensions exposed to guest */
    struct kvk_ext_prop *exts;
@@ -131,13 +146,26 @@ struct kh_vk_host {
    bool has_ext_index_uint8;
    bool has_ext_list_restart;
    bool has_ext_inline_ubo;
+   bool has_khr_maint5;
+   bool has_ext_atomic_float;
+   bool has_ext_4444_formats;
+   bool has_ext_image_2d_of_3d;
+   bool has_ext_vertex_attr_rob;
+   bool has_khr_float_controls2;
+   bool has_khr_subgroup_rotate;
+   bool has_khr_subgroup_unif_cf;
+   bool has_khr_wg_mem_explicit;
 
    uint32_t max_multi_draw_count;
    uint32_t ext_feature_bits;
    uint32_t ext_feature_bits2;
+   uint32_t ext_feature_bits3;
    uint32_t max_xfb_streams;
    uint32_t max_xfb_buffers;
    uint32_t max_push_descriptors;
+   uint32_t wsi_linear_align_B;
+   uint64_t max_buffer_size;
+   uint32_t max_custom_border_samplers;
 
    uint32_t device_local_mem_type;
    uint32_t host_import_mem_type;
@@ -233,6 +261,7 @@ struct kvk_dev_fns {
    PFN_vkFreeDescriptorSets FreeDescriptorSets;
    PFN_vkUpdateDescriptorSets UpdateDescriptorSets;
    PFN_vkCreateRenderPass CreateRenderPass;
+   PFN_vkCreateRenderPass2 CreateRenderPass2;
    PFN_vkDestroyRenderPass DestroyRenderPass;
    PFN_vkCreateFramebuffer CreateFramebuffer;
    PFN_vkDestroyFramebuffer DestroyFramebuffer;
@@ -252,6 +281,9 @@ struct kvk_dev_fns {
    PFN_vkResetQueryPool ResetQueryPool;
    PFN_vkCreateEvent CreateEvent;
    PFN_vkDestroyEvent DestroyEvent;
+   PFN_vkSetEvent SetEvent;
+   PFN_vkResetEvent ResetEvent;
+   PFN_vkGetEventStatus GetEventStatus;
    PFN_vkCreatePipelineCache CreatePipelineCache;
    PFN_vkDestroyPipelineCache DestroyPipelineCache;
    PFN_vkGetPipelineCacheData GetPipelineCacheData;
@@ -349,6 +381,8 @@ struct kvk_dev_fns {
    PFN_vkCmdSetEvent CmdSetEvent;
    PFN_vkCmdResetEvent CmdResetEvent;
    PFN_vkCmdWaitEvents CmdWaitEvents;
+   PFN_vkCmdDispatchBase CmdDispatchBase;
+   PFN_vkCmdBindIndexBuffer2 CmdBindIndexBuffer2;
 };
 
 struct kvk_host_queue;
@@ -370,15 +404,20 @@ struct kvk_host_queue {
    uint32_t queue_family_index;
    uint32_t queue_index;
    VkCommandPool pools[KVK_CB_SLOTS];
-   VkCommandBuffer cbs[KVK_CB_SLOTS];
+   VkCommandBuffer *slot_cbs[KVK_CB_SLOTS];
+   uint32_t slot_cb_cap[KVK_CB_SLOTS];
    uint64_t slot_seq[KVK_CB_SLOTS];
    uint32_t next_slot;
    VkSemaphore timeline_sem;
    uint64_t submitted_seq;
    _Atomic uint64_t completed_seq;
-   /* Wave 3A: Host submit coalescing state (kvk-decode thread only) */
+   /* Wave 3A: Host submit coalescing state (kvk-decode thread only).
+    * Each guest CB is recorded into its own native VkCommandBuffer inside
+    * slot_cbs[coalesce_slot] and batched into one vkQueueSubmit to avoid
+    * any command-buffer state leakage across guest CB boundaries. */
    bool coalesce_open;
    uint32_t coalesce_slot;
+   uint32_t coalesce_cb_count;
    uint32_t coalesce_count;
    uint64_t coalesce_last_commit;
    uint32_t coalesce_queue_idx;
@@ -410,7 +449,7 @@ struct kvk_ref_handle {
    _Atomic uint32_t refs;
 };
 
-#define KVK_COMPILE_WORKERS 4u
+#define KVK_COMPILE_WORKERS 6u
 
 struct kvk_compile_job {
    struct kvk_compile_job *next;
@@ -419,6 +458,7 @@ struct kvk_compile_job {
    struct kvk_host_obj *pipe_obj;
    uint32_t pipe_id;
    bool is_compute;
+   _Atomic uint32_t detached;
    uint8_t *payload;
    uint32_t payload_size;
    struct kvk_ref_handle *layout;
@@ -498,6 +538,8 @@ struct kh_vk_ctx {
    uint64_t guest_submits;
    uint64_t native_submits;
    uint64_t coalesced_submits;
+   uint32_t async_err_logs;
+   uint32_t bad_bind_logs;
 };
 
 /* ------------------------------------------------------------------------
@@ -653,6 +695,31 @@ kvk_wait_pending_compiles(struct kh_vk_ctx *vk)
    while (vk->pending_compiles > 0)
       pthread_cond_wait(&vk->compile_cond, &vk->compile_lock);
    pthread_mutex_unlock(&vk->compile_lock);
+}
+
+static void kvk_obj_clear(struct kh_vk_ctx *vk, uint32_t id);
+
+static void
+kvk_pipe_detach_or_destroy(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
+                           struct kvk_host_obj *o, uint32_t id)
+{
+   VkPipeline pipe = VK_NULL_HANDLE;
+   pthread_mutex_lock(&vk->compile_lock);
+   uint8_t st = atomic_load_explicit(&o->state, memory_order_acquire);
+   if (st == KVK_OBJ_STATE_PENDING && o->extra) {
+      struct kvk_compile_job *j = o->extra;
+      atomic_store_explicit(&j->detached, 1u, memory_order_release);
+      o->extra = NULL;
+      pthread_mutex_unlock(&vk->compile_lock);
+      kvk_obj_clear(vk, id);
+      return;
+   }
+   pipe = (VkPipeline)(uintptr_t)o->vk_handle;
+   o->extra = NULL;
+   pthread_mutex_unlock(&vk->compile_lock);
+   if (pipe && hdev && hdev->dev && hdev->fn.DestroyPipeline)
+      hdev->fn.DestroyPipeline(hdev->dev, pipe, NULL);
+   kvk_obj_clear(vk, id);
 }
 
 static void kvk_compile_pool_start(struct kosm_host *h, struct kh_vk_host *vk);
@@ -878,6 +945,9 @@ kh_vk_host_init(struct kosm_host *h)
    }
 
    setenv("KK_LAZY_LIB", "1", 0);
+   /* Match Wave 4 --kosm default so depth prepasses (LESS_OR_EQUAL) and
+    * separately compiled color passes (EQUAL) compute invariant vertex positions. */
+   setenv("vs_position_always_invariant", "true", 0);
    vk->set_mtl_device(h->device);
 
    PFN_vkCreateInstance CreateInstance =
@@ -922,6 +992,10 @@ kh_vk_host_init(struct kosm_host *h)
    KVK_LOAD_INST(GetPhysicalDeviceMemoryProperties);
    KVK_LOAD_INST(GetPhysicalDeviceQueueFamilyProperties);
    KVK_LOAD_INST(GetPhysicalDeviceFormatProperties);
+   KVK_LOAD_INST(GetPhysicalDeviceFormatProperties2);
+   if (!vk->GetPhysicalDeviceFormatProperties2)
+      vk->GetPhysicalDeviceFormatProperties2 =
+         (PFN_vkGetPhysicalDeviceFormatProperties2)vk->get_inst_proc(vk->instance, "vkGetPhysicalDeviceFormatProperties2KHR");
    KVK_LOAD_INST(EnumerateDeviceExtensionProperties);
    KVK_LOAD_INST(CreateDevice);
    KVK_LOAD_INST(GetDeviceProcAddr);
@@ -1010,6 +1084,24 @@ kh_vk_host_init(struct kosm_host *h)
                vk->has_ext_list_restart = true;
             else if (strcmp(en, "VK_EXT_inline_uniform_block") == 0)
                vk->has_ext_inline_ubo = true;
+            else if (strcmp(en, "VK_KHR_maintenance5") == 0)
+               vk->has_khr_maint5 = true;
+            else if (strcmp(en, "VK_EXT_shader_atomic_float") == 0)
+               vk->has_ext_atomic_float = true;
+            else if (strcmp(en, "VK_EXT_4444_formats") == 0)
+               vk->has_ext_4444_formats = true;
+            else if (strcmp(en, "VK_EXT_image_2d_view_of_3d") == 0)
+               vk->has_ext_image_2d_of_3d = true;
+            else if (strcmp(en, "VK_EXT_vertex_attribute_robustness") == 0)
+               vk->has_ext_vertex_attr_rob = true;
+            else if (strcmp(en, "VK_KHR_shader_float_controls2") == 0)
+               vk->has_khr_float_controls2 = true;
+            else if (strcmp(en, "VK_KHR_shader_subgroup_rotate") == 0)
+               vk->has_khr_subgroup_rotate = true;
+            else if (strcmp(en, "VK_KHR_shader_subgroup_uniform_control_flow") == 0)
+               vk->has_khr_subgroup_unif_cf = true;
+            else if (strcmp(en, "VK_KHR_workgroup_memory_explicit_layout") == 0)
+               vk->has_khr_wg_mem_explicit = true;
             if (kvk_ext_is_filtered(en))
                continue;
             struct kvk_ext_prop *ep = &vk->exts[vk->ext_count++];
@@ -1060,6 +1152,24 @@ kh_vk_host_init(struct kosm_host *h)
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES);
       KVK_CHAIN_FEAT(vk->has_ext_list_restart, feats_list_restart,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT);
+      KVK_CHAIN_FEAT(vk->has_khr_maint5, feats_maint5,
+                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES);
+      KVK_CHAIN_FEAT(vk->has_ext_atomic_float, feats_atomic_float,
+                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT);
+      KVK_CHAIN_FEAT(vk->has_ext_4444_formats, feats_4444_formats,
+                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT);
+      KVK_CHAIN_FEAT(vk->has_ext_image_2d_of_3d, feats_image_2d_of_3d,
+                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT);
+      KVK_CHAIN_FEAT(vk->has_ext_vertex_attr_rob, feats_vertex_attr_rob,
+                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_ROBUSTNESS_FEATURES_EXT);
+      KVK_CHAIN_FEAT(vk->has_khr_float_controls2, feats_float_controls2,
+                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES);
+      KVK_CHAIN_FEAT(vk->has_khr_subgroup_rotate, feats_subgroup_rotate,
+                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES);
+      KVK_CHAIN_FEAT(vk->has_khr_subgroup_unif_cf, feats_subgroup_unif_cf,
+                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR);
+      KVK_CHAIN_FEAT(vk->has_khr_wg_mem_explicit, feats_wg_mem_explicit,
+                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR);
       if (vk->props.apiVersion >= VK_API_VERSION_1_3) {
          KVK_CHAIN_FEAT(true, feats13, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
       } else {
@@ -1099,6 +1209,17 @@ kh_vk_host_init(struct kosm_host *h)
          vk->props_push_desc.pNext = ppnext;
          ppnext = &vk->props_push_desc;
       }
+      if (vk->has_ext_custom_border) {
+         vk->props_custom_border.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT;
+         vk->props_custom_border.pNext = ppnext;
+         ppnext = &vk->props_custom_border;
+      }
+      if (vk->props.apiVersion >= VK_API_VERSION_1_3) {
+         vk->props13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+         vk->props13.pNext = ppnext;
+         ppnext = &vk->props13;
+      }
       if (ppnext) {
          VkPhysicalDeviceProperties2 p2 = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -1107,6 +1228,9 @@ kh_vk_host_init(struct kosm_host *h)
          vk->GetPhysicalDeviceProperties2(vk->phys, &p2);
       }
    }
+   vk->max_buffer_size = vk->props13.maxBufferSize;
+   vk->max_custom_border_samplers = vk->props_custom_border.maxCustomBorderColorSamplers;
+   vk->wsi_linear_align_B = 16u;
 
    if (vk->feats13.dynamicRendering)
       vk->ext_feature_bits |= KVK_EXT_FEAT_DYNAMIC_RENDERING;
@@ -1191,6 +1315,35 @@ kh_vk_host_init(struct kosm_host *h)
    if (vk->feats13.inlineUniformBlock ||
        (vk->has_ext_inline_ubo && vk->feats_inline_ubo.inlineUniformBlock))
       vk->ext_feature_bits2 |= KVK_EXT_FEAT2_INLINE_UBO;
+   if (vk->feats12.samplerFilterMinmax)
+      vk->ext_feature_bits2 |= KVK_EXT_FEAT2_SAMPLER_MINMAX;
+
+   if (vk->has_khr_maint5 && vk->feats_maint5.maintenance5)
+      vk->ext_feature_bits3 |= KVK_EXT_FEAT3_MAINTENANCE5;
+   if (vk->has_ext_atomic_float &&
+       (vk->feats_atomic_float.shaderBufferFloat32Atomics ||
+        vk->feats_atomic_float.shaderBufferFloat32AtomicAdd ||
+        vk->feats_atomic_float.shaderSharedFloat32Atomics ||
+        vk->feats_atomic_float.shaderSharedFloat32AtomicAdd ||
+        vk->feats_atomic_float.shaderImageFloat32Atomics ||
+        vk->feats_atomic_float.shaderImageFloat32AtomicAdd))
+      vk->ext_feature_bits3 |= KVK_EXT_FEAT3_ATOMIC_FLOAT;
+   if (vk->has_ext_4444_formats &&
+       (vk->feats_4444_formats.formatA4R4G4B4 || vk->feats_4444_formats.formatA4B4G4R4))
+      vk->ext_feature_bits3 |= KVK_EXT_FEAT3_4444_FORMATS;
+   if (vk->has_ext_image_2d_of_3d &&
+       (vk->feats_image_2d_of_3d.image2DViewOf3D || vk->feats_image_2d_of_3d.sampler2DViewOf3D))
+      vk->ext_feature_bits3 |= KVK_EXT_FEAT3_IMAGE_2D_OF_3D;
+   if (vk->has_ext_vertex_attr_rob && vk->feats_vertex_attr_rob.vertexAttributeRobustness)
+      vk->ext_feature_bits3 |= KVK_EXT_FEAT3_VERTEX_ATTR_ROB;
+   if (vk->has_khr_float_controls2 && vk->feats_float_controls2.shaderFloatControls2)
+      vk->ext_feature_bits3 |= KVK_EXT_FEAT3_FLOAT_CONTROLS2;
+   if (vk->has_khr_subgroup_rotate && vk->feats_subgroup_rotate.shaderSubgroupRotate)
+      vk->ext_feature_bits3 |= KVK_EXT_FEAT3_SUBGROUP_ROTATE;
+   if (vk->has_khr_subgroup_unif_cf && vk->feats_subgroup_unif_cf.shaderSubgroupUniformControlFlow)
+      vk->ext_feature_bits3 |= KVK_EXT_FEAT3_SUBGROUP_UNIF_CF;
+   if (vk->has_khr_wg_mem_explicit && vk->feats_wg_mem_explicit.workgroupMemoryExplicitLayout)
+      vk->ext_feature_bits3 |= KVK_EXT_FEAT3_WG_MEM_EXPLICIT;
 
    vk->GetPhysicalDeviceMemoryProperties(vk->phys, &vk->mem_props);
 
@@ -1202,11 +1355,59 @@ kh_vk_host_init(struct kosm_host *h)
    }
 
    for (uint32_t f = 0; f < KVK_FORMAT_PROPS_COUNT; f++) {
-      VkFormatProperties fp = {0};
-      vk->GetPhysicalDeviceFormatProperties(vk->phys, (VkFormat)f, &fp);
-      vk->fmt_props[f].linear_tiling_features = fp.linearTilingFeatures;
-      vk->fmt_props[f].optimal_tiling_features = fp.optimalTilingFeatures;
-      vk->fmt_props[f].buffer_features = fp.bufferFeatures;
+      if (vk->GetPhysicalDeviceFormatProperties2) {
+         VkFormatProperties3 fp3 = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
+         VkFormatProperties2 fp2 = {
+            .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+            .pNext = &fp3,
+         };
+         vk->GetPhysicalDeviceFormatProperties2(vk->phys, (VkFormat)f, &fp2);
+         vk->fmt_props[f].linear_tiling_features = kosm_u64_make(
+            fp3.linearTilingFeatures ? fp3.linearTilingFeatures : (uint64_t)fp2.formatProperties.linearTilingFeatures);
+         vk->fmt_props[f].optimal_tiling_features = kosm_u64_make(
+            fp3.optimalTilingFeatures ? fp3.optimalTilingFeatures : (uint64_t)fp2.formatProperties.optimalTilingFeatures);
+         vk->fmt_props[f].buffer_features = kosm_u64_make(
+            fp3.bufferFeatures ? fp3.bufferFeatures : (uint64_t)fp2.formatProperties.bufferFeatures);
+      } else {
+         VkFormatProperties fp = {0};
+         vk->GetPhysicalDeviceFormatProperties(vk->phys, (VkFormat)f, &fp);
+         vk->fmt_props[f].linear_tiling_features = kosm_u64_make(fp.linearTilingFeatures);
+         vk->fmt_props[f].optimal_tiling_features = kosm_u64_make(fp.optimalTilingFeatures);
+         vk->fmt_props[f].buffer_features = kosm_u64_make(fp.bufferFeatures);
+      }
+   }
+
+   /* Query extension formats outside 0..184 (VK_EXT_4444_formats) */
+   static const VkFormat k_ext_fmts[] = {
+      VK_FORMAT_A4R4G4B4_UNORM_PACK16,
+      VK_FORMAT_A4B4G4R4_UNORM_PACK16,
+   };
+   vk->ext_fmt_props_count = 0;
+   for (uint32_t i = 0; i < (uint32_t)(sizeof(k_ext_fmts) / sizeof(k_ext_fmts[0])) &&
+                        vk->ext_fmt_props_count < KVK_EXT_FORMAT_PROPS_MAX; i++) {
+      struct kvk_ext_format_props *ef = &vk->ext_fmt_props[vk->ext_fmt_props_count++];
+      ef->format = (uint32_t)k_ext_fmts[i];
+      ef->pad = 0;
+      if (vk->GetPhysicalDeviceFormatProperties2) {
+         VkFormatProperties3 fp3 = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
+         VkFormatProperties2 fp2 = {
+            .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+            .pNext = &fp3,
+         };
+         vk->GetPhysicalDeviceFormatProperties2(vk->phys, k_ext_fmts[i], &fp2);
+         ef->props.linear_tiling_features = kosm_u64_make(
+            fp3.linearTilingFeatures ? fp3.linearTilingFeatures : (uint64_t)fp2.formatProperties.linearTilingFeatures);
+         ef->props.optimal_tiling_features = kosm_u64_make(
+            fp3.optimalTilingFeatures ? fp3.optimalTilingFeatures : (uint64_t)fp2.formatProperties.optimalTilingFeatures);
+         ef->props.buffer_features = kosm_u64_make(
+            fp3.bufferFeatures ? fp3.bufferFeatures : (uint64_t)fp2.formatProperties.bufferFeatures);
+      } else {
+         VkFormatProperties fp = {0};
+         vk->GetPhysicalDeviceFormatProperties(vk->phys, k_ext_fmts[i], &fp);
+         ef->props.linear_tiling_features = kosm_u64_make(fp.linearTilingFeatures);
+         ef->props.optimal_tiling_features = kosm_u64_make(fp.optimalTilingFeatures);
+         ef->props.buffer_features = kosm_u64_make(fp.bufferFeatures);
+      }
    }
 
    /* Pick native memory type indices for Type 0 (DEVICE_LOCAL MTLHeap) and
@@ -1318,6 +1519,10 @@ kvk_load_dev_fns(struct kh_vk_host *vhost, VkDevice dev, struct kvk_dev_fns *fn)
    KVK_DPROC(FreeDescriptorSets);
    KVK_DPROC(UpdateDescriptorSets);
    KVK_DPROC(CreateRenderPass);
+   KVK_DPROC(CreateRenderPass2);
+   if (!fn->CreateRenderPass2)
+      fn->CreateRenderPass2 =
+         (PFN_vkCreateRenderPass2)vhost->GetDeviceProcAddr(dev, "vkCreateRenderPass2KHR");
    KVK_DPROC(DestroyRenderPass);
    KVK_DPROC(CreateFramebuffer);
    KVK_DPROC(DestroyFramebuffer);
@@ -1349,6 +1554,9 @@ kvk_load_dev_fns(struct kh_vk_host *vhost, VkDevice dev, struct kvk_dev_fns *fn)
          (PFN_vkResetQueryPool)vhost->GetDeviceProcAddr(dev, "vkResetQueryPoolEXT");
    KVK_DPROC(CreateEvent);
    KVK_DPROC(DestroyEvent);
+   KVK_DPROC(SetEvent);
+   KVK_DPROC(ResetEvent);
+   KVK_DPROC(GetEventStatus);
    KVK_DPROC(CreatePipelineCache);
    KVK_DPROC(DestroyPipelineCache);
    KVK_DPROC(GetPipelineCacheData);
@@ -1521,6 +1729,14 @@ kvk_load_dev_fns(struct kh_vk_host *vhost, VkDevice dev, struct kvk_dev_fns *fn)
    KVK_DPROC(CmdSetEvent);
    KVK_DPROC(CmdResetEvent);
    KVK_DPROC(CmdWaitEvents);
+   KVK_DPROC(CmdDispatchBase);
+   if (!fn->CmdDispatchBase)
+      fn->CmdDispatchBase =
+         (PFN_vkCmdDispatchBase)vhost->GetDeviceProcAddr(dev, "vkCmdDispatchBaseKHR");
+   KVK_DPROC(CmdBindIndexBuffer2);
+   if (!fn->CmdBindIndexBuffer2)
+      fn->CmdBindIndexBuffer2 =
+         (PFN_vkCmdBindIndexBuffer2)vhost->GetDeviceProcAddr(dev, "vkCmdBindIndexBuffer2KHR");
 #undef KVK_DPROC
 
    return fn->DestroyDevice && fn->DeviceWaitIdle && fn->GetDeviceQueue &&
@@ -1533,12 +1749,15 @@ kvk_load_dev_fns(struct kh_vk_host *vhost, VkDevice dev, struct kvk_dev_fns *fn)
 }
 
 static void
-kvk_desc_pool_clear_sets(struct kh_vk_ctx *vk, struct kvk_host_desc_pool *dp)
+kvk_desc_pool_clear_sets(struct kh_vk_ctx *vk, struct kvk_host_desc_pool *dp, uint32_t pool_id)
 {
    if (!dp)
       return;
-   for (uint32_t i = 0; i < dp->count; i++)
-      kvk_obj_clear(vk, dp->set_ids[i]);
+   for (uint32_t i = 0; i < dp->count; i++) {
+      struct kvk_host_obj *so = kvk_obj_get(vk, dp->set_ids[i], KVK_OBJ_DESC_SET);
+      if (so && so->aux == pool_id)
+         kvk_obj_clear(vk, dp->set_ids[i]);
+   }
    dp->count = 0;
 }
 
@@ -1595,7 +1814,35 @@ kvk_destroy_host_queue(struct kvk_host_queue *hq)
       if (hq->timeline_sem)
          hdev->fn.DestroySemaphore(hdev->dev, hq->timeline_sem, NULL);
    }
+   for (uint32_t i = 0; i < KVK_CB_SLOTS; i++)
+      free(hq->slot_cbs[i]);
    free(hq);
+}
+
+static VkCommandBuffer
+kvk_queue_slot_get_cb(struct kvk_host_queue *hq, uint32_t slot, uint32_t idx)
+{
+   if (idx < hq->slot_cb_cap[slot])
+      return hq->slot_cbs[slot][idx];
+   uint32_t old_cap = hq->slot_cb_cap[slot];
+   uint32_t new_cap = old_cap ? old_cap * 2u : 8u;
+   while (new_cap <= idx)
+      new_cap *= 2u;
+   VkCommandBuffer *arr = realloc(hq->slot_cbs[slot], (size_t)new_cap * sizeof(*arr));
+   if (!arr)
+      return VK_NULL_HANDLE;
+   hq->slot_cbs[slot] = arr;
+   uint32_t add = new_cap - old_cap;
+   VkCommandBufferAllocateInfo cbai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = hq->pools[slot],
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = add,
+   };
+   if (hq->hdev->fn.AllocateCommandBuffers(hq->hdev->dev, &cbai, arr + old_cap) != VK_SUCCESS)
+      return VK_NULL_HANDLE;
+   hq->slot_cb_cap[slot] = new_cap;
+   return arr[idx];
 }
 
 static void kvk_flush_dev_coalesced(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev);
@@ -1721,8 +1968,9 @@ kvk_destroy_device_and_children(struct kh_vk_ctx *vk, uint32_t dev_id, bool wait
                break;
             case KVK_OBJ_DESC_POOL: {
                struct kvk_host_desc_pool *dp = o->extra;
+               uint32_t pool_id = (p << KVK_OBJ_PAGE_BITS) | i;
                if (dp) {
-                  kvk_desc_pool_clear_sets(vk, dp);
+                  kvk_desc_pool_clear_sets(vk, dp, pool_id);
                   free(dp->set_ids);
                   free(dp);
                }
@@ -1885,8 +2133,8 @@ kvk_op_create_device(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
    KVK_EN_CORE(fullDrawIndexUint32);
 #undef KVK_EN_CORE
 
-   /* Build enabled extension list: guest-requested + all supported Wave 2/3B extensions. */
-   uint32_t max_exts = r.enabled_ext_count + 32u;
+   /* Build enabled extension list: guest-requested + all supported Wave 2/3B + audit extensions. */
+   uint32_t max_exts = r.enabled_ext_count + 48u;
    const char **en_exts = calloc(max_exts, sizeof(char *));
    if (!en_exts)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1956,6 +2204,24 @@ kvk_op_create_device(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       kvk_add_dev_ext(en_exts, &en_ext_count, max_exts, vhost, "VK_EXT_primitive_topology_list_restart");
    if (vhost->has_ext_inline_ubo)
       kvk_add_dev_ext(en_exts, &en_ext_count, max_exts, vhost, "VK_EXT_inline_uniform_block");
+   if (vhost->has_khr_maint5)
+      kvk_add_dev_ext(en_exts, &en_ext_count, max_exts, vhost, "VK_KHR_maintenance5");
+   if (vhost->has_ext_atomic_float)
+      kvk_add_dev_ext(en_exts, &en_ext_count, max_exts, vhost, "VK_EXT_shader_atomic_float");
+   if (vhost->has_ext_4444_formats)
+      kvk_add_dev_ext(en_exts, &en_ext_count, max_exts, vhost, "VK_EXT_4444_formats");
+   if (vhost->has_ext_image_2d_of_3d)
+      kvk_add_dev_ext(en_exts, &en_ext_count, max_exts, vhost, "VK_EXT_image_2d_view_of_3d");
+   if (vhost->has_ext_vertex_attr_rob)
+      kvk_add_dev_ext(en_exts, &en_ext_count, max_exts, vhost, "VK_EXT_vertex_attribute_robustness");
+   if (vhost->has_khr_float_controls2)
+      kvk_add_dev_ext(en_exts, &en_ext_count, max_exts, vhost, "VK_KHR_shader_float_controls2");
+   if (vhost->has_khr_subgroup_rotate)
+      kvk_add_dev_ext(en_exts, &en_ext_count, max_exts, vhost, "VK_KHR_shader_subgroup_rotate");
+   if (vhost->has_khr_subgroup_unif_cf)
+      kvk_add_dev_ext(en_exts, &en_ext_count, max_exts, vhost, "VK_KHR_shader_subgroup_uniform_control_flow");
+   if (vhost->has_khr_wg_mem_explicit)
+      kvk_add_dev_ext(en_exts, &en_ext_count, max_exts, vhost, "VK_KHR_workgroup_memory_explicit_layout");
    if (vhost->props.apiVersion < VK_API_VERSION_1_2)
       kvk_add_dev_ext(en_exts, &en_ext_count, max_exts, vhost, "VK_KHR_timeline_semaphore");
 
@@ -1986,6 +2252,15 @@ kvk_op_create_device(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
    VkPhysicalDeviceIndexTypeUint8Features en_index_uint8 = vhost->feats_index_uint8;
    VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT en_list_restart = vhost->feats_list_restart;
    VkPhysicalDeviceInlineUniformBlockFeatures en_inline_ubo = vhost->feats_inline_ubo;
+   VkPhysicalDeviceMaintenance5Features en_maint5 = vhost->feats_maint5;
+   VkPhysicalDeviceShaderAtomicFloatFeaturesEXT en_atomic_float = vhost->feats_atomic_float;
+   VkPhysicalDevice4444FormatsFeaturesEXT en_4444_formats = vhost->feats_4444_formats;
+   VkPhysicalDeviceImage2DViewOf3DFeaturesEXT en_image_2d_of_3d = vhost->feats_image_2d_of_3d;
+   VkPhysicalDeviceVertexAttributeRobustnessFeaturesEXT en_vertex_attr_rob = vhost->feats_vertex_attr_rob;
+   VkPhysicalDeviceShaderFloatControls2Features en_float_controls2 = vhost->feats_float_controls2;
+   VkPhysicalDeviceShaderSubgroupRotateFeatures en_subgroup_rotate = vhost->feats_subgroup_rotate;
+   VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR en_subgroup_unif_cf = vhost->feats_subgroup_unif_cf;
+   VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR en_wg_mem_explicit = vhost->feats_wg_mem_explicit;
    VkPhysicalDeviceVulkan13Features en13 = vhost->feats13;
    VkPhysicalDeviceVulkan12Features en12 = vhost->feats12;
    VkPhysicalDeviceVulkan11Features en11 = vhost->feats11;
@@ -2036,6 +2311,24 @@ kvk_op_create_device(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
                    en_index_uint8, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES);
       KVK_CHAIN_EN(vhost->has_ext_list_restart && en_list_restart.primitiveTopologyListRestart,
                    en_list_restart, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT);
+      KVK_CHAIN_EN(vhost->has_khr_maint5 && (vhost->ext_feature_bits3 & KVK_EXT_FEAT3_MAINTENANCE5),
+                   en_maint5, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES);
+      KVK_CHAIN_EN(vhost->has_ext_atomic_float && (vhost->ext_feature_bits3 & KVK_EXT_FEAT3_ATOMIC_FLOAT),
+                   en_atomic_float, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT);
+      KVK_CHAIN_EN(vhost->has_ext_4444_formats && (vhost->ext_feature_bits3 & KVK_EXT_FEAT3_4444_FORMATS),
+                   en_4444_formats, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT);
+      KVK_CHAIN_EN(vhost->has_ext_image_2d_of_3d && (vhost->ext_feature_bits3 & KVK_EXT_FEAT3_IMAGE_2D_OF_3D),
+                   en_image_2d_of_3d, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT);
+      KVK_CHAIN_EN(vhost->has_ext_vertex_attr_rob && (vhost->ext_feature_bits3 & KVK_EXT_FEAT3_VERTEX_ATTR_ROB),
+                   en_vertex_attr_rob, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_ROBUSTNESS_FEATURES_EXT);
+      KVK_CHAIN_EN(vhost->has_khr_float_controls2 && (vhost->ext_feature_bits3 & KVK_EXT_FEAT3_FLOAT_CONTROLS2),
+                   en_float_controls2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES);
+      KVK_CHAIN_EN(vhost->has_khr_subgroup_rotate && (vhost->ext_feature_bits3 & KVK_EXT_FEAT3_SUBGROUP_ROTATE),
+                   en_subgroup_rotate, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES);
+      KVK_CHAIN_EN(vhost->has_khr_subgroup_unif_cf && (vhost->ext_feature_bits3 & KVK_EXT_FEAT3_SUBGROUP_UNIF_CF),
+                   en_subgroup_unif_cf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR);
+      KVK_CHAIN_EN(vhost->has_khr_wg_mem_explicit && (vhost->ext_feature_bits3 & KVK_EXT_FEAT3_WG_MEM_EXPLICIT),
+                   en_wg_mem_explicit, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR);
       if (vhost->props.apiVersion >= VK_API_VERSION_1_3) {
          KVK_CHAIN_EN(true, en13, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
       } else {
@@ -2205,16 +2498,10 @@ kvk_op_create_device(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
             kvk_destroy_device_and_children(vk, r.dev_id, false);
             goto reply;
          }
-         VkCommandBufferAllocateInfo cbai = {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            .commandPool = hq->pools[s],
-            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            .commandBufferCount = 1,
-         };
-         res = hdev->fn.AllocateCommandBuffers(dev, &cbai, &hq->cbs[s]);
-         if (res != VK_SUCCESS) {
+         if (!kvk_queue_slot_get_cb(hq, s, 0)) {
             kvk_destroy_host_queue(hq);
             kvk_destroy_device_and_children(vk, r.dev_id, false);
+            res = VK_ERROR_OUT_OF_HOST_MEMORY;
             goto reply;
          }
       }
@@ -2564,8 +2851,22 @@ kvk_build_graphics_pipeline(struct kvk_host_dev *hdev,
       .minDepthBounds = r.min_depth_bounds,
       .maxDepthBounds = r.max_depth_bounds,
    };
+   VkBool32 cwe_enables[32];
+   VkPipelineColorWriteCreateInfoEXT cweci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT,
+   };
+   void *cb_pnext = NULL;
+   if (r.has_color_write_enable && r.color_write_enable_count > 0) {
+      uint32_t cnt = r.color_write_enable_count > 32u ? 32u : r.color_write_enable_count;
+      for (uint32_t i = 0; i < cnt; i++)
+         cwe_enables[i] = (r.color_write_enable_mask & (1u << i)) ? VK_TRUE : VK_FALSE;
+      cweci.attachmentCount = cnt;
+      cweci.pColorWriteEnables = cwe_enables;
+      cb_pnext = &cweci;
+   }
    VkPipelineColorBlendStateCreateInfo cbsci = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .pNext = cb_pnext,
       .logicOpEnable = r.logic_op_enable ? VK_TRUE : VK_FALSE,
       .logicOp = (VkLogicOp)r.logic_op,
       .attachmentCount = r.blend_att_count,
@@ -2588,10 +2889,18 @@ kvk_build_graphics_pipeline(struct kvk_host_dev *hdev,
       .depthAttachmentFormat = (VkFormat)r.dyn_depth_format,
       .stencilAttachmentFormat = (VkFormat)r.dyn_stencil_format,
    };
+   void *gp_pnext = (rp_vk == VK_NULL_HANDLE) ? (void *)&prci : NULL;
+   VkPipelineCreateFlags2CreateInfo pf2ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
+      .pNext = gp_pnext,
+      .flags = kosm_u64_get(r.flags2),
+   };
+   if (r.has_flags2)
+      gp_pnext = &pf2ci;
 
    VkGraphicsPipelineCreateInfo gpci = {
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-      .pNext = (rp_vk == VK_NULL_HANDLE) ? (void *)&prci : NULL,
+      .pNext = gp_pnext,
       .flags = r.flags,
       .stageCount = r.stage_count,
       .pStages = stages,
@@ -2630,6 +2939,7 @@ static VkResult
 kvk_build_compute_pipeline(struct kvk_host_dev *hdev,
                            const uint8_t *buf, uint32_t size,
                            VkPipelineLayout layout_vk,
+                           VkPipelineCache pipe_cache_vk,
                            VkShaderModule mod_vk,
                            VkPipeline *pipe_out)
 {
@@ -2649,13 +2959,18 @@ kvk_build_compute_pipeline(struct kvk_host_dev *hdev,
    if (res != VK_SUCCESS)
       return res;
 
+   VkPipelineCreateFlags2CreateInfo pf2ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
+      .flags = kosm_u64_get(r.flags2),
+   };
    VkComputePipelineCreateInfo cpci = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .pNext = r.has_flags2 ? (void *)&pf2ci : NULL,
       .flags = r.flags,
       .stage = stage,
       .layout = layout_vk,
    };
-   res = hdev->fn.CreateComputePipelines(hdev->dev, VK_NULL_HANDLE, 1, &cpci, NULL, pipe_out);
+   res = hdev->fn.CreateComputePipelines(hdev->dev, pipe_cache_vk, 1, &cpci, NULL, pipe_out);
    free(spec_entries);
    return res;
 }
@@ -2669,7 +2984,7 @@ kvk_compile_worker_main(void *arg)
 {
    struct kvk_compile_pool *pool = arg;
    pthread_setname_np("kvk-compile");
-   pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+   pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 
    for (;;) {
       pthread_mutex_lock(&pool->lock);
@@ -2688,6 +3003,7 @@ kvk_compile_worker_main(void *arg)
       struct kh_vk_ctx *vk = j->vk;
       struct kh_ctx *c = vk->ctx;
       const bool cancelled =
+         atomic_load_explicit(&j->detached, memory_order_acquire) != 0 ||
          atomic_load_explicit(&vk->stop, memory_order_acquire) ||
          atomic_load_explicit(&c->refused, memory_order_acquire) ||
          atomic_load_explicit(&c->host->stop, memory_order_acquire);
@@ -2700,6 +3016,7 @@ kvk_compile_worker_main(void *arg)
             res = kvk_build_compute_pipeline(
                j->hdev, j->payload, j->payload_size,
                (VkPipelineLayout)(uintptr_t)j->layout->vk_handle,
+               j->pipe_cache ? (VkPipelineCache)(uintptr_t)j->pipe_cache->vk_handle : VK_NULL_HANDLE,
                (VkShaderModule)(uintptr_t)j->modules[0]->vk_handle,
                &pipe);
             if (res == VK_SUCCESS)
@@ -2734,15 +3051,28 @@ kvk_compile_worker_main(void *arg)
       kvk_ref_handle_release(j->layout);
       kh_x_pool_drain(&apool);
 
-      /* Publish pipeline handle and transition state under compile_lock. */
+      /* Publish pipeline handle and transition state under compile_lock.
+       * Keep pending_compiles > 0 until after destroying a detached pipeline
+       * so device teardown cannot free hdev concurrently. */
+      bool destroy_now = false;
       pthread_mutex_lock(&vk->compile_lock);
-      if (res == VK_SUCCESS && pipe) {
+      if (atomic_load_explicit(&j->detached, memory_order_acquire) != 0) {
+         destroy_now = (pipe != VK_NULL_HANDLE);
+      } else if (res == VK_SUCCESS && pipe) {
          j->pipe_obj->vk_handle = (uint64_t)(uintptr_t)pipe;
+         j->pipe_obj->extra = NULL;
          atomic_store_explicit(&j->pipe_obj->state, KVK_OBJ_STATE_READY, memory_order_release);
       } else {
          j->pipe_obj->vk_handle = 0;
+         j->pipe_obj->extra = NULL;
          atomic_store_explicit(&j->pipe_obj->state, KVK_OBJ_STATE_FAILED, memory_order_release);
       }
+      pthread_mutex_unlock(&vk->compile_lock);
+
+      if (destroy_now && j->hdev && j->hdev->dev && j->hdev->fn.DestroyPipeline)
+         j->hdev->fn.DestroyPipeline(j->hdev->dev, pipe, NULL);
+
+      pthread_mutex_lock(&vk->compile_lock);
       vk->pending_compiles--;
       pthread_cond_broadcast(&vk->compile_cond);
       pthread_mutex_unlock(&vk->compile_lock);
@@ -2770,7 +3100,7 @@ kvk_compile_pool_start(struct kosm_host *h, struct kh_vk_host *vk)
 
    pthread_attr_t attr;
    pthread_attr_init(&attr);
-   pthread_attr_set_qos_class_np(&attr, QOS_CLASS_UTILITY, 0);
+   pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
    for (uint32_t i = 0; i < KVK_COMPILE_WORKERS; i++) {
       if (pthread_create(&pool->threads[i], &attr, kvk_compile_worker_main, pool) != 0)
          break;
@@ -2860,6 +3190,9 @@ kvk_op_needs_flush(uint16_t op)
    case KVK_OP_GET_QUERY_POOL_RESULTS:
    case KVK_OP_RESET_QUERY_POOL:
    case KVK_OP_DESTROY_EVENT:
+   case KVK_OP_SET_EVENT:
+   case KVK_OP_RESET_EVENT:
+   case KVK_OP_GET_EVENT_STATUS:
    case KVK_OP_DESTROY_PIPELINE_CACHE:
    case KVK_OP_GET_PIPELINE_CACHE_DATA:
       return true;
@@ -3072,20 +3405,58 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
             kh_vk_region_unpin(sr);
          }
       }
-      const bool is_wsi = (pitch_B > 0 || r.wsi_region_id != 0);
+      const bool is_wsi = ((r.ext_flags & KVK_IMG_FLAG_WSI_SURFACE) != 0 ||
+                           pitch_B > 0 || r.wsi_region_id != 0);
       VkImageTiling tiling = (VkImageTiling)r.tiling;
       if (is_wsi && tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
          tiling = VK_IMAGE_TILING_LINEAR;
 
+      void *img_pnext = NULL;
       VkExternalMemoryImageCreateInfo emici = {
          .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
          .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT,
       };
+      if (is_wsi) {
+         emici.pNext = img_pnext;
+         img_pnext = &emici;
+      }
+      VkImageStencilUsageCreateInfo suci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+         .stencilUsage = r.stencil_usage,
+      };
+      if (r.ext_flags & KVK_IMG_FLAG_HAS_STENCIL_USAGE) {
+         suci.pNext = img_pnext;
+         img_pnext = &suci;
+      }
+      VkFormat stack_vfmts[16];
+      VkFormat *vfmts = NULL;
+      VkImageFormatListCreateInfo flci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+      };
+      if ((r.ext_flags & KVK_IMG_FLAG_HAS_FORMAT_LIST) && r.view_format_count > 0) {
+         if ((size_t)r.view_format_count * 4u > size - sizeof(r))
+            return VK_ERROR_INITIALIZATION_FAILED;
+         vfmts = r.view_format_count <= 16u
+                    ? stack_vfmts
+                    : calloc(r.view_format_count, sizeof(VkFormat));
+         if (!vfmts)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         for (uint32_t i = 0; i < r.view_format_count; i++) {
+            uint32_t vf;
+            memcpy(&vf, buf + sizeof(r) + i * 4u, 4);
+            vfmts[i] = (VkFormat)vf;
+         }
+         flci.viewFormatCount = r.view_format_count;
+         flci.pViewFormats = vfmts;
+         flci.pNext = img_pnext;
+         img_pnext = &flci;
+      }
+
       if (pitch_B && vk->vhost->set_next_linear_image_pitch)
          vk->vhost->set_next_linear_image_pitch(pitch_B);
       VkImageCreateInfo ici = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-         .pNext = is_wsi ? (void *)&emici : NULL,
+         .pNext = img_pnext,
          .flags = r.flags,
          .imageType = (VkImageType)r.image_type,
          .format = (VkFormat)r.format,
@@ -3102,11 +3473,16 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       VkResult res = hdev->fn.CreateImage(hdev->dev, &ici, NULL, &img);
       if (pitch_B && vk->vhost->set_next_linear_image_pitch)
          vk->vhost->set_next_linear_image_pitch(0);
+      if (vfmts && vfmts != stack_vfmts)
+         free(vfmts);
       if (res == VK_SUCCESS) {
          uint64_t wsi_min_size = is_wsi ? ((uint64_t)pitch_B * (uint64_t)r.height) : 0ull;
-         kvk_obj_insert(vk, r.img_id, KVK_OBJ_IMAGE, r.dev_id,
-                        (uint64_t)(uintptr_t)img, (uint32_t)tiling,
-                        (void *)(uintptr_t)wsi_min_size);
+         if (!kvk_obj_insert(vk, r.img_id, KVK_OBJ_IMAGE, r.dev_id,
+                             (uint64_t)(uintptr_t)img, (uint32_t)tiling,
+                             (void *)(uintptr_t)wsi_min_size)) {
+            hdev->fn.DestroyImage(hdev->dev, img, NULL);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
       }
       return res;
    }
@@ -3222,8 +3598,35 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       struct kvk_host_obj *io = kvk_obj_get(vk, r.img_id, KVK_OBJ_IMAGE);
       if (!hdev || !io)
          return VK_ERROR_INITIALIZATION_FAILED;
+      void *iv_pnext = NULL;
+      VkImageViewUsageCreateInfo ivuci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+         .usage = r.usage_override,
+      };
+      if (r.ext_flags & KVK_IV_FLAG_USAGE_OVERRIDE) {
+         ivuci.pNext = iv_pnext;
+         iv_pnext = &ivuci;
+      }
+      VkImageViewMinLodCreateInfoEXT ivmlci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT,
+         .minLod = r.min_lod,
+      };
+      if (r.ext_flags & KVK_IV_FLAG_MIN_LOD) {
+         ivmlci.pNext = iv_pnext;
+         iv_pnext = &ivmlci;
+      }
+      VkImageViewSlicedCreateInfoEXT ivsci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_SLICED_CREATE_INFO_EXT,
+         .sliceOffset = r.slice_offset,
+         .sliceCount = r.slice_count,
+      };
+      if (r.ext_flags & KVK_IV_FLAG_SLICED_3D) {
+         ivsci.pNext = iv_pnext;
+         iv_pnext = &ivsci;
+      }
       VkImageViewCreateInfo ivci = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .pNext = iv_pnext,
          .flags = r.flags,
          .image = (VkImage)(uintptr_t)io->vk_handle,
          .viewType = (VkImageViewType)r.view_type,
@@ -3244,9 +3647,13 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       };
       VkImageView iv = VK_NULL_HANDLE;
       VkResult res = hdev->fn.CreateImageView(hdev->dev, &ivci, NULL, &iv);
-      if (res == VK_SUCCESS)
-         kvk_obj_insert(vk, r.view_id, KVK_OBJ_IMAGE_VIEW, r.dev_id,
-                        (uint64_t)(uintptr_t)iv, 0, NULL);
+      if (res == VK_SUCCESS) {
+         if (!kvk_obj_insert(vk, r.view_id, KVK_OBJ_IMAGE_VIEW, r.dev_id,
+                             (uint64_t)(uintptr_t)iv, 0, NULL)) {
+            hdev->fn.DestroyImageView(hdev->dev, iv, NULL);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+      }
       return res;
    }
 
@@ -3313,15 +3720,41 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       struct kvk_host_dev *hdev = kvk_dev_get(vk, r.dev_id);
       if (!hdev)
          return VK_ERROR_DEVICE_LOST;
+      void *samp_pnext = NULL;
       VkSamplerCustomBorderColorCreateInfoEXT cbci = {
          .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
          .format = (VkFormat)r.custom_border_format,
       };
-      if (r.has_custom_border)
+      if (r.has_custom_border) {
          memcpy(&cbci.customBorderColor, r.custom_border_color, sizeof(r.custom_border_color));
+         cbci.pNext = samp_pnext;
+         samp_pnext = &cbci;
+      }
+      VkSamplerReductionModeCreateInfo rmci = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
+         .reductionMode = (VkSamplerReductionMode)r.reduction_mode,
+      };
+      if (r.ext_flags & KVK_SAMP_FLAG_REDUCTION_MODE) {
+         rmci.pNext = samp_pnext;
+         samp_pnext = &rmci;
+      }
+      VkSamplerBorderColorComponentMappingCreateInfoEXT bcmci = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT,
+         .components = {
+            .r = (VkComponentSwizzle)r.border_swizzle_rgba[0],
+            .g = (VkComponentSwizzle)r.border_swizzle_rgba[1],
+            .b = (VkComponentSwizzle)r.border_swizzle_rgba[2],
+            .a = (VkComponentSwizzle)r.border_swizzle_rgba[3],
+         },
+         .srgb = r.border_srgb ? VK_TRUE : VK_FALSE,
+      };
+      if (r.ext_flags & KVK_SAMP_FLAG_BORDER_SWIZZLE) {
+         bcmci.pNext = samp_pnext;
+         samp_pnext = &bcmci;
+      }
       VkSamplerCreateInfo sci = {
          .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-         .pNext = r.has_custom_border ? (void *)&cbci : NULL,
+         .pNext = samp_pnext,
          .flags = r.flags,
          .magFilter = (VkFilter)r.mag_filter,
          .minFilter = (VkFilter)r.min_filter,
@@ -3341,9 +3774,13 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       };
       VkSampler s = VK_NULL_HANDLE;
       VkResult res = hdev->fn.CreateSampler(hdev->dev, &sci, NULL, &s);
-      if (res == VK_SUCCESS)
-         kvk_obj_insert(vk, r.sampler_id, KVK_OBJ_SAMPLER, r.dev_id,
-                        (uint64_t)(uintptr_t)s, 0, NULL);
+      if (res == VK_SUCCESS) {
+         if (!kvk_obj_insert(vk, r.sampler_id, KVK_OBJ_SAMPLER, r.dev_id,
+                             (uint64_t)(uintptr_t)s, 0, NULL)) {
+            hdev->fn.DestroySampler(hdev->dev, s, NULL);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+      }
       return res;
    }
 
@@ -3596,7 +4033,7 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       if (hdev && o) {
          struct kvk_host_desc_pool *dp = o->extra;
          if (dp) {
-            kvk_desc_pool_clear_sets(vk, dp);
+            kvk_desc_pool_clear_sets(vk, dp, r.obj_id);
             free(dp->set_ids);
             free(dp);
          }
@@ -3616,7 +4053,7 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       struct kvk_host_obj *o = kvk_obj_get(vk, r.pool_id, KVK_OBJ_DESC_POOL);
       if (!hdev || !o)
          return VK_ERROR_INITIALIZATION_FAILED;
-      kvk_desc_pool_clear_sets(vk, (struct kvk_host_desc_pool *)o->extra);
+      kvk_desc_pool_clear_sets(vk, (struct kvk_host_desc_pool *)o->extra, r.pool_id);
       return hdev->fn.ResetDescriptorPool(hdev->dev, (VkDescriptorPool)(uintptr_t)o->vk_handle, r.flags);
    }
 
@@ -3631,18 +4068,21 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          return VK_ERROR_INITIALIZATION_FAILED;
       if (r.count == 0)
          return VK_SUCCESS;
-      size_t need = (size_t)r.count * 8u;
-      if (need > size - sizeof(r))
+      size_t per_set = r.has_var_counts ? 12u : 8u;
+      if (r.count > (size - sizeof(r)) / per_set)
          return VK_ERROR_INITIALIZATION_FAILED;
       VkDescriptorSetLayout *sls = calloc(r.count, sizeof(VkDescriptorSetLayout));
       VkDescriptorSet *sets = calloc(r.count, sizeof(VkDescriptorSet));
-      if (!sls || !sets) {
+      uint32_t *var_counts = r.has_var_counts ? calloc(r.count, sizeof(uint32_t)) : NULL;
+      if (!sls || !sets || (r.has_var_counts && !var_counts)) {
          free(sls);
          free(sets);
+         free(var_counts);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
       const uint8_t *lp = buf + sizeof(r);
       const uint8_t *ip = lp + (size_t)r.count * 4u;
+      const uint8_t *vp = ip + (size_t)r.count * 4u;
       for (uint32_t i = 0; i < r.count; i++) {
          uint32_t lid;
          memcpy(&lid, lp + i * 4u, 4);
@@ -3650,12 +4090,21 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          if (!lo) {
             free(sls);
             free(sets);
+            free(var_counts);
             return VK_ERROR_INITIALIZATION_FAILED;
          }
          sls[i] = (VkDescriptorSetLayout)(uintptr_t)lo->vk_handle;
+         if (var_counts)
+            memcpy(&var_counts[i], vp + i * 4u, 4);
       }
+      VkDescriptorSetVariableDescriptorCountAllocateInfo vdcai = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO,
+         .descriptorSetCount = r.count,
+         .pDescriptorCounts = var_counts,
+      };
       VkDescriptorSetAllocateInfo dsai = {
          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .pNext = var_counts ? (void *)&vdcai : NULL,
          .descriptorPool = (VkDescriptorPool)(uintptr_t)po->vk_handle,
          .descriptorSetCount = r.count,
          .pSetLayouts = sls,
@@ -3673,6 +4122,7 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       }
       free(sls);
       free(sets);
+      free(var_counts);
       return res;
    }
 
@@ -3697,7 +4147,7 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          uint32_t sid;
          memcpy(&sid, ip + i * 4u, 4);
          struct kvk_host_obj *so = kvk_obj_get(vk, sid, KVK_OBJ_DESC_SET);
-         if (so && so->vk_handle) {
+         if (so && so->vk_handle && so->aux == r.pool_id) {
             sets[valid++] = (VkDescriptorSet)(uintptr_t)so->vk_handle;
             kvk_desc_pool_remove_set(dp, sid);
             kvk_obj_clear(vk, sid);
@@ -4234,6 +4684,216 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       return VK_SUCCESS;
    }
 
+   case KVK_OP_CREATE_RENDER_PASS2: {
+      if (size < sizeof(struct kvk_op_create_render_pass2))
+         return VK_ERROR_INITIALIZATION_FAILED;
+      struct kvk_op_create_render_pass2 r;
+      memcpy(&r, buf, sizeof(r));
+      struct kvk_host_dev *hdev = kvk_dev_get(vk, r.dev_id);
+      if (!hdev || !hdev->fn.CreateRenderPass2)
+         return VK_ERROR_DEVICE_LOST;
+
+      const uint8_t *p = buf + sizeof(r);
+      const uint8_t *end = buf + size;
+      if ((size_t)r.attachment_count * sizeof(struct kvk_att_desc2) > (size_t)(end - p))
+         return VK_ERROR_INITIALIZATION_FAILED;
+      const uint8_t *atts_ptr = p;
+      p += (size_t)r.attachment_count * sizeof(struct kvk_att_desc2);
+
+      /* Pass 1: validate subpasses & count total refs/preserves */
+      const uint8_t *sp_start = p;
+      size_t total_refs = 0, total_pres = 0;
+      for (uint32_t i = 0; i < r.subpass_count; i++) {
+         if ((size_t)(end - p) < sizeof(struct kvk_subpass_desc2))
+            return VK_ERROR_INITIALIZATION_FAILED;
+         struct kvk_subpass_desc2 sd;
+         memcpy(&sd, p, sizeof(sd));
+         p += sizeof(sd);
+         size_t nrefs = (size_t)sd.input_count + (size_t)sd.color_count +
+                        (sd.has_resolve ? (size_t)sd.color_count : 0u) +
+                        (sd.has_depth_stencil ? 1u : 0u) +
+                        (sd.has_ds_resolve ? 1u : 0u);
+         size_t need = nrefs * sizeof(struct kvk_att_ref2) + (size_t)sd.preserve_count * 4u;
+         if (need > (size_t)(end - p))
+            return VK_ERROR_INITIALIZATION_FAILED;
+         total_refs += nrefs;
+         total_pres += sd.preserve_count;
+         p += need;
+      }
+      if ((size_t)r.dependency_count * sizeof(struct kvk_subpass_dep2) > (size_t)(end - p))
+         return VK_ERROR_INITIALIZATION_FAILED;
+      const uint8_t *deps_ptr = p;
+      p += (size_t)r.dependency_count * sizeof(struct kvk_subpass_dep2);
+      if ((size_t)r.correlated_view_mask_count * 4u > (size_t)(end - p))
+         return VK_ERROR_INITIALIZATION_FAILED;
+      const uint8_t *cvm_ptr = p;
+
+      VkAttachmentDescription2 *atts =
+         r.attachment_count ? calloc(r.attachment_count, sizeof(*atts)) : NULL;
+      VkAttachmentDescriptionStencilLayout *att_sls =
+         r.attachment_count ? calloc(r.attachment_count, sizeof(*att_sls)) : NULL;
+      VkSubpassDescription2 *sps =
+         r.subpass_count ? calloc(r.subpass_count, sizeof(*sps)) : NULL;
+      VkSubpassDescriptionDepthStencilResolve *ds_res =
+         r.subpass_count ? calloc(r.subpass_count, sizeof(*ds_res)) : NULL;
+      VkAttachmentReference2 *refs =
+         total_refs ? calloc(total_refs, sizeof(*refs)) : NULL;
+      VkAttachmentReferenceStencilLayout *ref_sls =
+         total_refs ? calloc(total_refs, sizeof(*ref_sls)) : NULL;
+      uint32_t *pres = total_pres ? calloc(total_pres, sizeof(*pres)) : NULL;
+      VkSubpassDependency2 *deps =
+         r.dependency_count ? calloc(r.dependency_count, sizeof(*deps)) : NULL;
+      VkMemoryBarrier2 *dep_mbs =
+         r.dependency_count ? calloc(r.dependency_count, sizeof(*dep_mbs)) : NULL;
+      uint32_t *cvms =
+         r.correlated_view_mask_count ? calloc(r.correlated_view_mask_count, sizeof(*cvms)) : NULL;
+
+      if ((r.attachment_count && (!atts || !att_sls)) ||
+          (r.subpass_count && (!sps || !ds_res)) ||
+          (total_refs && (!refs || !ref_sls)) ||
+          (total_pres && !pres) ||
+          (r.dependency_count && (!deps || !dep_mbs)) ||
+          (r.correlated_view_mask_count && !cvms)) {
+         free(atts); free(att_sls); free(sps); free(ds_res);
+         free(refs); free(ref_sls); free(pres); free(deps); free(dep_mbs); free(cvms);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+
+      for (uint32_t i = 0; i < r.attachment_count; i++) {
+         struct kvk_att_desc2 a;
+         memcpy(&a, atts_ptr + i * sizeof(a), sizeof(a));
+         atts[i].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+         atts[i].flags = a.flags;
+         atts[i].format = (VkFormat)a.format;
+         atts[i].samples = (VkSampleCountFlagBits)a.samples;
+         atts[i].loadOp = (VkAttachmentLoadOp)a.load_op;
+         atts[i].storeOp = (VkAttachmentStoreOp)a.store_op;
+         atts[i].stencilLoadOp = (VkAttachmentLoadOp)a.stencil_load_op;
+         atts[i].stencilStoreOp = (VkAttachmentStoreOp)a.stencil_store_op;
+         atts[i].initialLayout = (VkImageLayout)a.initial_layout;
+         atts[i].finalLayout = (VkImageLayout)a.final_layout;
+         if (a.has_stencil_layout) {
+            att_sls[i].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT;
+            att_sls[i].stencilInitialLayout = (VkImageLayout)a.stencil_initial_layout;
+            att_sls[i].stencilFinalLayout = (VkImageLayout)a.stencil_final_layout;
+            atts[i].pNext = &att_sls[i];
+         }
+      }
+
+      p = sp_start;
+      size_t ri = 0, pi = 0;
+      for (uint32_t i = 0; i < r.subpass_count; i++) {
+         struct kvk_subpass_desc2 sd;
+         memcpy(&sd, p, sizeof(sd));
+         p += sizeof(sd);
+         sps[i].sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+         sps[i].flags = sd.flags;
+         sps[i].pipelineBindPoint = (VkPipelineBindPoint)sd.pipeline_bind_point;
+         sps[i].viewMask = sd.view_mask;
+
+#define KVK_UNPACK_REF2(dst_ptr, cnt) do { \
+            if ((cnt) > 0) { \
+               (dst_ptr) = &refs[ri]; \
+               for (uint32_t _k = 0; _k < (cnt); _k++) { \
+                  struct kvk_att_ref2 _kr; \
+                  memcpy(&_kr, p, sizeof(_kr)); \
+                  p += sizeof(_kr); \
+                  refs[ri].sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2; \
+                  refs[ri].attachment = _kr.attachment; \
+                  refs[ri].layout = (VkImageLayout)_kr.layout; \
+                  refs[ri].aspectMask = _kr.aspect_mask; \
+                  if (_kr.has_stencil_layout) { \
+                     ref_sls[ri].sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT; \
+                     ref_sls[ri].stencilLayout = (VkImageLayout)_kr.stencil_layout; \
+                     refs[ri].pNext = &ref_sls[ri]; \
+                  } \
+                  ri++; \
+               } \
+            } \
+         } while (0)
+
+         sps[i].inputAttachmentCount = sd.input_count;
+         KVK_UNPACK_REF2(sps[i].pInputAttachments, sd.input_count);
+         sps[i].colorAttachmentCount = sd.color_count;
+         KVK_UNPACK_REF2(sps[i].pColorAttachments, sd.color_count);
+         if (sd.has_resolve)
+            KVK_UNPACK_REF2(sps[i].pResolveAttachments, sd.color_count);
+         if (sd.has_depth_stencil)
+            KVK_UNPACK_REF2(sps[i].pDepthStencilAttachment, 1u);
+         if (sd.has_ds_resolve) {
+            const VkAttachmentReference2 *dsr_ref = NULL;
+            KVK_UNPACK_REF2(dsr_ref, 1u);
+            ds_res[i].sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE;
+            ds_res[i].depthResolveMode = (VkResolveModeFlagBits)sd.depth_resolve_mode;
+            ds_res[i].stencilResolveMode = (VkResolveModeFlagBits)sd.stencil_resolve_mode;
+            ds_res[i].pDepthStencilResolveAttachment = dsr_ref;
+            sps[i].pNext = &ds_res[i];
+         }
+#undef KVK_UNPACK_REF2
+         if (sd.preserve_count) {
+            sps[i].preserveAttachmentCount = sd.preserve_count;
+            sps[i].pPreserveAttachments = &pres[pi];
+            memcpy(&pres[pi], p, (size_t)sd.preserve_count * 4u);
+            p += (size_t)sd.preserve_count * 4u;
+            pi += sd.preserve_count;
+         }
+      }
+
+      for (uint32_t i = 0; i < r.dependency_count; i++) {
+         struct kvk_subpass_dep2 d;
+         memcpy(&d, deps_ptr + i * sizeof(d), sizeof(d));
+         deps[i].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
+         deps[i].srcSubpass = d.src_subpass;
+         deps[i].dstSubpass = d.dst_subpass;
+         deps[i].srcStageMask = d.src_stage_mask;
+         deps[i].dstStageMask = d.dst_stage_mask;
+         deps[i].srcAccessMask = d.src_access_mask;
+         deps[i].dstAccessMask = d.dst_access_mask;
+         deps[i].dependencyFlags = d.dependency_flags;
+         deps[i].viewOffset = d.view_offset;
+         if (d.has_mem_barrier2) {
+            dep_mbs[i].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            dep_mbs[i].srcStageMask = kosm_u64_get(d.src_stage2);
+            dep_mbs[i].srcAccessMask = kosm_u64_get(d.src_access2);
+            dep_mbs[i].dstStageMask = kosm_u64_get(d.dst_stage2);
+            dep_mbs[i].dstAccessMask = kosm_u64_get(d.dst_access2);
+            deps[i].pNext = &dep_mbs[i];
+         }
+      }
+      if (r.correlated_view_mask_count)
+         memcpy(cvms, cvm_ptr, (size_t)r.correlated_view_mask_count * 4u);
+
+      VkRenderPassCreateInfo2 rpci2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+         .flags = r.flags,
+         .attachmentCount = r.attachment_count,
+         .pAttachments = atts,
+         .subpassCount = r.subpass_count,
+         .pSubpasses = sps,
+         .dependencyCount = r.dependency_count,
+         .pDependencies = deps,
+         .correlatedViewMaskCount = r.correlated_view_mask_count,
+         .pCorrelatedViewMasks = cvms,
+      };
+      VkRenderPass rp = VK_NULL_HANDLE;
+      VkResult res = hdev->fn.CreateRenderPass2(hdev->dev, &rpci2, NULL, &rp);
+      free(atts); free(att_sls); free(sps); free(ds_res);
+      free(refs); free(ref_sls); free(pres); free(deps); free(dep_mbs); free(cvms);
+      if (res == VK_SUCCESS) {
+         struct kvk_ref_handle *rh =
+            kvk_ref_handle_new(hdev, KVK_OBJ_RENDER_PASS, (uint64_t)(uintptr_t)rp);
+         if (!rh || !kvk_obj_insert(vk, r.rp_id, KVK_OBJ_RENDER_PASS, r.dev_id,
+                                    (uint64_t)(uintptr_t)rp, 0, rh)) {
+            if (rh)
+               kvk_ref_handle_release(rh);
+            else
+               hdev->fn.DestroyRenderPass(hdev->dev, rp, NULL);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+      }
+      return res;
+   }
+
    case KVK_OP_CREATE_FRAMEBUFFER: {
       if (size < sizeof(struct kvk_op_create_framebuffer))
          return VK_ERROR_INITIALIZATION_FAILED;
@@ -4243,35 +4903,111 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       struct kvk_host_obj *rpo = kvk_obj_get(vk, r.rp_id, KVK_OBJ_RENDER_PASS);
       if (!hdev || !rpo)
          return VK_ERROR_INITIALIZATION_FAILED;
-      if ((size_t)r.attachment_count * 4u > size - sizeof(r))
-         return VK_ERROR_INITIALIZATION_FAILED;
-      VkImageView *atts =
-         r.attachment_count ? calloc(r.attachment_count, sizeof(VkImageView)) : NULL;
-      if (r.attachment_count && !atts)
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
-      const uint8_t *p = buf + sizeof(r);
-      for (uint32_t i = 0; i < r.attachment_count; i++) {
-         uint32_t vid;
-         memcpy(&vid, p + i * 4u, 4);
-         struct kvk_host_obj *vo = kvk_obj_get(vk, vid, KVK_OBJ_IMAGE_VIEW);
-         atts[i] = vo ? (VkImageView)(uintptr_t)vo->vk_handle : VK_NULL_HANDLE;
-      }
-      VkFramebufferCreateInfo fbci = {
-         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-         .flags = r.flags,
-         .renderPass = (VkRenderPass)(uintptr_t)rpo->vk_handle,
-         .attachmentCount = r.attachment_count,
-         .pAttachments = atts,
-         .width = r.width,
-         .height = r.height,
-         .layers = r.layers,
-      };
+
+      const bool imageless = (r.flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0;
       VkFramebuffer fb = VK_NULL_HANDLE;
-      VkResult res = hdev->fn.CreateFramebuffer(hdev->dev, &fbci, NULL, &fb);
-      free(atts);
-      if (res == VK_SUCCESS)
-         kvk_obj_insert(vk, r.fb_id, KVK_OBJ_FRAMEBUFFER, r.dev_id,
-                        (uint64_t)(uintptr_t)fb, 0, NULL);
+      VkResult res;
+
+      if (imageless) {
+         const uint8_t *p = buf + sizeof(r);
+         const uint8_t *end = buf + size;
+         size_t total_fmts = 0;
+         const uint8_t *scan = p;
+         for (uint32_t i = 0; i < r.attachment_count; i++) {
+            if ((size_t)(end - scan) < sizeof(struct kvk_fb_att_img_info))
+               return VK_ERROR_INITIALIZATION_FAILED;
+            struct kvk_fb_att_img_info ai;
+            memcpy(&ai, scan, sizeof(ai));
+            scan += sizeof(ai);
+            if ((size_t)ai.view_format_count * 4u > (size_t)(end - scan))
+               return VK_ERROR_INITIALIZATION_FAILED;
+            total_fmts += ai.view_format_count;
+            scan += (size_t)ai.view_format_count * 4u;
+         }
+         VkFramebufferAttachmentImageInfo *infos =
+            r.attachment_count ? calloc(r.attachment_count, sizeof(*infos)) : NULL;
+         VkFormat *fmts = total_fmts ? calloc(total_fmts, sizeof(*fmts)) : NULL;
+         if ((r.attachment_count && !infos) || (total_fmts && !fmts)) {
+            free(infos);
+            free(fmts);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+         size_t fi = 0;
+         for (uint32_t i = 0; i < r.attachment_count; i++) {
+            struct kvk_fb_att_img_info ai;
+            memcpy(&ai, p, sizeof(ai));
+            p += sizeof(ai);
+            infos[i].sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENT_IMAGE_INFO;
+            infos[i].flags = ai.flags;
+            infos[i].usage = ai.usage;
+            infos[i].width = ai.width;
+            infos[i].height = ai.height;
+            infos[i].layerCount = ai.layer_count;
+            infos[i].viewFormatCount = ai.view_format_count;
+            if (ai.view_format_count) {
+               infos[i].pViewFormats = &fmts[fi];
+               for (uint32_t k = 0; k < ai.view_format_count; k++) {
+                  uint32_t vf;
+                  memcpy(&vf, p + k * 4u, 4);
+                  fmts[fi++] = (VkFormat)vf;
+               }
+               p += (size_t)ai.view_format_count * 4u;
+            }
+         }
+         VkFramebufferAttachmentsCreateInfo faci = {
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO,
+            .attachmentImageInfoCount = r.attachment_count,
+            .pAttachmentImageInfos = infos,
+         };
+         VkFramebufferCreateInfo fbci = {
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .pNext = &faci,
+            .flags = r.flags,
+            .renderPass = (VkRenderPass)(uintptr_t)rpo->vk_handle,
+            .attachmentCount = r.attachment_count,
+            .pAttachments = NULL,
+            .width = r.width,
+            .height = r.height,
+            .layers = r.layers,
+         };
+         res = hdev->fn.CreateFramebuffer(hdev->dev, &fbci, NULL, &fb);
+         free(infos);
+         free(fmts);
+      } else {
+         if ((size_t)r.attachment_count * 4u > size - sizeof(r))
+            return VK_ERROR_INITIALIZATION_FAILED;
+         VkImageView *atts =
+            r.attachment_count ? calloc(r.attachment_count, sizeof(VkImageView)) : NULL;
+         if (r.attachment_count && !atts)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         const uint8_t *p = buf + sizeof(r);
+         for (uint32_t i = 0; i < r.attachment_count; i++) {
+            uint32_t vid;
+            memcpy(&vid, p + i * 4u, 4);
+            struct kvk_host_obj *vo = kvk_obj_get(vk, vid, KVK_OBJ_IMAGE_VIEW);
+            atts[i] = vo ? (VkImageView)(uintptr_t)vo->vk_handle : VK_NULL_HANDLE;
+         }
+         VkFramebufferCreateInfo fbci = {
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .flags = r.flags,
+            .renderPass = (VkRenderPass)(uintptr_t)rpo->vk_handle,
+            .attachmentCount = r.attachment_count,
+            .pAttachments = atts,
+            .width = r.width,
+            .height = r.height,
+            .layers = r.layers,
+         };
+         res = hdev->fn.CreateFramebuffer(hdev->dev, &fbci, NULL, &fb);
+         free(atts);
+      }
+
+      if (res == VK_SUCCESS) {
+         if (!kvk_obj_insert(vk, r.fb_id, KVK_OBJ_FRAMEBUFFER, r.dev_id,
+                             (uint64_t)(uintptr_t)fb, 0, NULL)) {
+            hdev->fn.DestroyFramebuffer(hdev->dev, fb, NULL);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+      }
       return res;
    }
 
@@ -4373,12 +5109,8 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
 
       /* Defensive cleanup if an existing pipeline occupies pipe_id. */
       struct kvk_host_obj *old_po = kvk_obj_get(vk, r.pipe_id, KVK_OBJ_PIPELINE);
-      if (old_po) {
-         kvk_pipe_wait(vk, old_po);
-         if (old_po->vk_handle)
-            hdev->fn.DestroyPipeline(hdev->dev, (VkPipeline)(uintptr_t)old_po->vk_handle, NULL);
-         kvk_obj_clear(vk, r.pipe_id);
-      }
+      if (old_po)
+         kvk_pipe_detach_or_destroy(vk, hdev, old_po, r.pipe_id);
 
       struct kvk_compile_pool *pool = vk->vhost->compile_pool;
       if (!is_sync && pool && lo->extra && (!rpo || rpo->extra) && (!pco || pco->extra)) {
@@ -4386,9 +5118,10 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          uint8_t *copy = j ? malloc(size) : NULL;
          if (j && copy) {
             memcpy(copy, buf, size);
+            atomic_init(&j->detached, 0u);
             struct kvk_host_obj *po =
                kvk_obj_insert(vk, r.pipe_id, KVK_OBJ_PIPELINE, r.dev_id,
-                              0, VK_PIPELINE_BIND_POINT_GRAPHICS, NULL);
+                              0, VK_PIPELINE_BIND_POINT_GRAPHICS, j);
             if (!po) {
                free(copy);
                free(j);
@@ -4432,8 +5165,11 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          pco ? (VkPipelineCache)(uintptr_t)pco->vk_handle : VK_NULL_HANDLE,
          mod_vks, r.stage_count, &pipe);
       if (res == VK_SUCCESS) {
-         kvk_obj_insert(vk, r.pipe_id, KVK_OBJ_PIPELINE, r.dev_id,
-                        (uint64_t)(uintptr_t)pipe, VK_PIPELINE_BIND_POINT_GRAPHICS, NULL);
+         if (!kvk_obj_insert(vk, r.pipe_id, KVK_OBJ_PIPELINE, r.dev_id,
+                             (uint64_t)(uintptr_t)pipe, VK_PIPELINE_BIND_POINT_GRAPHICS, NULL)) {
+            hdev->fn.DestroyPipeline(hdev->dev, pipe, NULL);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
       } else {
          kh_log(vk->ctx->host, KOSM_HOST_LOG_WARN,
                 "ctx %u: CreateGraphicsPipelines(id=%u) failed (%d)",
@@ -4453,6 +5189,8 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       memcpy(&r, buf, sizeof(r));
       struct kvk_host_dev *hdev = kvk_dev_get(vk, r.dev_id);
       struct kvk_host_obj *lo = kvk_obj_get(vk, r.layout_id, KVK_OBJ_PIPELINE_LAYOUT);
+      struct kvk_host_obj *pco =
+         r.pipe_cache_id ? kvk_obj_get(vk, r.pipe_cache_id, KVK_OBJ_PIPE_CACHE) : NULL;
       if (!hdev || !lo)
          return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -4468,22 +5206,19 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          return VK_ERROR_INITIALIZATION_FAILED;
 
       struct kvk_host_obj *old_po = kvk_obj_get(vk, r.pipe_id, KVK_OBJ_PIPELINE);
-      if (old_po) {
-         kvk_pipe_wait(vk, old_po);
-         if (old_po->vk_handle)
-            hdev->fn.DestroyPipeline(hdev->dev, (VkPipeline)(uintptr_t)old_po->vk_handle, NULL);
-         kvk_obj_clear(vk, r.pipe_id);
-      }
+      if (old_po)
+         kvk_pipe_detach_or_destroy(vk, hdev, old_po, r.pipe_id);
 
       struct kvk_compile_pool *pool = vk->vhost->compile_pool;
-      if (!is_sync && pool && lo->extra && mo->extra) {
+      if (!is_sync && pool && lo->extra && mo->extra && (!pco || pco->extra)) {
          struct kvk_compile_job *j = calloc(1, sizeof(*j));
          uint8_t *copy = j ? malloc(size) : NULL;
          if (j && copy) {
             memcpy(copy, buf, size);
+            atomic_init(&j->detached, 0u);
             struct kvk_host_obj *po =
                kvk_obj_insert(vk, r.pipe_id, KVK_OBJ_PIPELINE, r.dev_id,
-                              0, VK_PIPELINE_BIND_POINT_COMPUTE, NULL);
+                              0, VK_PIPELINE_BIND_POINT_COMPUTE, j);
             if (!po) {
                free(copy);
                free(j);
@@ -4499,6 +5234,10 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
             j->payload_size = size;
             j->layout = lo->extra;
             kvk_ref_handle_retain(j->layout);
+            if (pco) {
+               j->pipe_cache = pco->extra;
+               kvk_ref_handle_retain(j->pipe_cache);
+            }
             j->module_count = 1;
             j->modules[0] = mo->extra;
             kvk_ref_handle_retain(j->modules[0]);
@@ -4513,10 +5252,14 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       VkResult res = kvk_build_compute_pipeline(
          hdev, buf, size,
          (VkPipelineLayout)(uintptr_t)lo->vk_handle,
+         pco ? (VkPipelineCache)(uintptr_t)pco->vk_handle : VK_NULL_HANDLE,
          (VkShaderModule)(uintptr_t)mo->vk_handle, &pipe);
       if (res == VK_SUCCESS) {
-         kvk_obj_insert(vk, r.pipe_id, KVK_OBJ_PIPELINE, r.dev_id,
-                        (uint64_t)(uintptr_t)pipe, VK_PIPELINE_BIND_POINT_COMPUTE, NULL);
+         if (!kvk_obj_insert(vk, r.pipe_id, KVK_OBJ_PIPELINE, r.dev_id,
+                             (uint64_t)(uintptr_t)pipe, VK_PIPELINE_BIND_POINT_COMPUTE, NULL)) {
+            hdev->fn.DestroyPipeline(hdev->dev, pipe, NULL);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
       } else {
          kh_log(vk->ctx->host, KOSM_HOST_LOG_WARN,
                 "ctx %u: CreateComputePipelines(id=%u) failed (%d)",
@@ -4536,12 +5279,8 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       memcpy(&r, buf, sizeof(r));
       struct kvk_host_dev *hdev = kvk_dev_get(vk, r.dev_id);
       struct kvk_host_obj *o = kvk_obj_get(vk, r.obj_id, KVK_OBJ_PIPELINE);
-      if (hdev && o) {
-         kvk_pipe_wait(vk, o);
-         if (o->vk_handle)
-            hdev->fn.DestroyPipeline(hdev->dev, (VkPipeline)(uintptr_t)o->vk_handle, NULL);
-         kvk_obj_clear(vk, r.obj_id);
-      }
+      if (hdev && o)
+         kvk_pipe_detach_or_destroy(vk, hdev, o, r.obj_id);
       return VK_SUCCESS;
    }
 
@@ -4715,6 +5454,42 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       return VK_SUCCESS;
    }
 
+   case KVK_OP_SET_EVENT: {
+      if (size < sizeof(struct kvk_op_event_ctrl))
+         return VK_ERROR_INITIALIZATION_FAILED;
+      struct kvk_op_event_ctrl r;
+      memcpy(&r, buf, sizeof(r));
+      struct kvk_host_dev *hdev = kvk_dev_get(vk, r.dev_id);
+      struct kvk_host_obj *o = kvk_obj_get(vk, r.event_id, KVK_OBJ_EVENT);
+      if (!hdev || !o || !hdev->fn.SetEvent)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      return hdev->fn.SetEvent(hdev->dev, (VkEvent)(uintptr_t)o->vk_handle);
+   }
+
+   case KVK_OP_RESET_EVENT: {
+      if (size < sizeof(struct kvk_op_event_ctrl))
+         return VK_ERROR_INITIALIZATION_FAILED;
+      struct kvk_op_event_ctrl r;
+      memcpy(&r, buf, sizeof(r));
+      struct kvk_host_dev *hdev = kvk_dev_get(vk, r.dev_id);
+      struct kvk_host_obj *o = kvk_obj_get(vk, r.event_id, KVK_OBJ_EVENT);
+      if (!hdev || !o || !hdev->fn.ResetEvent)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      return hdev->fn.ResetEvent(hdev->dev, (VkEvent)(uintptr_t)o->vk_handle);
+   }
+
+   case KVK_OP_GET_EVENT_STATUS: {
+      if (size < sizeof(struct kvk_op_event_ctrl))
+         return VK_ERROR_INITIALIZATION_FAILED;
+      struct kvk_op_event_ctrl r;
+      memcpy(&r, buf, sizeof(r));
+      struct kvk_host_dev *hdev = kvk_dev_get(vk, r.dev_id);
+      struct kvk_host_obj *o = kvk_obj_get(vk, r.event_id, KVK_OBJ_EVENT);
+      if (!hdev || !o || !hdev->fn.GetEventStatus)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      return hdev->fn.GetEventStatus(hdev->dev, (VkEvent)(uintptr_t)o->vk_handle);
+   }
+
    case KVK_OP_CREATE_PIPELINE_CACHE: {
       if (size < sizeof(struct kvk_op_create_pipeline_cache))
          return VK_ERROR_INITIALIZATION_FAILED;
@@ -4772,8 +5547,9 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          return VK_ERROR_INITIALIZATION_FAILED;
       struct kvk_op_get_pipeline_cache_data r;
       memcpy(&r, buf, sizeof(r));
-      /* Ensure async pipeline compiles using this cache have populated it. */
-      kvk_wait_pending_compiles(vk);
+      /* Do not drain pending async pipeline compiles on kvk-decode: CS2 polls
+       * vkGetPipelineCacheData while background pipelines compile, and Mesa's
+       * vk_pipeline_cache is internally locked and thread-safe. */
       struct kvk_host_dev *hdev = kvk_dev_get(vk, r.dev_id);
       struct kvk_host_obj *pco = kvk_obj_get(vk, r.cache_id, KVK_OBJ_PIPE_CACHE);
       VkResult res = VK_ERROR_INITIALIZATION_FAILED;
@@ -4829,6 +5605,12 @@ kvk_exec_stream(struct kh_vk_ctx *vk, const uint8_t *data, uint32_t bytes,
          break;
       }
       last = kvk_exec_one_op(vk, data + pos, hdr.size, is_sync, reply_buf, reply_cap, reply_written);
+      if (!is_sync && last != VK_SUCCESS && vk->async_err_logs < 64u) {
+         vk->async_err_logs++;
+         kh_log(vk->ctx->host, KOSM_HOST_LOG_WARN,
+                "ctx %u: async kvk_op %u failed (%d)",
+                vk->ctx->index, (unsigned)hdr.op, (int)last);
+      }
       pos += hdr.size;
    }
    return last;
@@ -4838,9 +5620,15 @@ kvk_exec_stream(struct kh_vk_ctx *vk, const uint8_t *data, uint32_t bytes,
  * Command-buffer stream replayer (enum kvk_cmd_op 0..45)
  * ------------------------------------------------------------------------ */
 
+struct kvk_replay_state {
+   bool gfx_pipe_invalid;
+   bool cs_pipe_invalid;
+};
+
 static void
 kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
-                    VkCommandBuffer cb, struct kosm_ref first, uint32_t depth)
+                    VkCommandBuffer cb, struct kosm_ref first, uint32_t depth,
+                    struct kvk_replay_state *rst)
 {
    if (depth > KVK_MAX_SECONDARY_DEPTH)
       return;
@@ -4934,7 +5722,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             if (rec_len >= sizeof(struct kvk_cmd_jump)) {
                struct kvk_cmd_jump j;
                memcpy(&j, rec, sizeof(j));
-               kvk_replay_cb_chain(vk, hdev, cb, j.next, depth + 1u);
+               kvk_replay_cb_chain(vk, hdev, cb, j.next, depth + 1u, rst);
             }
             break;
 
@@ -4942,10 +5730,26 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             if (rec_len >= sizeof(struct kvk_cmd_bind_pipeline)) {
                struct kvk_cmd_bind_pipeline cmd;
                memcpy(&cmd, rec, sizeof(cmd));
+               VkPipelineBindPoint bp = (VkPipelineBindPoint)arg;
                struct kvk_host_obj *po = kvk_obj_get(vk, cmd.pipe_id, KVK_OBJ_PIPELINE);
-               if (po && kvk_pipe_wait(vk, po) && po->vk_handle)
-                  hdev->fn.CmdBindPipeline(cb, (VkPipelineBindPoint)arg,
-                                           (VkPipeline)(uintptr_t)po->vk_handle);
+               if (po && kvk_pipe_wait(vk, po) && po->vk_handle) {
+                  if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS)
+                     rst->gfx_pipe_invalid = false;
+                  else if (bp == VK_PIPELINE_BIND_POINT_COMPUTE)
+                     rst->cs_pipe_invalid = false;
+                  hdev->fn.CmdBindPipeline(cb, bp, (VkPipeline)(uintptr_t)po->vk_handle);
+               } else {
+                  if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS)
+                     rst->gfx_pipe_invalid = true;
+                  else if (bp == VK_PIPELINE_BIND_POINT_COMPUTE)
+                     rst->cs_pipe_invalid = true;
+                  if (vk->bad_bind_logs < 32u) {
+                     vk->bad_bind_logs++;
+                     kh_log(vk->ctx->host, KOSM_HOST_LOG_WARN,
+                            "ctx %u: CmdBindPipeline(id=%u, bp=%u) failed/missing — suppressing dependent draws",
+                            vk->ctx->index, cmd.pipe_id, (unsigned)bp);
+                  }
+               }
             }
             break;
 
@@ -5073,7 +5877,11 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
                         .clearValueCount = cmd.clear_count,
                         .pClearValues = cmd.clear_count ? cvs : NULL,
                      };
-                     hdev->fn.CmdBeginRenderPass(cb, &rpbi, (VkSubpassContents)arg);
+                     VkSubpassContents eff_contents =
+                        ((VkSubpassContents)arg == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)
+                           ? VK_SUBPASS_CONTENTS_INLINE
+                           : (VkSubpassContents)arg;
+                     hdev->fn.CmdBeginRenderPass(cb, &rpbi, eff_contents);
                      if (cvs != stack_cv)
                         free(cvs);
                   }
@@ -5081,9 +5889,14 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             }
             break;
 
-         case KVK_CMD_NEXT_SUBPASS:
-            hdev->fn.CmdNextSubpass(cb, (VkSubpassContents)arg);
+         case KVK_CMD_NEXT_SUBPASS: {
+            VkSubpassContents eff_contents =
+               ((VkSubpassContents)arg == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)
+                  ? VK_SUBPASS_CONTENTS_INLINE
+                  : (VkSubpassContents)arg;
+            hdev->fn.CmdNextSubpass(cb, eff_contents);
             break;
+         }
 
          case KVK_CMD_END_RENDER_PASS:
             hdev->fn.CmdEndRenderPass(cb);
@@ -5129,7 +5942,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
                   }
                   VkRenderingInfo ri = {
                      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                     .flags = cmd.flags,
+                     .flags = cmd.flags & ~VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
                      .renderArea = { { cmd.area.x, cmd.area.y }, { cmd.area.width, cmd.area.height } },
                      .layerCount = cmd.layer_count,
                      .viewMask = cmd.view_mask,
@@ -5149,7 +5962,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             break;
 
          case KVK_CMD_DRAW:
-            if (rec_len >= sizeof(struct kvk_cmd_draw)) {
+            if (!rst->gfx_pipe_invalid && rec_len >= sizeof(struct kvk_cmd_draw)) {
                struct kvk_cmd_draw cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                hdev->fn.CmdDraw(cb, cmd.vertex_count, cmd.instance_count,
@@ -5158,7 +5971,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             break;
 
          case KVK_CMD_DRAW_INDEXED:
-            if (rec_len >= sizeof(struct kvk_cmd_draw_indexed)) {
+            if (!rst->gfx_pipe_invalid && rec_len >= sizeof(struct kvk_cmd_draw_indexed)) {
                struct kvk_cmd_draw_indexed cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                hdev->fn.CmdDrawIndexed(cb, cmd.index_count, cmd.instance_count,
@@ -5167,7 +5980,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             break;
 
          case KVK_CMD_DRAW_INDIRECT:
-            if (rec_len >= sizeof(struct kvk_cmd_draw_indirect)) {
+            if (!rst->gfx_pipe_invalid && rec_len >= sizeof(struct kvk_cmd_draw_indirect)) {
                struct kvk_cmd_draw_indirect cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                struct kvk_host_obj *bo = kvk_obj_get(vk, cmd.buf_id, KVK_OBJ_BUFFER);
@@ -5178,7 +5991,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             break;
 
          case KVK_CMD_DRAW_INDEXED_INDIRECT:
-            if (rec_len >= sizeof(struct kvk_cmd_draw_indirect)) {
+            if (!rst->gfx_pipe_invalid && rec_len >= sizeof(struct kvk_cmd_draw_indirect)) {
                struct kvk_cmd_draw_indirect cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                struct kvk_host_obj *bo = kvk_obj_get(vk, cmd.buf_id, KVK_OBJ_BUFFER);
@@ -5189,7 +6002,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             break;
 
          case KVK_CMD_DISPATCH:
-            if (rec_len >= sizeof(struct kvk_cmd_dispatch)) {
+            if (!rst->cs_pipe_invalid && rec_len >= sizeof(struct kvk_cmd_dispatch)) {
                struct kvk_cmd_dispatch cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                hdev->fn.CmdDispatch(cb, cmd.x, cmd.y, cmd.z);
@@ -5197,7 +6010,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             break;
 
          case KVK_CMD_DISPATCH_INDIRECT:
-            if (rec_len >= sizeof(struct kvk_cmd_dispatch_indirect)) {
+            if (!rst->cs_pipe_invalid && rec_len >= sizeof(struct kvk_cmd_dispatch_indirect)) {
                struct kvk_cmd_dispatch_indirect cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                struct kvk_host_obj *bo = kvk_obj_get(vk, cmd.buf_id, KVK_OBJ_BUFFER);
@@ -5699,7 +6512,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             break;
 
          case KVK_CMD_DRAW_MULTI_EXT:
-            if (rec_len >= sizeof(struct kvk_cmd_draw_multi) && hdev->fn.CmdDrawMultiEXT) {
+            if (!rst->gfx_pipe_invalid && rec_len >= sizeof(struct kvk_cmd_draw_multi) && hdev->fn.CmdDrawMultiEXT) {
                struct kvk_cmd_draw_multi cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                size_t need = sizeof(cmd) + (size_t)cmd.draw_count * sizeof(struct kvk_multi_draw_info);
@@ -5714,7 +6527,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             break;
 
          case KVK_CMD_DRAW_MULTI_INDEXED_EXT:
-            if (rec_len >= sizeof(struct kvk_cmd_draw_multi_indexed) && hdev->fn.CmdDrawMultiIndexedEXT) {
+            if (!rst->gfx_pipe_invalid && rec_len >= sizeof(struct kvk_cmd_draw_multi_indexed) && hdev->fn.CmdDrawMultiIndexedEXT) {
                struct kvk_cmd_draw_multi_indexed cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                size_t need = sizeof(cmd) +
@@ -6404,7 +7217,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
          }
 
          case KVK_CMD_DRAW_INDIRECT_BYTE_COUNT:
-            if (hdev->fn.CmdDrawIndirectByteCountEXT &&
+            if (!rst->gfx_pipe_invalid && hdev->fn.CmdDrawIndirectByteCountEXT &&
                 rec_len >= sizeof(struct kvk_cmd_draw_indirect_byte_count)) {
                struct kvk_cmd_draw_indirect_byte_count cmd;
                memcpy(&cmd, rec, sizeof(cmd));
@@ -6483,7 +7296,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             break;
 
          case KVK_CMD_DRAW_INDIRECT_COUNT:
-            if (hdev->fn.CmdDrawIndirectCount && rec_len >= sizeof(struct kvk_cmd_draw_indirect_count)) {
+            if (!rst->gfx_pipe_invalid && hdev->fn.CmdDrawIndirectCount && rec_len >= sizeof(struct kvk_cmd_draw_indirect_count)) {
                struct kvk_cmd_draw_indirect_count cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                struct kvk_host_obj *bo = kvk_obj_get(vk, cmd.buf_id, KVK_OBJ_BUFFER);
@@ -6498,7 +7311,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             break;
 
          case KVK_CMD_DRAW_INDEXED_INDIRECT_COUNT:
-            if (hdev->fn.CmdDrawIndexedIndirectCount && rec_len >= sizeof(struct kvk_cmd_draw_indirect_count)) {
+            if (!rst->gfx_pipe_invalid && hdev->fn.CmdDrawIndexedIndirectCount && rec_len >= sizeof(struct kvk_cmd_draw_indirect_count)) {
                struct kvk_cmd_draw_indirect_count cmd;
                memcpy(&cmd, rec, sizeof(cmd));
                struct kvk_host_obj *bo = kvk_obj_get(vk, cmd.buf_id, KVK_OBJ_BUFFER);
@@ -6632,6 +7445,90 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
                   free(mbs);
                   free(bbs);
                   free(ibs);
+               }
+            }
+            break;
+
+         case KVK_CMD_DISPATCH_BASE:
+            if (!rst->cs_pipe_invalid && rec_len >= sizeof(struct kvk_cmd_dispatch_base)) {
+               struct kvk_cmd_dispatch_base cmd;
+               memcpy(&cmd, rec, sizeof(cmd));
+               if (hdev->fn.CmdDispatchBase)
+                  hdev->fn.CmdDispatchBase(cb, cmd.base_x, cmd.base_y, cmd.base_z,
+                                           cmd.count_x, cmd.count_y, cmd.count_z);
+               else
+                  hdev->fn.CmdDispatch(cb, cmd.count_x, cmd.count_y, cmd.count_z);
+            }
+            break;
+
+         case KVK_CMD_BIND_INDEX_BUFFER2:
+            if (rec_len >= sizeof(struct kvk_cmd_bind_ib2)) {
+               struct kvk_cmd_bind_ib2 cmd;
+               memcpy(&cmd, rec, sizeof(cmd));
+               struct kvk_host_obj *bo = cmd.buf_id ? kvk_obj_get(vk, cmd.buf_id, KVK_OBJ_BUFFER) : NULL;
+               VkBuffer vbuf = bo ? (VkBuffer)(uintptr_t)bo->vk_handle : VK_NULL_HANDLE;
+               if (hdev->fn.CmdBindIndexBuffer2) {
+                  hdev->fn.CmdBindIndexBuffer2(cb, vbuf, kosm_u64_get(cmd.offset),
+                                               kosm_u64_get(cmd.size), (VkIndexType)cmd.index_type);
+               } else if (vbuf) {
+                  hdev->fn.CmdBindIndexBuffer(cb, vbuf, kosm_u64_get(cmd.offset),
+                                              (VkIndexType)cmd.index_type);
+               }
+            }
+            break;
+
+         case KVK_CMD_BEGIN_RENDER_PASS_EXT:
+            if (rec_len >= sizeof(struct kvk_cmd_begin_rp_ext)) {
+               struct kvk_cmd_begin_rp_ext cmd;
+               memcpy(&cmd, rec, sizeof(cmd));
+               struct kvk_host_obj *rpo = kvk_obj_get(vk, cmd.rp_id, KVK_OBJ_RENDER_PASS);
+               struct kvk_host_obj *fbo = kvk_obj_get(vk, cmd.fb_id, KVK_OBJ_FRAMEBUFFER);
+               size_t need = sizeof(cmd) +
+                             (size_t)cmd.clear_count * sizeof(struct kvk_clear_value) +
+                             (size_t)cmd.attachment_view_count * 4u;
+               if (rpo && fbo && need <= rec_len) {
+                  VkClearValue stack_cv[16];
+                  VkClearValue *cvs = cmd.clear_count <= 16u
+                                         ? stack_cv
+                                         : calloc(cmd.clear_count, sizeof(*cvs));
+                  VkImageView stack_views[16];
+                  VkImageView *views = cmd.attachment_view_count <= 16u
+                                          ? stack_views
+                                          : calloc(cmd.attachment_view_count, sizeof(*views));
+                  if ((!cmd.clear_count || cvs) && (!cmd.attachment_view_count || views)) {
+                     const uint8_t *cp = rec + sizeof(cmd);
+                     for (uint32_t i = 0; i < cmd.clear_count; i++)
+                        memcpy(&cvs[i], cp + i * sizeof(struct kvk_clear_value), 16);
+                     const uint8_t *vp = cp + (size_t)cmd.clear_count * sizeof(struct kvk_clear_value);
+                     for (uint32_t i = 0; i < cmd.attachment_view_count; i++) {
+                        uint32_t vid;
+                        memcpy(&vid, vp + i * 4u, 4);
+                        struct kvk_host_obj *vo =
+                           vid ? kvk_obj_get(vk, vid, KVK_OBJ_IMAGE_VIEW) : NULL;
+                        views[i] = vo ? (VkImageView)(uintptr_t)vo->vk_handle : VK_NULL_HANDLE;
+                     }
+                     VkRenderPassAttachmentBeginInfo rpabi = {
+                        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO,
+                        .attachmentCount = cmd.attachment_view_count,
+                        .pAttachments = views,
+                     };
+                     VkRenderPassBeginInfo rpbi = {
+                        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                        .pNext = cmd.attachment_view_count ? (void *)&rpabi : NULL,
+                        .renderPass = (VkRenderPass)(uintptr_t)rpo->vk_handle,
+                        .framebuffer = (VkFramebuffer)(uintptr_t)fbo->vk_handle,
+                        .renderArea = { { cmd.area.x, cmd.area.y }, { cmd.area.width, cmd.area.height } },
+                        .clearValueCount = cmd.clear_count,
+                        .pClearValues = cmd.clear_count ? cvs : NULL,
+                     };
+                     VkSubpassContents eff_contents =
+                        ((VkSubpassContents)arg == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)
+                           ? VK_SUBPASS_CONTENTS_INLINE
+                           : (VkSubpassContents)arg;
+                     hdev->fn.CmdBeginRenderPass(cb, &rpbi, eff_contents);
+                  }
+                  if (cvs && cvs != stack_cv) free(cvs);
+                  if (views && views != stack_views) free(views);
                }
             }
             break;
@@ -6924,8 +7821,9 @@ kvk_request_flush(struct kh_ctx *c, uint32_t queue_idx, uint64_t commit_no)
 
 static uint32_t
 kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
-                        uint32_t q_idx, VkCommandBuffer cb, uint32_t slot,
-                        uint64_t guest_commit, uint32_t fence_slot, uint64_t fence_val,
+                        uint32_t q_idx, const VkCommandBuffer *cbs, uint32_t cb_count,
+                        uint32_t slot, uint64_t guest_commit,
+                        uint32_t fence_slot, uint64_t fence_val,
                         const struct kvk_sem_op *waits, uint32_t wait_count,
                         const struct kvk_sem_op *signals, uint32_t signal_count)
 {
@@ -7032,13 +7930,13 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
       .waitSemaphoreCount = wcnt,
       .pWaitSemaphores = wcnt ? wsems : NULL,
       .pWaitDstStageMask = wcnt ? wstages : NULL,
-      .commandBufferCount = cb ? 1u : 0u,
-      .pCommandBuffers = cb ? &cb : NULL,
+      .commandBufferCount = cb_count,
+      .pCommandBuffers = cb_count ? cbs : NULL,
       .signalSemaphoreCount = scnt,
       .pSignalSemaphores = ssems,
    };
 
-   if (cb)
+   if (cb_count)
       hq->slot_seq[slot] = internal_seq;
 
    VkResult res = hdev->fn.QueueSubmit(hq->queue, 1, &si, VK_NULL_HANDLE);
@@ -7056,7 +7954,7 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
              "ctx %u: vkQueueSubmit failed (%d) commit %llu",
              c->index, res, (unsigned long long)item->guest_commit);
       item->failed = true;
-      if (cb)
+      if (cb_count)
          hq->slot_seq[slot] = 0;
       struct kh_queue *kq = &c->q[q_idx];
       pthread_mutex_lock(&kq->lock);
@@ -7108,10 +8006,11 @@ kvk_queue_flush_coalesced(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
    if (!hq || !hq->coalesce_open)
       return KOSM_ERR_NONE;
    uint32_t slot = hq->coalesce_slot;
-   VkCommandBuffer cb = hq->cbs[slot];
+   uint32_t cb_count = hq->coalesce_cb_count;
    uint32_t q_idx = hq->coalesce_queue_idx;
    uint64_t last_commit = hq->coalesce_last_commit;
    hq->coalesce_open = false;
+   hq->coalesce_cb_count = 0;
    hq->coalesce_count = 0;
    kvk_open_queues_remove(vk, hq);
 
@@ -7120,9 +8019,8 @@ kvk_queue_flush_coalesced(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
        atomic_load_explicit(&c->host->stop, memory_order_acquire))
       return KOSM_ERR_NONE;
 
-   hq->hdev->fn.EndCommandBuffer(cb);
-   return kvk_queue_submit_native(vk, hq, q_idx, cb, slot, last_commit,
-                                  fence_slot, fence_val,
+   return kvk_queue_submit_native(vk, hq, q_idx, hq->slot_cbs[slot], cb_count, slot,
+                                  last_commit, fence_slot, fence_val,
                                   waits, wait_count, signals, signal_count);
 }
 
@@ -7209,7 +8107,7 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
          return KOSM_ERR_NONE;
       }
       vk->guest_submits++;
-      return kvk_queue_submit_native(vk, hq, q_idx, VK_NULL_HANDLE, 0, guest_commit,
+      return kvk_queue_submit_native(vk, hq, q_idx, NULL, 0, 0, guest_commit,
                                      sub.fence_slot, fence_val,
                                      waits, sub.wait_count, signals, sub.signal_count);
    }
@@ -7242,26 +8140,33 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
       hq->next_slot++;
       hdev->fn.ResetCommandPool(hdev->dev, hq->pools[slot], 0);
       hq->slot_seq[slot] = 0;
-      VkCommandBuffer cb = hq->cbs[slot];
-      VkCommandBufferBeginInfo cbbi = {
-         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-      };
-      hdev->fn.BeginCommandBuffer(cb, &cbbi);
       hq->coalesce_open = true;
       hq->coalesce_slot = slot;
+      hq->coalesce_cb_count = 0;
       hq->coalesce_count = 0;
       hq->coalesce_last_commit = guest_commit;
       hq->coalesce_queue_idx = q_idx;
       kvk_open_queues_add(vk, hq);
    }
 
-   /* Replay all CB chains directly into the open coalesced native CB. */
-   VkCommandBuffer cb = hq->cbs[hq->coalesce_slot];
+   /* Record each guest command buffer into its own clean native VkCommandBuffer
+    * inside slot_cbs[coalesce_slot] so dynamic/pipeline/descriptor state never
+    * leaks across guest CB boundaries while keeping single-vkQueueSubmit batching. */
+   VkCommandBufferBeginInfo cbbi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
    for (uint32_t i = 0; i < sub.cb_count; i++) {
+      VkCommandBuffer cb = kvk_queue_slot_get_cb(hq, hq->coalesce_slot, hq->coalesce_cb_count);
+      if (!cb)
+         return KOSM_ERR_NO_MEMORY;
+      hq->coalesce_cb_count++;
+      hdev->fn.BeginCommandBuffer(cb, &cbbi);
       struct kosm_ref cref;
       memcpy(&cref, &cb_chunks[i], sizeof(cref));
-      kvk_replay_cb_chain(vk, hdev, cb, cref, 0);
+      struct kvk_replay_state rst = {0};
+      kvk_replay_cb_chain(vk, hdev, cb, cref, 0, &rst);
+      hdev->fn.EndCommandBuffer(cb);
    }
 
    hq->coalesce_count++;
@@ -7278,6 +8183,7 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
                           sub.signal_count > 0 ||
                           sub.wait_count > 0 ||
                           hq->coalesce_count >= vk->coalesce_max ||
+                          hq->coalesce_cb_count >= 64u ||
                           (wanted > handed && hq->coalesce_last_commit >= wanted);
    if (flush_now) {
       return kvk_queue_flush_coalesced(vk, hq, sub.fence_slot, fence_val,
@@ -7378,13 +8284,25 @@ kvk_retire_submit(struct kh_vk_ctx *vk, struct kvk_pending_submit *item)
       _Atomic uint64_t *events = (_Atomic uint64_t *)(c->block + c->events_offset);
       bool ev_moved = false;
       if (item->fence_slot != KVK_SYNC_NONE && item->fence_slot < c->events_count) {
-         atomic_store_explicit(&events[item->fence_slot], item->fence_val, memory_order_release);
+         uint64_t cur = atomic_load_explicit(&events[item->fence_slot], memory_order_relaxed);
+         while (cur < item->fence_val &&
+                !atomic_compare_exchange_weak_explicit(&events[item->fence_slot], &cur,
+                                                       item->fence_val,
+                                                       memory_order_release,
+                                                       memory_order_relaxed)) {
+         }
          ev_moved = true;
       }
       for (uint32_t i = 0; i < item->tl_count; i++) {
          uint32_t sl = item->tl_signals[i].event_slot;
          if (sl < c->events_count) {
-            atomic_store_explicit(&events[sl], item->tl_signals[i].value, memory_order_release);
+            uint64_t val = item->tl_signals[i].value;
+            uint64_t cur = atomic_load_explicit(&events[sl], memory_order_relaxed);
+            while (cur < val &&
+                   !atomic_compare_exchange_weak_explicit(&events[sl], &cur, val,
+                                                          memory_order_release,
+                                                          memory_order_relaxed)) {
+            }
             ev_moved = true;
          }
       }
@@ -7769,7 +8687,10 @@ kvk_fill_init_reply(struct kosm_host *h, uint8_t *dst, uint32_t cap,
    uint32_t fmt_off = kvk_align8(sparse_off + sparse_bytes);
    uint32_t fmt_count = KVK_FORMAT_PROPS_COUNT;
    uint32_t fmt_bytes = fmt_count * (uint32_t)sizeof(struct kvk_format_props);
-   uint32_t ext_off = kvk_align8(fmt_off + fmt_bytes);
+   uint32_t ext_fmt_off = kvk_align8(fmt_off + fmt_bytes);
+   uint32_t ext_fmt_count = vhost->ext_fmt_props_count;
+   uint32_t ext_fmt_bytes = ext_fmt_count * (uint32_t)sizeof(struct kvk_ext_format_props);
+   uint32_t ext_off = kvk_align8(ext_fmt_off + ext_fmt_bytes);
 
    if (ext_off > cap) {
       struct kvk_reply_hdr rh = {
@@ -7835,12 +8756,20 @@ kvk_fill_init_reply(struct kosm_host *h, uint8_t *dst, uint32_t cap,
    rep.max_xfb_streams = vhost->max_xfb_streams;
    rep.max_xfb_buffers = vhost->max_xfb_buffers;
    rep.max_push_descriptors = vhost->max_push_descriptors;
+   rep.ext_feature_bits3 = vhost->ext_feature_bits3;
+   rep.wsi_linear_align_B = vhost->wsi_linear_align_B ? vhost->wsi_linear_align_B : 16u;
+   rep.ext_format_props_offset = ext_fmt_off;
+   rep.ext_format_props_count = ext_fmt_count;
+   rep.max_buffer_size = kosm_u64_make(vhost->max_buffer_size);
+   rep.max_custom_border_samplers = vhost->max_custom_border_samplers;
 
    memcpy(dst, &rep, sizeof(rep));
    memcpy(dst + limits_off, &vhost->props.limits, limits_bytes);
    memcpy(dst + features_off, &vhost->features, features_bytes);
    memcpy(dst + sparse_off, &vhost->props.sparseProperties, sparse_bytes);
    memcpy(dst + fmt_off, vhost->fmt_props, fmt_bytes);
+   if (ext_fmt_count)
+      memcpy(dst + ext_fmt_off, vhost->ext_fmt_props, ext_fmt_bytes);
    if (ext_count)
       memcpy(dst + ext_off, vhost->exts, ext_count * sizeof(struct kvk_ext_prop));
 

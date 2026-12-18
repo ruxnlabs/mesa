@@ -855,8 +855,15 @@ ks_emit_async_raw_locked(struct ks_ctx *ctx, const void *payload,
 
    if (bytes <= KS_CHUNK_SIZE) {
       struct ks_chunk_ref chunk;
-      if (ks_chunk_alloc(ctx, &chunk) != 0)
+      if (ks_chunk_alloc(ctx, &chunk) != 0) {
+         if (!ctx->lost_logged) {
+            ctx->lost_logged = true;
+            fprintf(stderr, "kosm-split: ks_chunk_alloc failed for %u B async op; marking context lost\n",
+                    bytes);
+         }
+         ctx->lost = true;
          return ctx->head;
+      }
       memcpy(chunk.cpu, payload, bytes);
 
       struct kosm_vk_blob blob = {
@@ -876,8 +883,15 @@ ks_emit_async_raw_locked(struct ks_ctx *ctx, const void *payload,
    uint32_t region_id = 0, serial = 0;
    void *cpu = NULL;
    uint64_t aligned = 0;
-   if (ks_region_alloc(ctx, bytes, 0, &region_id, &serial, &cpu, &aligned) != 0)
+   if (ks_region_alloc(ctx, bytes, 0, &region_id, &serial, &cpu, &aligned) != 0) {
+      if (!ctx->lost_logged) {
+         ctx->lost_logged = true;
+         fprintf(stderr, "kosm-split: ks_region_alloc failed for %u B async op; marking context lost\n",
+                 bytes);
+      }
+      ctx->lost = true;
       return ctx->head;
+   }
    memcpy(cpu, payload, bytes);
 
    struct kosm_vk_blob blob = {

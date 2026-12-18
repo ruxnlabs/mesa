@@ -216,6 +216,11 @@ enum kvk_op {
    KVK_OP_CREATE_PIPELINE_CACHE = 51,
    KVK_OP_DESTROY_PIPELINE_CACHE = 52,
    KVK_OP_GET_PIPELINE_CACHE_DATA = 53,
+   /* Audit fixes: CPU event ops + RenderPass2 */
+   KVK_OP_SET_EVENT = 54,
+   KVK_OP_RESET_EVENT = 55,
+   KVK_OP_GET_EVENT_STATUS = 56,
+   KVK_OP_CREATE_RENDER_PASS2 = 57,
 };
 
 /* ------------------------------------------------------------------------
@@ -311,6 +316,10 @@ enum kvk_cmd_op {
    KVK_CMD_SET_EVENT = 84,
    KVK_CMD_RESET_EVENT = 85,
    KVK_CMD_WAIT_EVENTS = 86,
+   /* Audit fixes: DispatchBase, BindIndexBuffer2, BeginRenderPassExt (imageless) */
+   KVK_CMD_DISPATCH_BASE = 87,
+   KVK_CMD_BIND_INDEX_BUFFER2 = 88,
+   KVK_CMD_BEGIN_RENDER_PASS_EXT = 89,
 };
 
 /* ------------------------------------------------------------------------
@@ -323,13 +332,21 @@ enum kvk_cmd_op {
  *   extensions_offset:    extensions_count * struct kvk_ext_prop
  * ------------------------------------------------------------------------ */
 #define KVK_FORMAT_PROPS_COUNT 185u /* VK_FORMAT_UNDEFINED..VK_FORMAT_ASTC_12x12_SRGB_BLOCK */
+#define KVK_EXT_FORMAT_PROPS_MAX 8u /* 4444 formats and future ext formats */
 
 struct kvk_format_props {
-   uint32_t linear_tiling_features;
-   uint32_t optimal_tiling_features;
-   uint32_t buffer_features;
+   struct kosm_u64 linear_tiling_features;
+   struct kosm_u64 optimal_tiling_features;
+   struct kosm_u64 buffer_features;
 };
-KOSM_STATIC_ASSERT(sizeof(struct kvk_format_props) == 12, "kvk_format_props");
+KOSM_STATIC_ASSERT(sizeof(struct kvk_format_props) == 24, "kvk_format_props");
+
+struct kvk_ext_format_props {
+   uint32_t format;
+   uint32_t pad;
+   struct kvk_format_props props;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_ext_format_props) == 32, "kvk_ext_format_props");
 
 struct kvk_ext_prop {
    char name[256];
@@ -372,8 +389,16 @@ struct kvk_init_reply {
    uint32_t max_xfb_streams;
    uint32_t max_xfb_buffers;
    uint32_t max_push_descriptors;
+   /* Audit extended capabilities & format table */
+   uint32_t ext_feature_bits3; /* KVK_EXT_FEAT3_* */
+   uint32_t wsi_linear_align_B;
+   uint32_t ext_format_props_offset;
+   uint32_t ext_format_props_count;
+   struct kosm_u64 max_buffer_size;
+   uint32_t max_custom_border_samplers;
+   uint32_t pad_init;
 };
-KOSM_STATIC_ASSERT(sizeof(struct kvk_init_reply) == 416, "kvk_init_reply");
+KOSM_STATIC_ASSERT(sizeof(struct kvk_init_reply) == 448, "kvk_init_reply");
 
 #define KVK_EXT_FEAT_DYNAMIC_RENDERING  (1u << 0)
 #define KVK_EXT_FEAT_SYNCHRONIZATION2   (1u << 1)
@@ -402,6 +427,17 @@ KOSM_STATIC_ASSERT(sizeof(struct kvk_init_reply) == 416, "kvk_init_reply");
 #define KVK_EXT_FEAT2_LIST_RESTART      (1u << 15)
 #define KVK_EXT_FEAT2_INLINE_UBO        (1u << 16)
 #define KVK_EXT_FEAT2_BORDER_SWIZZLE    (1u << 17)
+#define KVK_EXT_FEAT2_SAMPLER_MINMAX    (1u << 18)
+
+#define KVK_EXT_FEAT3_MAINTENANCE5      (1u << 0)
+#define KVK_EXT_FEAT3_ATOMIC_FLOAT      (1u << 1)
+#define KVK_EXT_FEAT3_4444_FORMATS      (1u << 2)
+#define KVK_EXT_FEAT3_IMAGE_2D_OF_3D    (1u << 3)
+#define KVK_EXT_FEAT3_VERTEX_ATTR_ROB   (1u << 4)
+#define KVK_EXT_FEAT3_FLOAT_CONTROLS2   (1u << 5)
+#define KVK_EXT_FEAT3_SUBGROUP_ROTATE   (1u << 6)
+#define KVK_EXT_FEAT3_SUBGROUP_UNIF_CF  (1u << 7)
+#define KVK_EXT_FEAT3_WG_MEM_EXPLICIT   (1u << 8)
 
 /* ------------------------------------------------------------------------
  * Control/API record bodies (each begins with struct kvk_rec_hdr)
@@ -478,6 +514,11 @@ struct kvk_reply_u64 {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kvk_reply_u64) == 16, "kvk_reply_u64");
 
+#define KVK_IMG_FLAG_WSI_SURFACE        (1u << 0)
+#define KVK_IMG_FLAG_HAS_STENCIL_USAGE  (1u << 1)
+#define KVK_IMG_FLAG_HAS_FORMAT_LIST    (1u << 2)
+
+/* Followed by uint32_t view_formats[view_format_count] if view_format_count > 0. */
 struct kvk_op_create_image {
    struct kvk_rec_hdr hdr;
    uint32_t dev_id;
@@ -497,9 +538,11 @@ struct kvk_op_create_image {
    uint32_t initial_layout;    /* VkImageLayout */
    uint32_t wsi_pitch_B;       /* 0 or explicit linear pitch for Wave 2 WSI */
    uint32_t wsi_region_id;     /* 0 or KOSM_REGION_SURFACE id for Wave 2 WSI */
-   uint32_t pad;
+   uint32_t ext_flags;         /* KVK_IMG_FLAG_* */
+   uint32_t stencil_usage;     /* VkImageStencilUsageCreateInfo */
+   uint32_t view_format_count; /* VkImageFormatListCreateInfo */
 };
-KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_image) == 80, "kvk_op_create_image");
+KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_image) == 88, "kvk_op_create_image");
 
 struct kvk_op_get_image_mem_reqs {
    struct kvk_rec_hdr hdr;
@@ -517,6 +560,10 @@ struct kvk_reply_mem_reqs {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kvk_reply_mem_reqs) == 32, "kvk_reply_mem_reqs");
 
+#define KVK_IV_FLAG_USAGE_OVERRIDE      (1u << 0)
+#define KVK_IV_FLAG_MIN_LOD             (1u << 1)
+#define KVK_IV_FLAG_SLICED_3D           (1u << 2)
+
 struct kvk_op_create_image_view {
    struct kvk_rec_hdr hdr;
    uint32_t dev_id;
@@ -531,9 +578,13 @@ struct kvk_op_create_image_view {
    uint32_t level_count;
    uint32_t base_array_layer;
    uint32_t layer_count;
-   uint32_t pad;
+   uint32_t ext_flags;         /* KVK_IV_FLAG_* */
+   uint32_t usage_override;    /* VkImageViewUsageCreateInfo */
+   float    min_lod;           /* VkImageViewMinLodCreateInfoEXT */
+   uint32_t slice_offset;      /* VkImageViewSlicedCreateInfoEXT */
+   uint32_t slice_count;
 };
-KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_image_view) == 72, "kvk_op_create_image_view");
+KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_image_view) == 88, "kvk_op_create_image_view");
 
 struct kvk_op_create_buffer_view {
    struct kvk_rec_hdr hdr;
@@ -547,6 +598,9 @@ struct kvk_op_create_buffer_view {
    struct kosm_u64 range;
 };
 KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_buffer_view) == 48, "kvk_op_create_buffer_view");
+
+#define KVK_SAMP_FLAG_REDUCTION_MODE    (1u << 0)
+#define KVK_SAMP_FLAG_BORDER_SWIZZLE    (1u << 1)
 
 struct kvk_op_create_sampler {
    struct kvk_rec_hdr hdr;
@@ -570,8 +624,14 @@ struct kvk_op_create_sampler {
    uint32_t has_custom_border;
    uint32_t custom_border_format;
    uint32_t custom_border_color[4];
+   /* Audit: VK_EXT_sampler_filter_minmax & VK_EXT_border_color_swizzle */
+   uint32_t ext_flags;         /* KVK_SAMP_FLAG_* */
+   uint32_t reduction_mode;
+   uint32_t border_swizzle_rgba[4];
+   uint32_t border_srgb;
+   uint32_t pad_samp;
 };
-KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_sampler) == 104, "kvk_op_create_sampler");
+KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_sampler) == 136, "kvk_op_create_sampler");
 
 struct kvk_dsl_binding {
    uint32_t binding;
@@ -643,13 +703,14 @@ struct kvk_op_reset_desc_pool {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kvk_op_reset_desc_pool) == 24, "kvk_op_reset_desc_pool");
 
-/* Followed by uint32_t set_layouts[count], then uint32_t set_ids[count]. */
+/* Followed by uint32_t set_layouts[count], then uint32_t set_ids[count],
+ * and if has_var_counts != 0, uint32_t var_counts[count]. */
 struct kvk_op_alloc_desc_sets {
    struct kvk_rec_hdr hdr;
    uint32_t dev_id;
    uint32_t pool_id;
    uint32_t count;
-   uint32_t pad;
+   uint32_t has_var_counts;
 };
 KOSM_STATIC_ASSERT(sizeof(struct kvk_op_alloc_desc_sets) == 24, "kvk_op_alloc_desc_sets");
 
@@ -782,7 +843,21 @@ struct kvk_op_create_render_pass {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_render_pass) == 32, "kvk_op_create_render_pass");
 
-/* Followed by uint32_t attachments[attachment_count]. */
+/* Followed by:
+ *   If !(flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT):
+ *     uint32_t attachments[attachment_count];
+ *   If (flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT):
+ *     attachment_count variable kvk_fb_att_img_info blocks (each followed by view_formats[view_format_count]). */
+struct kvk_fb_att_img_info {
+   uint32_t flags;
+   uint32_t usage;
+   uint32_t width;
+   uint32_t height;
+   uint32_t layer_count;
+   uint32_t view_format_count;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_fb_att_img_info) == 24, "kvk_fb_att_img_info");
+
 struct kvk_op_create_framebuffer {
    struct kvk_rec_hdr hdr;
    uint32_t dev_id;
@@ -795,6 +870,94 @@ struct kvk_op_create_framebuffer {
    uint32_t layers;
 };
 KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_framebuffer) == 40, "kvk_op_create_framebuffer");
+
+/* KVK_OP_CREATE_RENDER_PASS2: full RenderPass2 wire format supporting
+ * depth/stencil resolve, multiview, input aspectMask, separate stencil layouts,
+ * and VkMemoryBarrier2 subpass dependencies. */
+struct kvk_att_desc2 {
+   uint32_t flags;
+   uint32_t format;
+   uint32_t samples;
+   uint32_t load_op;
+   uint32_t store_op;
+   uint32_t stencil_load_op;
+   uint32_t stencil_store_op;
+   uint32_t initial_layout;
+   uint32_t final_layout;
+   uint32_t has_stencil_layout;
+   uint32_t stencil_initial_layout;
+   uint32_t stencil_final_layout;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_att_desc2) == 48, "kvk_att_desc2");
+
+struct kvk_att_ref2 {
+   uint32_t attachment;
+   uint32_t layout;
+   uint32_t aspect_mask;
+   uint32_t has_stencil_layout;
+   uint32_t stencil_layout;
+   uint32_t pad;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_att_ref2) == 24, "kvk_att_ref2");
+
+struct kvk_subpass_desc2 {
+   uint32_t flags;
+   uint32_t pipeline_bind_point;
+   uint32_t view_mask;
+   uint32_t input_count;
+   uint32_t color_count;
+   uint32_t has_resolve;
+   uint32_t has_depth_stencil;
+   uint32_t has_ds_resolve;
+   uint32_t depth_resolve_mode;
+   uint32_t stencil_resolve_mode;
+   uint32_t preserve_count;
+   uint32_t pad;
+   /* Inline immediately after:
+    *   kvk_att_ref2 input[input_count];
+    *   kvk_att_ref2 color[color_count];
+    *   kvk_att_ref2 resolve[has_resolve ? color_count : 0];
+    *   kvk_att_ref2 depth_stencil[has_depth_stencil ? 1 : 0];
+    *   kvk_att_ref2 ds_resolve[has_ds_resolve ? 1 : 0];
+    *   uint32_t     preserve[preserve_count]; */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_subpass_desc2) == 48, "kvk_subpass_desc2");
+
+struct kvk_subpass_dep2 {
+   uint32_t src_subpass;
+   uint32_t dst_subpass;
+   uint32_t src_stage_mask;
+   uint32_t dst_stage_mask;
+   uint32_t src_access_mask;
+   uint32_t dst_access_mask;
+   uint32_t dependency_flags;
+   int32_t  view_offset;
+   uint32_t has_mem_barrier2;
+   uint32_t pad;
+   struct kosm_u64 src_stage2;
+   struct kosm_u64 src_access2;
+   struct kosm_u64 dst_stage2;
+   struct kosm_u64 dst_access2;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_subpass_dep2) == 72, "kvk_subpass_dep2");
+
+/* Followed by:
+ *   kvk_att_desc2 attachments[attachment_count];
+ *   subpass_count variable-size kvk_subpass_desc2 blocks;
+ *   kvk_subpass_dep2 dependencies[dependency_count];
+ *   uint32_t correlated_view_masks[correlated_view_mask_count]; */
+struct kvk_op_create_render_pass2 {
+   struct kvk_rec_hdr hdr;
+   uint32_t dev_id;
+   uint32_t rp_id;
+   uint32_t flags;
+   uint32_t attachment_count;
+   uint32_t subpass_count;
+   uint32_t dependency_count;
+   uint32_t correlated_view_mask_count;
+   uint32_t pad;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_render_pass2) == 40, "kvk_op_create_render_pass2");
 
 /* Followed by uint32_t spirv_words[code_size / 4]. */
 struct kvk_op_create_shader_module {
@@ -961,8 +1124,14 @@ struct kvk_op_create_graphics_pipeline {
    uint32_t has_raster_stream;
    uint32_t rasterization_stream;
    uint32_t pipe_cache_id;
+   /* Audit: VkPipelineCreateFlags2KHR & static VkPipelineColorWriteCreateInfoEXT */
+   uint32_t has_flags2;
+   struct kosm_u64 flags2;
+   uint32_t has_color_write_enable;
+   uint32_t color_write_enable_count;
+   uint32_t color_write_enable_mask;
 };
-KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_graphics_pipeline) == 344, "kvk_op_create_graphics_pipeline");
+KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_graphics_pipeline) == 368, "kvk_op_create_graphics_pipeline");
 
 /* KVK_OP_CREATE_DESC_TEMPLATE: followed by kvk_desc_template_entry[entry_count]. */
 struct kvk_desc_template_entry {
@@ -1002,8 +1171,11 @@ struct kvk_op_create_compute_pipeline {
    uint32_t pipe_id;
    uint32_t flags;
    uint32_t layout_id;
+   uint32_t pipe_cache_id;
+   uint32_t has_flags2;
+   struct kosm_u64 flags2;
 };
-KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_compute_pipeline) == 24, "kvk_op_create_compute_pipeline");
+KOSM_STATIC_ASSERT(sizeof(struct kvk_op_create_compute_pipeline) == 40, "kvk_op_create_compute_pipeline");
 
 struct kvk_op_create_semaphore {
    struct kvk_rec_hdr hdr;
@@ -1667,5 +1839,41 @@ struct kvk_cmd_wait_events {
    uint16_t img_count;
 };
 KOSM_STATIC_ASSERT(sizeof(struct kvk_cmd_wait_events) == 20, "kvk_cmd_wait_events");
+
+/* Audit additions: CPU VkEvent control, DispatchBase, BindIndexBuffer2, BeginRenderPassExt */
+struct kvk_op_event_ctrl {
+   struct kvk_rec_hdr hdr;
+   uint32_t dev_id;
+   uint32_t event_id;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_op_event_ctrl) == 16, "kvk_op_event_ctrl");
+
+struct kvk_cmd_dispatch_base {
+   uint32_t hdr;               /* KVK_CMD_HDR(KVK_CMD_DISPATCH_BASE, 7, 0) */
+   uint32_t base_x, base_y, base_z;
+   uint32_t count_x, count_y, count_z;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_cmd_dispatch_base) == 28, "kvk_cmd_dispatch_base");
+
+struct kvk_cmd_bind_ib2 {
+   uint32_t hdr;               /* KVK_CMD_HDR(KVK_CMD_BIND_INDEX_BUFFER2, 7, 0) */
+   uint32_t buf_id;
+   uint32_t index_type;        /* full 32-bit VkIndexType */
+   struct kosm_u64 offset;
+   struct kosm_u64 size;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_cmd_bind_ib2) == 28, "kvk_cmd_bind_ib2");
+
+/* Followed by kvk_clear_value clear_values[clear_count],
+ * then uint32_t attachment_views[attachment_view_count] (for imageless FB). */
+struct kvk_cmd_begin_rp_ext {
+   uint32_t hdr;               /* KVK_CMD_HDR(KVK_CMD_BEGIN_RENDER_PASS_EXT, words, contents) */
+   uint32_t rp_id;
+   uint32_t fb_id;
+   struct kvk_rect2d area;
+   uint32_t clear_count;
+   uint32_t attachment_view_count;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kvk_cmd_begin_rp_ext) == 36, "kvk_cmd_begin_rp_ext");
 
 #endif /* KOSM_VK_PROTO_H */
