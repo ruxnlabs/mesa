@@ -15,9 +15,25 @@
 #include <Metal/MTLDevice.h>
 
 /* Device creation */
+static id<MTLDevice> g_mtl_device_override = nil;
+
+void
+mtl_device_set_override(mtl_device *dev)
+{
+   id<MTLDevice> next = (id<MTLDevice>)dev;
+   if (next)
+      [next retain];
+   if (g_mtl_device_override)
+      [g_mtl_device_override release];
+   g_mtl_device_override = next;
+}
+
 mtl_device *
 mtl_device_create()
 {
+   if (g_mtl_device_override)
+      return (mtl_device *)[g_mtl_device_override retain];
+
    mtl_device *device = nil;
 
    @autoreleasepool {
@@ -362,6 +378,27 @@ mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void* ptr,
    @autoreleasepool {
       id<MTLDevice> dev = (id<MTLDevice>)device;
       return [dev newBufferWithBytesNoCopy:ptr length:size_B options:KK_MTL_RESOURCE_OPTIONS deallocator:nil];
+   }
+}
+
+mtl_buffer *
+mtl_new_buffer_with_bytes_no_copy_dealloc(mtl_device *device, void *ptr,
+                                          uint64_t size_B,
+                                          void (*dealloc)(void *user),
+                                          void *user)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      if (!dealloc)
+         return [dev newBufferWithBytesNoCopy:ptr length:size_B options:KK_MTL_RESOURCE_OPTIONS deallocator:nil];
+      return [dev newBufferWithBytesNoCopy:ptr
+                                    length:size_B
+                                   options:KK_MTL_RESOURCE_OPTIONS
+                               deallocator:^(void *pointer, NSUInteger length) {
+                                  (void)pointer;
+                                  (void)length;
+                                  dealloc(user);
+                               }];
    }
 }
 
