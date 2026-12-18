@@ -6,6 +6,7 @@
  * encoders, argument tables, queues and commits, events (PROTOCOL.md 2, 5).
  */
 #include "kosm_guest.h"
+#include "kosm_queue.h"
 #include "kosm_sparse.h"
 
 #include <errno.h>
@@ -35,6 +36,8 @@ chunk_put_locked(struct kosm_device *dev, struct kosm_chunk chunk)
       list_del(&r->link);
       r->idle_since_ns = os_time_get_nano();
       list_add(&r->link, &dev->idle_streams);
+      if (!list_is_singular(&dev->idle_streams))
+         STORE_REL(&dev->reclaim_pending, true);
    }
 }
 
@@ -74,17 +77,34 @@ kosm_chunks_reclaim_locked(struct kosm_device *dev)
    dev->returning_chunks.size = kept * sizeof(struct kosm_returning);
    trim_idle_streams_locked(dev);
 
-   /* blobs in a region of their own go back to the kernel */
+   /* Blobs in a region of their own go back to the kernel; keep at most one
+    * spare 4 MiB blob region so shader bursts do not permanently pin memory. */
    n = util_dynarray_num_elements(&dev->returning_blobs, struct kosm_returning);
    kept = 0;
+   bool spare_blob = false;
    r = util_dynarray_begin(&dev->returning_blobs);
    for (unsigned i = 0; i < n; i++) {
-      if (r[i].blob->size != 4u * 1024u * 1024u && consumed >= r[i].pos)
-         kosm_region_free(dev, r[i].blob);
-      else
+      if (consumed >= r[i].pos) {
+         if (r[i].blob->size == KOSM_BLOB_REGION && !spare_blob) {
+            spare_blob = true;
+            r[kept++] = r[i];
+         } else {
+            kosm_region_free(dev, r[i].blob);
+         }
+      } else {
          r[kept++] = r[i];
+      }
    }
    dev->returning_blobs.size = kept * sizeof(struct kosm_returning);
+
+   const bool more_blobs =
+      kept > 1 ||
+      (kept == 1 && (r[0].blob->size != KOSM_BLOB_REGION || consumed < r[0].pos));
+   const bool more =
+      util_dynarray_num_elements(&dev->returning_chunks, struct kosm_returning) != 0 ||
+      more_blobs ||
+      (!list_is_empty(&dev->idle_streams) && !list_is_singular(&dev->idle_streams));
+   STORE_REL(&dev->reclaim_pending, more);
 }
 
 bool
@@ -156,6 +176,7 @@ stream_drop(struct kosm_cmdbuf *cb)
          if (cb->committed) {
             struct kosm_returning r = {.pos = cb->last_commit_pos, .chunk = *c};
             util_dynarray_append(&dev->returning_chunks, r);
+            STORE_REL(&dev->reclaim_pending, true);
          } else {
             chunk_put_locked(dev, *c);
          }
@@ -505,6 +526,31 @@ encoder_destroy(struct kosm_object *object)
    mtl_release(e->cb);
 }
 
+static void
+encoder_state_reset(struct kosm_cmdbuf *cb)
+{
+   /* a new encoder starts with Metal's default state */
+   cb->compute_used_stages = 0;
+   cb->pipeline = cb->depth_stencil = 0;
+   memset(cb->render_tables, 0, sizeof(cb->render_tables));
+   cb->compute_table = 0;
+   cb->raster = KOSM_RASTER_ARG(MTL_CULL_MODE_NONE, MTL_WINDING_CLOCKWISE,
+                               MTL_DEPTH_CLIP_MODE_CLIP);
+   cb->raster_sent = cb->raster + 1; /* Metal's defaults: nothing to send */
+   cb->stencil_sent = true; /* Metal's default references: 0 and 0 */
+   cb->stencil_front = cb->stencil_back = 0;
+   cb->bias_sent = false;
+   cb->depth_bounds_sent = false;
+   cb->fill_mode = 0;
+   cb->amp_count = 1; /* Metal's default: one layer, offset 0 */
+   cb->amp_ids[0] = 0;
+   cb->viewport_count = 0;
+   cb->scissor_count = 0;
+   cb->vis_mode = MTL_VISIBILITY_RESULT_MODE_DISABLED;
+   cb->vis_result = (struct kosm_ref){0, 0};
+   memset(cb->index_len, 0, sizeof(cb->index_len));
+}
+
 static struct kosm_encoder *
 encoder_new(struct kosm_cmdbuf *cb, bool render)
 {
@@ -515,19 +561,7 @@ encoder_new(struct kosm_cmdbuf *cb, bool render)
    e->cb = mtl_retain(cb);
    e->render = render;
    cb->encoder = e;
-   cb->compute_used_stages = 0;
-   /* a new encoder starts with no state */
-   cb->pipeline = cb->depth_stencil = 0;
-   cb->raster = KOSM_RASTER_ARG(MTL_CULL_MODE_NONE, MTL_WINDING_CLOCKWISE,
-                               MTL_DEPTH_CLIP_MODE_CLIP);
-   cb->raster_sent = cb->raster + 1; /* Metal's defaults: nothing to send */
-   cb->stencil_sent = true; /* Metal's default references: 0 and 0 */
-   cb->stencil_front = cb->stencil_back = 0;
-   cb->bias_sent = false;
-   cb->fill_mode = 0;
-   cb->amp_count = 1; /* Metal's default: one layer, offset 0 */
-   cb->amp_ids[0] = 0;
-   memset(cb->index_len, 0, sizeof(cb->index_len));
+   encoder_state_reset(cb);
    return e;
 }
 
@@ -729,6 +763,7 @@ mtl_end_encoding(void *encoder)
 {
    struct kosm_cmdbuf *cb = CB_OF(encoder);
    s_word(cb, KOSM_OP_S_END_ENCODER, 0);
+   encoder_state_reset(cb);
    if (cb->encoder == encoder)
       cb->encoder = NULL;
    if (((struct kosm_encoder *)encoder)->render)
@@ -972,6 +1007,9 @@ mtl_compute_set_argument_table(mtl_compute_encoder *encoder,
    struct kosm_cmdbuf *cb = CB_OF(encoder);
    struct kosm_table *t = table;
    table_bind(cb, t);
+   if (cb->compute_table == t->n.h.id)
+      return;
+   cb->compute_table = t->n.h.id;
    struct kosm_s_table *r = (void *)s_reserve(cb, sizeof(*r));
    r->hdr = KOSM_HDR(KOSM_OP_S_COMPUTE_TABLE, KOSM_WORDS(struct kosm_s_table), 0);
    r->table = t->n.h.id;
@@ -1150,35 +1188,49 @@ void
 mtl_set_viewports(mtl_render_encoder *encoder, struct mtl_viewport *viewports,
                   uint32_t count)
 {
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
    count = MIN2(count, KOSM_MAX_VIEWPORTS);
    if (!count)
       return;
-   uint32_t *p = s_reserve(CB_OF(encoder), 4 + 24 * count);
-   p[0] = KOSM_HDR(KOSM_OP_S_VIEWPORTS, 1 + 6 * count, count);
-   struct kosm_viewport *v = (void *)(p + 1);
+   struct kosm_viewport tmp[KOSM_MAX_VIEWPORTS];
    for (uint32_t i = 0; i < count; i++)
-      v[i] = (struct kosm_viewport){
+      tmp[i] = (struct kosm_viewport){
          (float)viewports[i].originX, (float)viewports[i].originY,
          (float)viewports[i].width,   (float)viewports[i].height,
          (float)viewports[i].znear,   (float)viewports[i].zfar,
       };
+   if (cb->viewport_count == count &&
+       !memcmp(cb->viewports, tmp, count * sizeof(tmp[0])))
+      return;
+   cb->viewport_count = (uint8_t)count;
+   memcpy(cb->viewports, tmp, count * sizeof(tmp[0]));
+   uint32_t *p = s_reserve(cb, 4 + 24 * count);
+   p[0] = KOSM_HDR(KOSM_OP_S_VIEWPORTS, 1 + 6 * count, count);
+   memcpy(p + 1, tmp, count * sizeof(tmp[0]));
 }
 
 void
 mtl_set_scissor_rects(mtl_render_encoder *encoder,
                       struct mtl_scissor_rect *scissor_rects, uint32_t count)
 {
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
    count = MIN2(count, KOSM_MAX_VIEWPORTS);
    if (!count)
       return;
-   uint32_t *p = s_reserve(CB_OF(encoder), 4 + 16 * count);
-   p[0] = KOSM_HDR(KOSM_OP_S_SCISSORS, 1 + 4 * count, count);
-   struct kosm_scissor *s = (void *)(p + 1);
+   struct kosm_scissor tmp[KOSM_MAX_VIEWPORTS];
    for (uint32_t i = 0; i < count; i++)
-      s[i] = (struct kosm_scissor){
+      tmp[i] = (struct kosm_scissor){
          (uint32_t)scissor_rects[i].x, (uint32_t)scissor_rects[i].y,
          (uint32_t)scissor_rects[i].width, (uint32_t)scissor_rects[i].height,
       };
+   if (cb->scissor_count == count &&
+       !memcmp(cb->scissors, tmp, count * sizeof(tmp[0])))
+      return;
+   cb->scissor_count = (uint8_t)count;
+   memcpy(cb->scissors, tmp, count * sizeof(tmp[0]));
+   uint32_t *p = s_reserve(cb, 4 + 16 * count);
+   p[0] = KOSM_HDR(KOSM_OP_S_SCISSORS, 1 + 4 * count, count);
+   memcpy(p + 1, tmp, count * sizeof(tmp[0]));
 }
 
 void
@@ -1286,22 +1338,31 @@ mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
          kosm_unsupported("occlusion queries (S_VISIBILITY_MODE, 1.3)");
       return;
    }
+   struct kosm_ref result = {0, 0};
+   if (mode != MTL_VISIBILITY_RESULT_MODE_DISABLED) {
+      /* the result's place: in the pass's visibility region (PROTOCOL.md 1.3;
+       * a query page in another region would need the pass cut, not done) */
+      if (!b || !b->heap->region || !cb->pass_visibility ||
+          b->heap->region != cb->pass_visibility->heap->region) {
+         kosm_unsupported("an occlusion query outside the pass's visibility region");
+         cb->failed = true;
+         return;
+      }
+      result = (struct kosm_ref){b->heap->region->id,
+                                 (uint32_t)(b->offset + offset)};
+   }
+   const uint8_t m = mode & 3;
+   if (cb->vis_mode == m &&
+       (m == MTL_VISIBILITY_RESULT_MODE_DISABLED ||
+        (cb->vis_result.region == result.region &&
+         cb->vis_result.offset == result.offset)))
+      return;
+   cb->vis_mode = m;
+   cb->vis_result = result;
    struct kosm_s_visibility_mode *r = (void *)s_reserve(cb, sizeof(*r));
    r->hdr = KOSM_HDR(KOSM_OP_S_VISIBILITY_MODE,
-                    KOSM_WORDS(struct kosm_s_visibility_mode), mode & 3);
-   r->result = (struct kosm_ref){0, 0};
-   if (mode == MTL_VISIBILITY_RESULT_MODE_DISABLED)
-      return;
-   /* the result's place: in the pass's visibility region (PROTOCOL.md 1.3;
-    * a query page in another region would need the pass cut, not done) */
-   if (!b || !b->heap->region || !cb->pass_visibility ||
-       b->heap->region != cb->pass_visibility->heap->region) {
-      kosm_unsupported("an occlusion query outside the pass's visibility region");
-      cb->failed = true;
-      return;
-   }
-   r->result = (struct kosm_ref){b->heap->region->id,
-                                (uint32_t)(b->offset + offset)};
+                    KOSM_WORDS(struct kosm_s_visibility_mode), m);
+   r->result = result;
 }
 
 void
@@ -1334,6 +1395,16 @@ mtl_set_depth_test_bounds(mtl_render_encoder *encoder, float min, float max)
       kosm_unsupported("depth bounds (S_DEPTH_BOUNDS, 1.3)");
       return;
    }
+   const float v[2] = {min, max};
+   if (cb->depth_bounds_sent && !memcmp(cb->depth_bounds, v, sizeof(v)))
+      return;
+   if (!cb->depth_bounds_sent && min == 0.0f && max == 1.0f) {
+      cb->depth_bounds_sent = true;
+      memcpy(cb->depth_bounds, v, sizeof(v));
+      return; /* Metal's default [0.0, 1.0] */
+   }
+   cb->depth_bounds_sent = true;
+   memcpy(cb->depth_bounds, v, sizeof(v));
    struct kosm_s_depth_bounds *r = (void *)s_reserve(cb, sizeof(*r));
    r->hdr = KOSM_HDR(KOSM_OP_S_DEPTH_BOUNDS, KOSM_WORDS(struct kosm_s_depth_bounds),
                     0);
@@ -1368,9 +1439,19 @@ mtl_render_set_argument_table(mtl_render_encoder *encoder,
    struct kosm_cmdbuf *cb = CB_OF(encoder);
    struct kosm_table *t = table;
    table_bind(cb, t);
+   const uint32_t mask = stages & 0x1f;
+   uint32_t todo = 0;
+   for (uint32_t s = 0; s < 5; s++) {
+      if ((mask & (1u << s)) && cb->render_tables[s] != t->n.h.id) {
+         cb->render_tables[s] = t->n.h.id;
+         todo |= 1u << s;
+      }
+   }
+   if (!todo)
+      return;
    struct kosm_s_table *r = (void *)s_reserve(cb, sizeof(*r));
    r->hdr = KOSM_HDR(KOSM_OP_S_RENDER_TABLE, KOSM_WORDS(struct kosm_s_table),
-                    stages & 0x1f);
+                    todo);
    r->table = t->n.h.id;
 }
 
@@ -1678,19 +1759,72 @@ sync_reaches(struct kosm_sync *s, uint64_t slot_value)
       ;
 }
 
+void
+kosm_queue_submit_begin(mtl_command_queue *queue)
+{
+   struct kosm_queue *q = queue;
+   q->batch_depth++;
+}
+
+void
+kosm_queue_submit_end(mtl_command_queue *queue)
+{
+   struct kosm_queue *q = queue;
+   if (!q->batch_depth || --q->batch_depth > 0)
+      return;
+   struct kosm_device *dev = q->dev;
+   kosm_publish(dev);
+   if (q->wake_drain) {
+      q->wake_drain = false;
+      pthread_mutex_lock(&dev->queue_lock);
+      kosm_drain_start(dev);
+      pthread_cond_broadcast(&dev->queue_cond);
+      pthread_mutex_unlock(&dev->queue_lock);
+   }
+}
+
 static void
 queue_event(struct kosm_queue *q, uint32_t op, struct kosm_sync *s,
             uint64_t value)
 {
    value = sync_slot_value(s, value);
-   if (op == KOSM_OP_QUEUE_SIGNAL)
+   if (op == KOSM_OP_QUEUE_SIGNAL) {
       sync_reaches(s, value);
+      pthread_mutex_lock(&q->dev->queue_lock);
+      if (value >= s->signal_val) {
+         s->signal_queue = q->index + 1;
+         s->signal_val = value;
+         s->signal_commit =
+            q->uncovered_wait ? 0 : q->dev->last_commit_no[q->index];
+      }
+      pthread_mutex_unlock(&q->dev->queue_lock);
+   }
    struct kosm_queue_event r = {
       .hdr = KOSM_HDR(op, KOSM_WORDS(struct kosm_queue_event), q->index),
       .event = s->n.h.id,
       .value = kosm_u64_make(value),
    };
-   kosm_ring_write(q->dev, &r, sizeof(r), true);
+   kosm_ring_write(q->dev, &r, sizeof(r), q->batch_depth == 0);
+}
+
+bool
+kosm_queue_wait_covered(mtl_command_queue *queue, mtl_shared_event *event,
+                        uint64_t value)
+{
+   struct kosm_queue *q = queue;
+   struct kosm_sync *s = event;
+   if (mtl_shared_event_get_signaled_value(event) >= value)
+      return true;
+   uint64_t slot_val = sync_slot_value(s, value);
+   pthread_mutex_lock(&q->dev->queue_lock);
+   bool covered = s->signal_commit != 0 &&
+                  s->signal_queue == q->index + 1 &&
+                  s->signal_val >= slot_val &&
+                  q->dev->last_commit_no[q->index] >= s->signal_commit;
+   if (!covered)
+      q->uncovered_wait = true;
+   pthread_mutex_unlock(&q->dev->queue_lock);
+   return covered;
 }
 
 void
@@ -1765,12 +1899,19 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       for (uint32_t i = 0; i < n; i++)
          stamped |= util_dynarray_num_elements(&cbs[i]->stamps, uint64_t *) != 0;
       const bool want = (feedback && last) || stamped;
-      /* W6: at most compl_count commits with feedback in flight */
+      /* W6: at most compl_count commits with feedback in flight. Reserve the
+       * credit atomically with the capacity check under queue_lock so two
+       * queues cannot both claim the last slot. */
+      bool reserved_feedback = false;
       if (want) {
          for (;;) {
             pthread_mutex_lock(&dev->queue_lock);
             bool room = dev->feedback_in_flight < dev->k.compl_count;
             uint64_t tail = dev->compl_tail;
+            if (room) {
+               dev->feedback_in_flight++;
+               reserved_feedback = true;
+            }
             pthread_mutex_unlock(&dev->queue_lock);
             if (room)
                break;
@@ -1781,10 +1922,17 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       }
 
       struct kosm_pending *p = calloc(1, sizeof(*p));
-      if (!p)
+      if (!p) {
+         if (reserved_feedback) {
+            pthread_mutex_lock(&dev->queue_lock);
+            if (dev->feedback_in_flight)
+               dev->feedback_in_flight--;
+            pthread_mutex_unlock(&dev->queue_lock);
+         }
          return;
+      }
       p->queue = q->index;
-      p->feedback = want;
+      p->feedback = want && reserved_feedback;
       /* only the last part calls back: it carries every part's failure */
       p->failed = failed || (any_failed && last);
       util_dynarray_init(&p->callbacks, NULL);
@@ -1809,6 +1957,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       }
 
       pthread_mutex_lock(&dev->ring_lock);
+      kosm_flush_destroys_locked(dev);
       /* gates (acquire fences) before the commit they hold */
       struct kosm_queue_event gates[KOSM_WSI_MAX_GATES];
       uint32_t ngates =
@@ -1826,15 +1975,19 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       c->commit_no = kosm_u64_make(p->commit_no);
       pthread_mutex_lock(&dev->queue_lock);
       util_dynarray_append(&q->pending, p);
-      if (p->feedback)
-         dev->feedback_in_flight++;
       dev->last_commit_no[q->index] = p->commit_no;
-      kosm_drain_start(dev);
-      pthread_cond_broadcast(&dev->queue_cond);
+      dev->last_queue = q->index;
+      q->uncovered_wait = false;
+      if (q->batch_depth == 0) {
+         kosm_drain_start(dev);
+         pthread_cond_broadcast(&dev->queue_cond);
+      } else {
+         q->wake_drain = true;
+      }
       pthread_mutex_unlock(&dev->queue_lock);
       void *r = kosm_ring_reserve(dev, 16 + 8 * n);
       memcpy(r, words, 16 + 8 * n);
-      kosm_ring_commit(dev, true);
+      kosm_ring_commit(dev, q->batch_depth == 0);
       const uint64_t pos = dev->head;
       pthread_mutex_unlock(&dev->ring_lock);
       for (uint32_t i = 0; i < n; i++) {
@@ -1907,9 +2060,11 @@ kosm_sparse_bind(mtl_command_queue *queue, mtl_buffer *buffer,
    pthread_mutex_lock(&dev->ring_lock);
    rec.commit.commit_no = kosm_u64_make(++q->commit_no);
    memcpy(kosm_ring_reserve(dev, sizeof(rec)), &rec, sizeof(rec));
-   kosm_ring_commit(dev, true);
+   kosm_ring_commit(dev, q->batch_depth == 0);
    pthread_mutex_lock(&dev->queue_lock);
    dev->last_commit_no[q->index] = q->commit_no;
+   dev->last_queue = q->index;
+   q->uncovered_wait = false;
    pthread_mutex_unlock(&dev->queue_lock);
    pthread_mutex_unlock(&dev->ring_lock);
    if (b->page_map && !sparse_publish_pages(q, b->page_map, first_page, page_count,
@@ -1933,26 +2088,92 @@ mtl_command_queue_signal_drawable(mtl_command_queue *queue, void *drawable)
 /* --- fences in and out (kosm_wsi.c) --------------------------------------- */
 
 int
+kosm_queue_get_last_fence(mtl_command_queue *queue)
+{
+   struct kosm_queue *q = queue;
+   struct kosm_device *dev = q->dev;
+   pthread_mutex_lock(&dev->queue_lock);
+   uint64_t no = dev->last_commit_no[q->index];
+   pthread_mutex_unlock(&dev->queue_lock);
+   kosm_publish(dev);
+   return kosm_wsi_last_fence(&dev->k, q->index, no);
+}
+
+bool
+kosm_queue_add_fence_in(mtl_command_queue *queue, int fd)
+{
+   struct kosm_queue *q = queue;
+   struct kosm_device *dev = q->dev;
+   pthread_mutex_lock(&dev->ring_lock);
+   bool full = q->gates.count >= KOSM_WSI_MAX_GATES;
+   pthread_mutex_unlock(&dev->ring_lock);
+   if (full)
+      return false;
+   uint32_t slot = 0;
+   uint64_t value = 0;
+   if (!kosm_wsi_gate_acquire(&dev->k, fd, &slot, &value))
+      return false;
+   pthread_mutex_lock(&dev->ring_lock);
+   bool ok = q->gates.count < KOSM_WSI_MAX_GATES;
+   if (ok) {
+      q->gates.slot[q->gates.count] = slot;
+      q->gates.value[q->gates.count] = value;
+      q->gates.count++;
+   }
+   pthread_mutex_unlock(&dev->ring_lock);
+   return ok;
+}
+
+static struct kosm_queue *
+device_active_queue(struct kosm_device *dev, uint32_t *index_out)
+{
+   pthread_mutex_lock(&dev->queue_lock);
+   uint32_t qi = dev->last_queue;
+   struct kosm_queue *q = qi < KOSM_MAX_QUEUES ? dev->queues[qi] : NULL;
+   if (!q) {
+      for (uint32_t i = 0; i < KOSM_MAX_QUEUES; i++) {
+         if (dev->queues[i]) {
+            qi = i;
+            q = dev->queues[i];
+            break;
+         }
+      }
+   }
+   if (q)
+      mtl_retain(q);
+   if (index_out)
+      *index_out = q ? qi : 0;
+   pthread_mutex_unlock(&dev->queue_lock);
+   return q;
+}
+
+int
 mtl_device_get_last_fence(mtl_device *device)
 {
    struct kosm_device *dev = device;
+   uint32_t qi = 0;
+   struct kosm_queue *q = device_active_queue(dev, &qi);
+   if (q) {
+      int fd = kosm_queue_get_last_fence(q);
+      mtl_release(q);
+      return fd;
+   }
    pthread_mutex_lock(&dev->queue_lock);
-   uint64_t no = dev->last_commit_no[0];
+   uint64_t no = dev->last_commit_no[qi];
    pthread_mutex_unlock(&dev->queue_lock);
    kosm_publish(dev);
-   return kosm_wsi_last_fence(&dev->k, 0, no);
+   return kosm_wsi_last_fence(&dev->k, qi, no);
 }
 
 bool
 mtl_device_add_fence_in(mtl_device *device, int fd)
 {
    struct kosm_device *dev = device;
-   struct kosm_queue *q = dev->queues[0];
+   struct kosm_queue *q = device_active_queue(dev, NULL);
    if (!q)
       return false;
-   pthread_mutex_lock(&dev->ring_lock);
-   bool ok = kosm_wsi_fence_in(&dev->k, &q->gates, fd);
-   pthread_mutex_unlock(&dev->ring_lock);
+   bool ok = kosm_queue_add_fence_in(q, fd);
+   mtl_release(q);
    return ok;
 }
 
@@ -2039,6 +2260,7 @@ sync_new(struct kosm_device *dev, uint32_t kind)
                      kind),
       .id = id,
       .slot = slot,
+      .initial = kosm_u64_make(base),
    };
    kosm_ring_write(dev, &r, sizeof(r), false);
    return s;

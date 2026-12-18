@@ -23,6 +23,7 @@ struct kosm_wsi_surface {
    uint32_t width, height;
    uint32_t pitch;      /* bytes a row, the kernel's */
    uint64_t size;       /* bytes of the BO */
+   uint64_t map_offset; /* mmap offset on k->fd, for lazy CPU map */
    void *cpu;           /* the BO mapped, read-write, or NULL */
    bool imported;       /* from a dma-buf: the handle may be shared */
 };
@@ -32,11 +33,21 @@ struct kosm_wsi_surface {
 int kosm_wsi_surface_new(struct kosm_kernel *k, uint32_t width, uint32_t height,
                         struct kosm_wsi_surface *out);
 
+/* Import an already-acquired GEM handle of this device: takes ownership of
+ * handle (closes it on error). 0 and a surface region, -ENOTSUP for a BO that
+ * is no surface (*is_surface false), another negative errno otherwise. */
+int kosm_wsi_surface_import_handle(struct kosm_kernel *k, uint32_t handle,
+                                  struct kosm_wsi_surface *out,
+                                  bool *is_surface);
+
 /* mtl_new_heap_from_dma_buf for a dma-buf of this device: 0 and a surface
  * region, -ENOTSUP for a dma-buf that is no surface (*is_surface false),
  * another negative errno otherwise. The fd stays the caller's. */
 int kosm_wsi_surface_import(struct kosm_kernel *k, int dmabuf_fd,
                            struct kosm_wsi_surface *out, bool *is_surface);
+
+/* Lazy CPU map of a surface BO, called only when CPU access is requested. */
+void *kosm_wsi_surface_map(struct kosm_kernel *k, struct kosm_wsi_surface *s);
 
 /* mtl_heap_export_dma_buf of a surface heap: a dma-buf fd the caller owns,
  * or a negative errno. */
@@ -61,6 +72,10 @@ struct kosm_wsi_gates {
    uint32_t slot[KOSM_WSI_MAX_GATES];
    uint64_t value[KOSM_WSI_MAX_GATES];
 };
+
+/* Acquire a kernel gate for sync_file fd without touching queue state. */
+bool kosm_wsi_gate_acquire(struct kosm_kernel *k, int fd, uint32_t *slot,
+                          uint64_t *value);
 
 /* mtl_device_add_fence_in: hands fd (stays the caller's) to the kernel's
  * gate and keeps the event slot for the queue's next commit. false when the

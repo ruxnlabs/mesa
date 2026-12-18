@@ -25,6 +25,19 @@ kosm_wsi_surface_new(struct kosm_kernel *k, uint32_t width, uint32_t height,
 }
 
 int
+kosm_wsi_surface_import_handle(struct kosm_kernel *k, uint32_t handle,
+                              struct kosm_wsi_surface *out, bool *is_surface)
+{
+   (void)k;
+   (void)handle;
+   if (is_surface)
+      *is_surface = false;
+   if (out)
+      memset(out, 0, sizeof(*out));
+   return -ENOTSUP;
+}
+
+int
 kosm_wsi_surface_import(struct kosm_kernel *k, int dmabuf_fd,
                         struct kosm_wsi_surface *out, bool *is_surface)
 {
@@ -35,6 +48,13 @@ kosm_wsi_surface_import(struct kosm_kernel *k, int dmabuf_fd,
    if (out)
       memset(out, 0, sizeof(*out));
    return -ENOTSUP;
+}
+
+void *
+kosm_wsi_surface_map(struct kosm_kernel *k, struct kosm_wsi_surface *s)
+{
+   (void)k;
+   return s ? s->cpu : NULL;
 }
 
 int
@@ -62,6 +82,17 @@ kosm_wsi_last_fence(struct kosm_kernel *k, uint32_t queue, uint64_t commit_no)
    (void)queue;
    (void)commit_no;
    return -1;
+}
+
+bool
+kosm_wsi_gate_acquire(struct kosm_kernel *k, int fd, uint32_t *slot,
+                     uint64_t *value)
+{
+   (void)k;
+   (void)fd;
+   (void)slot;
+   (void)value;
+   return false;
 }
 
 bool

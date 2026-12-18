@@ -60,6 +60,7 @@ struct kosm_wsi_surface {
    uint32_t width, height;
    uint32_t pitch;      /* bytes a row, the kernel's */
    uint64_t size;       /* bytes of the BO */
+   uint64_t map_offset; /* mmap offset on k->fd, for lazy CPU map */
    void *cpu;           /* the BO mapped, read-write, or NULL */
    bool imported;       /* from a dma-buf: the handle may be shared */
 };
@@ -69,11 +70,21 @@ struct kosm_wsi_surface {
 int kosm_wsi_surface_new(struct kosm_kernel *k, uint32_t width, uint32_t height,
                         struct kosm_wsi_surface *out);
 
+/* Import an already-acquired GEM handle of this device: takes ownership of
+ * handle (closes it on error). 0 and a surface region, -ENOTSUP for a BO that
+ * is no surface (*is_surface false), another negative errno otherwise. */
+int kosm_wsi_surface_import_handle(struct kosm_kernel *k, uint32_t handle,
+                                  struct kosm_wsi_surface *out,
+                                  bool *is_surface);
+
 /* mtl_new_heap_from_dma_buf for a dma-buf of this device: 0 and a surface
  * region, -ENOTSUP for a dma-buf that is no surface (*is_surface false),
  * another negative errno otherwise. The fd stays the caller's. */
 int kosm_wsi_surface_import(struct kosm_kernel *k, int dmabuf_fd,
                            struct kosm_wsi_surface *out, bool *is_surface);
+
+/* Lazy CPU map of a surface BO, called only when CPU access is requested. */
+void *kosm_wsi_surface_map(struct kosm_kernel *k, struct kosm_wsi_surface *s);
 
 /* mtl_heap_export_dma_buf of a surface heap: a dma-buf fd the caller owns,
  * or a negative errno. */
@@ -98,6 +109,10 @@ struct kosm_wsi_gates {
    uint32_t slot[KOSM_WSI_MAX_GATES];
    uint64_t value[KOSM_WSI_MAX_GATES];
 };
+
+/* Acquire a kernel gate for sync_file fd without touching queue state. */
+bool kosm_wsi_gate_acquire(struct kosm_kernel *k, int fd, uint32_t *slot,
+                          uint64_t *value);
 
 /* mtl_device_add_fence_in: hands fd (stays the caller's) to the kernel's
  * gate and keeps the event slot for the queue's next commit. false when the
@@ -209,6 +224,14 @@ surface_map(struct kosm_kernel *k, struct kosm_wsi_surface *s, uint64_t offset)
    s->cpu = cpu == MAP_FAILED ? NULL : cpu;
 }
 
+void *
+kosm_wsi_surface_map(struct kosm_kernel *k, struct kosm_wsi_surface *s)
+{
+   if (!s->cpu && k->fd >= 0 && s->size)
+      surface_map(k, s, s->map_offset);
+   return s->cpu;
+}
+
 int
 kosm_wsi_surface_new(struct kosm_kernel *k, uint32_t width, uint32_t height,
                     struct kosm_wsi_surface *out)
@@ -232,6 +255,7 @@ kosm_wsi_surface_new(struct kosm_kernel *k, uint32_t width, uint32_t height,
    out->height = height;
    out->pitch = bo.pitch;
    out->size = bo.size;
+   out->map_offset = bo.offset;
    ret = surface_region(k, out);
    if (ret) {
       wsi_log("surface region", ret);
@@ -239,7 +263,49 @@ kosm_wsi_surface_new(struct kosm_kernel *k, uint32_t width, uint32_t height,
       memset(out, 0, sizeof(*out));
       return ret;
    }
-   surface_map(k, out, bo.offset);
+   return 0;
+}
+
+int
+kosm_wsi_surface_import_handle(struct kosm_kernel *k, uint32_t handle,
+                              struct kosm_wsi_surface *out, bool *is_surface)
+{
+   memset(out, 0, sizeof(*out));
+   *is_surface = false;
+   if (k->fd < 0)
+      return -ENODEV;
+
+   struct drm_pvg_bo_info info = {.handle = handle};
+   int ret = wsi_ioctl(k->fd, DRM_IOCTL_PVG_BO_INFO, &info);
+   if (!ret && (info.flags & PVG_BO_INFO_OTHER_DEVICE))
+      ret = -EXDEV;
+   if (!ret && !(info.flags & PVG_BO_SURFACE))
+      ret = -ENOTSUP;
+   if (ret) {
+      /* PRIME of a BO of this file gives its own handle back: the bridge's heap
+       * table decides before calling here whether the handle is its own
+       * (bridge/pvg's heap_with_handle); this file closes only what it
+       * took. */
+      if (ret != -ENOTSUP)
+         wsi_log("dma-buf info", ret);
+      gem_close(k->fd, handle);
+      return ret;
+   }
+   *is_surface = true;
+   out->handle = handle;
+   out->width = info.width;
+   out->height = info.height;
+   out->pitch = info.pitch;
+   out->size = info.size;
+   out->map_offset = info.offset;
+   out->imported = true;
+   ret = surface_region(k, out);
+   if (ret) {
+      wsi_log("imported surface region", ret);
+      gem_close(k->fd, handle);
+      memset(out, 0, sizeof(*out));
+      return ret;
+   }
    return 0;
 }
 
@@ -258,38 +324,7 @@ kosm_wsi_surface_import(struct kosm_kernel *k, int dmabuf_fd,
       wsi_log("dma-buf import", ret);
       return ret;
    }
-   struct drm_pvg_bo_info info = {.handle = prime.handle};
-   ret = wsi_ioctl(k->fd, DRM_IOCTL_PVG_BO_INFO, &info);
-   if (!ret && (info.flags & PVG_BO_INFO_OTHER_DEVICE))
-      ret = -EXDEV;
-   if (!ret && !(info.flags & PVG_BO_SURFACE))
-      ret = -ENOTSUP;
-   if (ret) {
-      /* PRIME of a BO of this file gives its own handle back: the bridge's heap
-       * table decides before calling here whether the handle is its own
-       * (bridge/pvg's heap_with_handle); this file closes only what it
-       * took. */
-      if (ret != -ENOTSUP)
-         wsi_log("dma-buf info", ret);
-      gem_close(k->fd, prime.handle);
-      return ret;
-   }
-   *is_surface = true;
-   out->handle = prime.handle;
-   out->width = info.width;
-   out->height = info.height;
-   out->pitch = info.pitch;
-   out->size = info.size;
-   out->imported = true;
-   ret = surface_region(k, out);
-   if (ret) {
-      wsi_log("imported surface region", ret);
-      gem_close(k->fd, prime.handle);
-      memset(out, 0, sizeof(*out));
-      return ret;
-   }
-   surface_map(k, out, info.offset);
-   return 0;
+   return kosm_wsi_surface_import_handle(k, prime.handle, out, is_surface);
 }
 
 int
@@ -328,9 +363,30 @@ kosm_wsi_last_fence(struct kosm_kernel *k, uint32_t queue, uint64_t commit_no)
    int fd = kosm_kernel_fence(k, queue, commit_no);
    if (fd < 0) {
       wsi_log("present fence", fd);
-      return -1;
+      /* Distinguish an actual ioctl failure (< -1) from "no commit queued"
+       * (-1) so callers do not treat fence creation errors as signalled. */
+      return fd < -1 ? fd : -EIO;
    }
    return fd;
+}
+
+bool
+kosm_wsi_gate_acquire(struct kosm_kernel *k, int fd, uint32_t *slot,
+                     uint64_t *value)
+{
+   uint32_t s = 0;
+   uint64_t v = 0;
+   int ret = kosm_kernel_gate(k, fd, &s, &v);
+   if (ret) {
+      if (ret != -EOPNOTSUPP)
+         wsi_log("acquire gate", ret);
+      return false;
+   }
+   if (s >= k->events_count || !v)
+      return false;
+   *slot = s;
+   *value = v; /* what the kernel writes when it signals */
+   return true;
 }
 
 bool
@@ -340,16 +396,10 @@ kosm_wsi_fence_in(struct kosm_kernel *k, struct kosm_wsi_gates *gates, int fd)
       return false;
    uint32_t slot = 0;
    uint64_t value = 0;
-   int ret = kosm_kernel_gate(k, fd, &slot, &value);
-   if (ret) {
-      if (ret != -EOPNOTSUPP)
-         wsi_log("acquire gate", ret);
-      return false;
-   }
-   if (slot >= k->events_count || !value)
+   if (!kosm_wsi_gate_acquire(k, fd, &slot, &value))
       return false;
    gates->slot[gates->count] = slot;
-   gates->value[gates->count] = value; /* what the kernel writes when it signals */
+   gates->value[gates->count] = value;
    gates->count++;
    return true;
 }

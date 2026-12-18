@@ -383,14 +383,24 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
       mtl_retain(buffer->metal.handle);
    }
 
+   if (!buffer->metal.handle)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
    if (!canonical && buffer->vk.base.object_name)
       mtl_resource_set_label(buffer->metal.handle, buffer->vk.base.object_name);
 
-   buffer->vk.device_address =
-      mtl_buffer_get_gpu_address(buffer->metal.handle) + buffer->metal.offset;
+   uint64_t gpu_addr = mtl_buffer_get_gpu_address(buffer->metal.handle);
+   if (!gpu_addr) {
+      mtl_release(buffer->metal.handle);
+      buffer->metal.handle = NULL;
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   buffer->vk.device_address = gpu_addr + buffer->metal.offset;
+#if !KK_REMOTE
    /* We need Metal to give us a CPU mapping so it correctly captures the
     * data in the GPU debugger... */
    mtl_get_contents(buffer->metal.handle);
+#endif
 
    return VK_SUCCESS;
 }

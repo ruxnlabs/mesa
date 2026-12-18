@@ -53,8 +53,10 @@ heap_destroy(struct kosm_object *object)
    if (heap->is_surface) {
       util_dynarray_delete_unordered(&dev->surface_heaps, struct kosm_heap *,
                                      heap);
-      pthread_mutex_unlock(&dev->mem_lock);
+      /* Keep mem_lock across GEM handle close so a concurrent PRIME import
+       * cannot race on the non-refcounted DRM handle. */
       kosm_wsi_surface_free(&dev->k, &heap->surface);
+      pthread_mutex_unlock(&dev->mem_lock);
       return;
    }
    struct kosm_arena *empty_arena = NULL;
@@ -211,7 +213,8 @@ mtl_new_heap_pageless(mtl_device *device, uint64_t size)
 /* A surface (swapchain image) or an imported surface: a region of kind
  * SURFACE that kosm_wsi.c makes. */
 static struct kosm_heap *
-surface_heap(struct kosm_device *dev, const struct kosm_wsi_surface *surface)
+surface_heap_locked(struct kosm_device *dev,
+                    const struct kosm_wsi_surface *surface)
 {
    struct kosm_heap *heap = heap_new(dev, surface->size);
    if (!heap)
@@ -226,10 +229,30 @@ surface_heap(struct kosm_device *dev, const struct kosm_wsi_surface *surface)
    };
    heap->region = &heap->surface_region;
    heap->size = surface->size;
-   pthread_mutex_lock(&dev->mem_lock);
    util_dynarray_append(&dev->surface_heaps, heap);
+   return heap;
+}
+
+static struct kosm_heap *
+surface_heap(struct kosm_device *dev, const struct kosm_wsi_surface *surface)
+{
+   pthread_mutex_lock(&dev->mem_lock);
+   struct kosm_heap *heap = surface_heap_locked(dev, surface);
    pthread_mutex_unlock(&dev->mem_lock);
    return heap;
+}
+
+static void *
+kosm_try_retain(void *object)
+{
+   struct kosm_object *o = object;
+   int refs = __atomic_load_n(&o->refs, __ATOMIC_RELAXED);
+   while (refs > 0) {
+      if (__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+         return o;
+   }
+   return NULL;
 }
 
 mtl_heap *
@@ -270,41 +293,67 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
       kosm_unsupported("dma-buf import without the DRM node (loopback)");
       return NULL;
    }
-   /* A dma-buf of this file's own: PRIME gives its handle back, and the
-    * heap that has it is the one (as bridge/pvg's heap_with_handle). */
-   struct drm_prime_handle prime = {.fd = fd};
-   if (ioctl(dev->k.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime) == 0) {
-      struct kosm_heap *own = NULL;
+   /* Serialize PRIME handle acquisition, surface_heaps lookup/registration and
+    * final GEM handle close under mem_lock (DRM GEM handles are not refcounted).
+    * If a matching heap is mid-destruction (refs == 0), wait and retry until
+    * heap_destroy finishes removing it and closing the old handle. */
+   for (;;) {
       pthread_mutex_lock(&dev->mem_lock);
-      util_dynarray_foreach(&dev->surface_heaps, struct kosm_heap *, h) {
-         if ((*h)->surface.handle == prime.handle)
-            own = mtl_retain(*h);
+      struct drm_prime_handle prime = {.fd = fd};
+      int prime_ret;
+      do {
+         prime_ret = ioctl(dev->k.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime);
+      } while (prime_ret == -1 && (errno == EINTR || errno == EAGAIN));
+      if (prime_ret != 0) {
+         pthread_mutex_unlock(&dev->mem_lock);
+         return NULL;
       }
-      pthread_mutex_unlock(&dev->mem_lock);
+
+      struct kosm_heap *own = NULL;
+      bool dying = false;
+      util_dynarray_foreach(&dev->surface_heaps, struct kosm_heap *, h) {
+         if ((*h)->surface.handle == prime.handle) {
+            own = kosm_try_retain(*h);
+            if (!own)
+               dying = true;
+            break;
+         }
+      }
+      if (dying) {
+         pthread_mutex_unlock(&dev->mem_lock);
+         struct timespec ts = {0, 10000};
+         nanosleep(&ts, NULL);
+         continue;
+      }
       if (own) {
          *surface = true;
          *width = own->surface.width;
          *height = own->surface.height;
+         pthread_mutex_unlock(&dev->mem_lock);
          return own;
       }
+      struct kosm_wsi_surface s;
+      bool is_surface = false;
+      int ret = kosm_wsi_surface_import_handle(&dev->k, prime.handle, &s,
+                                               &is_surface);
+      if (ret) {
+         pthread_mutex_unlock(&dev->mem_lock);
+         if (ret == -ENOTSUP)
+            kosm_unsupported("an imported dma-buf that is no surface");
+         return NULL;
+      }
+      struct kosm_heap *heap = surface_heap_locked(dev, &s);
+      if (!heap) {
+         kosm_wsi_surface_free(&dev->k, &s);
+         pthread_mutex_unlock(&dev->mem_lock);
+         return NULL;
+      }
+      pthread_mutex_unlock(&dev->mem_lock);
+      *surface = true;
+      *width = s.width;
+      *height = s.height;
+      return heap;
    }
-   struct kosm_wsi_surface s;
-   bool is_surface = false;
-   int ret = kosm_wsi_surface_import(&dev->k, fd, &s, &is_surface);
-   if (ret) {
-      if (ret == -ENOTSUP)
-         kosm_unsupported("an imported dma-buf that is no surface");
-      return NULL;
-   }
-   struct kosm_heap *heap = surface_heap(dev, &s);
-   if (!heap) {
-      kosm_wsi_surface_free(&dev->k, &s);
-      return NULL;
-   }
-   *surface = true;
-   *width = s.width;
-   *height = s.height;
-   return heap;
 #endif
 }
 
@@ -451,8 +500,11 @@ pchunk_new(struct kosm_device *dev, uint64_t size, bool shared)
  * with nothing behind it; the buffer is a helper buffer over the pages it
  * covers. So buffers bound over the same bytes of a memory share them,
  * whichever is bound first and however they overlap, bytes stay when a
- * buffer goes, and the Mac holds only pages a buffer lay over. priv_lock
- * held. */
+ * buffer goes, and the Mac holds only pages a buffer lay over.
+ *
+ * Called with priv_lock held; releases priv_lock across private_buffer_new()
+ * so concurrent threads binding different buffers do not serialize on the
+ * host round-trip, and re-acquires priv_lock before returning. */
 static bool
 buffer_place_pages(struct kosm_device *dev, struct kosm_buffer *b)
 {
@@ -468,23 +520,31 @@ buffer_place_pages(struct kosm_device *dev, struct kosm_buffer *b)
          .size = kosm_u64_make(align64(heap->size, KOSM_HOST_PAGE)),
          .kind = KOSM_HEAP_RANGE,
       };
-      kosm_ring_write(dev, &r, sizeof(r), true);
+      /* Published together with the CREATE_BUFFER below in one doorbell. */
+      kosm_ring_write(dev, &r, sizeof(r), false);
       heap->range.id = id;
    }
+   const uint32_t range_id = heap->range.id;
    const uint64_t lo = b->offset & ~(uint64_t)(KOSM_HOST_PAGE - 1);
    const uint64_t hi = align64(b->offset + MAX2(b->length, 1), KOSM_HOST_PAGE);
+   b->priv_creating = true;
+   pthread_mutex_unlock(&dev->priv_lock);
+
    struct kosm_pchunk *chunk = calloc(1, sizeof(*chunk));
-   if (!chunk)
-      return false;
-   if (!private_buffer_new(dev, heap->range.id, lo, hi - lo, false, &chunk->buf,
-                           &chunk->gpu)) {
+   bool ok = chunk && private_buffer_new(dev, range_id, lo, hi - lo, false,
+                                         &chunk->buf, &chunk->gpu);
+
+   pthread_mutex_lock(&dev->priv_lock);
+   if (ok) {
+      chunk->size = chunk->used = b->priv_size = hi - lo;
+      b->priv_offset = b->offset - lo;
+      STORE_REL(&b->priv, chunk);
+   } else {
       free(chunk);
-      return false;
    }
-   chunk->size = chunk->used = b->priv_size = hi - lo;
-   b->priv_offset = b->offset - lo;
-   STORE_REL(&b->priv, chunk);
-   return true;
+   b->priv_creating = false;
+   pthread_cond_broadcast(&dev->priv_cond);
+   return ok;
 }
 
 /* priv_lock held. */
@@ -642,6 +702,8 @@ kosm_buffer_private(struct kosm_buffer *b, struct kosm_hobj **named,
    struct kosm_pchunk *chunk = LOAD_ACQ(&b->priv);
    if (!chunk) {
       pthread_mutex_lock(&dev->priv_lock);
+      while (!b->priv && b->priv_creating)
+         pthread_cond_wait(&dev->priv_cond, &dev->priv_lock);
       if (!b->priv && !(dev->private_mode == KOSM_PRIVATE_PAGES
                            ? buffer_place_pages(dev, b)
                            : buffer_place(dev, b))) {
@@ -676,7 +738,21 @@ void *
 mtl_get_contents(mtl_buffer *buffer)
 {
    struct kosm_buffer *b = buffer;
-   return b->heap->region ? b->heap->region->cpu + b->offset : NULL;
+   struct kosm_heap *heap = b->heap;
+   if (!heap->region)
+      return NULL;
+   uint8_t *cpu = LOAD_ACQ(&heap->region->cpu);
+   if (!cpu && heap->is_surface) {
+      struct kosm_device *dev = heap->dev;
+      pthread_mutex_lock(&dev->mem_lock);
+      if (!heap->surface.cpu) {
+         void *mapped = kosm_wsi_surface_map(&dev->k, &heap->surface);
+         STORE_REL(&heap->surface_region.cpu, mapped);
+      }
+      cpu = heap->surface_region.cpu;
+      pthread_mutex_unlock(&dev->mem_lock);
+   }
+   return cpu ? cpu + b->offset : NULL;
 }
 
 bool
@@ -820,8 +896,8 @@ texture_destroy(struct kosm_object *object)
    mtl_release(t->memory);
 }
 
-/* The CREATE_TEXTURE record of a layout; the record goes out with a
- * publish, as its value is read soon (PROTOCOL.md 5). */
+/* The CREATE_TEXTURE record of a layout; published lazily by kosm_value_wait(),
+ * kosm_ring_read_wait(), or the next commit/ring threshold. */
 static struct kosm_texture *
 texture_new(struct kosm_device *dev, struct kosm_object *memory,
             struct kosm_heap *named, const struct kk_image_layout *layout,
@@ -860,7 +936,7 @@ texture_new(struct kosm_device *dev, struct kosm_object *memory,
       .usage = layout->usage,
       .linear_stride = (flags & KOSM_TEXTURE_LINEAR) ? stride : 0,
    };
-   const uint64_t end = kosm_ring_write(dev, &r, sizeof(r), true);
+   const uint64_t end = kosm_ring_write(dev, &r, sizeof(r), false);
    if (named) {
       /* the heap's region is freed after the helper read this (heap_destroy) */
       uint64_t pos = __atomic_load_n(&named->named_pos, __ATOMIC_RELAXED);

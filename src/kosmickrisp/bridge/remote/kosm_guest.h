@@ -141,6 +141,10 @@ struct kosm_region {
    uint64_t size;
    uint8_t *cpu;
    uint64_t gpu; /* 0 until the helper's slot was read */
+   /* Blob regions (kosm_blob_prepare / kosm_blob_written), under mem_lock */
+   uint32_t blob_writers;
+   bool blob_retired;
+   uint64_t blob_pos;
 };
 
 /* An arena: one region that small heaps are placed in. */
@@ -201,6 +205,7 @@ struct kosm_buffer {
    struct kosm_buffer *page_map; /* optional, one uint32_t per sparse page */
    struct kosm_pchunk *priv;
    uint64_t priv_offset, priv_size;
+   bool priv_creating; /* under dev->priv_lock */
 };
 
 struct kosm_texture {
@@ -317,6 +322,12 @@ struct kosm_sync {
    uint64_t base;
    uint64_t last_set;
    uint64_t high;
+   /* Under dev->queue_lock: last queue that queued a GPU signal on this event
+    * (index + 1, 0 = none), the slot value signalled, and that queue's commit
+    * number covering it (0 if preceded by an uncovered external wait). */
+   uint32_t signal_queue;
+   uint64_t signal_val;
+   uint64_t signal_commit;
 };
 
 /* An event slot whose event is gone, and the highest value that event was
@@ -342,6 +353,7 @@ struct kosm_chunk {
 
 #define KOSM_CHUNK_BYTES  (64u * 1024u)
 #define KOSM_STREAM_REGION (2u * 1024u * 1024u)
+#define KOSM_BLOB_REGION   (4u * 1024u * 1024u)
 
 /* One recording of a command buffer: from its begin until it is closed
  * (the command buffer begins again, is given back or destroyed) and every
@@ -379,14 +391,22 @@ struct kosm_cmdbuf {
    struct kosm_encoder *encoder;
    uint32_t compute_used_stages;
    uint32_t table;              /* stream's current table id */
+   uint32_t render_tables[5];   /* bound table id per render stage (bits 0..4) */
+   uint32_t compute_table;      /* bound compute table id */
    uint32_t pipeline, depth_stencil;
    uint32_t raster, raster_sent; /* KOSM_RASTER_ARG; sent: +1 */
    uint32_t stencil_front, stencil_back;
-   bool stencil_sent, bias_sent;
+   bool stencil_sent, bias_sent, depth_bounds_sent;
    uint8_t fill_mode;
    uint8_t amp_count;           /* vertex amplification: layers, and each */
    uint32_t amp_ids[8];         /* one's render target array index offset */
    float bias[3];
+   float depth_bounds[2];
+   uint8_t viewport_count, scissor_count;
+   struct kosm_viewport viewports[KOSM_MAX_VIEWPORTS];
+   struct kosm_scissor scissors[KOSM_MAX_VIEWPORTS];
+   uint8_t vis_mode;
+   struct kosm_ref vis_result;
    uint64_t index_addr[4], index_len[4];
    uint32_t index_next;
    /* occlusion (1.3): the pass's visibility buffer, and the one the
@@ -434,6 +454,9 @@ struct kosm_queue {
    struct kosm_device *dev;
    uint32_t index;
    uint64_t commit_no;              /* last given out */
+   uint32_t batch_depth;            /* >0 inside kk_queue_submit_now */
+   bool wake_drain;                 /* deferred drain_thread wakeup */
+   bool uncovered_wait;             /* under dev->queue_lock: wait since last commit */
    struct kosm_wsi_gates gates;      /* under the device's ring_lock */
    struct util_dynarray pending;    /* struct kosm_pending *, in order */
    uint32_t pending_head;
@@ -469,8 +492,9 @@ struct kosm_device {
    struct list_head idle_streams;         /* wholly free, newest first */
    struct util_dynarray returning_chunks; /* struct kosm_returning */
    struct kosm_region *blob;              /* blobs: libraries' bytes */
-   uint64_t blob_used, blob_pos;
+   uint64_t blob_used;
    struct util_dynarray returning_blobs;  /* struct kosm_returning */
+   bool reclaim_pending;                  /* atomic: returning chunks/blobs or idle streams */
    uint64_t private_bytes;
    uint64_t paged_bytes; /* heaps in regions: pages of the guest's memory */
    uint32_t next_event_slot;
@@ -479,11 +503,9 @@ struct kosm_device {
    struct util_dynarray surface_heaps; /* struct kosm_heap *, not retained */
    /* Buffers bound to private memory (kosm_resource.c): a heap's priv_buf
     * and range, a buffer's priv, the chunks. A lock of its own, taken before
-    * ring_lock and never under it or under mem_lock: the helper's buffer is
-    * made by a ring record and waited for with the lock held, and a library
-    * takes ring_lock and then mem_lock for its bytes (kosm_blob), so making
-    * these buffers under mem_lock could stop both threads for good. */
+    * ring_lock and never under it or under mem_lock. */
    pthread_mutex_t priv_lock;
+   pthread_cond_t priv_cond;
    struct util_dynarray pchunks; /* struct kosm_pchunk *, the shared ones */
    struct kosm_heap *sparse_heap;
    struct util_vma_heap sparse_pages; /* a nonzero token is byte offset + one page */
@@ -498,6 +520,7 @@ struct kosm_device {
    uint32_t feedback_in_flight;
    uint64_t compl_tail;
    uint64_t last_commit_no[KOSM_MAX_QUEUES];
+   uint32_t last_queue;
    pthread_t drain;
    bool drain_on, drain_stop;
 
@@ -528,6 +551,7 @@ void kosm_ring_commit(struct kosm_device *dev, bool publish);
 uint64_t kosm_ring_write(struct kosm_device *dev, const void *rec,
                         uint32_t bytes, bool publish);
 void kosm_ring_read_wait(struct kosm_device *dev, uint64_t pos);
+void kosm_flush_destroys_locked(struct kosm_device *dev);
 void kosm_publish_locked(struct kosm_device *dev);
 void kosm_publish(struct kosm_device *dev);
 bool kosm_device_ok(struct kosm_device *dev);
@@ -543,8 +567,10 @@ struct kosm_region *kosm_region_new(struct kosm_device *dev, uint64_t size,
                                   uint32_t flags);
 void kosm_region_free(struct kosm_device *dev, struct kosm_region *region);
 uint64_t kosm_value_wait(struct kosm_device *dev, uint32_t id, uint32_t serial);
-bool kosm_blob(struct kosm_device *dev, const void *data, size_t size,
-              struct kosm_ref *ref);
+bool kosm_blob_prepare(struct kosm_device *dev, const void *data, size_t size,
+                       struct kosm_ref *ref, struct kosm_region **region_out);
+void kosm_blob_written(struct kosm_device *dev, struct kosm_region *region,
+                       uint64_t ring_end);
 
 /* kosm_command.c */
 void kosm_build_geometry(mtl_command_buffer *cmd, struct kosm_hobj *as,

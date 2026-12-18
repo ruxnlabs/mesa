@@ -264,6 +264,13 @@ kk_bo_map_placed(struct kk_device *dev, struct kk_bo *bo, void **addr)
    if (*addr != NULL)
       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
                        "placed mappings are not supported here");
+#if KK_REMOTE
+   if (!bo->cpu && bo->map)
+      bo->cpu = mtl_get_contents(bo->map);
+   if (!bo->cpu)
+      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                       "failed to map buffer memory");
+#endif
    *addr = bo->cpu;
 #endif /* DETECT_OS_APPLE */
 

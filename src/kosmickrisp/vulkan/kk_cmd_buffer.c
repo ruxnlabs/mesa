@@ -40,7 +40,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_passes, "KK_KOSM_MERGE_PASSES", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_stats, "KK_KOSM_MERGE_STATS", false)
 /* kk_queue_submit_now resubmits the remote stream directly. Secondary
  * buffers still need their queue for vkCmdExecuteCommands. */
-DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", true)
+DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", false)
 #else
 static bool
 debug_get_option_kosm_primary_replay(void)
@@ -334,8 +334,9 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    }
 #endif
    cmd->enqueue_for_replay =
-      !(pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
-      debug_get_option_kosm_primary_replay();
+      cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+      (!(pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
+       debug_get_option_kosm_primary_replay());
    cmd->one_time_submit =
       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
    cmd->simultaneous_use =
