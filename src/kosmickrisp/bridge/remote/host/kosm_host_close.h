@@ -123,7 +123,7 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
       for (uint32_t a = 0; a < KH_ALLOCATORS; a++)
          if (q->allocator[a])
             mtl_release(q->allocator[a]);
-      for (uint32_t b = 0; b < 16; b++)
+      for (uint32_t b = 0; b < KH_COALESCE_MAX_CMDS; b++)
          if (q->cmdbuf[b])
             mtl_release(q->cmdbuf[b]);
       if (q->mtl_queue) {
@@ -214,6 +214,7 @@ closer_main(void *arg)
 {
    struct kosm_host *h = arg;
    pthread_setname_np("kosm-close");
+   kh_apply_thread_qos(h, "kosm-close", kh_bg_qos(NULL), NULL);
    struct kh_ctx *list = NULL, **end = &list;
    for (;;) {
       pthread_mutex_lock(&h->closer.lock);
@@ -258,7 +259,13 @@ closer_start(struct kosm_host *h)
    pthread_mutex_init(&h->closer.lock, NULL);
    pthread_cond_init(&h->closer.cond, NULL);
    h->closer.tail = &h->closer.head;
-   h->closer.started = pthread_create(&h->closer.thread, NULL, closer_main, h) == 0;
+   pthread_attr_t attr;
+   pthread_attr_init(&attr);
+   const qos_class_t qos = kh_bg_qos(NULL);
+   if (qos != QOS_CLASS_UNSPECIFIED)
+      pthread_attr_set_qos_class_np(&attr, qos, 0);
+   h->closer.started = pthread_create(&h->closer.thread, &attr, closer_main, h) == 0;
+   pthread_attr_destroy(&attr);
 }
 
 static void

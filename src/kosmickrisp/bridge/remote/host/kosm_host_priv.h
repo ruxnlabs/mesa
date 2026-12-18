@@ -16,6 +16,7 @@
 #define KOSM_HOST_PRIV_H 1
 
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -24,6 +25,7 @@
 #include "kosm_host.h"
 #include "kosm_host_gpu_busy.h"
 #include "kosm_host_vk.h"
+#include "kosm_host_imp.h"
 #include "../kosm_protocol.h"
 #include "../../mtl_types.h"
 
@@ -103,9 +105,11 @@ struct kh_obj {
     * path, bridge/pvg/mtl_heap.c) */
    uint8_t planes, level_base;
    uint32_t plane_base;
+   uint64_t gpu_resource_id;          /* cached MTLResourceID._impl (textures, views, AS) */
    /* argument tables */
    uint32_t max_buffers;
    uint32_t max_textures;
+   const struct kh_arg_table_imps *arg_imps;
    /* heaps and buffers */
    uint64_t gpu, size;
    uint32_t sparse_heap_refs;         /* sparse backing only: table + buffers */
@@ -192,6 +196,26 @@ struct kh_work {
 #define KH_AHEAD 128u                 /* commits in flight a queue, at most */
 #define KH_WINDOW 256u                /* completions held out of order, > AHEAD */
 #define KH_BUF_CACHE 4u               /* encode-thread KH_BUFFER address cache */
+#define KH_COALESCE_DEFAULT_COMMITS 4u
+#define KH_COALESCE_MAX_COMMITS 16u
+#define KH_COALESCE_MAX_CMDS 32u
+#define KH_COALESCE_MAX_RECORDS 8192u
+
+enum kh_flush_reason {
+   KH_FLUSH_EMPTY = 0,
+   KH_FLUSH_MAX_COMMITS,
+   KH_FLUSH_MAX_CMDS,
+   KH_FLUSH_MAX_RECORDS,
+   KH_FLUSH_EVENT_OP,
+   KH_FLUSH_SPARSE,
+   KH_FLUSH_SHOW_WAIT,
+   KH_FLUSH_AHEAD,
+   KH_FLUSH_PREFIX,
+   KH_FLUSH_COMPILE_WAIT,
+   KH_FLUSH_ERROR,
+   KH_FLUSH_DISABLED,
+   KH_FLUSH_COUNT,
+};
 
 struct kh_buf_hit {
    uint64_t gpu;
@@ -205,8 +229,26 @@ struct kh_feedback {
    struct kh_ctx *ctx;
    uint32_t queue;
    uint32_t flags;
+   uint32_t batch_count;              /* > 0 on batch head slot (1..KH_COALESCE_MAX_COMMITS) */
    uint64_t commit_no;
    double prefix_start, prefix_end;
+};
+
+struct kh_coalesce_entry {
+   uint64_t commit_no;
+   uint64_t ring_end;
+   uint32_t flags;
+   double prefix_start, prefix_end;
+};
+
+struct kh_coalesce {
+   void *cmds[KH_COALESCE_MAX_CMDS];
+   uint32_t cmd_count;
+   uint32_t cb_cursor;                /* next disjoint q->cmdbuf[] slot */
+   bool encoding;                     /* true inside kh_encode_commit_coalesced */
+   struct kh_coalesce_entry commits[KH_COALESCE_MAX_COMMITS];
+   uint32_t commit_count;
+   uint64_t stream_records;
 };
 
 struct kh_queue {
@@ -231,7 +273,9 @@ struct kh_queue {
    uint64_t allocator_commit[KH_ALLOCATORS]; /* the last commit encoded with it */
    uint32_t allocator_used[KH_ALLOCATORS];   /* commits since its reset */
    uint32_t cur_allocator;
-   void *cmdbuf[16];
+   void *cmdbuf[KH_COALESCE_MAX_CMDS];
+   const struct kh_cmdbuf_imps *cmdbuf_imps[KH_COALESCE_MAX_CMDS];
+   struct kh_coalesce coalesce;
    void *rp_desc;                     /* reusable MTL4RenderPassDescriptor */
    struct kh_buf_hit buf_hit[KH_BUF_CACHE];
    uint32_t buf_hit_next;
@@ -310,6 +354,9 @@ struct kh_ctx {
    bool decoding;                     /* ring thread: currently inside ctx_decode */
    bool residency_dirty;
    bool values_dirty;                 /* ring thread: value_write() pending KOSM_WAIT_VALUE IRQ */
+   /* ring thread only: consecutive KOSM_OP_COMMIT staging for one queue */
+   struct kh_work *staged_head, *staged_tail;
+   uint32_t staged_queue, staged_count, staged_cmds;
    /* Close (kosm_host_close.h). After detach the closer thread owns the
     * context, but a reopen may still mark it gone under compl_lock while
     * holding ctx_lock. Metal's completions still come until the
@@ -390,6 +437,16 @@ struct kosm_host {
    struct kh_pipe_async *pipe_async;  /* async library/function/pipeline worker pool */
    struct kh_vk_host *vk;             /* native macOS KosmicKrisp Split-ICD host */
    _Atomic uint64_t vk_unpin_seq;     /* bumped whenever a VK region pin drops */
+   struct {
+      pthread_mutex_t lock;
+      bool active;
+      uint32_t waiters;
+      uint32_t nthreads;
+      pthread_t threads[4];           /* 2 lib + 1 fn + 1 pso */
+      pthread_override_t ov[4];
+      _Atomic uint64_t boosts;
+   } pipe_boost;
+   _Atomic bool encode_qos_logged;
    pthread_mutex_t clock_lock;        /* serializes kosm_host_set_clock updates */
    uint64_t as_generation;            /* ring thread: latest issued AS generation */
    pthread_mutex_t irq_lock;
@@ -400,6 +457,9 @@ struct kosm_host {
       _Atomic uint64_t passes, sleeps, doorbells, records, kernel_records,
          stream_records, commits, completed, irqs, irqs_coalesced, refused,
          refusals;
+      _Atomic uint64_t coalesce_commits, coalesce_submits,
+         coalesce_max_batch, coalesce_max_cmds;
+      _Atomic uint64_t coalesce_flush[KH_FLUSH_COUNT];
    } st;
    uint64_t show_seq;                    /* ring thread: the last K_SHOW's seq */
    /* surfaces of the helper's own keeping (kosm_host_own.c); own is NULL
@@ -423,6 +483,12 @@ struct kosm_host {
 /* kosm_host_ring.c */
 void kh_log(struct kosm_host *h, int level, const char *fmt, ...)
    __attribute__((format(printf, 3, 4)));
+qos_class_t kh_bg_qos(const char **name_out);
+const char *kh_qos_name(qos_class_t q);
+qos_class_t kh_apply_thread_qos(struct kosm_host *h, const char *who,
+                                qos_class_t wanted, int *rc_out);
+bool kh_pipe_boost_enter(struct kosm_host *h);
+void kh_pipe_boost_leave(struct kosm_host *h);
 void kh_refuse(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op);
 /* the same with the record's fields and the failed check given */
 void kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
@@ -433,6 +499,7 @@ void kh_refuse_rec(struct kh_ctx *c, uint32_t err, uint64_t pos,
 /* a handed commit that is not run (refused context): completed at once,
  * so the queue's done_upto reaches what was handed and graves go */
 void kh_commit_skipped(struct kh_queue *q, const struct kh_work *w);
+void kh_mark_encoded(struct kh_ctx *c, struct kh_queue *q, uint64_t ring_end);
 void kh_values_bumped(struct kh_ctx *c);
 uint64_t kh_now_ns(void);
 void kh_raise_irq(struct kosm_host *h);
@@ -488,6 +555,12 @@ void kh_ctx_release_all(struct kh_ctx *c);
 extern bool kh_no_gpu;
 /* an encode thread's commit */
 void kh_encode_commit(struct kh_queue *q, struct kh_work *w);
+void kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w);
+void kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason);
+void kh_coalesce_skip_all(struct kh_queue *q);
+void kh_staged_flush(struct kh_ctx *c);
+uint32_t kh_commit_coalesce_max(void);
+bool kh_imp_cache_enabled(void);
 /* how many commits a queue's encode thread may be ahead of Metal's
  * completions (1..KH_AHEAD) */
 uint32_t kh_ahead(void);
@@ -580,6 +653,10 @@ void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
 void kh_commit_complete(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                         uint32_t flags, uint32_t error, double start, double end,
                         double gpu_start, double gpu_end);
+void kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
+                              uint32_t count, const uint32_t *flags,
+                              const double *starts, const double *ends,
+                              uint32_t error, double gpu_start, double gpu_end);
 void *kh_x_new_buffer(void *device, void *heap, uint64_t offset, uint64_t size,
                       uint32_t options);
 void *kh_x_texture_heap(void *heap, uint64_t offset,

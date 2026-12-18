@@ -105,6 +105,8 @@ kh_ctx_compile_wake(struct kh_ctx *c)
 bool
 kh_obj_wait_slow(struct kh_ctx *c, struct kh_obj *o)
 {
+   const bool want_boost = (qos_class_self() >= QOS_CLASS_USER_INITIATED);
+   const bool boosted = want_boost && kh_pipe_boost_enter(c->host);
    uint32_t st;
    pthread_mutex_lock(&c->compile_lock);
    while ((st = atomic_load_explicit(&o->state, memory_order_acquire)) == KH_OBJ_PENDING &&
@@ -112,6 +114,8 @@ kh_obj_wait_slow(struct kh_ctx *c, struct kh_obj *o)
           !atomic_load_explicit(&c->host->stop, memory_order_acquire))
       pthread_cond_wait(&c->compile_cond, &c->compile_lock);
    pthread_mutex_unlock(&c->compile_lock);
+   if (boosted)
+      kh_pipe_boost_leave(c->host);
    return st == KH_OBJ_READY;
 }
 
@@ -336,7 +340,7 @@ pipe_lane_main(void *arg)
    struct kh_pipe_lane *l = arg;
    struct kosm_host *h = l->host;
    pthread_setname_np(l->name);
-   pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+   kh_apply_thread_qos(h, l->name, kh_bg_qos(NULL), NULL);
    for (;;) {
       pthread_mutex_lock(&l->lock);
       while (!l->head && !l->stop)
@@ -370,7 +374,9 @@ pipe_lane_start(struct kosm_host *h, struct kh_pipe_lane *l, const char *name,
 
    pthread_attr_t attr;
    pthread_attr_init(&attr);
-   pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+   const qos_class_t qos = kh_bg_qos(NULL);
+   if (qos != QOS_CLASS_UNSPECIFIED)
+      pthread_attr_set_qos_class_np(&attr, qos, 0);
    for (uint32_t i = 0; i < count; i++) {
       if (pthread_create(&l->threads[i], &attr, pipe_lane_main, l) != 0) {
          pthread_attr_destroy(&attr);
@@ -420,8 +426,20 @@ kh_pipe_async_start(struct kosm_host *h)
       kh_pipe_async_stop(h);
       goto fail;
    }
+   pthread_mutex_lock(&h->pipe_boost.lock);
+   uint32_t nt = 0;
+   for (uint32_t i = 0; i < KH_PIPE_LANES; i++) {
+      for (uint32_t j = 0; j < pa->lanes[i].nthreads && nt < 4; j++)
+         h->pipe_boost.threads[nt++] = pa->lanes[i].threads[j];
+   }
+   h->pipe_boost.nthreads = nt;
+   h->pipe_boost.active = true;
+   pthread_mutex_unlock(&h->pipe_boost.lock);
+   const char *qname = NULL;
+   (void)kh_bg_qos(&qname);
    kh_log(h, KOSM_HOST_LOG_INFO,
-          "compiling libraries and pipelines asynchronously (4 workers)");
+          "compiling libraries and pipelines asynchronously (%u workers, qos=%s)",
+          nt, qname);
    return;
 fail:
    kh_log(h, KOSM_HOST_LOG_WARN,
@@ -436,13 +454,24 @@ kh_pipe_async_stop(struct kosm_host *h)
    struct kh_pipe_async *pa = h->pipe_async;
    if (!pa)
       return;
+   pthread_mutex_lock(&h->pipe_boost.lock);
+   h->pipe_boost.active = false;
+   for (uint32_t i = 0; i < h->pipe_boost.nthreads; i++) {
+      if (h->pipe_boost.ov[i]) {
+         pthread_override_qos_class_end_np(h->pipe_boost.ov[i]);
+         h->pipe_boost.ov[i] = NULL;
+      }
+   }
+   h->pipe_boost.nthreads = 0;
+   pthread_mutex_unlock(&h->pipe_boost.lock);
    for (uint32_t i = 0; i < KH_PIPE_LANES; i++)
       pipe_lane_stop(&pa->lanes[i]);
    kh_log(h, KOSM_HOST_LOG_INFO,
-          "async pipeline pool: %llu libraries, %llu functions, %llu pipelines",
+          "async pipeline pool: %llu libraries, %llu functions, %llu pipelines, boosts=%llu",
           (unsigned long long)atomic_load(&pa->lib_jobs),
           (unsigned long long)atomic_load(&pa->fn_jobs),
-          (unsigned long long)atomic_load(&pa->pso_jobs));
+          (unsigned long long)atomic_load(&pa->pso_jobs),
+          (unsigned long long)atomic_load(&h->pipe_boost.boosts));
    free(pa);
    h->pipe_async = NULL;
 }

@@ -597,6 +597,21 @@ dump_function(MTL4FunctionDescriptor *f)
    return [NSString stringWithFormat:@"%@ %@", k ? hex(k.bytes, k.length) : @"-", l.name ?: @"-"];
 }
 
+static dispatch_qos_class_t
+pipeline_bg_qos(void)
+{
+   const char *v = getenv("GUESTHOUSE_KOSM_BG_QOS");
+   if (!v || !*v || strcmp(v, "utility") == 0 || strcmp(v, "inherit") == 0)
+      return QOS_CLASS_UTILITY;
+   if (strcmp(v, "background") == 0)
+      return QOS_CLASS_BACKGROUND;
+   if (strcmp(v, "default") == 0)
+      return QOS_CLASS_DEFAULT;
+   if (strcmp(v, "initiated") == 0)
+      return QOS_CLASS_USER_INITIATED;
+   return QOS_CLASS_UTILITY;
+}
+
 struct kosm_host_pipelines *
 kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
 {
@@ -609,7 +624,7 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       p->libraries = [NSMutableDictionary dictionary];
       p->inflight = dispatch_group_create();
       p->queue = dispatch_queue_create("kosm.pipelines",
-         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, pipeline_bg_qos(), 0));
       p->urgent = dispatch_queue_create("kosm.pipelines.urgent",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
       p->slots = dispatch_semaphore_create(KOSM_PIPELINE_IN_FLIGHT);

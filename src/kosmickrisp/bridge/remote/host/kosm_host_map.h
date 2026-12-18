@@ -27,6 +27,7 @@ mapper_main(void *arg)
    struct kosm_host *h = arg;
    struct kh_mapper *m = h->mapper;
    pthread_setname_np("kosm-map");
+   kh_apply_thread_qos(h, "kosm-map", kh_bg_qos(NULL), NULL);
    for (;;) {
       pthread_mutex_lock(&m->lock);
       while (!m->head && !m->stop)
@@ -75,9 +76,18 @@ kh_mapper_start(struct kosm_host *h)
       goto fail;
    if (!pthread_cond_init(&m->cond, NULL)) {
       h->mapper = m;
-      if (!pthread_create(&m->thread, NULL, mapper_main, h)) {
-         kh_log(h, KOSM_HOST_LOG_INFO, "mapping regions of %u MiB or more asynchronously",
-                KH_MAP_MIN >> 20);
+      pthread_attr_t attr;
+      pthread_attr_init(&attr);
+      const char *qname = NULL;
+      const qos_class_t qos = kh_bg_qos(&qname);
+      if (qos != QOS_CLASS_UNSPECIFIED)
+         pthread_attr_set_qos_class_np(&attr, qos, 0);
+      int rc = pthread_create(&m->thread, &attr, mapper_main, h);
+      pthread_attr_destroy(&attr);
+      if (!rc) {
+         kh_log(h, KOSM_HOST_LOG_INFO,
+                "mapping regions of %u MiB or more asynchronously (qos=%s)",
+                KH_MAP_MIN >> 20, qname);
          return;
       }
       h->mapper = NULL;
