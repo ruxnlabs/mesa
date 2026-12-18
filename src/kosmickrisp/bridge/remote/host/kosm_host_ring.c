@@ -20,6 +20,7 @@
 #include <mach/mach_time.h>
 #include <mach/thread_act.h>
 #include <poll.h>
+#include <pthread/qos.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -246,6 +247,9 @@ kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
                          KOSM_STATE_REFUSED, memory_order_release);
    atomic_store_explicit((_Atomic uint32_t *)&c->kctx->state,
                          KOSM_STATE_REFUSED, memory_order_release);
+   for (uint32_t i = 0; i < c->queues; i++)
+      if (c->q[i].done_waiting)
+         pthread_cond_signal(&c->q[i].done_cond);
    pthread_mutex_unlock(&c->compl_lock);
    atomic_fetch_add(&c->host->st.refused, 1);
    /* what was refused and the check that failed, when the ring
@@ -301,22 +305,30 @@ update_consumed(struct kh_ctx *c)
  * be freed while a completion is still to come (a commit past the close's
  * limit, then kosm_host_stop): gone is set under compl_lock before anything
  * of the host goes, and c itself is alive here, since this commit is not yet
- * counted done. So a completion of a gone context touches c alone. */
+ * counted done. Hold callbacks while recording outside compl_lock so
+ * gpu_history.lock never nests under compl_lock. */
 void
 kh_commit_gpu_time(struct kh_ctx *c, double start, double end)
 {
+   if (!(isfinite(start) && isfinite(end) && start > 0 && end > start))
+      return;
+   atomic_fetch_add_explicit(&c->callbacks, 1, memory_order_relaxed);
    pthread_mutex_lock(&c->compl_lock);
-   if (!atomic_load_explicit(&c->gone, memory_order_relaxed))
-      kh_gpu_record(&c->host->gpu_history, start, end);
+   const bool gone = atomic_load_explicit(&c->gone, memory_order_relaxed);
    pthread_mutex_unlock(&c->compl_lock);
+   if (!gone)
+      kh_gpu_record(&c->host->gpu_history, start, end);
+   atomic_fetch_sub_explicit(&c->callbacks, 1, memory_order_release);
 }
 
 void
-kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
-               uint32_t flags, uint32_t error, double start, double end)
+kh_commit_complete(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
+                   uint32_t flags, uint32_t error, double start, double end,
+                   double gpu_start, double gpu_end)
 {
    struct kh_queue *q = &c->q[queue];
    bool wrote = false;
+   bool advanced = false;
    /* before done_upto can move: a closer that saw every commit done waits
     * for callbacks to reach 0 before it frees c */
    atomic_fetch_add_explicit(&c->callbacks, 1, memory_order_relaxed);
@@ -337,6 +349,7 @@ kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
       if (!q->done[i])
          break;
       q->done[i] = 0;
+      advanced = true;
       if (gone) {
          /* closed: the block and the kernel's lines are no longer this
           * context's; only the count moves */
@@ -368,6 +381,11 @@ kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                             memory_order_release);
       wrote = true;
    }
+   if (advanced) {
+      atomic_fetch_add_explicit(&c->reap_seq, 1, memory_order_release);
+      if (q->done_waiting)
+         pthread_cond_signal(&q->done_cond);
+   }
    if (wrote) {
       atomic_store_explicit((_Atomic uint64_t *)&c->hdr->completed[queue],
                             q->done_upto, memory_order_release);
@@ -375,12 +393,31 @@ kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                             q->done_upto, memory_order_release);
    }
    pthread_mutex_unlock(&c->compl_lock);
-   if (wrote) {
-      atomic_fetch_add(&c->host->st.completed, 1);
-      kh_maybe_irq(c, KOSM_WAIT_QUEUE | KOSM_WAIT_COMPL);
+   if (!gone) {
+      kh_gpu_record(&c->host->gpu_history, gpu_start, gpu_end);
+      if (wrote) {
+         atomic_fetch_add(&c->host->st.completed, 1);
+         kh_maybe_irq(c, KOSM_WAIT_QUEUE | KOSM_WAIT_COMPL);
+      }
+      /* Wake a sleeping ring thread immediately when a grave may now be
+       * reapable, avoiding waiting for poll()'s timeout to advance free_done. */
+      if (advanced &&
+          atomic_load_explicit(&c->has_graves, memory_order_acquire) &&
+          atomic_load_explicit((_Atomic uint32_t *)&c->host->dp->helper_sleeping,
+                               memory_order_acquire)) {
+         char b = 1;
+         (void)write(c->host->kick_pipe[1], &b, 1);
+      }
    }
    /* the last look at c */
    atomic_fetch_sub_explicit(&c->callbacks, 1, memory_order_release);
+}
+
+void
+kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
+               uint32_t flags, uint32_t error, double start, double end)
+{
+   kh_commit_complete(c, queue, commit_no, flags, error, start, end, 0, 0);
 }
 
 /* A handed commit that never reaches Metal (its context was refused, or
@@ -406,6 +443,7 @@ encode_main(void *arg)
    struct kh_ctx *c = q->ctx;
    q->thread_port = mach_thread_self();
    pthread_setname_np("kosm-encode");
+   pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
    for (;;) {
       pthread_mutex_lock(&q->lock);
       while (!q->head && !q->stop)
@@ -461,6 +499,7 @@ encode_main(void *arg)
       }
       pthread_mutex_lock(&c->compl_lock);
       c->encoded_pos[q->index] = w->ring_end;
+      atomic_fetch_add_explicit(&c->reap_seq, 1, memory_order_release);
       const bool moved = update_consumed(c);
       pthread_mutex_unlock(&c->compl_lock);
       if (moved)
@@ -529,7 +568,12 @@ kh_queue_start(struct kh_ctx *c, uint32_t index)
          return false;
       mtl_command_queue_add_residency_set(q->mtl_queue, c->residency);
    }
-   if (pthread_create(&q->thread, NULL, encode_main, q) != 0)
+   pthread_attr_t attr;
+   pthread_attr_init(&attr);
+   pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+   int rc = pthread_create(&q->thread, &attr, encode_main, q);
+   pthread_attr_destroy(&attr);
+   if (rc != 0)
       return false;
    q->thread_started = true;
    return true;
@@ -623,6 +667,7 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
       q->index = i;
       pthread_mutex_init(&q->lock, NULL);
       pthread_cond_init(&q->cond, NULL);
+      pthread_cond_init(&q->done_cond, NULL);
    }
    if (!kh_queue_start(c, 0)) {
       kh_log(h, KOSM_HOST_LOG_ERROR, "ctx %u: no queue 0", index);
@@ -912,6 +957,7 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
       uint32_t op = kosm_hdr_op(hdr), words = kosm_hdr_words(hdr);
       if (op == KOSM_OP_PAD && words == 0) {
          if (kosm_hdr_arg(hdr)) {
+            c->values_dirty = false;
             kh_refuse_text(c, KOSM_ERR_OP, c->tail, op, "", "PAD of length 0 with an arg");
             return true;
          }
@@ -920,11 +966,13 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
       }
       uint32_t len = words * 4;
       if (words == 0 || len > c->ring_size - idx || len > head - c->tail) {
+         c->values_dirty = false;
          kh_refuse_text(c, KOSM_ERR_RING, c->tail, op, "", "record length or header broken");
          return true;
       }
       memcpy(rec, ring + idx, len);
       if (rec[0] != hdr) {
+         c->values_dirty = false;
          kh_refuse_text(c, KOSM_ERR_RING, c->tail, op, "", "record length or header broken");
          return true;
       }
@@ -936,8 +984,18 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
          if (kosm_hdr_arg(hdr))
             err = KOSM_ERR_OP;
       } else {
+         /* Flush pending value IRQs before synchronous library creation so a
+          * waiting guest thread is not stalled behind MSL/metallib compilation. */
+         if (op == KOSM_OP_CREATE_LIBRARY && c->values_dirty) {
+            c->values_dirty = false;
+            kh_maybe_irq(c, KOSM_WAIT_VALUE);
+         }
          err = kh_decode_ring(c, rec, words, c->tail);
          if (err == KOSM_ERR_REGION) {
+            if (c->values_dirty) {
+               c->values_dirty = false;
+               kh_maybe_irq(c, KOSM_WAIT_VALUE);
+            }
             /* a region the kernel announced after this pass's drain */
             kring_drain(h);
             /* that drain may have brought this context's close (or a
@@ -950,6 +1008,7 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
       if (kh_dump_on())
          dump_ring_record(c, rec, words);
       if (err) {
+         c->values_dirty = false;
          kh_refuse_rec(c, err, c->tail, rec, words);
          return true;
       }
@@ -962,8 +1021,13 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
    pthread_mutex_lock(&c->compl_lock);
    const bool moved = update_consumed(c);
    pthread_mutex_unlock(&c->compl_lock);
-   if (moved)
-      kh_maybe_irq(c, KOSM_WAIT_CONSUMED);
+   uint32_t irq_bits = moved ? KOSM_WAIT_CONSUMED : 0;
+   if (c->values_dirty) {
+      c->values_dirty = false;
+      irq_bits |= KOSM_WAIT_VALUE;
+   }
+   if (irq_bits)
+      kh_maybe_irq(c, irq_bits);
    return true;
 }
 
@@ -987,9 +1051,8 @@ heads_new(struct kosm_host *h)
 }
 
 static void
-device_figures(struct kosm_host *h)
+device_figures(struct kosm_host *h, uint64_t now)
 {
-   uint64_t now = kh_now_ns();
    if (now < h->next_mem_ns)
       return;
    h->next_mem_ns = now + 100000000ull;
@@ -1012,6 +1075,46 @@ device_figures(struct kosm_host *h)
       h->ctx[h->open[k]]->hdr->allocated_bytes = a;
 }
 
+static inline bool
+kh_needs_reap(const struct kh_ctx *c)
+{
+   return atomic_load_explicit(&c->has_graves, memory_order_acquire) &&
+          atomic_load_explicit(&c->reap_seq, memory_order_acquire) != c->reap_seen;
+}
+
+static bool
+any_needs_reap(const struct kosm_host *h, bool *has_any_graves)
+{
+   bool any = false;
+   bool graves = false;
+   for (uint32_t k = 0; k < h->nopen; k++) {
+      struct kh_ctx *c = h->ctx[h->open[k]];
+      if (!c)
+         continue;
+      if (atomic_load_explicit(&c->has_graves, memory_order_acquire)) {
+         graves = true;
+         if (atomic_load_explicit(&c->reap_seq, memory_order_acquire) != c->reap_seen)
+            any = true;
+      }
+   }
+   if (has_any_graves)
+      *has_any_graves = graves;
+   return any;
+}
+
+static void
+reap_open(struct kosm_host *h, void **pool)
+{
+   for (uint32_t k = 0; k < h->nopen; k++) {
+      struct kh_ctx *c = h->ctx[h->open[k]];
+      if (c && kh_needs_reap(c)) {
+         if (!*pool)
+            *pool = kh_x_pool_push();
+         kh_reap(c);
+      }
+   }
+}
+
 static void *
 ring_main(void *arg)
 {
@@ -1020,47 +1123,59 @@ ring_main(void *arg)
    pthread_setname_np("kosm-ring");
    uint32_t spin_ns = (h->cfg.spin_us ? h->cfg.spin_us : 20) * 1000u;
    uint32_t nap_ns = (h->cfg.nap_us ? h->cfg.nap_us : 50) * 1000u;
-   uint32_t naps_max = h->cfg.naps ? h->cfg.naps : 20;
+   uint32_t naps_max = h->cfg.naps ? h->cfg.naps : (h->cfg.doorbell_fd >= 0 ? 0u : 2u);
    uint64_t idle_since = kh_now_ns();
    uint32_t naps = 0;
    bool woke_idle = false; /* a poll timeout: one pass, then back to sleep */
 
    while (!atomic_load(&h->stop)) {
-      void *pool = kh_x_pool_push();
-      atomic_fetch_add(&h->st.passes, 1);
-      heads_new(h);
-      bool work = kring_drain(h);
-      /* a copy: a close in a pass (kring_drain) changes the list */
-      uint32_t open[KOSM_MAX_CONTEXTS], nopen = h->nopen;
-      memcpy(open, h->open, nopen * sizeof(open[0]));
-      for (uint32_t k = 0; k < nopen; k++) {
-         struct kh_ctx *c = h->ctx[open[k]];
-         if (!c)
-            continue;
-         h->decoding = c;
-         work |= ctx_decode(h, c);
-         h->decoding = NULL;
-         while (h->deferred) {
-            struct kh_ctx *d = h->deferred;
-            h->deferred = d->close_next;
-            ctx_let_go(h, d);
+      atomic_store_explicit(
+         &h->st.passes,
+         atomic_load_explicit(&h->st.passes, memory_order_relaxed) + 1,
+         memory_order_relaxed);
+      bool work = false;
+      void *pool = NULL;
+      if (heads_new(h)) {
+         pool = kh_x_pool_push();
+         work = kring_drain(h);
+         /* a copy: a close in a pass (kring_drain) changes the list */
+         uint32_t open[KOSM_MAX_CONTEXTS], nopen = h->nopen;
+         memcpy(open, h->open, nopen * sizeof(open[0]));
+         for (uint32_t k = 0; k < nopen; k++) {
+            struct kh_ctx *c = h->ctx[open[k]];
+            if (!c)
+               continue;
+            h->decoding = c;
+            work |= ctx_decode(h, c);
+            h->decoding = NULL;
+            while (h->deferred) {
+               struct kh_ctx *d = h->deferred;
+               h->deferred = d->close_next;
+               ctx_let_go(h, d);
+            }
          }
       }
-      for (uint32_t k = 0; k < h->nopen; k++)
-         kh_reap(h->ctx[h->open[k]]);
+      if (work || woke_idle)
+         reap_open(h, &pool);
+      uint64_t now = kh_now_ns();
       /* A doorbell can wake an idle ring without publishing any work. Keep
        * the device-page sample current even if poll never times out. */
-      device_figures(h);
-      kh_x_pool_drain(&pool);
+      if (now >= h->next_mem_ns) {
+         if (!pool)
+            pool = kh_x_pool_push();
+         device_figures(h, now);
+      }
+      if (pool)
+         kh_x_pool_drain(&pool);
 
       if (work) {
-         idle_since = kh_now_ns();
+         idle_since = now;
          naps = 0;
          woke_idle = false;
          continue;
       }
       if (!woke_idle) {
-         if (kh_now_ns() - idle_since < spin_ns)
+         if (now - idle_since < spin_ns)
             continue;
          if (naps < naps_max) {
             naps++;
@@ -1069,16 +1184,23 @@ ring_main(void *arg)
             continue;
          }
       }
+      /* Reap any graves whose commits completed during the idle spin/naps
+       * before parking on poll(). */
+      reap_open(h, &pool);
+      if (pool)
+         kh_x_pool_drain(&pool);
+
       /* sleep: say so, then look once more (no wake is lost) */
       atomic_store_explicit((_Atomic uint32_t *)&h->dp->helper_sleeping, 1,
                             memory_order_relaxed);
       atomic_thread_fence(memory_order_seq_cst);
       woke_idle = false;
-      if (!heads_new(h)) {
+      bool has_graves = false;
+      if (!heads_new(h) && !any_needs_reap(h, &has_graves)) {
          struct pollfd p[2] = {{h->kick_pipe[0], POLLIN, 0},
                                {h->cfg.doorbell_fd, POLLIN, 0}};
          atomic_fetch_add(&h->st.sleeps, 1);
-         int r = poll(p, h->cfg.doorbell_fd >= 0 ? 2 : 1, 50);
+         int r = poll(p, h->cfg.doorbell_fd >= 0 ? 2 : 1, has_graves ? 5 : 50);
          char buf[64];
          if (r > 0 && (p[1].revents & POLLIN)) {
             atomic_fetch_add(&h->st.doorbells, 1);

@@ -187,6 +187,14 @@ struct kh_buf_hit {
 
 struct kh_ctx;
 
+struct kh_feedback {
+   struct kh_ctx *ctx;
+   uint32_t queue;
+   uint32_t flags;
+   uint64_t commit_no;
+   double prefix_start, prefix_end;
+};
+
 struct kh_queue {
    struct kh_ctx *ctx;
    uint32_t index;
@@ -197,7 +205,7 @@ struct kh_queue {
    pthread_mutex_t lock;
    pthread_cond_t cond;
    struct kh_work *head, *tail;
-   bool stop;
+   _Atomic bool stop;
    /* ring thread only */
    uint64_t handed;                   /* last commit_no handed */
    /* encode thread only */
@@ -214,11 +222,14 @@ struct kh_queue {
     * next encoder of this queue as barrierAfterQueueStages */
    uint32_t pend_after, pend_before;
    /* completion (Metal's feedback thread, under ctx->compl_lock) */
+   pthread_cond_t done_cond;          /* signaled under ctx->compl_lock when done_upto moves or refused */
+   bool done_waiting;                 /* encode thread waiting on done_cond (under ctx->compl_lock) */
    uint64_t done_upto;
    uint8_t done[KH_WINDOW];
    uint8_t done_flags[KH_WINDOW];
    uint32_t done_error[KH_WINDOW];
    uint64_t done_start[KH_WINDOW], done_end[KH_WINDOW];
+   struct kh_feedback fb[KH_WINDOW];  /* fixed per-in-flight feedback slots (commit_no % KH_WINDOW) */
 };
 
 struct kh_buf_range {
@@ -262,6 +273,7 @@ struct kh_ctx {
    uint64_t tail;                     /* our read position */
    _Atomic bool refused;
    bool residency_dirty;
+   bool values_dirty;                 /* ring thread: value_write() pending KOSM_WAIT_VALUE IRQ */
    /* Close (kosm_host_close.h). After detach the closer thread owns the
     * context, but a reopen may still mark it gone under compl_lock while
     * holding ctx_lock. Metal's completions still come until the
@@ -280,6 +292,9 @@ struct kh_ctx {
    struct kh_queue q[KOSM_MAX_QUEUES];
 
    pthread_mutex_t compl_lock;        /* completions, consumed, graves */
+   _Atomic bool has_graves;           /* true while graves != NULL (updated under compl_lock) */
+   _Atomic uint64_t reap_seq;         /* bumped under compl_lock on bury / done_upto / encoded_pos */
+   uint64_t reap_seen;                /* ring thread: reap_seq at last kh_reap() scan */
    struct kh_grave *graves;
    struct kh_grave **graves_tail;     /* the last grave's next (NULL: &graves) */
    pthread_mutex_t buf_lock;          /* live KH_BUFFER gpu ranges (addr_check) */
@@ -481,6 +496,9 @@ bool kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w);
 void kh_commit_gpu_time(struct kh_ctx *c, double start, double end);
 void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                     uint32_t flags, uint32_t error, double start, double end);
+void kh_commit_complete(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
+                        uint32_t flags, uint32_t error, double start, double end,
+                        double gpu_start, double gpu_end);
 void *kh_x_new_buffer(void *device, void *heap, uint64_t offset, uint64_t size,
                       uint32_t options);
 void *kh_x_texture_heap(void *heap, uint64_t offset,

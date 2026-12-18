@@ -496,6 +496,8 @@ bury_grave(struct kh_ctx *c, struct kh_grave *g)
       c->graves_tail = &c->graves;
    *c->graves_tail = g;
    c->graves_tail = &g->next;
+   atomic_store_explicit(&c->has_graves, true, memory_order_release);
+   atomic_fetch_add_explicit(&c->reap_seq, 1, memory_order_release);
    pthread_mutex_unlock(&c->compl_lock);
 }
 
@@ -519,8 +521,11 @@ kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
 void
 kh_reap(struct kh_ctx *c)
 {
+   if (!atomic_load_explicit(&c->has_graves, memory_order_acquire))
+      return;
    struct kh_grave *ready = NULL, **tail = &ready;
    pthread_mutex_lock(&c->compl_lock);
+   const uint64_t seq = atomic_load_explicit(&c->reap_seq, memory_order_relaxed);
    struct kh_grave **p = &c->graves;
    bool blocked_free = false;
    while (*p) {
@@ -534,10 +539,10 @@ kh_reap(struct kh_ctx *c)
          if (c->q[q].done_upto < g->after[q] || c->encoded_pos[q] < g->pos[q])
             done = false;
       /* region frees stay in order behind an earlier one still in use */
-      if (g->region && blocked_free)
+      if (g->free_seq && blocked_free)
          done = false;
       if (!done) {
-         if (g->region)
+         if (g->free_seq)
             blocked_free = true;
          p = &g->next;
          continue;
@@ -548,6 +553,8 @@ kh_reap(struct kh_ctx *c)
       tail = &g->next;
    }
    c->graves_tail = p; /* the next of the last grave kept, or &graves */
+   atomic_store_explicit(&c->has_graves, c->graves != NULL, memory_order_release);
+   c->reap_seen = seq;
    pthread_mutex_unlock(&c->compl_lock);
 
    bool freed = false;
@@ -557,8 +564,9 @@ kh_reap(struct kh_ctx *c)
       ready = g->next;
       release_as_children(g->as_children);
       kh_obj_release(g->obj);
-      if (g->region) {
+      if (g->region)
          kh_region_release(c, g->region);
+      if (g->free_seq) {
          if (g->free_seq > c->pending_free_seq)
             c->pending_free_seq = g->free_seq;
          freed = true;
@@ -596,7 +604,11 @@ value_write(struct kh_ctx *c, uint32_t id, uint32_t serial, uint64_t value,
    s->status = status;
    atomic_store_explicit((_Atomic uint32_t *)&s->serial, serial,
                          memory_order_release);
-   kh_values_bumped(c);
+   atomic_fetch_add_explicit((_Atomic uint64_t *)&c->hdr->values_seq, 1,
+                             memory_order_release);
+   atomic_fetch_add_explicit((_Atomic uint64_t *)&c->kctx->values_seq, 1,
+                             memory_order_release);
+   c->values_dirty = true;
 }
 
 /* ------------------------------------------------------------------------
@@ -1414,6 +1426,15 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
    if (arg == KOSM_LIBRARY_METALLIB &&
        (l->msl_version || l->math_mode || l->math_fp_functions))
       return KOSM_ERR_OP;
+   if (arg == KOSM_LIBRARY_MSL &&
+       (l->math_mode > MTL_MATH_MODE_FAST ||
+        l->math_fp_functions > MTL_MATH_FLOATING_POINT_FUNCTIONS_PRECISE ||
+        (l->msl_version != 0 &&
+         !(l->msl_version >= 0x10001 && l->msl_version <= 0x10002) &&
+         !(l->msl_version >= 0x20000 && l->msl_version <= 0x20004) &&
+         !(l->msl_version >= 0x30000 && l->msl_version <= 0x30002) &&
+         !(l->msl_version >= 0x40000 && l->msl_version <= 0x40001))))
+      return KOSM_ERR_OP;
    if (l->size == 0 || l->size > MAX_BLOB)
       return KOSM_ERR_RANGE;
    struct kh_region *r = ref_check(c, l->blob, l->size);
@@ -1436,12 +1457,8 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
       free(o);
       return KOSM_ERR_RANGE;
    }
-   if (arg == KOSM_LIBRARY_METALLIB) {
-      struct kosm_create_library rec = *l;
-      o->mtl = kosm_host_library_get(c->host->pipelines, &rec, copy);
-   } else {
-      o->mtl = kh_x_library(c->host->device, arg, copy, l->size);
-   }
+   struct kosm_create_library rec = *l;
+   o->mtl = kosm_host_library_get(c->host->pipelines, &rec, copy);
    free(copy);
    if (!o->mtl)
       atomic_fetch_add(&c->host->st.refusals, 1);
@@ -4058,25 +4075,20 @@ encode_stream(struct kh_stream *s, struct kosm_ref first)
    return KOSM_ERR_NONE;
 }
 
-struct kh_feedback {
-   struct kh_ctx *ctx;
-   uint32_t queue;
-   uint32_t flags;
-   uint64_t commit_no;
-   double prefix_start, prefix_end;
-};
-
 static void
 feedback(struct mtl_feedback_data *d)
 {
    struct kh_feedback *f = d->user_data;
+   struct kh_ctx *ctx = f->ctx;
+   const uint32_t queue = f->queue;
+   const uint32_t flags = f->flags;
+   const uint64_t commit_no = f->commit_no;
+   const double start = f->prefix_start ? f->prefix_start : d->gpu_start;
+   const double end = d->gpu_end ? d->gpu_end : f->prefix_end;
    /* The guest completion spans the whole commit. Only the suffix ran
     * during this Metal submission; prefixes recorded their own feedback. */
-   kh_commit_gpu_time(f->ctx, d->gpu_start, d->gpu_end);
-   kh_commit_done(f->ctx, f->queue, f->commit_no, f->flags, d->error,
-                  f->prefix_start ? f->prefix_start : d->gpu_start,
-                  d->gpu_end ? d->gpu_end : f->prefix_end);
-   free(f);
+   kh_commit_complete(ctx, queue, commit_no, flags, d->error, start, end,
+                      d->gpu_start, d->gpu_end);
 }
 
 /* Encoding ahead. A commit was encoded only when the commit eight before
@@ -4172,16 +4184,35 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
     * back pressure (the ring fills behind it) and keeps completions inside
     * KH_WINDOW; a frame's commits do not reach it. */
    const uint32_t ahead = kh_ahead();
-   uint64_t done;
-   while (w->commit_no - (done = atomic_load_explicit(
-                             (_Atomic uint64_t *)&q->done_upto,
-                             memory_order_acquire)) > ahead) {
-      if (atomic_load(&c->refused) || q->stop) {
-         kh_commit_skipped(q, w);
-         return;
+   uint64_t done = atomic_load_explicit((_Atomic uint64_t *)&q->done_upto,
+                                        memory_order_acquire);
+   if (w->commit_no - done > ahead) {
+      pthread_mutex_lock(&c->compl_lock);
+      q->done_waiting = true;
+      while (w->commit_no - (done = atomic_load_explicit(
+                                (_Atomic uint64_t *)&q->done_upto,
+                                memory_order_relaxed)) > ahead) {
+         if (atomic_load(&c->refused) || q->stop) {
+            q->done_waiting = false;
+            pthread_mutex_unlock(&c->compl_lock);
+            kh_commit_skipped(q, w);
+            return;
+         }
+         struct timespec ts;
+         clock_gettime(CLOCK_REALTIME, &ts);
+         ts.tv_nsec += 20000000; /* 20 ms: wake for close/stop if commits stall */
+         if (ts.tv_nsec >= 1000000000) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000;
+         }
+         pthread_cond_timedwait(&q->done_cond, &c->compl_lock, &ts);
       }
-      struct timespec ts = {0, 20000};
-      nanosleep(&ts, NULL);
+      q->done_waiting = false;
+      pthread_mutex_unlock(&c->compl_lock);
+   }
+   if (atomic_load(&c->refused) || atomic_load(&q->stop)) {
+      kh_commit_skipped(q, w);
+      return;
    }
    if (w->flags & KOSM_COMMIT_SPARSE_BUFFER) {
       /* Linux submits sparse updates and blits on the same Vulkan queue.
@@ -4249,7 +4280,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
       return;
    }
-   struct kh_feedback *f = malloc(sizeof(*f));
+   struct kh_feedback *f = &q->fb[w->commit_no % KH_WINDOW];
    f->ctx = c;
    f->queue = q->index;
    f->flags = w->flags;

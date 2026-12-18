@@ -475,7 +475,9 @@ kh_events_queue(void)
    static dispatch_queue_t q;
    static dispatch_once_t once;
    dispatch_once(&once, ^{
-      q = dispatch_queue_create("kosm-events", DISPATCH_QUEUE_SERIAL);
+      dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+      q = dispatch_queue_create("kosm-events", attr);
    });
    return q;
 }
