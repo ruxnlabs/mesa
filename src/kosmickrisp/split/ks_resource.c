@@ -1,0 +1,1255 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "ks_private.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------------
+ * Buffers & Buffer Views
+ * ------------------------------------------------------------------------ */
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_CreateBuffer(VkDevice _device,
+                const VkBufferCreateInfo *pCreateInfo,
+                const VkAllocationCallbacks *pAllocator,
+                VkBuffer *pBuffer)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+
+   struct ks_buffer *buf =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*buf), VK_OBJECT_TYPE_BUFFER);
+   if (!buf)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   buf->id = ks_alloc_id(dev->ctx);
+   if (buf->id == KVK_ID_NONE) {
+      vk_object_free(&dev->vk, pAllocator, buf);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   VkBufferUsageFlags usage = pCreateInfo->usage;
+   vk_foreach_struct_const(sType, ext, pCreateInfo->pNext) {
+      if (sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO) {
+         const VkBufferUsageFlags2CreateInfo *u2 = ext;
+         usage |= (VkBufferUsageFlags)(u2->usage & 0xffffffffu);
+      }
+   }
+
+   buf->size = pCreateInfo->size;
+   buf->usage = usage;
+   buf->flags = pCreateInfo->flags;
+
+   struct kvk_op_create_buffer op = {
+      .hdr = { .op = KVK_OP_CREATE_BUFFER, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .buf_id = buf->id,
+      .flags = pCreateInfo->flags,
+      .usage = usage,
+      .size = kosm_u64_make(pCreateInfo->size),
+      .sharing_mode = pCreateInfo->sharingMode,
+      .pad = 0,
+   };
+   ks_call_async(dev->ctx, &op, sizeof(op), false);
+
+   *pBuffer = ks_buffer_to_handle(buf);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_DestroyBuffer(VkDevice _device,
+                 VkBuffer _buffer,
+                 const VkAllocationCallbacks *pAllocator)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_buffer, buf, _buffer);
+   if (!buf)
+      return;
+
+   ks_send_destroy(dev->ctx, KVK_OP_DESTROY_BUFFER, dev->id, buf->id);
+   ks_free_id(dev->ctx, buf->id);
+   vk_object_free(&dev->vk, pAllocator, buf);
+}
+
+static void
+ks_fill_buffer_mem_reqs(struct ks_device *dev, uint64_t size,
+                        VkBufferCreateFlags flags,
+                        VkMemoryRequirements *reqs)
+{
+   uint64_t align_val = (flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
+                           ? 65536ull
+                           : (uint64_t)dev->pdev->buffer_align;
+   reqs->size = align64(size ? size : 1, align_val);
+   reqs->alignment = align_val;
+   reqs->memoryTypeBits = 0x3u; /* Type 0 (DEVICE_LOCAL) and Type 1 (HOST_VISIBLE) */
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetBufferMemoryRequirements(VkDevice _device,
+                               VkBuffer _buffer,
+                               VkMemoryRequirements *pMemoryRequirements)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_buffer, buf, _buffer);
+   ks_fill_buffer_mem_reqs(dev, buf->size, buf->flags, pMemoryRequirements);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetBufferMemoryRequirements2(VkDevice _device,
+                                const VkBufferMemoryRequirementsInfo2 *pInfo,
+                                VkMemoryRequirements2 *pMemoryRequirements)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_buffer, buf, pInfo->buffer);
+   ks_fill_buffer_mem_reqs(dev, buf->size, buf->flags,
+                           &pMemoryRequirements->memoryRequirements);
+
+   vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+      if (sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+         VkMemoryDedicatedRequirements *dr = ext;
+         dr->prefersDedicatedAllocation = VK_FALSE;
+         dr->requiresDedicatedAllocation = VK_FALSE;
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetDeviceBufferMemoryRequirements(VkDevice _device,
+                                     const VkDeviceBufferMemoryRequirements *pInfo,
+                                     VkMemoryRequirements2 *pMemoryRequirements)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   ks_fill_buffer_mem_reqs(dev, pInfo->pCreateInfo->size,
+                           pInfo->pCreateInfo->flags,
+                           &pMemoryRequirements->memoryRequirements);
+
+   vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+      if (sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+         VkMemoryDedicatedRequirements *dr = ext;
+         dr->prefersDedicatedAllocation = VK_FALSE;
+         dr->requiresDedicatedAllocation = VK_FALSE;
+      }
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_BindBufferMemory(VkDevice _device,
+                    VkBuffer _buffer,
+                    VkDeviceMemory _memory,
+                    VkDeviceSize memoryOffset)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_buffer, buf, _buffer);
+   KS_FROM_HANDLE(ks_device_memory, mem, _memory);
+
+   uint64_t wire_offset = mem->slab_offset + memoryOffset;
+   struct kvk_op_bind_mem op = {
+      .hdr = { .op = KVK_OP_BIND_BUFFER_MEM, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .obj_id = buf->id,
+      .mem_id = mem->id,
+      .pad = 0,
+      .offset = kosm_u64_make(wire_offset),
+   };
+   ks_call_async(dev->ctx, &op, sizeof(op), false);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_BindBufferMemory2(VkDevice _device,
+                     uint32_t bindInfoCount,
+                     const VkBindBufferMemoryInfo *pBindInfos)
+{
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
+      VkResult res = ks_BindBufferMemory(_device, pBindInfos[i].buffer,
+                                         pBindInfos[i].memory,
+                                         pBindInfos[i].memoryOffset);
+      if (res != VK_SUCCESS)
+         return res;
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+ks_GetBufferDeviceAddress(VkDevice _device,
+                          const VkBufferDeviceAddressInfo *pInfo)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_buffer, buf, pInfo->buffer);
+
+   struct kvk_op_get_bda op = {
+      .hdr = { .op = KVK_OP_GET_BUFFER_DEVICE_ADDR, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .buf_id = buf->id,
+   };
+   struct kvk_reply_u64 reply = {0};
+   VkResult res = ks_call_sync(dev->ctx, &op, sizeof(op),
+                               &reply, sizeof(reply), NULL);
+   if (res != VK_SUCCESS)
+      return 0;
+   return kosm_u64_get(reply.value);
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL
+ks_GetBufferOpaqueCaptureAddress(VkDevice _device,
+                                 const VkBufferDeviceAddressInfo *pInfo)
+{
+   return ks_GetBufferDeviceAddress(_device, pInfo);
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL
+ks_GetDeviceMemoryOpaqueCaptureAddress(
+   VkDevice _device,
+   const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
+{
+   return 0;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_CreateBufferView(VkDevice _device,
+                    const VkBufferViewCreateInfo *pCreateInfo,
+                    const VkAllocationCallbacks *pAllocator,
+                    VkBufferView *pView)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_buffer, buf, pCreateInfo->buffer);
+
+   struct ks_buffer_view *view =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*view),
+                       VK_OBJECT_TYPE_BUFFER_VIEW);
+   if (!view)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   view->id = ks_alloc_id(dev->ctx);
+   if (view->id == KVK_ID_NONE) {
+      vk_object_free(&dev->vk, pAllocator, view);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   struct kvk_op_create_buffer_view op = {
+      .hdr = { .op = KVK_OP_CREATE_BUFFER_VIEW, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .view_id = view->id,
+      .buf_id = buf->id,
+      .flags = pCreateInfo->flags,
+      .format = pCreateInfo->format,
+      .pad = 0,
+      .offset = kosm_u64_make(pCreateInfo->offset),
+      .range = kosm_u64_make(pCreateInfo->range),
+   };
+   ks_call_async(dev->ctx, &op, sizeof(op), false);
+
+   *pView = ks_buffer_view_to_handle(view);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_DestroyBufferView(VkDevice _device,
+                     VkBufferView _view,
+                     const VkAllocationCallbacks *pAllocator)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_buffer_view, view, _view);
+   if (!view)
+      return;
+
+   ks_send_destroy(dev->ctx, KVK_OP_DESTROY_BUFFER_VIEW, dev->id, view->id);
+   ks_free_id(dev->ctx, view->id);
+   vk_object_free(&dev->vk, pAllocator, view);
+}
+
+/* ------------------------------------------------------------------------
+ * Images & Image Views
+ * ------------------------------------------------------------------------ */
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_CreateImage(VkDevice _device,
+               const VkImageCreateInfo *pCreateInfo,
+               const VkAllocationCallbacks *pAllocator,
+               VkImage *pImage)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+
+   struct ks_image *img =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*img), VK_OBJECT_TYPE_IMAGE);
+   if (!img)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   img->id = ks_alloc_id(dev->ctx);
+   if (img->id == KVK_ID_NONE) {
+      vk_object_free(&dev->vk, pAllocator, img);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   bool is_wsi_surface =
+      (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
+   uint32_t explicit_pitch = 0;
+   VkImageUsageFlags usage = pCreateInfo->usage;
+
+   vk_foreach_struct_const(sType, ext, pCreateInfo->pNext) {
+      switch ((uint32_t)sType) {
+      case VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR: {
+         const VkImageUsageFlags2CreateInfoKHR *u2 = ext;
+         usage |= (VkImageUsageFlags)(u2->usage & 0xffffffffu);
+         break;
+      }
+      case VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT:
+         is_wsi_surface = true;
+         break;
+      case VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT: {
+         const VkImageDrmFormatModifierExplicitCreateInfoEXT *me = ext;
+         is_wsi_surface = true;
+         if (me->drmFormatModifierPlaneCount > 0 && me->pPlaneLayouts &&
+             me->pPlaneLayouts[0].rowPitch > 0)
+            explicit_pitch = (uint32_t)me->pPlaneLayouts[0].rowPitch;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: {
+         const VkExternalMemoryImageCreateInfo *em = ext;
+         if (em->handleTypes & (VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT))
+            is_wsi_surface = true;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR: {
+         const VkImageSwapchainCreateInfoKHR *sc = ext;
+         if (sc->swapchain != VK_NULL_HANDLE)
+            is_wsi_surface = true;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA: {
+         const struct wsi_image_create_info *wi = ext;
+         if (wi->scanout)
+            is_wsi_surface = true;
+         break;
+      }
+      default:
+         break;
+      }
+   }
+
+   img->format = pCreateInfo->format;
+   img->image_type = pCreateInfo->imageType;
+   img->extent = pCreateInfo->extent;
+   img->mip_levels = pCreateInfo->mipLevels;
+   img->array_layers = pCreateInfo->arrayLayers;
+   img->samples = pCreateInfo->samples;
+   img->tiling = is_wsi_surface ? VK_IMAGE_TILING_LINEAR : pCreateInfo->tiling;
+   img->usage = usage;
+   img->is_wsi_surface = is_wsi_surface;
+
+   if (is_wsi_surface) {
+      img->wsi_pitch_B = explicit_pitch ? explicit_pitch
+                                        : ks_surface_pitch(pCreateInfo->extent.width);
+      img->mem_reqs = (VkMemoryRequirements){
+         .size = align64((uint64_t)img->wsi_pitch_B * img->extent.height,
+                         KOSM_HOST_PAGE),
+         .alignment = KOSM_HOST_PAGE,
+         .memoryTypeBits = 0x2u, /* Type 1 */
+      };
+      img->has_mem_reqs = true;
+   }
+
+   struct kvk_op_create_image op = {
+      .hdr = { .op = KVK_OP_CREATE_IMAGE, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .img_id = img->id,
+      .flags = pCreateInfo->flags,
+      .image_type = pCreateInfo->imageType,
+      .format = pCreateInfo->format,
+      .width = pCreateInfo->extent.width,
+      .height = pCreateInfo->extent.height,
+      .depth = pCreateInfo->extent.depth,
+      .mip_levels = pCreateInfo->mipLevels,
+      .array_layers = pCreateInfo->arrayLayers,
+      .samples = pCreateInfo->samples,
+      .tiling = img->tiling,
+      .usage = usage,
+      .sharing_mode = pCreateInfo->sharingMode,
+      .initial_layout = pCreateInfo->initialLayout,
+      .wsi_pitch_B = img->wsi_pitch_B,
+      .wsi_region_id = is_wsi_surface ? 1u : 0u,
+      .pad = 0,
+   };
+   ks_call_async(dev->ctx, &op, sizeof(op), false);
+
+   *pImage = ks_image_to_handle(img);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_DestroyImage(VkDevice _device,
+                VkImage _image,
+                const VkAllocationCallbacks *pAllocator)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_image, img, _image);
+   if (!img)
+      return;
+
+   ks_send_destroy(dev->ctx, KVK_OP_DESTROY_IMAGE, dev->id, img->id);
+   ks_free_id(dev->ctx, img->id);
+   vk_object_free(&dev->vk, pAllocator, img);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetImageMemoryRequirements(VkDevice _device,
+                              VkImage _image,
+                              VkMemoryRequirements *pMemoryRequirements)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_image, img, _image);
+
+   if (!img->has_mem_reqs) {
+      struct kvk_op_get_image_mem_reqs op = {
+         .hdr = { .op = KVK_OP_GET_IMAGE_MEM_REQS, .flags = 0, .size = sizeof(op) },
+         .dev_id = dev->id,
+         .img_id = img->id,
+      };
+      struct kvk_reply_mem_reqs reply = {0};
+      VkResult res = ks_call_sync(dev->ctx, &op, sizeof(op),
+                                  &reply, sizeof(reply), NULL);
+      if (res == VK_SUCCESS) {
+         img->mem_reqs.size = kosm_u64_get(reply.size);
+         img->mem_reqs.alignment = kosm_u64_get(reply.alignment);
+         img->mem_reqs.memoryTypeBits = reply.memory_type_bits;
+         img->has_mem_reqs = true;
+      } else {
+         img->mem_reqs.size = 65536;
+         img->mem_reqs.alignment = 4096;
+         img->mem_reqs.memoryTypeBits =
+            (img->tiling == VK_IMAGE_TILING_LINEAR) ? 0x2u : 0x1u;
+      }
+   }
+
+   *pMemoryRequirements = img->mem_reqs;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetImageMemoryRequirements2(VkDevice _device,
+                               const VkImageMemoryRequirementsInfo2 *pInfo,
+                               VkMemoryRequirements2 *pMemoryRequirements)
+{
+   KS_FROM_HANDLE(ks_image, img, pInfo->image);
+   ks_GetImageMemoryRequirements(_device, pInfo->image,
+                                 &pMemoryRequirements->memoryRequirements);
+
+   vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+      if (sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+         VkMemoryDedicatedRequirements *dr = ext;
+         dr->prefersDedicatedAllocation = img->is_wsi_surface ? VK_TRUE : VK_FALSE;
+         dr->requiresDedicatedAllocation = img->is_wsi_surface ? VK_TRUE : VK_FALSE;
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetImageSparseMemoryRequirements(VkDevice _device,
+                                    VkImage _image,
+                                    uint32_t *pSparseMemoryRequirementCount,
+                                    VkSparseImageMemoryRequirements *pSparseMemoryRequirements)
+{
+   *pSparseMemoryRequirementCount = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetImageSparseMemoryRequirements2(VkDevice _device,
+                                     const VkImageSparseMemoryRequirementsInfo2 *pInfo,
+                                     uint32_t *pSparseMemoryRequirementCount,
+                                     VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
+{
+   *pSparseMemoryRequirementCount = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetDeviceImageMemoryRequirements(VkDevice _device,
+                                    const VkDeviceImageMemoryRequirements *pInfo,
+                                    VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VkImage tmp = VK_NULL_HANDLE;
+   if (ks_CreateImage(_device, pInfo->pCreateInfo, NULL, &tmp) == VK_SUCCESS) {
+      VkImageMemoryRequirementsInfo2 req_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+         .image = tmp,
+      };
+      ks_GetImageMemoryRequirements2(_device, &req_info, pMemoryRequirements);
+      ks_DestroyImage(_device, tmp, NULL);
+   } else {
+      memset(&pMemoryRequirements->memoryRequirements, 0,
+             sizeof(pMemoryRequirements->memoryRequirements));
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetDeviceImageSparseMemoryRequirements(
+   VkDevice _device,
+   const VkDeviceImageMemoryRequirements *pInfo,
+   uint32_t *pSparseMemoryRequirementCount,
+   VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
+{
+   *pSparseMemoryRequirementCount = 0;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_BindImageMemory(VkDevice _device,
+                   VkImage _image,
+                   VkDeviceMemory _memory,
+                   VkDeviceSize memoryOffset)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_image, img, _image);
+   KS_FROM_HANDLE(ks_device_memory, mem, _memory);
+
+   uint64_t wire_offset = mem->slab_offset + memoryOffset;
+   struct kvk_op_bind_mem op = {
+      .hdr = { .op = KVK_OP_BIND_IMAGE_MEM, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .obj_id = img->id,
+      .mem_id = mem->id,
+      .pad = 0,
+      .offset = kosm_u64_make(wire_offset),
+   };
+   ks_call_async(dev->ctx, &op, sizeof(op), false);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_BindImageMemory2(VkDevice _device,
+                    uint32_t bindInfoCount,
+                    const VkBindImageMemoryInfo *pBindInfos)
+{
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
+      VkDeviceMemory memory = pBindInfos[i].memory;
+      VkDeviceSize offset = pBindInfos[i].memoryOffset;
+
+      vk_foreach_struct_const(sType, ext, pBindInfos[i].pNext) {
+         if (sType == VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR) {
+            const VkBindImageMemorySwapchainInfoKHR *sw = ext;
+            if (sw->swapchain != VK_NULL_HANDLE) {
+               memory = wsi_common_get_memory(sw->swapchain, sw->imageIndex);
+               offset = 0;
+            }
+            break;
+         }
+      }
+
+      VkResult res = ks_BindImageMemory(_device, pBindInfos[i].image,
+                                        memory, offset);
+      if (res != VK_SUCCESS)
+         return res;
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetImageSubresourceLayout(VkDevice _device,
+                             VkImage _image,
+                             const VkImageSubresource *pSubresource,
+                             VkSubresourceLayout *pLayout)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_image, img, _image);
+
+   if (img->is_wsi_surface) {
+      pLayout->offset = 0;
+      pLayout->size = (VkDeviceSize)img->wsi_pitch_B * img->extent.height;
+      pLayout->rowPitch = img->wsi_pitch_B;
+      pLayout->arrayPitch = 0;
+      pLayout->depthPitch = 0;
+      return;
+   }
+
+   struct kvk_op_get_image_subres_layout op = {
+      .hdr = { .op = KVK_OP_GET_IMAGE_SUBRES_LAYOUT, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .img_id = img->id,
+      .aspect_mask = pSubresource->aspectMask,
+      .mip_level = pSubresource->mipLevel,
+      .array_layer = pSubresource->arrayLayer,
+      .pad = 0,
+   };
+   struct kvk_reply_subres_layout reply = {0};
+   VkResult res = ks_call_sync(dev->ctx, &op, sizeof(op),
+                               &reply, sizeof(reply), NULL);
+   if (res == VK_SUCCESS) {
+      pLayout->offset = kosm_u64_get(reply.offset);
+      pLayout->size = kosm_u64_get(reply.size);
+      pLayout->rowPitch = kosm_u64_get(reply.row_pitch);
+      pLayout->arrayPitch = kosm_u64_get(reply.array_pitch);
+      pLayout->depthPitch = kosm_u64_get(reply.depth_pitch);
+   } else {
+      memset(pLayout, 0, sizeof(*pLayout));
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetImageSubresourceLayout2(VkDevice _device,
+                              VkImage _image,
+                              const VkImageSubresource2 *pSubresource,
+                              VkSubresourceLayout2 *pLayout)
+{
+   ks_GetImageSubresourceLayout(_device, _image, &pSubresource->imageSubresource,
+                                &pLayout->subresourceLayout);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetDeviceImageSubresourceLayout(VkDevice _device,
+                                   const VkDeviceImageSubresourceInfo *pInfo,
+                                   VkSubresourceLayout2 *pLayout)
+{
+   VkImage tmp = VK_NULL_HANDLE;
+   if (ks_CreateImage(_device, pInfo->pCreateInfo, NULL, &tmp) == VK_SUCCESS) {
+      ks_GetImageSubresourceLayout(_device, tmp,
+                                   &pInfo->pSubresource->imageSubresource,
+                                   &pLayout->subresourceLayout);
+      ks_DestroyImage(_device, tmp, NULL);
+   } else {
+      memset(&pLayout->subresourceLayout, 0, sizeof(pLayout->subresourceLayout));
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_GetImageDrmFormatModifierPropertiesEXT(
+   VkDevice _device,
+   VkImage _image,
+   VkImageDrmFormatModifierPropertiesEXT *pProperties)
+{
+   pProperties->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_CreateImageView(VkDevice _device,
+                   const VkImageViewCreateInfo *pCreateInfo,
+                   const VkAllocationCallbacks *pAllocator,
+                   VkImageView *pView)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_image, img, pCreateInfo->image);
+
+   struct ks_image_view *view =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*view),
+                       VK_OBJECT_TYPE_IMAGE_VIEW);
+   if (!view)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   view->id = ks_alloc_id(dev->ctx);
+   if (view->id == KVK_ID_NONE) {
+      vk_object_free(&dev->vk, pAllocator, view);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   struct kvk_op_create_image_view op = {
+      .hdr = { .op = KVK_OP_CREATE_IMAGE_VIEW, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .view_id = view->id,
+      .img_id = img->id,
+      .flags = pCreateInfo->flags,
+      .view_type = pCreateInfo->viewType,
+      .format = pCreateInfo->format,
+      .comp_r = pCreateInfo->components.r,
+      .comp_g = pCreateInfo->components.g,
+      .comp_b = pCreateInfo->components.b,
+      .comp_a = pCreateInfo->components.a,
+      .aspect_mask = pCreateInfo->subresourceRange.aspectMask,
+      .base_mip_level = pCreateInfo->subresourceRange.baseMipLevel,
+      .level_count = pCreateInfo->subresourceRange.levelCount,
+      .base_array_layer = pCreateInfo->subresourceRange.baseArrayLayer,
+      .layer_count = pCreateInfo->subresourceRange.layerCount,
+      .pad = 0,
+   };
+   ks_call_async(dev->ctx, &op, sizeof(op), false);
+
+   *pView = ks_image_view_to_handle(view);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_DestroyImageView(VkDevice _device,
+                    VkImageView _view,
+                    const VkAllocationCallbacks *pAllocator)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_image_view, view, _view);
+   if (!view)
+      return;
+
+   ks_send_destroy(dev->ctx, KVK_OP_DESTROY_IMAGE_VIEW, dev->id, view->id);
+   ks_free_id(dev->ctx, view->id);
+   vk_object_free(&dev->vk, pAllocator, view);
+}
+
+/* ------------------------------------------------------------------------
+ * Samplers
+ * ------------------------------------------------------------------------ */
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_CreateSampler(VkDevice _device,
+                 const VkSamplerCreateInfo *pCreateInfo,
+                 const VkAllocationCallbacks *pAllocator,
+                 VkSampler *pSampler)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+
+   struct ks_sampler *sampler =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*sampler),
+                       VK_OBJECT_TYPE_SAMPLER);
+   if (!sampler)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   sampler->id = ks_alloc_id(dev->ctx);
+   if (sampler->id == KVK_ID_NONE) {
+      vk_object_free(&dev->vk, pAllocator, sampler);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   struct kvk_op_create_sampler op = {
+      .hdr = { .op = KVK_OP_CREATE_SAMPLER, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .sampler_id = sampler->id,
+      .flags = pCreateInfo->flags,
+      .mag_filter = pCreateInfo->magFilter,
+      .min_filter = pCreateInfo->minFilter,
+      .mipmap_mode = pCreateInfo->mipmapMode,
+      .addr_u = pCreateInfo->addressModeU,
+      .addr_v = pCreateInfo->addressModeV,
+      .addr_w = pCreateInfo->addressModeW,
+      .mip_lod_bias = pCreateInfo->mipLodBias,
+      .anisotropy_enable = pCreateInfo->anisotropyEnable,
+      .max_anisotropy = pCreateInfo->maxAnisotropy,
+      .compare_enable = pCreateInfo->compareEnable,
+      .compare_op = pCreateInfo->compareOp,
+      .min_lod = pCreateInfo->minLod,
+      .max_lod = pCreateInfo->maxLod,
+      .border_color = pCreateInfo->borderColor,
+      .unnormalized_coords = pCreateInfo->unnormalizedCoordinates,
+   };
+
+   vk_foreach_struct_const(sType, ext, pCreateInfo->pNext) {
+      if (sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT) {
+         const VkSamplerCustomBorderColorCreateInfoEXT *cb = ext;
+         op.has_custom_border = 1u;
+         op.custom_border_format = (uint32_t)cb->format;
+         memcpy(op.custom_border_color, &cb->customBorderColor,
+                sizeof(op.custom_border_color));
+         break;
+      }
+   }
+
+   ks_call_async(dev->ctx, &op, sizeof(op), false);
+
+   *pSampler = ks_sampler_to_handle(sampler);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_DestroySampler(VkDevice _device,
+                  VkSampler _sampler,
+                  const VkAllocationCallbacks *pAllocator)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_sampler, sampler, _sampler);
+   if (!sampler)
+      return;
+
+   ks_send_destroy(dev->ctx, KVK_OP_DESTROY_SAMPLER, dev->id, sampler->id);
+   ks_free_id(dev->ctx, sampler->id);
+   vk_object_free(&dev->vk, pAllocator, sampler);
+}
+
+/* ------------------------------------------------------------------------
+ * Render Passes & Framebuffers
+ * ------------------------------------------------------------------------ */
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_CreateRenderPass(VkDevice _device,
+                    const VkRenderPassCreateInfo *pCreateInfo,
+                    const VkAllocationCallbacks *pAllocator,
+                    VkRenderPass *pRenderPass)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+
+   struct ks_render_pass *rp =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*rp),
+                       VK_OBJECT_TYPE_RENDER_PASS);
+   if (!rp)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   rp->id = ks_alloc_id(dev->ctx);
+   if (rp->id == KVK_ID_NONE) {
+      vk_object_free(&dev->vk, pAllocator, rp);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   uint8_t inline_buf[1024];
+   struct ks_buf_builder bb;
+   ks_bb_init(&bb, inline_buf, sizeof(inline_buf));
+
+   struct kvk_op_create_render_pass op = {
+      .hdr = { .op = KVK_OP_CREATE_RENDER_PASS, .flags = 0, .size = 0 },
+      .dev_id = dev->id,
+      .rp_id = rp->id,
+      .flags = pCreateInfo->flags,
+      .attachment_count = pCreateInfo->attachmentCount,
+      .subpass_count = pCreateInfo->subpassCount,
+      .dependency_count = pCreateInfo->dependencyCount,
+   };
+   ks_bb_append(&bb, &op, sizeof(op), inline_buf);
+
+   for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+      const VkAttachmentDescription *a = &pCreateInfo->pAttachments[i];
+      struct kvk_att_desc d = {
+         .flags = a->flags,
+         .format = a->format,
+         .samples = a->samples,
+         .load_op = a->loadOp,
+         .store_op = a->storeOp,
+         .stencil_load_op = a->stencilLoadOp,
+         .stencil_store_op = a->stencilStoreOp,
+         .initial_layout = a->initialLayout,
+         .final_layout = a->finalLayout,
+      };
+      ks_bb_append(&bb, &d, sizeof(d), inline_buf);
+   }
+
+   for (uint32_t i = 0; i < pCreateInfo->subpassCount; i++) {
+      const VkSubpassDescription *s = &pCreateInfo->pSubpasses[i];
+      struct kvk_subpass_desc sd = {
+         .flags = s->flags,
+         .pipeline_bind_point = s->pipelineBindPoint,
+         .input_count = s->inputAttachmentCount,
+         .color_count = s->colorAttachmentCount,
+         .has_resolve = (s->pResolveAttachments != NULL && s->colorAttachmentCount > 0) ? 1u : 0u,
+         .has_depth_stencil = (s->pDepthStencilAttachment != NULL) ? 1u : 0u,
+         .preserve_count = s->preserveAttachmentCount,
+         .pad = 0,
+      };
+      ks_bb_append(&bb, &sd, sizeof(sd), inline_buf);
+
+      for (uint32_t j = 0; j < s->inputAttachmentCount; j++) {
+         struct kvk_att_ref r = {
+            .attachment = s->pInputAttachments[j].attachment,
+            .layout = s->pInputAttachments[j].layout,
+         };
+         ks_bb_append(&bb, &r, sizeof(r), inline_buf);
+      }
+      for (uint32_t j = 0; j < s->colorAttachmentCount; j++) {
+         struct kvk_att_ref r = {
+            .attachment = s->pColorAttachments[j].attachment,
+            .layout = s->pColorAttachments[j].layout,
+         };
+         ks_bb_append(&bb, &r, sizeof(r), inline_buf);
+      }
+      if (sd.has_resolve) {
+         for (uint32_t j = 0; j < s->colorAttachmentCount; j++) {
+            struct kvk_att_ref r = {
+               .attachment = s->pResolveAttachments[j].attachment,
+               .layout = s->pResolveAttachments[j].layout,
+            };
+            ks_bb_append(&bb, &r, sizeof(r), inline_buf);
+         }
+      }
+      if (sd.has_depth_stencil) {
+         struct kvk_att_ref r = {
+            .attachment = s->pDepthStencilAttachment->attachment,
+            .layout = s->pDepthStencilAttachment->layout,
+         };
+         ks_bb_append(&bb, &r, sizeof(r), inline_buf);
+      }
+      if (s->preserveAttachmentCount) {
+         ks_bb_append(&bb, s->pPreserveAttachments,
+                      s->preserveAttachmentCount * sizeof(uint32_t), inline_buf);
+      }
+   }
+
+   for (uint32_t i = 0; i < pCreateInfo->dependencyCount; i++) {
+      const VkSubpassDependency *dep = &pCreateInfo->pDependencies[i];
+      struct kvk_subpass_dep d = {
+         .src_subpass = dep->srcSubpass,
+         .dst_subpass = dep->dstSubpass,
+         .src_stage_mask = dep->srcStageMask,
+         .dst_stage_mask = dep->dstStageMask,
+         .src_access_mask = dep->srcAccessMask,
+         .dst_access_mask = dep->dstAccessMask,
+         .dependency_flags = dep->dependencyFlags,
+      };
+      ks_bb_append(&bb, &d, sizeof(d), inline_buf);
+   }
+
+   if (bb.oom) {
+      ks_bb_fini(&bb, inline_buf);
+      ks_free_id(dev->ctx, rp->id);
+      vk_object_free(&dev->vk, pAllocator, rp);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   ((struct kvk_rec_hdr *)bb.data)->size = bb.size;
+   ks_call_async(dev->ctx, bb.data, bb.size, false);
+   ks_bb_fini(&bb, inline_buf);
+
+   *pRenderPass = ks_render_pass_to_handle(rp);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_CreateRenderPass2(VkDevice _device,
+                     const VkRenderPassCreateInfo2 *pCreateInfo,
+                     const VkAllocationCallbacks *pAllocator,
+                     VkRenderPass *pRenderPass)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+
+   struct ks_render_pass *rp =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*rp),
+                       VK_OBJECT_TYPE_RENDER_PASS);
+   if (!rp)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   rp->id = ks_alloc_id(dev->ctx);
+   if (rp->id == KVK_ID_NONE) {
+      vk_object_free(&dev->vk, pAllocator, rp);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   uint8_t inline_buf[1024];
+   struct ks_buf_builder bb;
+   ks_bb_init(&bb, inline_buf, sizeof(inline_buf));
+
+   struct kvk_op_create_render_pass op = {
+      .hdr = { .op = KVK_OP_CREATE_RENDER_PASS, .flags = 0, .size = 0 },
+      .dev_id = dev->id,
+      .rp_id = rp->id,
+      .flags = pCreateInfo->flags,
+      .attachment_count = pCreateInfo->attachmentCount,
+      .subpass_count = pCreateInfo->subpassCount,
+      .dependency_count = pCreateInfo->dependencyCount,
+   };
+   ks_bb_append(&bb, &op, sizeof(op), inline_buf);
+
+   for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+      const VkAttachmentDescription2 *a = &pCreateInfo->pAttachments[i];
+      struct kvk_att_desc d = {
+         .flags = a->flags,
+         .format = a->format,
+         .samples = a->samples,
+         .load_op = a->loadOp,
+         .store_op = a->storeOp,
+         .stencil_load_op = a->stencilLoadOp,
+         .stencil_store_op = a->stencilStoreOp,
+         .initial_layout = a->initialLayout,
+         .final_layout = a->finalLayout,
+      };
+      ks_bb_append(&bb, &d, sizeof(d), inline_buf);
+   }
+
+   for (uint32_t i = 0; i < pCreateInfo->subpassCount; i++) {
+      const VkSubpassDescription2 *s = &pCreateInfo->pSubpasses[i];
+      struct kvk_subpass_desc sd = {
+         .flags = s->flags,
+         .pipeline_bind_point = s->pipelineBindPoint,
+         .input_count = s->inputAttachmentCount,
+         .color_count = s->colorAttachmentCount,
+         .has_resolve = (s->pResolveAttachments != NULL && s->colorAttachmentCount > 0) ? 1u : 0u,
+         .has_depth_stencil = (s->pDepthStencilAttachment != NULL) ? 1u : 0u,
+         .preserve_count = s->preserveAttachmentCount,
+         .pad = 0,
+      };
+      ks_bb_append(&bb, &sd, sizeof(sd), inline_buf);
+
+      for (uint32_t j = 0; j < s->inputAttachmentCount; j++) {
+         struct kvk_att_ref r = {
+            .attachment = s->pInputAttachments[j].attachment,
+            .layout = s->pInputAttachments[j].layout,
+         };
+         ks_bb_append(&bb, &r, sizeof(r), inline_buf);
+      }
+      for (uint32_t j = 0; j < s->colorAttachmentCount; j++) {
+         struct kvk_att_ref r = {
+            .attachment = s->pColorAttachments[j].attachment,
+            .layout = s->pColorAttachments[j].layout,
+         };
+         ks_bb_append(&bb, &r, sizeof(r), inline_buf);
+      }
+      if (sd.has_resolve) {
+         for (uint32_t j = 0; j < s->colorAttachmentCount; j++) {
+            struct kvk_att_ref r = {
+               .attachment = s->pResolveAttachments[j].attachment,
+               .layout = s->pResolveAttachments[j].layout,
+            };
+            ks_bb_append(&bb, &r, sizeof(r), inline_buf);
+         }
+      }
+      if (sd.has_depth_stencil) {
+         struct kvk_att_ref r = {
+            .attachment = s->pDepthStencilAttachment->attachment,
+            .layout = s->pDepthStencilAttachment->layout,
+         };
+         ks_bb_append(&bb, &r, sizeof(r), inline_buf);
+      }
+      if (s->preserveAttachmentCount) {
+         ks_bb_append(&bb, s->pPreserveAttachments,
+                      s->preserveAttachmentCount * sizeof(uint32_t), inline_buf);
+      }
+   }
+
+   for (uint32_t i = 0; i < pCreateInfo->dependencyCount; i++) {
+      const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[i];
+      struct kvk_subpass_dep d = {
+         .src_subpass = dep->srcSubpass,
+         .dst_subpass = dep->dstSubpass,
+         .src_stage_mask = dep->srcStageMask,
+         .dst_stage_mask = dep->dstStageMask,
+         .src_access_mask = dep->srcAccessMask,
+         .dst_access_mask = dep->dstAccessMask,
+         .dependency_flags = dep->dependencyFlags,
+      };
+      ks_bb_append(&bb, &d, sizeof(d), inline_buf);
+   }
+
+   if (bb.oom) {
+      ks_bb_fini(&bb, inline_buf);
+      ks_free_id(dev->ctx, rp->id);
+      vk_object_free(&dev->vk, pAllocator, rp);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   ((struct kvk_rec_hdr *)bb.data)->size = bb.size;
+   ks_call_async(dev->ctx, bb.data, bb.size, false);
+   ks_bb_fini(&bb, inline_buf);
+
+   *pRenderPass = ks_render_pass_to_handle(rp);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_DestroyRenderPass(VkDevice _device,
+                     VkRenderPass _renderPass,
+                     const VkAllocationCallbacks *pAllocator)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_render_pass, rp, _renderPass);
+   if (!rp)
+      return;
+
+   ks_send_destroy(dev->ctx, KVK_OP_DESTROY_RENDER_PASS, dev->id, rp->id);
+   ks_free_id(dev->ctx, rp->id);
+   vk_object_free(&dev->vk, pAllocator, rp);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetRenderAreaGranularity(VkDevice _device,
+                            VkRenderPass _renderPass,
+                            VkExtent2D *pGranularity)
+{
+   *pGranularity = (VkExtent2D){ 1, 1 };
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_GetRenderingAreaGranularity(VkDevice _device,
+                               const VkRenderingAreaInfo *pRenderingAreaInfo,
+                               VkExtent2D *pGranularity)
+{
+   *pGranularity = (VkExtent2D){ 1, 1 };
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_CreateFramebuffer(VkDevice _device,
+                     const VkFramebufferCreateInfo *pCreateInfo,
+                     const VkAllocationCallbacks *pAllocator,
+                     VkFramebuffer *pFramebuffer)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_render_pass, rp, pCreateInfo->renderPass);
+
+   struct ks_framebuffer *fb =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*fb),
+                       VK_OBJECT_TYPE_FRAMEBUFFER);
+   if (!fb)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   fb->id = ks_alloc_id(dev->ctx);
+   if (fb->id == KVK_ID_NONE) {
+      vk_object_free(&dev->vk, pAllocator, fb);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   uint32_t att_count = (pCreateInfo->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT)
+                           ? 0
+                           : pCreateInfo->attachmentCount;
+
+   uint8_t inline_buf[256];
+   struct ks_buf_builder bb;
+   ks_bb_init(&bb, inline_buf, sizeof(inline_buf));
+
+   struct kvk_op_create_framebuffer op = {
+      .hdr = { .op = KVK_OP_CREATE_FRAMEBUFFER, .flags = 0, .size = 0 },
+      .dev_id = dev->id,
+      .fb_id = fb->id,
+      .flags = pCreateInfo->flags,
+      .rp_id = rp ? rp->id : KVK_ID_NONE,
+      .attachment_count = att_count,
+      .width = pCreateInfo->width,
+      .height = pCreateInfo->height,
+      .layers = pCreateInfo->layers,
+   };
+   ks_bb_append(&bb, &op, sizeof(op), inline_buf);
+
+   for (uint32_t i = 0; i < att_count; i++) {
+      KS_FROM_HANDLE(ks_image_view, iv, pCreateInfo->pAttachments[i]);
+      uint32_t iv_id = iv ? iv->id : KVK_ID_NONE;
+      ks_bb_append(&bb, &iv_id, sizeof(iv_id), inline_buf);
+   }
+
+   if (bb.oom) {
+      ks_bb_fini(&bb, inline_buf);
+      ks_free_id(dev->ctx, fb->id);
+      vk_object_free(&dev->vk, pAllocator, fb);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   ((struct kvk_rec_hdr *)bb.data)->size = bb.size;
+   ks_call_async(dev->ctx, bb.data, bb.size, false);
+   ks_bb_fini(&bb, inline_buf);
+
+   *pFramebuffer = ks_framebuffer_to_handle(fb);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_DestroyFramebuffer(VkDevice _device,
+                      VkFramebuffer _framebuffer,
+                      const VkAllocationCallbacks *pAllocator)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_framebuffer, fb, _framebuffer);
+   if (!fb)
+      return;
+
+   ks_send_destroy(dev->ctx, KVK_OP_DESTROY_FRAMEBUFFER, dev->id, fb->id);
+   ks_free_id(dev->ctx, fb->id);
+   vk_object_free(&dev->vk, pAllocator, fb);
+}
+
+/* ------------------------------------------------------------------------
+ * Query Pools
+ * ------------------------------------------------------------------------ */
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_CreateQueryPool(VkDevice _device,
+                   const VkQueryPoolCreateInfo *pCreateInfo,
+                   const VkAllocationCallbacks *pAllocator,
+                   VkQueryPool *pQueryPool)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+
+   struct ks_query_pool *qp =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*qp),
+                       VK_OBJECT_TYPE_QUERY_POOL);
+   if (!qp)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   qp->id = ks_alloc_id(dev->ctx);
+   if (qp->id == KVK_ID_NONE) {
+      vk_object_free(&dev->vk, pAllocator, qp);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   qp->query_type = pCreateInfo->queryType;
+   qp->query_count = pCreateInfo->queryCount;
+
+   struct kvk_op_create_query_pool op = {
+      .hdr = { .op = KVK_OP_CREATE_QUERY_POOL, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .pool_id = qp->id,
+      .flags = pCreateInfo->flags,
+      .query_type = pCreateInfo->queryType,
+      .query_count = pCreateInfo->queryCount,
+      .pipeline_stats = pCreateInfo->pipelineStatistics,
+   };
+   ks_call_async(dev->ctx, &op, sizeof(op), false);
+
+   *pQueryPool = ks_query_pool_to_handle(qp);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_DestroyQueryPool(VkDevice _device,
+                    VkQueryPool _queryPool,
+                    const VkAllocationCallbacks *pAllocator)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_query_pool, qp, _queryPool);
+   if (!qp)
+      return;
+
+   ks_send_destroy(dev->ctx, KVK_OP_DESTROY_QUERY_POOL, dev->id, qp->id);
+   ks_free_id(dev->ctx, qp->id);
+   vk_object_free(&dev->vk, pAllocator, qp);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+ks_GetQueryPoolResults(VkDevice _device,
+                       VkQueryPool _queryPool,
+                       uint32_t firstQuery,
+                       uint32_t queryCount,
+                       size_t dataSize,
+                       void *pData,
+                       VkDeviceSize stride,
+                       VkQueryResultFlags flags)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_query_pool, qp, _queryPool);
+
+   struct kvk_op_get_query_results op = {
+      .hdr = { .op = KVK_OP_GET_QUERY_POOL_RESULTS, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .pool_id = qp->id,
+      .first_query = firstQuery,
+      .query_count = queryCount,
+      .data_size = (uint32_t)dataSize,
+      .stride = (uint32_t)stride,
+      .flags = flags,
+      .pad = 0,
+   };
+
+   uint32_t reply_cap = (uint32_t)sizeof(struct kvk_reply_hdr) + (uint32_t)dataSize;
+   uint8_t *reply_buf = malloc(reply_cap);
+   if (!reply_buf)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   uint32_t written = 0;
+   VkResult res = ks_call_sync(dev->ctx, &op, sizeof(op),
+                               reply_buf, reply_cap, &written);
+   if ((res == VK_SUCCESS || res == VK_NOT_READY) &&
+       written > sizeof(struct kvk_reply_hdr) && pData) {
+      uint32_t copy_bytes = MIN2((uint32_t)dataSize,
+                                 written - (uint32_t)sizeof(struct kvk_reply_hdr));
+      memcpy(pData, reply_buf + sizeof(struct kvk_reply_hdr), copy_bytes);
+   }
+   free(reply_buf);
+   return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+ks_ResetQueryPool(VkDevice _device,
+                  VkQueryPool _queryPool,
+                  uint32_t firstQuery,
+                  uint32_t queryCount)
+{
+   KS_FROM_HANDLE(ks_device, dev, _device);
+   KS_FROM_HANDLE(ks_query_pool, qp, _queryPool);
+   if (!qp || queryCount == 0)
+      return;
+
+   struct kvk_op_reset_query_pool op = {
+      .hdr = { .op = KVK_OP_RESET_QUERY_POOL, .flags = 0, .size = sizeof(op) },
+      .dev_id = dev->id,
+      .pool_id = qp->id,
+      .first_query = firstQuery,
+      .query_count = queryCount,
+   };
+   ks_call_async(dev->ctx, &op, sizeof(op), false);
+}
