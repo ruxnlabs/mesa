@@ -1600,7 +1600,10 @@ heads_new(struct kosm_host *h)
       uint64_t head = atomic_load_explicit(
          (_Atomic uint64_t *)&c->hdr->ring_head, memory_order_acquire);
       c->head_seen = head;
-      if (head != c->tail)
+      uint64_t seen = atomic_load_explicit(&c->is_vk_split, memory_order_acquire)
+                         ? c->vk_woken_head
+                         : c->tail;
+      if (head != seen)
          any = true;
    }
    uint64_t kh = atomic_load_explicit((_Atomic uint64_t *)&h->kb->kring_head,
