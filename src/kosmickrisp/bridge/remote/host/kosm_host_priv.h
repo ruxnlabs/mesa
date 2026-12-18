@@ -23,6 +23,7 @@
 
 #include "kosm_host.h"
 #include "kosm_host_gpu_busy.h"
+#include "kosm_host_vk.h"
 #include "../kosm_protocol.h"
 #include "../../mtl_types.h"
 
@@ -134,7 +135,9 @@ struct kh_region {
                                          over the surface's pages, for its
                                          textures only (never `buffer`: a ref
                                          into a surface is no place for data) */
-   uint32_t refs;                     /* the table's + one a texture on it */
+   struct kosm_host *host;            /* for async unpin after context close */
+   uint32_t ctx_index;
+   _Atomic uint32_t refs;             /* the table's + texture/vk pins */
 };
 
 /* Something released after commits complete. */
@@ -221,8 +224,8 @@ struct kh_queue {
    pthread_cond_t cond;
    struct kh_work *head, *tail;
    _Atomic bool stop;
-   /* ring thread only */
-   uint64_t handed;                   /* last commit_no handed */
+   /* ring thread (or kvk-decode for Split-ICD contexts) */
+   _Atomic uint64_t handed;           /* last commit_no handed */
    /* encode thread only */
    void *allocator[KH_ALLOCATORS];
    uint64_t allocator_commit[KH_ALLOCATORS]; /* the last commit encoded with it */
@@ -344,6 +347,12 @@ struct kh_ctx {
    char what[256];                    /* the record's key fields */
    char why[160];                     /* the check that failed */
    uint32_t view_lines;               /* failed-view lines written */
+
+   /* Split-ICD Vulkan executor (kosm_host_vk.c) */
+   _Atomic bool is_vk_split;
+   uint64_t vk_woken_head;
+   uint64_t vk_unpin_seen;
+   struct kh_vk_ctx *vk;
 };
 
 struct kosm_host {
@@ -379,6 +388,8 @@ struct kosm_host {
    } closer;
    struct kh_mapper *mapper;          /* NULL unless explicitly enabled */
    struct kh_pipe_async *pipe_async;  /* async library/function/pipeline worker pool */
+   struct kh_vk_host *vk;             /* native macOS KosmicKrisp Split-ICD host */
+   _Atomic uint64_t vk_unpin_seq;     /* bumped whenever a VK region pin drops */
    pthread_mutex_t clock_lock;        /* serializes kosm_host_set_clock updates */
    uint64_t as_generation;            /* ring thread: latest issued AS generation */
    pthread_mutex_t irq_lock;
@@ -426,6 +437,7 @@ void kh_values_bumped(struct kh_ctx *c);
 uint64_t kh_now_ns(void);
 void kh_raise_irq(struct kosm_host *h);
 void kh_maybe_irq(struct kh_ctx *c, uint32_t bits);
+bool kh_ensure_residency(struct kh_ctx *c);
 bool kh_queue_start(struct kh_ctx *c, uint32_t index);
 void *kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
                             uint32_t prod_queue, uint32_t prod_serial,

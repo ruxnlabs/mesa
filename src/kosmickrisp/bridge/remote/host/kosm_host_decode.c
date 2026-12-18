@@ -453,7 +453,7 @@ kh_obj_release(struct kh_obj *o)
 void
 kh_region_release(struct kh_ctx *c, struct kh_region *r)
 {
-   if (!r || --r->refs)
+   if (!r || atomic_fetch_sub_explicit(&r->refs, 1, memory_order_acq_rel) != 1)
       return;
    if (r->surface)
       kosm_host_surface_close(r->surface);
@@ -462,7 +462,7 @@ kh_region_release(struct kh_ctx *c, struct kh_region *r)
        * this context may commit nothing more for a long time: committed
        * here (the ring thread, as at a COMMIT), so that the buffer goes
        * and the surface's free can be answered. */
-      if (c->residency) {
+      if (c && c->residency) {
          mtl_residency_set_remove_allocation(c->residency, r->over);
          mtl_residency_set_commit(c->residency);
          c->residency_dirty = false;
@@ -470,15 +470,16 @@ kh_region_release(struct kh_ctx *c, struct kh_region *r)
       mtl_release(r->over);
    }
    if (r->buffer) {
-      if (c->residency)
+      if (c && c->residency) {
          mtl_residency_set_remove_allocation(c->residency, r->buffer);
-      c->residency_dirty = true;
+         c->residency_dirty = true;
+      }
       mtl_release(r->buffer);
    }
    if (r->pieces)
       kh_pieces_unmap(r->ptr, r->size);
-   else if (r->ptr && c->host->cfg.unmap)
-      c->host->cfg.unmap(c->host->cfg.user, c->index, r->id, r->ptr, r->size);
+   else if (r->ptr && r->host && r->host->cfg.unmap)
+      r->host->cfg.unmap(r->host->cfg.user, r->ctx_index, r->id, r->ptr, r->size);
    free(r);
 }
 
@@ -492,6 +493,9 @@ bury_grave(struct kh_ctx *c, struct kh_grave *g)
       g->after[q] = c->q[q].handed;
       g->pos[q] = c->pending_pos[q];
    }
+   if (atomic_load_explicit(&c->is_vk_split, memory_order_acquire) && c->queues > 0)
+      g->pos[0] = atomic_load_explicit((_Atomic uint64_t *)&c->hdr->ring_head,
+                                       memory_order_acquire);
    /* append: region frees are answered in free_seq order. At the kept
     * tail: a walk to the end made a burst of destroys quadratic (40,000
     * views: 31 us a destroy, most of it the walk) */
@@ -529,6 +533,7 @@ kh_reap(struct kh_ctx *c)
    struct kh_grave *ready = NULL, **tail = &ready;
    pthread_mutex_lock(&c->compl_lock);
    const uint64_t seq = atomic_load_explicit(&c->reap_seq, memory_order_relaxed);
+   const uint64_t unpin_seq = atomic_load_explicit(&c->host->vk_unpin_seq, memory_order_acquire);
    struct kh_grave **p = &c->graves;
    bool blocked_free = false;
    /* A map freed before publication belongs only to its job. Its grave
@@ -551,6 +556,8 @@ kh_reap(struct kh_ctx *c)
       for (uint32_t q = 0; q < c->queues; q++)
          if (c->q[q].done_upto < g->after[q] || c->encoded_pos[q] < g->pos[q])
             done = false;
+      if (g->region && atomic_load_explicit(&g->region->refs, memory_order_acquire) > 1)
+         done = false;
       /* region frees stay in order behind an earlier one still in use */
       const bool region_free = g->region || g->free_seq;
       if (region_free &&
@@ -570,6 +577,7 @@ kh_reap(struct kh_ctx *c)
    c->graves_tail = p; /* the next of the last grave kept, or &graves */
    atomic_store_explicit(&c->has_graves, c->graves != NULL, memory_order_release);
    c->reap_seen = seq;
+   c->vk_unpin_seen = unpin_seq;
    pthread_mutex_unlock(&c->compl_lock);
 
    bool freed = false;
@@ -651,6 +659,11 @@ region_map(struct kh_ctx *c, const struct kosm_k_region_new *rn, struct kh_regio
    }
    if (!r->ptr || ((uintptr_t)r->ptr & (KOSM_HOST_PAGE - 1)))
       return KOSM_ERR_REGION;
+   if (atomic_load_explicit(&c->is_vk_split, memory_order_acquire)) {
+      r->buffer = NULL;
+      r->gpu = 0;
+      return KOSM_ERR_NONE;
+   }
    r->buffer = kh_x_buffer_nocopy(h->device, r->ptr, r->size,
                                   rn->flags & KOSM_REGION_WRITE_COMBINED);
    if (!r->buffer)
@@ -680,8 +693,10 @@ region_discard(struct kh_ctx *c, struct kh_region *r)
 static void
 region_publish(struct kh_ctx *c, struct kh_region *r)
 {
-   mtl_residency_set_add_allocation(c->residency, r->buffer);
-   c->residency_dirty = true;
+   if (r->buffer && kh_ensure_residency(c)) {
+      mtl_residency_set_add_allocation(c->residency, r->buffer);
+      c->residency_dirty = true;
+   }
    atomic_store_explicit(&c->regions[r->id], r, memory_order_release);
 }
 
@@ -697,6 +712,8 @@ region_answer(struct kh_ctx *c, const struct kosm_k_region_new *rn, uint64_t gpu
    atomic_store_explicit((_Atomic uint32_t *)&slot->serial, rn->serial,
                          memory_order_release);
    kh_values_bumped(c);
+   if (atomic_load_explicit(&c->is_vk_split, memory_order_acquire))
+      kh_vk_ctx_wake(c);
 }
 
 #include "kosm_host_map.h"
@@ -741,7 +758,9 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
    r->kind = rn->kind;
    r->flags = rn->flags;
    r->size = rn->size;
-   r->refs = 1;
+   r->host = h;
+   r->ctx_index = c->index;
+   atomic_init(&r->refs, 1);
    if (rn->kind == KOSM_REGION_SURFACE) {
       /* the mapper's IOSurface by mapping id (module checks the
        * record against it); no buffer, no GPU address */
@@ -759,8 +778,14 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
             status = KOSM_ERR_REGION;
             goto answer;
          }
-         mtl_residency_set_add_allocation(c->residency, r->over);
-         c->residency_dirty = true;
+         if (!atomic_load_explicit(&c->is_vk_split, memory_order_acquire)) {
+            if (!kh_ensure_residency(c)) {
+               status = KOSM_ERR_NO_MEMORY;
+               goto answer;
+            }
+            mtl_residency_set_add_allocation(c->residency, r->over);
+            c->residency_dirty = true;
+         }
          atomic_store_explicit(&c->regions[id], r, memory_order_release);
          goto answer;
       }
@@ -792,13 +817,25 @@ answer:
 void
 kh_region_free(struct kh_ctx *c, const struct kosm_k_region_free *rf)
 {
-   struct kh_region *r = kh_region_get(c, rf->region);
-   if (r && r->serial != rf->serial)
-      r = NULL;
-   if (r)
-      atomic_store_explicit(&c->regions[rf->region], NULL,
-                            memory_order_release);
-   else if (c->maps && rf->free_seq) {
+   struct kh_region *r;
+   if (atomic_load_explicit(&c->is_vk_split, memory_order_acquire)) {
+      pthread_mutex_lock(&c->compl_lock);
+      r = kh_region_get(c, rf->region);
+      if (r && r->serial != rf->serial)
+         r = NULL;
+      if (r)
+         atomic_store_explicit(&c->regions[rf->region], NULL,
+                               memory_order_release);
+      pthread_mutex_unlock(&c->compl_lock);
+   } else {
+      r = kh_region_get(c, rf->region);
+      if (r && r->serial != rf->serial)
+         r = NULL;
+      if (r)
+         atomic_store_explicit(&c->regions[rf->region], NULL,
+                               memory_order_release);
+   }
+   if (!r && c->maps && rf->free_seq) {
       struct kh_map_job *j = map_find(c, rf->region);
       if (j && !j->free_seq && j->rn.serial == rf->serial)
          j->free_seq = rf->free_seq;
@@ -1000,7 +1037,7 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          free(o);
          return KOSM_ERR_RANGE;
       }
-      sr->refs++;
+      atomic_fetch_add_explicit(&sr->refs, 1, memory_order_relaxed);
       o->surface_region = sr;
       o->resident = 1;
       mtl_residency_set_add_allocation(c->residency, o->mtl);
@@ -2443,6 +2480,12 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
    uint32_t op = kosm_hdr_op(rec[0]), arg = kosm_hdr_arg(rec[0]);
    uint64_t end = pos + words * 4ull;
    c->why[0] = 0;
+   if (op == KOSM_OP_VK_INIT)
+      return kh_vk_ctx_init(c->host, c, rec, words, pos);
+   if (op >= KOSM_OP_VK_INIT && op <= KOSM_OP_VK_WAIT_GATE)
+      return KOSM_ERR_OP;
+   if (!kh_ensure_residency(c))
+      return KOSM_ERR_NO_MEMORY;
    switch (op) {
    case KOSM_OP_CREATE_TEXTURE:
       FIXED(struct kosm_create_texture);
@@ -4579,6 +4622,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
 void
 kh_ctx_release_all(struct kh_ctx *c)
 {
+   kh_vk_ctx_destroy(c);
    for (uint32_t p = 0; p < KH_PAGES; p++) {
       if (!c->pages[p])
          continue;
@@ -4610,3 +4654,5 @@ kh_ctx_release_all(struct kh_ctx *c)
    c->bufs = NULL;
    c->buf_count = c->buf_cap = 0;
 }
+
+#include "kosm_host_vk.c"
