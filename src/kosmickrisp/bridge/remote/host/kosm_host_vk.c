@@ -398,6 +398,13 @@ struct kvk_host_dev {
    struct kvk_dev_fns fn;
 };
 
+struct kvk_tl_signal {
+   uint32_t event_slot;
+   uint64_t value;
+};
+
+#define KVK_COALESCE_MAX_FENCES 16u
+
 struct kvk_host_queue {
    struct kvk_host_dev *hdev;
    VkQueue queue;
@@ -421,6 +428,8 @@ struct kvk_host_queue {
    uint32_t coalesce_count;
    uint64_t coalesce_last_commit;
    uint32_t coalesce_queue_idx;
+   uint32_t coalesce_fence_count;
+   struct kvk_tl_signal coalesce_fences[KVK_COALESCE_MAX_FENCES];
 };
 
 struct kvk_host_desc_pool {
@@ -479,11 +488,6 @@ struct kvk_compile_pool {
    bool stop;
    _Atomic uint64_t compiled_gfx;
    _Atomic uint64_t compiled_comp;
-};
-
-struct kvk_tl_signal {
-   uint32_t event_slot;
-   uint64_t value;
 };
 
 struct kvk_pending_submit {
@@ -7886,6 +7890,8 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
                         uint32_t q_idx, const VkCommandBuffer *cbs, uint32_t cb_count,
                         uint32_t slot, uint64_t guest_commit,
                         uint32_t fence_slot, uint64_t fence_val,
+                        const struct kvk_tl_signal *extra_fences,
+                        uint32_t extra_fence_count,
                         const struct kvk_sem_op *waits, uint32_t wait_count,
                         const struct kvk_sem_op *signals, uint32_t signal_count)
 {
@@ -7952,8 +7958,9 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
    svals[scnt] = internal_seq;
    scnt++;
 
+   uint32_t total_tl = tl_cnt + extra_fence_count;
    struct kvk_pending_submit *item =
-      calloc(1, sizeof(*item) + (size_t)tl_cnt * sizeof(struct kvk_tl_signal));
+      calloc(1, sizeof(*item) + (size_t)total_tl * sizeof(struct kvk_tl_signal));
    if (!item) {
       if (wsems != stack_wsem) free(wsems);
       if (wstages != stack_wstage) free(wstages);
@@ -7969,7 +7976,13 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
    item->fence_slot = fence_slot;
    item->fence_val = fence_val;
    item->tl_count = 0;
-   for (uint32_t i = 0; i < signal_count && item->tl_count < tl_cnt; i++) {
+   for (uint32_t i = 0; i < extra_fence_count && item->tl_count < total_tl; i++) {
+      if (extra_fences[i].event_slot != KVK_SYNC_NONE &&
+          extra_fences[i].event_slot < c->events_count) {
+         item->tl_signals[item->tl_count++] = extra_fences[i];
+      }
+   }
+   for (uint32_t i = 0; i < signal_count && item->tl_count < total_tl; i++) {
       struct kvk_sem_op op;
       memcpy(&op, &signals[i], sizeof(op));
       if (op.event_slot != KVK_SYNC_NONE && op.event_slot < c->events_count) {
@@ -8071,9 +8084,15 @@ kvk_queue_flush_coalesced(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
    uint32_t cb_count = hq->coalesce_cb_count;
    uint32_t q_idx = hq->coalesce_queue_idx;
    uint64_t last_commit = hq->coalesce_last_commit;
+   uint32_t extra_fences_n = hq->coalesce_fence_count;
+   struct kvk_tl_signal extra_fences[KVK_COALESCE_MAX_FENCES];
+   if (extra_fences_n > 0)
+      memcpy(extra_fences, hq->coalesce_fences,
+             extra_fences_n * sizeof(extra_fences[0]));
    hq->coalesce_open = false;
    hq->coalesce_cb_count = 0;
    hq->coalesce_count = 0;
+   hq->coalesce_fence_count = 0;
    kvk_open_queues_remove(vk, hq);
 
    struct kh_ctx *c = vk->ctx;
@@ -8083,6 +8102,8 @@ kvk_queue_flush_coalesced(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
 
    return kvk_queue_submit_native(vk, hq, q_idx, hq->slot_cbs[slot], cb_count, slot,
                                   last_commit, fence_slot, fence_val,
+                                  extra_fences_n ? extra_fences : NULL,
+                                  extra_fences_n,
                                   waits, wait_count, signals, signal_count);
 }
 
@@ -8158,19 +8179,30 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
          hq->coalesce_count++;
          vk->guest_submits++;
          vk->coalesced_submits++;
+         uint32_t flush_fence_slot = sub.fence_slot;
+         uint64_t flush_fence_val = fence_val;
+         if (sub.fence_slot != KVK_SYNC_NONE &&
+             hq->coalesce_fence_count < KVK_COALESCE_MAX_FENCES) {
+            hq->coalesce_fences[hq->coalesce_fence_count].event_slot = sub.fence_slot;
+            hq->coalesce_fences[hq->coalesce_fence_count].value = fence_val;
+            hq->coalesce_fence_count++;
+            flush_fence_slot = KVK_SYNC_NONE;
+            flush_fence_val = 0;
+         }
          uint64_t wanted = atomic_load_explicit(&vk->flush_wanted[q_idx], memory_order_acquire);
          uint64_t handed = atomic_load_explicit(&c->q[q_idx].handed, memory_order_relaxed);
-         if (!vk->coalesce_enabled || sub.fence_slot != KVK_SYNC_NONE ||
+         if (!vk->coalesce_enabled || flush_fence_slot != KVK_SYNC_NONE ||
              sub.signal_count > 0 || hq->coalesce_count >= vk->coalesce_max ||
+             hq->coalesce_fence_count >= KVK_COALESCE_MAX_FENCES ||
              (wanted > handed && hq->coalesce_last_commit >= wanted)) {
-            return kvk_queue_flush_coalesced(vk, hq, sub.fence_slot, fence_val,
+            return kvk_queue_flush_coalesced(vk, hq, flush_fence_slot, flush_fence_val,
                                              NULL, 0, signals, sub.signal_count);
          }
          return KOSM_ERR_NONE;
       }
       vk->guest_submits++;
       return kvk_queue_submit_native(vk, hq, q_idx, NULL, 0, 0, guest_commit,
-                                     sub.fence_slot, fence_val,
+                                     sub.fence_slot, fence_val, NULL, 0,
                                      waits, sub.wait_count, signals, sub.signal_count);
    }
 
@@ -8206,6 +8238,7 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
       hq->coalesce_slot = slot;
       hq->coalesce_cb_count = 0;
       hq->coalesce_count = 0;
+      hq->coalesce_fence_count = 0;
       hq->coalesce_last_commit = guest_commit;
       hq->coalesce_queue_idx = q_idx;
       kvk_open_queues_add(vk, hq);
@@ -8238,17 +8271,29 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
    if (hq->coalesce_count > 1u)
       vk->coalesced_submits++;
 
+   uint32_t flush_fence_slot = sub.fence_slot;
+   uint64_t flush_fence_val = fence_val;
+   if (sub.fence_slot != KVK_SYNC_NONE &&
+       hq->coalesce_fence_count < KVK_COALESCE_MAX_FENCES) {
+      hq->coalesce_fences[hq->coalesce_fence_count].event_slot = sub.fence_slot;
+      hq->coalesce_fences[hq->coalesce_fence_count].value = fence_val;
+      hq->coalesce_fence_count++;
+      flush_fence_slot = KVK_SYNC_NONE;
+      flush_fence_val = 0;
+   }
+
    uint64_t wanted = atomic_load_explicit(&vk->flush_wanted[q_idx], memory_order_acquire);
    uint64_t handed = atomic_load_explicit(&c->q[q_idx].handed, memory_order_relaxed);
    const bool flush_now = !vk->coalesce_enabled ||
-                          sub.fence_slot != KVK_SYNC_NONE ||
+                          flush_fence_slot != KVK_SYNC_NONE ||
                           sub.signal_count > 0 ||
                           sub.wait_count > 0 ||
                           hq->coalesce_count >= vk->coalesce_max ||
                           hq->coalesce_cb_count >= 64u ||
+                          hq->coalesce_fence_count >= KVK_COALESCE_MAX_FENCES ||
                           (wanted > handed && hq->coalesce_last_commit >= wanted);
    if (flush_now) {
-      return kvk_queue_flush_coalesced(vk, hq, sub.fence_slot, fence_val,
+      return kvk_queue_flush_coalesced(vk, hq, flush_fence_slot, flush_fence_val,
                                        waits, sub.wait_count, signals, sub.signal_count);
    }
    return KOSM_ERR_NONE;

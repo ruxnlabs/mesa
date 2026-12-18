@@ -321,6 +321,9 @@ struct ks_descriptor_set_layout {
    struct vk_object_base base;
    uint32_t id;
    uint32_t total_descs;
+   uint64_t non_var_bytes;
+   uint32_t var_stride;
+   bool has_mutable;
    uint64_t imm_sampler_mask[4];
 };
 
@@ -340,6 +343,9 @@ struct ks_descriptor_pool {
    uint32_t ever_freed_sets;
    uint32_t total_descs;
    uint32_t used_descs;
+   uint64_t capacity_bytes;
+   uint64_t used_bytes;
+   bool has_mutable;
    struct list_head sets;
 };
 
@@ -348,6 +354,7 @@ struct ks_descriptor_set {
    struct list_head pool_link;
    uint32_t id;
    uint32_t desc_count;
+   uint64_t size_bytes;
    uint64_t imm_sampler_mask[4];
 };
 

@@ -8,6 +8,64 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define KS_KK_MIN_CBUF_ALIGN 16u
+
+/* Mirror native macOS KosmicKrisp's kk_descriptor_stride_align_for_type() so
+ * the guest can track descriptor pool heap occupancy in bytes and keep
+ * vkAllocateDescriptorSets asynchronous until the pool is genuinely near
+ * exhaustion (even when apps like Source 2 allocate past maxSets until
+ * VK_ERROR_OUT_OF_POOL_MEMORY). */
+static bool
+ks_kk_desc_stride_align(VkDescriptorType type,
+                        uint32_t *stride_out,
+                        uint32_t *align_out)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      *stride_out = *align_out = 64u;
+      return true;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      *stride_out = *align_out = 16u;
+      return true;
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      *stride_out = *align_out = 8u;
+      return true;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      *stride_out = *align_out = 0u;
+      return true;
+   case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+      *stride_out = 1u;
+      *align_out = KS_KK_MIN_CBUF_ALIGN;
+      return true;
+   default:
+      *stride_out = *align_out = 0u;
+      return false;
+   }
+}
+
+struct ks_dsl_sort_binding {
+   uint32_t binding;
+   uint32_t count;
+   uint32_t flags;
+   VkDescriptorType type;
+};
+
+static int
+ks_dsl_sort_cmp(const void *a, const void *b)
+{
+   uint32_t ba = ((const struct ks_dsl_sort_binding *)a)->binding;
+   uint32_t bb = ((const struct ks_dsl_sort_binding *)b)->binding;
+   return (ba > bb) - (ba < bb);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 ks_CreateDescriptorSetLayout(VkDevice _device,
                              const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
@@ -98,6 +156,50 @@ ks_CreateDescriptorSetLayout(VkDevice _device,
             uint32_t sid = s ? s->id : KVK_ID_NONE;
             ks_bb_append(&bb, &sid, sizeof(sid), inline_buf);
          }
+      }
+   }
+
+   if (pCreateInfo->bindingCount > 0) {
+      struct ks_dsl_sort_binding stack_sb[64];
+      struct ks_dsl_sort_binding *sb = stack_sb;
+      if (pCreateInfo->bindingCount > ARRAY_SIZE(stack_sb)) {
+         sb = malloc(sizeof(*sb) * pCreateInfo->bindingCount);
+      }
+      if (!sb) {
+         dsl->has_mutable = true;
+      } else {
+         for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+            const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
+            sb[i].binding = b->binding;
+            sb[i].count = b->descriptorCount;
+            sb[i].type = b->descriptorType;
+            sb[i].flags =
+               (bf_info && i < bf_info->bindingCount && bf_info->pBindingFlags)
+                  ? (uint32_t)bf_info->pBindingFlags[i]
+                  : 0u;
+         }
+         qsort(sb, pCreateInfo->bindingCount, sizeof(*sb), ks_dsl_sort_cmp);
+         uint64_t buf_sz = 0;
+         for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+            if (sb[i].count == 0)
+               continue;
+            uint32_t stride = 0, alignment = 0;
+            if (!ks_kk_desc_stride_align(sb[i].type, &stride, &alignment)) {
+               dsl->has_mutable = true;
+               break;
+            }
+            if (stride > 0) {
+               buf_sz = align64(buf_sz, alignment);
+               if (sb[i].flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) {
+                  dsl->var_stride = stride;
+               } else {
+                  buf_sz += (uint64_t)stride * sb[i].count;
+               }
+            }
+         }
+         dsl->non_var_bytes = buf_sz;
+         if (sb != stack_sb)
+            free(sb);
       }
    }
 
@@ -256,7 +358,34 @@ ks_CreateDescriptorPool(VkDevice _device,
    pool->alloc_sets = 0;
    pool->total_descs = 0;
    pool->used_descs = 0;
+   pool->capacity_bytes = 0;
+   pool->used_bytes = 0;
+   pool->has_mutable = false;
    list_inithead(&pool->sets);
+
+   uint32_t max_align = 0;
+   for (uint32_t i = 0; i < pCreateInfo->poolSizeCount; i++) {
+      uint32_t stride = 0, alignment = 0;
+      if (!ks_kk_desc_stride_align(pCreateInfo->pPoolSizes[i].type,
+                                   &stride, &alignment)) {
+         pool->has_mutable = true;
+         break;
+      }
+      if (alignment > max_align)
+         max_align = alignment;
+   }
+   if (!pool->has_mutable) {
+      uint64_t cap = 0;
+      for (uint32_t i = 0; i < pCreateInfo->poolSizeCount; i++) {
+         uint32_t stride = 0, alignment = 0;
+         ks_kk_desc_stride_align(pCreateInfo->pPoolSizes[i].type,
+                                 &stride, &alignment);
+         uint32_t elem = stride > max_align ? stride : max_align;
+         cap += (uint64_t)elem * pCreateInfo->pPoolSizes[i].descriptorCount;
+      }
+      cap += (uint64_t)KS_KK_MIN_CBUF_ALIGN * pCreateInfo->maxSets;
+      pool->capacity_bytes = cap;
+   }
 
    uint8_t inline_buf[512];
    struct ks_buf_builder bb;
@@ -346,6 +475,7 @@ ks_ResetDescriptorPool(VkDevice _device,
    pool->alloc_sets = 0;
    pool->ever_freed_sets = 0;
    pool->used_descs = 0;
+   pool->used_bytes = 0;
    return VK_SUCCESS;
 }
 
@@ -385,11 +515,16 @@ ks_AllocateDescriptorSets(VkDevice _device,
    ks_bb_append(&bb, &op, sizeof(op), inline_buf);
 
    uint32_t added_descs = 0;
+   uint64_t added_bytes = 0;
+   bool any_mutable = pool->has_mutable;
    for (uint32_t i = 0; i < count; i++) {
       KS_FROM_HANDLE(ks_descriptor_set_layout, dsl, pAllocateInfo->pSetLayouts[i]);
       uint32_t dsl_id = dsl ? dsl->id : KVK_ID_NONE;
-      if (dsl)
+      if (dsl) {
          added_descs += dsl->total_descs;
+         if (dsl->has_mutable)
+            any_mutable = true;
+      }
       ks_bb_append(&bb, &dsl_id, sizeof(dsl_id), inline_buf);
    }
 
@@ -425,8 +560,15 @@ ks_AllocateDescriptorSets(VkDevice _device,
 
       KS_FROM_HANDLE(ks_descriptor_set_layout, dsl_i, pAllocateInfo->pSetLayouts[i]);
       set->desc_count = dsl_i ? dsl_i->total_descs : 0;
-      if (has_var_counts)
-         set->desc_count += var_info->pDescriptorCounts[i];
+      uint64_t set_bytes = dsl_i ? dsl_i->non_var_bytes : 0;
+      if (has_var_counts) {
+         uint32_t vc = var_info->pDescriptorCounts[i];
+         set->desc_count += vc;
+         if (dsl_i && dsl_i->var_stride > 0)
+            set_bytes += (uint64_t)dsl_i->var_stride * vc;
+      }
+      set->size_bytes = align64(set_bytes, KS_KK_MIN_CBUF_ALIGN);
+      added_bytes += set->size_bytes;
       if (dsl_i)
          memcpy(set->imm_sampler_mask, dsl_i->imm_sampler_mask,
                 sizeof(dsl_i->imm_sampler_mask));
@@ -457,17 +599,17 @@ ks_AllocateDescriptorSets(VkDevice _device,
 
    ((struct kvk_rec_hdr *)bb.data)->size = bb.size;
 
-   /* Fall back to synchronous allocation only when the pool could actually
-    * exhaust or fragment (exceeding set/descriptor capacity, or >=90% full
-    * after individual frees). */
+   /* Fall back to synchronous allocation only when KosmicKrisp's host pool
+    * heap could actually exhaust or fragment. Fresh/reset pools behave as a
+    * monotone bump allocator up to pool->capacity_bytes (<= host BO size);
+    * pools with individual frees keep 15% headroom against fragmentation. */
    const bool need_sync =
-      (pool->alloc_sets + count > pool->max_sets) ||
-      (pool->total_descs > 0 &&
-       (uint64_t)pool->used_descs + added_descs > (uint64_t)pool->total_descs) ||
-      (pool->ever_freed_sets > 0 &&
-       ((pool->alloc_sets + count > (pool->max_sets * 9u) / 10u) ||
-        (pool->total_descs > 0 &&
-         (uint64_t)pool->used_descs + added_descs > ((uint64_t)pool->total_descs * 9u) / 10u)));
+      any_mutable ||
+      (added_bytes > 0 &&
+       ((pool->used_bytes + added_bytes > pool->capacity_bytes) ||
+        (pool->ever_freed_sets > 0 &&
+         ((pool->used_bytes + added_bytes > (pool->capacity_bytes * 85u) / 100u) ||
+          (added_bytes > pool->capacity_bytes / 4u)))));
 
    if (need_sync) {
       struct kvk_reply_hdr rep = {0};
@@ -487,6 +629,7 @@ ks_AllocateDescriptorSets(VkDevice _device,
       }
       pool->alloc_sets += count;
       pool->used_descs += added_descs;
+      pool->used_bytes += added_bytes;
       return VK_SUCCESS;
    }
 
@@ -494,6 +637,7 @@ ks_AllocateDescriptorSets(VkDevice _device,
    ks_bb_fini(&bb, inline_buf);
    pool->alloc_sets += count;
    pool->used_descs += added_descs;
+   pool->used_bytes += added_bytes;
    return VK_SUCCESS;
 }
 
@@ -551,6 +695,9 @@ ks_FreeDescriptorSets(VkDevice _device,
          pool->alloc_sets--;
       pool->used_descs = (pool->used_descs > set->desc_count)
                             ? (pool->used_descs - set->desc_count)
+                            : 0;
+      pool->used_bytes = (pool->used_bytes > set->size_bytes)
+                            ? (pool->used_bytes - set->size_bytes)
                             : 0;
       pool->ever_freed_sets++;
    }
