@@ -1436,9 +1436,16 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
       }
       if (atomic_load(&c->refused))
          return false;
+      /* While kvk-decode is awake (vk_sleeping == 0), it polls ring_head
+       * directly without needing kosm-ring to spin or signal decode_cond. */
+      if (!atomic_load_explicit((_Atomic uint32_t *)&c->hdr->vk_sleeping,
+                                memory_order_acquire))
+         return false;
       uint64_t head = atomic_load_explicit(
          (_Atomic uint64_t *)&c->hdr->ring_head, memory_order_acquire);
-      if (head != c->vk_woken_head) {
+      uint64_t tail = atomic_load_explicit(
+         (_Atomic uint64_t *)&c->hdr->ring_tail, memory_order_acquire);
+      if (head != tail) {
          c->vk_woken_head = head;
          kh_vk_ctx_wake(c);
          return true;
@@ -1582,10 +1589,15 @@ heads_new(struct kosm_host *h)
          }
          if (atomic_load(&c->refused))
             continue;
+         if (!atomic_load_explicit((_Atomic uint32_t *)&c->hdr->vk_sleeping,
+                                   memory_order_acquire))
+            continue;
          uint64_t head = atomic_load_explicit(
             (_Atomic uint64_t *)&c->hdr->ring_head, memory_order_acquire);
+         uint64_t tail = atomic_load_explicit(
+            (_Atomic uint64_t *)&c->hdr->ring_tail, memory_order_acquire);
          c->head_seen = head;
-         if (head != c->vk_woken_head)
+         if (head != tail)
             any = true;
          continue;
       }
@@ -1600,10 +1612,7 @@ heads_new(struct kosm_host *h)
       uint64_t head = atomic_load_explicit(
          (_Atomic uint64_t *)&c->hdr->ring_head, memory_order_acquire);
       c->head_seen = head;
-      uint64_t seen = atomic_load_explicit(&c->is_vk_split, memory_order_acquire)
-                         ? c->vk_woken_head
-                         : c->tail;
-      if (head != seen)
+      if (head != c->tail)
          any = true;
    }
    uint64_t kh = atomic_load_explicit((_Atomic uint64_t *)&h->kb->kring_head,

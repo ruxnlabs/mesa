@@ -439,10 +439,11 @@ ks_ring_publish_locked(struct ks_ctx *ctx)
    ctx->unpublished = 0;
    KS_STORE_REL(&ctx->hdr->ring_head, ctx->head);
    KS_FULL_BARRIER();
-   if (KS_LOAD_ACQ(&ctx->page->helper_sleeping)) {
-      if (ctx->doorbell)
-         *ctx->doorbell = 1;
-   }
+   bool need_bell = ctx->vk_split_active
+                       ? (KS_LOAD_ACQ(&ctx->hdr->vk_sleeping) != 0)
+                       : (KS_LOAD_ACQ(&ctx->page->helper_sleeping) != 0);
+   if (need_bell && ctx->doorbell)
+      *ctx->doorbell = 1;
 }
 
 static void
@@ -501,7 +502,7 @@ ks_wait_internal(struct ks_ctx *ctx, uint32_t what, uint32_t index,
    if (spin_ns < 0) {
       const char *e = getenv("KOSM_WAIT_SPIN_US");
       const char *v = getenv("KOSM_VALUE_SPIN_US");
-      value_spin_ns = (v ? atoll(v) : 100) * 1000ll;
+      value_spin_ns = (v ? atoll(v) : 25) * 1000ll;
       spin_ns = (e ? atoll(e) : 0) * 1000ll;
    }
 
@@ -523,7 +524,7 @@ ks_wait_internal(struct ks_ctx *ctx, uint32_t what, uint32_t index,
             return 0;
          if (!ks_ctx_ok(ctx))
             return -EIO;
-         if ((i & 15u) == 15u && ks_now_ns() >= spin_end)
+         if ((i & 255u) == 255u && ks_now_ns() >= spin_end)
             break;
          ks_cpu_relax();
       }
@@ -609,7 +610,7 @@ ks_ring_write_raw(struct ks_ctx *ctx, const void *rec, uint32_t bytes, bool publ
          }
          memcpy(ctx->ring + at, rec, bytes);
          ctx->head += bytes;
-         if (++ctx->unpublished >= 16 || publish)
+         if (++ctx->unpublished >= 64 || publish)
             ks_ring_publish_locked(ctx);
          uint64_t end = ctx->head;
          mtx_unlock(&ctx->ring_lock);
@@ -723,6 +724,7 @@ ks_send_init(struct ks_ctx *ctx, void **reply_copy_out, uint32_t *reply_bytes_ou
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
    memcpy(copy, ctx->reply_cpu, (size_t)written);
+   ctx->vk_split_active = true;
    mtx_unlock(&ctx->sync_lock);
 
    *reply_copy_out = copy;

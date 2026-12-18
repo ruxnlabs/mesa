@@ -1513,8 +1513,9 @@ ks_GetQueryPoolResults(VkDevice _device,
          .pad = 0,
       };
 
+      uint8_t stack_reply[512];
       uint32_t reply_cap = (uint32_t)sizeof(struct kvk_reply_hdr) + (uint32_t)dataSize;
-      uint8_t *reply_buf = malloc(reply_cap);
+      uint8_t *reply_buf = (reply_cap <= sizeof(stack_reply)) ? stack_reply : malloc(reply_cap);
       if (!reply_buf)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
 
@@ -1527,7 +1528,8 @@ ks_GetQueryPoolResults(VkDevice _device,
                                     written - (uint32_t)sizeof(struct kvk_reply_hdr));
          memcpy(pData, reply_buf + sizeof(struct kvk_reply_hdr), copy_bytes);
       }
-      free(reply_buf);
+      if (reply_buf != stack_reply)
+         free(reply_buf);
       return res;
    }
 

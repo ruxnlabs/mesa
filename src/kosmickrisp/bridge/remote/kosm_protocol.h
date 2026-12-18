@@ -633,7 +633,9 @@ struct kosm_ctx_header {
    /* line 4: helper-written */
    uint64_t compl_head;       /* completion records written */
    uint64_t values_seq;       /* as kosm_kernel_ctx.values_seq (1.1) */
-   uint64_t pad4[14];
+   uint32_t vk_sleeping;      /* Split-ICD: 1 while kvk-decode is parked in cond_wait */
+   uint32_t pad4_hi;
+   uint64_t pad4[13];
 };
 KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, ring_head) == 128, "ctx");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, ring_tail) == 256, "ctx");

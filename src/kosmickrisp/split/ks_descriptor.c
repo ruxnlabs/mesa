@@ -344,6 +344,7 @@ ks_ResetDescriptorPool(VkDevice _device,
    ks_call_async(dev->ctx, &op, sizeof(op), false);
    ks_descriptor_pool_free_local_sets(dev, pool);
    pool->alloc_sets = 0;
+   pool->ever_freed_sets = 0;
    pool->used_descs = 0;
    return VK_SUCCESS;
 }
@@ -453,15 +454,17 @@ ks_AllocateDescriptorSets(VkDevice _device,
 
    ((struct kvk_rec_hdr *)bb.data)->size = bb.size;
 
-   /* Fall back to synchronous allocation whenever the pool could exhaust or
-    * fragment (freeable pools, variable-count sets, or approaching set/descriptor
-    * capacity) so engines reliably receive VK_ERROR_OUT_OF_POOL_MEMORY. */
+   /* Fall back to synchronous allocation only when the pool could actually
+    * exhaust or fragment (nearing set/descriptor capacity, or >50% full after
+    * individual frees). Fresh/reset pools with ample headroom stay async. */
    const bool need_sync =
-      has_var_counts ||
-      (pool->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT) != 0 ||
       (pool->alloc_sets + count > pool->max_sets) ||
       (pool->total_descs > 0 &&
-       (uint64_t)pool->used_descs + added_descs > (uint64_t)pool->total_descs * 3u / 4u);
+       (uint64_t)pool->used_descs + added_descs > (uint64_t)pool->total_descs * 3u / 4u) ||
+      (pool->ever_freed_sets > 0 &&
+       ((pool->alloc_sets + count > pool->max_sets / 2u) ||
+        (pool->total_descs > 0 &&
+         (uint64_t)pool->used_descs + added_descs > (uint64_t)pool->total_descs / 2u)));
 
    if (need_sync) {
       struct kvk_reply_hdr rep = {0};
@@ -543,6 +546,7 @@ ks_FreeDescriptorSets(VkDevice _device,
       vk_object_free(&dev->vk, NULL, set);
       if (pool->alloc_sets > 0)
          pool->alloc_sets--;
+      pool->ever_freed_sets++;
    }
    return VK_SUCCESS;
 }

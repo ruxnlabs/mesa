@@ -226,6 +226,40 @@ ks_WaitForFences(VkDevice _device,
    if (fenceCount == 0)
       return VK_SUCCESS;
 
+   /* Lock-free, clock_gettime-free fast path when fences are already signaled
+    * (common for non-blocking polls and already-retired frames). */
+   if (waitAll || fenceCount == 1) {
+      bool all_done = true;
+      for (uint32_t i = 0; i < fenceCount; i++) {
+         KS_FROM_HANDLE(ks_fence, f, pFences[i]);
+         if (f->has_temp_sync_fd) {
+            if (f->temp_sync_fd >= 0 && sync_wait(f->temp_sync_fd, 0) != 0) {
+               all_done = false;
+               break;
+            }
+         } else if (KS_LOAD_ACQ(&ctx->events[f->event_slot]) < f->target_val) {
+            all_done = false;
+            break;
+         }
+      }
+      if (all_done)
+         return VK_SUCCESS;
+      if (timeout == 0)
+         return ks_ctx_ok(ctx) ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
+   } else {
+      for (uint32_t i = 0; i < fenceCount; i++) {
+         KS_FROM_HANDLE(ks_fence, f, pFences[i]);
+         if (f->has_temp_sync_fd) {
+            if (f->temp_sync_fd < 0 || sync_wait(f->temp_sync_fd, 0) == 0)
+               return VK_SUCCESS;
+         } else if (KS_LOAD_ACQ(&ctx->events[f->event_slot]) >= f->target_val) {
+            return VK_SUCCESS;
+         }
+      }
+      if (timeout == 0)
+         return ks_ctx_ok(ctx) ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
+   }
+
    ks_ring_publish(ctx);
 
    uint64_t now0 = ks_now_ns();
@@ -545,14 +579,40 @@ ks_WaitSemaphores(VkDevice _device,
    if (count == 0)
       return VK_SUCCESS;
 
+   bool wait_any = (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT) != 0;
+
+   /* Lock-free, clock_gettime-free fast path when already signaled. */
+   if (!wait_any || count == 1) {
+      bool all_done = true;
+      for (uint32_t i = 0; i < count; i++) {
+         KS_FROM_HANDLE(ks_semaphore, sem, pWaitInfo->pSemaphores[i]);
+         if (sem->event_slot != KVK_SYNC_NONE &&
+             KS_LOAD_ACQ(&ctx->events[sem->event_slot]) < pWaitInfo->pValues[i]) {
+            all_done = false;
+            break;
+         }
+      }
+      if (all_done)
+         return VK_SUCCESS;
+      if (timeout == 0)
+         return ks_ctx_ok(ctx) ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
+   } else {
+      for (uint32_t i = 0; i < count; i++) {
+         KS_FROM_HANDLE(ks_semaphore, sem, pWaitInfo->pSemaphores[i]);
+         if (sem->event_slot == KVK_SYNC_NONE ||
+             KS_LOAD_ACQ(&ctx->events[sem->event_slot]) >= pWaitInfo->pValues[i])
+            return VK_SUCCESS;
+      }
+      if (timeout == 0)
+         return ks_ctx_ok(ctx) ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
+   }
+
    ks_ring_publish(ctx);
 
    uint64_t now0 = ks_now_ns();
    uint64_t end = (timeout == UINT64_MAX || timeout > UINT64_MAX - now0)
                      ? UINT64_MAX
                      : (now0 + timeout);
-
-   bool wait_any = (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT) != 0;
 
    if (!wait_any || count == 1) {
       for (uint32_t i = 0; i < count; i++) {

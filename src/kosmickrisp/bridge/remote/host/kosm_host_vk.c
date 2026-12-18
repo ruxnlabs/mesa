@@ -540,6 +540,8 @@ struct kh_vk_ctx {
    uint64_t guest_submits;
    uint64_t native_submits;
    uint64_t coalesced_submits;
+   uint64_t sync_calls;
+   uint64_t sync_op_counts[256];
    uint32_t async_err_logs;
    uint32_t bad_bind_logs;
 };
@@ -7616,8 +7618,17 @@ kvk_handle_call_or_blob(struct kh_vk_ctx *vk, const uint8_t *stream, uint32_t st
    uint8_t *reply_buf = NULL;
    uint32_t eff_cap = 0;
 
-   if (is_sync && vk->open_queue_count > 0)
-      kvk_flush_all_coalesced(vk);
+   if (is_sync) {
+      vk->sync_calls++;
+      if (stream_bytes >= sizeof(struct kvk_rec_hdr)) {
+         struct kvk_rec_hdr shdr;
+         memcpy(&shdr, stream, sizeof(shdr));
+         if (shdr.op < 256u)
+            vk->sync_op_counts[shdr.op]++;
+      }
+      if (vk->open_queue_count > 0)
+         kvk_flush_all_coalesced(vk);
+   }
 
    if (is_sync) {
       reply_reg = kvk_region_pin(c, vk->reply_region_id);
@@ -8536,7 +8547,31 @@ kvk_decode_main(void *arg)
             if (head == vk->tail)
                continue;
          } else {
+            /* Ensure ring_tail is visible to kosm-ring before we mark vk_sleeping. */
+            if (atomic_load_explicit((_Atomic uint64_t *)&c->hdr->ring_tail,
+                                     memory_order_relaxed) != vk->tail)
+               kvk_publish_tail(vk);
+
+            /* Brief intra-frame spin so consecutive guest publishes do not pay
+             * a doorbell VMEXIT + kosm-ring wakeup + cond_signal round-trip. */
+            uint64_t idle_spin_end = kh_now_ns() + 25000ull; /* 25 us */
+            while (kh_now_ns() < idle_spin_end) {
+               head = atomic_load_explicit((_Atomic uint64_t *)&c->hdr->ring_head,
+                                           memory_order_acquire);
+               if (head != vk->tail ||
+                   atomic_load_explicit(&vk->stop, memory_order_acquire) ||
+                   atomic_load_explicit(&c->refused, memory_order_acquire) ||
+                   atomic_load_explicit(&h->stop, memory_order_acquire))
+                  break;
+               __asm__ __volatile__("yield");
+            }
+            if (head != vk->tail)
+               continue;
+
             pthread_mutex_lock(&vk->decode_lock);
+            atomic_store_explicit((_Atomic uint32_t *)&c->hdr->vk_sleeping, 1u,
+                                  memory_order_relaxed);
+            atomic_thread_fence(memory_order_seq_cst);
             while (atomic_load_explicit(&vk->wake_seq, memory_order_acquire) == wseq &&
                    atomic_load_explicit((_Atomic uint64_t *)&c->hdr->ring_head,
                                         memory_order_acquire) == vk->tail &&
@@ -8544,6 +8579,8 @@ kvk_decode_main(void *arg)
                    !atomic_load_explicit(&c->refused, memory_order_acquire) &&
                    !atomic_load_explicit(&h->stop, memory_order_acquire))
                pthread_cond_wait(&vk->decode_cond, &vk->decode_lock);
+            atomic_store_explicit((_Atomic uint32_t *)&c->hdr->vk_sleeping, 0u,
+                                  memory_order_release);
             pthread_mutex_unlock(&vk->decode_lock);
             continue;
          }
@@ -8956,6 +8993,7 @@ kh_vk_ctx_wake(struct kh_ctx *c)
    if (!vk)
       return;
    pthread_mutex_lock(&vk->decode_lock);
+   atomic_store_explicit((_Atomic uint32_t *)&c->hdr->vk_sleeping, 0u, memory_order_release);
    atomic_fetch_add_explicit(&vk->wake_seq, 1, memory_order_release);
    pthread_cond_signal(&vk->decode_cond);
    pthread_cond_broadcast(&vk->handed_cond);
@@ -9015,6 +9053,24 @@ kh_vk_ctx_destroy(struct kh_ctx *c)
    if (vk->decode_started) {
       pthread_join(vk->decode_thread, NULL);
       vk->decode_started = false;
+   }
+   if (vk->guest_submits > 0 || vk->sync_calls > 0) {
+      uint32_t top_op = 0;
+      uint64_t top_cnt = 0;
+      for (uint32_t op = 0; op < 256u; op++) {
+         if (vk->sync_op_counts[op] > top_cnt) {
+            top_cnt = vk->sync_op_counts[op];
+            top_op = op;
+         }
+      }
+      kh_log(c->host, KOSM_HOST_LOG_INFO,
+             "ctx %u (pid %u): vk-split stats: submits=%llu/%llu coalesced=%llu sync_calls=%llu (top_op=%u:%llu)",
+             c->index, c->pid,
+             (unsigned long long)vk->guest_submits,
+             (unsigned long long)vk->native_submits,
+             (unsigned long long)vk->coalesced_submits,
+             (unsigned long long)vk->sync_calls,
+             top_op, (unsigned long long)top_cnt);
    }
 
    /* 1b. Wait for any in-flight E-core pipeline compile jobs for this context */

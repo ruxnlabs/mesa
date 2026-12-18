@@ -152,6 +152,7 @@ struct ks_ctx {
    mtx_t ring_lock;
    uint64_t head;
    uint32_t unpublished;
+   bool vk_split_active;
    bool lost;
    bool lost_logged;
 
@@ -336,6 +337,7 @@ struct ks_descriptor_pool {
    VkDescriptorPoolCreateFlags flags;
    uint32_t max_sets;
    uint32_t alloc_sets;
+   uint32_t ever_freed_sets;
    uint32_t total_descs;
    uint32_t used_descs;
    struct list_head sets;
