@@ -452,12 +452,14 @@ struct kvk_ref_handle {
 #define KVK_COMPILE_WORKERS 6u
 
 struct kvk_compile_job {
+   struct kvk_compile_job *prev;
    struct kvk_compile_job *next;
    struct kh_vk_ctx *vk;
    struct kvk_host_dev *hdev;
    struct kvk_host_obj *pipe_obj;
    uint32_t pipe_id;
    bool is_compute;
+   bool queued;
    _Atomic uint32_t detached;
    uint8_t *payload;
    uint32_t payload_size;
@@ -673,7 +675,9 @@ kvk_ref_handle_release(struct kvk_ref_handle *rh)
    free(rh);
 }
 
-static inline bool
+static void kvk_compile_job_run(struct kvk_compile_pool *pool, struct kvk_compile_job *j);
+
+static bool
 kvk_pipe_wait(struct kh_vk_ctx *vk, struct kvk_host_obj *o)
 {
    uint8_t st = atomic_load_explicit(&o->state, memory_order_acquire);
@@ -681,7 +685,41 @@ kvk_pipe_wait(struct kh_vk_ctx *vk, struct kvk_host_obj *o)
       return true;
    if (st == KVK_OBJ_STATE_FAILED)
       return false;
+
+   struct kvk_compile_pool *pool = vk->vhost ? vk->vhost->compile_pool : NULL;
+   struct kvk_compile_job *stolen = NULL;
+
+   /* Lock order is strictly vk->compile_lock -> pool->lock (never reversed).
+    * If the needed pipeline is still waiting in the FIFO behind background
+    * pre-warm (Fossilize) jobs, steal it and compile it immediately so live
+    * rendering never stalls behind thousands of queued background compiles. */
    pthread_mutex_lock(&vk->compile_lock);
+   st = atomic_load_explicit(&o->state, memory_order_acquire);
+   if (st == KVK_OBJ_STATE_PENDING && o->extra && pool) {
+      struct kvk_compile_job *j = o->extra;
+      pthread_mutex_lock(&pool->lock);
+      if (j->queued) {
+         if (j->prev)
+            j->prev->next = j->next;
+         else
+            pool->head = j->next;
+         if (j->next)
+            j->next->prev = j->prev;
+         else
+            pool->tail = j->prev;
+         j->prev = NULL;
+         j->next = NULL;
+         j->queued = false;
+         stolen = j;
+      }
+      pthread_mutex_unlock(&pool->lock);
+   }
+   if (stolen) {
+      pthread_mutex_unlock(&vk->compile_lock);
+      kvk_compile_job_run(pool, stolen);
+      st = atomic_load_explicit(&o->state, memory_order_acquire);
+      return st == KVK_OBJ_STATE_READY;
+   }
    while ((st = atomic_load_explicit(&o->state, memory_order_acquire)) == KVK_OBJ_STATE_PENDING)
       pthread_cond_wait(&vk->compile_cond, &vk->compile_lock);
    pthread_mutex_unlock(&vk->compile_lock);
@@ -2979,6 +3017,91 @@ kvk_build_compute_pipeline(struct kvk_host_dev *hdev,
  * E-core async pipeline compilation pool (4 workers, QOS_CLASS_UTILITY)
  * ------------------------------------------------------------------------ */
 
+static void
+kvk_compile_job_run(struct kvk_compile_pool *pool, struct kvk_compile_job *j)
+{
+   struct kh_vk_ctx *vk = j->vk;
+   struct kh_ctx *c = vk->ctx;
+   const bool cancelled =
+      atomic_load_explicit(&j->detached, memory_order_acquire) != 0 ||
+      atomic_load_explicit(&vk->stop, memory_order_acquire) ||
+      atomic_load_explicit(&c->refused, memory_order_acquire) ||
+      atomic_load_explicit(&c->host->stop, memory_order_acquire);
+
+   VkPipeline pipe = VK_NULL_HANDLE;
+   VkResult res = VK_ERROR_DEVICE_LOST;
+   void *apool = kh_x_pool_push();
+   if (!cancelled) {
+      if (j->is_compute) {
+         res = kvk_build_compute_pipeline(
+            j->hdev, j->payload, j->payload_size,
+            (VkPipelineLayout)(uintptr_t)j->layout->vk_handle,
+            j->pipe_cache ? (VkPipelineCache)(uintptr_t)j->pipe_cache->vk_handle : VK_NULL_HANDLE,
+            (VkShaderModule)(uintptr_t)j->modules[0]->vk_handle,
+            &pipe);
+         if (res == VK_SUCCESS)
+            atomic_fetch_add_explicit(&pool->compiled_comp, 1, memory_order_relaxed);
+      } else {
+         VkShaderModule mod_vks[16];
+         for (uint32_t i = 0; i < j->module_count; i++)
+            mod_vks[i] = (VkShaderModule)(uintptr_t)j->modules[i]->vk_handle;
+         res = kvk_build_graphics_pipeline(
+            j->hdev, j->payload, j->payload_size,
+            (VkPipelineLayout)(uintptr_t)j->layout->vk_handle,
+            j->render_pass ? (VkRenderPass)(uintptr_t)j->render_pass->vk_handle : VK_NULL_HANDLE,
+            j->pipe_cache ? (VkPipelineCache)(uintptr_t)j->pipe_cache->vk_handle : VK_NULL_HANDLE,
+            mod_vks, j->module_count, &pipe);
+         if (res == VK_SUCCESS)
+            atomic_fetch_add_explicit(&pool->compiled_gfx, 1, memory_order_relaxed);
+      }
+      if (res != VK_SUCCESS) {
+         kh_log(c->host, KOSM_HOST_LOG_WARN,
+                "ctx %u: async %s pipeline(id=%u) failed (%d)",
+                c->index, j->is_compute ? "compute" : "graphics", j->pipe_id, res);
+      }
+   }
+
+   /* Release retained shader modules, layout, render pass, and pipeline cache BEFORE
+    * broadcasting completion so any delayed vkDestroy* runs while VkDevice
+    * is guaranteed alive. */
+   for (uint32_t i = 0; i < j->module_count; i++)
+      kvk_ref_handle_release(j->modules[i]);
+   kvk_ref_handle_release(j->pipe_cache);
+   kvk_ref_handle_release(j->render_pass);
+   kvk_ref_handle_release(j->layout);
+   kh_x_pool_drain(&apool);
+
+   /* Publish pipeline handle and transition state under compile_lock.
+    * Keep pending_compiles > 0 until after destroying a detached pipeline
+    * so device teardown cannot free hdev concurrently. */
+   bool destroy_now = false;
+   pthread_mutex_lock(&vk->compile_lock);
+   if (atomic_load_explicit(&j->detached, memory_order_acquire) != 0) {
+      destroy_now = (pipe != VK_NULL_HANDLE);
+   } else if (res == VK_SUCCESS && pipe) {
+      j->pipe_obj->vk_handle = (uint64_t)(uintptr_t)pipe;
+      j->pipe_obj->extra = NULL;
+      atomic_store_explicit(&j->pipe_obj->state, KVK_OBJ_STATE_READY, memory_order_release);
+   } else {
+      j->pipe_obj->vk_handle = 0;
+      j->pipe_obj->extra = NULL;
+      atomic_store_explicit(&j->pipe_obj->state, KVK_OBJ_STATE_FAILED, memory_order_release);
+   }
+   pthread_mutex_unlock(&vk->compile_lock);
+
+   if (destroy_now && j->hdev && j->hdev->dev && j->hdev->fn.DestroyPipeline)
+      j->hdev->fn.DestroyPipeline(j->hdev->dev, pipe, NULL);
+
+   pthread_mutex_lock(&vk->compile_lock);
+   vk->pending_compiles--;
+   pthread_cond_broadcast(&vk->compile_cond);
+   pthread_mutex_unlock(&vk->compile_lock);
+
+   free(j->payload);
+   free(j);
+   atomic_fetch_sub_explicit(&c->pending_compiles, 1, memory_order_acq_rel);
+}
+
 static void *
 kvk_compile_worker_main(void *arg)
 {
@@ -2996,90 +3119,16 @@ kvk_compile_worker_main(void *arg)
          break;
       }
       pool->head = j->next;
-      if (!pool->head)
+      if (pool->head)
+         pool->head->prev = NULL;
+      else
          pool->tail = NULL;
+      j->prev = NULL;
+      j->next = NULL;
+      j->queued = false;
       pthread_mutex_unlock(&pool->lock);
 
-      struct kh_vk_ctx *vk = j->vk;
-      struct kh_ctx *c = vk->ctx;
-      const bool cancelled =
-         atomic_load_explicit(&j->detached, memory_order_acquire) != 0 ||
-         atomic_load_explicit(&vk->stop, memory_order_acquire) ||
-         atomic_load_explicit(&c->refused, memory_order_acquire) ||
-         atomic_load_explicit(&c->host->stop, memory_order_acquire);
-
-      VkPipeline pipe = VK_NULL_HANDLE;
-      VkResult res = VK_ERROR_DEVICE_LOST;
-      void *apool = kh_x_pool_push();
-      if (!cancelled) {
-         if (j->is_compute) {
-            res = kvk_build_compute_pipeline(
-               j->hdev, j->payload, j->payload_size,
-               (VkPipelineLayout)(uintptr_t)j->layout->vk_handle,
-               j->pipe_cache ? (VkPipelineCache)(uintptr_t)j->pipe_cache->vk_handle : VK_NULL_HANDLE,
-               (VkShaderModule)(uintptr_t)j->modules[0]->vk_handle,
-               &pipe);
-            if (res == VK_SUCCESS)
-               atomic_fetch_add_explicit(&pool->compiled_comp, 1, memory_order_relaxed);
-         } else {
-            VkShaderModule mod_vks[16];
-            for (uint32_t i = 0; i < j->module_count; i++)
-               mod_vks[i] = (VkShaderModule)(uintptr_t)j->modules[i]->vk_handle;
-            res = kvk_build_graphics_pipeline(
-               j->hdev, j->payload, j->payload_size,
-               (VkPipelineLayout)(uintptr_t)j->layout->vk_handle,
-               j->render_pass ? (VkRenderPass)(uintptr_t)j->render_pass->vk_handle : VK_NULL_HANDLE,
-               j->pipe_cache ? (VkPipelineCache)(uintptr_t)j->pipe_cache->vk_handle : VK_NULL_HANDLE,
-               mod_vks, j->module_count, &pipe);
-            if (res == VK_SUCCESS)
-               atomic_fetch_add_explicit(&pool->compiled_gfx, 1, memory_order_relaxed);
-         }
-         if (res != VK_SUCCESS) {
-            kh_log(c->host, KOSM_HOST_LOG_WARN,
-                   "ctx %u: async %s pipeline(id=%u) failed (%d)",
-                   c->index, j->is_compute ? "compute" : "graphics", j->pipe_id, res);
-         }
-      }
-
-      /* Release retained shader modules, layout, render pass, and pipeline cache BEFORE
-       * broadcasting completion so any delayed vkDestroy* runs while VkDevice
-       * is guaranteed alive. */
-      for (uint32_t i = 0; i < j->module_count; i++)
-         kvk_ref_handle_release(j->modules[i]);
-      kvk_ref_handle_release(j->pipe_cache);
-      kvk_ref_handle_release(j->render_pass);
-      kvk_ref_handle_release(j->layout);
-      kh_x_pool_drain(&apool);
-
-      /* Publish pipeline handle and transition state under compile_lock.
-       * Keep pending_compiles > 0 until after destroying a detached pipeline
-       * so device teardown cannot free hdev concurrently. */
-      bool destroy_now = false;
-      pthread_mutex_lock(&vk->compile_lock);
-      if (atomic_load_explicit(&j->detached, memory_order_acquire) != 0) {
-         destroy_now = (pipe != VK_NULL_HANDLE);
-      } else if (res == VK_SUCCESS && pipe) {
-         j->pipe_obj->vk_handle = (uint64_t)(uintptr_t)pipe;
-         j->pipe_obj->extra = NULL;
-         atomic_store_explicit(&j->pipe_obj->state, KVK_OBJ_STATE_READY, memory_order_release);
-      } else {
-         j->pipe_obj->vk_handle = 0;
-         j->pipe_obj->extra = NULL;
-         atomic_store_explicit(&j->pipe_obj->state, KVK_OBJ_STATE_FAILED, memory_order_release);
-      }
-      pthread_mutex_unlock(&vk->compile_lock);
-
-      if (destroy_now && j->hdev && j->hdev->dev && j->hdev->fn.DestroyPipeline)
-         j->hdev->fn.DestroyPipeline(j->hdev->dev, pipe, NULL);
-
-      pthread_mutex_lock(&vk->compile_lock);
-      vk->pending_compiles--;
-      pthread_cond_broadcast(&vk->compile_cond);
-      pthread_mutex_unlock(&vk->compile_lock);
-
-      free(j->payload);
-      free(j);
-      atomic_fetch_sub_explicit(&c->pending_compiles, 1, memory_order_acq_rel);
+      kvk_compile_job_run(pool, j);
    }
    return NULL;
 }
@@ -3151,7 +3200,9 @@ kvk_compile_pool_enqueue(struct kvk_compile_pool *pool, struct kvk_compile_job *
    pthread_mutex_unlock(&vk->compile_lock);
 
    pthread_mutex_lock(&pool->lock);
+   j->prev = pool->tail;
    j->next = NULL;
+   j->queued = true;
    if (pool->tail)
       pool->tail->next = j;
    else
