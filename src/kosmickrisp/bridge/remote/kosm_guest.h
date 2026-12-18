@@ -92,6 +92,7 @@ enum kosm_type {
    KOSM_T_COMMIT_OPTIONS,
    KOSM_T_SYNC,
    KOSM_T_COUNTER_HEAP,
+   KOSM_T_ACCELERATION_STRUCTURE,
 };
 
 /* Every handle the bridge hands out starts with this. */
@@ -126,12 +127,11 @@ extern bool kosm_debug;
 struct kosm_device;
 struct kosm_cmdbuf;
 
-/* What the helper makes and names by id. last_rec is the recording
- * (command buffer stream) that last named the id: its DESTROY waits until
- * that recording has completed, or was dropped without a commit. */
+/* What the helper makes and names by id. Objects referenced by a command
+ * buffer stream are retained in struct kosm_rec.retained until the recording
+ * is dropped and every commit of it has completed. */
 struct kosm_hobj {
    uint32_t id;
-   uint64_t last_rec;
 };
 
 /* A region of guest memory the kernel made and the helper sees. */
@@ -381,7 +381,6 @@ struct kosm_rec {
    uint64_t no;
    uint32_t in_flight;
    bool closed;
-   struct util_dynarray deferred; /* uint32_t ids released meanwhile */
    struct util_dynarray retained; /* void * guest objects kept until rec done */
 };
 
@@ -396,7 +395,8 @@ struct kosm_cmdbuf {
    struct kosm_device *dev;
    struct kosm_rec *rec;     /* the open recording, or NULL */
    uint64_t rec_no;
-   void *last_retained;
+   void *retained_cache[4];
+   uint8_t retained_cache_next;
    bool ended, committed, failed;
    struct util_dynarray tables; /* struct kosm_table *, retained */
    /* the stream */
@@ -410,8 +410,7 @@ struct kosm_cmdbuf {
    /* encoder state, dropped while the same */
    struct kosm_encoder *encoder;
    uint32_t compute_used_stages;
-   bool encoder_has_ts;
-   struct kosm_counter_heap *last_ts_heap;         /* encoder wrote a hardware GPU timestamp */
+   bool encoder_has_ts;         /* encoder wrote a hardware GPU timestamp */
    uint32_t table;              /* stream's current table id */
    uint32_t render_tables[5];   /* bound table id per render stage (bits 0..4) */
    uint32_t compute_table;      /* bound compute table id */
@@ -503,7 +502,6 @@ struct kosm_device {
 
    /* recordings and their objects: under life_lock */
    pthread_mutex_t life_lock;
-   struct hash_table_u64 *recs; /* rec no -> struct kosm_rec * */
    uint64_t next_rec;
 
    /* memory: under mem_lock */
@@ -585,6 +583,7 @@ bool kosm_device_ok(struct kosm_device *dev);
 int kosm_wait(struct kosm_device *dev, uint32_t what, uint32_t index,
              uint64_t value, int64_t timeout_ns);
 void kosm_hobj_release(struct kosm_device *dev, struct kosm_hobj *h);
+struct kosm_named *kosm_as_new(struct kosm_device *dev, uint32_t id);
 void kosm_rec_done(struct kosm_device *dev, struct kosm_rec *rec);
 void kosm_rec_complete(struct kosm_device *dev, struct kosm_rec *rec);
 void kosm_device_poll(struct kosm_device *dev);
@@ -600,7 +599,7 @@ void kosm_blob_written(struct kosm_device *dev, struct kosm_region *region,
                        uint64_t ring_end);
 
 /* kosm_command.c */
-void kosm_build_geometry(mtl_command_buffer *cmd, struct kosm_hobj *as,
+void kosm_build_geometry(mtl_command_buffer *cmd, struct kosm_named *as,
                          uint32_t shape, uint32_t count, bool opaque,
                          uint64_t input, uint64_t scratch);
 bool kosm_chunk_get(struct kosm_device *dev, struct kosm_chunk *chunk);

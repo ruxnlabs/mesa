@@ -12,7 +12,7 @@
 
 struct kk_as {
    struct vk_acceleration_structure vk;
-   struct kosm_hobj host;
+   struct kosm_named *host;
    uint64_t resource, token;
 };
 
@@ -67,11 +67,14 @@ kk_CreateAccelerationStructureKHR(VkDevice device,
    as->vk.size = info->size;
    struct kosm_device *bridge = dev->mtl_handle;
    uint32_t slot = kosm_new_id(bridge, true);
-   as->host.id = slot ? kosm_new_id(bridge, true) : 0;
-   if (as->host.id) {
+   uint32_t as_id = slot ? kosm_new_id(bridge, true) : 0;
+   as->host = as_id ? kosm_as_new(bridge, as_id) : NULL;
+   if (!as->host && as_id)
+      release_value_slot(bridge, as_id);
+   if (as->host) {
       struct kosm_create_as_storage r = {
          .hdr = KOSM_HDR(KOSM_OP_CREATE_AS, KOSM_WORDS(r), 0),
-         .id = as->host.id,
+         .id = as->host->h.id,
          .serial = kosm_next_serial(bridge),
          .bytes = info->size,
          .token_slot = slot,
@@ -83,7 +86,7 @@ kk_CreateAccelerationStructureKHR(VkDevice device,
    if (slot)
       release_value_slot(bridge, slot);
    if (!as->resource || !as->token) {
-      kosm_hobj_release(bridge, &as->host);
+      mtl_release(as->host);
       vk_object_free(&dev->vk, allocator, as);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
@@ -106,7 +109,7 @@ kk_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR h
    if (!handle)
       return;
    struct kk_as *as = get_as(handle);
-   kosm_hobj_release(dev->mtl_handle, &as->host);
+   mtl_release(as->host);
    vk_object_free(&dev->vk, allocator, as);
 }
 
@@ -236,7 +239,7 @@ kk_CmdBuildAccelerationStructuresKHR(
                            n, header, as->token);
       }
       cs_end(cmd);
-      kosm_build_geometry(cmd->metal.cmd_buf, &as->host, shape, n,
+      kosm_build_geometry(cmd->metal.cmd_buf, as->host, shape, n,
                           (g->flags & VK_GEOMETRY_OPAQUE_BIT_KHR) != 0, scratch,
                           scratch + input_bytes(n, shape));
    }

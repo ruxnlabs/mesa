@@ -18,6 +18,31 @@ protocol's working name.
 
 ## Version history
 
+### Control-plane IRQ coalescing (`KOSM_FEATURE_IRQ_ARMED`)
+
+The optional `KOSM_FEATURE_IRQ_ARMED` (bit 22) enables self-negotiating
+coalescing of MSI vector 2 interrupts through `kosm_kernel_block.irq_state`
+(line 0, offset 16, carved from `pad0`, preserving all existing offsets and
+`sizeof(struct kosm_kernel_block)`).
+
+`irq_state` uses three states:
+
+- `KOSM_IRQ_LEGACY` (`0`): default on zero-initialized kernel blocks and older
+  guests; the helper always raises vector 2 unconditionally.
+- `KOSM_IRQ_ARMED` (`1`): the guest is ready to receive vector 2; the helper
+  atomically compares-and-exchanges `1 -> 2` and raises vector 2 once.
+- `KOSM_IRQ_FIRED` (`2`): vector 2 is already in flight or being serviced; the
+  helper suppresses further vector 2 raises until the guest re-arms.
+
+A guest that observes `KOSM_FEATURE_IRQ_ARMED` sets `irq_state = KOSM_IRQ_ARMED`
+with release semantics and a full memory barrier after setup (and after restart
+after clearing `gone`) and at the start of its vector 2 interrupt handler,
+before reading `shown_seq`, `modes_seq`, surface `free_done`, reap counters,
+`ctx_wait[]`, `completed[]`, `events_seq`, `values_seq`, `consumed`,
+`compl_head`, or `state`. The helper issues a sequentially consistent fence
+after publishing state and before loading or CASing `irq_state`, guaranteeing
+zero lost wakeups by Dekker's protocol.
+
 ### Direct cross-context GPU-wait (`KOSM_FEATURE_QUEUE_WAIT_CTX`)
 
 The optional `KOSM_FEATURE_QUEUE_WAIT_CTX` (bit 21) adds context-ring record

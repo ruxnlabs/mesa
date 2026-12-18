@@ -197,6 +197,44 @@ dump_ring_record(struct kh_ctx *c, const uint32_t *rec, uint32_t words)
    kh_dump(KOSM_DUMP_R, c->index, 0, 0, rec, words * 4);
 }
 
+/* Raise MSI vector 2 after the caller has already issued a seq_cst Dekker fence. */
+static void
+kh_raise_irq_fenced(struct kosm_host *h)
+{
+   _Atomic uint32_t *state = (_Atomic uint32_t *)&h->kb->irq_state;
+   uint32_t cur = atomic_load_explicit(state, memory_order_acquire);
+   if (cur == KOSM_IRQ_FIRED) {
+      atomic_fetch_add_explicit(&h->st.irqs_coalesced, 1, memory_order_relaxed);
+      return;
+   }
+   if (cur == KOSM_IRQ_ARMED) {
+      uint32_t expected = KOSM_IRQ_ARMED;
+      if (!atomic_compare_exchange_strong_explicit(
+             state, &expected, KOSM_IRQ_FIRED,
+             memory_order_acq_rel, memory_order_acquire)) {
+         if (expected == KOSM_IRQ_FIRED) {
+            atomic_fetch_add_explicit(&h->st.irqs_coalesced, 1,
+                                      memory_order_relaxed);
+            return;
+         }
+      }
+   }
+   atomic_fetch_add_explicit(&h->st.irqs, 1, memory_order_relaxed);
+   if (h->cfg.raise_irq)
+      h->cfg.raise_irq(h->cfg.user);
+}
+
+/* Raise MSI vector 2, coalescing when the guest opts into KOSM_FEATURE_IRQ_ARMED. */
+void
+kh_raise_irq(struct kosm_host *h)
+{
+   /* Dekker fence: order preceding release stores (completed[], events_seq,
+    * values_seq, consumed, shown_seq, modes_seq, free_done, closed, state)
+    * before inspecting or consuming the guest's armed state. */
+   atomic_thread_fence(memory_order_seq_cst);
+   kh_raise_irq_fenced(h);
+}
+
 /* Raise vector 2 if the kernel says someone waits for one of bits. */
 void
 kh_maybe_irq(struct kh_ctx *c, uint32_t bits)
@@ -205,11 +243,8 @@ kh_maybe_irq(struct kh_ctx *c, uint32_t bits)
    atomic_thread_fence(memory_order_seq_cst);
    uint32_t w = atomic_load_explicit(
       (_Atomic uint32_t *)&h->kb->ctx_wait[c->index], memory_order_acquire);
-   if (w & bits) {
-      atomic_fetch_add(&h->st.irqs, 1);
-      if (h->cfg.raise_irq)
-         h->cfg.raise_irq(h->cfg.user);
-   }
+   if (w & bits)
+      kh_raise_irq_fenced(h);
 }
 
 void
@@ -790,9 +825,7 @@ kosm_host_shown(struct kosm_host *h, uint64_t seq, int shown)
                                                  memory_order_release,
                                                  memory_order_relaxed))
       ;
-   atomic_fetch_add(&h->st.irqs, 1);
-   if (h->cfg.raise_irq)
-      h->cfg.raise_irq(h->cfg.user);
+   kh_raise_irq(h);
 }
 
 static bool ctx_decode(struct kosm_host *h, struct kh_ctx *c);
@@ -971,9 +1004,7 @@ kosm_host_modes(struct kosm_host *h, const uint64_t *modes, uint32_t count)
    atomic_store_explicit((_Atomic uint32_t *)&h->kb->modes_count, count,
                          memory_order_relaxed);
    atomic_store_explicit(seq, at + 1, memory_order_release);
-   atomic_fetch_add(&h->st.irqs, 1);
-   if (h->cfg.raise_irq)
-      h->cfg.raise_irq(h->cfg.user);
+   kh_raise_irq(h);
 }
 
 /* K_DISPLAY, K_CURSOR, K_UNSHOW (1.8): the record's own words are checked
@@ -1527,6 +1558,7 @@ kosm_host_start(const struct kosm_host_config *config)
    struct kosm_device_page *dp = h->dp;
    memset(dp, 0, sizeof(*dp));
    kh_x_fill_caps(h->device, &dp->caps);
+   dp->caps.features |= KOSM_FEATURE_IRQ_ARMED;
    if (kosm_host_logic_supported())
       dp->caps.features |= KOSM_FEATURE_LOGIC_OP;
    const bool has_show = h->cfg.show || h->cfg.show_wait;
@@ -1629,6 +1661,10 @@ kosm_host_stop(struct kosm_host *h)
       close(h->kick_pipe[0]);
       close(h->kick_pipe[1]);
    }
+   kh_log(h, KOSM_HOST_LOG_INFO, "stopped: irqs=%llu coalesced=%llu",
+          (unsigned long long)atomic_load_explicit(&h->st.irqs, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.irqs_coalesced,
+                                                   memory_order_relaxed));
    pthread_mutex_destroy(&h->gpu_history.lock);
    pthread_mutex_destroy(&h->clock_lock);
    pthread_mutex_destroy(&h->ctx_lock);

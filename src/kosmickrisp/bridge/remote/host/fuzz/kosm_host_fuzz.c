@@ -4,6 +4,7 @@
  *
  * usage: kosm_host_fuzz run [--gpu] FILE.kdmp...      play dumps, one after another
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
+ *        kosm_host_fuzz irq-armed                     control-plane IRQ coalescing and Dekker race
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz pipe-async                    async library/function/pipeline pool stress
@@ -55,6 +56,7 @@
 #include <mach-o/dyld.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2194,6 +2196,171 @@ test_pipe_async(void)
    return 0;
 }
 
+static struct {
+   pthread_mutex_t lock;
+   pthread_cond_t cond;
+   bool pending;
+   _Atomic uint64_t next_seq;
+   uint64_t target;
+   bool missed;
+   uint64_t isr_runs;
+} irq_stress;
+
+static void
+irq_stress_hook(void)
+{
+   pthread_mutex_lock(&irq_stress.lock);
+   irq_stress.pending = true;
+   pthread_cond_signal(&irq_stress.cond);
+   pthread_mutex_unlock(&irq_stress.lock);
+}
+
+static void *
+irq_stress_producer(void *arg)
+{
+   uint32_t count = *(uint32_t *)arg;
+   for (uint32_t i = 0; i < count; i++) {
+      uint64_t seq = atomic_fetch_add_explicit(&irq_stress.next_seq, 1,
+                                               memory_order_relaxed) + 1;
+      kosm_host_shown(H, seq, 1);
+      if ((i & 63u) == 0)
+         sched_yield();
+   }
+   return NULL;
+}
+
+static void *
+irq_stress_guest(void *arg)
+{
+   (void)arg;
+   uint64_t seen = 0;
+   while (seen < irq_stress.target) {
+      pthread_mutex_lock(&irq_stress.lock);
+      while (!irq_stress.pending) {
+         struct timespec ts;
+         clock_gettime(CLOCK_REALTIME, &ts);
+         ts.tv_sec += 2;
+         if (pthread_cond_timedwait(&irq_stress.cond, &irq_stress.lock, &ts) ==
+             ETIMEDOUT) {
+            irq_stress.missed = true;
+            pthread_mutex_unlock(&irq_stress.lock);
+            return NULL;
+         }
+      }
+      irq_stress.pending = false;
+      pthread_mutex_unlock(&irq_stress.lock);
+
+      /* Mirror pvg_kosm_irq(): arm + full barrier BEFORE reading host state. */
+      atomic_store_explicit((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_ARMED,
+                            memory_order_relaxed);
+      atomic_thread_fence(memory_order_seq_cst);
+      seen = atomic_load_explicit((_Atomic uint64_t *)&kb->shown_seq,
+                                  memory_order_acquire);
+      irq_stress.isr_runs++;
+   }
+   return NULL;
+}
+
+static int
+test_irq_armed(void)
+{
+   start_helper(true);
+   if (!(H->dp->caps.features & KOSM_FEATURE_IRQ_ARMED))
+      fail("KOSM_FEATURE_IRQ_ARMED not advertised");
+
+   /* 1. Legacy mode (irq_state == 0): every event fires raise_irq unconditionally. */
+   atomic_store_explicit((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_LEGACY,
+                         memory_order_seq_cst);
+   uint64_t cb0 = atomic_load(&irq_cb_count);
+   uint64_t st0 = atomic_load(&H->st.irqs);
+   uint64_t coal0 = atomic_load(&H->st.irqs_coalesced);
+   uint64_t seq = atomic_load_explicit((_Atomic uint64_t *)&kb->shown_seq,
+                                       memory_order_acquire);
+   for (int i = 0; i < 10; i++)
+      kosm_host_shown(H, ++seq, 1);
+   if (atomic_load(&irq_cb_count) - cb0 != 10 ||
+       atomic_load(&H->st.irqs) - st0 != 10 ||
+       atomic_load(&H->st.irqs_coalesced) != coal0 ||
+       atomic_load_explicit((_Atomic uint32_t *)&kb->irq_state,
+                            memory_order_acquire) != KOSM_IRQ_LEGACY)
+      fail("legacy irq_state=0 did not fire unconditionally");
+
+   /* 2. Armed mode (1 -> 2): fires once, coalesces subsequent events until re-armed. */
+   atomic_store_explicit((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_ARMED,
+                         memory_order_relaxed);
+   atomic_thread_fence(memory_order_seq_cst);
+   cb0 = atomic_load(&irq_cb_count);
+   st0 = atomic_load(&H->st.irqs);
+   coal0 = atomic_load(&H->st.irqs_coalesced);
+   atomic_store_explicit((_Atomic uint32_t *)&kb->ctx_wait[SENT],
+                         KOSM_WAIT_QUEUE, memory_order_release);
+   for (int i = 0; i < 15; i++)
+      kosm_host_shown(H, ++seq, 1);
+   for (int i = 0; i < 5; i++)
+      kh_maybe_irq(H->ctx[SENT], KOSM_WAIT_QUEUE);
+   atomic_store_explicit((_Atomic uint32_t *)&kb->ctx_wait[SENT], 0,
+                         memory_order_release);
+   if (atomic_load(&irq_cb_count) - cb0 != 1 ||
+       atomic_load(&H->st.irqs) - st0 != 1 ||
+       atomic_load(&H->st.irqs_coalesced) - coal0 != 19 ||
+       atomic_load_explicit((_Atomic uint32_t *)&kb->irq_state,
+                            memory_order_acquire) != KOSM_IRQ_FIRED)
+      fail("armed irq_state 1->2 coalescing mismatch");
+
+   /* Re-arming allows the next IRQ to fire once again. */
+   atomic_store_explicit((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_ARMED,
+                         memory_order_relaxed);
+   atomic_thread_fence(memory_order_seq_cst);
+   kosm_host_shown(H, ++seq, 1);
+   if (atomic_load(&irq_cb_count) - cb0 != 2 ||
+       atomic_load_explicit((_Atomic uint32_t *)&kb->irq_state,
+                            memory_order_acquire) != KOSM_IRQ_FIRED)
+      fail("re-armed irq_state did not fire");
+
+   /* 3. Dekker race stress test: 2 concurrent host producers vs guest ISR loop. */
+   memset(&irq_stress, 0, sizeof(irq_stress));
+   pthread_mutex_init(&irq_stress.lock, NULL);
+   pthread_cond_init(&irq_stress.cond, NULL);
+   uint32_t per_producer = 10000;
+   atomic_store(&irq_stress.next_seq, seq);
+   irq_stress.target = seq + 2ull * per_producer;
+   irq_hook = irq_stress_hook;
+   atomic_store_explicit((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_ARMED,
+                         memory_order_relaxed);
+   atomic_thread_fence(memory_order_seq_cst);
+   coal0 = atomic_load(&H->st.irqs_coalesced);
+   st0 = atomic_load(&H->st.irqs);
+
+   pthread_t guest = 0, p1 = 0, p2 = 0;
+   if (pthread_create(&guest, NULL, irq_stress_guest, NULL) ||
+       pthread_create(&p1, NULL, irq_stress_producer, &per_producer) ||
+       pthread_create(&p2, NULL, irq_stress_producer, &per_producer))
+      fail("pthread_create failed in irq-armed stress test");
+   pthread_join(p1, NULL);
+   pthread_join(p2, NULL);
+   pthread_join(guest, NULL);
+   irq_hook = NULL;
+   pthread_cond_destroy(&irq_stress.cond);
+   pthread_mutex_destroy(&irq_stress.lock);
+
+   uint64_t fired = atomic_load(&H->st.irqs) - st0;
+   uint64_t coalesced = atomic_load(&H->st.irqs_coalesced) - coal0;
+   if (irq_stress.missed)
+      fail("Dekker race stress test missed a wakeup");
+   if (fired + coalesced != 2ull * per_producer || coalesced == 0)
+      fail("Dekker race stress test counts inconsistent");
+   /* Restore legacy before sentinel/stop so normal teardown runs cleanly. */
+   atomic_store_explicit((_Atomic uint32_t *)&kb->irq_state, KOSM_IRQ_LEGACY,
+                         memory_order_seq_cst);
+   if (!sentinel_ok())
+      fail("sentinel failed after irq-armed test");
+   kosm_host_stop(H);
+   printf("PASS irq-armed: events=%u fired=%llu coalesced=%llu isr_runs=%llu\n",
+          2u * per_producer, (unsigned long long)fired,
+          (unsigned long long)coalesced, (unsigned long long)irq_stress.isr_runs);
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2211,6 +2378,8 @@ main(int argc, char **argv)
       return test_map(argv[2]);
    if (!strcmp(argv[1], "gpu-busy"))
       return test_gpu_busy();
+   if (!strcmp(argv[1], "irq-armed"))
+      return test_irq_armed();
    if (!strcmp(argv[1], "ray-query"))
       return test_ray_query();
    if (!strcmp(argv[1], "queue-wait-ctx"))

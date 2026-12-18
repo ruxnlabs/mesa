@@ -387,7 +387,8 @@ struct kosm_host {
    uint64_t mem_last;                    /* allocated_bytes last written */
    struct {
       _Atomic uint64_t passes, sleeps, doorbells, records, kernel_records,
-         stream_records, commits, completed, irqs, refused, refusals;
+         stream_records, commits, completed, irqs, irqs_coalesced, refused,
+         refusals;
    } st;
    uint64_t show_seq;                    /* ring thread: the last K_SHOW's seq */
    /* surfaces of the helper's own keeping (kosm_host_own.c); own is NULL
@@ -423,6 +424,7 @@ void kh_refuse_rec(struct kh_ctx *c, uint32_t err, uint64_t pos,
 void kh_commit_skipped(struct kh_queue *q, const struct kh_work *w);
 void kh_values_bumped(struct kh_ctx *c);
 uint64_t kh_now_ns(void);
+void kh_raise_irq(struct kosm_host *h);
 void kh_maybe_irq(struct kh_ctx *c, uint32_t bits);
 bool kh_queue_start(struct kh_ctx *c, uint32_t index);
 void *kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,

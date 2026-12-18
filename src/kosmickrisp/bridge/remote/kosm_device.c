@@ -407,33 +407,38 @@ kosm_hobj_release(struct kosm_device *dev, struct kosm_hobj *h)
 {
    if (!h->id)
       return;
-   if (h->last_rec) {
-      pthread_mutex_lock(&dev->life_lock);
-      struct kosm_rec *rec = _mesa_hash_table_u64_search(dev->recs, h->last_rec);
-      if (rec) {
-         util_dynarray_append(&rec->deferred, h->id);
-         pthread_mutex_unlock(&dev->life_lock);
-         return;
-      }
-      pthread_mutex_unlock(&dev->life_lock);
-   }
    due_destroy(dev, &h->id, 1);
 }
 
+static void
+as_destroy(struct kosm_object *object)
+{
+   struct kosm_named *n = (struct kosm_named *)object;
+   kosm_hobj_release(n->dev, &n->h);
+}
+
+struct kosm_named *
+kosm_as_new(struct kosm_device *dev, uint32_t id)
+{
+   struct kosm_named *n =
+      kosm_object_new(sizeof(*n), KOSM_T_ACCELERATION_STRUCTURE, as_destroy);
+   if (!n)
+      return NULL;
+   n->dev = dev;
+   n->h.id = id;
+   return n;
+}
+
 /* A recording completed, or was dropped without a commit: what it held
- * back may go. */
+ * back may go. Called with no locks held so object destroy callbacks cannot
+ * invert lock order. */
 void
 kosm_rec_done(struct kosm_device *dev, struct kosm_rec *rec)
 {
-   pthread_mutex_lock(&dev->life_lock);
-   _mesa_hash_table_u64_remove(dev->recs, rec->no);
-   pthread_mutex_unlock(&dev->life_lock);
+   (void)dev;
    util_dynarray_foreach(&rec->retained, void *, obj)
       mtl_release(*obj);
    util_dynarray_fini(&rec->retained);
-   due_destroy(dev, util_dynarray_begin(&rec->deferred),
-               util_dynarray_num_elements(&rec->deferred, uint32_t));
-   util_dynarray_fini(&rec->deferred);
    free(rec);
 }
 
@@ -958,7 +963,6 @@ mtl_device_create(void)
    util_dynarray_init(&dev->returning_blobs, NULL);
    util_dynarray_init(&dev->surface_heaps, NULL);
    util_dynarray_init(&dev->free_event_slots, NULL);
-   dev->recs = _mesa_hash_table_u64_create(NULL);
    dev->next_value_id = 1;
    dev->next_id = MAX2(dev->k.values_count, 1);
    dev->next_rec = 1;

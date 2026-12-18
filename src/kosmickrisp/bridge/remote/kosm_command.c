@@ -196,7 +196,8 @@ stream_drop(struct kosm_cmdbuf *cb)
       rec_close(dev, cb->rec);
       cb->rec = NULL;
    }
-   cb->last_retained = NULL;
+   memset(cb->retained_cache, 0, sizeof(cb->retained_cache));
+   cb->retained_cache_next = 0;
    cb->committed = false;
    cb->at = cb->end = NULL;
 }
@@ -246,17 +247,15 @@ s_word(struct kosm_cmdbuf *cb, uint32_t op, uint32_t arg)
 }
 
 static inline void
-s_names(struct kosm_cmdbuf *cb, struct kosm_hobj *h)
-{
-   h->last_rec = cb->rec_no;
-}
-
-static inline void
 rec_retain_obj(struct kosm_cmdbuf *cb, void *obj)
 {
-   if (!cb->rec || !obj || cb->last_retained == obj)
+   if (!cb->rec || !obj)
       return;
-   cb->last_retained = obj;
+   if (cb->retained_cache[0] == obj || cb->retained_cache[1] == obj ||
+       cb->retained_cache[2] == obj || cb->retained_cache[3] == obj)
+      return;
+   cb->retained_cache[cb->retained_cache_next & 3] = obj;
+   cb->retained_cache_next = (uint8_t)((cb->retained_cache_next + 1) & 3);
    util_dynarray_foreach(&cb->rec->retained, void *, p) {
       if (*p == obj)
          return;
@@ -321,20 +320,6 @@ mtl_new_command_buffer(mtl_device *device)
    return cb;
 }
 
-static inline void
-rec_retain_ts_heap(struct kosm_cmdbuf *cb, struct kosm_counter_heap *ch)
-{
-   if (!cb->rec || cb->last_ts_heap == ch)
-      return;
-   cb->last_ts_heap = ch;
-   util_dynarray_foreach(&cb->rec->retained, void *, obj) {
-      if (*obj == ch)
-         return;
-   }
-   mtl_retain(ch);
-   util_dynarray_append(&cb->rec->retained, (void *)ch);
-}
-
 void
 mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
                          mtl_command_allocator *allocator)
@@ -343,9 +328,9 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    struct kosm_device *dev = cb->dev;
    stream_drop(cb);
    cb->failed = cb->ended = false;
-   cb->last_retained = NULL;
+   memset(cb->retained_cache, 0, sizeof(cb->retained_cache));
+   cb->retained_cache_next = 0;
    cb->encoder_has_ts = false;
-   cb->last_ts_heap = NULL;
    cb->records = cb->bytes = 0;
    cb->table = 0;
    util_dynarray_clear(&cb->stamps);
@@ -359,12 +344,8 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
       cb->failed = true;
       return;
    }
-   util_dynarray_init(&rec->deferred, NULL);
    util_dynarray_init(&rec->retained, NULL);
-   pthread_mutex_lock(&dev->life_lock);
-   rec->no = dev->next_rec++;
-   _mesa_hash_table_u64_insert(dev->recs, rec->no, rec);
-   pthread_mutex_unlock(&dev->life_lock);
+   rec->no = __atomic_fetch_add(&dev->next_rec, 1, __ATOMIC_RELAXED);
    cb->rec = rec;
    cb->rec_no = rec->no;
 
@@ -418,7 +399,7 @@ mtl_command_resolve_counter_heap(mtl_command_buffer *command_buffer,
       r->dst_length = kosm_u64_make(dst_len);
       r->wait_fence = 0;
       r->update_fence = 0;
-      rec_retain_ts_heap(cb, ch);
+      rec_retain_obj(cb, ch);
       return;
    }
 
@@ -544,7 +525,7 @@ s_addr(struct kosm_cmdbuf *cb, struct kosm_table *t, uint32_t binding)
 static void
 table_bind(struct kosm_cmdbuf *cb, struct kosm_table *t)
 {
-   s_names(cb, &t->n.h);
+   rec_retain_obj(cb, t);
    if (t->rec != cb->rec_no || t->cb != cb) {
       t->rec = cb->rec_no;
       t->cb = cb;
@@ -813,8 +794,8 @@ kosm_hoist_dispatch(mtl_render_encoder *encoder, mtl_argument_table *table,
       .local = {(uint16_t)local.x, (uint16_t)local.y, (uint16_t)local.z},
    };
    util_dynarray_append(&cb->hoists, h);
-   s_names(cb, &t->n.h);
-   s_names(cb, &p->h);
+   rec_retain_obj(cb, t);
+   rec_retain_obj(cb, p);
    return true;
 }
 
@@ -905,7 +886,7 @@ mtl_new_compute_command_encoder(mtl_command_buffer *cmd_buffer)
 }
 
 void
-kosm_build_geometry(mtl_command_buffer *cmd, struct kosm_hobj *as,
+kosm_build_geometry(mtl_command_buffer *cmd, struct kosm_named *as,
                     uint32_t shape, uint32_t count, bool opaque,
                     uint64_t input, uint64_t scratch)
 {
@@ -914,9 +895,9 @@ kosm_build_geometry(mtl_command_buffer *cmd, struct kosm_hobj *as,
    *r = (struct kosm_s_build_geometry){
       KOSM_HDR(KOSM_OP_S_BUILD_AS, KOSM_WORDS(struct kosm_s_build_geometry),
                shape),
-      as->id, count, opaque, kosm_u64_make(input), kosm_u64_make(scratch),
+      as->h.id, count, opaque, kosm_u64_make(input), kosm_u64_make(scratch),
    };
-   s_names(cb, as);
+   rec_retain_obj(cb, as);
 }
 
 static struct kosm_ref
@@ -995,7 +976,7 @@ s_copy_buffer_texture(struct kosm_cmdbuf *cb, uint32_t op,
    r->size[0] = (uint32_t)data->image_size.x;
    r->size[1] = (uint32_t)data->image_size.y;
    r->size[2] = (uint32_t)data->image_size.z;
-   s_names(cb, &t->h);
+   rec_retain_obj(cb, t);
    if (!ok)
       cb->failed = true;
 }
@@ -1055,8 +1036,8 @@ mtl_copy_from_texture_to_texture(
    r->dst_origin[0] = (uint32_t)dst_origin.x;
    r->dst_origin[1] = (uint32_t)dst_origin.y;
    r->dst_origin[2] = (uint32_t)dst_origin.z;
-   s_names(cb, &src->h);
-   s_names(cb, &dst->h);
+   rec_retain_obj(cb, src);
+   rec_retain_obj(cb, dst);
 }
 
 void
@@ -1068,7 +1049,7 @@ mtl_compute_set_pipeline_state(mtl_compute_encoder *encoder,
    if (!p || cb->pipeline == p->h.id)
       return;
    s_object(cb, KOSM_OP_S_COMPUTE_PIPELINE, p->h.id);
-   s_names(cb, &p->h);
+   rec_retain_obj(cb, p);
    cb->pipeline = p->h.id;
 }
 
@@ -1179,7 +1160,7 @@ mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
                      KOSM_WORDS(struct kosm_s_timestamp), 0);
    r->heap = ch->h.id;
    r->index = index;
-   rec_retain_ts_heap(cb, ch);
+   rec_retain_obj(cb, ch);
    cb->encoder_has_ts = true;
 }
 
@@ -1241,9 +1222,9 @@ mtl_new_render_command_encoder_with_descriptor(
                               (a->resolve ? KOSM_ATT_RESOLVE : 0)),
          .resolve_filter = a->resolve_filter,
       };
-      s_names(cb, &a->texture->h);
+      rec_retain_obj(cb, a->texture);
       if (a->resolve)
-         s_names(cb, &a->resolve->h);
+         rec_retain_obj(cb, a->resolve);
    }
    for (unsigned i = 0; i < KOSM_ATTS; i++) {
       const struct kosm_pass_attachment *a = &d->att[i];
@@ -1324,7 +1305,7 @@ mtl_render_set_pipeline_state(mtl_render_encoder *encoder,
    if (!p || cb->pipeline == p->h.id)
       return;
    s_object(cb, KOSM_OP_S_RENDER_PIPELINE, p->h.id);
-   s_names(cb, &p->h);
+   rec_retain_obj(cb, p);
    cb->pipeline = p->h.id;
 }
 
@@ -1337,7 +1318,7 @@ mtl_set_depth_stencil_state(mtl_render_encoder *encoder,
    if (!s || cb->depth_stencil == s->h.id)
       return;
    s_object(cb, KOSM_OP_S_DEPTH_STENCIL, s->h.id);
-   s_names(cb, &s->h);
+   rec_retain_obj(cb, s);
    cb->depth_stencil = s->h.id;
 }
 
@@ -1730,7 +1711,7 @@ mtl_render_write_timestamp(mtl_render_encoder *encoder,
                      KOSM_WORDS(struct kosm_s_timestamp), stages);
    r->heap = ch->h.id;
    r->index = index;
-   rec_retain_ts_heap(cb, ch);
+   rec_retain_obj(cb, ch);
    cb->encoder_has_ts = true;
 }
 

@@ -35,11 +35,16 @@ map_cb(void *user, uint32_t ctx, uint32_t region, uint32_t kind, uint64_t where,
 }
 
 static _Atomic bool hold_irq, irq_held;
+static _Atomic uint64_t irq_cb_count;
+static void (*irq_hook)(void);
 
 static void
 irq_cb(void *user)
 {
    (void)user;
+   atomic_fetch_add_explicit(&irq_cb_count, 1, memory_order_relaxed);
+   if (irq_hook)
+      irq_hook();
    if (atomic_load(&hold_irq)) {
       atomic_store(&irq_held, true);
       while (atomic_load(&hold_irq))
