@@ -403,7 +403,9 @@ kput(const struct ev *e)
       return;
    if (op >= KOSM_OP_K_CTX_OPEN && op <= KOSM_OP_K_REGION_FREE && arg == SENT)
       return;
-   if (op == KOSM_OP_K_SHOW && e->bytes == sizeof(struct kosm_k_show)) {
+   if (op == KOSM_OP_K_SHOW &&
+       (e->bytes == sizeof(struct kosm_k_show) ||
+        e->bytes == sizeof(struct kosm_k_show_wait))) {
       struct kosm_k_show *s = (void *)rec;
       s->seq.lo = (uint32_t)++show_seq;
       s->seq.hi = (uint32_t)(show_seq >> 32);

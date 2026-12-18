@@ -18,6 +18,31 @@ protocol's working name.
 
 ## Version history
 
+### Display GPU-fence pipelining (`KOSM_FEATURE_SHOW_WAIT`)
+
+The optional `KOSM_FEATURE_SHOW_WAIT` (bit 20) allows `K_SHOW` to carry a
+producer queue commit dependency so the host display exporter orders its GPU
+read after the guest's render commit on Metal without stalling the guest CPU on
+a `BYPASS_FENCE` completion IRQ before sending `K_SHOW`.
+
+Ordinary `K_SHOW` records (`arg` bit 1 clear, 8 words, `struct kosm_k_show`)
+are unchanged, including `KOSM_SHOW_PQ` (`arg` bit 0). When `KOSM_SHOW_WAIT_COMMIT`
+(`arg` bit 1) is set, the record is 14 words (`struct kosm_k_show_wait`, 56 bytes),
+extending `struct kosm_k_show` with `wait_ctx`, `wait_queue`, `wait_commit_no`,
+`wait_open_serial` and `pad` (must be zero per the zero rule). It may be combined
+with `KOSM_SHOW_PQ` and is sent only to a helper advertising `KOSM_FEATURE_SHOW_WAIT`.
+
+The helper keeps a per-queue `MTLSharedEvent` signaled to each commit's
+`commit_no` on that queue's `MTL4CommandQueue`. On `K_SHOW` with
+`KOSM_SHOW_WAIT_COMMIT`, if `wait_commit_no` is nonzero and `wait_ctx` names a
+live, unrefused context matching `wait_open_serial` whose `wait_queue` has not
+yet completed `wait_commit_no`, the helper passes the retained shared event and
+`wait_commit_no` to the display exporter, which encodes
+`encodeWaitForEvent:value:` before reading the surface. If the context is gone,
+reopened, refused, or already completed through `wait_commit_no`, the surface is
+shown without a GPU wait. Skipped commits, refused contexts, and context closes
+advance the shared event monotonically so pending display waits never stall.
+
 ### Output merger logic operations
 
 The optional `KOSM_FEATURE_LOGIC_OP` (bit 23) enables D3D bitwise output merging on

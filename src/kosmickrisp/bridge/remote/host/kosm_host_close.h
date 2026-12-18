@@ -33,6 +33,18 @@ static void
 ctx_detach(struct kosm_host *h, struct kh_ctx *c)
 {
    atomic_store(&c->refused, true);
+   pthread_mutex_lock(&c->compl_lock);
+   for (uint32_t i = 0; i < c->queues; i++)
+      if (c->q[i].done_waiting)
+         pthread_cond_signal(&c->q[i].done_cond);
+   pthread_mutex_unlock(&c->compl_lock);
+   for (uint32_t i = 0; i < c->queues; i++) {
+      struct kh_queue *q = &c->q[i];
+      pthread_mutex_lock(&q->lock);
+      if (q->thread_started)
+         pthread_cond_signal(&q->cond);
+      pthread_mutex_unlock(&q->lock);
+   }
    pthread_mutex_lock(&h->ctx_lock);
    h->ctx[c->index] = NULL;
    pthread_mutex_unlock(&h->ctx_lock);
@@ -105,6 +117,17 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
       if (q->mtl_queue) {
          mtl_command_queue_remove_residency_set(q->mtl_queue, c->residency);
          mtl_release(q->mtl_queue);
+      }
+      if (q->show_event) {
+         uint64_t target = q->handed;
+         uint64_t wait_max = atomic_load_explicit(&q->show_wait_max,
+                                                  memory_order_acquire);
+         if (wait_max > target)
+            target = wait_max;
+         if (target > 0)
+            kh_x_signal_event_cpu(q->show_event, target);
+         mtl_release(q->show_event);
+         q->show_event = NULL;
       }
    }
    /* Even on timeout a callback that published a completion can still be

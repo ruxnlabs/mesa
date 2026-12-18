@@ -351,10 +351,15 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
  * pixels arg zero is SDR (G22 P709); arg one is ST 2084 with BT.2020 RGB.
  * BGRA8 SDR and FP16 linear scRGB retain the original arg zero. */
 #define KOSM_FEATURE_SURFACE_HDR10     (1u << 17)
-#define KOSM_SHOW_PQ                   1u
+#define KOSM_SHOW_PQ                   (1u << 0)
+/* K_SHOW arg bit 1: record is struct kosm_k_show_wait, carrying a producer
+ * queue commit that the display export waits for on the GPU. */
+#define KOSM_SHOW_WAIT_COMMIT          (1u << 1)
 /* Variable-geometry acceleration structure builds and inline ray queries. */
 #define KOSM_FEATURE_RAY_QUERY         (1u << 18)
 #define KOSM_FEATURE_MESH_RANGE        (1u << 19)
+/* K_SHOW accepts KOSM_SHOW_WAIT_COMMIT (struct kosm_k_show_wait). */
+#define KOSM_FEATURE_SHOW_WAIT         (1u << 20)
 #define KOSM_FEATURE_LOGIC_OP          (1u << 23) /* render/mesh arg bits 4..8 */
 
 struct kosm_caps {
@@ -759,6 +764,27 @@ struct kosm_k_show {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_k_show) == 32, "k show");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show, seq) == 24, "ks");
+
+/* KOSM_OP_K_SHOW with KOSM_SHOW_WAIT_COMMIT (arg bit 1): sent only to a
+ * helper with KOSM_FEATURE_SHOW_WAIT. Extends kosm_k_show with a producer
+ * queue commit that the display export waits for on the GPU before reading
+ * the surface. If wait_commit_no is 0, or the context is gone, reopened
+ * (open_serial mismatch), refused, or already completed through
+ * wait_commit_no, the helper shows the surface without a GPU wait. */
+struct kosm_k_show_wait {
+   struct kosm_k_show show;
+   uint32_t wait_ctx;         /* 0..KOSM_MAX_CONTEXTS-1 */
+   uint32_t wait_queue;       /* 0..KOSM_MAX_QUEUES-1 */
+   struct kosm_u64 wait_commit_no; /* 0: no wait; else commit_no on queue */
+   uint32_t wait_open_serial; /* K_CTX_OPEN.open_serial of wait_ctx */
+   uint32_t pad;              /* must be 0 */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_k_show_wait) == 56, "k show wait");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show_wait, wait_ctx) == 32, "ksw");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show_wait, wait_queue) == 36, "ksw");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show_wait, wait_commit_no) == 40, "ksw");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show_wait, wait_open_serial) == 48, "ksw");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show_wait, pad) == 52, "ksw");
 
 /* KOSM_OP_K_DISPLAY, arg = 0 (1.8): whose the display is from now on. Sent
  * only to a helper with KOSM_FEATURE_DISPLAY_ALL. With take 1 the guest

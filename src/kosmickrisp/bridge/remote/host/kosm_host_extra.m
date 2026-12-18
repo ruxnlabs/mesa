@@ -538,6 +538,16 @@ kh_x_unlisten(void *listener)
    free(l);
 }
 
+void
+kh_x_signal_event_cpu(void *shared_event, uint64_t value)
+{
+   @autoreleasepool {
+      id<MTLSharedEvent> ev = (id<MTLSharedEvent>)shared_event;
+      if (ev && ev.signaledValue < value)
+         ev.signaledValue = value;
+   }
+}
+
 void *
 kh_x_pool_push(void)
 {
@@ -636,6 +646,10 @@ kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w)
       [queue signalEvent:event value:2];
       [queue waitForEvent:event value:2];
       [queue commit:&cb count:1 options:opts];
+      if (q->show_event) {
+         [queue signalEvent:(id<MTLEvent>)q->show_event value:w->commit_no];
+         q->show_signaled = w->commit_no;
+      }
       return true;
    }
 }

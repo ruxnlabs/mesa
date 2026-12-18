@@ -251,6 +251,23 @@ kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
       if (c->q[i].done_waiting)
          pthread_cond_signal(&c->q[i].done_cond);
    pthread_mutex_unlock(&c->compl_lock);
+   /* Wake started encode threads (and unblock any unstarted queue's show_event)
+    * so display waits on unsubmitted commits never stall after refusal. */
+   for (uint32_t i = 0; i < c->queues; i++) {
+      struct kh_queue *q = &c->q[i];
+      pthread_mutex_lock(&q->lock);
+      if (q->thread_started) {
+         pthread_cond_signal(&q->cond);
+      } else if (q->show_event) {
+         uint64_t wait_max = atomic_load_explicit(&q->show_wait_max,
+                                                  memory_order_acquire);
+         if (wait_max > q->show_signaled) {
+            kh_x_signal_event_cpu(q->show_event, wait_max);
+            q->show_signaled = wait_max;
+         }
+      }
+      pthread_mutex_unlock(&q->lock);
+   }
    atomic_fetch_add(&c->host->st.refused, 1);
    /* what was refused and the check that failed, when the ring
     * thread knows them (kh_refuse_rec, kh_why) */
@@ -428,6 +445,14 @@ kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
 void
 kh_commit_skipped(struct kh_queue *q, const struct kh_work *w)
 {
+   if (q->show_event && w->commit_no > q->show_signaled) {
+      if (!kh_no_gpu && q->mtl_queue &&
+          !atomic_load_explicit(&q->ctx->refused, memory_order_acquire))
+         mtl_signal_event(q->mtl_queue, q->show_event, w->commit_no);
+      else
+         kh_x_signal_event_cpu(q->show_event, w->commit_no);
+      q->show_signaled = w->commit_no;
+   }
    kh_commit_done(q->ctx, q->index, w->commit_no, w->flags,
                   MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED, 0, 0);
 }
@@ -446,17 +471,37 @@ encode_main(void *arg)
    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
    for (;;) {
       pthread_mutex_lock(&q->lock);
-      while (!q->head && !q->stop)
+      while (!q->head && !q->stop &&
+             !(q->show_event &&
+               atomic_load_explicit(&c->refused, memory_order_acquire) &&
+               atomic_load_explicit(&q->show_wait_max, memory_order_acquire) >
+                  q->show_signaled))
          pthread_cond_wait(&q->cond, &q->lock);
       struct kh_work *w = q->head;
-      if (!w) {
-         pthread_mutex_unlock(&q->lock);
-         break;
+      if (w) {
+         q->head = w->next;
+         if (!q->head)
+            q->tail = NULL;
       }
-      q->head = w->next;
-      if (!q->head)
-         q->tail = NULL;
+      const bool stop = q->stop;
       pthread_mutex_unlock(&q->lock);
+
+      if (!w) {
+         if (q->show_event &&
+             atomic_load_explicit(&c->refused, memory_order_acquire)) {
+            uint64_t wait_max = atomic_load_explicit(&q->show_wait_max,
+                                                     memory_order_acquire);
+            if (wait_max > q->show_signaled) {
+               /* Refused queues may have an unsatisfied QUEUE_WAIT ahead on
+                * q->mtl_queue, so unblock show_event directly from the CPU. */
+               kh_x_signal_event_cpu(q->show_event, wait_max);
+               q->show_signaled = wait_max;
+            }
+         }
+         if (stop)
+            break;
+         continue;
+      }
 
       if (atomic_load(&c->refused)) {
          /* a refused context's handed work is not run, but its
@@ -568,6 +613,8 @@ kh_queue_start(struct kh_ctx *c, uint32_t index)
          return false;
       mtl_command_queue_add_residency_set(q->mtl_queue, c->residency);
    }
+   if (c->host->cfg.show_wait && !q->show_event)
+      q->show_event = mtl_new_shared_event(c->host->device);
    pthread_attr_t attr;
    pthread_attr_init(&attr);
    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
@@ -575,7 +622,11 @@ kh_queue_start(struct kh_ctx *c, uint32_t index)
    pthread_attr_destroy(&attr);
    if (rc != 0)
       return false;
+   pthread_mutex_lock(&q->lock);
    q->thread_started = true;
+   if (atomic_load_explicit(&c->refused, memory_order_acquire))
+      pthread_cond_signal(&q->cond);
+   pthread_mutex_unlock(&q->lock);
    return true;
 }
 
@@ -707,16 +758,20 @@ kosm_host_shown(struct kosm_host *h, uint64_t seq, int shown)
       h->cfg.raise_irq(h->cfg.user);
 }
 
+static bool ctx_decode(struct kosm_host *h, struct kh_ctx *c);
+
 /* K_SHOW: the record's own words are checked here, the surface behind the
  * mapping id by the callee, which holds the mapper. A record that is not
  * handed on is answered here, so the guest's flip never waits for nothing. */
 static void
-show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t transfer)
+show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t arg,
+     const struct kosm_k_show_wait *wait_rec)
 {
    const uint32_t mapping_id = rec->mapping_id;
    const uint32_t width = rec->width, height = rec->height;
    const uint32_t pitch = rec->pitch, format = rec->format;
    const uint64_t seq = kosm_u64_get(rec->seq);
+   const uint32_t transfer = arg & ~KOSM_SHOW_WAIT_COMMIT;
 
    /* An old seq would be an answer nobody waits for: not shown, not told. */
    if (seq <= h->show_seq) {
@@ -738,7 +793,13 @@ show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t transfer)
                      (h->dp->caps.features & KOSM_FEATURE_SURFACE_HDR10) &&
                      (format == KH_SHOW_RGB10 || format == KH_SHOW_BGR10)))
       fits = false;
-   if (!h->cfg.show || !fits) {
+   if (wait_rec &&
+       (!(h->dp->caps.features & KOSM_FEATURE_SHOW_WAIT) ||
+        wait_rec->pad != 0 ||
+        wait_rec->wait_ctx >= KOSM_MAX_CONTEXTS ||
+        wait_rec->wait_queue >= KOSM_MAX_QUEUES))
+      fits = false;
+   if ((!h->cfg.show && !h->cfg.show_wait) || !fits) {
       if (h->show_complaints++ < 8)
          kh_log(h, KOSM_HOST_LOG_WARN,
                 "K_SHOW %llu: surface %u, %ux%u pitch %u format %u is not shown",
@@ -746,7 +807,80 @@ show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t transfer)
       kosm_host_shown(h, seq, 0);
       return;
    }
-   h->cfg.show(h->cfg.user, mapping_id, width, height, pitch, format | (transfer ? KOSM_HOST_SHOW_PQ : 0), seq);
+   void *wait_event = NULL;
+   uint64_t wait_value = 0;
+   if (wait_rec && h->cfg.show_wait) {
+      const uint64_t commit_no = kosm_u64_get(wait_rec->wait_commit_no);
+      struct kh_ctx *c = h->ctx[wait_rec->wait_ctx];
+      if (commit_no && c && c->open_serial == wait_rec->wait_open_serial &&
+          wait_rec->wait_queue < c->queues &&
+          !atomic_load_explicit(&c->refused, memory_order_acquire)) {
+         struct kh_queue *q = &c->q[wait_rec->wait_queue];
+         /* kring_drain() runs before ctx_decode(), so a K_SHOW carrying a
+          * just-submitted commit can arrive while the commit is still in the
+          * context ring. Drain c's ring first so handed reflects every commit
+          * the guest actually published, then strictly require commit_no <=
+          * q->handed so an unarrived commit can never stall the export queue. */
+         if (commit_no > q->handed && h->decoding != c) {
+            for (int tries = 0; tries < 16 && commit_no > q->handed; tries++) {
+               if (atomic_load_explicit(&c->refused, memory_order_acquire))
+                  break;
+               c->head_seen = atomic_load_explicit(
+                  (_Atomic uint64_t *)&c->hdr->ring_head, memory_order_acquire);
+               if (c->head_seen <= c->tail)
+                  break;
+               const uint64_t before = c->tail;
+               h->decoding = c;
+               const bool progress = ctx_decode(h, c);
+               h->decoding = NULL;
+               while (h->deferred) {
+                  struct kh_ctx *d = h->deferred;
+                  h->deferred = d->close_next;
+                  ctx_let_go(h, d);
+               }
+               if (h->ctx[wait_rec->wait_ctx] != c) {
+                  c = NULL;
+                  break;
+               }
+               if (!progress || c->tail == before)
+                  break;
+            }
+         }
+         if (c && !atomic_load_explicit(&c->refused, memory_order_acquire)) {
+            const uint64_t done = atomic_load_explicit(
+               (_Atomic uint64_t *)&q->done_upto, memory_order_acquire);
+            if (done < commit_no) {
+               if (commit_no > q->handed) {
+                  if (h->show_complaints++ < 8)
+                     kh_log(h, KOSM_HOST_LOG_WARN,
+                            "K_SHOW %llu: wait commit %llu not handed (handed %llu) on ctx %u q %u",
+                            (unsigned long long)seq,
+                            (unsigned long long)commit_no,
+                            (unsigned long long)q->handed,
+                            wait_rec->wait_ctx, wait_rec->wait_queue);
+               } else if (q->show_event) {
+                  if (commit_no > atomic_load_explicit(&q->show_wait_max,
+                                                       memory_order_relaxed))
+                     atomic_store_explicit(&q->show_wait_max, commit_no,
+                                           memory_order_seq_cst);
+                  if (!atomic_load_explicit(&c->refused, memory_order_seq_cst) &&
+                      atomic_load_explicit((_Atomic uint64_t *)&q->done_upto,
+                                           memory_order_acquire) < commit_no) {
+                     wait_event = mtl_retain(q->show_event);
+                     wait_value = commit_no;
+                  }
+               }
+            }
+         }
+      }
+   }
+   const uint32_t out_format = format | (transfer ? KOSM_HOST_SHOW_PQ : 0);
+   if (h->cfg.show_wait)
+      h->cfg.show_wait(h->cfg.user, mapping_id, width, height, pitch,
+                       out_format, seq, wait_event, wait_value);
+   else
+      h->cfg.show(h->cfg.user, mapping_id, width, height, pitch,
+                  out_format, seq);
 }
 
 /* The mode list (1.8): the seq is odd while the list is written, so a guest
@@ -906,8 +1040,12 @@ kring_drain(struct kosm_host *h)
             kh_region_free(h->ctx[arg], (const void *)rec);
          break;
       case KOSM_OP_K_SHOW:
-         if (words == KOSM_WORDS(struct kosm_k_show))
-            show(h, (const void *)rec, arg);
+         if (!(arg & KOSM_SHOW_WAIT_COMMIT)) {
+            if (words == KOSM_WORDS(struct kosm_k_show))
+               show(h, (const void *)rec, arg, NULL);
+         } else if (words == KOSM_WORDS(struct kosm_k_show_wait)) {
+            show(h, (const void *)rec, arg, (const void *)rec);
+         }
          break;
       case KOSM_OP_K_DISPLAY:
       case KOSM_OP_K_CURSOR:
@@ -1249,6 +1387,9 @@ kosm_host_start(const struct kosm_host_config *config)
    if (config->struct_size < offsetof(struct kosm_host_config, owned_scanout_flags) +
                              sizeof(h->cfg.owned_scanout_flags))
       h->cfg.owned_scanout_flags = 0;
+   if (config->struct_size < offsetof(struct kosm_host_config, show_wait) +
+                             sizeof(h->cfg.show_wait))
+      h->cfg.show_wait = NULL;
    h->dp = config->device_page;
    h->kb = config->kernel_block;
    pthread_mutex_init(&h->irq_lock, NULL);
@@ -1307,15 +1448,18 @@ kosm_host_start(const struct kosm_host_config *config)
    kh_x_fill_caps(h->device, &dp->caps);
    if (kosm_host_logic_supported())
       dp->caps.features |= KOSM_FEATURE_LOGIC_OP;
-   if (h->cfg.show)
+   const bool has_show = h->cfg.show || h->cfg.show_wait;
+   if (has_show)
       dp->caps.features |= KOSM_FEATURE_DISPLAY;
-   if (h->cfg.show && h->cfg.display)
+   if (has_show && h->cfg.display)
       dp->caps.features |= KOSM_FEATURE_DISPLAY_ALL;
+   if (h->cfg.show_wait)
+      dp->caps.features |= KOSM_FEATURE_SHOW_WAIT;
    /* Surfaces of the helper's own keeping, where the kernel's block has the
     * line their frees are answered in. */
    if (kh_own_init(h, config->kernel_block_size)) {
       dp->caps.features |= KOSM_FEATURE_SURFACES;
-      if (h->cfg.show && !h->cfg.retain_surface &&
+      if (has_show && !h->cfg.retain_surface &&
           (h->cfg.owned_scanout_flags & KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16)) {
          h->own_fp16_align = kh_x_owned_align(h->device, KH_SHOW_FP16, dp->caps.linear_align_log2[KH_SHOW_FP16]);
          if (h->own_fp16_align)

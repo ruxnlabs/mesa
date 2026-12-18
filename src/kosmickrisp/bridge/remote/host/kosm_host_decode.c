@@ -4221,9 +4221,13 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       for (uint32_t i = 0; i < w->bind.page_count; ++i)
          atomic_store_explicit(&w->sparse_buffer->sparse_pages[w->bind.first_page + i],
                                w->bind.heap_page != KOSM_SPARSE_UNMAP, memory_order_relaxed);
-      if (kh_no_gpu)
+      if (kh_no_gpu) {
+         if (q->show_event) {
+            kh_x_signal_event_cpu(q->show_event, w->commit_no);
+            q->show_signaled = w->commit_no;
+         }
          kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
-      else if (!kh_x_sparse_bind(q, w)) {
+      } else if (!kh_x_sparse_bind(q, w)) {
          kh_refuse_text(c, KOSM_ERR_NO_MEMORY, w->ring_end, KOSM_OP_COMMIT, "",
                         "sparse buffer mapping submission");
          kh_commit_skipped(q, w);
@@ -4276,6 +4280,10 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    }
    if (kh_no_gpu) {
       /* the fuzz harness: encoded, never run (fuzz/kosm_host_fuzz.c) */
+      if (q->show_event) {
+         kh_x_signal_event_cpu(q->show_event, w->commit_no);
+         q->show_signaled = w->commit_no;
+      }
       kh_x_pool_drain(&pool);
       kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
       return;
@@ -4290,6 +4298,10 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    mtl_commit_options *opt = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(opt, feedback, f);
    mtl_command_queue_commit(q->mtl_queue, batch.cmds, batch.count, opt);
+   if (q->show_event) {
+      mtl_signal_event(q->mtl_queue, q->show_event, w->commit_no);
+      q->show_signaled = w->commit_no;
+   }
    mtl_release(opt);
    kh_x_pool_drain(&pool);
 }

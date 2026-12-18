@@ -199,6 +199,9 @@ struct kh_queue {
    struct kh_ctx *ctx;
    uint32_t index;
    void *mtl_queue;
+   void *show_event;                  /* id<MTLSharedEvent> signaled per commit (KOSM_FEATURE_SHOW_WAIT) */
+   _Atomic uint64_t show_wait_max;    /* highest wait_commit_no handed to show_wait */
+   uint64_t show_signaled;            /* encode thread: highest value signaled on show_event */
    pthread_t thread;
    _Atomic mach_port_t thread_port;
    bool thread_started;
@@ -478,6 +481,7 @@ void kh_x_rp_desc_reset(void *descriptor, uint32_t color_mask, bool has_depth,
 void *kh_x_listen(void *shared_event, void *ctx_slot_target);
 void kh_x_notify(void *listener, void *shared_event, uint64_t value);
 void kh_x_unlisten(void *listener);
+void kh_x_signal_event_cpu(void *shared_event, uint64_t value);
 uint64_t kh_x_allocated(void *device);
 void kh_x_pool_drain(void **pool);
 void *kh_x_pool_push(void);
