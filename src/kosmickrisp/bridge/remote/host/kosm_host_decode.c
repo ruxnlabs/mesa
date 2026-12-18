@@ -70,7 +70,8 @@ kh_obj_get(struct kh_ctx *c, uint32_t id, uint32_t kind)
 {
    if (id == 0 || id > KOSM_ID_MAX)
       return NULL;
-   _Atomic(struct kh_obj *) *page = c->pages[id >> KH_PAGE_BITS];
+   _Atomic(struct kh_obj *) *page =
+      atomic_load_explicit(&c->pages[id >> KH_PAGE_BITS], memory_order_acquire);
    if (!page)
       return NULL;
    struct kh_obj *o =
@@ -86,12 +87,15 @@ static bool
 obj_put(struct kh_ctx *c, uint32_t id, struct kh_obj *o)
 {
    uint32_t p = id >> KH_PAGE_BITS;
-   if (!c->pages[p]) {
-      c->pages[p] = calloc(1u << KH_PAGE_BITS, sizeof(*c->pages[p]));
-      if (!c->pages[p])
+   _Atomic(struct kh_obj *) *page =
+      atomic_load_explicit(&c->pages[p], memory_order_relaxed);
+   if (!page) {
+      page = calloc(1u << KH_PAGE_BITS, sizeof(*page));
+      if (!page)
          return false;
+      atomic_store_explicit(&c->pages[p], page, memory_order_release);
    }
-   atomic_store_explicit(&c->pages[p][id & ((1u << KH_PAGE_BITS) - 1)], o,
+   atomic_store_explicit(&page[id & ((1u << KH_PAGE_BITS) - 1)], o,
                          memory_order_release);
    return true;
 }
@@ -167,6 +171,12 @@ resident_run(const _Atomic uint8_t *pages, uint64_t offset, uint32_t *length)
    return mapped;
 }
 
+static uint64_t
+buf_range_end(uint64_t gpu, uint64_t size)
+{
+   return size <= UINT64_MAX - gpu ? gpu + size : UINT64_MAX;
+}
+
 static bool
 buf_range_add(struct kh_ctx *c, struct kh_obj *o)
 {
@@ -181,7 +191,24 @@ buf_range_add(struct kh_ctx *c, struct kh_obj *o)
       c->bufs = m;
       c->buf_cap = cap;
    }
-   c->bufs[c->buf_count++] = (struct kh_buf_range){o->gpu, o->size, o};
+   uint32_t lo = 0, hi = c->buf_count;
+   while (lo < hi) {
+      uint32_t mid = lo + (hi - lo) / 2;
+      if (c->bufs[mid].gpu <= o->gpu)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   if (lo < c->buf_count)
+      memmove(&c->bufs[lo + 1], &c->bufs[lo],
+              (c->buf_count - lo) * sizeof(*c->bufs));
+   uint64_t prev = lo ? c->bufs[lo - 1].max_end : 0;
+   uint64_t end = buf_range_end(o->gpu, o->size);
+   uint64_t max_end = end > prev ? end : prev;
+   c->bufs[lo] = (struct kh_buf_range){o->gpu, o->size, max_end, o};
+   c->buf_count++;
+   for (uint32_t i = lo + 1; i < c->buf_count && c->bufs[i].max_end < max_end; i++)
+      c->bufs[i].max_end = max_end;
    pthread_mutex_unlock(&c->buf_lock);
    return true;
 }
@@ -190,9 +217,29 @@ static void
 buf_range_remove(struct kh_ctx *c, struct kh_obj *o)
 {
    pthread_mutex_lock(&c->buf_lock);
-   for (uint32_t i = 0; i < c->buf_count; i++) {
+   uint32_t lo = 0, hi = c->buf_count;
+   while (lo < hi) {
+      uint32_t mid = lo + (hi - lo) / 2;
+      if (c->bufs[mid].gpu < o->gpu)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   for (uint32_t i = lo; i < c->buf_count && c->bufs[i].gpu == o->gpu; i++) {
       if (c->bufs[i].obj == o) {
-         c->bufs[i] = c->bufs[--c->buf_count];
+         c->buf_count--;
+         if (i < c->buf_count)
+            memmove(&c->bufs[i], &c->bufs[i + 1],
+                    (c->buf_count - i) * sizeof(*c->bufs));
+         uint64_t max_end = i ? c->bufs[i - 1].max_end : 0;
+         for (uint32_t k = i; k < c->buf_count; k++) {
+            uint64_t end = buf_range_end(c->bufs[k].gpu, c->bufs[k].size);
+            if (end > max_end)
+               max_end = end;
+            if (c->bufs[k].max_end == max_end)
+               break;
+            c->bufs[k].max_end = max_end;
+         }
          break;
       }
    }
@@ -2222,6 +2269,12 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
 
 #define MAX_TABLES 8u
 
+struct kh_table_state {
+   struct kh_obj *table;
+   uint64_t last[31];
+   uint32_t set;                    /* bit per binding */
+};
+
 struct kh_stream {
    struct kh_ctx *c;
    struct kh_region *r;               /* current chunk's region */
@@ -2243,14 +2296,12 @@ struct kh_stream {
    struct kh_obj *render_pipeline, *compute_pipeline;
    bool render_pipeline_set, compute_pipeline_set;
    bool skip_draws;
+   uint8_t raster_state;
+   bool raster_set;
    uint32_t compute_max_threads;      /* the set pipeline's */
    bool said_threads;
-   struct kh_obj *cur_table;
-   struct {
-      struct kh_obj *table;
-      uint64_t last[31];
-      uint32_t set;                    /* bit per binding */
-   } tables[MAX_TABLES];
+   struct kh_table_state *cur_table;
+   struct kh_table_state tables[MAX_TABLES];
    uint32_t tables_used;
    uint64_t index_addr[4], index_len[4];
    uint32_t index_set;
@@ -2272,11 +2323,12 @@ struct kh_stream {
  * queue waits for this one through the chain. The switch: late_barrier(). */
 
 /* A switch of the helper: an environment variable (else deflt), which a
- * switch file holding a number overrides, read again at most every 250 ms,
- * for an A/B inside one running game. The variable file_env names the file.
- * When neither variable is set, look in GUESTHOUSE_SUPPORT_DIR/kosm/<name>,
- * or ~/Library/Application Support/Guesthouse/kosm/<name> if no support
- * folder was set. GUESTHOUSE_KOSM_NO_SWITCH_FILES=1 disables all switch files. */
+ * switch file holding a number overrides. Only an explicit file_env variable
+ * is polled dynamically (every 250 ms, for an A/B inside one running game) so
+ * normal runs do zero clock/file syscalls on the hot path. When neither
+ * variable is set, GUESTHOUSE_SUPPORT_DIR/kosm/<name> (or
+ * ~/Library/Application Support/Guesthouse/kosm/<name>) is checked once at
+ * initialization. GUESTHOUSE_KOSM_NO_SWITCH_FILES=1 disables all switch files. */
 struct kh_switch {
    const char *env, *file_env, *name;
    int deflt;
@@ -2286,17 +2338,42 @@ struct kh_switch {
    char path[1024];
 };
 
-/* Called once per switch, under the initialization lock. */
+static bool
+switch_files_disabled(void)
+{
+   const char *disabled = getenv("GUESTHOUSE_KOSM_NO_SWITCH_FILES");
+   return disabled && strcmp(disabled, "1") == 0;
+}
+
+static bool
+switch_read_file(const char *path, int *out)
+{
+   FILE *f = fopen(path, "r");
+   if (!f)
+      return false;
+   int x = 0;
+   bool ok = fscanf(f, "%d", &x) == 1;
+   fclose(f);
+   if (ok)
+      *out = x > 0 ? x : 0;
+   return ok;
+}
+
+/* Called once per switch, under the initialization lock.
+ * Returns a dynamically watched path only when sw->file_env is explicitly set. */
 static const char *
 switch_file(struct kh_switch *sw, const char *e)
 {
-   const char *disabled = getenv("GUESTHOUSE_KOSM_NO_SWITCH_FILES");
-   if (disabled && strcmp(disabled, "1") == 0)
+   (void)e;
+   if (switch_files_disabled())
       return NULL;
    const char *file = getenv(sw->file_env);
-   if (file || e)
-      return file;
+   return (file && *file) ? file : NULL;
+}
 
+static const char *
+switch_fallback_path(struct kh_switch *sw)
+{
    const char *support = getenv("GUESTHOUSE_SUPPORT_DIR");
    const char *base = support ? support : getenv("HOME");
    if (!base || !*base)
@@ -2310,31 +2387,35 @@ static int
 switch_value(struct kh_switch *sw)
 {
    int now = atomic_load_explicit(&sw->v, memory_order_acquire);
-   if (now < 0) {
+   if (__builtin_expect(now < 0, 0)) {
       static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
       pthread_mutex_lock(&init_lock);
       now = atomic_load_explicit(&sw->v, memory_order_relaxed);
       if (now < 0) {
          const char *e = getenv(sw->env);
-         sw->file = switch_file(sw, e);
+         const char *file_env = getenv(sw->file_env);
+         const char *file = switch_file(sw, e);
+         sw->file = file;
          now = e ? atoi(e) : sw->deflt;
          if (now < 0)
             now = 0;
-         atomic_store(&sw->v, now);
+         /* Preserve explicit empty *_FILE suppression (do not fall back to the
+          * support folder when the env var is present but empty). */
+         if (!file_env && !e && !switch_files_disabled()) {
+            const char *fallback = switch_fallback_path(sw);
+            if (fallback)
+               switch_read_file(fallback, &now);
+         }
+         atomic_store_explicit(&sw->v, now, memory_order_release);
       }
       pthread_mutex_unlock(&init_lock);
    }
-   if (sw->file && *sw->file) {
+   if (__builtin_expect(sw->file != NULL, 0)) {
       uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
       if (t >= atomic_load_explicit(&sw->next_ns, memory_order_relaxed)) {
-         atomic_store(&sw->next_ns, t + 250000000ull);
-         FILE *f = fopen(sw->file, "r");
-         if (f) {
-            int x = 0;
-            if (fscanf(f, "%d", &x) == 1)
-               atomic_store(&sw->v, now = x > 0 ? x : 0);
-            fclose(f);
-         }
+         atomic_store_explicit(&sw->next_ns, t + 250000000ull, memory_order_relaxed);
+         if (switch_read_file(sw->file, &now))
+            atomic_store_explicit(&sw->v, now, memory_order_release);
       }
    }
    return now;
@@ -2457,6 +2538,21 @@ addr_resolve(struct kh_stream *s, uint64_t addr, uint64_t bytes, void **buffer)
          *buffer = r->buffer;
       return KOSM_ERR_NONE;
    }
+   if (s->q) {
+      for (uint32_t i = 0; i < KH_BUF_CACHE; i++) {
+         struct kh_buf_hit *h = &s->q->buf_hit[i];
+         if (h->size && addr >= h->gpu && bytes <= h->size &&
+             addr - h->gpu <= h->size - bytes) {
+            struct kh_obj *live = kh_obj_get(s->c, h->id, KH_BUFFER);
+            if (live && live->gpu == h->gpu && live->size == h->size) {
+               if (buffer)
+                  *buffer = live->mtl;
+               return KOSM_ERR_NONE;
+            }
+            h->size = 0;
+         }
+      }
+   }
    for (uint32_t i = 0; i < s->c->regions_count; i++) {
       r = kh_region_get(s->c, i);
       if (r && r->buffer && r->gpu && addr >= r->gpu && bytes <= r->size &&
@@ -2468,16 +2564,32 @@ addr_resolve(struct kh_stream *s, uint64_t addr, uint64_t bytes, void **buffer)
       }
    }
    pthread_mutex_lock(&s->c->buf_lock);
-   for (uint32_t i = 0; i < s->c->buf_count; i++) {
-      struct kh_buf_range b = s->c->bufs[i];
+   uint32_t lo = 0, hi = s->c->buf_count;
+   while (lo < hi) {
+      uint32_t mid = lo + (hi - lo) / 2;
+      if (s->c->bufs[mid].gpu <= addr)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   for (uint32_t i = lo; i > 0; i--) {
+      struct kh_buf_range b = s->c->bufs[i - 1];
+      if (bytes > b.max_end || addr > b.max_end - bytes)
+         break;
       if (addr >= b.gpu && bytes <= b.size && addr - b.gpu <= b.size - bytes) {
-         if (buffer) {
-            /* The range can outlive its table entry until older commits
-             * finish. Resolve the live allocation, including after ID reuse. */
-            if (kh_obj_get(s->c, b.obj->id, KH_BUFFER) != b.obj)
-               continue;
-            *buffer = b.obj->mtl;
+         bool live = kh_obj_get(s->c, b.obj->id, KH_BUFFER) == b.obj;
+         if (buffer && !live)
+            continue;
+         if (live && s->q) {
+            uint32_t slot = s->q->buf_hit_next++ % KH_BUF_CACHE;
+            s->q->buf_hit[slot] = (struct kh_buf_hit){
+               .gpu = b.gpu,
+               .size = b.size,
+               .id = b.obj->id,
+            };
          }
+         if (buffer)
+            *buffer = b.obj->mtl;
          pthread_mutex_unlock(&s->c->buf_lock);
          return KOSM_ERR_NONE;
       }
@@ -2532,27 +2644,20 @@ stream_at(struct kh_stream *s, struct kosm_ref ref)
    return KOSM_ERR_NONE;
 }
 
-static uint64_t *
-table_last(struct kh_stream *s, struct kh_obj *t)
+static struct kh_table_state *
+table_state(struct kh_stream *s, struct kh_obj *t)
 {
+   if (s->cur_table && s->cur_table->table == t)
+      return s->cur_table;
    for (uint32_t i = 0; i < s->tables_used; i++)
       if (s->tables[i].table == t)
-         return s->tables[i].last;
+         return &s->tables[i];
    if (s->tables_used == MAX_TABLES)
       return NULL;
    uint32_t i = s->tables_used++;
    s->tables[i].table = t;
    s->tables[i].set = 0;
-   return s->tables[i].last;
-}
-
-static uint32_t *
-table_set_mask(struct kh_stream *s, struct kh_obj *t)
-{
-   for (uint32_t i = 0; i < s->tables_used; i++)
-      if (s->tables[i].table == t)
-         return &s->tables[i].set;
-   return NULL;
+   return &s->tables[i];
 }
 
 static void
@@ -2572,6 +2677,7 @@ end_encoder(struct kh_stream *s)
    s->vis = NULL;
    s->vis_region = 0;
    s->render_pipeline_set = s->compute_pipeline_set = false;
+   s->raster_set = false;
 }
 
 static uint32_t
@@ -2726,7 +2832,19 @@ render_begin(struct kh_stream *s)
    if (b->width > max_dim(s->c) || b->height > max_dim(s->c) ||
        !samples_offered(s->c, b->samples))
       return KOSM_ERR_RANGE;
-   mtl_render_pass_descriptor *d = mtl_new_render_pass_descriptor();
+   mtl_render_pass_descriptor *d = NULL;
+   if (s->q) {
+      if (!s->q->rp_desc)
+         s->q->rp_desc = mtl_new_render_pass_descriptor();
+      d = s->q->rp_desc;
+   } else {
+      d = mtl_new_render_pass_descriptor();
+   }
+   if (!d)
+      return KOSM_ERR_NO_MEMORY;
+   uint32_t touched_color = 0;
+   bool touched_depth = false, touched_stencil = false;
+   bool touched_vis = false, touched_positions = false;
    const uint32_t *clear = s->rec + KOSM_WORDS(*b) + n * 4;
    uint32_t ai = 0, err = KOSM_ERR_NONE, samples = 0;
    for (uint32_t i = 0; i < KOSM_MAX_COLOR && !err; i++) {
@@ -2735,6 +2853,7 @@ render_begin(struct kh_stream *s)
       const struct kosm_attachment *a = &att[ai++];
       mtl_render_pass_attachment_descriptor *ad =
          mtl_render_pass_descriptor_get_color_attachment(d, i);
+      touched_color |= 1u << i;
       err = att_setup(s, ad, a, false, b, &samples);
       if (!err && (a->actions & KOSM_ATT_CLEAR)) {
          struct kh_obj *t = kh_obj_get(s->c, a->texture, KH_TEXTURE);
@@ -2760,6 +2879,7 @@ render_begin(struct kh_stream *s)
       const struct kosm_attachment *a = &att[ai++];
       mtl_render_pass_attachment_descriptor *ad =
          mtl_render_pass_descriptor_get_depth_attachment(d);
+      touched_depth = true;
       err = att_setup(s, ad, a, true, b, &samples);
       if (!err && (a->actions & KOSM_ATT_CLEAR)) {
          float fl;
@@ -2774,6 +2894,7 @@ render_begin(struct kh_stream *s)
       const struct kosm_attachment *a = &att[ai++];
       mtl_render_pass_attachment_descriptor *ad =
          mtl_render_pass_descriptor_get_stencil_attachment(d);
+      touched_stencil = true;
       err = att_setup(s, ad, a, true, b, &samples);
       if (!err && (a->actions & KOSM_ATT_CLEAR))
          mtl_render_pass_attachment_descriptor_set_clear_stencil(ad, *clear++ & 0xff);
@@ -2797,6 +2918,7 @@ render_begin(struct kh_stream *s)
       mtl_render_pass_descriptor_set_render_target_height(d, b->height);
       mtl_render_pass_descriptor_set_render_target_array_length(d, b->layers);
       if (vis_buf) {
+         touched_vis = true;
          mtl_render_pass_descriptor_set_visibility_buffer(d, vis_buf);
          kosm_host_visibility_accumulate(d);
       }
@@ -2808,8 +2930,10 @@ render_begin(struct kh_stream *s)
             if (!(pos[i].x >= 0.0f && pos[i].x < 1.0f && pos[i].y >= 0.0f &&
                   pos[i].y < 1.0f))
                err = KOSM_ERR_RANGE;
-         if (!err)
+         if (!err) {
+            touched_positions = true;
             mtl_render_pass_descriptor_set_sample_positions(d, pos, positions);
+         }
       }
    }
    if (!err) {
@@ -2824,7 +2948,11 @@ render_begin(struct kh_stream *s)
       s->rt_height = b->height;
       s->rt_samples = raster;
    }
-   mtl_release(d);
+   if (s->q)
+      kh_x_rp_desc_reset(d, touched_color, touched_depth, touched_stencil,
+                         touched_vis, touched_positions);
+   else
+      mtl_release(d);
    return err;
 }
 
@@ -3113,9 +3241,10 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_ID;
       if (arg >= t->max_buffers)
          return KOSM_ERR_RANGE;
-      if (!table_last(s, t))
+      struct kh_table_state *ts = table_state(s, t);
+      if (!ts)
          return KOSM_ERR_LIMIT;
-      *table_set_mask(s, t) &= ~(1u << arg);
+      ts->set &= ~(1u << arg);
       kh_x_bind_as(t->mtl, o->mtl, arg);
       return KOSM_ERR_NONE;
    }
@@ -3127,13 +3256,13 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_ID;
       if (arg >= t->max_buffers)
          return KOSM_ERR_RANGE;
-      uint64_t *last = table_last(s, t);
-      if (!last)
+      struct kh_table_state *ts = table_state(s, t);
+      if (!ts)
          return KOSM_ERR_LIMIT;
       uint64_t addr = kosm_u64_get(a->address);
-      last[arg] = addr;
-      *table_set_mask(s, t) |= 1u << arg;
-      s->cur_table = t;
+      ts->last[arg] = addr;
+      ts->set |= 1u << arg;
+      s->cur_table = ts;
       /* GPU addresses are not checked (PROTOCOL.md section 9) */
       mtl_set_address(t->mtl, addr, arg);
       return KOSM_ERR_NONE;
@@ -3141,13 +3270,11 @@ stream_record(struct kh_stream *s, bool *end)
    case KOSM_OP_S_ADDR_DELTA: {
       WANT(1);
       uint32_t binding = arg >> 14, step = arg & KOSM_ADDR_DELTA_MAX_STEP;
-      struct kh_obj *t = s->cur_table;
-      if (!t || binding >= t->max_buffers ||
-          !(*table_set_mask(s, t) & (1u << binding)))
+      struct kh_table_state *ts = s->cur_table;
+      if (!ts || binding >= ts->table->max_buffers || !(ts->set & (1u << binding)))
          return KOSM_ERR_STREAM;
-      uint64_t *last = table_last(s, t);
-      last[binding] += 16ull * step;
-      mtl_set_address(t->mtl, last[binding], binding);
+      ts->last[binding] += 16ull * step;
+      mtl_set_address(ts->table->mtl, ts->last[binding], binding);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_RENDER_TABLE:
@@ -3212,9 +3339,22 @@ stream_record(struct kh_stream *s, bool *end)
       RENDER();
       if ((arg & 3) > 2 || (arg >> 4))
          return (arg >> 4) ? KOSM_ERR_OP : KOSM_ERR_RANGE;
-      mtl_set_cull_mode(s->enc, arg & 3);
-      mtl_set_front_face_winding(s->enc, (arg >> 2) & 1);
-      mtl_set_depth_clip_mode(s->enc, (arg >> 3) & 1);
+      if (!s->raster_set) {
+         mtl_set_cull_mode(s->enc, arg & 3);
+         mtl_set_front_face_winding(s->enc, (arg >> 2) & 1);
+         mtl_set_depth_clip_mode(s->enc, (arg >> 3) & 1);
+         s->raster_state = (uint8_t)arg;
+         s->raster_set = true;
+      } else if (arg != s->raster_state) {
+         uint8_t prev = s->raster_state;
+         if ((arg & 3) != (prev & 3))
+            mtl_set_cull_mode(s->enc, arg & 3);
+         if (((arg >> 2) & 1) != ((prev >> 2) & 1))
+            mtl_set_front_face_winding(s->enc, (arg >> 2) & 1);
+         if (((arg >> 3) & 1) != ((prev >> 3) & 1))
+            mtl_set_depth_clip_mode(s->enc, (arg >> 3) & 1);
+         s->raster_state = (uint8_t)arg;
+      }
       return KOSM_ERR_NONE;
    case KOSM_OP_S_STENCIL_REF:
       RENDER();
@@ -4146,6 +4286,12 @@ kh_ctx_release_all(struct kh_ctx *c)
       kh_obj_release(g->obj);
       kh_region_release(c, g->region);
       free(g);
+   }
+   for (uint32_t i = 0; i < c->queues; i++) {
+      if (c->q[i].rp_desc) {
+         mtl_release(c->q[i].rp_desc);
+         c->q[i].rp_desc = NULL;
+      }
    }
    free(c->bufs);
    c->bufs = NULL;

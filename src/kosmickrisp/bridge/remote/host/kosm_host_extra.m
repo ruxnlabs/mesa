@@ -355,7 +355,14 @@ void
 kh_x_depth_store(void *encoder, uint32_t action)
 {
    id e = (id)encoder;
-   if ([e respondsToSelector:@selector(setDepthStoreAction:)])
+   if (!e)
+      return;
+   static dispatch_once_t once;
+   static bool supported;
+   dispatch_once(&once, ^{
+      supported = [e respondsToSelector:@selector(setDepthStoreAction:)];
+   });
+   if (supported)
       [e setDepthStoreAction:(MTLStoreAction)action];
 }
 
@@ -363,8 +370,83 @@ void
 kh_x_stencil_store(void *encoder, uint32_t action)
 {
    id e = (id)encoder;
-   if ([e respondsToSelector:@selector(setStencilStoreAction:)])
+   if (!e)
+      return;
+   static dispatch_once_t once;
+   static bool supported;
+   dispatch_once(&once, ^{
+      supported = [e respondsToSelector:@selector(setStencilStoreAction:)];
+   });
+   if (supported)
       [e setStencilStoreAction:(MTLStoreAction)action];
+}
+
+/* Reset every touched slot and field of a reused MTL4RenderPassDescriptor so
+ * no state or strong texture/buffer reference carries into the next pass. */
+void
+kh_x_rp_desc_reset(void *descriptor, uint32_t color_mask, bool has_depth,
+                   bool has_stencil, bool has_vis, bool has_positions)
+{
+   MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+   for (uint32_t mask = color_mask; mask; mask &= mask - 1) {
+      uint32_t i = (uint32_t)__builtin_ctz(mask);
+      MTLRenderPassColorAttachmentDescriptor *ca = desc.colorAttachments[i];
+      ca.texture = nil;
+      ca.level = 0;
+      ca.slice = 0;
+      ca.depthPlane = 0;
+      ca.resolveTexture = nil;
+      ca.resolveLevel = 0;
+      ca.resolveSlice = 0;
+      ca.resolveDepthPlane = 0;
+      ca.loadAction = MTLLoadActionDontCare;
+      ca.storeAction = MTLStoreActionStore;
+      ca.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+   }
+   if (has_depth) {
+      MTLRenderPassDepthAttachmentDescriptor *da = desc.depthAttachment;
+      da.texture = nil;
+      da.level = 0;
+      da.slice = 0;
+      da.depthPlane = 0;
+      da.resolveTexture = nil;
+      da.resolveLevel = 0;
+      da.resolveSlice = 0;
+      da.resolveDepthPlane = 0;
+      da.loadAction = MTLLoadActionClear;
+      da.storeAction = MTLStoreActionDontCare;
+      da.clearDepth = 1.0;
+      da.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+   }
+   if (has_stencil) {
+      MTLRenderPassStencilAttachmentDescriptor *sa = desc.stencilAttachment;
+      sa.texture = nil;
+      sa.level = 0;
+      sa.slice = 0;
+      sa.depthPlane = 0;
+      sa.resolveTexture = nil;
+      sa.resolveLevel = 0;
+      sa.resolveSlice = 0;
+      sa.resolveDepthPlane = 0;
+      sa.loadAction = MTLLoadActionClear;
+      sa.storeAction = MTLStoreActionDontCare;
+      sa.clearStencil = 0;
+      sa.stencilResolveFilter = MTLMultisampleStencilResolveFilterSample0;
+   }
+   desc.renderTargetWidth = 0;
+   desc.renderTargetHeight = 0;
+   desc.renderTargetArrayLength = 0;
+   desc.defaultRasterSampleCount = 0;
+   if (has_vis) {
+      desc.visibilityResultBuffer = nil;
+      desc.visibilityResultType = MTLVisibilityResultTypeReset;
+   }
+   if (has_positions) {
+      /* MTL4RenderPassDescriptor ignores setSamplePositions:NULL count:0;
+       * a non-NULL pointer with count 0 resets programmed positions to 0. */
+      MTLSamplePosition dummy = {0.0f, 0.0f};
+      [desc setSamplePositions:&dummy count:0];
+   }
 }
 
 /* ------------------------------------------------------------------------
@@ -615,60 +697,48 @@ kh_x_arg_table(void *device, uint32_t max_buffers, uint32_t max_textures)
 void
 kh_x_set_texture(void *table, void *texture, uint32_t binding)
 {
-   @autoreleasepool {
-      id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
-      id<MTLTexture> tex = (id<MTLTexture>)texture;
-      [t setTexture:tex.gpuResourceID atIndex:binding];
-   }
+   id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
+   id<MTLTexture> tex = (id<MTLTexture>)texture;
+   [t setTexture:tex.gpuResourceID atIndex:binding];
 }
 
 void
 kh_x_fill_buffer(void *encoder, void *buffer, uint64_t offset,
                  uint32_t length, uint8_t value)
 {
-   @autoreleasepool {
-      [(id<MTL4ComputeCommandEncoder>)encoder
-         fillBuffer:(id<MTLBuffer>)buffer
-              range:NSMakeRange((NSUInteger)offset, (NSUInteger)length)
-              value:value];
-   }
+   [(id<MTL4ComputeCommandEncoder>)encoder
+      fillBuffer:(id<MTLBuffer>)buffer
+           range:NSMakeRange((NSUInteger)offset, (NSUInteger)length)
+           value:value];
 }
 
 void
 kh_x_generate_mipmaps(void *encoder, void *texture)
 {
-   @autoreleasepool {
-      [(id<MTL4ComputeCommandEncoder>)encoder
-         generateMipmapsForTexture:(id<MTLTexture>)texture];
-   }
+   [(id<MTL4ComputeCommandEncoder>)encoder
+      generateMipmapsForTexture:(id<MTLTexture>)texture];
 }
 
 void
 kh_x_blend_color(void *encoder, float r, float g, float b, float a)
 {
-   @autoreleasepool {
-      [(id<MTL4RenderCommandEncoder>)encoder setBlendColorRed:r green:g blue:b alpha:a];
-   }
+   [(id<MTL4RenderCommandEncoder>)encoder setBlendColorRed:r green:g blue:b alpha:a];
 }
 
 void
 kh_x_dispatch_groups(void *encoder, uint32_t gx, uint32_t gy, uint32_t gz,
                      uint32_t lx, uint32_t ly, uint32_t lz)
 {
-   @autoreleasepool {
-      [(id<MTL4ComputeCommandEncoder>)encoder
-         dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
-        threadsPerThreadgroup:MTLSizeMake(lx, ly, lz)];
-   }
+   [(id<MTL4ComputeCommandEncoder>)encoder
+      dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
+     threadsPerThreadgroup:MTLSizeMake(lx, ly, lz)];
 }
 
 void
 kh_x_fill_mode(void *encoder, uint32_t mode)
 {
-   @autoreleasepool {
-      [(id<MTL4RenderCommandEncoder>)encoder
-         setTriangleFillMode:(MTLTriangleFillMode)mode];
-   }
+   [(id<MTL4RenderCommandEncoder>)encoder
+      setTriangleFillMode:(MTLTriangleFillMode)mode];
 }
 
 /* ------------------------------------------------------------------------
@@ -695,35 +765,29 @@ void
 kh_x_render_timestamp(void *encoder, uint32_t granularity, uint32_t stages,
                       void *heap, uint32_t index)
 {
-   @autoreleasepool {
-      [(id<MTL4RenderCommandEncoder>)encoder
-         writeTimestampWithGranularity:(MTL4TimestampGranularity)(granularity ? 1 : 0)
-                            afterStage:(MTLRenderStages)stages
-                              intoHeap:(id<MTL4CounterHeap>)heap
-                               atIndex:index];
-   }
+   [(id<MTL4RenderCommandEncoder>)encoder
+      writeTimestampWithGranularity:(MTL4TimestampGranularity)(granularity ? 1 : 0)
+                         afterStage:(MTLRenderStages)stages
+                           intoHeap:(id<MTL4CounterHeap>)heap
+                            atIndex:index];
 }
 
 void
 kh_x_compute_timestamp(void *encoder, uint32_t granularity,
                        void *heap, uint32_t index)
 {
-   @autoreleasepool {
-      [(id<MTL4ComputeCommandEncoder>)encoder
-         writeTimestampWithGranularity:(MTL4TimestampGranularity)(granularity ? 1 : 0)
-                              intoHeap:(id<MTL4CounterHeap>)heap
-                               atIndex:index];
-   }
+   [(id<MTL4ComputeCommandEncoder>)encoder
+      writeTimestampWithGranularity:(MTL4TimestampGranularity)(granularity ? 1 : 0)
+                           intoHeap:(id<MTL4CounterHeap>)heap
+                            atIndex:index];
 }
 
 void
 kh_x_cb_timestamp(void *cmdbuf, void *heap, uint32_t index)
 {
-   @autoreleasepool {
-      [(id<MTL4CommandBuffer>)cmdbuf
-         writeTimestampIntoHeap:(id<MTL4CounterHeap>)heap
-                        atIndex:index];
-   }
+   [(id<MTL4CommandBuffer>)cmdbuf
+      writeTimestampIntoHeap:(id<MTL4CounterHeap>)heap
+                     atIndex:index];
 }
 
 void
@@ -731,38 +795,32 @@ kh_x_resolve_counters(void *cmdbuf, void *heap, uint32_t start, uint32_t count,
                       uint64_t dst_addr, uint64_t dst_len,
                       void *wait_fence, void *update_fence)
 {
-   @autoreleasepool {
-      [(id<MTL4CommandBuffer>)cmdbuf
-         resolveCounterHeap:(id<MTL4CounterHeap>)heap
-                  withRange:NSMakeRange(start, count)
-                 intoBuffer:MTL4BufferRangeMake(dst_addr, dst_len)
-                  waitFence:(id<MTLFence>)wait_fence
-                updateFence:(id<MTLFence>)update_fence];
-   }
+   [(id<MTL4CommandBuffer>)cmdbuf
+      resolveCounterHeap:(id<MTL4CounterHeap>)heap
+               withRange:NSMakeRange(start, count)
+              intoBuffer:MTL4BufferRangeMake(dst_addr, dst_len)
+               waitFence:(id<MTLFence>)wait_fence
+             updateFence:(id<MTLFence>)update_fence];
 }
 
 void
 kh_x_draw_mesh(void *encoder, const uint32_t grid[3],
                const uint32_t object_tg[3], const uint32_t mesh_tg[3])
 {
-   @autoreleasepool {
-      [(id<MTL4RenderCommandEncoder>)encoder
-            drawMeshThreadgroups:MTLSizeMake(grid[0], grid[1], grid[2])
-         threadsPerObjectThreadgroup:MTLSizeMake(object_tg[0], object_tg[1], object_tg[2])
-           threadsPerMeshThreadgroup:MTLSizeMake(mesh_tg[0], mesh_tg[1], mesh_tg[2])];
-   }
+   [(id<MTL4RenderCommandEncoder>)encoder
+         drawMeshThreadgroups:MTLSizeMake(grid[0], grid[1], grid[2])
+      threadsPerObjectThreadgroup:MTLSizeMake(object_tg[0], object_tg[1], object_tg[2])
+        threadsPerMeshThreadgroup:MTLSizeMake(mesh_tg[0], mesh_tg[1], mesh_tg[2])];
 }
 
 void
 kh_x_draw_mesh_indirect(void *encoder, uint64_t indirect_addr,
                         const uint32_t object_tg[3], const uint32_t mesh_tg[3])
 {
-   @autoreleasepool {
-      [(id<MTL4RenderCommandEncoder>)encoder
-         drawMeshThreadgroupsWithIndirectBuffer:indirect_addr
-                    threadsPerObjectThreadgroup:MTLSizeMake(object_tg[0], object_tg[1], object_tg[2])
-                      threadsPerMeshThreadgroup:MTLSizeMake(mesh_tg[0], mesh_tg[1], mesh_tg[2])];
-   }
+   [(id<MTL4RenderCommandEncoder>)encoder
+      drawMeshThreadgroupsWithIndirectBuffer:indirect_addr
+                 threadsPerObjectThreadgroup:MTLSizeMake(object_tg[0], object_tg[1], object_tg[2])
+                   threadsPerMeshThreadgroup:MTLSizeMake(mesh_tg[0], mesh_tg[1], mesh_tg[2])];
 }
 
 /* Query storage and scratch with the same geometry layout used at build. */

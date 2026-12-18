@@ -177,6 +177,13 @@ struct kh_work {
 #define KH_SHOW_FP16 115u             /* MTLPixelFormatRGBA16Float */
 #define KH_AHEAD 128u                 /* commits in flight a queue, at most */
 #define KH_WINDOW 256u                /* completions held out of order, > AHEAD */
+#define KH_BUF_CACHE 4u               /* encode-thread KH_BUFFER address cache */
+
+struct kh_buf_hit {
+   uint64_t gpu;
+   uint64_t size;
+   uint32_t id;
+};
 
 struct kh_ctx;
 
@@ -199,6 +206,9 @@ struct kh_queue {
    uint32_t allocator_used[KH_ALLOCATORS];   /* commits since its reset */
    uint32_t cur_allocator;
    void *cmdbuf[16];
+   void *rp_desc;                     /* reusable MTL4RenderPassDescriptor */
+   struct kh_buf_hit buf_hit[KH_BUF_CACHE];
+   uint32_t buf_hit_next;
    bool pending_event_wait;           /* queue wait preceding a synchronous AS build */
    /* late barriers: an encoder's last barrierAfterStages, moved to the
     * next encoder of this queue as barrierAfterQueueStages */
@@ -214,6 +224,7 @@ struct kh_queue {
 struct kh_buf_range {
    uint64_t gpu;
    uint64_t size;
+   uint64_t max_end;                  /* max(gpu + size) over bufs[0..i] */
    struct kh_obj *obj;
 };
 
@@ -447,6 +458,8 @@ uint32_t kh_x_function_type(void *library, const char *name);
 #define KH_FN_OBJECT   8u
 void kh_x_depth_store(void *encoder, uint32_t action);
 void kh_x_stencil_store(void *encoder, uint32_t action);
+void kh_x_rp_desc_reset(void *descriptor, uint32_t color_mask, bool has_depth,
+                        bool has_stencil, bool has_vis, bool has_positions);
 void *kh_x_listen(void *shared_event, void *ctx_slot_target);
 void kh_x_notify(void *listener, void *shared_event, uint64_t value);
 void kh_x_unlisten(void *listener);
