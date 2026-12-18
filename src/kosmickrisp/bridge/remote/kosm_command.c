@@ -2053,14 +2053,35 @@ mtl_command_queue_commit(mtl_command_queue *queue,
 
       pthread_mutex_lock(&dev->ring_lock);
       kosm_flush_destroys_locked(dev);
-      /* gates (acquire fences) before the commit they hold */
-      struct kosm_queue_event gates[KOSM_WSI_MAX_GATES];
-      uint32_t ngates =
-         kosm_wsi_gates_take(&q->gates, q->index, gates, KOSM_WSI_MAX_GATES);
-      for (uint32_t i = 0; i < ngates; i++) {
-         void *g = kosm_ring_reserve(dev, sizeof(gates[i]));
-         memcpy(g, &gates[i], sizeof(gates[i]));
-         kosm_ring_commit(dev, false);
+      /* acquire fences before the commit they hold */
+      struct kosm_wsi_wait waits[KOSM_WSI_MAX_GATES];
+      uint32_t nwaits =
+         kosm_wsi_waits_take(&q->gates, waits, KOSM_WSI_MAX_GATES);
+      for (uint32_t i = 0; i < nwaits; i++) {
+         if (waits[i].kind == KOSM_WSI_WAIT_CTX) {
+            struct kosm_queue_wait_ctx rec = {
+               .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT_CTX,
+                               KOSM_WORDS(struct kosm_queue_wait_ctx), q->index),
+               .producer_ctx = waits[i].slot,
+               .producer_queue = waits[i].producer_queue,
+               .producer_open_serial = waits[i].producer_serial,
+               .producer_commit_no = kosm_u64_make(waits[i].value),
+               .pad = 0,
+            };
+            void *g = kosm_ring_reserve(dev, sizeof(rec));
+            memcpy(g, &rec, sizeof(rec));
+            kosm_ring_commit(dev, false);
+         } else if (waits[i].kind == KOSM_WSI_WAIT_GATE) {
+            struct kosm_queue_event rec = {
+               .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT_GATE,
+                               KOSM_WORDS(struct kosm_queue_event), q->index),
+               .event = waits[i].slot,
+               .value = kosm_u64_make(waits[i].value),
+            };
+            void *g = kosm_ring_reserve(dev, sizeof(rec));
+            memcpy(g, &rec, sizeof(rec));
+            kosm_ring_commit(dev, false);
+         }
       }
       p->commit_no = ++q->commit_no;
       c->hdr = KOSM_HDR(KOSM_OP_COMMIT, 4 + 2 * n,
@@ -2204,17 +2225,15 @@ kosm_queue_add_fence_in(mtl_command_queue *queue, int fd)
    pthread_mutex_unlock(&dev->ring_lock);
    if (full)
       return false;
-   uint32_t slot = 0;
-   uint64_t value = 0;
-   if (!kosm_wsi_gate_acquire(&dev->k, fd, &slot, &value))
+   struct kosm_wsi_wait w;
+   if (!kosm_wsi_wait_acquire(&dev->k, fd, &w))
       return false;
+   if (w.kind == KOSM_WSI_WAIT_NONE)
+      return true;
    pthread_mutex_lock(&dev->ring_lock);
    bool ok = q->gates.count < KOSM_WSI_MAX_GATES;
-   if (ok) {
-      q->gates.slot[q->gates.count] = slot;
-      q->gates.value[q->gates.count] = value;
-      q->gates.count++;
-   }
+   if (ok)
+      q->gates.wait[q->gates.count++] = w;
    pthread_mutex_unlock(&dev->ring_lock);
    return ok;
 }

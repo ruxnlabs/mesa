@@ -113,6 +113,8 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
       while (q->head) {
          struct kh_work *w = q->head;
          q->head = w->next;
+         if (w->op == KOSM_OP_QUEUE_WAIT_CTX && w->wait_event)
+            mtl_release(w->wait_event);
          free(w);
       }
       for (uint32_t a = 0; a < KH_ALLOCATORS; a++)
@@ -288,11 +290,12 @@ ctx_let_go(struct kosm_host *h, struct kh_ctx *c)
 
 /* Ring thread: a context the kernel ring took away (close or reopen) while
  * that very context is being decoded (a nested drain for a region not yet
- * known) is handed on once ctx_decode is out of it; any other at once. */
+ * known, or a nested producer drain) is handed on once its ctx_decode is out;
+ * any other at once. */
 static void
 ctx_hand_on(struct kosm_host *h, struct kh_ctx *c)
 {
-   if (c == h->decoding) {
+   if (c->decoding) {
       c->close_next = h->deferred;
       h->deferred = c;
       kh_log(h, KOSM_HOST_LOG_INFO,
@@ -301,6 +304,22 @@ ctx_hand_on(struct kosm_host *h, struct kh_ctx *c)
       return;
    }
    ctx_let_go(h, c);
+}
+
+static void
+drain_deferred(struct kosm_host *h)
+{
+   struct kh_ctx **p = &h->deferred;
+   while (*p) {
+      struct kh_ctx *d = *p;
+      if (d->decoding) {
+         p = &d->close_next;
+         continue;
+      }
+      *p = d->close_next;
+      d->close_next = NULL;
+      ctx_let_go(h, d);
+   }
 }
 
 /* Ring thread. A reopen can replace a live context or one already closing.

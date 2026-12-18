@@ -157,6 +157,7 @@ struct kh_work {
    union {
       struct kh_obj *event;
       struct kh_obj *sparse_buffer;
+      void *wait_event;               /* retained id<MTLSharedEvent> for KOSM_OP_QUEUE_WAIT_CTX */
    };
    union {
       struct kosm_ref chunk[16];
@@ -199,9 +200,10 @@ struct kh_queue {
    struct kh_ctx *ctx;
    uint32_t index;
    void *mtl_queue;
-   void *show_event;                  /* id<MTLSharedEvent> signaled per commit (KOSM_FEATURE_SHOW_WAIT) */
-   _Atomic uint64_t show_wait_max;    /* highest wait_commit_no handed to show_wait */
+   void *show_event;                  /* id<MTLSharedEvent> signaled per commit (SHOW_WAIT / QUEUE_WAIT_CTX) */
+   _Atomic uint64_t show_wait_max;    /* highest commit_no handed to show_wait / queue_wait_ctx */
    uint64_t show_signaled;            /* encode thread: highest value signaled on show_event */
+   uint64_t show_cpu_signaled;        /* highest value CPU-signaled on show_event */
    pthread_t thread;
    _Atomic mach_port_t thread_port;
    bool thread_started;
@@ -291,6 +293,7 @@ struct kh_ctx {
    uint64_t head_seen;                /* ring_head read in this pass */
    uint64_t tail;                     /* our read position */
    _Atomic bool refused;
+   bool decoding;                     /* ring thread: currently inside ctx_decode */
    bool residency_dirty;
    bool values_dirty;                 /* ring thread: value_write() pending KOSM_WAIT_VALUE IRQ */
    /* Close (kosm_host_close.h). After detach the closer thread owns the
@@ -349,9 +352,9 @@ struct kosm_host {
    struct kh_ctx *closing[KOSM_MAX_CONTEXTS]; /* owns this index's close answer (ctx_lock) */
    uint32_t nopen;
    pthread_mutex_t ctx_lock;
-   struct kh_ctx *decoding;              /* ring thread: the context in ctx_decode */
+   uint32_t decode_depth;                /* ring thread: active ctx_decode nesting depth */
    struct kh_ctx *deferred;              /* ring thread: closed in a nested drain of
-                                            the context decoded, handed on after it */
+                                            a context being decoded, handed on after it */
    struct {                              /* the closer thread (kosm_host_close.h) */
       pthread_t thread;
       bool started, stop;
@@ -383,6 +386,7 @@ struct kosm_host {
    uint32_t own_live;
    uint64_t own_made;
    uint32_t show_complaints;             /* ring thread: refusals logged */
+   uint32_t ctx_wait_complaints;         /* ring thread: unarrived QUEUE_WAIT_CTX logged */
    _Atomic uint64_t encode_cpu_retired;  /* CPU of encode threads that ended */
    uint64_t encode_cpu_reported;         /* kosm_host_stats' last (ctx_lock) */
 };
@@ -404,6 +408,10 @@ void kh_values_bumped(struct kh_ctx *c);
 uint64_t kh_now_ns(void);
 void kh_maybe_irq(struct kh_ctx *c, uint32_t bits);
 bool kh_queue_start(struct kh_ctx *c, uint32_t index);
+void *kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
+                            uint32_t prod_queue, uint32_t prod_serial,
+                            uint64_t commit_no, bool is_show,
+                            uint64_t seq_or_ctx);
 
 /* the record dump (kosm_host_dump.h), kosm_host_ring.c */
 bool kh_dump_on(void);

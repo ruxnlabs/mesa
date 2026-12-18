@@ -1720,6 +1720,217 @@ test_map(const char *action)
    return 0;
 }
 
+static void
+write_fill_stream(uint32_t ctx_idx, uint8_t byte_val)
+{
+   struct {
+      struct kosm_s_begin begin;
+      uint32_t compute;
+      struct kosm_s_fill_buffer fill;
+      uint32_t end_encoder, end;
+   } stream = {
+      .begin.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin), 0),
+      .compute = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0),
+      .fill = {
+         .hdr = KOSM_HDR(KOSM_OP_S_FILL_BUFFER, KOSM_WORDS(struct kosm_s_fill_buffer), byte_val),
+         .dst = {1, 4096}, .length = 4096,
+      },
+      .end_encoder = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .end = KOSM_HDR(KOSM_OP_S_END, 1, 0),
+   };
+   region_write(ctx_idx, 1, 0, &stream, sizeof(stream));
+}
+
+static void
+send_commit(uint32_t ctx_idx, uint32_t queue, uint64_t commit_no, bool kick)
+{
+   uint32_t rec[6] = {
+      KOSM_HDR(KOSM_OP_COMMIT, 6, queue), 0,
+      (uint32_t)commit_no, (uint32_t)(commit_no >> 32), 1, 0,
+   };
+   if (kick)
+      rput(ctx_idx, rec, sizeof(rec));
+   else
+      rpub(ctx_idx, rec, sizeof(rec));
+}
+
+static void
+send_wait_ctx(uint32_t ctx_idx, uint32_t queue, uint32_t prod_ctx,
+              uint32_t prod_queue, uint32_t prod_serial, uint64_t commit_no,
+              uint32_t pad, bool kick)
+{
+   struct kosm_queue_wait_ctx w = {
+      .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT_CTX, KOSM_WORDS(w), queue),
+      .producer_ctx = prod_ctx,
+      .producer_queue = prod_queue,
+      .producer_open_serial = prod_serial,
+      .producer_commit_no = kosm_u64_make(commit_no),
+      .pad = pad,
+   };
+   if (kick)
+      rput(ctx_idx, &w, sizeof(w));
+   else
+      rpub(ctx_idx, &w, sizeof(w));
+}
+
+static int
+test_queue_wait_ctx(void)
+{
+   start_helper(true);
+   if (!(H->dp->caps.features & KOSM_FEATURE_QUEUE_WAIT_CTX))
+      fail("KOSM_FEATURE_QUEUE_WAIT_CTX not advertised");
+
+   const uint32_t P = 10, C = 11, P2 = 12, BAD = 13;
+   const uint32_t PS = 100, CS = 200, P2S = 300, BADS = 400;
+   struct kh_ctx *cp = ctx_open_at(P, 64ull << 20, PS, 64u << 10);
+   struct kh_ctx *cc = ctx_open_at(C, 128ull << 20, CS, 64u << 10);
+   if (!cp->q[0].show_event || !cc->q[0].show_event)
+      fail("show_event not initialized on started queue");
+   write_fill_stream(P, 0xaa);
+   write_fill_stream(C, 0xbb);
+
+   /* 1. Real cross-context GPU wait: hold P q0 behind shared event 1, then
+    *    make C q0 wait on P q0 commit 1 and prove C blocks until P signals. */
+   struct kosm_create_sync cs = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(cs), KOSM_SYNC_SHARED_EVENT),
+      .id = 1, .slot = 0, .pad = 0, .initial = kosm_u64_make(0),
+   };
+   struct kosm_queue_event qw = {
+      .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT, KOSM_WORDS(qw), 0),
+      .event = 1, .value = kosm_u64_make(1),
+   };
+   rput(P, &cs, sizeof(cs));
+   rput(P, &qw, sizeof(qw));
+   send_commit(P, 0, 1, true);
+   ctx_read(P);
+   WAIT("P handed commit 1", cp->q[0].handed == 1);
+   if (ld(&cp->hdr->completed[0]) != 0)
+      fail("P commit 1 completed before event set");
+
+   send_wait_ctx(C, 0, P, 0, PS, 1, 0, true);
+   send_commit(C, 0, 1, true);
+   ctx_read(C);
+   WAIT("C handed commit 1", cc->q[0].handed == 1);
+   usleep(20000);
+   if (ld(&cc->hdr->completed[0]) != 0)
+      fail("C commit 1 ran ahead of blocked P commit 1");
+
+   struct kosm_event_set es = {
+      .hdr = KOSM_HDR(KOSM_OP_EVENT_SET, KOSM_WORDS(es), 0),
+      .event = 1, .value = kosm_u64_make(1),
+   };
+   rput(P, &es, sizeof(es));
+   WAIT("P commit 1 done", ld(&cp->hdr->completed[0]) >= 1);
+   WAIT("C commit 1 done", ld(&cc->hdr->completed[0]) >= 1);
+   if (ctx_dead(cp) || ctx_dead(cc))
+      fail("P or C died on valid cross-ctx wait");
+
+   /* 2. Producer commit published in ring right before consumer wait (bounded
+    *    producer drain path without waiting for P first). */
+   send_commit(P, 0, 2, false);
+   send_wait_ctx(C, 0, P, 0, PS, 2, 0, false);
+   send_commit(C, 0, 2, false);
+   kosm_host_kick(H);
+   WAIT("P commit 2 done", ld(&cp->hdr->completed[0]) >= 2);
+   WAIT("C commit 2 done", ld(&cc->hdr->completed[0]) >= 2);
+
+   /* 3. Already-completed commit: clean no-op. */
+   send_wait_ctx(C, 0, P, 0, PS, 1, 0, true);
+   send_commit(C, 0, 3, true);
+   WAIT("C commit 3 done (already completed)", ld(&cc->hdr->completed[0]) >= 3);
+
+   /* 4. Unarrived commit: logged & skipped safely (never stalls/refuses). */
+   send_wait_ctx(C, 0, P, 0, PS, 999, 0, true);
+   send_commit(C, 0, 4, true);
+   WAIT("C commit 4 done (unarrived skipped)", ld(&cc->hdr->completed[0]) >= 4);
+
+   /* 5. Wrong open_serial: clean no-op. */
+   send_wait_ctx(C, 0, P, 0, PS + 77, 999, 0, true);
+   send_commit(C, 0, 5, true);
+   WAIT("C commit 5 done (wrong serial)", ld(&cc->hdr->completed[0]) >= 5);
+
+   /* 6. Self-same queue skip (even for future commit_no). */
+   send_wait_ctx(C, 0, C, 0, CS, 999, 0, true);
+   send_commit(C, 0, 6, true);
+   WAIT("C commit 6 done (self-queue skip)", ld(&cc->hdr->completed[0]) >= 6);
+
+   /* 7. Same context, different queue (C q1 waiting on C q0). */
+   cs.id = 2;
+   cs.slot = 1;
+   qw.event = 2;
+   rput(C, &cs, sizeof(cs));
+   rput(C, &qw, sizeof(qw));
+   send_commit(C, 0, 7, true);
+   ctx_read(C);
+   send_wait_ctx(C, 1, C, 0, CS, 7, 0, true);
+   send_commit(C, 1, 1, true);
+   ctx_read(C);
+   usleep(20000);
+   if (ld(&cc->hdr->completed[1]) != 0)
+      fail("C q1 ran ahead of blocked C q0");
+   es.event = 2;
+   rput(C, &es, sizeof(es));
+   WAIT("C q0 commit 7 done", ld(&cc->hdr->completed[0]) >= 7);
+   WAIT("C q1 commit 1 done", ld(&cc->hdr->completed[1]) >= 1);
+
+   /* 8. Refused producer unblocked via CPU signal without closing producer. */
+   struct kh_ctx *cp2 = ctx_open_at(P2, 192ull << 20, P2S, 64u << 10);
+   write_fill_stream(P2, 0xcc);
+   cs.id = 1;
+   cs.slot = 0;
+   qw.event = 1;
+   rput(P2, &cs, sizeof(cs));
+   rput(P2, &qw, sizeof(qw));
+   send_commit(P2, 0, 1, true);
+   ctx_consumed(P2); /* wait until P2 encode thread has submitted commit 1 */
+
+   send_wait_ctx(C, 0, P2, 0, P2S, 1, 0, true);
+   send_commit(C, 0, 8, true);
+   ctx_read(C);
+   usleep(20000);
+   if (ld(&cc->hdr->completed[0]) >= 8)
+      fail("C commit 8 ran ahead of blocked P2 commit 1");
+
+   /* Refuse P2 with an invalid op; P2's encode thread must CPU-signal show_event. */
+   uint32_t bad_op = KOSM_HDR(0xfe, 1, 0);
+   rput(P2, &bad_op, sizeof(bad_op));
+   WAIT("P2 refused", ld32(&cp2->hdr->state) == KOSM_STATE_REFUSED);
+   WAIT("C commit 8 unblocked on P2 refusal", ld(&cc->hdr->completed[0]) >= 8);
+
+   /* Wait on already-refused producer: clean no-op. */
+   send_wait_ctx(C, 0, P2, 0, P2S, 1, 0, true);
+   send_commit(C, 0, 9, true);
+   WAIT("C commit 9 done (refused producer)", ld(&cc->hdr->completed[0]) >= 9);
+
+   /* 9. Closed producer: clean no-op. */
+   ctx_close_at(P, PS);
+   send_wait_ctx(C, 0, P, 0, PS, 1, 0, true);
+   send_commit(C, 0, 10, true);
+   WAIT("C commit 10 done (closed producer)", ld(&cc->hdr->completed[0]) >= 10);
+   if (ctx_dead(cc))
+      fail("consumer C unexpectedly refused");
+
+   /* 10. Nonzero pad refuses consumer context (zero rule). */
+   struct kh_ctx *cbad = ctx_open_at(BAD, 256ull << 20, BADS, 64u << 10);
+   send_wait_ctx(BAD, 0, C, 0, CS, 10, 1, true);
+   WAIT("BAD refused on pad != 0", ld32(&cbad->hdr->state) == KOSM_STATE_REFUSED);
+   if (cbad->hdr->error != KOSM_ERR_OP)
+      fail("expected KOSM_ERR_OP for nonzero pad");
+
+   /* Unblock P2's Metal queue event before close so close finishes fast. */
+   struct kh_obj *ev = kh_obj_get(cp2, 1, KH_SHARED_EVENT);
+   if (ev && ev->mtl)
+      kh_x_signal_event_cpu(ev->mtl, 1);
+   ctx_close_at(P2, P2S);
+   ctx_close_at(C, CS);
+   ctx_close_at(BAD, BADS);
+   if (!sentinel_ok())
+      fail("sentinel lost after queue-wait-ctx test");
+   kosm_host_stop(H);
+   puts("PASS queue-wait-ctx: cross-ctx GPU wait, drain, completed, unarrived, serial, self-queue, refusal unblock, closed, pad");
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1739,6 +1950,8 @@ main(int argc, char **argv)
       return test_gpu_busy();
    if (!strcmp(argv[1], "ray-query"))
       return test_ray_query();
+   if (!strcmp(argv[1], "queue-wait-ctx"))
+      return test_queue_wait_ctx();
    if (!strcmp(argv[1], "pipeline-quit"))
       return test_pipeline_quit();
    if (!strcmp(argv[1], "closex"))

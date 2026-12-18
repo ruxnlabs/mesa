@@ -40,6 +40,7 @@ struct kosm_kernel {
    uint64_t *events;
    struct kosm_region_slot *regions;
    struct kosm_loopback *loop;             /* NULL unless KOSM_LOOPBACK */
+   int fence_info_unavail;                 /* cached once if kernel lacks FENCE_INFO */
 #ifdef _WIN32
    void *win;
    uint64_t pool_bytes;
@@ -72,6 +73,13 @@ int kosm_kernel_fence(struct kosm_kernel *k, uint32_t queue, uint64_t commit_no)
  * Returns 0 or a negative errno (EOPNOTSUPP while the kernel lacks it). */
 int kosm_kernel_gate(struct kosm_kernel *k, int fd, uint32_t *event,
                     uint64_t *value);
+
+/* Inspect a sync_file for direct cross-context GPU waiting (kosm_drm.h).
+ * Returns 0 with flags_out set to PVG_KOSM_FENCE_* (or 0 to fall back to
+ * BYPASS_GATE), or a negative errno (EOPNOTSUPP / ENOTTY on old kernels). */
+int kosm_kernel_fence_info(struct kosm_kernel *k, int fd, uint32_t *flags_out,
+                           uint32_t *ctx_index, uint32_t *queue,
+                           uint32_t *open_serial, uint64_t *commit_no);
 
 /* The doorbell: only when the device page's helper_sleeping reads 1. */
 void kosm_kernel_ring_doorbell(struct kosm_kernel *k);

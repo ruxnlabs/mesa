@@ -261,9 +261,11 @@ kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
       } else if (q->show_event) {
          uint64_t wait_max = atomic_load_explicit(&q->show_wait_max,
                                                   memory_order_acquire);
-         if (wait_max > q->show_signaled) {
+         if (wait_max > q->show_cpu_signaled) {
             kh_x_signal_event_cpu(q->show_event, wait_max);
-            q->show_signaled = wait_max;
+            q->show_cpu_signaled = wait_max;
+            if (wait_max > q->show_signaled)
+               q->show_signaled = wait_max;
          }
       }
       pthread_mutex_unlock(&q->lock);
@@ -447,10 +449,13 @@ kh_commit_skipped(struct kh_queue *q, const struct kh_work *w)
 {
    if (q->show_event && w->commit_no > q->show_signaled) {
       if (!kh_no_gpu && q->mtl_queue &&
-          !atomic_load_explicit(&q->ctx->refused, memory_order_acquire))
+          !atomic_load_explicit(&q->ctx->refused, memory_order_acquire)) {
          mtl_signal_event(q->mtl_queue, q->show_event, w->commit_no);
-      else
+      } else {
          kh_x_signal_event_cpu(q->show_event, w->commit_no);
+         if (w->commit_no > q->show_cpu_signaled)
+            q->show_cpu_signaled = w->commit_no;
+      }
       q->show_signaled = w->commit_no;
    }
    kh_commit_done(q->ctx, q->index, w->commit_no, w->flags,
@@ -475,7 +480,7 @@ encode_main(void *arg)
              !(q->show_event &&
                atomic_load_explicit(&c->refused, memory_order_acquire) &&
                atomic_load_explicit(&q->show_wait_max, memory_order_acquire) >
-                  q->show_signaled))
+                  q->show_cpu_signaled))
          pthread_cond_wait(&q->cond, &q->lock);
       struct kh_work *w = q->head;
       if (w) {
@@ -491,11 +496,13 @@ encode_main(void *arg)
              atomic_load_explicit(&c->refused, memory_order_acquire)) {
             uint64_t wait_max = atomic_load_explicit(&q->show_wait_max,
                                                      memory_order_acquire);
-            if (wait_max > q->show_signaled) {
+            if (wait_max > q->show_cpu_signaled) {
                /* Refused queues may have an unsatisfied QUEUE_WAIT ahead on
                 * q->mtl_queue, so unblock show_event directly from the CPU. */
                kh_x_signal_event_cpu(q->show_event, wait_max);
-               q->show_signaled = wait_max;
+               q->show_cpu_signaled = wait_max;
+               if (wait_max > q->show_signaled)
+                  q->show_signaled = wait_max;
             }
          }
          if (stop)
@@ -513,6 +520,9 @@ encode_main(void *arg)
             mtl_signal_event(q->mtl_queue, w->event->mtl, w->value);
             if (w->event->listener_ctx)
                kh_x_notify(w->event->listener_ctx, w->event->mtl, w->value);
+         } else if (w->op == KOSM_OP_QUEUE_WAIT_CTX && w->wait_event) {
+            mtl_release(w->wait_event);
+            w->wait_event = NULL;
          }
       } else {
          switch (w->op) {
@@ -527,6 +537,14 @@ encode_main(void *arg)
          case KOSM_OP_QUEUE_WAIT:
             mtl_wait_for_event(q->mtl_queue, w->event->mtl, w->value);
             q->pending_event_wait = true;
+            break;
+         case KOSM_OP_QUEUE_WAIT_CTX:
+            if (w->wait_event) {
+               mtl_wait_for_event(q->mtl_queue, w->wait_event, w->value);
+               q->pending_event_wait = true;
+               mtl_release(w->wait_event);
+               w->wait_event = NULL;
+            }
             break;
          case KOSM_OP_QUEUE_WAIT_GATE: {
             /* hold this queue's later commits until the kernel's slot is
@@ -613,8 +631,15 @@ kh_queue_start(struct kh_ctx *c, uint32_t index)
          return false;
       mtl_command_queue_add_residency_set(q->mtl_queue, c->residency);
    }
-   if (c->host->cfg.show_wait && !q->show_event)
-      q->show_event = mtl_new_shared_event(c->host->device);
+   if (!q->show_event) {
+      void *ev = mtl_new_shared_event(c->host->device);
+      pthread_mutex_lock(&q->lock);
+      if (!q->show_event)
+         q->show_event = ev;
+      else if (ev)
+         mtl_release(ev);
+      pthread_mutex_unlock(&q->lock);
+   }
    pthread_attr_t attr;
    pthread_attr_init(&attr);
    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
@@ -760,6 +785,95 @@ kosm_host_shown(struct kosm_host *h, uint64_t seq, int shown)
 
 static bool ctx_decode(struct kosm_host *h, struct kh_ctx *c);
 
+static bool
+ctx_decode_one(struct kosm_host *h, struct kh_ctx *c)
+{
+   c->decoding = true;
+   h->decode_depth++;
+   const bool progress = ctx_decode(h, c);
+   h->decode_depth--;
+   c->decoding = false;
+   drain_deferred(h);
+   return progress;
+}
+
+/* Ring thread: retain a producer queue's per-commit MTLSharedEvent for a
+ * GPU wait (K_SHOW with KOSM_SHOW_WAIT_COMMIT or KOSM_OP_QUEUE_WAIT_CTX).
+ * Drains the producer's ring in a bounded loop if commit_no has not yet been
+ * handed, and never returns an event for an unarrived, refused, closed, or
+ * already-completed commit. */
+void *
+kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
+                      uint32_t prod_queue, uint32_t prod_serial,
+                      uint64_t commit_no, bool is_show, uint64_t seq_or_ctx)
+{
+   struct kh_ctx *prod = h->ctx[prod_ctx];
+   if (!commit_no || !prod || prod->open_serial != prod_serial ||
+       prod_queue >= prod->queues ||
+       atomic_load_explicit(&prod->refused, memory_order_acquire))
+      return NULL;
+   struct kh_queue *prod_q = &prod->q[prod_queue];
+   /* kring_drain() or a consumer context ring may run before the producer
+    * context ring, so a wait carrying a just-submitted commit can arrive
+    * while the commit is still in the producer's ring. Drain prod's ring
+    * first so handed reflects every commit the guest published, then
+    * strictly require commit_no <= prod_q->handed so an unarrived commit
+    * can never stall the waiter. */
+   if (commit_no > prod_q->handed && !prod->decoding && h->decode_depth < 4) {
+      for (int tries = 0; tries < 16 && commit_no > prod_q->handed; tries++) {
+         if (atomic_load_explicit(&prod->refused, memory_order_acquire))
+            break;
+         prod->head_seen = atomic_load_explicit(
+            (_Atomic uint64_t *)&prod->hdr->ring_head, memory_order_acquire);
+         if (prod->head_seen <= prod->tail)
+            break;
+         const uint64_t before = prod->tail;
+         const bool progress = ctx_decode_one(h, prod);
+         if (h->ctx[prod_ctx] != prod) {
+            prod = NULL;
+            break;
+         }
+         if (!progress || (prod->tail == before && prod->maps))
+            break;
+      }
+   }
+   if (!prod || h->ctx[prod_ctx] != prod ||
+       atomic_load_explicit(&prod->refused, memory_order_acquire))
+      return NULL;
+   const uint64_t done = atomic_load_explicit(
+      (_Atomic uint64_t *)&prod_q->done_upto, memory_order_acquire);
+   if (done >= commit_no)
+      return NULL;
+   if (commit_no > prod_q->handed) {
+      if (is_show) {
+         if (h->show_complaints++ < 8)
+            kh_log(h, KOSM_HOST_LOG_WARN,
+                   "K_SHOW %llu: wait commit %llu not handed (handed %llu) on ctx %u q %u",
+                   (unsigned long long)seq_or_ctx,
+                   (unsigned long long)commit_no,
+                   (unsigned long long)prod_q->handed, prod_ctx, prod_queue);
+      } else if (h->ctx_wait_complaints++ < 8) {
+         kh_log(h, KOSM_HOST_LOG_WARN,
+                "ctx %llu: QUEUE_WAIT_CTX commit %llu not handed (handed %llu) on prod ctx %u q %u",
+                (unsigned long long)seq_or_ctx,
+                (unsigned long long)commit_no,
+                (unsigned long long)prod_q->handed, prod_ctx, prod_queue);
+      }
+      return NULL;
+   }
+   if (!prod_q->show_event)
+      return NULL;
+   if (commit_no > atomic_load_explicit(&prod_q->show_wait_max,
+                                        memory_order_relaxed))
+      atomic_store_explicit(&prod_q->show_wait_max, commit_no,
+                            memory_order_seq_cst);
+   if (!atomic_load_explicit(&prod->refused, memory_order_seq_cst) &&
+       atomic_load_explicit((_Atomic uint64_t *)&prod_q->done_upto,
+                            memory_order_acquire) < commit_no)
+      return mtl_retain(prod_q->show_event);
+   return NULL;
+}
+
 /* K_SHOW: the record's own words are checked here, the surface behind the
  * mapping id by the callee, which holds the mapper. A record that is not
  * handed on is answered here, so the guest's flip never waits for nothing. */
@@ -811,68 +925,12 @@ show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t arg,
    uint64_t wait_value = 0;
    if (wait_rec && h->cfg.show_wait) {
       const uint64_t commit_no = kosm_u64_get(wait_rec->wait_commit_no);
-      struct kh_ctx *c = h->ctx[wait_rec->wait_ctx];
-      if (commit_no && c && c->open_serial == wait_rec->wait_open_serial &&
-          wait_rec->wait_queue < c->queues &&
-          !atomic_load_explicit(&c->refused, memory_order_acquire)) {
-         struct kh_queue *q = &c->q[wait_rec->wait_queue];
-         /* kring_drain() runs before ctx_decode(), so a K_SHOW carrying a
-          * just-submitted commit can arrive while the commit is still in the
-          * context ring. Drain c's ring first so handed reflects every commit
-          * the guest actually published, then strictly require commit_no <=
-          * q->handed so an unarrived commit can never stall the export queue. */
-         if (commit_no > q->handed && h->decoding != c) {
-            for (int tries = 0; tries < 16 && commit_no > q->handed; tries++) {
-               if (atomic_load_explicit(&c->refused, memory_order_acquire))
-                  break;
-               c->head_seen = atomic_load_explicit(
-                  (_Atomic uint64_t *)&c->hdr->ring_head, memory_order_acquire);
-               if (c->head_seen <= c->tail)
-                  break;
-               const uint64_t before = c->tail;
-               h->decoding = c;
-               const bool progress = ctx_decode(h, c);
-               h->decoding = NULL;
-               while (h->deferred) {
-                  struct kh_ctx *d = h->deferred;
-                  h->deferred = d->close_next;
-                  ctx_let_go(h, d);
-               }
-               if (h->ctx[wait_rec->wait_ctx] != c) {
-                  c = NULL;
-                  break;
-               }
-               if (!progress || c->tail == before)
-                  break;
-            }
-         }
-         if (c && !atomic_load_explicit(&c->refused, memory_order_acquire)) {
-            const uint64_t done = atomic_load_explicit(
-               (_Atomic uint64_t *)&q->done_upto, memory_order_acquire);
-            if (done < commit_no) {
-               if (commit_no > q->handed) {
-                  if (h->show_complaints++ < 8)
-                     kh_log(h, KOSM_HOST_LOG_WARN,
-                            "K_SHOW %llu: wait commit %llu not handed (handed %llu) on ctx %u q %u",
-                            (unsigned long long)seq,
-                            (unsigned long long)commit_no,
-                            (unsigned long long)q->handed,
-                            wait_rec->wait_ctx, wait_rec->wait_queue);
-               } else if (q->show_event) {
-                  if (commit_no > atomic_load_explicit(&q->show_wait_max,
-                                                       memory_order_relaxed))
-                     atomic_store_explicit(&q->show_wait_max, commit_no,
-                                           memory_order_seq_cst);
-                  if (!atomic_load_explicit(&c->refused, memory_order_seq_cst) &&
-                      atomic_load_explicit((_Atomic uint64_t *)&q->done_upto,
-                                           memory_order_acquire) < commit_no) {
-                     wait_event = mtl_retain(q->show_event);
-                     wait_value = commit_no;
-                  }
-               }
-            }
-         }
-      }
+      wait_event = kh_acquire_wait_event(h, wait_rec->wait_ctx,
+                                         wait_rec->wait_queue,
+                                         wait_rec->wait_open_serial, commit_no,
+                                         true, seq);
+      if (wait_event)
+         wait_value = commit_no;
    }
    const uint32_t out_format = format | (transfer ? KOSM_HOST_SHOW_PQ : 0);
    if (h->cfg.show_wait)
@@ -1151,6 +1209,10 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
       }
       if (kh_dump_on())
          dump_ring_record(c, rec, words);
+      if (!err && atomic_load_explicit(&c->refused, memory_order_acquire)) {
+         c->values_dirty = false;
+         return true;
+      }
       if (err) {
          c->values_dirty = false;
          kh_refuse_rec(c, err, c->tail, rec, words);
@@ -1295,14 +1357,7 @@ ring_main(void *arg)
             struct kh_ctx *c = h->ctx[open[k]];
             if (!c)
                continue;
-            h->decoding = c;
-            work |= ctx_decode(h, c);
-            h->decoding = NULL;
-            while (h->deferred) {
-               struct kh_ctx *d = h->deferred;
-               h->deferred = d->close_next;
-               ctx_let_go(h, d);
-            }
+            work |= ctx_decode_one(h, c);
          }
       }
       if (work || woke_idle)
@@ -1467,6 +1522,7 @@ kosm_host_start(const struct kosm_host_config *config)
       dp->caps.features |= KOSM_FEATURE_DISPLAY_ALL;
    if (h->cfg.show_wait)
       dp->caps.features |= KOSM_FEATURE_SHOW_WAIT;
+   dp->caps.features |= KOSM_FEATURE_QUEUE_WAIT_CTX;
    /* Surfaces of the helper's own keeping, where the kernel's block has the
     * line their frees are answered in. */
    if (kh_own_init(h, config->kernel_block_size)) {

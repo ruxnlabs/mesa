@@ -18,6 +18,35 @@ protocol's working name.
 
 ## Version history
 
+### Direct cross-context GPU-wait (`KOSM_FEATURE_QUEUE_WAIT_CTX`)
+
+The optional `KOSM_FEATURE_QUEUE_WAIT_CTX` (bit 21) adds context-ring record
+`KOSM_OP_QUEUE_WAIT_CTX` (0x1b, 7 words, `struct kosm_queue_wait_ctx`, 28 bytes,
+4-byte aligned, `arg` = consumer queue index). It orders a consumer queue's
+subsequent Metal commits directly after a producer context/queue's
+`producer_commit_no` on the host GPU using the producer queue's per-commit
+monotonic `MTLSharedEvent`, eliminating the `BYPASS_GATE` event slot,
+`dma_fence` callback, guest completion IRQ, and gate doorbell round trip.
+
+Fields: `hdr` (`op = 0x1b`, `words = 7`, `arg = consumer_queue`), `producer_ctx`
+(`0..KOSM_MAX_CONTEXTS-1`), `producer_queue` (`0..KOSM_MAX_QUEUES-1`),
+`producer_open_serial` (`K_CTX_OPEN.open_serial`), `producer_commit_no`
+(`kosm_u64`), and `pad` (must be zero per the zero rule). Invalid
+`consumer_queue`, nonzero `pad`, or out-of-range `producer_ctx`/`producer_queue`
+refuse the consumer context (`KOSM_ERR_OP`/`KOSM_ERR_RANGE`).
+
+If `producer_commit_no` is zero, or the producer context is absent, reopened
+(`open_serial` mismatch), refused, has fewer queues than `producer_queue + 1`,
+is already completed through `producer_commit_no`, or names the same
+`(context, queue)` as the consumer (Metal queues are already FIFO in commit
+order), the record is a clean no-op and never refuses the consumer context. If
+`producer_commit_no` has not yet been handed on the producer queue, the ring
+thread drains the producer's ring in a bounded loop first; if the commit has
+still not arrived, the helper logs a rate-limited warning and skips the wait so
+a consumer can never stall on an unarrived commit. Refused or closing producer
+contexts advance their per-queue `MTLSharedEvent` from the CPU so pending
+cross-context waits never deadlock.
+
 ### Display GPU-fence pipelining (`KOSM_FEATURE_SHOW_WAIT`)
 
 The optional `KOSM_FEATURE_SHOW_WAIT` (bit 20) allows `K_SHOW` to carry a

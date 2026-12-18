@@ -821,6 +821,16 @@ lb_ring_record(struct kosm_loopback *lb, const uint32_t *r, uint32_t words,
       CHECK(e->event < k->events_count, KOSM_ERR_RANGE, "gate slot");
       break;
    }
+   case KOSM_OP_QUEUE_WAIT_CTX: {
+      SIZE(struct kosm_queue_wait_ctx);
+      CHECK(arg < k->queues, KOSM_ERR_RANGE, "queue");
+      const struct kosm_queue_wait_ctx *w = (const void *)r;
+      CHECK(w->pad == 0, KOSM_ERR_OP, "pad");
+      CHECK(w->producer_ctx < KOSM_MAX_CONTEXTS &&
+               w->producer_queue < KOSM_MAX_QUEUES,
+            KOSM_ERR_RANGE, "producer");
+      break;
+   }
    case KOSM_OP_EVENT_SET: {
       SIZE(struct kosm_event_set); ARG0();
       const struct kosm_event_set *e = (const void *)r;
@@ -1409,6 +1419,31 @@ kosm_kernel_gate(struct kosm_kernel *k, int fd, uint32_t *event, uint64_t *value
    if (ret == 0) {
       *event = g.event;
       *value = g.value;
+   }
+   return ret;
+}
+
+int
+kosm_kernel_fence_info(struct kosm_kernel *k, int fd, uint32_t *flags_out,
+                       uint32_t *ctx_index, uint32_t *queue,
+                       uint32_t *open_serial, uint64_t *commit_no)
+{
+   if (k->loop)
+      return -EOPNOTSUPP;
+   if (__atomic_load_n(&k->fence_info_unavail, __ATOMIC_RELAXED))
+      return -EOPNOTSUPP;
+   struct drm_pvg_kosm_fence_info info = {.fd = fd};
+   int ret = kosm_ioctl(k->fd, DRM_IOCTL_PVG_KOSM_FENCE_INFO, &info);
+   if (ret == -EOPNOTSUPP || ret == -ENOTTY) {
+      __atomic_store_n(&k->fence_info_unavail, 1, __ATOMIC_RELAXED);
+      return ret;
+   }
+   if (ret == 0) {
+      *flags_out = info.flags;
+      *ctx_index = info.ctx_index;
+      *queue = info.queue;
+      *open_serial = info.open_serial;
+      *commit_no = info.commit_no;
    }
    return ret;
 }

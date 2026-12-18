@@ -2068,6 +2068,8 @@ hand(struct kh_ctx *c, uint32_t queue, struct kh_work *w)
 {
    struct kh_queue *q = &c->q[queue];
    if (!kh_queue_start(c, queue)) {
+      if (w->op == KOSM_OP_QUEUE_WAIT_CTX && w->wait_event)
+         mtl_release(w->wait_event);
       free(w);
       return KOSM_ERR_NO_MEMORY;
    }
@@ -2172,6 +2174,48 @@ queue_event(struct kh_ctx *c, const struct kosm_queue_event *e, uint32_t op,
    w->ring_end = end;
    /* an event destroyed later is buried behind this queue's handed commit;
     * the work holds it only until it is encoded, which comes first */
+   return hand(c, arg, w);
+}
+
+static uint32_t
+queue_wait_ctx(struct kh_ctx *c, const struct kosm_queue_wait_ctx *r,
+               uint32_t arg, uint64_t end)
+{
+   if (r->pad)
+      return KOSM_ERR_OP;
+   if (arg >= c->queues)
+      return arg & ~0xfu ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+   if (r->producer_ctx >= KOSM_MAX_CONTEXTS ||
+       r->producer_queue >= KOSM_MAX_QUEUES)
+      return KOSM_ERR_RANGE;
+   const uint64_t commit_no = kosm_u64_get(r->producer_commit_no);
+   struct kosm_host *h = c->host;
+   struct kh_ctx *prod = h->ctx[r->producer_ctx];
+   if (!commit_no || !prod || prod->open_serial != r->producer_open_serial ||
+       r->producer_queue >= prod->queues ||
+       atomic_load_explicit(&prod->refused, memory_order_acquire))
+      return KOSM_ERR_NONE;
+   /* Metal queues are already FIFO in commit order: same context & queue needs no wait. */
+   if (prod == c && r->producer_queue == arg)
+      return KOSM_ERR_NONE;
+   void *ev = kh_acquire_wait_event(h, r->producer_ctx, r->producer_queue,
+                                    r->producer_open_serial, commit_no, false,
+                                    c->index);
+   if (!ev)
+      return KOSM_ERR_NONE;
+   if (atomic_load_explicit(&c->refused, memory_order_acquire)) {
+      mtl_release(ev);
+      return KOSM_ERR_NONE;
+   }
+   struct kh_work *w = calloc(1, sizeof(*w));
+   if (!w) {
+      mtl_release(ev);
+      return KOSM_ERR_NO_MEMORY;
+   }
+   w->op = KOSM_OP_QUEUE_WAIT_CTX;
+   w->wait_event = ev;
+   w->value = commit_no;
+   w->ring_end = end;
    return hand(c, arg, w);
 }
 
@@ -2322,6 +2366,9 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
    case KOSM_OP_QUEUE_WAIT_GATE:
       FIXED(struct kosm_queue_event);
       return queue_event(c, (const void *)rec, op, arg, end);
+   case KOSM_OP_QUEUE_WAIT_CTX:
+      FIXED(struct kosm_queue_wait_ctx);
+      return queue_wait_ctx(c, (const void *)rec, arg, end);
    case KOSM_OP_EVENT_SET:
       FIXED(struct kosm_event_set);
       return event_set(c, (const void *)rec, arg);
@@ -4277,6 +4324,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          if (q->show_event) {
             kh_x_signal_event_cpu(q->show_event, w->commit_no);
             q->show_signaled = w->commit_no;
+            if (w->commit_no > q->show_cpu_signaled)
+               q->show_cpu_signaled = w->commit_no;
          }
          kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
       } else if (!kh_x_sparse_bind(q, w)) {
@@ -4335,6 +4384,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       if (q->show_event) {
          kh_x_signal_event_cpu(q->show_event, w->commit_no);
          q->show_signaled = w->commit_no;
+         if (w->commit_no > q->show_cpu_signaled)
+            q->show_cpu_signaled = w->commit_no;
       }
       kh_x_pool_drain(&pool);
       kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);

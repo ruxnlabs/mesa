@@ -196,6 +196,8 @@ enum kosm_op {
    KOSM_OP_TIME_SAMPLE = 0x18, /* not needed since 1.1 (clock line) */
    KOSM_OP_CAPTURE = 0x19,
    KOSM_OP_CHUNKS_READY = 0x1a,
+   /* context ring: cross-context GPU wait (KOSM_FEATURE_QUEUE_WAIT_CTX) */
+   KOSM_OP_QUEUE_WAIT_CTX = 0x1b, /* kosm_queue_wait_ctx */
 
    /* kernel ring (final) */
    KOSM_OP_K_CTX_OPEN = 0x30,
@@ -360,6 +362,8 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 #define KOSM_FEATURE_MESH_RANGE        (1u << 19)
 /* K_SHOW accepts KOSM_SHOW_WAIT_COMMIT (struct kosm_k_show_wait). */
 #define KOSM_FEATURE_SHOW_WAIT         (1u << 20)
+/* Context ring accepts KOSM_OP_QUEUE_WAIT_CTX (struct kosm_queue_wait_ctx). */
+#define KOSM_FEATURE_QUEUE_WAIT_CTX    (1u << 21)
 #define KOSM_FEATURE_LOGIC_OP          (1u << 23) /* render/mesh arg bits 4..8 */
 
 struct kosm_caps {

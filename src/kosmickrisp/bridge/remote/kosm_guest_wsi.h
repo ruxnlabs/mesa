@@ -65,29 +65,52 @@ void kosm_wsi_surface_free(struct kosm_kernel *k, struct kosm_wsi_surface *s);
 int kosm_wsi_last_fence(struct kosm_kernel *k, uint32_t queue,
                        uint64_t commit_no);
 
-/* Fence-in gates waiting for a queue's next COMMIT. */
+/* Fence-in waits queued for a queue's next COMMIT: either a direct
+ * cross-context GPU wait (KOSM_OP_QUEUE_WAIT_CTX) or a kernel gate slot
+ * (KOSM_OP_QUEUE_WAIT_GATE). */
+enum kosm_wsi_wait_kind {
+   KOSM_WSI_WAIT_NONE = 0,
+   KOSM_WSI_WAIT_GATE,
+   KOSM_WSI_WAIT_CTX,
+};
+
+struct kosm_wsi_wait {
+   uint32_t kind;             /* KOSM_WSI_WAIT_* */
+   uint32_t slot;             /* GATE: event slot; CTX: producer_ctx */
+   uint32_t producer_queue;   /* CTX: producer_queue */
+   uint32_t producer_serial;  /* CTX: producer_open_serial */
+   uint64_t value;            /* GATE: gate value; CTX: producer_commit_no */
+};
+
 #define KOSM_WSI_MAX_GATES 8u
 struct kosm_wsi_gates {
    uint32_t count;
-   uint32_t slot[KOSM_WSI_MAX_GATES];
-   uint64_t value[KOSM_WSI_MAX_GATES];
+   struct kosm_wsi_wait wait[KOSM_WSI_MAX_GATES];
 };
 
 /* Acquire a kernel gate for sync_file fd without touching queue state. */
 bool kosm_wsi_gate_acquire(struct kosm_kernel *k, int fd, uint32_t *slot,
                           uint64_t *value);
 
-/* mtl_device_add_fence_in: hands fd (stays the caller's) to the kernel's
- * gate and keeps the event slot for the queue's next commit. false when the
- * kernel has no gate (EOPNOTSUPP) or the gates are full: the caller waits on
- * the CPU, as bridge/pvg's false means. Called under the queue's lock. */
+/* Acquire a direct cross-context wait (or already-signaled no-op, or fallback
+ * kernel gate) for sync_file fd without touching queue state. */
+bool kosm_wsi_wait_acquire(struct kosm_kernel *k, int fd,
+                           struct kosm_wsi_wait *out);
+
+/* mtl_device_add_fence_in: hands fd (stays the caller's) to FENCE_INFO /
+ * BYPASS_GATE and keeps the wait for the queue's next commit. false when the
+ * kernel has no gate (EOPNOTSUPP) or the queue's waits are full: the caller
+ * waits on the CPU, as bridge/pvg's false means. Called under the queue's lock. */
 bool kosm_wsi_fence_in(struct kosm_kernel *k, struct kosm_wsi_gates *gates,
                       int fd);
 
-/* Right before a queue's COMMIT is written to the ring: writes one
- * QUEUE_WAIT_GATE record per kept gate into out (room records), empties the
- * gates, returns the records written. Records are kosm_queue_event, arg =
- * queue. Called under the queue's lock. */
+/* Right before a queue's COMMIT is written to the ring: moves up to room
+ * queued waits into out, empties the taken slots, and returns the count.
+ * Called under the queue's lock. */
+uint32_t kosm_wsi_waits_take(struct kosm_wsi_gates *gates,
+                             struct kosm_wsi_wait *out, uint32_t room);
+
+/* Legacy helper: writes QUEUE_WAIT_GATE records for queued gate waits. */
 uint32_t kosm_wsi_gates_take(struct kosm_wsi_gates *gates, uint32_t queue,
                             struct kosm_queue_event *out, uint32_t room);
 
