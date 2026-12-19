@@ -751,6 +751,43 @@ kvk_qp_release(struct kvk_host_query_pool *hqp)
 static void kvk_compile_job_run(struct kvk_compile_pool *pool, struct kvk_compile_job *j);
 
 static bool
+kvk_pipe_promote(struct kh_vk_ctx *vk, struct kvk_host_obj *o)
+{
+   if (__builtin_expect(atomic_load_explicit(&o->state, memory_order_acquire) != KVK_OBJ_STATE_PENDING, 1))
+      return false;
+   struct kvk_compile_pool *pool = vk->vhost ? vk->vhost->compile_pool : NULL;
+   if (!pool)
+      return false;
+   bool promoted = false;
+   /* Lock order is strictly vk->compile_lock -> pool->lock (never reversed). */
+   pthread_mutex_lock(&vk->compile_lock);
+   if (atomic_load_explicit(&o->state, memory_order_acquire) == KVK_OBJ_STATE_PENDING && o->extra) {
+      struct kvk_compile_job *j = o->extra;
+      pthread_mutex_lock(&pool->lock);
+      if (j->queued && pool->head != j) {
+         if (j->prev)
+            j->prev->next = j->next;
+         if (j->next)
+            j->next->prev = j->prev;
+         else
+            pool->tail = j->prev;
+         j->prev = NULL;
+         j->next = pool->head;
+         if (pool->head)
+            pool->head->prev = j;
+         else
+            pool->tail = j;
+         pool->head = j;
+         promoted = true;
+         pthread_cond_broadcast(&pool->cond);
+      }
+      pthread_mutex_unlock(&pool->lock);
+   }
+   pthread_mutex_unlock(&vk->compile_lock);
+   return promoted;
+}
+
+static bool
 kvk_pipe_wait(struct kh_vk_ctx *vk, struct kvk_host_obj *o)
 {
    uint8_t st = atomic_load_explicit(&o->state, memory_order_acquire);
@@ -5852,6 +5889,98 @@ kvk_hq_note_query_write(struct kvk_host_queue *hq, struct kvk_host_query_pool *h
 }
 
 static void
+kvk_cb_prioritize_pipelines(struct kh_vk_ctx *vk, struct kosm_ref first, uint32_t depth)
+{
+   if (depth > KVK_MAX_SECONDARY_DEPTH)
+      return;
+   struct kh_ctx *c = vk->ctx;
+   struct kosm_ref cur = first;
+   struct kh_region *r = NULL;
+
+   for (uint32_t chunks = 0; chunks < KVK_MAX_CHUNKS_PER_CB; chunks++) {
+      if (r)
+         kh_vk_region_unpin(r);
+      r = kvk_region_pin(c, cur.region);
+      if (!r || !r->ptr || (cur.offset & 3u) || cur.offset >= r->size) {
+         if (r)
+            kh_vk_region_unpin(r);
+         return;
+      }
+      uint64_t pos = cur.offset;
+      bool jumped = false;
+
+      while (pos + 4u <= r->size) {
+         uint32_t hdr;
+         memcpy(&hdr, r->ptr + pos, 4);
+         uint32_t op = KVK_CMD_OP(hdr);
+         uint32_t words = KVK_CMD_WORDS(hdr);
+
+         if (op == KVK_CMD_END) {
+            kh_vk_region_unpin(r);
+            return;
+         }
+
+         uint32_t total_bytes;
+         const uint8_t *body;
+         uint32_t body_bytes;
+         if (__builtin_expect(words == 0, 0)) {
+            if (pos + 8u > r->size) {
+               kh_vk_region_unpin(r);
+               return;
+            }
+            uint32_t ext_words;
+            memcpy(&ext_words, r->ptr + pos + 4u, 4);
+            if (ext_words < 2 || (uint64_t)ext_words * 4ull > r->size - pos) {
+               kh_vk_region_unpin(r);
+               return;
+            }
+            total_bytes = ext_words * 4u;
+            body = r->ptr + pos + 8u;
+            body_bytes = total_bytes - 8u;
+         } else {
+            total_bytes = words * 4u;
+            if (__builtin_expect((uint64_t)total_bytes > r->size - pos, 0)) {
+               kh_vk_region_unpin(r);
+               return;
+            }
+            body = r->ptr + pos + 4u;
+            body_bytes = total_bytes - 4u;
+         }
+         pos += total_bytes;
+
+         if (op == KVK_CMD_JUMP) {
+            if (body_bytes >= sizeof(struct kosm_ref)) {
+               memcpy(&cur, body, sizeof(cur));
+               jumped = true;
+               break;
+            }
+         } else if (op == KVK_CMD_CALL_SECONDARY) {
+            if (body_bytes >= sizeof(struct kosm_ref)) {
+               struct kosm_ref sec;
+               memcpy(&sec, body, sizeof(sec));
+               kvk_cb_prioritize_pipelines(vk, sec, depth + 1u);
+            }
+         } else if (op == KVK_CMD_BIND_PIPELINE) {
+            if (body_bytes >= sizeof(uint32_t)) {
+               uint32_t pipe_id;
+               memcpy(&pipe_id, body, sizeof(pipe_id));
+               struct kvk_host_obj *po = kvk_obj_get(vk, pipe_id, KVK_OBJ_PIPELINE);
+               if (po)
+                  kvk_pipe_promote(vk, po);
+            }
+         }
+      }
+
+      if (!jumped) {
+         kh_vk_region_unpin(r);
+         return;
+      }
+   }
+   if (r)
+      kh_vk_region_unpin(r);
+}
+
+static void
 kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
                     VkCommandBuffer cb, struct kosm_ref first, uint32_t depth,
                     struct kvk_replay_state *rst)
@@ -8616,6 +8745,18 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
          hq->coalesce_wait_count = sub.wait_count;
       }
       kvk_open_queues_add(vk, hq);
+   }
+
+   /* When background/cold pipelines are still compiling, promote every pipeline
+    * referenced by this submit's command buffers to the front of compile_pool
+    * so all compile workers build the current frame's pipelines in parallel
+    * instead of kvk-decode compiling them serially one by one. */
+   if (__builtin_expect(atomic_load_explicit(&c->pending_compiles, memory_order_acquire) > 0, 0)) {
+      for (uint32_t i = 0; i < sub.cb_count; i++) {
+         struct kosm_ref cref;
+         memcpy(&cref, &cb_chunks[i], sizeof(cref));
+         kvk_cb_prioritize_pipelines(vk, cref, 0);
+      }
    }
 
    /* Record each guest command buffer into its own clean native VkCommandBuffer
