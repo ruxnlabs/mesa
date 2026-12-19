@@ -548,8 +548,14 @@ kk_set_statistics(struct kk_cmd_buffer *cmd, const struct kk_query_pool *pool,
    struct kk_per_draw_data *draw = &cmd->state.gfx.per_draw_data;
    u_foreach_bit(i, pool->vk.pipeline_statistics) {
       if (i < KK_STAT_COUNT) {
-         struct kk_descriptor_state *desc = i == KK_STAT(COMPUTE_SHADER_INVOCATIONS)
-            ? &cmd->state.cs.descriptors : &cmd->state.gfx.descriptors;
+         struct kk_descriptor_state *desc;
+         if (i == KK_STAT(COMPUTE_SHADER_INVOCATIONS)) {
+            cmd->cs_used = true;
+            desc = &cmd->state.cs.descriptors;
+         } else {
+            cmd->gfx_used = true;
+            desc = &cmd->state.gfx.descriptors;
+         }
          desc->root.statistics[i] = addr;
          desc->root_dirty = true;
       } else if (BITFIELD_BIT(i) == VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT) {

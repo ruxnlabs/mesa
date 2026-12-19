@@ -69,6 +69,9 @@ struct kk_descriptor_set_layout {
    /* Number of descriptors in the layout */
    uint32_t descriptor_count;
 
+   /* True if any binding has immutable samplers */
+   bool has_immutable_samplers;
+
    /* Address to the embedded sampler descriptor buffer.
     *
     * This is allocated from nvk_device::heap and has the size

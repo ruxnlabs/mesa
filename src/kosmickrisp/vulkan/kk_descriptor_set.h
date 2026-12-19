@@ -21,6 +21,28 @@
 #include "util/u_dynarray.h"
 #include "util/vma.h"
 
+#if KK_PVG && !KK_REMOTE
+#define KK_PVG_TRACKING 1
+#else
+#define KK_PVG_TRACKING 0
+#endif
+
+#define KK_DESC_SET_SLAB_SIZE (64u * 1024u)
+#define KK_DESC_SET_FREE_MAX  1024u
+
+enum kk_desc_set_alloc_kind {
+   KK_DESC_SET_ALLOC_HEAP = 0,
+   KK_DESC_SET_ALLOC_SLAB = 1,
+   KK_DESC_SET_ALLOC_FREELIST = 2,
+};
+
+struct kk_desc_set_slab {
+   struct list_head link;
+   uint32_t capacity;
+   uint32_t used;
+   /* 8-byte aligned payload follows */
+};
+
 struct kk_descriptor_set_layout;
 struct kk_bo;
 
@@ -31,6 +53,16 @@ struct kk_descriptor_pool {
 
    struct kk_bo *bo;
    struct util_vma_heap heap;
+
+   bool can_free;
+   bool use_bump;
+   uint32_t max_sets;
+   uint64_t bump_offset;
+   struct list_head set_slabs;
+   struct kk_desc_set_slab *cur_slab;
+   uint64_t slab_bytes;
+   struct list_head free_set_objs;
+   uint32_t free_set_obj_count;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_descriptor_pool, base, VkDescriptorPool,
@@ -49,8 +81,9 @@ struct kk_descriptor_set {
    void *mapped_ptr;
    uint64_t addr;
    uint32_t size;
+   uint8_t alloc_kind;
 
-#if KK_PVG
+#if KK_PVG_TRACKING
    simple_mtx_t pvg_lock;
    bool pvg_use_all;
    bool pvg_tex_dirty;
@@ -82,7 +115,7 @@ kk_descriptor_set_addr(const struct kk_descriptor_set *set)
 struct kk_push_descriptor_set {
    uint8_t data[KK_PUSH_DESCRIPTOR_SET_SIZE];
    struct kk_descriptor_set_layout *layout;
-#if KK_PVG
+#if KK_PVG_TRACKING
    uint32_t pvg_ids[KK_PUSH_MAX_PVG_IDS];
    uint32_t pvg_id_count;
    uint32_t pvg_rw_ids[KK_PUSH_MAX_PVG_IDS];
@@ -91,7 +124,7 @@ struct kk_push_descriptor_set {
 #endif
 };
 
-#if KK_PVG
+#if KK_PVG_TRACKING
 void kk_descriptor_set_emit_pvg_uses(struct kk_descriptor_set *set,
                                      void *encoder, uint8_t stages);
 #endif

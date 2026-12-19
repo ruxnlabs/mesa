@@ -236,6 +236,17 @@ kk_queue_commit_batch(struct kk_queue *queue, mtl_command_buffer **cmds,
    if (count == 0u)
       return;
 
+#if KK_REMOTE
+   if (queue->commit_options && kk_cmd_reset_pool_enabled()) {
+      kosm_commit_options_clear(queue->commit_options);
+      mtl_commit_options_add_feedback_handler(queue->commit_options, callback,
+                                              user_data);
+      mtl_command_queue_commit(queue->mtl_handle, cmds, count,
+                               queue->commit_options);
+      return;
+   }
+#endif
+
    mtl_commit_options *options = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(options, callback, user_data);
 
@@ -732,6 +743,8 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
 #if !KK_REMOTE
    mtl_command_queue_add_residency_set(queue->mtl_handle,
                                        dev->residency_set.handle);
+#else
+   queue->commit_options = mtl_new_commit_options();
 #endif
 
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
@@ -758,6 +771,9 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
 #if !KK_REMOTE
    mtl_command_queue_remove_residency_set(queue->mtl_handle,
                                           dev->residency_set.handle);
+#else
+   mtl_release(queue->commit_options);
+   queue->commit_options = NULL;
 #endif
    mtl_release(queue->mtl_handle);
 

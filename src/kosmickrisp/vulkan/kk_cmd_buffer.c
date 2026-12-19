@@ -29,9 +29,17 @@
 #include "vk_pipeline_layout.h"
 #include "vk_util.h"
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
+
+DEBUG_GET_ONCE_BOOL_OPTION(kk_cmd_reset_pool, "KK_CMD_RESET_POOL", true)
+
+bool
+kk_cmd_reset_pool_enabled(void)
+{
+   return debug_get_option_kk_cmd_reset_pool();
+}
 
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
-#include "util/u_debug.h"
 /* Auto supplies defaults only. Explicit disables and limits still apply. */
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_auto_draws, "KK_KOSM_AUTO_DRAWS", false)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_small_draws, "KK_KOSM_SMALL_DRAWS",
@@ -74,22 +82,67 @@ kk_pass_merge_enabled(void)
 #endif
 }
 
-static void
-kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
-                         struct kk_descriptor_state *desc)
-{
-   struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+#define KK_CMD_DYNARRAY_MAX_CAP (64u * 1024u)
 
-   for (unsigned i = 0; i < KK_MAX_SETS; i++) {
-      vk_free(&pool->vk.alloc, desc->push[i]);
-      desc->push[i] = NULL;
+static inline void
+kk_dynarray_reset(struct util_dynarray *buf, bool release)
+{
+   if (release || !kk_cmd_reset_pool_enabled() ||
+       buf->capacity > KK_CMD_DYNARRAY_MAX_CAP) {
+      util_dynarray_fini(buf);
+      *buf = UTIL_DYNARRAY_INIT;
+   } else {
+      util_dynarray_clear(buf);
    }
 }
 
 static void
-kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+kk_push_cache_release(struct kk_cmd_buffer *cmd, bool release_resources)
 {
    struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+   const bool keep = !release_resources && kk_cmd_reset_pool_enabled();
+
+   for (unsigned bp = 0; bp < 2; bp++) {
+      uint32_t mask = cmd->push_cache_mask[bp];
+      if (!mask)
+         continue;
+
+      if (!keep) {
+         u_foreach_bit(s, mask) {
+            vk_free(&pool->vk.alloc, cmd->push_cache[bp][s]);
+            cmd->push_cache[bp][s] = NULL;
+         }
+         cmd->push_cache_mask[bp] = 0u;
+      } else {
+         uint32_t kept = 0u;
+         u_foreach_bit(s, mask) {
+            if (kept < KK_PUSH_CACHE_MAX) {
+               cmd->push_cache[bp][s]->layout = NULL;
+#if KK_PVG_TRACKING
+               cmd->push_cache[bp][s]->pvg_id_count = 0;
+               cmd->push_cache[bp][s]->pvg_rw_id_count = 0;
+               cmd->push_cache[bp][s]->pvg_use_all = false;
+#endif
+               kept++;
+            } else {
+               vk_free(&pool->vk.alloc, cmd->push_cache[bp][s]);
+               cmd->push_cache[bp][s] = NULL;
+               cmd->push_cache_mask[bp] &= ~BITFIELD_BIT(s);
+            }
+         }
+      }
+   }
+
+   cmd->state.gfx.descriptors.push_dirty = 0u;
+   cmd->state.cs.descriptors.push_dirty = 0u;
+}
+
+static void
+kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd,
+                         bool release_resources)
+{
+   struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+   const bool pool_reuse = !release_resources && kk_cmd_reset_pool_enabled();
 
    if (cmd->mesh_replay_event) {
       mtl_release(cmd->mesh_replay_event);
@@ -98,21 +151,67 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    }
 
    kk_cmd_release_dynamic_ds_state(cmd);
-   kk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
-   kk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
 
-   kk_cmd_pool_free_bo_list(pool, &cmd->uploader.bos);
+#if KK_REMOTE
+   if (cmd->state.gfx.render_pass_descriptor != NULL) {
+      if (cmd->state.gfx.render_pass_descriptor == cmd->cached_rpd) {
+         kosm_render_pass_descriptor_reset(cmd->cached_rpd);
+      } else {
+         mtl_release(cmd->state.gfx.render_pass_descriptor);
+      }
+      cmd->state.gfx.render_pass_descriptor = NULL;
+   }
+   if (!pool_reuse && cmd->cached_rpd != NULL) {
+      mtl_release(cmd->cached_rpd);
+      cmd->cached_rpd = NULL;
+   }
+#else
+   if (cmd->state.gfx.render_pass_descriptor != NULL) {
+      mtl_release(cmd->state.gfx.render_pass_descriptor);
+      cmd->state.gfx.render_pass_descriptor = NULL;
+   }
+#endif
 
-   /* Release all BOs used as descriptor buffers for submissions */
-   cmd->gpu_bo = NULL;
+   kk_push_cache_release(cmd, release_resources);
+
+   if (pool_reuse && !list_is_empty(&cmd->uploader.bos)) {
+      struct kk_cmd_bo *first =
+         list_first_entry(&cmd->uploader.bos, struct kk_cmd_bo, link);
+      list_del(&first->link);
+      kk_cmd_pool_free_bo_list(pool, &cmd->uploader.bos);
+      list_add(&first->link, &cmd->uploader.bos);
+      cmd->uploader.bo = first->bo;
+      cmd->uploader.offset = 0u;
+   } else {
+      kk_cmd_pool_free_bo_list(pool, &cmd->uploader.bos);
+      cmd->uploader.bo = NULL;
+      cmd->uploader.offset = 0u;
+   }
+
+   if (cmd->gpu_bo != NULL) {
+      if (pool_reuse && cmd->gpu_bo->size_B == (2u << 20) &&
+          pool->free_gpu_bo == NULL) {
+         pool->free_gpu_bo = cmd->gpu_bo;
+      } else {
+         kk_destroy_bo(dev, cmd->gpu_bo);
+      }
+      cmd->gpu_bo = NULL;
+   }
    cmd->gpu_offset = 0u;
+
+   /* Release all non-standard large BOs */
    util_dynarray_foreach(&cmd->large_bos, struct kk_bo *, bo) {
       kk_destroy_bo(dev, *bo);
    }
-   util_dynarray_clear(&cmd->large_bos);
-   util_dynarray_clear(&cmd->post_render_writes);
-   util_dynarray_clear(&cmd->ts_resolves);
-   util_dynarray_clear(&cmd->ts_stage_map);
+   kk_dynarray_reset(&cmd->large_bos, release_resources);
+   kk_dynarray_reset(&cmd->post_render_writes, release_resources);
+   kk_dynarray_reset(&cmd->ts_resolves, release_resources);
+   kk_dynarray_reset(&cmd->ts_stage_map, release_resources);
+
+#if KK_REMOTE
+   if (release_resources && cmd->metal.cmd_buf != NULL)
+      kosm_cmdbuf_release_stream(cmd->metal.cmd_buf);
+#endif
 }
 
 /* Ends Metal command buffer recording and returns allocator to pool for reuse */
@@ -184,7 +283,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    vk_command_buffer_finish(&cmd->vk);
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
-   kk_cmd_release_resources(dev, cmd);
+   kk_cmd_release_resources(dev, cmd, true);
    util_dynarray_fini(&cmd->large_bos);
    util_dynarray_fini(&cmd->post_render_writes);
    util_dynarray_fini(&cmd->ts_resolves);
@@ -256,7 +355,7 @@ alloc_fail:
 }
 
 static void
-kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd, bool release_resources)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
@@ -266,14 +365,33 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
 
    /* Ensure closed command buffer so we can start it again */
    end_recording(cmd);
-   kk_cmd_release_resources(dev, cmd);
+   kk_cmd_release_resources(dev, cmd, release_resources);
 
-   cmd->uploader.bo = NULL;
-   cmd->uploader.offset = 0;
-
-   memset(&cmd->state, 0, sizeof(cmd->state));
+   if (kk_cmd_reset_pool_enabled()) {
+      /* _dynamic_vi and _dynamic_sl are unconditionally zeroed immediately
+       * afterwards by vk_command_buffer_reset -> vk_dynamic_graphics_state_clear. */
+      memset(&cmd->state.gfx, 0,
+             offsetof(struct kk_graphics_state, _dynamic_vi));
+      if (cmd->cs_used)
+         memset(&cmd->state.cs, 0, sizeof(cmd->state.cs));
+      memset(&cmd->state.cond_render, 0, sizeof(cmd->state.cond_render));
+      memset(cmd->state.shaders, 0, sizeof(cmd->state.shaders));
+      cmd->state.root_addr = 0u;
+      cmd->state.dirty_shaders = 0u;
+   } else {
+      memset(&cmd->state, 0, sizeof(cmd->state));
+   }
+   cmd->gfx_used = false;
+   cmd->cs_used = false;
    cmd->uses_heap = false;
    cmd->in_meta = false;
+
+   /* Always scrub KK_KOSM_AUTO_DRAWS small-draw cache (points into uploader BO). */
+   cmd->small_draw_limit = 0u;
+   cmd->multi_draws = false;
+   cmd->auto_draws = false;
+   memset(cmd->small_capacity, 0, sizeof(cmd->small_capacity));
+   memset(cmd->small_indices, 0, sizeof(cmd->small_indices));
 
    cmd->barrier.pending.after = 0u;
    cmd->barrier.pending.before = 0u;
@@ -288,17 +406,20 @@ kk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
 {
    struct kk_cmd_buffer *cmd =
       container_of(vk_cmd_buffer, struct kk_cmd_buffer, vk);
+   const bool release_resources =
+      (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) != 0;
 
-   kk_reset_cmd_buffer_internal(cmd);
-#if KK_PVG
+   kk_reset_cmd_buffer_internal(cmd, release_resources);
+#if KK_PVG_TRACKING
    /* Also how the Vulkan pool takes back a freed command buffer. */
-   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)
+   if (release_resources)
       pvg_command_buffer_give_back(cmd->metal.cmd_buf);
 #endif
    vk_command_buffer_reset(&cmd->vk);
    cmd->submitted = false;
    cmd->enqueue_for_replay = false;
    cmd->one_time_submit = false;
+   cmd->simultaneous_use = false;
 }
 
 const struct vk_command_buffer_ops kk_cmd_buffer_ops = {
@@ -1000,11 +1121,13 @@ kk_CmdBindDescriptorSets2KHR(
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
 
    if (pBindDescriptorSetsInfo->stageFlags & vk_shader_stages_from_bind_point(VK_PIPELINE_BIND_POINT_GRAPHICS)) {
+      cmd->gfx_used = true;
       kk_bind_descriptor_sets(&cmd->state.gfx.descriptors,
                               pBindDescriptorSetsInfo);
    }
 
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      cmd->cs_used = true;
       kk_bind_descriptor_sets(&cmd->state.cs.descriptors,
                               pBindDescriptorSetsInfo);
    }
@@ -1017,20 +1140,37 @@ kk_cmd_push_descriptors(struct kk_cmd_buffer *cmd,
                         uint32_t set)
 {
    assert(set < KK_MAX_SETS);
+   const unsigned bp = (desc == &cmd->state.cs.descriptors) ? 1u : 0u;
+   if (bp)
+      cmd->cs_used = true;
+   else
+      cmd->gfx_used = true;
+
    if (unlikely(desc->push[set] == NULL)) {
-      size_t size = sizeof(*desc->push[set]);
-      desc->push[set] = vk_zalloc(&cmd->vk.pool->alloc, size, 8,
-                                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (unlikely(desc->push[set] == NULL)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-         return NULL;
+      if (cmd->push_cache[bp][set] != NULL) {
+         desc->push[set] = cmd->push_cache[bp][set];
+         if (desc->push[set]->layout != set_layout)
+            memset(desc->push[set]->data, 0, sizeof(desc->push[set]->data));
+      } else {
+         size_t size = sizeof(*desc->push[set]);
+         desc->push[set] = vk_zalloc(&cmd->vk.pool->alloc, size, 8,
+                                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         if (unlikely(desc->push[set] == NULL)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return NULL;
+         }
+         cmd->push_cache[bp][set] = desc->push[set];
+         cmd->push_cache_mask[bp] |= BITFIELD_BIT(set);
       }
+   } else if (desc->push[set]->layout != set_layout) {
+      memset(desc->push[set]->data, 0, sizeof(desc->push[set]->data));
    }
 
    /* Pushing descriptors replaces whatever sets are bound */
-#if KK_PVG
+#if KK_PVG_TRACKING
    if (desc->push[set]->layout != set_layout || desc->sets[set] != NULL) {
       desc->push[set]->pvg_id_count = 0;
+      desc->push[set]->pvg_rw_id_count = 0;
       desc->push[set]->pvg_use_all = false;
    }
 #endif
@@ -1093,11 +1233,15 @@ kk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
 
-   if (pPushConstantsInfo->stageFlags & vk_shader_stages_from_bind_point(VK_PIPELINE_BIND_POINT_GRAPHICS))
+   if (pPushConstantsInfo->stageFlags & vk_shader_stages_from_bind_point(VK_PIPELINE_BIND_POINT_GRAPHICS)) {
+      cmd->gfx_used = true;
       kk_push_constants(cmd, &cmd->state.gfx.descriptors, pPushConstantsInfo);
+   }
 
-   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      cmd->cs_used = true;
       kk_push_constants(cmd, &cmd->state.cs.descriptors, pPushConstantsInfo);
+   }
 }
 
 void
@@ -1216,16 +1360,29 @@ kk_pool_alloc_gpu(struct kk_cmd_buffer *cmd, uint32_t size_B,
       const uint32_t chunk_B = 2u << 20;
       const uint32_t alloc_B = MAX2(chunk_B, size_B);
       struct kk_bo *buffer = NULL;
-      const VkResult result =
-         kk_alloc_bo_private(dev, &cmd->vk.base, alloc_B, align_B, &buffer);
-      if (result != VK_SUCCESS) {
-         vk_command_buffer_set_error(&cmd->vk, result);
-         return (struct kk_ptr){0};
+      if (size_B <= chunk_B && cmd->gpu_bo == NULL &&
+          kk_cmd_reset_pool_enabled()) {
+         struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+         if (pool->free_gpu_bo != NULL) {
+            buffer = pool->free_gpu_bo;
+            pool->free_gpu_bo = NULL;
+         }
       }
-      util_dynarray_append(&cmd->large_bos, buffer);
+      if (buffer == NULL) {
+         const VkResult result =
+            kk_alloc_bo_private(dev, &cmd->vk.base, alloc_B, align_B, &buffer);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            return (struct kk_ptr){0};
+         }
+      }
       if (size_B <= chunk_B) {
+         if (cmd->gpu_bo != NULL)
+            util_dynarray_append(&cmd->large_bos, cmd->gpu_bo);
          cmd->gpu_bo = buffer;
          cmd->gpu_offset = size_B;
+      } else {
+         util_dynarray_append(&cmd->large_bos, buffer);
       }
       return (struct kk_ptr){
          .gpu = buffer->gpu,
@@ -1356,7 +1513,7 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
    if (unlikely(!data_gpu.gpu))
       return;
 
-#if KK_PVG
+#if KK_PVG_TRACKING
    pvg_encoder_set_bound_tracking(encoder);
 #endif
 

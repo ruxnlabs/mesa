@@ -95,6 +95,9 @@ enum kosm_type {
    KOSM_T_ACCELERATION_STRUCTURE,
 };
 
+#define KOSM_OBJ_POOLED    (1u << 31)
+#define KOSM_OBJ_TYPE_MASK 0x7fffffffu
+
 /* Every handle the bridge hands out starts with this. */
 struct kosm_object {
    uint32_t type;
@@ -104,6 +107,7 @@ struct kosm_object {
 
 void *kosm_object_new(size_t size, enum kosm_type type,
                      void (*destroy)(struct kosm_object *object));
+bool kosm_reset_pool_enabled(void);
 
 /* A function of the seam that Kosmodrom does not carry yet says so once, on
  * stderr, and the caller gets an error or a null object. */
@@ -390,13 +394,22 @@ struct kosm_encoder {
    bool render;
 };
 
+#define KOSM_FREE_REC_MAX          32u
+#define KOSM_REC_RETAINED_MAX_CAP  (16u * 1024u)
+#define KOSM_FREE_PENDING_MAX      32u
+#define KOSM_PENDING_DYNARRAY_CAP  4096u
+
 struct kosm_cmdbuf {
    struct kosm_object base;
    struct kosm_device *dev;
    struct kosm_rec *rec;     /* the open recording, or NULL */
    uint64_t rec_no;
-   void *retained_cache[4];
-   uint8_t retained_cache_next;
+   struct {
+      void *obj;
+      uint32_t gen;
+   } retained_ht[64];
+   uint32_t retained_gen;
+   struct kosm_encoder enc_slot[2];
    bool ended, committed, failed;
    struct util_dynarray tables; /* struct kosm_table *, retained */
    /* the stream */
@@ -503,6 +516,7 @@ struct kosm_device {
    /* recordings and their objects: under life_lock */
    pthread_mutex_t life_lock;
    uint64_t next_rec;
+   struct util_dynarray free_recs; /* struct kosm_rec * */
 
    /* memory: under mem_lock */
    pthread_mutex_t mem_lock;
@@ -541,6 +555,7 @@ struct kosm_device {
    pthread_mutex_t queue_lock;
    pthread_cond_t queue_cond;
    struct kosm_queue *queues[KOSM_MAX_QUEUES];
+   struct util_dynarray free_pending; /* struct kosm_pending * */
    uint32_t feedback_in_flight;
    uint64_t compl_tail;
    uint64_t last_commit_no[KOSM_MAX_QUEUES];
@@ -584,6 +599,7 @@ int kosm_wait(struct kosm_device *dev, uint32_t what, uint32_t index,
              uint64_t value, int64_t timeout_ns);
 void kosm_hobj_release(struct kosm_device *dev, struct kosm_hobj *h);
 struct kosm_named *kosm_as_new(struct kosm_device *dev, uint32_t id);
+void kosm_rec_release_retained(struct kosm_rec *rec);
 void kosm_rec_done(struct kosm_device *dev, struct kosm_rec *rec);
 void kosm_rec_complete(struct kosm_device *dev, struct kosm_rec *rec);
 void kosm_device_poll(struct kosm_device *dev);

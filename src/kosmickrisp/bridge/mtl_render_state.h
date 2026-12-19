@@ -21,6 +21,7 @@ enum VkStencilOp;
 
 /* Render pass descriptor */
 mtl_render_pass_descriptor *mtl_new_render_pass_descriptor(void);
+void kosm_render_pass_descriptor_reset(mtl_render_pass_descriptor *descriptor);
 
 mtl_render_pass_attachment_descriptor *
 mtl_render_pass_descriptor_get_color_attachment(

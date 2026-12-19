@@ -339,6 +339,28 @@ mtl_new_render_pass_descriptor(void)
    return d;
 }
 
+void
+kosm_render_pass_descriptor_reset(mtl_render_pass_descriptor *descriptor)
+{
+   struct kosm_render_pass_descriptor *d = descriptor;
+   if (!d)
+      return;
+   for (unsigned i = 0; i < KOSM_ATTS; i++) {
+      mtl_release(d->att[i].texture);
+      mtl_release(d->att[i].resolve);
+   }
+   mtl_release(d->visibility);
+   memset(d->att, 0, sizeof(d->att));
+   d->width = 0;
+   d->height = 0;
+   d->layers = 1;
+   d->samples = 1;
+   d->positions = 0;
+   d->visibility = NULL;
+   for (unsigned i = 0; i < KOSM_ATTS; i++)
+      d->att[i].store = MTL_STORE_ACTION_STORE;
+}
+
 mtl_render_pass_attachment_descriptor *
 mtl_render_pass_descriptor_get_color_attachment(
    mtl_render_pass_descriptor *descriptor, uint32_t index)

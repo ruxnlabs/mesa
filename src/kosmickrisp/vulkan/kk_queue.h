@@ -22,6 +22,9 @@
 struct kk_queue {
    struct vk_queue vk;
    struct mtl_command_queue *mtl_handle;
+#if KK_REMOTE
+   mtl_commit_options *commit_options;
+#endif
 
    /* Resources for command buffer re-recording. These are required for
     * SIMULTANEOUS_USE command buffers where the same command buffer can be

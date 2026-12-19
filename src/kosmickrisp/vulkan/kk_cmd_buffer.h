@@ -89,7 +89,7 @@ struct kk_descriptor_state {
    struct kk_push_descriptor_set *push[KK_MAX_SETS];
 };
 
-#if KK_PVG
+#if KK_PVG_TRACKING
 #include "kosmickrisp/bridge/pvg/pvg_render.h"
 
 static inline void
@@ -376,6 +376,16 @@ struct kk_cmd_buffer {
    /* Owned large BOs */
    struct util_dynarray large_bos;
 
+   /* Retained push descriptor buffers across soft resets (0=gfx, 1=cs). */
+#define KK_PUSH_CACHE_MAX 4u
+   struct kk_push_descriptor_set *push_cache[2][KK_MAX_SETS];
+   uint32_t push_cache_mask[2];
+#if KK_REMOTE
+   mtl_render_pass_descriptor *cached_rpd;
+#endif
+   bool gfx_used;
+   bool cs_used;
+
    /* Does the command buffer use the geometry heap? */
    bool uses_heap;
    /* True while inside kk_meta_begin .. kk_meta_end. */
@@ -422,6 +432,8 @@ VK_DEFINE_HANDLE_CASTS(kk_cmd_buffer, vk.base, VkCommandBuffer,
 
 extern const struct vk_command_buffer_ops kk_cmd_buffer_ops;
 
+bool kk_cmd_reset_pool_enabled(void);
+
 static inline struct kk_device *
 kk_cmd_buffer_device(struct kk_cmd_buffer *cmd)
 {
@@ -440,8 +452,10 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
 {
    switch (bind_point) {
    case VK_PIPELINE_BIND_POINT_GRAPHICS:
+      cmd->gfx_used = true;
       return &cmd->state.gfx.descriptors;
    case VK_PIPELINE_BIND_POINT_COMPUTE:
+      cmd->cs_used = true;
       return &cmd->state.cs.descriptors;
    default:
       UNREACHABLE("Unhandled bind point");

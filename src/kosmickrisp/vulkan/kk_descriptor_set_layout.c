@@ -184,6 +184,7 @@ kk_CreateDescriptorSetLayout(VkDevice device,
    layout->vk.destroy = kk_descriptor_set_layout_destroy;
    layout->flags = pCreateInfo->flags;
    layout->binding_count = num_bindings;
+   layout->has_immutable_samplers = immutable_sampler_count > 0;
 
    for (uint32_t j = 0; j < pCreateInfo->bindingCount; j++) {
       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[j];
