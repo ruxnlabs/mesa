@@ -30,15 +30,34 @@
  * PROTOCOL.md section 5 says) and one encode thread per context queue, and
  * calls Metal through this tree's bridge/ *.m files.
  *
- * GUESTHOUSE_KOSM_MAP_ASYNC=1 enables one mapping worker for data regions
- * of 8 MiB and above. The ring thread still publishes the GPU addresses
- * and residency changes before decoding the affected context. Surfaces,
- * record dumps and requests that do not fit the queue stay synchronous.
+ * GUESTHOUSE_KOSM_MAP_ASYNC (default 1; set 0 to disable) enables one mapping
+ * worker for data regions of 8 MiB and above. The ring thread still publishes
+ * the GPU addresses and residency changes before decoding the affected context.
+ * Surfaces, record dumps and requests that do not fit the queue stay synchronous.
+ *
+ * GUESTHOUSE_KOSM_BG_QOS (default background; overrides utility|default|
+ * initiated|inherit) sets the QoS class of background worker threads
+ * (kosm-pipe-*, kosm-map, kosm-close, kvk-compile, kosm.pipelines); blocking
+ * draws temporarily boost pipeline workers to user-initiated.
+ *
+ * GUESTHOUSE_KOSM_RAISE (default 1; 0 disables, 2 selects time-constraint RT)
+ * raises the ring thread to bounded timeshare priority 63 while it sleeps most
+ * of its 20 ms window and drops it to base priority under continuous flood.
  *
  * GUESTHOUSE_KOSM_PIPE_ASYNC (default 1; set 0 to disable) offloads library
  * compilation cache misses and dependent function/pipeline creation to a
  * dedicated worker pool so the ring thread, display flips and other contexts
  * are not stalled during shader compilation.
+ *
+ * GUESTHOUSE_KOSM_COALESCE (default auto; numeric 1..16 overrides) controls
+ * adaptive submit coalescing on queues based on in-flight GPU work
+ * (submitted_seq - completed_seq): idle GPU flushes immediately (1), 1 in
+ * flight batches up to 2, >=2 in flight batches up to 4 (or 8 in Split-ICD
+ * when semaphore-chained).
+ *
+ * GUESTHOUSE_KOSM_RP_MERGE (default 1; set 0 to disable) enables conservative
+ * driver-side merging of back-to-back compatible render passes within the same
+ * command buffer.
  *
  * Every pointer handed in stays owned by the caller and must stay mapped
  * until kosm_host_stop() returned. All callbacks may be called from the
@@ -154,6 +173,9 @@ typedef void (*kosm_host_log_fn)(void *user, int level, const char *line);
 /* Opt in to packed 10-bit textures; the callback receives the storage
  * format with KOSM_HOST_SHOW_PQ set only for a PQ/BT.2020 SHOW. */
 #define KOSM_HOST_OWNED_SCANOUT_HDR10 (1ull << 1)
+/* Opt in to zero-copy helper-owned IOSurface backing for scanout-eligible
+ * owned surfaces (kosm_host_own_surface_iosurface). */
+#define KOSM_HOST_OWNED_SCANOUT_ZERO_COPY (1ull << 2)
 #define KOSM_HOST_SHOW_PQ (1u << 31)
 
 struct kosm_host_config {
@@ -249,6 +271,26 @@ void *kosm_host_own_surface_texture(struct kosm_host *host, uint32_t mapping_id,
                                     uint32_t width, uint32_t height,
                                     uint32_t pitch);
 
+/* Optional custom IOSurface allocator for zero-copy helper-owned scanout
+ * surfaces. Returns a retained IOSurfaceRef (+1) matching width, height,
+ * pitch, format and size, or NULL to decline zero-copy for this surface. */
+typedef void *(*kosm_host_surface_alloc_fn)(void *user, uint32_t width,
+                                            uint32_t height, uint32_t pitch,
+                                            uint32_t format, uint64_t size);
+
+/* Installs (or clears when alloc == NULL) a custom IOSurface allocator for
+ * scanout-eligible owned surfaces. Safe to call after kosm_host_start(). */
+void kosm_host_set_surface_allocator(struct kosm_host *host,
+                                     kosm_host_surface_alloc_fn alloc,
+                                     void *user);
+
+/* Returns a retained IOSurfaceRef (+1, caller CFReleases) backing an owned
+ * surface when zero-copy scanout backing is active for mapping_id and matches
+ * width, height and pitch; NULL if backed by guest RAM or not found. */
+void *kosm_host_own_surface_iosurface(struct kosm_host *host,
+                                      uint32_t mapping_id, uint32_t width,
+                                      uint32_t height, uint32_t pitch);
+
 /* The dylib's id<MTLDevice>, not retained: valid until kosm_host_stop(). */
 void *kosm_host_metal_device(struct kosm_host *host);
 
@@ -286,6 +328,65 @@ void kosm_host_stats(struct kosm_host *host, struct kosm_host_stats *out);
 /* Percentage of one recent second covered by completed guest GPU work.
  * Negative until measured, or when the feedback history is incomplete. */
 double kosm_host_gpu_busy_percent(struct kosm_host *host);
+
+/* Telemetry for adaptive submit coalescing and conservative render-pass merging. */
+struct kosm_host_refine_stats {
+   uint64_t adaptive_flush_idle;
+   uint64_t adaptive_coalesced_batches;
+   uint64_t adaptive_max_batch;
+   uint64_t rp_total;
+   uint64_t rp_merged;
+};
+void kosm_host_refine_stats(struct kosm_host *host,
+                            struct kosm_host_refine_stats *out);
+
+/* Zero-copy video decode IOSurface binding (KOSM_FEATURE_VDEC_IOSURFACE).
+ * FourCC matches DRM_FORMAT_NV12 ('NV12') and DRM_FORMAT_P010 ('P010'). */
+#define KOSM_VDEC_FMT_NV12 0x3231564eu
+#define KOSM_VDEC_FMT_P010 0x30313050u
+
+struct kosm_host_vdec_info {
+   uint32_t surface_id;       /* KOSM_SURFACE_OWN | (KOSM_VDEC_SURFACE_BASE + slot) */
+   uint32_t width;
+   uint32_t height;
+   uint32_t fourcc;           /* KOSM_VDEC_FMT_NV12 or KOSM_VDEC_FMT_P010 */
+   uint32_t plane_count;      /* 2 */
+   uint32_t y_stride;
+   uint32_t uv_stride;
+   uint32_t iosurface_id;
+   uint64_t pts;
+};
+
+/* Binds a hardware-decoded IOSurfaceRef into the vdec surface slot named by
+ * surface_id (either raw 16000..16031 or with KOSM_SURFACE_OWN set). Retains
+ * the IOSurface, increments its use count, and creates zero-copy read-only
+ * Metal textures for its Y and UV planes. host may be NULL to bind into the
+ * process-wide device registry shared with kosm_host instances. Returns 0 on
+ * success, negative errno-like code on error. */
+int kosm_host_vdec_bind_iosurface(struct kosm_host *host, uint32_t surface_id,
+                                  void *iosurface_ref, uint32_t width,
+                                  uint32_t height, uint32_t fourcc,
+                                  uint64_t pts);
+
+/* Unbinds surface_id, dropping the table's reference to the IOSurface and its
+ * cached Metal textures. Existing MTLTextures held by callers stay valid until
+ * released. Returns 0 on success, negative if not bound. */
+int kosm_host_vdec_unbind_iosurface(struct kosm_host *host, uint32_t surface_id);
+
+/* Returns a retained (+1) id<MTLTexture> for a bound vdec surface:
+ *   plane == 0: Y plane (R8Unorm for NV12, R16Unorm for P010), ShaderRead
+ *   plane == 1: UV plane (RG8Unorm for NV12, RG16Unorm for P010), ShaderRead
+ *   plane == 2: GPU-converted BGRA8Unorm texture (BT.709 video range, zero CPU copy)
+ * Caller releases with CFRelease / mtl_release. Returns NULL if absent. */
+void *kosm_host_vdec_plane_texture(struct kosm_host *host, uint32_t surface_id,
+                                   uint32_t plane);
+
+/* Copies metadata for a bound vdec surface into *out. Returns 0 on success. */
+int kosm_host_vdec_query(struct kosm_host *host, uint32_t surface_id,
+                         struct kosm_host_vdec_info *out);
+
+/* Number of currently bound vdec IOSurface slots (for diagnostics/leak checks). */
+uint32_t kosm_host_vdec_count(struct kosm_host *host);
 
 #ifdef __cplusplus
 }

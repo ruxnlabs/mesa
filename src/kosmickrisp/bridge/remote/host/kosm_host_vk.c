@@ -170,7 +170,7 @@ struct kh_vk_host {
    uint32_t device_local_mem_type;
    uint32_t host_import_mem_type;
 
-   /* E-core async pipeline compilation pool (4 workers) */
+   /* Async compilation pool shared by all Split-ICD contexts. */
    struct kvk_compile_pool *compile_pool;
 };
 
@@ -222,7 +222,7 @@ struct kvk_host_obj {
    uint16_t refcount;
    uint32_t dev_id;
    uint32_t aux;
-   uint32_t pad;
+   bool compile_requested; /* kvk-decode only, cleared on object ID reuse */
    uint64_t vk_handle;
    void *extra;
 };
@@ -491,9 +491,12 @@ struct kvk_compile_job {
    struct kh_vk_ctx *vk;
    struct kvk_host_dev *hdev;
    struct kvk_host_obj *pipe_obj;
+   uint64_t requested_submit; /* valid in the priority prefix, under pool->lock */
    uint32_t pipe_id;
    bool is_compute;
    bool queued;
+   bool priority;        /* promoted by a submit, under pool->lock */
+   bool priority_active; /* running on a worker with priority_running held */
    _Atomic uint32_t detached;
    uint8_t *payload;
    uint32_t payload_size;
@@ -505,14 +508,24 @@ struct kvk_compile_job {
 };
 
 struct kvk_compile_pool {
+   struct kosm_host *host;
    pthread_t threads[KVK_COMPILE_WORKERS];
+   pthread_override_t ov[KVK_COMPILE_WORKERS];
    uint32_t nthreads;
    pthread_mutex_t lock;
    pthread_cond_t cond;
    struct kvk_compile_job *head, *tail;
+   /* Last job in the FIFO prefix requested by command buffers, or NULL. */
+   struct kvk_compile_job *priority_tail;
+   uint32_t priority_running;
+   uint32_t boost_waiters;
+   uint32_t sleepers;
+   bool boost_active;
+   bool boosted;
    bool stop;
    _Atomic uint64_t compiled_gfx;
    _Atomic uint64_t compiled_comp;
+   _Atomic uint64_t boosts;
 };
 
 struct kvk_pending_submit {
@@ -524,10 +537,22 @@ struct kvk_pending_submit {
    uint32_t fence_slot;
    uint64_t fence_val;
    bool failed;
+   bool has_commands;
    uint32_t query_count;
    struct kvk_submit_query_range *queries;
    uint32_t tl_count;
    struct kvk_tl_signal tl_signals[];
+};
+
+/* KOSM_VK_COMPILE_LOG=1. Per context, under compile_lock except for the
+ * queue depths under pool->lock. start_ns is immutable once the threads
+ * start and zero disables all measurements. */
+struct kvk_compile_stats {
+   uint64_t start_ns, last_log_ns;
+   uint64_t enqueued, done, failed, cancelled, promoted;
+   uint64_t waits, stolen, assisted, wait_ns, max_wait_ns, waiting_since_ns;
+   uint32_t queued, peak_queued;
+   uint32_t peak_pending, max_wait_id, max_assist_id, waiting_id;
 };
 
 struct kh_vk_ctx {
@@ -552,6 +577,7 @@ struct kh_vk_ctx {
    pthread_mutex_t compile_lock;
    pthread_cond_t compile_cond;
    uint32_t pending_compiles;
+   struct kvk_compile_stats compile_stats;
 
    /* kvk-complete thread */
    pthread_t complete_thread;
@@ -561,9 +587,11 @@ struct kh_vk_ctx {
    pthread_cond_t complete_drain_cond;
    struct kvk_pending_submit *complete_head, *complete_tail;
    bool complete_stop;
+   bool logged_submit, logged_commands; /* kvk-complete only */
 
    /* Wave 3A: Host submit coalescing state & telemetry */
    bool coalesce_enabled;
+   bool coalesce_adaptive;
    uint32_t coalesce_max;
    uint64_t idle_spin_ns;
    uint64_t coalesce_spin_ns;
@@ -750,45 +778,145 @@ kvk_qp_release(struct kvk_host_query_pool *hqp)
 
 static void kvk_compile_job_run(struct kvk_compile_pool *pool, struct kvk_compile_job *j);
 
-static bool
+static void
+kvk_compile_stats_init(struct kh_vk_ctx *vk)
+{
+   const char *opt = getenv("KOSM_VK_COMPILE_LOG");
+   if (opt && strcmp(opt, "1") == 0)
+      vk->compile_stats.start_ns = kh_now_ns();
+}
+
+/* Log a snapshot outside both compile locks. done includes failed and
+ * cancelled jobs. pending includes running jobs, queued excludes them. */
+static void
+kvk_compile_report(struct kh_ctx *c, const struct kvk_compile_stats *s,
+                   const char *event, uint64_t now)
+{
+   kh_log(c->host, KOSM_HOST_LOG_INFO,
+          "ctx %u (pid %u): vk-split compile %s elapsed_us=%llu pending=%llu peak=%u "
+          "queued=%u peak_queued=%u promoted=%llu done=%llu failed=%llu cancelled=%llu "
+          "waits=%llu stolen=%llu assisted=%llu wait_us=%llu max_wait_us=%llu "
+          "max_id=%u max_assist_id=%u waiting_id=%u waiting_us=%llu",
+          c->index, c->pid, event, (now - s->start_ns) / 1000ull,
+          (unsigned long long)(s->enqueued - s->done), s->peak_pending,
+          s->queued, s->peak_queued, (unsigned long long)s->promoted, (unsigned long long)s->done,
+          (unsigned long long)s->failed, (unsigned long long)s->cancelled,
+          (unsigned long long)s->waits, (unsigned long long)s->stolen, (unsigned long long)s->assisted,
+          s->wait_ns / 1000ull, s->max_wait_ns / 1000ull, s->max_wait_id, s->max_assist_id,
+          s->waiting_id, s->waiting_since_ns ? (now - s->waiting_since_ns) / 1000ull : 0ull);
+}
+
+/* The pool lock protects the list and its priority boundary. Both worker
+ * dequeue and inline compilation can take the last job in the prefix. */
+static void
+kvk_compile_unlink_locked(struct kvk_compile_pool *pool, struct kvk_compile_job *j)
+{
+   if (pool->priority_tail == j)
+      pool->priority_tail = j->prev;
+   if (j->prev)
+      j->prev->next = j->next;
+   else
+      pool->head = j->next;
+   if (j->next)
+      j->next->prev = j->prev;
+   else
+      pool->tail = j->prev;
+   j->prev = j->next = NULL;
+   j->queued = false;
+   if (j->vk->compile_stats.start_ns)
+      j->vk->compile_stats.queued--;
+}
+
+static void
+kvk_compile_insert_locked(struct kvk_compile_pool *pool, struct kvk_compile_job *j,
+                          struct kvk_compile_job *prev)
+{
+   j->prev = prev;
+   j->next = prev ? prev->next : pool->head;
+   if (j->next)
+      j->next->prev = j;
+   else
+      pool->tail = j;
+   if (prev)
+      prev->next = j;
+   else
+      pool->head = j;
+   j->queued = true;
+   struct kvk_compile_stats *s = &j->vk->compile_stats;
+   if (s->start_ns) {
+      s->queued++;
+      if (s->queued > s->peak_queued)
+         s->peak_queued = s->queued;
+   }
+}
+
+/* Called under pool->lock. Boosts background compile workers to P-cores while
+ * any command-buffer-requested pipeline is queued/running or a draw waits. */
+static void
+kvk_compile_boost_update_locked(struct kvk_compile_pool *pool)
+{
+   if (!pool->boost_active)
+      return;
+   const bool want = pool->priority_tail != NULL ||
+                     pool->priority_running > 0 ||
+                     pool->boost_waiters > 0;
+   if (want == pool->boosted)
+      return;
+   if (want) {
+      for (uint32_t i = 0; i < pool->nthreads; i++)
+         pool->ov[i] = pthread_override_qos_class_start_np(
+            pool->threads[i], QOS_CLASS_USER_INITIATED, 0);
+      pool->boosted = true;
+      atomic_fetch_add_explicit(&pool->boosts, 1, memory_order_relaxed);
+   } else {
+      for (uint32_t i = 0; i < pool->nthreads; i++) {
+         if (pool->ov[i]) {
+            pthread_override_qos_class_end_np(pool->ov[i]);
+            pool->ov[i] = NULL;
+         }
+      }
+      pool->boosted = false;
+   }
+}
+
+static void
 kvk_pipe_promote(struct kh_vk_ctx *vk, struct kvk_host_obj *o)
 {
-   if (__builtin_expect(atomic_load_explicit(&o->state, memory_order_acquire) != KVK_OBJ_STATE_PENDING, 1))
-      return false;
+   if (o->compile_requested ||
+       atomic_load_explicit(&o->state, memory_order_acquire) != KVK_OBJ_STATE_PENDING)
+      return;
    struct kvk_compile_pool *pool = vk->vhost ? vk->vhost->compile_pool : NULL;
    if (!pool)
-      return false;
-   bool promoted = false;
+      return;
+   /* Only kvk-decode scans CBs. A job never goes back to the background
+    * queue, so repeated binds of this object need neither lock again. */
+   o->compile_requested = true;
    /* Lock order is strictly vk->compile_lock -> pool->lock (never reversed). */
    pthread_mutex_lock(&vk->compile_lock);
    if (atomic_load_explicit(&o->state, memory_order_acquire) == KVK_OBJ_STATE_PENDING && o->extra) {
       struct kvk_compile_job *j = o->extra;
       pthread_mutex_lock(&pool->lock);
-      if (j->queued && pool->head != j) {
-         if (j->prev)
-            j->prev->next = j->next;
-         if (j->next)
-            j->next->prev = j->prev;
-         else
-            pool->tail = j->prev;
-         j->prev = NULL;
-         j->next = pool->head;
-         if (pool->head)
-            pool->head->prev = j;
-         else
-            pool->tail = j;
-         pool->head = j;
-         promoted = true;
-         pthread_cond_broadcast(&pool->cond);
+      if (j->queued) {
+         /* Preserve first-use order across CBs and secondary calls. Only
+          * enqueue adds work and needs to signal a sleeping worker. */
+         if (j->prev != pool->priority_tail) {
+            kvk_compile_unlink_locked(pool, j);
+            kvk_compile_insert_locked(pool, j, pool->priority_tail);
+         }
+         pool->priority_tail = j;
+         j->priority = true;
+         j->requested_submit = vk->guest_submits;
+         kvk_compile_boost_update_locked(pool);
+         if (vk->compile_stats.start_ns)
+            vk->compile_stats.promoted++;
       }
       pthread_mutex_unlock(&pool->lock);
    }
    pthread_mutex_unlock(&vk->compile_lock);
-   return promoted;
 }
 
 static bool
-kvk_pipe_wait(struct kh_vk_ctx *vk, struct kvk_host_obj *o)
+kvk_pipe_wait(struct kh_vk_ctx *vk, struct kvk_host_obj *o, uint32_t id)
 {
    uint8_t st = atomic_load_explicit(&o->state, memory_order_acquire);
    if (__builtin_expect(st == KVK_OBJ_STATE_READY, 1))
@@ -798,6 +926,9 @@ kvk_pipe_wait(struct kh_vk_ctx *vk, struct kvk_host_obj *o)
 
    struct kvk_compile_pool *pool = vk->vhost ? vk->vhost->compile_pool : NULL;
    struct kvk_compile_job *stolen = NULL;
+   uint32_t assist_id = KVK_ID_NONE;
+   struct kvk_compile_stats *s = &vk->compile_stats;
+   const uint64_t start = s->start_ns ? kh_now_ns() : 0;
 
    /* Lock order is strictly vk->compile_lock -> pool->lock (never reversed).
     * If the needed pipeline is still waiting in the FIFO behind background
@@ -809,29 +940,66 @@ kvk_pipe_wait(struct kh_vk_ctx *vk, struct kvk_host_obj *o)
       struct kvk_compile_job *j = o->extra;
       pthread_mutex_lock(&pool->lock);
       if (j->queued) {
-         if (j->prev)
-            j->prev->next = j->next;
-         else
-            pool->head = j->next;
-         if (j->next)
-            j->next->prev = j->prev;
-         else
-            pool->tail = j->prev;
-         j->prev = NULL;
-         j->next = NULL;
-         j->queued = false;
          stolen = j;
+      } else if (!pool->sleepers && pool->priority_tail &&
+                 pool->head->vk == vk && pool->head->requested_submit == vk->guest_submits &&
+                 !atomic_load_explicit(&pool->head->detached, memory_order_acquire)) {
+         /* A worker owns this bind. Use the decoder for at most one more
+          * required compile from this same submit while the pool is busy.
+          * guest_submits advances only after recording all its CBs. */
+         stolen = pool->head;
+         assist_id = stolen->pipe_id;
+      }
+      if (stolen) {
+         kvk_compile_unlink_locked(pool, stolen);
+         kvk_compile_boost_update_locked(pool);
       }
       pthread_mutex_unlock(&pool->lock);
+   }
+   if (start) {
+      s->waits++;
+      s->stolen += stolen != NULL && !assist_id;
+      s->assisted += assist_id != KVK_ID_NONE;
+      s->waiting_id = id;
+      s->waiting_since_ns = start;
    }
    if (stolen) {
       pthread_mutex_unlock(&vk->compile_lock);
       kvk_compile_job_run(pool, stolen);
       st = atomic_load_explicit(&o->state, memory_order_acquire);
-      return st == KVK_OBJ_STATE_READY;
+      if (!start && st != KVK_OBJ_STATE_PENDING)
+         return st == KVK_OBJ_STATE_READY;
+      pthread_mutex_lock(&vk->compile_lock);
    }
+   bool boosted_wait = false;
+   if (pool && atomic_load_explicit(&o->state, memory_order_acquire) == KVK_OBJ_STATE_PENDING) {
+      pthread_mutex_lock(&pool->lock);
+      pool->boost_waiters++;
+      kvk_compile_boost_update_locked(pool);
+      pthread_mutex_unlock(&pool->lock);
+      boosted_wait = true;
+   }
+   /* Finishing a later compile says nothing about the original bind. */
    while ((st = atomic_load_explicit(&o->state, memory_order_acquire)) == KVK_OBJ_STATE_PENDING)
       pthread_cond_wait(&vk->compile_cond, &vk->compile_lock);
+   if (boosted_wait) {
+      pthread_mutex_lock(&pool->lock);
+      if (pool->boost_waiters > 0)
+         pool->boost_waiters--;
+      kvk_compile_boost_update_locked(pool);
+      pthread_mutex_unlock(&pool->lock);
+   }
+   if (start) {
+      uint64_t elapsed = kh_now_ns() - start;
+      s->waiting_id = 0;
+      s->waiting_since_ns = 0;
+      s->wait_ns += elapsed;
+      if (elapsed > s->max_wait_ns) {
+         s->max_wait_ns = elapsed;
+         s->max_wait_id = id;
+         s->max_assist_id = assist_id;
+      }
+   }
    pthread_mutex_unlock(&vk->compile_lock);
    return st == KVK_OBJ_STATE_READY;
 }
@@ -3131,7 +3299,7 @@ kvk_build_compute_pipeline(struct kvk_host_dev *hdev,
 }
 
 /* ------------------------------------------------------------------------
- * E-core async pipeline compilation pool (4 workers, QOS_CLASS_UTILITY)
+ * Async pipeline compilation pool (kh_bg_qos + priority/waiter P-core boost)
  * ------------------------------------------------------------------------ */
 
 static void
@@ -3193,7 +3361,8 @@ kvk_compile_job_run(struct kvk_compile_pool *pool, struct kvk_compile_job *j)
     * so device teardown cannot free hdev concurrently. */
    bool destroy_now = false;
    pthread_mutex_lock(&vk->compile_lock);
-   if (atomic_load_explicit(&j->detached, memory_order_acquire) != 0) {
+   const bool detached = atomic_load_explicit(&j->detached, memory_order_acquire) != 0;
+   if (detached) {
       destroy_now = (pipe != VK_NULL_HANDLE);
    } else if (res == VK_SUCCESS && pipe) {
       j->pipe_obj->vk_handle = (uint64_t)(uintptr_t)pipe;
@@ -3209,11 +3378,39 @@ kvk_compile_job_run(struct kvk_compile_pool *pool, struct kvk_compile_job *j)
    if (destroy_now && j->hdev && j->hdev->dev && j->hdev->fn.DestroyPipeline)
       j->hdev->fn.DestroyPipeline(j->hdev->dev, pipe, NULL);
 
+   struct kvk_compile_stats snapshot;
+   bool report = false;
    pthread_mutex_lock(&vk->compile_lock);
    vk->pending_compiles--;
+   struct kvk_compile_stats *s = &vk->compile_stats;
+   if (s->start_ns) {
+      s->done++;
+      if (cancelled || detached)
+         s->cancelled++;
+      else if (res != VK_SUCCESS || !pipe)
+         s->failed++;
+      uint64_t now = kh_now_ns();
+      if (s->done == 1 || now - s->last_log_ns >= 1000000000ull) {
+         s->last_log_ns = now;
+         pthread_mutex_lock(&pool->lock);
+         snapshot = *s;
+         pthread_mutex_unlock(&pool->lock);
+         report = true;
+      }
+   }
    pthread_cond_broadcast(&vk->compile_cond);
    pthread_mutex_unlock(&vk->compile_lock);
 
+   /* c is still pinned, but vk may already be draining. */
+   if (report)
+      kvk_compile_report(c, &snapshot, "progress", snapshot.last_log_ns);
+   if (j->priority_active) {
+      pthread_mutex_lock(&pool->lock);
+      if (pool->priority_running > 0)
+         pool->priority_running--;
+      kvk_compile_boost_update_locked(pool);
+      pthread_mutex_unlock(&pool->lock);
+   }
    free(j->payload);
    free(j);
    atomic_fetch_sub_explicit(&c->pending_compiles, 1, memory_order_acq_rel);
@@ -3224,25 +3421,29 @@ kvk_compile_worker_main(void *arg)
 {
    struct kvk_compile_pool *pool = arg;
    pthread_setname_np("kvk-compile");
-   pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+   if (pool->host)
+      kh_apply_thread_qos(pool->host, "kvk-compile", kh_bg_qos(NULL), NULL);
+   else
+      pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 
    for (;;) {
       pthread_mutex_lock(&pool->lock);
-      while (!pool->head && !pool->stop)
+      while (!pool->head && !pool->stop) {
+         pool->sleepers++;
          pthread_cond_wait(&pool->cond, &pool->lock);
+         pool->sleepers--;
+      }
       struct kvk_compile_job *j = pool->head;
       if (!j) {
          pthread_mutex_unlock(&pool->lock);
          break;
       }
-      pool->head = j->next;
-      if (pool->head)
-         pool->head->prev = NULL;
-      else
-         pool->tail = NULL;
-      j->prev = NULL;
-      j->next = NULL;
-      j->queued = false;
+      kvk_compile_unlink_locked(pool, j);
+      if (j->priority) {
+         j->priority_active = true;
+         pool->priority_running++;
+      }
+      kvk_compile_boost_update_locked(pool);
       pthread_mutex_unlock(&pool->lock);
 
       kvk_compile_job_run(pool, j);
@@ -3261,12 +3462,16 @@ kvk_compile_pool_start(struct kosm_host *h, struct kh_vk_host *vk)
    struct kvk_compile_pool *pool = calloc(1, sizeof(*pool));
    if (!pool)
       return;
+   pool->host = h;
    pthread_mutex_init(&pool->lock, NULL);
    pthread_cond_init(&pool->cond, NULL);
 
+   const char *qname = NULL;
+   const qos_class_t qos = kh_bg_qos(&qname);
    pthread_attr_t attr;
    pthread_attr_init(&attr);
-   pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+   if (qos != QOS_CLASS_UNSPECIFIED)
+      pthread_attr_set_qos_class_np(&attr, qos, 0);
    for (uint32_t i = 0; i < KVK_COMPILE_WORKERS; i++) {
       if (pthread_create(&pool->threads[i], &attr, kvk_compile_worker_main, pool) != 0)
          break;
@@ -3279,9 +3484,14 @@ kvk_compile_pool_start(struct kosm_host *h, struct kh_vk_host *vk)
       free(pool);
       return;
    }
+   pthread_mutex_lock(&pool->lock);
+   pool->boost_active =
+      (qos != QOS_CLASS_USER_INITIATED && qos != QOS_CLASS_USER_INTERACTIVE);
+   pthread_mutex_unlock(&pool->lock);
    vk->compile_pool = pool;
    kh_log(h, KOSM_HOST_LOG_INFO,
-          "vk-split: async E-core pipeline pool started (%u workers)", pool->nthreads);
+          "vk-split: async pipeline pool started (%u workers, qos=%s)",
+          pool->nthreads, qname);
 }
 
 static void
@@ -3292,15 +3502,24 @@ kvk_compile_pool_stop(struct kosm_host *h, struct kh_vk_host *vk)
       return;
    vk->compile_pool = NULL;
    pthread_mutex_lock(&pool->lock);
+   pool->boost_active = false;
+   for (uint32_t i = 0; i < pool->nthreads; i++) {
+      if (pool->ov[i]) {
+         pthread_override_qos_class_end_np(pool->ov[i]);
+         pool->ov[i] = NULL;
+      }
+   }
+   pool->boosted = false;
    pool->stop = true;
    pthread_cond_broadcast(&pool->cond);
    pthread_mutex_unlock(&pool->lock);
    for (uint32_t i = 0; i < pool->nthreads; i++)
       pthread_join(pool->threads[i], NULL);
    kh_log(h, KOSM_HOST_LOG_INFO,
-          "vk-split: async pipeline pool stopped (%llu gfx, %llu comp)",
+          "vk-split: async pipeline pool stopped (%llu gfx, %llu comp, boosts=%llu)",
           (unsigned long long)atomic_load(&pool->compiled_gfx),
-          (unsigned long long)atomic_load(&pool->compiled_comp));
+          (unsigned long long)atomic_load(&pool->compiled_comp),
+          (unsigned long long)atomic_load(&pool->boosts));
    pthread_cond_destroy(&pool->cond);
    pthread_mutex_destroy(&pool->lock);
    free(pool);
@@ -3314,17 +3533,15 @@ kvk_compile_pool_enqueue(struct kvk_compile_pool *pool, struct kvk_compile_job *
    atomic_fetch_add_explicit(&c->pending_compiles, 1, memory_order_relaxed);
    pthread_mutex_lock(&vk->compile_lock);
    vk->pending_compiles++;
+   if (vk->compile_stats.start_ns) {
+      vk->compile_stats.enqueued++;
+      if (vk->pending_compiles > vk->compile_stats.peak_pending)
+         vk->compile_stats.peak_pending = vk->pending_compiles;
+   }
    pthread_mutex_unlock(&vk->compile_lock);
 
    pthread_mutex_lock(&pool->lock);
-   j->prev = pool->tail;
-   j->next = NULL;
-   j->queued = true;
-   if (pool->tail)
-      pool->tail->next = j;
-   else
-      pool->head = j;
-   pool->tail = j;
+   kvk_compile_insert_locked(pool, j, pool->tail);
    pthread_cond_signal(&pool->cond);
    pthread_mutex_unlock(&pool->lock);
 }
@@ -6095,7 +6312,7 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
                memcpy(&cmd, rec, sizeof(cmd));
                VkPipelineBindPoint bp = (VkPipelineBindPoint)arg;
                struct kvk_host_obj *po = kvk_obj_get(vk, cmd.pipe_id, KVK_OBJ_PIPELINE);
-               if (po && kvk_pipe_wait(vk, po) && po->vk_handle) {
+               if (po && kvk_pipe_wait(vk, po, cmd.pipe_id) && po->vk_handle) {
                   if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS)
                      rst->gfx_pipe_invalid = false;
                   else if (bp == VK_PIPELINE_BIND_POINT_COMPUTE)
@@ -8300,6 +8517,7 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
    item->hq = hq;
    item->internal_seq = internal_seq;
    item->guest_commit = guest_commit;
+   item->has_commands = cb_count != 0;
    item->queue_idx = q_idx;
    item->fence_slot = fence_slot;
    item->fence_val = fence_val;
@@ -8431,6 +8649,7 @@ kvk_queue_flush_coalesced(struct kh_vk_ctx *vk, struct kvk_host_queue *hq)
              extra_fences_n * sizeof(extra_fences[0]));
    if (query_n > 0)
       memcpy(queries, hq->coalesce_queries, query_n * sizeof(queries[0]));
+   uint32_t batch_submits = hq->coalesce_count;
    hq->coalesce_open = false;
    hq->coalesce_cb_count = 0;
    hq->coalesce_count = 0;
@@ -8441,6 +8660,11 @@ kvk_queue_flush_coalesced(struct kh_vk_ctx *vk, struct kvk_host_queue *hq)
    kvk_open_queues_remove(vk, hq);
 
    struct kh_ctx *c = vk->ctx;
+   if (batch_submits > 1u) {
+      atomic_fetch_add_explicit(&c->host->st.adaptive_coalesced_batches, 1,
+                                memory_order_relaxed);
+      atomic_max_u64(&c->host->st.adaptive_max_batch, batch_submits);
+   }
    if (atomic_load_explicit(&c->refused, memory_order_acquire) ||
        atomic_load_explicit(&c->host->stop, memory_order_acquire)) {
       for (uint32_t i = 0; i < query_n; i++)
@@ -8649,13 +8873,20 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
    uint64_t guest_commit = kosm_u64_get(sub.commit_no);
    uint64_t fence_val = kosm_u64_get(sub.fence_val);
 
+   uint64_t hq_done = atomic_load_explicit(&hq->completed_seq, memory_order_acquire);
+   uint64_t hq_in_flight = hq->submitted_seq > hq_done ? hq->submitted_seq - hq_done : 0;
+   bool sem_chained = (hq->coalesce_signal_count > 0 || sub.wait_count > 0 || sub.signal_count > 0);
+   uint32_t eff_coalesce_max = vk->coalesce_adaptive
+      ? kh_adaptive_coalesce_target(0, hq_in_flight, true, sem_chained)
+      : vk->coalesce_max;
+
    uint32_t consumed_bin_mask = 0;
    bool join_open = false;
    if (hq->coalesce_open) {
       if (vk->coalesce_enabled &&
           kvk_can_coalesce_into_open(hq, q_idx, sub.cb_count, sub.fence_slot,
                                      waits, sub.wait_count, signals, sub.signal_count,
-                                     vk->coalesce_max, &consumed_bin_mask)) {
+                                     eff_coalesce_max, &consumed_bin_mask)) {
          join_open = true;
       } else {
          uint32_t ferr = kvk_queue_flush_coalesced(vk, hq);
@@ -8681,7 +8912,7 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
          }
          uint64_t wanted = atomic_load_explicit(&vk->flush_wanted[q_idx], memory_order_acquire);
          uint64_t handed = atomic_load_explicit(&c->q[q_idx].handed, memory_order_relaxed);
-         if (hq->coalesce_count >= vk->coalesce_max ||
+         if (hq->coalesce_count >= eff_coalesce_max ||
              hq->coalesce_fence_count >= KVK_COALESCE_MAX_FENCES ||
              (wanted > handed && hq->coalesce_last_commit >= wanted)) {
             return kvk_queue_flush_coalesced(vk, hq);
@@ -8695,6 +8926,32 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
                                      NULL, 0);
    }
 
+   if (!hq->coalesce_open && vk->open_queue_count >= 16u)
+      kvk_flush_all_coalesced(vk);
+
+   /* Let workers start on this submit while its native CB slot is still
+    * busy. Only the compile queue changes here. Slot reuse, recording and
+    * submission stay behind the same timeline wait as before. */
+   if (__builtin_expect(atomic_load_explicit(&c->pending_compiles, memory_order_acquire) > 0, 0)) {
+      /* Only kvk-decode writes promoted. Capture the backlog even if the
+       * first requested compile takes a long time to finish. */
+      const bool first = vk->compile_stats.start_ns && !vk->compile_stats.promoted;
+      for (uint32_t i = 0; i < sub.cb_count; i++) {
+         struct kosm_ref cref;
+         memcpy(&cref, &cb_chunks[i], sizeof(cref));
+         kvk_cb_prioritize_pipelines(vk, cref, 0);
+      }
+      if (first && vk->compile_stats.promoted) {
+         struct kvk_compile_pool *pool = vk->vhost->compile_pool;
+         pthread_mutex_lock(&vk->compile_lock);
+         pthread_mutex_lock(&pool->lock);
+         struct kvk_compile_stats snapshot = vk->compile_stats;
+         pthread_mutex_unlock(&pool->lock);
+         pthread_mutex_unlock(&vk->compile_lock);
+         kvk_compile_report(c, &snapshot, "first_priority", kh_now_ns());
+      }
+   }
+
    /* Open a fresh native CB slot if not currently coalescing on this queue. */
    const bool need_chain_barrier = join_open && (sub.wait_count > 0);
    const bool fit_in_coalesce =
@@ -8704,8 +8961,6 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
       sub.cb_count <= 64u;
 
    if (!hq->coalesce_open) {
-      if (vk->open_queue_count >= 16u)
-         kvk_flush_all_coalesced(vk);
       uint32_t slot = hq->next_slot & (KVK_CB_SLOTS - 1u);
       uint64_t need_seq = hq->slot_seq[slot];
       while (need_seq > atomic_load_explicit(&hq->completed_seq, memory_order_acquire) &&
@@ -8745,18 +9000,6 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
          hq->coalesce_wait_count = sub.wait_count;
       }
       kvk_open_queues_add(vk, hq);
-   }
-
-   /* When background/cold pipelines are still compiling, promote every pipeline
-    * referenced by this submit's command buffers to the front of compile_pool
-    * so all compile workers build the current frame's pipelines in parallel
-    * instead of kvk-decode compiling them serially one by one. */
-   if (__builtin_expect(atomic_load_explicit(&c->pending_compiles, memory_order_acquire) > 0, 0)) {
-      for (uint32_t i = 0; i < sub.cb_count; i++) {
-         struct kosm_ref cref;
-         memcpy(&cref, &cb_chunks[i], sizeof(cref));
-         kvk_cb_prioritize_pipelines(vk, cref, 0);
-      }
    }
 
    /* Record each guest command buffer into its own clean native VkCommandBuffer
@@ -8832,12 +9075,19 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words)
 
    uint64_t wanted = atomic_load_explicit(&vk->flush_wanted[q_idx], memory_order_acquire);
    uint64_t handed = atomic_load_explicit(&c->q[q_idx].handed, memory_order_relaxed);
-   const bool flush_now = hq->coalesce_count >= vk->coalesce_max ||
+   const bool adaptive_idle_flush =
+      vk->coalesce_adaptive && hq_in_flight == 0 && hq->coalesce_count == 1u;
+   const bool flush_now = adaptive_idle_flush ||
+                          hq->coalesce_count >= eff_coalesce_max ||
                           hq->coalesce_cb_count >= 64u ||
                           hq->coalesce_fence_count >= KVK_COALESCE_MAX_FENCES ||
                           (wanted > handed && hq->coalesce_last_commit >= wanted);
-   if (flush_now)
+   if (flush_now) {
+      if (adaptive_idle_flush)
+         atomic_fetch_add_explicit(&c->host->st.adaptive_flush_idle, 1,
+                                   memory_order_relaxed);
       return kvk_queue_flush_coalesced(vk, hq);
+   }
    return KOSM_ERR_NONE;
 }
 
@@ -8922,7 +9172,8 @@ kvk_handle_wait_gate(struct kh_vk_ctx *vk, const struct kosm_vk_wait_gate *wg)
  * ------------------------------------------------------------------------ */
 
 static void
-kvk_retire_submit(struct kh_vk_ctx *vk, struct kvk_pending_submit *item)
+kvk_retire_submit(struct kh_vk_ctx *vk, struct kvk_pending_submit *item,
+                  bool confirmed)
 {
    struct kh_ctx *c = vk->ctx;
    bool kick_reap = false;
@@ -9022,6 +9273,9 @@ kvk_retire_submit(struct kh_vk_ctx *vk, struct kvk_pending_submit *item)
    pthread_mutex_unlock(&c->compl_lock);
 
    if (!gone) {
+      const bool log_first = vk->compile_stats.start_ns && confirmed &&
+         (!vk->logged_submit || (item->has_commands && !vk->logged_commands));
+      const uint64_t now = log_first ? kh_now_ns() : 0;
       atomic_fetch_add(&c->host->st.completed, 1);
       kh_maybe_irq(c, KOSM_WAIT_QUEUE | KOSM_WAIT_EVENT);
       if (kick_reap &&
@@ -9029,6 +9283,19 @@ kvk_retire_submit(struct kh_vk_ctx *vk, struct kvk_pending_submit *item)
           atomic_load_explicit((_Atomic uint32_t *)&c->host->dp->helper_sleeping,
                                memory_order_acquire))
          kosm_host_kick(c->host);
+
+      /* A sync-only submit can precede the first command buffer. Neither
+       * timeline retirement nor a published fence implies a visible frame. */
+      if (log_first) {
+         kh_log(c->host, KOSM_HOST_LOG_INFO,
+                "ctx %u (pid %u): vk-split compile %s elapsed_us=%llu queue=%u "
+                "commit=%llu commands=%u",
+                c->index, c->pid, vk->logged_submit ? "first_commands" : "first_submit",
+                (now - vk->compile_stats.start_ns) / 1000ull, item->queue_idx,
+                (unsigned long long)item->guest_commit, (unsigned)item->has_commands);
+         vk->logged_submit = true;
+         vk->logged_commands = item->has_commands;
+      }
    }
    free(item);
 }
@@ -9058,6 +9325,7 @@ kvk_complete_main(void *arg)
 
       void *pool = kh_x_pool_push();
       uint64_t done_seq = 0;
+      bool timeline_read = false;
       if (!failed && hdev && hdev->dev && hq->timeline_sem) {
          VkSemaphoreWaitInfo wi = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
@@ -9066,7 +9334,8 @@ kvk_complete_main(void *arg)
             .pValues = &target_seq,
          };
          hdev->fn.WaitSemaphores(hdev->dev, &wi, 50000000ull);
-         hdev->fn.GetSemaphoreCounterValue(hdev->dev, hq->timeline_sem, &done_seq);
+         timeline_read =
+            hdev->fn.GetSemaphoreCounterValue(hdev->dev, hq->timeline_sem, &done_seq) == VK_SUCCESS;
          if (done_seq > atomic_load_explicit(&hq->completed_seq, memory_order_relaxed))
             atomic_store_explicit(&hq->completed_seq, done_seq, memory_order_release);
       }
@@ -9098,7 +9367,8 @@ kvk_complete_main(void *arg)
       while (retired) {
          struct kvk_pending_submit *it = retired;
          retired = it->next;
-         kvk_retire_submit(vk, it);
+         /* Failed and forced retirements are not GPU completions. */
+         kvk_retire_submit(vk, it, timeline_read && !stopping && !it->failed);
       }
       kh_x_pool_drain(&pool);
    }
@@ -9563,16 +9833,36 @@ kh_vk_ctx_init(struct kosm_host *h, struct kh_ctx *c,
       return KOSM_ERR_NO_MEMORY;
    vk->ctx = c;
    vk->vhost = h->vk;
+   kvk_compile_stats_init(vk);
    vk->reply_region_id = init.reply_region;
    vk->tail = pos + (uint64_t)words * 4ull;
    {
       const char *copt = getenv("KOSM_VK_COALESCE_SUBMIT");
-      vk->coalesce_enabled = !(copt && strcmp(copt, "0") == 0);
       const char *mopt = getenv("KOSM_VK_COALESCE_MAX");
-      long mv = (mopt && *mopt) ? strtol(mopt, NULL, 10) : 8;
-      if (mv < 1) mv = 1;
-      if (mv > 64) mv = 64;
-      vk->coalesce_max = (uint32_t)mv;
+      const char *gopt = getenv("GUESTHOUSE_KOSM_COALESCE");
+      if (copt && strcmp(copt, "0") == 0) {
+         vk->coalesce_enabled = false;
+         vk->coalesce_adaptive = false;
+         vk->coalesce_max = 1u;
+      } else if (gopt && *gopt && strcmp(gopt, "auto") != 0) {
+         long gv = strtol(gopt, NULL, 10);
+         if (gv < 1) gv = 1;
+         if (gv > (long)KH_COALESCE_MAX_COMMITS) gv = (long)KH_COALESCE_MAX_COMMITS;
+         vk->coalesce_adaptive = false;
+         vk->coalesce_enabled = gv > 1;
+         vk->coalesce_max = (uint32_t)gv;
+      } else if (mopt && *mopt) {
+         long mv = strtol(mopt, NULL, 10);
+         if (mv < 1) mv = 1;
+         if (mv > 64) mv = 64;
+         vk->coalesce_adaptive = false;
+         vk->coalesce_enabled = mv > 1;
+         vk->coalesce_max = (uint32_t)mv;
+      } else {
+         vk->coalesce_enabled = true;
+         vk->coalesce_adaptive = true;
+         vk->coalesce_max = 8u;
+      }
       const char *ispin = getenv("KOSM_VK_IDLE_SPIN_US");
       long iv = (ispin && *ispin) ? strtol(ispin, NULL, 10) : 8;
       if (iv < 0) iv = 0;
@@ -9750,7 +10040,7 @@ kh_vk_ctx_destroy(struct kh_ctx *c)
              top_op, (unsigned long long)top_cnt);
    }
 
-   /* 1b. Wait for any in-flight E-core pipeline compile jobs for this context */
+   /* 1b. Wait for any in-flight pipeline compile jobs for this context */
    kvk_wait_pending_compiles(vk);
 
    /* 2. Wait idle on all live host VkDevices so GPU submits finish */
@@ -9804,6 +10094,8 @@ kh_vk_ctx_destroy(struct kh_ctx *c)
       free(it);
    }
    vk->complete_tail = NULL;
+   if (vk->compile_stats.start_ns)
+      kvk_compile_report(c, &vk->compile_stats, "summary", kh_now_ns());
    free(vk->blob_scratch);
    vk->blob_scratch = NULL;
    vk->blob_scratch_cap = 0;

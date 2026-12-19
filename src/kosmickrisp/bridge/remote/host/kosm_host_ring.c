@@ -95,15 +95,15 @@ bg_qos_parse(const char **name_out, bool *unknown_out)
    const char *v = getenv("GUESTHOUSE_KOSM_BG_QOS");
    if (unknown_out)
       *unknown_out = false;
-   if (!v || !*v || strcmp(v, "utility") == 0) {
-      if (name_out)
-         *name_out = "utility";
-      return QOS_CLASS_UTILITY;
-   }
-   if (strcmp(v, "background") == 0) {
+   if (!v || !*v || strcmp(v, "background") == 0) {
       if (name_out)
          *name_out = "background";
       return QOS_CLASS_BACKGROUND;
+   }
+   if (strcmp(v, "utility") == 0) {
+      if (name_out)
+         *name_out = "utility";
+      return QOS_CLASS_UTILITY;
    }
    if (strcmp(v, "default") == 0) {
       if (name_out)
@@ -123,8 +123,8 @@ bg_qos_parse(const char **name_out, bool *unknown_out)
    if (unknown_out)
       *unknown_out = true;
    if (name_out)
-      *name_out = "utility";
-   return QOS_CLASS_UTILITY;
+      *name_out = "background";
+   return QOS_CLASS_BACKGROUND;
 }
 
 qos_class_t
@@ -646,6 +646,9 @@ kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
 void
 kh_commit_skipped(struct kh_queue *q, const struct kh_work *w)
 {
+   uint64_t cur_sub = atomic_load_explicit(&q->submitted_seq, memory_order_relaxed);
+   if (w->commit_no > cur_sub)
+      atomic_store_explicit(&q->submitted_seq, w->commit_no, memory_order_release);
    if (q->show_event && w->commit_no > q->show_signaled) {
       if (!kh_no_gpu && q->mtl_queue &&
           !atomic_load_explicit(&q->ctx->refused, memory_order_acquire)) {
@@ -772,15 +775,18 @@ encode_main(void *arg)
          kh_encode_commit_coalesced(q, w);
          free(w);
          if (q->coalesce.commit_count > 0) {
-            const uint32_t max_c = kh_commit_coalesce_max();
+            bool adaptive_idle = false;
+            const uint32_t target = kh_queue_coalesce_target(q, &adaptive_idle);
             const uint64_t first_no = q->coalesce.commits[0].commit_no;
             const uint64_t last_no =
                q->coalesce.commits[q->coalesce.commit_count - 1].commit_no;
             const uint64_t wait_max =
                atomic_load_explicit(&q->show_wait_max, memory_order_acquire);
-            if (max_c <= 1)
+            if (adaptive_idle)
+               kh_coalesce_flush(q, KH_FLUSH_ADAPTIVE_IDLE);
+            else if (target <= 1)
                kh_coalesce_flush(q, KH_FLUSH_DISABLED);
-            else if (q->coalesce.commit_count >= max_c)
+            else if (q->coalesce.commit_count >= target)
                kh_coalesce_flush(q, KH_FLUSH_MAX_COMMITS);
             else if (q->coalesce.stream_records >= KH_COALESCE_MAX_RECORDS)
                kh_coalesce_flush(q, KH_FLUSH_MAX_RECORDS);
@@ -1224,6 +1230,7 @@ show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t arg,
       if (wait_event)
          wait_value = commit_no;
    }
+   kh_own_note_show_size(h, width, height);
    const uint32_t out_format = format | (transfer ? KOSM_HOST_SHOW_PQ : 0);
    if (h->cfg.show_wait)
       h->cfg.show_wait(h->cfg.user, mapping_id, width, height, pitch,
@@ -1242,6 +1249,7 @@ kosm_host_modes(struct kosm_host *h, const uint64_t *modes, uint32_t count)
       return;
    if (count > KOSM_MODES_MOST)
       count = KOSM_MODES_MOST;
+   kh_own_note_modes(h, modes, count);
    _Atomic uint32_t *seq = (_Atomic uint32_t *)&h->kb->modes_seq;
    uint32_t at = atomic_load_explicit(seq, memory_order_relaxed) | 1u;
    atomic_store_explicit(seq, at, memory_order_release);
@@ -1692,21 +1700,169 @@ reap_open(struct kosm_host *h, void **pool)
    }
 }
 
+/* The ring thread's priority by kh_ring_qos() (w13/raise).
+ *
+ * The helper's process runs at priority 31 outside launchd, below QEMU's
+ * vCPU threads (37 to 61): on a busy Mac the ring thread's short sleeps and
+ * doorbell wakes came back milliseconds late, delaying every flip behind
+ * them. A QoS class alone does not raise a process clamped to 31.
+ *
+ * 1 (default): raised timeshare priority (THREAD_PRECEDENCE_POLICY, 63,
+ * above QEMU vCPUs and app threads, below system real-time threads), bounded
+ * by sleep budget over RAISE_WINDOW_NS (20 ms): less than half asleep drops
+ * to the task's base priority (31) so a guest flood cannot starve host cores;
+ * more than three quarters asleep restores priority 63.
+ * 2: time-constraint RT policy (unbounded, for lane A/B comparison).
+ * 0: untouched (keeps QOS_CLASS_USER_INITIATED).
+ *
+ * Only the ring thread itself changes its policy. */
+#define RAISE_WINDOW_NS 20000000ull
+#define RAISE_TOP       63
+
+static int
+thread_priority(int *current)
+{
+   thread_extended_info_data_t x = {0};
+   mach_msg_type_number_t n = THREAD_EXTENDED_INFO_COUNT;
+   thread_info(pthread_mach_thread_np(pthread_self()), THREAD_EXTENDED_INFO,
+               (thread_info_t)&x, &n);
+   if (current)
+      *current = x.pth_curpri;
+   return x.pth_priority;
+}
+
+static int
+raise_set(int importance)
+{
+   const mach_port_t me = pthread_mach_thread_np(pthread_self());
+   thread_extended_policy_data_t e = {.timeshare = 1};
+   int r = thread_policy_set(me, THREAD_EXTENDED_POLICY, (thread_policy_t)&e,
+                             THREAD_EXTENDED_POLICY_COUNT);
+   thread_precedence_policy_data_t p = {.importance = importance};
+   return r | thread_policy_set(me, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&p,
+                                THREAD_PRECEDENCE_POLICY_COUNT);
+}
+
+static int
+raise_rt(void)
+{
+   const double per_ns = (double)timebase.denom / timebase.numer;
+   thread_time_constraint_policy_data_t p = {
+      .period = 0,
+      .computation = (uint32_t)(1e6 * per_ns),
+      .constraint = (uint32_t)(4e6 * per_ns),
+      .preemptible = 1,
+   };
+   return thread_policy_set(pthread_mach_thread_np(pthread_self()),
+                            THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p,
+                            THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+}
+
+/* Learn the task's base priority at importance 0 (typically 31). */
+static void
+raise_learn(struct kh_raise *k)
+{
+   if (k->task_pri >= 0)
+      return;
+   raise_set(0);
+   k->task_pri = thread_priority(NULL);
+   k->touched = true;
+}
+
+static const char *const raise_names[] = {"as started", "raised", "lowered", "real time"};
+
+static void
+raise_apply(struct kosm_host *h, struct kh_raise *k, int state, uint64_t now,
+            const char *why)
+{
+   int rc = 0;
+   if (state != KH_RAISE_OFF || k->touched) {
+      raise_learn(k);
+      if (state == KH_RAISE_UP)
+         rc = raise_set(RAISE_TOP - k->task_pri);
+      else if (state == KH_RAISE_RT)
+         rc = raise_rt();
+      else if (state == KH_RAISE_DOWN)
+         rc = raise_set(0);
+      else
+         rc = raise_set(k->started_pri - k->task_pri);
+   }
+   k->state = state;
+   atomic_store_explicit(&k->published, state, memory_order_release);
+   if (state == KH_RAISE_UP)
+      k->raises++;
+   else if (state == KH_RAISE_DOWN)
+      k->lowers++;
+   /* Log at each change of state, at most once a second. */
+   k->changes++;
+   if (now - k->logged_ns < 1000000000ull && k->logged_ns)
+      return;
+   int cur = 0, base = thread_priority(&cur);
+   kh_log(h, KOSM_HOST_LOG_INFO,
+          "ring thread: raise %d, %s%s, priority now %d (current %d, started %d, "
+          "rc %d, %llu changes)",
+          k->mode, raise_names[state], why, base, cur, k->started_pri, rc,
+          (unsigned long long)k->changes);
+   k->logged_ns = now;
+}
+
+static void
+raise_init(struct kh_raise *k)
+{
+   memset(k, 0, sizeof(*k));
+   k->task_pri = -1;
+   k->mode = -1;
+   k->started_pri = thread_priority(NULL);
+}
+
+static void
+raise_follow(struct kosm_host *h, struct kh_raise *k, uint64_t now)
+{
+   const int mode = kh_ring_qos();
+   if (mode != k->mode) {
+      k->mode = mode;
+      k->win_begin = now;
+      k->win_slept = 0;
+      raise_apply(h, k, mode == 1 ? KH_RAISE_UP : mode >= 2 ? KH_RAISE_RT : KH_RAISE_OFF,
+                  now, "");
+      return;
+   }
+   if (mode != 1 || now - k->win_begin < RAISE_WINDOW_NS)
+      return;
+   const uint64_t span = now - k->win_begin, slept = k->win_slept;
+   k->win_begin = now;
+   k->win_slept = 0;
+   char why[64];
+   if (k->state == KH_RAISE_UP && slept * 2 < span) {
+      snprintf(why, sizeof(why), " (%.1f of %.1f ms asleep)", slept / 1e6, span / 1e6);
+      raise_apply(h, k, KH_RAISE_DOWN, now, why);
+   } else if (k->state == KH_RAISE_DOWN && slept * 4 > span * 3) {
+      snprintf(why, sizeof(why), " (%.1f of %.1f ms asleep)", slept / 1e6, span / 1e6);
+      raise_apply(h, k, KH_RAISE_UP, now, why);
+   }
+}
+
 static void *
 ring_main(void *arg)
 {
    struct kosm_host *h = arg;
    h->ring_port = mach_thread_self();
    pthread_setname_np("kosm-ring");
-   kh_apply_thread_qos(h, "kosm-ring", QOS_CLASS_USER_INITIATED, NULL);
+   if (kh_ring_qos() == 0)
+      kh_apply_thread_qos(h, "kosm-ring", QOS_CLASS_USER_INITIATED, NULL);
+   struct kh_raise *rz = &h->raise;
+   raise_init(rz);
    uint32_t spin_ns = (h->cfg.spin_us ? h->cfg.spin_us : 20) * 1000u;
    uint32_t nap_ns = (h->cfg.nap_us ? h->cfg.nap_us : 50) * 1000u;
    uint32_t naps_max = h->cfg.naps ? h->cfg.naps : (h->cfg.doorbell_fd >= 0 ? 0u : 2u);
    uint64_t idle_since = kh_now_ns();
    uint32_t naps = 0;
    bool woke_idle = false; /* a poll timeout: one pass, then back to sleep */
+   int doorbell = h->cfg.doorbell_fd;
 
    while (!atomic_load(&h->stop)) {
+      const uint64_t pass_begin = kh_now_ns();
+      raise_follow(h, rz, pass_begin);
       atomic_store_explicit(
          &h->st.passes,
          atomic_load_explicit(&h->st.passes, memory_order_relaxed) + 1,
@@ -1751,7 +1907,10 @@ ring_main(void *arg)
          if (naps < naps_max) {
             naps++;
             struct timespec ts = {0, nap_ns};
+            const uint64_t nap = kh_now_ns();
             nanosleep(&ts, NULL);
+            const uint64_t end = kh_now_ns();
+            rz->win_slept += end - nap;
             continue;
          }
       }
@@ -1769,14 +1928,27 @@ ring_main(void *arg)
       bool has_graves = false;
       if (!heads_new(h) && !any_needs_reap(h, &has_graves)) {
          struct pollfd p[2] = {{h->kick_pipe[0], POLLIN, 0},
-                               {h->cfg.doorbell_fd, POLLIN, 0}};
+                               {doorbell, POLLIN, 0}};
          atomic_fetch_add(&h->st.sleeps, 1);
-         int r = poll(p, h->cfg.doorbell_fd >= 0 ? 2 : 1, has_graves ? 5 : 50);
+         const uint64_t sleep = kh_now_ns();
+         int r = poll(p, doorbell >= 0 ? 2 : 1, has_graves ? 5 : 50);
+         const uint64_t end = kh_now_ns();
+         rz->win_slept += end - sleep;
          char buf[64];
-         if (r > 0 && (p[1].revents & POLLIN)) {
+         if (r > 0 && doorbell >= 0 &&
+             (p[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
             atomic_fetch_add(&h->st.doorbells, 1);
-            while (read(h->cfg.doorbell_fd, buf, sizeof(buf)) > 0)
+            ssize_t got = 0;
+            while ((got = read(doorbell, buf, sizeof(buf))) > 0)
                ;
+            /* A doorbell that hung up reads as ready forever and would keep
+             * the thread from sleeping; the timeout and kick still wake it. */
+            if ((p[1].revents & (POLLHUP | POLLERR | POLLNVAL)) || got == 0) {
+               kh_log(h, KOSM_HOST_LOG_WARN,
+                      "ring thread: the doorbell hung up (revents %#x): not polled any more",
+                      p[1].revents);
+               doorbell = -1;
+            }
          }
          if (r > 0 && (p[0].revents & POLLIN))
             while (read(h->kick_pipe[0], buf, sizeof(buf)) > 0)
@@ -1915,6 +2087,7 @@ kosm_host_start(const struct kosm_host_config *config)
    }
    if (kh_vk_host_init(h))
       dp->caps.features |= KOSM_FEATURE_VK_SPLIT;
+   dp->caps.features |= KOSM_FEATURE_VDEC_IOSURFACE;
    kh_x_clock(h->device, dp, config->counter_offset);
    dp->allocated_bytes = h->mem_last = kh_x_allocated(h->device);
    dp->helper_epoch = config->helper_epoch;
@@ -1928,7 +2101,7 @@ kosm_host_start(const struct kosm_host_config *config)
    (void)bg_qos_parse(NULL, &unknown_bg_qos);
    if (unknown_bg_qos)
       kh_log(h, KOSM_HOST_LOG_WARN,
-             "unknown GUESTHOUSE_KOSM_BG_QOS=\"%s\", falling back to utility",
+             "unknown GUESTHOUSE_KOSM_BG_QOS=\"%s\", falling back to background",
              getenv("GUESTHOUSE_KOSM_BG_QOS"));
 
    pthread_mutex_init(&h->gpu_history.lock, NULL);
@@ -1938,7 +2111,8 @@ kosm_host_start(const struct kosm_host_config *config)
    kh_pipe_async_start(h);
    pthread_attr_t ring_attr;
    pthread_attr_init(&ring_attr);
-   pthread_attr_set_qos_class_np(&ring_attr, QOS_CLASS_USER_INITIATED, 0);
+   if (kh_ring_qos() == 0)
+      pthread_attr_set_qos_class_np(&ring_attr, QOS_CLASS_USER_INITIATED, 0);
    int ring_rc = pthread_create(&h->ring_thread, &ring_attr, ring_main, h);
    pthread_attr_destroy(&ring_attr);
    if (ring_rc != 0) {
@@ -2016,12 +2190,16 @@ kosm_host_stop(struct kosm_host *h)
    const uint64_t cs = atomic_load_explicit(&h->st.coalesce_submits, memory_order_relaxed);
    kh_log(h, KOSM_HOST_LOG_INFO,
           "commit_coalesce: commits=%llu submits=%llu avg=%.2f max_batch=%llu max_cmds=%llu "
+          "adaptive(idle=%llu batches=%llu max=%llu) "
           "flushes(empty=%llu max_c=%llu max_cb=%llu max_rec=%llu event=%llu sparse=%llu "
-          "show=%llu ahead=%llu prefix=%llu compile=%llu err=%llu dis=%llu)",
+          "show=%llu ahead=%llu prefix=%llu compile=%llu err=%llu dis=%llu idle=%llu)",
           (unsigned long long)cc, (unsigned long long)cs,
           cs ? (double)cc / (double)cs : 0.0,
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_max_batch, memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_max_cmds, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.adaptive_flush_idle, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.adaptive_coalesced_batches, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.adaptive_max_batch, memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_EMPTY], memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_MAX_COMMITS], memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_MAX_CMDS], memory_order_relaxed),
@@ -2033,7 +2211,13 @@ kosm_host_stop(struct kosm_host *h)
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_PREFIX], memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_COMPILE_WAIT], memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_ERROR], memory_order_relaxed),
-          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_DISABLED], memory_order_relaxed));
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_DISABLED], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_ADAPTIVE_IDLE], memory_order_relaxed));
+   kh_log(h, KOSM_HOST_LOG_INFO,
+          "rp_merge: enabled=%d rp_total=%llu rp_merged=%llu",
+          kh_rp_merge_enabled() ? 1 : 0,
+          (unsigned long long)atomic_load_explicit(&h->st.rp_total, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.rp_merged, memory_order_relaxed));
    uint32_t ic_arg = 0, ic_render = 0, ic_compute = 0, ic_cb = 0;
    kh_imp_class_counts(&ic_arg, &ic_render, &ic_compute, &ic_cb);
    kh_log(h, KOSM_HOST_LOG_INFO,
@@ -2050,6 +2234,22 @@ __attribute__((visibility("default"))) double
 kosm_host_gpu_busy_percent(struct kosm_host *h)
 {
    return h ? kh_gpu_percent(&h->gpu_history, (double)kh_now_ns() / 1e9) : -1;
+}
+
+__attribute__((visibility("default"))) void
+kosm_host_refine_stats(struct kosm_host *h, struct kosm_host_refine_stats *out)
+{
+   memset(out, 0, sizeof(*out));
+   if (!h)
+      return;
+   out->adaptive_flush_idle =
+      atomic_load_explicit(&h->st.adaptive_flush_idle, memory_order_relaxed);
+   out->adaptive_coalesced_batches =
+      atomic_load_explicit(&h->st.adaptive_coalesced_batches, memory_order_relaxed);
+   out->adaptive_max_batch =
+      atomic_load_explicit(&h->st.adaptive_max_batch, memory_order_relaxed);
+   out->rp_total = atomic_load_explicit(&h->st.rp_total, memory_order_relaxed);
+   out->rp_merged = atomic_load_explicit(&h->st.rp_merged, memory_order_relaxed);
 }
 
 __attribute__((visibility("default"))) void

@@ -21,6 +21,7 @@ kosm_host_files = files(
   'kosm_host_pieces.c',
   'kosm_host_ring.c',
   'kosm_host_surface.m',
+  'kosm_host_vdec.m',
 )
 
 # The pipeline module is written for ARC; the bridge's .m files are not.

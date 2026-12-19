@@ -35,6 +35,7 @@
 #include <string.h>
 
 #include "kosm_host_surface.h"
+#include "kosm_host_vdec.h"
 #include "mtl_bridge.h"
 
 struct kh_own {
@@ -44,6 +45,10 @@ struct kh_own {
    uint32_t width, height, pitch, format;
    uint64_t size;
    uint8_t *ptr;                      /* the helper's range over the pieces */
+   void *iosurface;                   /* retained IOSurfaceRef (+1) for zero-copy scanout */
+   void *iosurface_base;              /* page-aligned IOSurfaceGetBaseAddress */
+   uint64_t iosurface_alloc;          /* IOSurfaceGetAllocSize */
+   bool iosurface_decided;            /* true once first GPU region chose backing */
    _Atomic uint32_t refs;
    uint64_t free_seq;                 /* 0 until K_SURFACE_FREE */
    /* the display's: made at the first K_SHOW, under own_lock */
@@ -81,6 +86,10 @@ own_unref(void *user)
    struct kh_own *s = user;
    if (atomic_fetch_sub(&s->refs, 1) != 1)
       return;
+   if (s->iosurface) {
+      kosm_host_surface_release_cf(s->iosurface);
+      s->iosurface = NULL;
+   }
    kh_pieces_unmap(s->ptr, s->size);
    pthread_mutex_lock(&own_end_lock);
    if (s->host) {
@@ -112,6 +121,10 @@ kh_own_init(struct kosm_host *h, uint64_t kernel_block_size)
    }
    pthread_mutex_init(&h->own_lock, NULL);
    h->ks = (struct kosm_kernel_surfaces *)((uint8_t *)h->kb + KOSM_KERNEL_SURFACES_OFFSET);
+   const char *zc_env = getenv("GUESTHOUSE_KOSM_ZERO_COPY_SCANOUT");
+   const bool env_on = !zc_env || strcmp(zc_env, "0") != 0;
+   h->own_zero_copy =
+      env_on && ((h->cfg.owned_scanout_flags & KOSM_HOST_OWNED_SCANOUT_ZERO_COPY) != 0);
    return true;
 }
 
@@ -174,7 +187,8 @@ kh_own_new(struct kosm_host *h, const struct kosm_k_surface_new *rec)
    const uint8_t bgra_align_log2 = h->dp->caps.linear_align_log2[packed ? format : KH_SHOW_BGRA8];
    const uint32_t bgra_align = bgra_align_log2 < 32 ? 1u << bgra_align_log2 : 0;
    const uint32_t align = fp16 ? h->own_fp16_align : bgra_align;
-   if (!id || id >= KOSM_SURFACES_MOST || !width || !height || width > 16384 ||
+   if (!id || id >= KOSM_SURFACES_MOST || kh_vdec_is_surface(KOSM_SURFACE_OWN | id) ||
+       !width || !height || width > 16384 ||
        height > 16384 || (format != KH_SHOW_BGRA8 && !fp16 && !packed) ||
        pitch / bpp < width || pitch > bpp * 16384 + 64 || !align || pitch % align ||
        !size || size % KOSM_HOST_PAGE || (uint64_t)pitch * height > size ||
@@ -281,12 +295,101 @@ own_buffer(struct kosm_host *h, struct kh_own *s)
    return buffer;
 }
 
+/* A buffer over the surface's helper-owned IOSurface base address, holding
+ * the kh_own reference (and thus the IOSurface) until Metal releases it. */
+static void *
+own_iosurface_buffer(struct kosm_host *h, struct kh_own *s)
+{
+   atomic_fetch_add(&s->refs, 1);
+   void *buffer = kh_x_buffer_over(h->device, s->iosurface_base,
+                                   s->iosurface_alloc, own_unref, s);
+   if (!buffer)
+      own_unref(s);
+   return buffer;
+}
+
+/* Under own_lock: whether (width, height) matches a scanout mode offered to
+ * the guest or the last shown display size. */
+static bool
+own_matches_scanout_mode(const struct kosm_host *h, uint32_t width,
+                         uint32_t height)
+{
+   if (h->own_mode_count > 0) {
+      for (uint32_t i = 0; i < h->own_mode_count; i++) {
+         if (h->own_mode_w[i] == width && h->own_mode_h[i] == height)
+            return true;
+      }
+      return false;
+   }
+   if (h->own_last_show_w && h->own_last_show_h)
+      return h->own_last_show_w == width && h->own_last_show_h == height;
+   /* With a custom allocator installed and no modes yet, let the allocator
+    * decide eligibility. */
+   return h->own_surface_alloc != NULL && width >= 64 && height >= 64;
+}
+
+static bool
+own_format_direct_compatible(const struct kosm_host *h, uint32_t format)
+{
+   if (format == KH_SHOW_BGRA8 || format == KH_SHOW_FP16)
+      return true;
+   if (format == KH_SHOW_BGR10 &&
+       (h->dp->caps.features & KOSM_FEATURE_SURFACE_HDR10))
+      return true;
+   return false;
+}
+
+void
+kh_own_note_modes(struct kosm_host *h, const uint64_t *modes, uint32_t count)
+{
+   if (!h || !h->own)
+      return;
+   if (count > KOSM_MODES_MOST)
+      count = KOSM_MODES_MOST;
+   pthread_mutex_lock(&h->own_lock);
+   h->own_mode_count = count;
+   for (uint32_t i = 0; i < count; i++) {
+      h->own_mode_w[i] = (uint32_t)(modes[i] & 0xffffu);
+      h->own_mode_h[i] = (uint32_t)((modes[i] >> 16) & 0xffffu);
+   }
+   pthread_mutex_unlock(&h->own_lock);
+}
+
+void
+kh_own_note_show_size(struct kosm_host *h, uint32_t width, uint32_t height)
+{
+   if (!h || !h->own || !width || !height)
+      return;
+   pthread_mutex_lock(&h->own_lock);
+   h->own_last_show_w = width;
+   h->own_last_show_h = height;
+   pthread_mutex_unlock(&h->own_lock);
+}
+
+__attribute__((visibility("default"))) void
+kosm_host_set_surface_allocator(struct kosm_host *h,
+                                kosm_host_surface_alloc_fn alloc, void *user)
+{
+   if (!h || !h->own)
+      return;
+   const char *zc_env = getenv("GUESTHOUSE_KOSM_ZERO_COPY_SCANOUT");
+   const bool env_on = !zc_env || strcmp(zc_env, "0") != 0;
+   pthread_mutex_lock(&h->own_lock);
+   h->own_surface_alloc = alloc;
+   h->own_surface_alloc_user = user;
+   if (alloc && env_on)
+      h->own_zero_copy = true;
+   pthread_mutex_unlock(&h->own_lock);
+}
+
 void *
-kh_own_region_buffer(struct kosm_host *h, const struct kosm_k_region_new *rec,
-                     char *why, size_t why_len)
+kh_own_region_open(struct kosm_host *h, const struct kosm_k_region_new *rec,
+                   void **iosurface_out, char *why, size_t why_len)
 {
    const uint32_t id = rec->mapping_id & ~KOSM_SURFACE_OWN;
    void *buffer = NULL;
+   if (iosurface_out)
+      *iosurface_out = NULL;
 
    if (!h->own || !id || id >= KOSM_SURFACES_MOST) {
       snprintf(why, why_len, "surface %u of the helper's own: no such id", id);
@@ -294,27 +397,82 @@ kh_own_region_buffer(struct kosm_host *h, const struct kosm_k_region_new *rec,
    }
    pthread_mutex_lock(&h->own_lock);
    struct kh_own *s = h->own[id];
-   if (!s)
+   if (!s) {
       snprintf(why, why_len, "surface %u of the helper's own is not known", id);
-   else if (rec->width != s->width || rec->height != s->height ||
-            rec->pitch != s->pitch || rec->format != s->format ||
-            rec->size != s->size)
+      pthread_mutex_unlock(&h->own_lock);
+      return NULL;
+   }
+   if (rec->width != s->width || rec->height != s->height ||
+       rec->pitch != s->pitch || rec->format != s->format ||
+       rec->size != s->size) {
       snprintf(why, why_len,
                "surface %u is %ux%u pitch %u format %u in %llu bytes, the region "
                "says %ux%u pitch %u format %u in %u",
                id, s->width, s->height, s->pitch, s->format,
                (unsigned long long)s->size, rec->width, rec->height, rec->pitch,
                rec->format, rec->size);
-   else if (!(buffer = own_buffer(h, s)))
+      pthread_mutex_unlock(&h->own_lock);
+      return NULL;
+   }
+   if (!s->iosurface_decided) {
+      s->iosurface_decided = true;
+      if (h->own_zero_copy && !(rec->flags & KOSM_REGION_IMPORTED) &&
+          own_format_direct_compatible(h, s->format) &&
+          own_matches_scanout_mode(h, s->width, s->height)) {
+         void *surf = NULL;
+         if (h->own_surface_alloc) {
+            surf = h->own_surface_alloc(h->own_surface_alloc_user, s->width,
+                                        s->height, s->pitch, s->format,
+                                        s->size);
+         } else {
+            surf = kosm_host_surface_alloc_iosurface(s->width, s->height,
+                                                     s->pitch, s->format,
+                                                     s->size);
+         }
+         void *base = NULL;
+         uint64_t alloc = 0;
+         if (surf &&
+             kosm_host_surface_validate_iosurface(surf, s->width, s->height,
+                                                  s->pitch, s->format, s->size,
+                                                  &base, &alloc)) {
+            s->iosurface = surf;
+            s->iosurface_base = base;
+            s->iosurface_alloc = alloc;
+         } else if (surf) {
+            kosm_host_surface_release_cf(surf);
+         }
+      }
+   }
+   if (s->iosurface) {
+      buffer = own_iosurface_buffer(h, s);
+      if (buffer && iosurface_out)
+         *iosurface_out = kosm_host_surface_retain_cf(s->iosurface);
+   } else {
+      buffer = own_buffer(h, s);
+   }
+   if (!buffer)
       snprintf(why, why_len, "surface %u: Metal made no buffer over it", id);
    pthread_mutex_unlock(&h->own_lock);
    return buffer;
+}
+
+void *
+kh_own_region_buffer(struct kosm_host *h, const struct kosm_k_region_new *rec,
+                     char *why, size_t why_len)
+{
+   void *iosurf = NULL;
+   void *buf = kh_own_region_open(h, rec, &iosurf, why, why_len);
+   if (iosurf)
+      kosm_host_surface_release_cf(iosurf);
+   return buf;
 }
 
 bool
 kh_own_shows(struct kosm_host *h, uint32_t mapping_id, uint32_t width,
              uint32_t height, uint32_t pitch, uint32_t format)
 {
+   if (kh_vdec_is_surface(mapping_id))
+      return format == KH_SHOW_BGRA8 && kh_vdec_shows(mapping_id, width, height);
    const uint32_t id = mapping_id & ~KOSM_SURFACE_OWN;
    bool fits = false;
 
@@ -332,6 +490,11 @@ __attribute__((visibility("default"))) void *
 kosm_host_own_surface_texture(struct kosm_host *h, uint32_t mapping_id,
                               uint32_t width, uint32_t height, uint32_t pitch)
 {
+   if (kh_vdec_is_surface(mapping_id)) {
+      if (!kh_vdec_shows(mapping_id, width, height))
+         return NULL;
+      return kosm_host_vdec_plane_texture(h, mapping_id, KOSM_VDEC_PLANE_BGRA);
+   }
    const uint32_t id = mapping_id & ~KOSM_SURFACE_OWN;
    void *texture = NULL;
 
@@ -342,10 +505,15 @@ kosm_host_own_surface_texture(struct kosm_host *h, uint32_t mapping_id,
    struct kh_own *s = h->own[id];
    if (s && s->width == width && s->height == height && s->pitch == pitch) {
       if (!s->show_texture) {
-         s->show_buffer = own_buffer(h, s);
-         if (s->show_buffer)
-            s->show_texture = kosm_host_surface_read_texture(
-               s->show_buffer, s->format, s->width, s->height, s->pitch);
+         if (s->iosurface) {
+            s->show_texture = kosm_host_surface_read_iosurface_texture(
+               h->device, s->iosurface, s->format, s->width, s->height);
+         } else {
+            s->show_buffer = own_buffer(h, s);
+            if (s->show_buffer)
+               s->show_texture = kosm_host_surface_read_texture(
+                  s->show_buffer, s->format, s->width, s->height, s->pitch);
+         }
          if (!s->show_texture)
             own_drop_show(s);
       }
@@ -354,6 +522,28 @@ kosm_host_own_surface_texture(struct kosm_host *h, uint32_t mapping_id,
    }
    pthread_mutex_unlock(&h->own_lock);
    return texture;
+}
+
+__attribute__((visibility("default"))) void *
+kosm_host_own_surface_iosurface(struct kosm_host *h, uint32_t mapping_id,
+                                uint32_t width, uint32_t height,
+                                uint32_t pitch)
+{
+   if (kh_vdec_is_surface(mapping_id))
+      return NULL;
+   const uint32_t id = mapping_id & ~KOSM_SURFACE_OWN;
+   void *iosurface = NULL;
+
+   if (!h || !h->own || !(mapping_id & KOSM_SURFACE_OWN) || !id ||
+       id >= KOSM_SURFACES_MOST)
+      return NULL;
+   pthread_mutex_lock(&h->own_lock);
+   struct kh_own *s = h->own[id];
+   if (s && s->iosurface && s->width == width && s->height == height &&
+       s->pitch == pitch)
+      iosurface = kosm_host_surface_retain_cf(s->iosurface);
+   pthread_mutex_unlock(&h->own_lock);
+   return iosurface;
 }
 
 __attribute__((visibility("default"))) void *
