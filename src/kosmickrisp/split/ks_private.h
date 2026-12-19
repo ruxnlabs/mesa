@@ -47,6 +47,7 @@
 #define KS_COMPL_COUNT           1024u
 #define KS_REPLY_REGION_SIZE     (2u * 1024u * 1024u)
 #define KS_QUERY_SHADOW_SIZE     (1024u * 1024u)
+#define KS_QUERY_SHADOW_MAX      16384u
 #define KS_QUERY_STATE_RESET     0u
 #define KS_QUERY_STATE_WRITTEN   1u
 
@@ -195,6 +196,7 @@ struct ks_ctx {
    uint64_t query_shadow_size;
    struct util_vma_heap query_shadow_vma;
    bool query_shadow_ready;
+   struct ks_query_stats *query_stats;
 };
 
 struct ks_instance {
@@ -476,6 +478,8 @@ struct ks_query_pool {
    uint32_t id;
    VkQueryType query_type;
    uint32_t query_count;
+   uint32_t values_per_query;
+   const char *shadow_miss;
 
    mtx_t lock;
    struct kvk_query_shadow_entry *shadow;
@@ -536,6 +540,16 @@ void ks_region_free(struct ks_ctx *ctx, uint32_t region, uint32_t serial,
 void ks_ring_publish(struct ks_ctx *ctx);
 uint64_t ks_ring_write(struct ks_ctx *ctx, const void *rec, uint32_t bytes,
                        bool publish);
+
+/* Optional per-call counters. A wait starts only after the first failed
+ * condition check. Time in the blocking ioctl is a subset of wait_ns. */
+struct ks_wait_stats {
+   uint64_t waits, wait_ns;
+   uint64_t ioctls, ioctl_ns;
+};
+
+int ks_wait_timed(struct ks_ctx *ctx, uint32_t what, uint32_t index,
+                  uint64_t value, int64_t timeout_ns, struct ks_wait_stats *stats);
 int ks_wait(struct ks_ctx *ctx, uint32_t what, uint32_t index, uint64_t value,
             int64_t timeout_ns);
 void ks_wait_consumed(struct ks_ctx *ctx, uint64_t ring_pos);
@@ -548,6 +562,9 @@ uint64_t ks_call_async(struct ks_ctx *ctx, const void *payload, uint32_t bytes,
 VkResult ks_call_sync(struct ks_ctx *ctx, const void *payload, uint32_t bytes,
                       void *reply_out, uint32_t reply_cap,
                       uint32_t *reply_bytes_out);
+VkResult ks_call_sync_timed(struct ks_ctx *ctx, const void *payload, uint32_t bytes,
+                            void *reply_out, uint32_t reply_cap,
+                            uint32_t *reply_bytes_out, struct ks_wait_stats *reply_wait);
 
 uint64_t ks_send_destroy(struct ks_ctx *ctx, uint32_t op, uint32_t dev_id,
                          uint32_t obj_id);
@@ -566,6 +583,8 @@ bool ks_query_shadow_alloc(struct ks_ctx *ctx, uint32_t bytes,
                            uint32_t *region_out, uint32_t *offset_out,
                            struct kvk_query_shadow_entry **cpu_out);
 void ks_query_shadow_free(struct ks_ctx *ctx, uint32_t offset, uint32_t bytes);
+void ks_query_stats_init(struct ks_ctx *ctx);
+void ks_query_stats_finish(struct ks_ctx *ctx);
 
 /* Memory slab cleanup (ks_memory.c) */
 void ks_device_memory_fini(struct ks_device *dev);

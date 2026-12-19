@@ -333,6 +333,7 @@ ks_ctx_open(struct ks_ctx *ctx)
       goto fail_reply;
    }
 
+   ks_query_stats_init(ctx);
    return 0;
 
 fail_reply:
@@ -370,6 +371,8 @@ ks_ctx_close(struct ks_ctx *ctx)
    ks_ring_publish(ctx);
    if (ctx->head > 0 && ks_ctx_ok(ctx))
       ks_wait_consumed(ctx, ctx->head);
+
+   ks_query_stats_finish(ctx);
 
    mtx_lock(&ctx->stream_lock);
    list_for_each_entry_safe(struct ks_retired_chunk, rc, &ctx->retired_chunks, link) {
@@ -503,33 +506,11 @@ ks_wait_cond(struct ks_ctx *ctx, uint32_t what, uint32_t index, uint64_t value)
 }
 
 static int
-ks_wait_internal(struct ks_ctx *ctx, uint32_t what, uint32_t index,
-                 uint64_t value, int64_t timeout_ns, bool flush_batch)
+ks_wait_slow(struct ks_ctx *ctx, uint32_t what, uint32_t index, uint64_t value,
+             int64_t timeout_ns, int64_t spin_budget, uint64_t now0,
+             struct ks_wait_stats *stats)
 {
-   if (flush_batch)
-      ks_ring_publish(ctx);
-   else
-      ks_ring_publish_raw(ctx);
-
-   static int64_t spin_ns = -1;
-   static int64_t value_spin_ns = -1;
-   if (spin_ns < 0) {
-      const char *e = getenv("KOSM_WAIT_SPIN_US");
-      const char *v = getenv("KOSM_VALUE_SPIN_US");
-      value_spin_ns = (v ? atoll(v) : 25) * 1000ll;
-      spin_ns = (e ? atoll(e) : 0) * 1000ll;
-   }
-
-   if (ks_wait_cond(ctx, what, index, value))
-      return 0;
-   if (!ks_ctx_ok(ctx))
-      return -EIO;
-   if (timeout_ns == 0)
-      return -ETIME;
-
-   const uint64_t now0 = ks_now_ns();
    const uint64_t end = (timeout_ns < 0) ? UINT64_MAX : (now0 + (uint64_t)timeout_ns);
-   const int64_t spin_budget = (what == KOSM_WAIT_VALUE) ? value_spin_ns : spin_ns;
    const uint64_t spin_end = (spin_budget > 0) ? MIN2(end, now0 + (uint64_t)spin_budget) : now0;
 
    if (spin_budget > 0) {
@@ -561,7 +542,12 @@ ks_wait_internal(struct ks_ctx *ctx, uint32_t what, uint32_t index,
          .value = value,
          .timeout_ns = (int64_t)slice,
       };
+      const uint64_t before = stats ? ks_now_ns() : 0;
       int ret = ks_ioctl(ctx->drm_fd, DRM_IOCTL_PVG_BYPASS_WAIT, &w);
+      if (stats) {
+         stats->ioctls++;
+         stats->ioctl_ns += ks_now_ns() - before;
+      }
       if (ret == -EIO || ret == -ENODEV) {
          ks_ctx_ok(ctx);
          return -EIO;
@@ -571,11 +557,54 @@ ks_wait_internal(struct ks_ctx *ctx, uint32_t what, uint32_t index,
    }
 }
 
+static int
+ks_wait_internal(struct ks_ctx *ctx, uint32_t what, uint32_t index,
+                 uint64_t value, int64_t timeout_ns, bool flush_batch,
+                 struct ks_wait_stats *stats)
+{
+   if (flush_batch)
+      ks_ring_publish(ctx);
+   else
+      ks_ring_publish_raw(ctx);
+
+   static int64_t spin_ns = -1;
+   static int64_t value_spin_ns = -1;
+   if (spin_ns < 0) {
+      const char *e = getenv("KOSM_WAIT_SPIN_US");
+      const char *v = getenv("KOSM_VALUE_SPIN_US");
+      value_spin_ns = (v ? atoll(v) : 25) * 1000ll;
+      spin_ns = (e ? atoll(e) : 0) * 1000ll;
+   }
+
+   if (ks_wait_cond(ctx, what, index, value))
+      return 0;
+   if (!ks_ctx_ok(ctx))
+      return -EIO;
+   if (timeout_ns == 0)
+      return -ETIME;
+
+   const uint64_t now0 = ks_now_ns();
+   const int64_t spin_budget = (what == KOSM_WAIT_VALUE) ? value_spin_ns : spin_ns;
+   int ret = ks_wait_slow(ctx, what, index, value, timeout_ns, spin_budget, now0, stats);
+   if (stats) {
+      stats->waits++;
+      stats->wait_ns += ks_now_ns() - now0;
+   }
+   return ret;
+}
+
+int
+ks_wait_timed(struct ks_ctx *ctx, uint32_t what, uint32_t index, uint64_t value,
+              int64_t timeout_ns, struct ks_wait_stats *stats)
+{
+   return ks_wait_internal(ctx, what, index, value, timeout_ns, true, stats);
+}
+
 int
 ks_wait(struct ks_ctx *ctx, uint32_t what, uint32_t index, uint64_t value,
         int64_t timeout_ns)
 {
-   return ks_wait_internal(ctx, what, index, value, timeout_ns, true);
+   return ks_wait_timed(ctx, what, index, value, timeout_ns, NULL);
 }
 
 static void
@@ -585,7 +614,7 @@ ks_wait_consumed_raw(struct ks_ctx *ctx, uint64_t ring_pos)
       return;
    if (KS_LOAD_ACQ(&ctx->hdr->consumed) >= ring_pos)
       return;
-   ks_wait_internal(ctx, KOSM_WAIT_CONSUMED, 0, ring_pos, 5000000000ll, false);
+   ks_wait_internal(ctx, KOSM_WAIT_CONSUMED, 0, ring_pos, 5000000000ll, false, NULL);
 }
 
 void
@@ -595,7 +624,7 @@ ks_wait_consumed(struct ks_ctx *ctx, uint64_t ring_pos)
       return;
    if (KS_LOAD_ACQ(&ctx->hdr->consumed) >= ring_pos)
       return;
-   ks_wait_internal(ctx, KOSM_WAIT_CONSUMED, 0, ring_pos, 5000000000ll, true);
+   ks_wait_internal(ctx, KOSM_WAIT_CONSUMED, 0, ring_pos, 5000000000ll, true, NULL);
 }
 
 static uint64_t
@@ -634,7 +663,8 @@ ks_ring_write_raw(struct ks_ctx *ctx, const void *rec, uint32_t bytes, bool publ
       ks_ring_publish_locked(ctx);
       uint64_t wait_pos = ctx->head + need - size;
       mtx_unlock(&ctx->ring_lock);
-      int ret = ks_wait_internal(ctx, KOSM_WAIT_CONSUMED, 0, wait_pos, 1000000000ll, false);
+      int ret = ks_wait_internal(ctx, KOSM_WAIT_CONSUMED, 0, wait_pos,
+                                 1000000000ll, false, NULL);
       mtx_lock(&ctx->ring_lock);
       if (ret == -EIO) {
          ctx->lost = true;
@@ -658,7 +688,8 @@ ks_ring_write(struct ks_ctx *ctx, const void *rec, uint32_t bytes, bool publish)
 
 static int
 ks_wait_value_slot(struct ks_ctx *ctx, uint32_t slot_idx, uint32_t serial,
-                   uint64_t *value_out, uint32_t *status_out)
+                   uint64_t *value_out, uint32_t *status_out,
+                   struct ks_wait_stats *stats)
 {
    struct kosm_value_slot *slot = &ctx->values[slot_idx];
    for (;;) {
@@ -672,7 +703,7 @@ ks_wait_value_slot(struct ks_ctx *ctx, uint32_t slot_idx, uint32_t serial,
       }
       if (!ks_ctx_ok(ctx))
          return -EIO;
-      int ret = ks_wait(ctx, KOSM_WAIT_VALUE, 0, seq, 5000000000ll);
+      int ret = ks_wait_timed(ctx, KOSM_WAIT_VALUE, 0, seq, 5000000000ll, stats);
       if (ret == -EIO)
          return -EIO;
    }
@@ -714,7 +745,7 @@ ks_send_init(struct ks_ctx *ctx, void **reply_copy_out, uint32_t *reply_bytes_ou
 
    uint64_t written = 0;
    uint32_t status = 0;
-   int ret = ks_wait_value_slot(ctx, slot, serial, &written, &status);
+   int ret = ks_wait_value_slot(ctx, slot, serial, &written, &status, NULL);
    if (ret != 0) {
       mtx_unlock(&ctx->sync_lock);
       return VK_ERROR_INITIALIZATION_FAILED;
@@ -970,6 +1001,15 @@ VkResult
 ks_call_sync(struct ks_ctx *ctx, const void *payload, uint32_t bytes,
              void *reply_out, uint32_t reply_cap, uint32_t *reply_bytes_out)
 {
+   return ks_call_sync_timed(ctx, payload, bytes, reply_out, reply_cap,
+                             reply_bytes_out, NULL);
+}
+
+VkResult
+ks_call_sync_timed(struct ks_ctx *ctx, const void *payload, uint32_t bytes,
+                   void *reply_out, uint32_t reply_cap, uint32_t *reply_bytes_out,
+                   struct ks_wait_stats *reply_wait)
+{
    assert((bytes & 3u) == 0 && bytes > 0);
 
    mtx_lock(&ctx->sync_lock);
@@ -1042,7 +1082,7 @@ ks_call_sync(struct ks_ctx *ctx, const void *payload, uint32_t bytes,
 
    uint64_t written = 0;
    uint32_t status = 0;
-   int ret = ks_wait_value_slot(ctx, slot, serial, &written, &status);
+   int ret = ks_wait_value_slot(ctx, slot, serial, &written, &status, reply_wait);
 
    if (used_chunk)
       ks_chunk_free(ctx, &chunk, 0);
