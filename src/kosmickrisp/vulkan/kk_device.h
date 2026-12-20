@@ -28,6 +28,7 @@
 #include "vk_queue.h"
 
 struct kk_bo;
+struct kk_mtl_archive;
 struct kk_physical_device;
 struct vk_pipeline_cache;
 
@@ -88,6 +89,9 @@ struct kk_device {
 
    mtl_device *mtl_handle;
    mtl_compiler *mtl_compiler_handle;
+#if KK_METAL
+   struct kk_mtl_archive *mtl_archive;
+#endif
 
    /* Dispatch table exposed to the user. Required since we need to record all
     * commands due to Metal limitations */

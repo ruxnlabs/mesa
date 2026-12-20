@@ -175,7 +175,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_texture_compression_astc_hdr =
          pdev->info.supports_astc_texture_compression,
       /* Seen with Kosmodrom only. */
-      .EXT_transform_feedback = KK_REMOTE,
+      .EXT_transform_feedback = KK_REMOTE || KK_METAL,
 #if KK_REMOTE && !defined(_WIN32)
       .EXT_mesh_shader = debug_get_bool_option("KK_KOSM_MESH", false) &&
                          kosm_device_supports_mesh(pdev->mtl_dev_handle),
@@ -245,10 +245,12 @@ kk_get_device_extensions(const struct kk_instance *instance,
       /* Custom borders are the shader's (kk_nir_lower_custom_border.c) and
        * need two samplers of the bridge's, so Kosmodrom has them at any
        * helper; upstream and the pvg bridge only behind the flag. */
-      .EXT_border_color_swizzle = KK_REMOTE || KK_EXPERIMENTAL(CUSTOM_BORDER),
+      .EXT_border_color_swizzle =
+         KK_REMOTE || KK_METAL || KK_EXPERIMENTAL(CUSTOM_BORDER),
       .EXT_calibrated_timestamps = true,
       .EXT_conditional_rendering = true,
-      .EXT_custom_border_color = KK_REMOTE || KK_EXPERIMENTAL(CUSTOM_BORDER),
+      .EXT_custom_border_color =
+         KK_REMOTE || KK_METAL || KK_EXPERIMENTAL(CUSTOM_BORDER),
       .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
       .EXT_depth_clip_control = true,
@@ -1282,14 +1284,20 @@ kk_guest_heap(struct kk_physical_device *pdev)
 {
    const uint64_t task_B =
       mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle);
+   const uint64_t hostmem_B =
+      mtl_device_hostmem_bytes(pdev->mtl_dev_handle);
    uint64_t heap_B = task_B, total_B;
    bool by_rule = false;
+   bool by_hostmem = false;
 
    const char *by_hand = getenv("KK_PVG_HEAP_MB");
    if (by_hand && *by_hand) {
       const uint64_t mib = strtoull(by_hand, NULL, 10);
       if (mib)
          heap_B = MIN2(mib << 20, task_B);
+   } else if (hostmem_B > 0) {
+      heap_B = MIN2(hostmem_B, task_B);
+      by_hostmem = true;
    } else if (os_get_total_physical_memory(&total_B)) {
       heap_B = MAX2(total_B / KK_GUEST_HEAP_SHARE, KK_GUEST_HEAP_LEAST_B);
       heap_B = MIN2(ROUND_DOWN_TO(heap_B, 1 << 20), task_B);
@@ -1301,6 +1309,7 @@ kk_guest_heap(struct kk_physical_device *pdev)
 
    pdev->guest_heap_B = heap_B;
    pdev->guest_heap_by_rule = by_rule;
+   pdev->guest_heap_by_hostmem = by_hostmem;
 }
 #endif
 
@@ -1356,6 +1365,15 @@ kk_get_sysmem_heap_budget(struct kk_physical_device *pdev)
    uint64_t used = kk_get_sysmem_heap_used(pdev);
 
 #if KK_GUEST_HEAP
+   if (pdev->guest_heap_by_hostmem) {
+      const uint64_t limit =
+         (mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle) /
+          100) * 95;
+      const uint64_t held = kk_device_memory_held(pdev->mtl_dev_handle);
+      const uint64_t room = held < limit ? limit - held : 0;
+      uint64_t budget = ROUND_DOWN_TO(MIN2(heap_size, used + room), 1 << 20);
+      return MAX2(budget, 1ull << 20);
+   }
    /* The guest's rule, see kk_guest_heap. A budget is never zero. */
    uint64_t free_B;
    if (pdev->guest_heap_by_rule && os_get_available_system_memory(&free_B)) {

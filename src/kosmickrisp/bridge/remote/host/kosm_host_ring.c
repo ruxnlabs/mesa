@@ -75,6 +75,130 @@ thread_cpu_ns(mach_port_t t)
                      info.system_time.microseconds) * 1000ull;
 }
 
+const char *
+kh_qos_name(qos_class_t q)
+{
+   switch (q) {
+   case QOS_CLASS_USER_INTERACTIVE: return "user-interactive";
+   case QOS_CLASS_USER_INITIATED:   return "user-initiated";
+   case QOS_CLASS_DEFAULT:          return "default";
+   case QOS_CLASS_UTILITY:          return "utility";
+   case QOS_CLASS_BACKGROUND:       return "background";
+   case QOS_CLASS_UNSPECIFIED:      return "unspecified";
+   default:                         return "unknown";
+   }
+}
+
+static qos_class_t
+bg_qos_parse(const char **name_out, bool *unknown_out)
+{
+   const char *v = getenv("GUESTHOUSE_KOSM_BG_QOS");
+   if (unknown_out)
+      *unknown_out = false;
+   if (!v || !*v || strcmp(v, "utility") == 0) {
+      if (name_out)
+         *name_out = "utility";
+      return QOS_CLASS_UTILITY;
+   }
+   if (strcmp(v, "background") == 0) {
+      if (name_out)
+         *name_out = "background";
+      return QOS_CLASS_BACKGROUND;
+   }
+   if (strcmp(v, "default") == 0) {
+      if (name_out)
+         *name_out = "default";
+      return QOS_CLASS_DEFAULT;
+   }
+   if (strcmp(v, "initiated") == 0) {
+      if (name_out)
+         *name_out = "user-initiated";
+      return QOS_CLASS_USER_INITIATED;
+   }
+   if (strcmp(v, "inherit") == 0) {
+      if (name_out)
+         *name_out = "inherit";
+      return QOS_CLASS_UNSPECIFIED;
+   }
+   if (unknown_out)
+      *unknown_out = true;
+   if (name_out)
+      *name_out = "utility";
+   return QOS_CLASS_UTILITY;
+}
+
+qos_class_t
+kh_bg_qos(const char **name_out)
+{
+   return bg_qos_parse(name_out, NULL);
+}
+
+qos_class_t
+kh_apply_thread_qos(struct kosm_host *h, const char *who, qos_class_t wanted,
+                    int *rc_out)
+{
+   int rc = 0;
+   if (wanted != QOS_CLASS_UNSPECIFIED)
+      rc = pthread_set_qos_class_self_np(wanted, 0);
+   if (rc_out)
+      *rc_out = rc;
+   qos_class_t eff = QOS_CLASS_UNSPECIFIED;
+   int rel = 0;
+   pthread_get_qos_class_np(pthread_self(), &eff, &rel);
+   if (rc != 0) {
+      if (h)
+         kh_log(h, KOSM_HOST_LOG_WARN,
+                "%s: pthread_set_qos_class_self_np(%s) failed: %s (effective %s)",
+                who, kh_qos_name(wanted), strerror(rc), kh_qos_name(eff));
+   } else if (h) {
+      kh_log(h, KOSM_HOST_LOG_INFO, "%s: qos=%s (effective %s)", who,
+             wanted == QOS_CLASS_UNSPECIFIED ? "inherit" : kh_qos_name(wanted),
+             kh_qos_name(eff));
+   }
+   return eff;
+}
+
+bool
+kh_pipe_boost_enter(struct kosm_host *h)
+{
+   pthread_t self = pthread_self();
+   pthread_mutex_lock(&h->pipe_boost.lock);
+   if (!h->pipe_boost.active) {
+      pthread_mutex_unlock(&h->pipe_boost.lock);
+      return false;
+   }
+   for (uint32_t i = 0; i < h->pipe_boost.nthreads; i++) {
+      if (pthread_equal(self, h->pipe_boost.threads[i])) {
+         pthread_mutex_unlock(&h->pipe_boost.lock);
+         return false;
+      }
+   }
+   if (h->pipe_boost.waiters++ == 0) {
+      for (uint32_t i = 0; i < h->pipe_boost.nthreads; i++) {
+         h->pipe_boost.ov[i] = pthread_override_qos_class_start_np(
+            h->pipe_boost.threads[i], QOS_CLASS_USER_INITIATED, 0);
+      }
+      atomic_fetch_add_explicit(&h->pipe_boost.boosts, 1, memory_order_relaxed);
+   }
+   pthread_mutex_unlock(&h->pipe_boost.lock);
+   return true;
+}
+
+void
+kh_pipe_boost_leave(struct kosm_host *h)
+{
+   pthread_mutex_lock(&h->pipe_boost.lock);
+   if (h->pipe_boost.waiters > 0 && --h->pipe_boost.waiters == 0) {
+      for (uint32_t i = 0; i < 4; i++) {
+         if (h->pipe_boost.ov[i]) {
+            pthread_override_qos_class_end_np(h->pipe_boost.ov[i]);
+            h->pipe_boost.ov[i] = NULL;
+         }
+      }
+   }
+   pthread_mutex_unlock(&h->pipe_boost.lock);
+}
+
 
 /* ------------------------------------------------------------------------
  * The record dump (kosm_host_dump.h): off unless GUESTHOUSE_KOSM_DUMP is
@@ -237,14 +361,19 @@ kh_raise_irq(struct kosm_host *h)
 
 /* Raise vector 2 if the kernel says someone waits for one of bits. */
 void
-kh_maybe_irq(struct kh_ctx *c, uint32_t bits)
+kh_maybe_irq_index(struct kosm_host *h, uint32_t index, uint32_t bits)
 {
-   struct kosm_host *h = c->host;
    atomic_thread_fence(memory_order_seq_cst);
    uint32_t w = atomic_load_explicit(
-      (_Atomic uint32_t *)&h->kb->ctx_wait[c->index], memory_order_acquire);
+      (_Atomic uint32_t *)&h->kb->ctx_wait[index], memory_order_acquire);
    if (w & bits)
       kh_raise_irq_fenced(h);
+}
+
+void
+kh_maybe_irq(struct kh_ctx *c, uint32_t bits)
+{
+   kh_maybe_irq_index(c->host, c->index, bits);
 }
 
 void
@@ -287,6 +416,7 @@ kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
          pthread_cond_signal(&c->q[i].done_cond);
    pthread_mutex_unlock(&c->compl_lock);
    kh_ctx_compile_wake(c);
+   kh_vk_ctx_wake(c);
    /* Wake started encode threads (and unblock any unstarted queue's show_event)
     * so display waits on unsubmitted commits never stall after refusal. */
    for (uint32_t i = 0; i < c->queues; i++) {
@@ -295,13 +425,16 @@ kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
       if (q->thread_started) {
          pthread_cond_signal(&q->cond);
       } else if (q->show_event) {
-         uint64_t wait_max = atomic_load_explicit(&q->show_wait_max,
-                                                  memory_order_acquire);
-         if (wait_max > q->show_cpu_signaled) {
-            kh_x_signal_event_cpu(q->show_event, wait_max);
-            q->show_cpu_signaled = wait_max;
-            if (wait_max > q->show_signaled)
-               q->show_signaled = wait_max;
+         uint64_t target = atomic_load_explicit(&q->show_wait_max,
+                                                memory_order_acquire);
+         uint64_t handed = atomic_load_explicit(&q->handed, memory_order_acquire);
+         if (handed > target)
+            target = handed;
+         if (target > q->show_cpu_signaled) {
+            kh_x_signal_event_cpu(q->show_event, target);
+            q->show_cpu_signaled = target;
+            if (target > q->show_signaled)
+               q->show_signaled = target;
          }
       }
       pthread_mutex_unlock(&q->lock);
@@ -382,25 +515,41 @@ kh_commit_gpu_time(struct kh_ctx *c, double start, double end)
 }
 
 void
-kh_commit_complete(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
-                   uint32_t flags, uint32_t error, double start, double end,
-                   double gpu_start, double gpu_end)
+kh_mark_encoded(struct kh_ctx *c, struct kh_queue *q, uint64_t ring_end)
+{
+   pthread_mutex_lock(&c->compl_lock);
+   c->encoded_pos[q->index] = ring_end;
+   atomic_fetch_add_explicit(&c->reap_seq, 1, memory_order_release);
+   const bool moved = kh_update_consumed_locked(c);
+   pthread_mutex_unlock(&c->compl_lock);
+   if (moved)
+      kh_maybe_irq(c, KOSM_WAIT_CONSUMED);
+}
+
+void
+kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
+                         uint32_t count, const uint32_t *flags,
+                         const double *starts, const double *ends,
+                         uint32_t error, double gpu_start, double gpu_end)
 {
    struct kh_queue *q = &c->q[queue];
-   bool wrote = false;
+   uint64_t completed_n = 0;
    bool advanced = false;
    /* before done_upto can move: a closer that saw every commit done waits
     * for callbacks to reach 0 before it frees c */
    atomic_fetch_add_explicit(&c->callbacks, 1, memory_order_relaxed);
    pthread_mutex_lock(&c->compl_lock);
    const bool gone = atomic_load_explicit(&c->gone, memory_order_relaxed);
-   if (commit_no > q->done_upto && commit_no - q->done_upto <= KH_WINDOW) {
-      uint32_t i = commit_no % KH_WINDOW;
-      q->done[i] = 1;
-      q->done_flags[i] = (uint8_t)flags;
-      q->done_error[i] = error;
-      q->done_start[i] = (uint64_t)(start * 1e9);
-      q->done_end[i] = (uint64_t)(end * 1e9);
+   for (uint32_t m = 0; m < count; m++) {
+      const uint64_t commit_no = first_no + m;
+      if (commit_no > q->done_upto && commit_no - q->done_upto <= KH_WINDOW) {
+         uint32_t i = commit_no % KH_WINDOW;
+         q->done[i] = 1;
+         q->done_flags[i] = (uint8_t)flags[m];
+         q->done_error[i] = error;
+         q->done_start[i] = (uint64_t)(starts[m] * 1e9);
+         q->done_end[i] = (uint64_t)(ends[m] * 1e9);
+      }
    }
    /* in order: the helper holds back a later one until earlier ones */
    for (;;) {
@@ -439,14 +588,14 @@ kh_commit_complete(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
       }
       atomic_store_explicit((_Atomic uint64_t *)&q->done_upto, next,
                             memory_order_release);
-      wrote = true;
+      completed_n++;
    }
    if (advanced) {
       atomic_fetch_add_explicit(&c->reap_seq, 1, memory_order_release);
       if (q->done_waiting)
          pthread_cond_signal(&q->done_cond);
    }
-   if (wrote) {
+   if (completed_n) {
       atomic_store_explicit((_Atomic uint64_t *)&c->hdr->completed[queue],
                             q->done_upto, memory_order_release);
       atomic_store_explicit((_Atomic uint64_t *)&c->kctx->completed[queue],
@@ -455,8 +604,8 @@ kh_commit_complete(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
    pthread_mutex_unlock(&c->compl_lock);
    if (!gone) {
       kh_gpu_record(&c->host->gpu_history, gpu_start, gpu_end);
-      if (wrote) {
-         atomic_fetch_add(&c->host->st.completed, 1);
+      if (completed_n) {
+         atomic_fetch_add(&c->host->st.completed, completed_n);
          kh_maybe_irq(c, KOSM_WAIT_QUEUE | KOSM_WAIT_COMPL);
       }
       /* Wake a sleeping ring thread immediately when a grave may now be
@@ -471,6 +620,15 @@ kh_commit_complete(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
    }
    /* the last look at c */
    atomic_fetch_sub_explicit(&c->callbacks, 1, memory_order_release);
+}
+
+void
+kh_commit_complete(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
+                   uint32_t flags, uint32_t error, double start, double end,
+                   double gpu_start, double gpu_end)
+{
+   kh_commit_complete_batch(c, queue, commit_no, 1u, &flags, &start, &end,
+                            error, gpu_start, gpu_end);
 }
 
 void
@@ -514,9 +672,27 @@ encode_main(void *arg)
    struct kh_ctx *c = q->ctx;
    q->thread_port = mach_thread_self();
    pthread_setname_np("kosm-encode");
-   pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+   bool first = !atomic_exchange_explicit(&c->host->encode_qos_logged, true,
+                                          memory_order_relaxed);
+   int qos_rc = 0;
+   qos_class_t eff = kh_apply_thread_qos(first ? c->host : NULL, "kosm-encode",
+                                         QOS_CLASS_USER_INITIATED, &qos_rc);
+   if (!first && qos_rc != 0)
+      kh_log(c->host, KOSM_HOST_LOG_WARN,
+             "kosm-encode: pthread_set_qos_class_self_np(user-initiated) failed: %s (effective %s)",
+             strerror(qos_rc), kh_qos_name(eff));
    for (;;) {
       pthread_mutex_lock(&q->lock);
+      /* Never sleep while holding uncommitted commits. */
+      if (!q->head && q->coalesce.commit_count > 0) {
+         const bool drop = atomic_load_explicit(&c->refused, memory_order_acquire) || q->stop;
+         pthread_mutex_unlock(&q->lock);
+         if (drop)
+            kh_coalesce_skip_all(q);
+         else
+            kh_coalesce_flush(q, KH_FLUSH_EMPTY);
+         continue;
+      }
       while (!q->head && !q->stop &&
              !(q->show_event &&
                atomic_load_explicit(&c->refused, memory_order_acquire) &&
@@ -524,6 +700,24 @@ encode_main(void *arg)
                   q->show_cpu_signaled))
          pthread_cond_wait(&q->cond, &q->lock);
       struct kh_work *w = q->head;
+      if (w && q->coalesce.commit_count > 0) {
+         const bool is_normal_commit =
+            w->op == KOSM_OP_COMMIT && !(w->flags & KOSM_COMMIT_SPARSE_BUFFER);
+         const bool drop = atomic_load_explicit(&c->refused, memory_order_acquire) || q->stop;
+         if (!is_normal_commit || drop ||
+             q->coalesce.cb_cursor + w->count > KH_COALESCE_MAX_CMDS) {
+            /* Leave w on q->head; flush or skip the pending batch first. */
+            pthread_mutex_unlock(&q->lock);
+            if (drop)
+               kh_coalesce_skip_all(q);
+            else
+               kh_coalesce_flush(q, !is_normal_commit
+                                       ? (w->op == KOSM_OP_COMMIT ? KH_FLUSH_SPARSE
+                                                                  : KH_FLUSH_EVENT_OP)
+                                       : KH_FLUSH_MAX_CMDS);
+            continue;
+         }
+      }
       if (w) {
          q->head = w->next;
          if (!q->head)
@@ -533,6 +727,8 @@ encode_main(void *arg)
       pthread_mutex_unlock(&q->lock);
 
       if (!w) {
+         if (q->coalesce.commit_count > 0)
+            kh_coalesce_skip_all(q);
          if (q->show_event &&
              atomic_load_explicit(&c->refused, memory_order_acquire)) {
             uint64_t wait_max = atomic_load_explicit(&q->show_wait_max,
@@ -552,6 +748,8 @@ encode_main(void *arg)
       }
 
       if (atomic_load(&c->refused)) {
+         if (q->coalesce.commit_count > 0)
+            kh_coalesce_skip_all(q);
          /* a refused context's handed work is not run, but its
           * commits complete (graves, close) and its signals are given
           * (no queue or listener waits for them for good) */
@@ -565,51 +763,73 @@ encode_main(void *arg)
             mtl_release(w->wait_event);
             w->wait_event = NULL;
          }
-      } else {
-         switch (w->op) {
-         case KOSM_OP_COMMIT:
-            kh_encode_commit(q, w);
-            break;
-         case KOSM_OP_QUEUE_SIGNAL:
-            mtl_signal_event(q->mtl_queue, w->event->mtl, w->value);
-            if (w->event->listener_ctx)
-               kh_x_notify(w->event->listener_ctx, w->event->mtl, w->value);
-            break;
-         case KOSM_OP_QUEUE_WAIT:
-            mtl_wait_for_event(q->mtl_queue, w->event->mtl, w->value);
-            q->pending_event_wait = true;
-            break;
-         case KOSM_OP_QUEUE_WAIT_CTX:
-            if (w->wait_event) {
-               mtl_wait_for_event(q->mtl_queue, w->wait_event, w->value);
-               q->pending_event_wait = true;
-               mtl_release(w->wait_event);
-               w->wait_event = NULL;
-            }
-            break;
-         case KOSM_OP_QUEUE_WAIT_GATE: {
-            /* hold this queue's later commits until the kernel's slot is
-             * set; the slot index was checked against events_count */
-            _Atomic uint64_t *slot =
-               (_Atomic uint64_t *)(c->block + c->events_offset) + w->gate_slot;
-            while (atomic_load_explicit(slot, memory_order_acquire) < w->value &&
-                   !q->stop && !atomic_load(&c->refused)) {
-               struct timespec ts = {0, 50000};
-               nanosleep(&ts, NULL);
-            }
-            break;
-         }
-         }
+         kh_mark_encoded(c, q, w->ring_end);
+         free(w);
+         continue;
       }
-      pthread_mutex_lock(&c->compl_lock);
-      c->encoded_pos[q->index] = w->ring_end;
-      atomic_fetch_add_explicit(&c->reap_seq, 1, memory_order_release);
-      const bool moved = kh_update_consumed_locked(c);
-      pthread_mutex_unlock(&c->compl_lock);
-      if (moved)
-         kh_maybe_irq(c, KOSM_WAIT_CONSUMED);
+
+      if (w->op == KOSM_OP_COMMIT && !(w->flags & KOSM_COMMIT_SPARSE_BUFFER)) {
+         kh_encode_commit_coalesced(q, w);
+         free(w);
+         if (q->coalesce.commit_count > 0) {
+            const uint32_t max_c = kh_commit_coalesce_max();
+            const uint64_t first_no = q->coalesce.commits[0].commit_no;
+            const uint64_t last_no =
+               q->coalesce.commits[q->coalesce.commit_count - 1].commit_no;
+            const uint64_t wait_max =
+               atomic_load_explicit(&q->show_wait_max, memory_order_acquire);
+            if (max_c <= 1)
+               kh_coalesce_flush(q, KH_FLUSH_DISABLED);
+            else if (q->coalesce.commit_count >= max_c)
+               kh_coalesce_flush(q, KH_FLUSH_MAX_COMMITS);
+            else if (q->coalesce.stream_records >= KH_COALESCE_MAX_RECORDS)
+               kh_coalesce_flush(q, KH_FLUSH_MAX_RECORDS);
+            else if (wait_max >= first_no && wait_max <= last_no)
+               kh_coalesce_flush(q, KH_FLUSH_SHOW_WAIT);
+         }
+         continue;
+      }
+
+      /* Non-coalesceable work: q->coalesce is empty here. */
+      switch (w->op) {
+      case KOSM_OP_COMMIT:
+         kh_encode_commit(q, w);
+         break;
+      case KOSM_OP_QUEUE_SIGNAL:
+         mtl_signal_event(q->mtl_queue, w->event->mtl, w->value);
+         if (w->event->listener_ctx)
+            kh_x_notify(w->event->listener_ctx, w->event->mtl, w->value);
+         break;
+      case KOSM_OP_QUEUE_WAIT:
+         mtl_wait_for_event(q->mtl_queue, w->event->mtl, w->value);
+         q->pending_event_wait = true;
+         break;
+      case KOSM_OP_QUEUE_WAIT_CTX:
+         if (w->wait_event) {
+            mtl_wait_for_event(q->mtl_queue, w->wait_event, w->value);
+            q->pending_event_wait = true;
+            mtl_release(w->wait_event);
+            w->wait_event = NULL;
+         }
+         break;
+      case KOSM_OP_QUEUE_WAIT_GATE: {
+         /* hold this queue's later commits until the kernel's slot is
+          * set; the slot index was checked against events_count */
+         _Atomic uint64_t *slot =
+            (_Atomic uint64_t *)(c->block + c->events_offset) + w->gate_slot;
+         while (atomic_load_explicit(slot, memory_order_acquire) < w->value &&
+                !q->stop && !atomic_load(&c->refused)) {
+            struct timespec ts = {0, 50000};
+            nanosleep(&ts, NULL);
+         }
+         break;
+      }
+      }
+      kh_mark_encoded(c, q, w->ring_end);
       free(w);
    }
+   if (q->coalesce.commit_count > 0)
+      kh_coalesce_skip_all(q);
    atomic_fetch_add(&c->host->encode_cpu_retired, thread_cpu_ns(q->thread_port));
    mach_port_deallocate(mach_task_self(), q->thread_port);
    q->thread_port = 0;
@@ -659,6 +879,16 @@ layout_ok(const struct kosm_k_ctx_open *o)
    return true;
 }
 
+/* Lazily create the context's Metal residency set (standard Kosmodrom contexts). */
+bool
+kh_ensure_residency(struct kh_ctx *c)
+{
+   if (c->residency)
+      return true;
+   c->residency = mtl_new_residency_set(c->host->device);
+   return c->residency != NULL;
+}
+
 /* A queue's Metal queue and encode thread, at its first work (ring thread). */
 bool
 kh_queue_start(struct kh_ctx *c, uint32_t index)
@@ -666,6 +896,8 @@ kh_queue_start(struct kh_ctx *c, uint32_t index)
    struct kh_queue *q = &c->q[index];
    if (q->thread_started)
       return true;
+   if (!kh_ensure_residency(c))
+      return false;
    if (!q->mtl_queue) {
       q->mtl_queue = mtl_new_command_queue(c->host->device);
       if (!q->mtl_queue)
@@ -750,16 +982,13 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
                             kosm_u64_get(o->gpa), o->size);
    }
    c->regions = calloc(c->regions_count, sizeof(*c->regions));
-   c->residency = mtl_new_residency_set(h->device);
-   if (!c->block || !c->regions || !c->residency) {
+   if (!c->block || !c->regions) {
       kh_log(h, KOSM_HOST_LOG_ERROR, "K_CTX_OPEN %u: cannot map or allocate", index);
       kctx->state = KOSM_STATE_REFUSED;
       if (c->block_pieces)
          kh_pieces_unmap(c->block, o->size);
       else if (c->block && h->cfg.unmap)
          h->cfg.unmap(h->cfg.user, index, 0, c->block, o->size);
-      if (c->residency)
-         mtl_release(c->residency);
       pthread_cond_destroy(&c->compile_cond);
       pthread_mutex_destroy(&c->compile_lock);
       pthread_mutex_destroy(&c->buf_lock);
@@ -782,8 +1011,8 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
    memset((void *)kctx, 0, sizeof(*kctx));
    c->hdr->state = KOSM_STATE_OK;
 
-   /* Queues start at their first work (a context offers 16, one a
-    * VkDevice of the process; most use one), queue 0 at once. */
+   /* Queues and residency start lazily on first standard Kosmodrom work so
+    * Split-ICD contexts do not allocate an unused Metal queue or encode thread. */
    for (uint32_t i = 0; i < c->queues; i++) {
       struct kh_queue *q = &c->q[i];
       q->ctx = c;
@@ -791,11 +1020,6 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
       pthread_mutex_init(&q->lock, NULL);
       pthread_cond_init(&q->cond, NULL);
       pthread_cond_init(&q->done_cond, NULL);
-   }
-   if (!kh_queue_start(c, 0)) {
-      kh_log(h, KOSM_HOST_LOG_ERROR, "ctx %u: no queue 0", index);
-      c->hdr->state = KOSM_STATE_REFUSED;
-      kctx->state = KOSM_STATE_REFUSED;
    }
    c->hdr->allocated_bytes = h->mem_last;
    pthread_mutex_lock(&h->ctx_lock);
@@ -858,14 +1082,26 @@ kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
        atomic_load_explicit(&prod->refused, memory_order_acquire))
       return NULL;
    struct kh_queue *prod_q = &prod->q[prod_queue];
-   /* kring_drain() or a consumer context ring may run before the producer
-    * context ring, so a wait carrying a just-submitted commit can arrive
-    * while the commit is still in the producer's ring. Drain prod's ring
-    * first so handed reflects every commit the guest published, then
-    * strictly require commit_no <= prod_q->handed so an unarrived commit
-    * can never stall the waiter. */
-   if (commit_no > prod_q->handed && !prod->decoding && h->decode_depth < 4) {
-      for (int tries = 0; tries < 16 && commit_no > prod_q->handed; tries++) {
+   const bool prod_vk = atomic_load_explicit(&prod->is_vk_split, memory_order_acquire);
+   if (prod_vk) {
+      if (prod->maps)
+         kh_maps_finish(prod, true);
+      if (commit_no > atomic_load_explicit(&prod_q->handed, memory_order_acquire)) {
+         kh_vk_ctx_wake(prod);
+         kh_vk_wait_handed(prod, prod_queue, commit_no, 50u);
+      }
+   } else if (commit_no > atomic_load_explicit(&prod_q->handed, memory_order_acquire) &&
+              !prod->decoding && h->decode_depth < 4) {
+      /* kring_drain() or a consumer context ring may run before the producer
+       * context ring, so a wait carrying a just-submitted commit can arrive
+       * while the commit is still in the producer's ring. Drain prod's ring
+       * first so handed reflects every commit the guest published, then
+       * strictly require commit_no <= prod_q->handed so an unarrived commit
+       * can never stall the waiter. */
+      for (int tries = 0;
+           tries < 16 &&
+           commit_no > atomic_load_explicit(&prod_q->handed, memory_order_acquire);
+           tries++) {
          if (atomic_load_explicit(&prod->refused, memory_order_acquire))
             break;
          prod->head_seen = atomic_load_explicit(
@@ -889,34 +1125,45 @@ kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
       (_Atomic uint64_t *)&prod_q->done_upto, memory_order_acquire);
    if (done >= commit_no)
       return NULL;
-   if (commit_no > prod_q->handed) {
+   const uint64_t handed = atomic_load_explicit(&prod_q->handed, memory_order_acquire);
+   if (commit_no > handed) {
       if (is_show) {
          if (h->show_complaints++ < 8)
             kh_log(h, KOSM_HOST_LOG_WARN,
                    "K_SHOW %llu: wait commit %llu not handed (handed %llu) on ctx %u q %u",
                    (unsigned long long)seq_or_ctx,
                    (unsigned long long)commit_no,
-                   (unsigned long long)prod_q->handed, prod_ctx, prod_queue);
+                   (unsigned long long)handed, prod_ctx, prod_queue);
       } else if (h->ctx_wait_complaints++ < 8) {
          kh_log(h, KOSM_HOST_LOG_WARN,
                 "ctx %llu: QUEUE_WAIT_CTX commit %llu not handed (handed %llu) on prod ctx %u q %u",
                 (unsigned long long)seq_or_ctx,
                 (unsigned long long)commit_no,
-                (unsigned long long)prod_q->handed, prod_ctx, prod_queue);
+                (unsigned long long)handed, prod_ctx, prod_queue);
       }
       return NULL;
    }
-   if (!prod_q->show_event)
+   pthread_mutex_lock(&prod_q->lock);
+   void *ev = prod_q->show_event;
+   if (!ev) {
+      pthread_mutex_unlock(&prod_q->lock);
       return NULL;
-   if (commit_no > atomic_load_explicit(&prod_q->show_wait_max,
-                                        memory_order_relaxed))
-      atomic_store_explicit(&prod_q->show_wait_max, commit_no,
-                            memory_order_seq_cst);
+   }
+   uint64_t prev_max = atomic_load_explicit(&prod_q->show_wait_max,
+                                            memory_order_relaxed);
+   while (commit_no > prev_max &&
+          !atomic_compare_exchange_weak_explicit(&prod_q->show_wait_max,
+                                                 &prev_max, commit_no,
+                                                 memory_order_seq_cst,
+                                                 memory_order_relaxed))
+      ;
+   void *ret = NULL;
    if (!atomic_load_explicit(&prod->refused, memory_order_seq_cst) &&
        atomic_load_explicit((_Atomic uint64_t *)&prod_q->done_upto,
                             memory_order_acquire) < commit_no)
-      return mtl_retain(prod_q->show_event);
-   return NULL;
+      ret = mtl_retain(ev);
+   pthread_mutex_unlock(&prod_q->lock);
+   return ret;
 }
 
 /* K_SHOW: the record's own words are checked here, the surface behind the
@@ -1178,6 +1425,33 @@ out:
 static bool
 ctx_decode(struct kosm_host *h, struct kh_ctx *c)
 {
+   /* Split-ICD contexts run all Vulkan decoding on their dedicated kvk-decode
+    * thread; kosm-ring only finishes async region maps and wakes kvk-decode. */
+   if (atomic_load_explicit(&c->is_vk_split, memory_order_acquire)) {
+      if (c->maps) {
+         bool progress = kh_maps_finish(c, true);
+         if (progress)
+            kh_vk_ctx_wake(c);
+         return progress;
+      }
+      if (atomic_load(&c->refused))
+         return false;
+      /* While kvk-decode is awake (vk_sleeping == 0), it polls ring_head
+       * directly without needing kosm-ring to spin or signal decode_cond. */
+      if (!atomic_load_explicit((_Atomic uint32_t *)&c->hdr->vk_sleeping,
+                                memory_order_acquire))
+         return false;
+      uint64_t head = atomic_load_explicit(
+         (_Atomic uint64_t *)&c->hdr->ring_head, memory_order_acquire);
+      uint64_t tail = atomic_load_explicit(
+         (_Atomic uint64_t *)&c->hdr->ring_tail, memory_order_acquire);
+      if (head != tail) {
+         c->vk_woken_head = head;
+         kh_vk_ctx_wake(c);
+         return true;
+      }
+      return false;
+   }
    /* A COMMIT can name a new region inside a stream, beyond the ring
     * decoder's view. Publish first and sample a fresh head next pass. */
    if (c->maps)
@@ -1200,6 +1474,8 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
       uint32_t op = kosm_hdr_op(hdr), words = kosm_hdr_words(hdr);
       if (op == KOSM_OP_PAD && words == 0) {
          if (kosm_hdr_arg(hdr)) {
+            if (c->staged_head)
+               kh_staged_flush(c);
             c->values_dirty = false;
             kh_refuse_text(c, KOSM_ERR_OP, c->tail, op, "", "PAD of length 0 with an arg");
             return true;
@@ -1209,16 +1485,22 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
       }
       uint32_t len = words * 4;
       if (words == 0 || len > c->ring_size - idx || len > head - c->tail) {
+         if (c->staged_head)
+            kh_staged_flush(c);
          c->values_dirty = false;
          kh_refuse_text(c, KOSM_ERR_RING, c->tail, op, "", "record length or header broken");
          return true;
       }
       memcpy(rec, ring + idx, len);
       if (rec[0] != hdr) {
+         if (c->staged_head)
+            kh_staged_flush(c);
          c->values_dirty = false;
          kh_refuse_text(c, KOSM_ERR_RING, c->tail, op, "", "record length or header broken");
          return true;
       }
+      if (c->staged_head && op != KOSM_OP_COMMIT)
+         kh_staged_flush(c);
       uint32_t err = KOSM_ERR_NONE;
       if (op == KOSM_OP_PAD) {
          for (uint32_t i = 1; i < words; i++)
@@ -1235,6 +1517,8 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
          }
          err = kh_decode_ring(c, rec, words, c->tail);
          if (err == KOSM_ERR_REGION) {
+            if (c->staged_head)
+               kh_staged_flush(c);
             if (c->values_dirty) {
                c->values_dirty = false;
                kh_maybe_irq(c, KOSM_WAIT_VALUE);
@@ -1253,17 +1537,28 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
       if (kh_dump_on())
          dump_ring_record(c, rec, words);
       if (!err && atomic_load_explicit(&c->refused, memory_order_acquire)) {
+         if (c->staged_head)
+            kh_staged_flush(c);
          c->values_dirty = false;
          return true;
       }
       if (err) {
+         if (c->staged_head)
+            kh_staged_flush(c);
          c->values_dirty = false;
          kh_refuse_rec(c, err, c->tail, rec, words);
+         return true;
+      }
+      /* KOSM_OP_VK_INIT handed ring ownership to kvk-decode and published tail. */
+      if (atomic_load_explicit(&c->is_vk_split, memory_order_acquire)) {
+         atomic_fetch_add(&h->st.records, n + 1u);
          return true;
       }
       c->tail += len;
       n++;
    }
+   if (c->staged_head)
+      kh_staged_flush(c);
    atomic_fetch_add(&h->st.records, n);
    atomic_store_explicit((_Atomic uint64_t *)&c->hdr->ring_tail, c->tail,
                          memory_order_release);
@@ -1287,6 +1582,25 @@ heads_new(struct kosm_host *h)
    bool any = false;
    for (uint32_t k = 0; k < h->nopen; k++) {
       struct kh_ctx *c = h->ctx[h->open[k]];
+      if (c && atomic_load_explicit(&c->is_vk_split, memory_order_acquire)) {
+         if (c->maps) {
+            any |= atomic_load_explicit(&c->maps->done, memory_order_acquire);
+            continue;
+         }
+         if (atomic_load(&c->refused))
+            continue;
+         if (!atomic_load_explicit((_Atomic uint32_t *)&c->hdr->vk_sleeping,
+                                   memory_order_acquire))
+            continue;
+         uint64_t head = atomic_load_explicit(
+            (_Atomic uint64_t *)&c->hdr->ring_head, memory_order_acquire);
+         uint64_t tail = atomic_load_explicit(
+            (_Atomic uint64_t *)&c->hdr->ring_tail, memory_order_acquire);
+         c->head_seen = head;
+         if (head != tail)
+            any = true;
+         continue;
+      }
       if (c && c->maps) {
          /* Its unread records are not runnable yet. Recheck completion
           * before sleeping as well as waking on the mapper's kick. */
@@ -1334,8 +1648,12 @@ device_figures(struct kosm_host *h, uint64_t now)
 static inline bool
 kh_needs_reap(const struct kh_ctx *c)
 {
-   return atomic_load_explicit(&c->has_graves, memory_order_acquire) &&
-          atomic_load_explicit(&c->reap_seq, memory_order_acquire) != c->reap_seen;
+   if (!atomic_load_explicit(&c->has_graves, memory_order_acquire))
+      return false;
+   if (atomic_load_explicit(&c->reap_seq, memory_order_acquire) != c->reap_seen)
+      return true;
+   return atomic_load_explicit(&c->is_vk_split, memory_order_acquire) &&
+          atomic_load_explicit(&c->host->vk_unpin_seq, memory_order_acquire) != c->vk_unpin_seen;
 }
 
 static bool
@@ -1343,13 +1661,16 @@ any_needs_reap(const struct kosm_host *h, bool *has_any_graves)
 {
    bool any = false;
    bool graves = false;
+   const uint64_t unpin_seq = atomic_load_explicit(&h->vk_unpin_seq, memory_order_acquire);
    for (uint32_t k = 0; k < h->nopen; k++) {
       struct kh_ctx *c = h->ctx[h->open[k]];
       if (!c)
          continue;
       if (atomic_load_explicit(&c->has_graves, memory_order_acquire)) {
          graves = true;
-         if (atomic_load_explicit(&c->reap_seq, memory_order_acquire) != c->reap_seen)
+         if (atomic_load_explicit(&c->reap_seq, memory_order_acquire) != c->reap_seen ||
+             (atomic_load_explicit(&c->is_vk_split, memory_order_acquire) &&
+              unpin_seq != c->vk_unpin_seen))
             any = true;
       }
    }
@@ -1377,6 +1698,7 @@ ring_main(void *arg)
    struct kosm_host *h = arg;
    h->ring_port = mach_thread_self();
    pthread_setname_np("kosm-ring");
+   kh_apply_thread_qos(h, "kosm-ring", QOS_CLASS_USER_INITIATED, NULL);
    uint32_t spin_ns = (h->cfg.spin_us ? h->cfg.spin_us : 20) * 1000u;
    uint32_t nap_ns = (h->cfg.nap_us ? h->cfg.nap_us : 50) * 1000u;
    uint32_t naps_max = h->cfg.naps ? h->cfg.naps : (h->cfg.doorbell_fd >= 0 ? 0u : 2u);
@@ -1501,6 +1823,9 @@ kosm_host_start(const struct kosm_host_config *config)
    if (config->struct_size < offsetof(struct kosm_host_config, show_wait) +
                              sizeof(h->cfg.show_wait))
       h->cfg.show_wait = NULL;
+   if (config->struct_size < offsetof(struct kosm_host_config, hostmem_bytes) +
+                             sizeof(h->cfg.hostmem_bytes))
+      h->cfg.hostmem_bytes = 0;
    h->dp = config->device_page;
    h->kb = config->kernel_block;
    pthread_mutex_init(&h->irq_lock, NULL);
@@ -1568,6 +1893,10 @@ kosm_host_start(const struct kosm_host_config *config)
       dp->caps.features |= KOSM_FEATURE_DISPLAY_ALL;
    if (h->cfg.show_wait)
       dp->caps.features |= KOSM_FEATURE_SHOW_WAIT;
+   if (h->cfg.hostmem_bytes > 0) {
+      dp->caps.features |= KOSM_FEATURE_HOSTMEM_BAR;
+      dp->hostmem_bytes = h->cfg.hostmem_bytes;
+   }
    dp->caps.features |= KOSM_FEATURE_QUEUE_WAIT_CTX;
    /* Surfaces of the helper's own keeping, where the kernel's block has the
     * line their frees are answered in. */
@@ -1584,6 +1913,8 @@ kosm_host_start(const struct kosm_host_config *config)
             dp->caps.features |= KOSM_FEATURE_SURFACE_HDR10;
       }
    }
+   if (kh_vk_host_init(h))
+      dp->caps.features |= KOSM_FEATURE_VK_SPLIT;
    kh_x_clock(h->device, dp, config->counter_offset);
    dp->allocated_bytes = h->mem_last = kh_x_allocated(h->device);
    dp->helper_epoch = config->helper_epoch;
@@ -1593,17 +1924,32 @@ kosm_host_start(const struct kosm_host_config *config)
                          memory_order_release);
    kh_x_pool_drain(&pool);
 
+   bool unknown_bg_qos = false;
+   (void)bg_qos_parse(NULL, &unknown_bg_qos);
+   if (unknown_bg_qos)
+      kh_log(h, KOSM_HOST_LOG_WARN,
+             "unknown GUESTHOUSE_KOSM_BG_QOS=\"%s\", falling back to utility",
+             getenv("GUESTHOUSE_KOSM_BG_QOS"));
+
    pthread_mutex_init(&h->gpu_history.lock, NULL);
+   pthread_mutex_init(&h->pipe_boost.lock, NULL);
    closer_start(h);
    kh_mapper_start(h);
    kh_pipe_async_start(h);
-   if (pthread_create(&h->ring_thread, NULL, ring_main, h) != 0) {
+   pthread_attr_t ring_attr;
+   pthread_attr_init(&ring_attr);
+   pthread_attr_set_qos_class_np(&ring_attr, QOS_CLASS_USER_INITIATED, 0);
+   int ring_rc = pthread_create(&h->ring_thread, &ring_attr, ring_main, h);
+   pthread_attr_destroy(&ring_attr);
+   if (ring_rc != 0) {
       kh_pipe_async_stop(h);
       kh_mapper_stop(h);
       closer_stop(h);
+      pthread_mutex_destroy(&h->pipe_boost.lock);
       pthread_mutex_destroy(&h->gpu_history.lock);
       pthread_mutex_destroy(&h->clock_lock);
       kh_log(h, KOSM_HOST_LOG_ERROR, "no ring thread");
+      kh_vk_host_fini(h);
       kosm_host_pipelines_destroy(h->pipelines);
       mtl_release(h->device);
       free(h);
@@ -1653,6 +1999,7 @@ kosm_host_stop(struct kosm_host *h)
       }
    h->dp->helper_state = KOSM_HELPER_GONE;
    kh_own_stop(h);
+   kh_vk_host_fini(h);
    kosm_host_pipelines_destroy(h->pipelines);
    mtl_release(h->device);
    if (h->ring_port)
@@ -1665,6 +2012,34 @@ kosm_host_stop(struct kosm_host *h)
           (unsigned long long)atomic_load_explicit(&h->st.irqs, memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&h->st.irqs_coalesced,
                                                    memory_order_relaxed));
+   const uint64_t cc = atomic_load_explicit(&h->st.coalesce_commits, memory_order_relaxed);
+   const uint64_t cs = atomic_load_explicit(&h->st.coalesce_submits, memory_order_relaxed);
+   kh_log(h, KOSM_HOST_LOG_INFO,
+          "commit_coalesce: commits=%llu submits=%llu avg=%.2f max_batch=%llu max_cmds=%llu "
+          "flushes(empty=%llu max_c=%llu max_cb=%llu max_rec=%llu event=%llu sparse=%llu "
+          "show=%llu ahead=%llu prefix=%llu compile=%llu err=%llu dis=%llu)",
+          (unsigned long long)cc, (unsigned long long)cs,
+          cs ? (double)cc / (double)cs : 0.0,
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_max_batch, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_max_cmds, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_EMPTY], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_MAX_COMMITS], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_MAX_CMDS], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_MAX_RECORDS], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_EVENT_OP], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_SPARSE], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_SHOW_WAIT], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_AHEAD], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_PREFIX], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_COMPILE_WAIT], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_ERROR], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_DISABLED], memory_order_relaxed));
+   uint32_t ic_arg = 0, ic_render = 0, ic_compute = 0, ic_cb = 0;
+   kh_imp_class_counts(&ic_arg, &ic_render, &ic_compute, &ic_cb);
+   kh_log(h, KOSM_HOST_LOG_INFO,
+          "imp_cache: enabled=%d classes(arg=%u render=%u compute=%u cb=%u)",
+          kh_imp_cache_enabled() ? 1 : 0, ic_arg, ic_render, ic_compute, ic_cb);
+   pthread_mutex_destroy(&h->pipe_boost.lock);
    pthread_mutex_destroy(&h->gpu_history.lock);
    pthread_mutex_destroy(&h->clock_lock);
    pthread_mutex_destroy(&h->ctx_lock);

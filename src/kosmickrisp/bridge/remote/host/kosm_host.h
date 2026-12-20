@@ -196,6 +196,10 @@ struct kosm_host_config {
    kosm_host_show_wait_fn show_wait; /* Optional: enables KOSM_FEATURE_SHOW_WAIT
                                    and receives all K_SHOW calls with an
                                    optional retained MTLSharedEvent to wait on. */
+   uint64_t hostmem_bytes;      /* Optional: BAR 2 host-memory window size in
+                                   bytes; nonzero advertises
+                                   KOSM_FEATURE_HOSTMEM_BAR and hostmem_bytes
+                                   on the device page. */
 };
 
 /* struct_size of a caller that knows nothing after retain_surface. */

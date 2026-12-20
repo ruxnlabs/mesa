@@ -12,12 +12,15 @@
 #include "kosm_host_priv.h"
 
 #include <mach/mach_time.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 /* ------------------------------------------------------------------------
  * Formats the helper takes. Anything else is refused (KOSM_ERR_RANGE).
@@ -949,6 +952,10 @@ drain_guest_waits(struct kh_queue *q)
 bool
 kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch)
 {
+   /* Previously coalesced commits on this queue must submit before this
+    * commit's synchronous prefix runs on q->mtl_queue. */
+   if (q->coalesce.commit_count > 0)
+      kh_coalesce_flush(q, KH_FLUSH_PREFIX);
    /* its own wait below then waits for this prefix's GPU work alone */
    if (drain_guest_waits(q))
       return false;
@@ -1063,6 +1070,8 @@ kh_x_build_geometry(struct kh_queue *q, struct kh_batch *batch, struct kh_obj *a
                     struct kh_as_children *children)
 {
    @autoreleasepool {
+      if (q->coalesce.commit_count > 0)
+         kh_coalesce_flush(q, KH_FLUSH_PREFIX);
       id<MTL4CommandQueue> queue = q->mtl_queue;
       id<MTL4CommandBuffer> cb = batch->cmds[batch->count - 1];
       uint32_t drained = drain_guest_waits(q);
@@ -1098,3 +1107,309 @@ kh_x_build_geometry(struct kh_queue *q, struct kh_batch *batch, struct kh_obj *a
       return KOSM_ERR_NONE;
    }
 }
+
+/* ------------------------------------------------------------------------
+ * Cached ObjC IMP dispatch tables (kosm_host_imp.h)
+ *
+ * Lock-free append-only per-class tables, resolved once at object/encoder
+ * creation. Entries are immutable once published via atomic release store on
+ * count. Forwarded selectors (_objc_msgForward) resolve to NULL so call sites
+ * fall back cleanly to objc_msgSend.
+ * ------------------------------------------------------------------------ */
+
+_Static_assert(sizeof(NSUInteger) == sizeof(uint64_t), "NSUInteger ABI");
+_Static_assert(sizeof(NSInteger) == sizeof(int64_t), "NSInteger ABI");
+_Static_assert(sizeof(MTLGPUAddress) == sizeof(uint64_t), "MTLGPUAddress ABI");
+_Static_assert(sizeof(SEL) == sizeof(void *), "SEL ABI");
+_Static_assert(sizeof(Class) == sizeof(void *), "Class ABI");
+_Static_assert(sizeof(IMP) == sizeof(void *), "IMP ABI");
+_Static_assert(sizeof(MTLPrimitiveType) == sizeof(uint64_t), "MTLPrimitiveType ABI");
+_Static_assert(sizeof(MTLIndexType) == sizeof(uint64_t), "MTLIndexType ABI");
+_Static_assert(sizeof(MTLRenderStages) == sizeof(uint64_t), "MTLRenderStages ABI");
+_Static_assert(sizeof(MTLStages) == sizeof(uint64_t), "MTLStages ABI");
+_Static_assert(sizeof(MTL4VisibilityOptions) == sizeof(uint64_t), "MTL4VisibilityOptions ABI");
+_Static_assert(sizeof(MTLCullMode) == sizeof(uint64_t), "MTLCullMode ABI");
+_Static_assert(sizeof(MTLWinding) == sizeof(uint64_t), "MTLWinding ABI");
+_Static_assert(sizeof(MTLDepthClipMode) == sizeof(uint64_t), "MTLDepthClipMode ABI");
+_Static_assert(sizeof(MTLTriangleFillMode) == sizeof(uint64_t), "MTLTriangleFillMode ABI");
+_Static_assert(sizeof(MTLVisibilityResultMode) == sizeof(uint64_t), "MTLVisibilityResultMode ABI");
+_Static_assert(sizeof(MTLStoreAction) == sizeof(uint64_t), "MTLStoreAction ABI");
+_Static_assert(sizeof(MTLBlitOption) == sizeof(uint64_t), "MTLBlitOption ABI");
+_Static_assert(sizeof(struct kh_mtl_resource_id) == sizeof(MTLResourceID) &&
+               _Alignof(struct kh_mtl_resource_id) == _Alignof(MTLResourceID),
+               "MTLResourceID ABI");
+_Static_assert(sizeof(struct kh_ns_range) == sizeof(NSRange) &&
+               offsetof(struct kh_ns_range, location) == offsetof(NSRange, location) &&
+               offsetof(struct kh_ns_range, length) == offsetof(NSRange, length),
+               "NSRange ABI");
+_Static_assert(sizeof(struct mtl_size) == sizeof(MTLSize) &&
+               offsetof(struct mtl_size, x) == offsetof(MTLSize, width) &&
+               offsetof(struct mtl_size, y) == offsetof(MTLSize, height) &&
+               offsetof(struct mtl_size, z) == offsetof(MTLSize, depth),
+               "MTLSize ABI");
+_Static_assert(sizeof(struct mtl_viewport) == sizeof(MTLViewport), "MTLViewport ABI");
+_Static_assert(sizeof(struct mtl_scissor_rect) == sizeof(MTLScissorRect), "MTLScissorRect ABI");
+
+static inline void *
+kh_resolve_imp(Class cls, SEL sel)
+{
+   Method m = class_getInstanceMethod(cls, sel);
+   if (!m)
+      return NULL;
+   IMP imp = method_getImplementation(m);
+   if (!imp || imp == _objc_msgForward)
+      return NULL;
+   return (void *)imp;
+}
+
+#define KH_IMP_FILL(dst_sel, dst_fn, cls, sel_expr)                          \
+   do {                                                                      \
+      SEL _s = (sel_expr);                                                   \
+      (dst_sel) = (void *)_s;                                                \
+      (dst_fn) = kh_resolve_imp((cls), _s);                                  \
+   } while (0)
+
+static void
+kh_fill_common_enc_imps(struct kh_common_enc_imps *c, Class cls)
+{
+   KH_IMP_FILL(c->sel_end_encoding, c->end_encoding, cls, @selector(endEncoding));
+   KH_IMP_FILL(c->sel_barrier_after_queue_stages, c->barrier_after_queue_stages, cls,
+               @selector(barrierAfterQueueStages:beforeStages:visibilityOptions:));
+   KH_IMP_FILL(c->sel_barrier_after_stages, c->barrier_after_stages, cls,
+               @selector(barrierAfterStages:beforeQueueStages:visibilityOptions:));
+   KH_IMP_FILL(c->sel_barrier_after_encoder_stages, c->barrier_after_encoder_stages, cls,
+               @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:));
+   KH_IMP_FILL(c->sel_update_fence, c->update_fence, cls,
+               @selector(updateFence:afterEncoderStages:));
+   KH_IMP_FILL(c->sel_wait_for_fence, c->wait_for_fence, cls,
+               @selector(waitForFence:beforeEncoderStages:));
+}
+
+static struct {
+   os_unfair_lock lock;
+   _Atomic uint32_t count;
+   struct kh_arg_table_imps entries[KH_IMP_MAX_CLASSES];
+} kh_imp_arg_cache = {OS_UNFAIR_LOCK_INIT};
+
+static struct {
+   os_unfair_lock lock;
+   _Atomic uint32_t count;
+   struct kh_render_enc_imps entries[KH_IMP_MAX_CLASSES];
+} kh_imp_render_cache = {OS_UNFAIR_LOCK_INIT};
+
+static struct {
+   os_unfair_lock lock;
+   _Atomic uint32_t count;
+   struct kh_compute_enc_imps entries[KH_IMP_MAX_CLASSES];
+} kh_imp_compute_cache = {OS_UNFAIR_LOCK_INIT};
+
+static struct {
+   os_unfair_lock lock;
+   _Atomic uint32_t count;
+   struct kh_cmdbuf_imps entries[KH_IMP_MAX_CLASSES];
+} kh_imp_cmdbuf_cache = {OS_UNFAIR_LOCK_INIT};
+
+const struct kh_arg_table_imps *
+kh_imp_arg_table(void *table)
+{
+   if (__builtin_expect(!table, 0))
+      return NULL;
+   Class cls = object_getClass((id)table);
+   uint32_t n = atomic_load_explicit(&kh_imp_arg_cache.count, memory_order_acquire);
+   if (__builtin_expect(n > 0 && kh_imp_arg_cache.entries[0].cls == (void *)cls, 1))
+      return &kh_imp_arg_cache.entries[0];
+   for (uint32_t i = 1; i < n; i++)
+      if (kh_imp_arg_cache.entries[i].cls == (void *)cls)
+         return &kh_imp_arg_cache.entries[i];
+
+   os_unfair_lock_lock(&kh_imp_arg_cache.lock);
+   n = atomic_load_explicit(&kh_imp_arg_cache.count, memory_order_relaxed);
+   for (uint32_t i = 0; i < n; i++) {
+      if (kh_imp_arg_cache.entries[i].cls == (void *)cls) {
+         os_unfair_lock_unlock(&kh_imp_arg_cache.lock);
+         return &kh_imp_arg_cache.entries[i];
+      }
+   }
+   if (n >= KH_IMP_MAX_CLASSES) {
+      os_unfair_lock_unlock(&kh_imp_arg_cache.lock);
+      return NULL;
+   }
+   struct kh_arg_table_imps *e = &kh_imp_arg_cache.entries[n];
+   memset(e, 0, sizeof(*e));
+   e->cls = (void *)cls;
+   KH_IMP_FILL(e->sel_set_address, e->set_address, cls, @selector(setAddress:atIndex:));
+   KH_IMP_FILL(e->sel_set_texture, e->set_texture, cls, @selector(setTexture:atIndex:));
+   KH_IMP_FILL(e->sel_set_resource, e->set_resource, cls, @selector(setResource:atBufferIndex:));
+   atomic_store_explicit(&kh_imp_arg_cache.count, n + 1, memory_order_release);
+   os_unfair_lock_unlock(&kh_imp_arg_cache.lock);
+   return e;
+}
+
+const struct kh_render_enc_imps *
+kh_imp_render_enc(void *enc)
+{
+   if (__builtin_expect(!enc, 0))
+      return NULL;
+   Class cls = object_getClass((id)enc);
+   uint32_t n = atomic_load_explicit(&kh_imp_render_cache.count, memory_order_acquire);
+   if (__builtin_expect(n > 0 && kh_imp_render_cache.entries[0].cls == (void *)cls, 1))
+      return &kh_imp_render_cache.entries[0];
+   for (uint32_t i = 1; i < n; i++)
+      if (kh_imp_render_cache.entries[i].cls == (void *)cls)
+         return &kh_imp_render_cache.entries[i];
+
+   os_unfair_lock_lock(&kh_imp_render_cache.lock);
+   n = atomic_load_explicit(&kh_imp_render_cache.count, memory_order_relaxed);
+   for (uint32_t i = 0; i < n; i++) {
+      if (kh_imp_render_cache.entries[i].cls == (void *)cls) {
+         os_unfair_lock_unlock(&kh_imp_render_cache.lock);
+         return &kh_imp_render_cache.entries[i];
+      }
+   }
+   if (n >= KH_IMP_MAX_CLASSES) {
+      os_unfair_lock_unlock(&kh_imp_render_cache.lock);
+      return NULL;
+   }
+   struct kh_render_enc_imps *e = &kh_imp_render_cache.entries[n];
+   memset(e, 0, sizeof(*e));
+   e->cls = (void *)cls;
+   kh_fill_common_enc_imps(&e->common, cls);
+   KH_IMP_FILL(e->sel_draw_indexed, e->draw_indexed, cls,
+               @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:));
+   KH_IMP_FILL(e->sel_draw_primitives, e->draw_primitives, cls,
+               @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:));
+   KH_IMP_FILL(e->sel_set_arg_table, e->set_arg_table, cls,
+               @selector(setArgumentTable:atStages:));
+   KH_IMP_FILL(e->sel_set_pipeline, e->set_pipeline, cls,
+               @selector(setRenderPipelineState:));
+   KH_IMP_FILL(e->sel_set_depth_stencil, e->set_depth_stencil, cls,
+               @selector(setDepthStencilState:));
+   KH_IMP_FILL(e->sel_set_viewports, e->set_viewports, cls,
+               @selector(setViewports:count:));
+   KH_IMP_FILL(e->sel_set_scissors, e->set_scissors, cls,
+               @selector(setScissorRects:count:));
+   KH_IMP_FILL(e->sel_set_cull_mode, e->set_cull_mode, cls,
+               @selector(setCullMode:));
+   KH_IMP_FILL(e->sel_set_front_winding, e->set_front_winding, cls,
+               @selector(setFrontFacingWinding:));
+   KH_IMP_FILL(e->sel_set_depth_clip, e->set_depth_clip, cls,
+               @selector(setDepthClipMode:));
+   KH_IMP_FILL(e->sel_set_stencil_ref, e->set_stencil_ref, cls,
+               @selector(setStencilFrontReferenceValue:backReferenceValue:));
+   KH_IMP_FILL(e->sel_set_depth_bias, e->set_depth_bias, cls,
+               @selector(setDepthBias:slopeScale:clamp:));
+   KH_IMP_FILL(e->sel_draw_indexed_indirect, e->draw_indexed_indirect, cls,
+               @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:));
+   KH_IMP_FILL(e->sel_draw_indirect, e->draw_indirect, cls,
+               @selector(drawPrimitives:indirectBuffer:));
+   KH_IMP_FILL(e->sel_set_blend_color, e->set_blend_color, cls,
+               @selector(setBlendColorRed:green:blue:alpha:));
+   KH_IMP_FILL(e->sel_set_visibility_mode, e->set_visibility_mode, cls,
+               @selector(setVisibilityResultMode:offset:));
+   KH_IMP_FILL(e->sel_set_depth_bounds, e->set_depth_bounds, cls,
+               @selector(setDepthTestMinBound:maxBound:));
+   KH_IMP_FILL(e->sel_set_fill_mode, e->set_fill_mode, cls,
+               @selector(setTriangleFillMode:));
+   atomic_store_explicit(&kh_imp_render_cache.count, n + 1, memory_order_release);
+   os_unfair_lock_unlock(&kh_imp_render_cache.lock);
+   return e;
+}
+
+const struct kh_compute_enc_imps *
+kh_imp_compute_enc(void *enc)
+{
+   if (__builtin_expect(!enc, 0))
+      return NULL;
+   Class cls = object_getClass((id)enc);
+   uint32_t n = atomic_load_explicit(&kh_imp_compute_cache.count, memory_order_acquire);
+   if (__builtin_expect(n > 0 && kh_imp_compute_cache.entries[0].cls == (void *)cls, 1))
+      return &kh_imp_compute_cache.entries[0];
+   for (uint32_t i = 1; i < n; i++)
+      if (kh_imp_compute_cache.entries[i].cls == (void *)cls)
+         return &kh_imp_compute_cache.entries[i];
+
+   os_unfair_lock_lock(&kh_imp_compute_cache.lock);
+   n = atomic_load_explicit(&kh_imp_compute_cache.count, memory_order_relaxed);
+   for (uint32_t i = 0; i < n; i++) {
+      if (kh_imp_compute_cache.entries[i].cls == (void *)cls) {
+         os_unfair_lock_unlock(&kh_imp_compute_cache.lock);
+         return &kh_imp_compute_cache.entries[i];
+      }
+   }
+   if (n >= KH_IMP_MAX_CLASSES) {
+      os_unfair_lock_unlock(&kh_imp_compute_cache.lock);
+      return NULL;
+   }
+   struct kh_compute_enc_imps *e = &kh_imp_compute_cache.entries[n];
+   memset(e, 0, sizeof(*e));
+   e->cls = (void *)cls;
+   kh_fill_common_enc_imps(&e->common, cls);
+   KH_IMP_FILL(e->sel_set_pipeline, e->set_pipeline, cls,
+               @selector(setComputePipelineState:));
+   KH_IMP_FILL(e->sel_set_arg_table, e->set_arg_table, cls,
+               @selector(setArgumentTable:));
+   KH_IMP_FILL(e->sel_dispatch_threads, e->dispatch_threads, cls,
+               @selector(dispatchThreads:threadsPerThreadgroup:));
+   KH_IMP_FILL(e->sel_dispatch_groups, e->dispatch_groups, cls,
+               @selector(dispatchThreadgroups:threadsPerThreadgroup:));
+   KH_IMP_FILL(e->sel_dispatch_groups_indirect, e->dispatch_groups_indirect, cls,
+               @selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:));
+   KH_IMP_FILL(e->sel_copy_buffer, e->copy_buffer, cls,
+               @selector(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:));
+   KH_IMP_FILL(e->sel_fill_buffer, e->fill_buffer, cls,
+               @selector(fillBuffer:range:value:));
+   atomic_store_explicit(&kh_imp_compute_cache.count, n + 1, memory_order_release);
+   os_unfair_lock_unlock(&kh_imp_compute_cache.lock);
+   return e;
+}
+
+const struct kh_cmdbuf_imps *
+kh_imp_cmdbuf(void *cb)
+{
+   if (__builtin_expect(!cb, 0))
+      return NULL;
+   Class cls = object_getClass((id)cb);
+   uint32_t n = atomic_load_explicit(&kh_imp_cmdbuf_cache.count, memory_order_acquire);
+   if (__builtin_expect(n > 0 && kh_imp_cmdbuf_cache.entries[0].cls == (void *)cls, 1))
+      return &kh_imp_cmdbuf_cache.entries[0];
+   for (uint32_t i = 1; i < n; i++)
+      if (kh_imp_cmdbuf_cache.entries[i].cls == (void *)cls)
+         return &kh_imp_cmdbuf_cache.entries[i];
+
+   os_unfair_lock_lock(&kh_imp_cmdbuf_cache.lock);
+   n = atomic_load_explicit(&kh_imp_cmdbuf_cache.count, memory_order_relaxed);
+   for (uint32_t i = 0; i < n; i++) {
+      if (kh_imp_cmdbuf_cache.entries[i].cls == (void *)cls) {
+         os_unfair_lock_unlock(&kh_imp_cmdbuf_cache.lock);
+         return &kh_imp_cmdbuf_cache.entries[i];
+      }
+   }
+   if (n >= KH_IMP_MAX_CLASSES) {
+      os_unfair_lock_unlock(&kh_imp_cmdbuf_cache.lock);
+      return NULL;
+   }
+   struct kh_cmdbuf_imps *e = &kh_imp_cmdbuf_cache.entries[n];
+   memset(e, 0, sizeof(*e));
+   e->cls = (void *)cls;
+   KH_IMP_FILL(e->sel_begin, e->begin, cls, @selector(beginCommandBufferWithAllocator:));
+   KH_IMP_FILL(e->sel_end, e->end, cls, @selector(endCommandBuffer));
+   atomic_store_explicit(&kh_imp_cmdbuf_cache.count, n + 1, memory_order_release);
+   os_unfair_lock_unlock(&kh_imp_cmdbuf_cache.lock);
+   return e;
+}
+
+void
+kh_imp_class_counts(uint32_t *arg, uint32_t *render, uint32_t *compute,
+                    uint32_t *cb)
+{
+   if (arg)
+      *arg = atomic_load_explicit(&kh_imp_arg_cache.count, memory_order_acquire);
+   if (render)
+      *render = atomic_load_explicit(&kh_imp_render_cache.count, memory_order_acquire);
+   if (compute)
+      *compute = atomic_load_explicit(&kh_imp_compute_cache.count, memory_order_acquire);
+   if (cb)
+      *cb = atomic_load_explicit(&kh_imp_cmdbuf_cache.count, memory_order_acquire);
+}
+
+#undef KH_IMP_FILL

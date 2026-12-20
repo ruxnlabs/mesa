@@ -21,6 +21,9 @@ subdir('util')
 subdir('clc')
 subdir('libkk')
 subdir('vulkan')
+if with_kosm_split
+  subdir('split')
+endif
 
 executable(
     'kosmicomp',

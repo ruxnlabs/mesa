@@ -453,7 +453,7 @@ kh_obj_release(struct kh_obj *o)
 void
 kh_region_release(struct kh_ctx *c, struct kh_region *r)
 {
-   if (!r || --r->refs)
+   if (!r || atomic_fetch_sub_explicit(&r->refs, 1, memory_order_acq_rel) != 1)
       return;
    if (r->surface)
       kosm_host_surface_close(r->surface);
@@ -462,7 +462,7 @@ kh_region_release(struct kh_ctx *c, struct kh_region *r)
        * this context may commit nothing more for a long time: committed
        * here (the ring thread, as at a COMMIT), so that the buffer goes
        * and the surface's free can be answered. */
-      if (c->residency) {
+      if (c && c->residency) {
          mtl_residency_set_remove_allocation(c->residency, r->over);
          mtl_residency_set_commit(c->residency);
          c->residency_dirty = false;
@@ -470,15 +470,16 @@ kh_region_release(struct kh_ctx *c, struct kh_region *r)
       mtl_release(r->over);
    }
    if (r->buffer) {
-      if (c->residency)
+      if (c && c->residency) {
          mtl_residency_set_remove_allocation(c->residency, r->buffer);
-      c->residency_dirty = true;
+         c->residency_dirty = true;
+      }
       mtl_release(r->buffer);
    }
    if (r->pieces)
       kh_pieces_unmap(r->ptr, r->size);
-   else if (r->ptr && c->host->cfg.unmap)
-      c->host->cfg.unmap(c->host->cfg.user, c->index, r->id, r->ptr, r->size);
+   else if (r->ptr && r->host && r->host->cfg.unmap)
+      r->host->cfg.unmap(r->host->cfg.user, r->ctx_index, r->id, r->ptr, r->size);
    free(r);
 }
 
@@ -492,6 +493,9 @@ bury_grave(struct kh_ctx *c, struct kh_grave *g)
       g->after[q] = c->q[q].handed;
       g->pos[q] = c->pending_pos[q];
    }
+   if (atomic_load_explicit(&c->is_vk_split, memory_order_acquire) && c->queues > 0)
+      g->pos[0] = atomic_load_explicit((_Atomic uint64_t *)&c->hdr->ring_head,
+                                       memory_order_acquire);
    /* append: region frees are answered in free_seq order. At the kept
     * tail: a walk to the end made a burst of destroys quadratic (40,000
     * views: 31 us a destroy, most of it the walk) */
@@ -517,6 +521,8 @@ kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
    g->obj = o;
    g->region = r;
    g->free_seq = free_seq;
+   if (r)
+      atomic_store_explicit(&r->buried, true, memory_order_seq_cst);
    bury_grave(c, g);
 }
 
@@ -529,6 +535,7 @@ kh_reap(struct kh_ctx *c)
    struct kh_grave *ready = NULL, **tail = &ready;
    pthread_mutex_lock(&c->compl_lock);
    const uint64_t seq = atomic_load_explicit(&c->reap_seq, memory_order_relaxed);
+   const uint64_t unpin_seq = atomic_load_explicit(&c->host->vk_unpin_seq, memory_order_acquire);
    struct kh_grave **p = &c->graves;
    bool blocked_free = false;
    /* A map freed before publication belongs only to its job. Its grave
@@ -551,6 +558,8 @@ kh_reap(struct kh_ctx *c)
       for (uint32_t q = 0; q < c->queues; q++)
          if (c->q[q].done_upto < g->after[q] || c->encoded_pos[q] < g->pos[q])
             done = false;
+      if (g->region && atomic_load_explicit(&g->region->refs, memory_order_acquire) > 1)
+         done = false;
       /* region frees stay in order behind an earlier one still in use */
       const bool region_free = g->region || g->free_seq;
       if (region_free &&
@@ -570,6 +579,7 @@ kh_reap(struct kh_ctx *c)
    c->graves_tail = p; /* the next of the last grave kept, or &graves */
    atomic_store_explicit(&c->has_graves, c->graves != NULL, memory_order_release);
    c->reap_seen = seq;
+   c->vk_unpin_seen = unpin_seq;
    pthread_mutex_unlock(&c->compl_lock);
 
    bool freed = false;
@@ -651,6 +661,11 @@ region_map(struct kh_ctx *c, const struct kosm_k_region_new *rn, struct kh_regio
    }
    if (!r->ptr || ((uintptr_t)r->ptr & (KOSM_HOST_PAGE - 1)))
       return KOSM_ERR_REGION;
+   if (atomic_load_explicit(&c->is_vk_split, memory_order_acquire)) {
+      r->buffer = NULL;
+      r->gpu = 0;
+      return KOSM_ERR_NONE;
+   }
    r->buffer = kh_x_buffer_nocopy(h->device, r->ptr, r->size,
                                   rn->flags & KOSM_REGION_WRITE_COMBINED);
    if (!r->buffer)
@@ -680,8 +695,10 @@ region_discard(struct kh_ctx *c, struct kh_region *r)
 static void
 region_publish(struct kh_ctx *c, struct kh_region *r)
 {
-   mtl_residency_set_add_allocation(c->residency, r->buffer);
-   c->residency_dirty = true;
+   if (r->buffer && kh_ensure_residency(c)) {
+      mtl_residency_set_add_allocation(c->residency, r->buffer);
+      c->residency_dirty = true;
+   }
    atomic_store_explicit(&c->regions[r->id], r, memory_order_release);
 }
 
@@ -697,6 +714,8 @@ region_answer(struct kh_ctx *c, const struct kosm_k_region_new *rn, uint64_t gpu
    atomic_store_explicit((_Atomic uint32_t *)&slot->serial, rn->serial,
                          memory_order_release);
    kh_values_bumped(c);
+   if (atomic_load_explicit(&c->is_vk_split, memory_order_acquire))
+      kh_vk_ctx_wake(c);
 }
 
 #include "kosm_host_map.h"
@@ -741,7 +760,9 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
    r->kind = rn->kind;
    r->flags = rn->flags;
    r->size = rn->size;
-   r->refs = 1;
+   r->host = h;
+   r->ctx_index = c->index;
+   atomic_init(&r->refs, 1);
    if (rn->kind == KOSM_REGION_SURFACE) {
       /* the mapper's IOSurface by mapping id (module checks the
        * record against it); no buffer, no GPU address */
@@ -759,8 +780,14 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
             status = KOSM_ERR_REGION;
             goto answer;
          }
-         mtl_residency_set_add_allocation(c->residency, r->over);
-         c->residency_dirty = true;
+         if (!atomic_load_explicit(&c->is_vk_split, memory_order_acquire)) {
+            if (!kh_ensure_residency(c)) {
+               status = KOSM_ERR_NO_MEMORY;
+               goto answer;
+            }
+            mtl_residency_set_add_allocation(c->residency, r->over);
+            c->residency_dirty = true;
+         }
          atomic_store_explicit(&c->regions[id], r, memory_order_release);
          goto answer;
       }
@@ -792,13 +819,25 @@ answer:
 void
 kh_region_free(struct kh_ctx *c, const struct kosm_k_region_free *rf)
 {
-   struct kh_region *r = kh_region_get(c, rf->region);
-   if (r && r->serial != rf->serial)
-      r = NULL;
-   if (r)
-      atomic_store_explicit(&c->regions[rf->region], NULL,
-                            memory_order_release);
-   else if (c->maps && rf->free_seq) {
+   struct kh_region *r;
+   if (atomic_load_explicit(&c->is_vk_split, memory_order_acquire)) {
+      pthread_mutex_lock(&c->compl_lock);
+      r = kh_region_get(c, rf->region);
+      if (r && r->serial != rf->serial)
+         r = NULL;
+      if (r)
+         atomic_store_explicit(&c->regions[rf->region], NULL,
+                               memory_order_release);
+      pthread_mutex_unlock(&c->compl_lock);
+   } else {
+      r = kh_region_get(c, rf->region);
+      if (r && r->serial != rf->serial)
+         r = NULL;
+      if (r)
+         atomic_store_explicit(&c->regions[rf->region], NULL,
+                               memory_order_release);
+   }
+   if (!r && c->maps && rf->free_seq) {
       struct kh_map_job *j = map_find(c, rf->region);
       if (j && !j->free_seq && j->rn.serial == rf->serial)
          j->free_seq = rf->free_seq;
@@ -1000,7 +1039,7 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          free(o);
          return KOSM_ERR_RANGE;
       }
-      sr->refs++;
+      atomic_fetch_add_explicit(&sr->refs, 1, memory_order_relaxed);
       o->surface_region = sr;
       o->resident = 1;
       mtl_residency_set_add_allocation(c->residency, o->mtl);
@@ -1101,6 +1140,7 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
                             t->linear_stride, t);
    }
    uint64_t value = o->mtl ? mtl_texture_get_gpu_resource_id(o->mtl) : 0;
+   o->gpu_resource_id = value;
    uint32_t status = o->mtl ? KOSM_ERR_NONE : KOSM_ERR_NO_MEMORY;
    err = publish(c, o);
    value_write(c, t->id, t->serial, value, err ? err : status);
@@ -1296,6 +1336,7 @@ create_view(struct kh_ctx *c, const struct kosm_create_view *v)
       o->mtl = mtl_new_texture_view_with(p->mtl, &l, v->flags & KOSM_VIEW_SWIZZLE);
    }
    uint64_t value = o->mtl ? mtl_texture_get_gpu_resource_id(o->mtl) : 0;
+   o->gpu_resource_id = value;
    uint32_t status = o->mtl ? KOSM_ERR_NONE : why ? why : KOSM_ERR_NO_MEMORY;
    err = publish(c, o);
    value_write(c, v->id, v->serial, value, err ? err : status);
@@ -1935,6 +1976,7 @@ create_argument_table(struct kh_ctx *c,
       free(o);
       return KOSM_ERR_NO_MEMORY;
    }
+   o->arg_imps = kh_imp_arg_table(o->mtl);
    return publish(c, o);
 }
 
@@ -2014,6 +2056,7 @@ create_as(struct kh_ctx *c, const struct kosm_create_as_storage *r)
    o->size = r->bytes;
    o->mtl = kh_x_new_as(c->host->device, r->bytes);
    uint64_t resource = o->mtl ? kh_x_as_id(o->mtl) : 0;
+   o->gpu_resource_id = resource;
    if (resource) {
       mtl_residency_set_add_allocation(c->residency, o->mtl);
       c->residency_dirty = o->resident = true;
@@ -2217,9 +2260,38 @@ destroy(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg)
    return KOSM_ERR_NONE;
 }
 
+void
+kh_staged_flush(struct kh_ctx *c)
+{
+   if (!c->staged_head)
+      return;
+   const uint32_t queue = c->staged_queue;
+   struct kh_queue *q = &c->q[queue];
+   struct kh_work *head = c->staged_head;
+   struct kh_work *tail = c->staged_tail;
+   c->staged_head = NULL;
+   c->staged_tail = NULL;
+   c->staged_count = 0;
+   c->staged_cmds = 0;
+   pthread_mutex_lock(&c->compl_lock);
+   q->handed = tail->commit_no;
+   c->pending_pos[queue] = tail->ring_end;
+   pthread_mutex_unlock(&c->compl_lock);
+   pthread_mutex_lock(&q->lock);
+   if (q->tail)
+      q->tail->next = head;
+   else
+      q->head = head;
+   q->tail = tail;
+   pthread_cond_signal(&q->cond);
+   pthread_mutex_unlock(&q->lock);
+}
+
 static uint32_t
 hand(struct kh_ctx *c, uint32_t queue, struct kh_work *w)
 {
+   if (c->staged_head)
+      kh_staged_flush(c);
    struct kh_queue *q = &c->q[queue];
    if (!kh_queue_start(c, queue)) {
       if (w->op == KOSM_OP_QUEUE_WAIT_CTX && w->wait_event)
@@ -2262,8 +2334,13 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
       return KOSM_ERR_OP;
    if (queue >= c->queues)
       return KOSM_ERR_RANGE;
+   if (sparse || (c->staged_head && c->staged_queue != queue))
+      kh_staged_flush(c);
+   const uint64_t prev_handed =
+      (c->staged_head && c->staged_queue == queue) ? c->staged_tail->commit_no
+                                                   : c->q[queue].handed;
    uint64_t no = kosm_u64_get(cm->commit_no);
-   if (no != c->q[queue].handed + 1)
+   if (no != prev_handed + 1)
       return KOSM_ERR_RANGE;
    struct kh_work *w = calloc(1, sizeof(*w));
    if (!w)
@@ -2295,6 +2372,29 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
    if (c->residency_dirty) {
       mtl_residency_set_commit(c->residency);
       c->residency_dirty = false;
+   }
+   const uint32_t max_c = kh_commit_coalesce_max();
+   if (!sparse && max_c > 1) {
+      if (c->staged_head &&
+          (c->staged_count >= max_c || c->staged_cmds + count > KH_COALESCE_MAX_CMDS))
+         kh_staged_flush(c);
+      if (!kh_queue_start(c, queue)) {
+         free(w);
+         return KOSM_ERR_NO_MEMORY;
+      }
+      w->t_handed = mach_absolute_time();
+      if (c->staged_tail)
+         c->staged_tail->next = w;
+      else
+         c->staged_head = w;
+      c->staged_tail = w;
+      c->staged_queue = queue;
+      c->staged_count++;
+      c->staged_cmds += count;
+      if (c->staged_count >= max_c || c->staged_cmds >= KH_COALESCE_MAX_CMDS)
+         kh_staged_flush(c);
+      atomic_fetch_add(&c->host->st.commits, 1);
+      return KOSM_ERR_NONE;
    }
    uint32_t err = hand(c, queue, w);
    if (err)
@@ -2443,6 +2543,12 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
    uint32_t op = kosm_hdr_op(rec[0]), arg = kosm_hdr_arg(rec[0]);
    uint64_t end = pos + words * 4ull;
    c->why[0] = 0;
+   if (op == KOSM_OP_VK_INIT)
+      return kh_vk_ctx_init(c->host, c, rec, words, pos);
+   if (op >= KOSM_OP_VK_INIT && op <= KOSM_OP_VK_WAIT_GATE)
+      return KOSM_ERR_OP;
+   if (!kh_ensure_residency(c))
+      return KOSM_ERR_NO_MEMORY;
    switch (op) {
    case KOSM_OP_CREATE_TEXTURE:
       FIXED(struct kosm_create_texture);
@@ -2582,6 +2688,10 @@ struct kh_stream {
    /* late barriers */
    struct kh_queue *q;
    uint32_t held_after, held_before;  /* this encoder's held STAGES barrier */
+   /* cached ObjC IMP tables (sampled once per commit / pass) */
+   bool use_imp;
+   const struct kh_render_enc_imps *render_imps;
+   const struct kh_compute_enc_imps *compute_imps;
 };
 
 /* Late barriers. kk ends every encoder with barrierAfterStages(ALL, ALL); on
@@ -2714,12 +2824,132 @@ late_barrier(void)
    return switch_value(&sw) > 0;
 }
 
+/* Multi-commit coalescing: 0 disables (1 commit/submit), 1 (default) enables
+ * up to KH_COALESCE_DEFAULT_COMMITS (4), 2..16 sets an explicit batch cap. */
+uint32_t
+kh_commit_coalesce_max(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_COMMIT_COALESCE",
+                                 "GUESTHOUSE_KOSM_COMMIT_COALESCE_FILE",
+                                 "commit-coalesce", 1, -1};
+   int v = switch_value(&sw);
+   if (v <= 0)
+      return 1u;
+   if (v == 1)
+      return KH_COALESCE_DEFAULT_COMMITS;
+   return v > (int)KH_COALESCE_MAX_COMMITS ? KH_COALESCE_MAX_COMMITS : (uint32_t)v;
+}
+
+/* Cached ObjC IMP dispatch: 1 (default) enables, 0 falls back to objc_msgSend. */
+bool
+kh_imp_cache_enabled(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_IMP_CACHE",
+                                 "GUESTHOUSE_KOSM_IMP_CACHE_FILE",
+                                 "imp-cache", 1, -1};
+   return switch_value(&sw) > 0;
+}
+
+static inline const struct kh_common_enc_imps *
+stream_common_imps(const struct kh_stream *s)
+{
+   if (s->enc_kind == 1)
+      return s->render_imps ? &s->render_imps->common : NULL;
+   if (s->enc_kind == 2)
+      return s->compute_imps ? &s->compute_imps->common : NULL;
+   return NULL;
+}
+
+static inline bool
+stream_obj_wait(struct kh_stream *s, struct kh_obj *o)
+{
+   uint32_t st = atomic_load_explicit(&o->state, memory_order_acquire);
+   if (__builtin_expect(st == KH_OBJ_READY, 1))
+      return true;
+   if (st == KH_OBJ_FAILED)
+      return false;
+   if (s->q && s->q->coalesce.commit_count > 0)
+      kh_coalesce_flush(s->q, KH_FLUSH_COMPILE_WAIT);
+   return kh_obj_wait_slow(s->c, o);
+}
+
+static inline void *
+stream_pipeline_get(struct kh_stream *s, struct kh_obj *o)
+{
+   if (!stream_obj_wait(s, o) || !o->pl)
+      return NULL;
+   if (__builtin_expect(!kosm_host_pipeline_ready(o->pl), 0) &&
+       s->q && s->q->coalesce.commit_count > 0)
+      kh_coalesce_flush(s->q, KH_FLUSH_COMPILE_WAIT);
+   return kosm_host_pipeline_get_unless(o->pl, &s->c->refused);
+}
+
+static inline void
+imp_barrier_after_stages(const struct kh_stream *s, uint32_t after, uint32_t before)
+{
+   const struct kh_common_enc_imps *ci = stream_common_imps(s);
+   if (__builtin_expect(ci && ci->barrier_after_stages, 1))
+      ci->barrier_after_stages(s->enc, ci->sel_barrier_after_stages, after, before,
+                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   else
+      mtl_barrier_after_stages(s->enc, after, before,
+                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+}
+
+static inline void
+imp_barrier_after_encoder_stages(const struct kh_stream *s, uint32_t after, uint32_t before)
+{
+   const struct kh_common_enc_imps *ci = stream_common_imps(s);
+   if (__builtin_expect(ci && ci->barrier_after_encoder_stages, 1))
+      ci->barrier_after_encoder_stages(s->enc, ci->sel_barrier_after_encoder_stages,
+                                       after, before,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   else
+      mtl_barrier_after_encoder_stages(s->enc, after, before,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+}
+
+static inline void
+imp_barrier_after_queue_stages(const struct kh_stream *s, uint32_t after, uint32_t before)
+{
+   const struct kh_common_enc_imps *ci = stream_common_imps(s);
+   if (__builtin_expect(ci && ci->barrier_after_queue_stages, 1))
+      ci->barrier_after_queue_stages(s->enc, ci->sel_barrier_after_queue_stages,
+                                     after, before,
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   else
+      mtl_barrier_after_queue_stages(s->enc, after, before,
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+}
+
+static inline void
+imp_set_address(const struct kh_stream *s, const struct kh_obj *t,
+                uint64_t addr, uint32_t binding)
+{
+   const struct kh_arg_table_imps *ai = s->use_imp ? t->arg_imps : NULL;
+   if (__builtin_expect(ai && ai->set_address, 1))
+      ai->set_address(t->mtl, ai->sel_set_address, addr, binding);
+   else
+      mtl_set_address(t->mtl, addr, binding);
+}
+
+static inline void
+imp_fill_buffer(const struct kh_stream *s, void *buf, uint64_t offset,
+                uint32_t len, uint8_t value)
+{
+   const struct kh_compute_enc_imps *ci = s->compute_imps;
+   if (__builtin_expect(ci && ci->fill_buffer, 1))
+      ci->fill_buffer(s->enc, ci->sel_fill_buffer, buf,
+                      (struct kh_ns_range){offset, len}, value);
+   else
+      kh_x_fill_buffer(s->enc, buf, offset, len, value);
+}
+
 static void
 held_flush(struct kh_stream *s)
 {
    if (s->held_after && s->enc)
-      mtl_barrier_after_stages(s->enc, s->held_after, s->held_before,
-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      imp_barrier_after_stages(s, s->held_after, s->held_before);
    s->held_after = s->held_before = 0;
 }
 
@@ -2789,8 +3019,7 @@ pend_take(struct kh_stream *s, uint32_t kind)
       }
       /* with none of its stages left there is nothing to order */
       if (!few || (after && before))
-         mtl_barrier_after_queue_stages(s->enc, after, before,
-                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         imp_barrier_after_queue_stages(s, after, before);
       s->q->pend_after = s->q->pend_before = 0;
    }
 }
@@ -2939,11 +3168,17 @@ end_encoder(struct kh_stream *s)
    }
    s->held_after = s->held_before = 0;
    if (s->enc) {
-      mtl_end_encoding(s->enc);
+      const struct kh_common_enc_imps *ci = stream_common_imps(s);
+      if (__builtin_expect(ci && ci->end_encoding, 1))
+         ci->end_encoding(s->enc, ci->sel_end_encoding);
+      else
+         mtl_end_encoding(s->enc);
       mtl_release(s->enc);
    }
    s->enc = NULL;
    s->enc_kind = 0;
+   s->render_imps = NULL;
+   s->compute_imps = NULL;
    s->vis = NULL;
    s->vis_region = 0;
    s->render_pipeline_set = s->compute_pipeline_set = false;
@@ -3208,15 +3443,18 @@ render_begin(struct kh_stream *s)
    }
    if (!err) {
       s->enc = mtl_new_render_command_encoder_with_descriptor(s->cmd, d);
-      if (!s->enc)
+      if (!s->enc) {
          err = KOSM_ERR_RANGE;
-      pend_take(s, 1);
-      s->enc_kind = 1;
-      s->vis = vr;
-      s->vis_region = vis ? b->visibility.region : 0;
-      s->rt_width = b->width;
-      s->rt_height = b->height;
-      s->rt_samples = raster;
+      } else {
+         s->enc_kind = 1;
+         s->render_imps = s->use_imp ? kh_imp_render_enc(s->enc) : NULL;
+         pend_take(s, 1);
+         s->vis = vr;
+         s->vis_region = vis ? b->visibility.region : 0;
+         s->rt_width = b->width;
+         s->rt_height = b->height;
+         s->rt_samples = raster;
+      }
    }
    if (s->q)
       kh_x_rp_desc_reset(d, touched_color, touched_depth, touched_stencil,
@@ -3248,16 +3486,18 @@ draw_ready(struct kh_stream *s)
    if (s->enc_kind != 1 || !s->render_pipeline)
       return false;
    if (!s->render_pipeline_set) {
-      void *p = (kh_obj_wait(s->c, s->render_pipeline) && s->render_pipeline->pl)
-                   ? kosm_host_pipeline_get_unless(s->render_pipeline->pl, &s->c->refused)
-                   : NULL;
+      void *p = stream_pipeline_get(s, s->render_pipeline);
       /* a pipeline of another raster sample count than the pass's
        * never reaches the GPU (Metal's validation layer refuses it; the GPU
        * without it may fault) */
       if (!p || s->render_pipeline->samples != s->rt_samples) {
          s->skip_draws = true;
       } else {
-         mtl_render_set_pipeline_state(s->enc, p);
+         const struct kh_render_enc_imps *ri = s->render_imps;
+         if (__builtin_expect(ri && ri->set_pipeline, 1))
+            ri->set_pipeline(s->enc, ri->sel_set_pipeline, p);
+         else
+            mtl_render_set_pipeline_state(s->enc, p);
          s->skip_draws = false;
       }
       s->render_pipeline_set = true;
@@ -3279,11 +3519,14 @@ compute_ready(struct kh_stream *s, uint64_t local, uint32_t *err_out)
       return false;
    }
    if (!s->compute_pipeline_set) {
-      void *p = (kh_obj_wait(s->c, s->compute_pipeline) && s->compute_pipeline->pl)
-                   ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused)
-                   : NULL;
-      if (p)
-         mtl_compute_set_pipeline_state(s->enc, p);
+      void *p = stream_pipeline_get(s, s->compute_pipeline);
+      if (p) {
+         const struct kh_compute_enc_imps *ci = s->compute_imps;
+         if (__builtin_expect(ci && ci->set_pipeline, 1))
+            ci->set_pipeline(s->enc, ci->sel_set_pipeline, p);
+         else
+            mtl_compute_set_pipeline_state(s->enc, p);
+      }
       s->compute_pipeline_set = true;
       s->skip_draws = !p;
       s->compute_max_threads =
@@ -3400,9 +3643,12 @@ stream_record(struct kh_stream *s, bool *end)
       if (arg || s->enc)
          return arg ? KOSM_ERR_OP : KOSM_ERR_STREAM;
       s->enc = mtl_new_compute_command_encoder(s->cmd);
+      if (!s->enc)
+         return KOSM_ERR_RANGE;
       s->enc_kind = 2;
+      s->compute_imps = s->use_imp ? kh_imp_compute_enc(s->enc) : NULL;
       pend_take(s, 2);
-      return s->enc ? KOSM_ERR_NONE : KOSM_ERR_RANGE;
+      return KOSM_ERR_NONE;
    case KOSM_OP_S_END_ENCODER:
       WANT(1);
       if (arg || !s->enc)
@@ -3431,14 +3677,11 @@ stream_record(struct kh_stream *s, bool *end)
          s->held_after = b->after;
          s->held_before = b->before;
       } else if (arg == KOSM_BARRIER_STAGES)
-         mtl_barrier_after_stages(s->enc, b->after, b->before,
-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         imp_barrier_after_stages(s, b->after, b->before);
       else if (arg == KOSM_BARRIER_ENCODER_STAGES)
-         mtl_barrier_after_encoder_stages(s->enc, b->after, b->before,
-                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         imp_barrier_after_encoder_stages(s, b->after, b->before);
       else
-         mtl_barrier_after_queue_stages(s->enc, b->after, b->before,
-                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         imp_barrier_after_queue_stages(s, b->after, b->before);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_BUILD_AS: {
@@ -3519,7 +3762,14 @@ stream_record(struct kh_stream *s, bool *end)
       if (!ts)
          return KOSM_ERR_LIMIT;
       ts->set &= ~(1u << arg);
-      kh_x_bind_as(t->mtl, o->mtl, arg);
+      {
+         const struct kh_arg_table_imps *ai = s->use_imp ? t->arg_imps : NULL;
+         if (__builtin_expect(ai && ai->set_resource && o->gpu_resource_id, 1))
+            ai->set_resource(t->mtl, ai->sel_set_resource,
+                             (struct kh_mtl_resource_id){o->gpu_resource_id}, arg);
+         else
+            kh_x_bind_as(t->mtl, o->mtl, arg);
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_ADDR: {
@@ -3538,7 +3788,7 @@ stream_record(struct kh_stream *s, bool *end)
       ts->set |= 1u << arg;
       s->cur_table = ts;
       /* GPU addresses are not checked (PROTOCOL.md section 9) */
-      mtl_set_address(t->mtl, addr, arg);
+      imp_set_address(s, t, addr, arg);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_ADDR_DELTA: {
@@ -3548,7 +3798,7 @@ stream_record(struct kh_stream *s, bool *end)
       if (!ts || binding >= ts->table->max_buffers || !(ts->set & (1u << binding)))
          return KOSM_ERR_STREAM;
       ts->last[binding] += 16ull * step;
-      mtl_set_address(ts->table->mtl, ts->last[binding], binding);
+      imp_set_address(s, ts->table, ts->last[binding], binding);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_RENDER_TABLE:
@@ -3562,12 +3812,20 @@ stream_record(struct kh_stream *s, bool *end)
          RENDER();
          if (arg == 0 || (arg & ~0x1fu))
             return KOSM_ERR_RANGE;
-         mtl_render_set_argument_table(s->enc, o->mtl, arg);
+         const struct kh_render_enc_imps *ri = s->render_imps;
+         if (__builtin_expect(ri && ri->set_arg_table, 1))
+            ri->set_arg_table(s->enc, ri->sel_set_arg_table, o->mtl, arg);
+         else
+            mtl_render_set_argument_table(s->enc, o->mtl, arg);
       } else {
          COMPUTE();
          if (arg)
             return KOSM_ERR_OP;
-         mtl_compute_set_argument_table(s->enc, o->mtl);
+         const struct kh_compute_enc_imps *ci = s->compute_imps;
+         if (__builtin_expect(ci && ci->set_arg_table, 1))
+            ci->set_arg_table(s->enc, ci->sel_set_arg_table, o->mtl);
+         else
+            mtl_compute_set_argument_table(s->enc, o->mtl);
       }
       return KOSM_ERR_NONE;
    }
@@ -3579,7 +3837,7 @@ stream_record(struct kh_stream *s, bool *end)
       struct kh_obj *p = kh_obj_get(c, id, KH_RENDER_PIPELINE);
       if (!p)
          return KOSM_ERR_ID;
-      (void)kh_obj_wait(c, p);
+      (void)stream_obj_wait(s, p);
       if (p != s->render_pipeline || !s->render_pipeline_set) {
          s->render_pipeline = p;
          s->render_pipeline_set = false;
@@ -3594,7 +3852,7 @@ stream_record(struct kh_stream *s, bool *end)
       struct kh_obj *p = kh_obj_get(c, id, KH_COMPUTE_PIPELINE);
       if (!p)
          return KOSM_ERR_ID;
-      (void)kh_obj_wait(c, p);
+      (void)stream_obj_wait(s, p);
       s->compute_pipeline = p;
       s->compute_pipeline_set = false;
       return KOSM_ERR_NONE;
@@ -3607,49 +3865,89 @@ stream_record(struct kh_stream *s, bool *end)
       struct kh_obj *d = kh_obj_get(c, id, KH_DEPTH_STENCIL);
       if (!d)
          return KOSM_ERR_ID;
-      mtl_set_depth_stencil_state(s->enc, d->mtl);
+      const struct kh_render_enc_imps *ri = s->render_imps;
+      if (__builtin_expect(ri && ri->set_depth_stencil, 1))
+         ri->set_depth_stencil(s->enc, ri->sel_set_depth_stencil, d->mtl);
+      else
+         mtl_set_depth_stencil_state(s->enc, d->mtl);
       return KOSM_ERR_NONE;
    }
-   case KOSM_OP_S_RASTER:
+   case KOSM_OP_S_RASTER: {
       WANT(1);
       RENDER();
       if ((arg & 3) > 2 || (arg >> 4))
          return (arg >> 4) ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+      const struct kh_render_enc_imps *ri = s->render_imps;
       if (!s->raster_set) {
-         mtl_set_cull_mode(s->enc, arg & 3);
-         mtl_set_front_face_winding(s->enc, (arg >> 2) & 1);
-         mtl_set_depth_clip_mode(s->enc, (arg >> 3) & 1);
+         if (__builtin_expect(ri && ri->set_cull_mode, 1))
+            ri->set_cull_mode(s->enc, ri->sel_set_cull_mode, arg & 3);
+         else
+            mtl_set_cull_mode(s->enc, arg & 3);
+         if (__builtin_expect(ri && ri->set_front_winding, 1))
+            ri->set_front_winding(s->enc, ri->sel_set_front_winding, (arg >> 2) & 1);
+         else
+            mtl_set_front_face_winding(s->enc, (arg >> 2) & 1);
+         if (__builtin_expect(ri && ri->set_depth_clip, 1))
+            ri->set_depth_clip(s->enc, ri->sel_set_depth_clip, (arg >> 3) & 1);
+         else
+            mtl_set_depth_clip_mode(s->enc, (arg >> 3) & 1);
          s->raster_state = (uint8_t)arg;
          s->raster_set = true;
       } else if (arg != s->raster_state) {
          uint8_t prev = s->raster_state;
-         if ((arg & 3) != (prev & 3))
-            mtl_set_cull_mode(s->enc, arg & 3);
-         if (((arg >> 2) & 1) != ((prev >> 2) & 1))
-            mtl_set_front_face_winding(s->enc, (arg >> 2) & 1);
-         if (((arg >> 3) & 1) != ((prev >> 3) & 1))
-            mtl_set_depth_clip_mode(s->enc, (arg >> 3) & 1);
+         if ((arg & 3) != (prev & 3)) {
+            if (__builtin_expect(ri && ri->set_cull_mode, 1))
+               ri->set_cull_mode(s->enc, ri->sel_set_cull_mode, arg & 3);
+            else
+               mtl_set_cull_mode(s->enc, arg & 3);
+         }
+         if (((arg >> 2) & 1) != ((prev >> 2) & 1)) {
+            if (__builtin_expect(ri && ri->set_front_winding, 1))
+               ri->set_front_winding(s->enc, ri->sel_set_front_winding, (arg >> 2) & 1);
+            else
+               mtl_set_front_face_winding(s->enc, (arg >> 2) & 1);
+         }
+         if (((arg >> 3) & 1) != ((prev >> 3) & 1)) {
+            if (__builtin_expect(ri && ri->set_depth_clip, 1))
+               ri->set_depth_clip(s->enc, ri->sel_set_depth_clip, (arg >> 3) & 1);
+            else
+               mtl_set_depth_clip_mode(s->enc, (arg >> 3) & 1);
+         }
          s->raster_state = (uint8_t)arg;
       }
       return KOSM_ERR_NONE;
-   case KOSM_OP_S_STENCIL_REF:
+   }
+   case KOSM_OP_S_STENCIL_REF: {
       RENDER();
+      const struct kh_render_enc_imps *ri = s->render_imps;
       if (words == 1) {
-         mtl_set_stencil_references(s->enc, arg & 0xff, arg >> 8);
+         if (__builtin_expect(ri && ri->set_stencil_ref, 1))
+            ri->set_stencil_ref(s->enc, ri->sel_set_stencil_ref, arg & 0xff, arg >> 8);
+         else
+            mtl_set_stencil_references(s->enc, arg & 0xff, arg >> 8);
          return KOSM_ERR_NONE;
       }
       WANT(KOSM_WORDS(struct kosm_s_stencil_ref));
       if (arg)
          return KOSM_ERR_OP;
-      mtl_set_stencil_references(s->enc, rec[1], rec[2]);
+      if (__builtin_expect(ri && ri->set_stencil_ref, 1))
+         ri->set_stencil_ref(s->enc, ri->sel_set_stencil_ref, rec[1], rec[2]);
+      else
+         mtl_set_stencil_references(s->enc, rec[1], rec[2]);
       return KOSM_ERR_NONE;
+   }
    case KOSM_OP_S_DEPTH_BIAS: {
       WANT(KOSM_WORDS(struct kosm_s_depth_bias));
       RENDER();
       if (arg)
          return KOSM_ERR_OP;
       const struct kosm_s_depth_bias *b = (const void *)rec;
-      mtl_set_depth_bias(s->enc, b->bias, b->slope_scale, b->clamp);
+      const struct kh_render_enc_imps *ri = s->render_imps;
+      if (__builtin_expect(ri && ri->set_depth_bias, 1))
+         ri->set_depth_bias(s->enc, ri->sel_set_depth_bias,
+                            b->bias, b->slope_scale, b->clamp);
+      else
+         mtl_set_depth_bias(s->enc, b->bias, b->slope_scale, b->clamp);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_VIEWPORTS: {
@@ -3673,7 +3971,11 @@ stream_record(struct kh_stream *s, bool *end)
             return KOSM_ERR_RANGE;
          }
       }
-      mtl_set_viewports(s->enc, vp, arg);
+      const struct kh_render_enc_imps *ri = s->render_imps;
+      if (__builtin_expect(ri && ri->set_viewports, 1))
+         ri->set_viewports(s->enc, ri->sel_set_viewports, vp, arg);
+      else
+         mtl_set_viewports(s->enc, vp, arg);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_SCISSORS: {
@@ -3694,7 +3996,11 @@ stream_record(struct kh_stream *s, bool *end)
             h = s->rt_height - y;
          sr[i] = (struct mtl_scissor_rect){x, y, w, h};
       }
-      mtl_set_scissor_rects(s->enc, sr, arg);
+      const struct kh_render_enc_imps *ri = s->render_imps;
+      if (__builtin_expect(ri && ri->set_scissors, 1))
+         ri->set_scissors(s->enc, ri->sel_set_scissors, sr, arg);
+      else
+         mtl_set_scissor_rects(s->enc, sr, arg);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_AMPLIFICATION: {
@@ -3727,9 +4033,16 @@ stream_record(struct kh_stream *s, bool *end)
       if (arg > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP)
          return arg & ~7u ? KOSM_ERR_OP : KOSM_ERR_RANGE;
       const struct kosm_s_draw *d = (const void *)rec;
-      if (draw_ready(s))
-         mtl_draw_primitives(s->enc, arg, d->vertex_start, d->vertex_count,
-                             d->instance_count, d->base_instance);
+      if (draw_ready(s)) {
+         const struct kh_render_enc_imps *ri = s->render_imps;
+         if (__builtin_expect(ri && ri->draw_primitives, 1))
+            ri->draw_primitives(s->enc, ri->sel_draw_primitives, arg,
+                                d->vertex_start, d->vertex_count,
+                                d->instance_count, d->base_instance);
+         else
+            mtl_draw_primitives(s->enc, arg, d->vertex_start, d->vertex_count,
+                                d->instance_count, d->base_instance);
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_DRAW_SHORT: {
@@ -3738,8 +4051,14 @@ stream_record(struct kh_stream *s, bool *end)
       if (arg > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP)
          return arg & ~7u ? KOSM_ERR_OP : KOSM_ERR_RANGE;
       const struct kosm_s_draw_short *d = (const void *)rec;
-      if (draw_ready(s))
-         mtl_draw_primitives(s->enc, arg, d->vertex_start, d->vertex_count, 1, 0);
+      if (draw_ready(s)) {
+         const struct kh_render_enc_imps *ri = s->render_imps;
+         if (__builtin_expect(ri && ri->draw_primitives, 1))
+            ri->draw_primitives(s->enc, ri->sel_draw_primitives, arg,
+                                d->vertex_start, d->vertex_count, 1, 0);
+         else
+            mtl_draw_primitives(s->enc, arg, d->vertex_start, d->vertex_count, 1, 0);
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_INDEX_BASE: {
@@ -3758,13 +4077,23 @@ stream_record(struct kh_stream *s, bool *end)
       if ((arg & 7) > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP || (arg >> 4))
          return KOSM_ERR_RANGE;
       const struct kosm_s_draw_indexed *d = (const void *)rec;
-      if (draw_ready(s))
-         mtl_draw_indexed_primitives(s->enc, arg & 7, d->index_count,
-                                     (arg >> 3) & 1,
-                                     kosm_u64_get(d->index_address),
-                                     kosm_u64_get(d->index_length),
-                                     d->instance_count, d->base_vertex,
-                                     d->base_instance);
+      if (draw_ready(s)) {
+         const struct kh_render_enc_imps *ri = s->render_imps;
+         if (__builtin_expect(ri && ri->draw_indexed, 1))
+            ri->draw_indexed(s->enc, ri->sel_draw_indexed, arg & 7,
+                             d->index_count, (arg >> 3) & 1,
+                             kosm_u64_get(d->index_address),
+                             kosm_u64_get(d->index_length),
+                             d->instance_count, (int64_t)d->base_vertex,
+                             d->base_instance);
+         else
+            mtl_draw_indexed_primitives(s->enc, arg & 7, d->index_count,
+                                        (arg >> 3) & 1,
+                                        kosm_u64_get(d->index_address),
+                                        kosm_u64_get(d->index_length),
+                                        d->instance_count, d->base_vertex,
+                                        d->base_instance);
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_DRAW_INDEXED_SHORT: {
@@ -3777,12 +4106,21 @@ stream_record(struct kh_stream *s, bool *end)
       const struct kosm_s_draw_indexed_short *d = (const void *)rec;
       if (d->first_byte > s->index_len[slot])
          return KOSM_ERR_RANGE;
-      if (draw_ready(s))
-         mtl_draw_indexed_primitives(s->enc, arg & 7, d->index_count,
-                                     (arg >> 3) & 1,
-                                     s->index_addr[slot] + d->first_byte,
-                                     s->index_len[slot] - d->first_byte, 1,
-                                     d->base_vertex, 0);
+      if (draw_ready(s)) {
+         const struct kh_render_enc_imps *ri = s->render_imps;
+         if (__builtin_expect(ri && ri->draw_indexed, 1))
+            ri->draw_indexed(s->enc, ri->sel_draw_indexed, arg & 7,
+                             d->index_count, (arg >> 3) & 1,
+                             s->index_addr[slot] + d->first_byte,
+                             s->index_len[slot] - d->first_byte, 1,
+                             (int64_t)d->base_vertex, 0);
+         else
+            mtl_draw_indexed_primitives(s->enc, arg & 7, d->index_count,
+                                        (arg >> 3) & 1,
+                                        s->index_addr[slot] + d->first_byte,
+                                        s->index_len[slot] - d->first_byte, 1,
+                                        d->base_vertex, 0);
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_DISPATCH: {
@@ -3797,9 +4135,13 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t err;
       if (!compute_ready(s, local, &err))
          return err;
-      mtl_dispatch_threads(s->enc,
-                           (struct mtl_size){d->grid[0], d->grid[1], d->grid[2]},
-                           (struct mtl_size){d->local[0], d->local[1], d->local[2]});
+      const struct mtl_size grid = {d->grid[0], d->grid[1], d->grid[2]};
+      const struct mtl_size lsz = {d->local[0], d->local[1], d->local[2]};
+      const struct kh_compute_enc_imps *ci = s->compute_imps;
+      if (__builtin_expect(ci && ci->dispatch_threads, 1))
+         ci->dispatch_threads(s->enc, ci->sel_dispatch_threads, grid, lsz);
+      else
+         mtl_dispatch_threads(s->enc, grid, lsz);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_COPY_BUFFER: {
@@ -3813,17 +4155,23 @@ stream_record(struct kh_stream *s, bool *end)
       if (!buf_ref_check_pages(c, cp->src, cp->size, &src_buf, &src_pages) ||
           !buf_ref_check_pages(c, cp->dst, cp->size, &dst_buf, &dst_pages))
          return KOSM_ERR_REGION;
+      const struct kh_compute_enc_imps *ci = s->compute_imps;
       uint64_t src = cp->src.offset, dst = cp->dst.offset;
       for (uint32_t left = cp->size; left;) {
          uint32_t n = left;
          if (resident_run(dst_pages, dst, &n)) {
             for (uint32_t at = 0; at < n;) {
                uint32_t len = n - at;
-               if (resident_run(src_pages, src + at, &len))
-                  mtl_copy_from_buffer_to_buffer(s->enc, src_buf, src + at,
-                                                 dst_buf, dst + at, len);
-               else
-                  kh_x_fill_buffer(s->enc, dst_buf, dst + at, len, 0);
+               if (resident_run(src_pages, src + at, &len)) {
+                  if (__builtin_expect(ci && ci->copy_buffer, 1))
+                     ci->copy_buffer(s->enc, ci->sel_copy_buffer, src_buf,
+                                     src + at, dst_buf, dst + at, len);
+                  else
+                     mtl_copy_from_buffer_to_buffer(s->enc, src_buf, src + at,
+                                                    dst_buf, dst + at, len);
+               } else {
+                  imp_fill_buffer(s, dst_buf, dst + at, len, 0);
+               }
                at += len;
             }
          }
@@ -3925,8 +4273,13 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t err = addr_check(s, ind, 16);
       if (err)
          return err;
-      if (draw_ready(s))
-         mtl_draw_primitives_indirect(s->enc, arg, ind);
+      if (draw_ready(s)) {
+         const struct kh_render_enc_imps *ri = s->render_imps;
+         if (__builtin_expect(ri && ri->draw_indirect, 1))
+            ri->draw_indirect(s->enc, ri->sel_draw_indirect, arg, ind);
+         else
+            mtl_draw_primitives_indirect(s->enc, arg, ind);
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_DRAW_INDEXED_INDIRECT: { /* 1.3 */
@@ -3939,10 +4292,18 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t err = addr_check(s, ind, 20);
       if (err)
          return err;
-      if (draw_ready(s))
-         mtl_draw_indexed_primitives_indirect(s->enc, arg & 7, (arg >> 3) & 1,
-                                              kosm_u64_get(d->index_address),
-                                              kosm_u64_get(d->index_length), ind);
+      if (draw_ready(s)) {
+         const struct kh_render_enc_imps *ri = s->render_imps;
+         if (__builtin_expect(ri && ri->draw_indexed_indirect, 1))
+            ri->draw_indexed_indirect(s->enc, ri->sel_draw_indexed_indirect,
+                                      arg & 7, (arg >> 3) & 1,
+                                      kosm_u64_get(d->index_address),
+                                      kosm_u64_get(d->index_length), ind);
+         else
+            mtl_draw_indexed_primitives_indirect(s->enc, arg & 7, (arg >> 3) & 1,
+                                                 kosm_u64_get(d->index_address),
+                                                 kosm_u64_get(d->index_length), ind);
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_DISPATCH_INDIRECT:          /* 1.3 */
@@ -3967,12 +4328,15 @@ stream_record(struct kh_stream *s, bool *end)
          return err;
       if (!s->compute_pipeline)
          return KOSM_ERR_STREAM;
+      const struct kh_compute_enc_imps *ci = s->compute_imps;
       if (!s->compute_pipeline_set) {
-         void *p = (kh_obj_wait(s->c, s->compute_pipeline) && s->compute_pipeline->pl)
-                      ? kosm_host_pipeline_get_unless(s->compute_pipeline->pl, &s->c->refused)
-                      : NULL;
-         if (p)
-            mtl_compute_set_pipeline_state(s->enc, p);
+         void *p = stream_pipeline_get(s, s->compute_pipeline);
+         if (p) {
+            if (__builtin_expect(ci && ci->set_pipeline, 1))
+               ci->set_pipeline(s->enc, ci->sel_set_pipeline, p);
+            else
+               mtl_compute_set_pipeline_state(s->enc, p);
+         }
          s->compute_pipeline_set = true;
          s->skip_draws = !p;
          s->compute_max_threads =
@@ -3985,12 +4349,16 @@ stream_record(struct kh_stream *s, bool *end)
       if (groups && (uint64_t)d->local[0] * d->local[1] * d->local[2] >
                        s->compute_max_threads)
          return skip_dispatch(s, (uint64_t)d->local[0] * d->local[1] * d->local[2]);
-      if (groups)
-         mtl_dispatch_threadgroups_with_indirect_buffer(
-            s->enc, ind,
-            (struct mtl_size){d->local[0], d->local[1], d->local[2]});
-      else
+      if (groups) {
+         const struct mtl_size lsz = {d->local[0], d->local[1], d->local[2]};
+         if (__builtin_expect(ci && ci->dispatch_groups_indirect, 1))
+            ci->dispatch_groups_indirect(s->enc, ci->sel_dispatch_groups_indirect,
+                                         ind, lsz);
+         else
+            mtl_dispatch_threadgroups_with_indirect_buffer(s->enc, ind, lsz);
+      } else {
          mtl_dispatch_threads_with_indirect_buffer(s->enc, ind);
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_VISIBILITY_MODE: { /* 1.3 */
@@ -3999,11 +4367,16 @@ stream_record(struct kh_stream *s, bool *end)
       const struct kosm_s_visibility_mode *v = (const void *)rec;
       if (arg > MTL_VISIBILITY_RESULT_MODE_COUNTING)
          return arg & ~3u ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+      const struct kh_render_enc_imps *ri = s->render_imps;
       if (arg == MTL_VISIBILITY_RESULT_MODE_DISABLED) {
          if (v->result.region || v->result.offset)
             return KOSM_ERR_OP;
-         if (s->vis_region)
-            mtl_set_visibility_result_mode(s->enc, arg, 0);
+         if (s->vis_region) {
+            if (__builtin_expect(ri && ri->set_visibility_mode, 1))
+               ri->set_visibility_mode(s->enc, ri->sel_set_visibility_mode, arg, 0);
+            else
+               mtl_set_visibility_result_mode(s->enc, arg, 0);
+         }
          return KOSM_ERR_NONE;
       }
       /* the result in the pass's visibility region/buffer, 8-byte aligned */
@@ -4011,7 +4384,11 @@ stream_record(struct kh_stream *s, bool *end)
       if (!s->vis_region || v->result.region != s->vis_region ||
           (v->result.offset & 7) || !buf_ref_check(c, v->result, 8, &unused))
          return KOSM_ERR_REGION;
-      mtl_set_visibility_result_mode(s->enc, arg, v->result.offset);
+      if (__builtin_expect(ri && ri->set_visibility_mode, 1))
+         ri->set_visibility_mode(s->enc, ri->sel_set_visibility_mode,
+                                 arg, v->result.offset);
+      else
+         mtl_set_visibility_result_mode(s->enc, arg, v->result.offset);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_DEPTH_BOUNDS: { /* 1.3 */
@@ -4028,7 +4405,11 @@ stream_record(struct kh_stream *s, bool *end)
       float hi = b->max <= 1.0f ? (b->max >= 0.0f ? b->max : 0.0f) : 1.0f;
       if (lo > hi)
          lo = hi;
-      mtl_set_depth_test_bounds(s->enc, lo, hi);
+      const struct kh_render_enc_imps *ri = s->render_imps;
+      if (__builtin_expect(ri && ri->set_depth_bounds, 1))
+         ri->set_depth_bounds(s->enc, ri->sel_set_depth_bounds, lo, hi);
+      else
+         mtl_set_depth_test_bounds(s->enc, lo, hi);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_COPY_TEXTURE: { /* 1.3 */
@@ -4102,10 +4483,18 @@ stream_record(struct kh_stream *s, bool *end)
       struct kh_obj *fo = kh_obj_get(c, f->fence, KH_FENCE);
       if (!fo || !fo->mtl)
          return KOSM_ERR_ID;
-      if (op == KOSM_OP_S_FENCE_UPDATE)
-         mtl_update_fence(s->enc, fo->mtl, f->stages);
-      else
-         mtl_wait_for_fence(s->enc, fo->mtl, f->stages);
+      const struct kh_common_enc_imps *ci = stream_common_imps(s);
+      if (op == KOSM_OP_S_FENCE_UPDATE) {
+         if (__builtin_expect(ci && ci->update_fence, 1))
+            ci->update_fence(s->enc, ci->sel_update_fence, fo->mtl, f->stages);
+         else
+            mtl_update_fence(s->enc, fo->mtl, f->stages);
+      } else {
+         if (__builtin_expect(ci && ci->wait_for_fence, 1))
+            ci->wait_for_fence(s->enc, ci->sel_wait_for_fence, fo->mtl, f->stages);
+         else
+            mtl_wait_for_fence(s->enc, fo->mtl, f->stages);
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_THREADGROUP_MEMORY: { /* 1.4 */
@@ -4126,7 +4515,12 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_ID;
       if (arg >= tb->max_textures)
          return KOSM_ERR_RANGE;
-      kh_x_set_texture(tb->mtl, tx->mtl, arg);
+      const struct kh_arg_table_imps *ai = s->use_imp ? tb->arg_imps : NULL;
+      if (__builtin_expect(ai && ai->set_texture && tx->gpu_resource_id, 1))
+         ai->set_texture(tb->mtl, ai->sel_set_texture,
+                         (struct kh_mtl_resource_id){tx->gpu_resource_id}, arg);
+      else
+         kh_x_set_texture(tb->mtl, tx->mtl, arg);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_FILL_BUFFER: { /* 1.4 */
@@ -4145,7 +4539,7 @@ stream_record(struct kh_stream *s, bool *end)
       for (uint32_t left = fb->length; left;) {
          uint32_t n = left;
          if (resident_run(pages, dst, &n))
-            kh_x_fill_buffer(s->enc, dst_buf, dst, n, (uint8_t)arg);
+            imp_fill_buffer(s, dst_buf, dst, n, (uint8_t)arg);
          dst += n;
          left -= n;
       }
@@ -4172,7 +4566,12 @@ stream_record(struct kh_stream *s, bool *end)
       if (arg)
          return KOSM_ERR_OP;
       const struct kosm_s_blend_color *bc = (const void *)rec;
-      kh_x_blend_color(s->enc, bc->r, bc->g, bc->b, bc->a);
+      const struct kh_render_enc_imps *ri = s->render_imps;
+      if (__builtin_expect(ri && ri->set_blend_color, 1))
+         ri->set_blend_color(s->enc, ri->sel_set_blend_color,
+                             bc->r, bc->g, bc->b, bc->a);
+      else
+         kh_x_blend_color(s->enc, bc->r, bc->g, bc->b, bc->a);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_DISPATCH_GROUPS: { /* 1.4 */
@@ -4187,8 +4586,14 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t err;
       if (!compute_ready(s, local, &err))
          return err;
-      kh_x_dispatch_groups(s->enc, d->grid[0], d->grid[1], d->grid[2],
-                           d->local[0], d->local[1], d->local[2]);
+      const struct kh_compute_enc_imps *ci = s->compute_imps;
+      if (__builtin_expect(ci && ci->dispatch_groups, 1))
+         ci->dispatch_groups(s->enc, ci->sel_dispatch_groups,
+                             (struct mtl_size){d->grid[0], d->grid[1], d->grid[2]},
+                             (struct mtl_size){d->local[0], d->local[1], d->local[2]});
+      else
+         kh_x_dispatch_groups(s->enc, d->grid[0], d->grid[1], d->grid[2],
+                              d->local[0], d->local[1], d->local[2]);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_FILL_MODE: { /* 1.4 */
@@ -4196,7 +4601,11 @@ stream_record(struct kh_stream *s, bool *end)
       RENDER();
       if (arg > 1)
          return KOSM_ERR_RANGE;
-      kh_x_fill_mode(s->enc, arg);
+      const struct kh_render_enc_imps *ri = s->render_imps;
+      if (__builtin_expect(ri && ri->set_fill_mode, 1))
+         ri->set_fill_mode(s->enc, ri->sel_set_fill_mode, arg);
+      else
+         kh_x_fill_mode(s->enc, arg);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_DRAW_MESH: { /* 1.10 */
@@ -4339,17 +4748,29 @@ encode_stream(struct kh_stream *s, struct kosm_ref first)
 static void
 feedback(struct mtl_feedback_data *d)
 {
-   struct kh_feedback *f = d->user_data;
-   struct kh_ctx *ctx = f->ctx;
-   const uint32_t queue = f->queue;
-   const uint32_t flags = f->flags;
-   const uint64_t commit_no = f->commit_no;
-   const double start = f->prefix_start ? f->prefix_start : d->gpu_start;
-   const double end = d->gpu_end ? d->gpu_end : f->prefix_end;
+   struct kh_feedback *f0 = d->user_data;
+   struct kh_ctx *ctx = f0->ctx;
+   const uint32_t queue = f0->queue;
+   uint32_t count = f0->batch_count ? f0->batch_count : 1u;
+   if (count > KH_COALESCE_MAX_COMMITS)
+      count = KH_COALESCE_MAX_COMMITS;
+   const uint64_t first_no = f0->commit_no;
+   struct kh_queue *q = &ctx->q[queue];
+
+   /* Copy all per-commit metadata onto the stack BEFORE advancing done_upto,
+    * so the encode thread cannot recycle q->fb[] slots while we read them. */
+   uint32_t flags[KH_COALESCE_MAX_COMMITS];
+   double starts[KH_COALESCE_MAX_COMMITS], ends[KH_COALESCE_MAX_COMMITS];
+   for (uint32_t i = 0; i < count; i++) {
+      struct kh_feedback *fi = &q->fb[(first_no + i) % KH_WINDOW];
+      flags[i] = fi->flags;
+      starts[i] = fi->prefix_start ? fi->prefix_start : d->gpu_start;
+      ends[i] = d->gpu_end ? d->gpu_end : fi->prefix_end;
+   }
    /* The guest completion spans the whole commit. Only the suffix ran
     * during this Metal submission; prefixes recorded their own feedback. */
-   kh_commit_complete(ctx, queue, commit_no, flags, d->error, start, end,
-                      d->gpu_start, d->gpu_end);
+   kh_commit_complete_batch(ctx, queue, first_no, count, flags, starts, ends,
+                            d->error, d->gpu_start, d->gpu_end);
 }
 
 /* Encoding ahead. A commit was encoded only when the commit eight before
@@ -4437,6 +4858,278 @@ allocator_take(struct kh_queue *q, uint64_t no, uint64_t done, uint32_t ahead)
    return a;
 }
 
+static inline void
+atomic_max_u64(_Atomic uint64_t *dst, uint64_t v)
+{
+   uint64_t cur = atomic_load_explicit(dst, memory_order_relaxed);
+   while (v > cur &&
+          !atomic_compare_exchange_weak_explicit(dst, &cur, v,
+                                                 memory_order_relaxed,
+                                                 memory_order_relaxed))
+      ;
+}
+
+void
+kh_coalesce_skip_all(struct kh_queue *q)
+{
+   const uint32_t n = q->coalesce.commit_count;
+   if (!n)
+      return;
+   struct kh_ctx *c = q->ctx;
+   const uint64_t first_no = q->coalesce.commits[0].commit_no;
+   const uint64_t last_no = q->coalesce.commits[n - 1].commit_no;
+   const uint64_t last_ring_end = q->coalesce.commits[n - 1].ring_end;
+   uint32_t flags[KH_COALESCE_MAX_COMMITS];
+   double zeros[KH_COALESCE_MAX_COMMITS] = {0};
+   for (uint32_t i = 0; i < n; i++)
+      flags[i] = q->coalesce.commits[i].flags;
+
+   q->coalesce.commit_count = 0;
+   q->coalesce.cmd_count = 0;
+   q->coalesce.stream_records = 0;
+   if (!q->coalesce.encoding)
+      q->coalesce.cb_cursor = 0;
+
+   if (q->show_event && last_no > q->show_signaled) {
+      if (!kh_no_gpu && q->mtl_queue &&
+          !atomic_load_explicit(&c->refused, memory_order_acquire)) {
+         mtl_signal_event(q->mtl_queue, q->show_event, last_no);
+      } else {
+         kh_x_signal_event_cpu(q->show_event, last_no);
+         if (last_no > q->show_cpu_signaled)
+            q->show_cpu_signaled = last_no;
+      }
+      q->show_signaled = last_no;
+   }
+   kh_commit_complete_batch(c, q->index, first_no, n, flags, zeros, zeros,
+                            MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED, 0, 0);
+   kh_mark_encoded(c, q, last_ring_end);
+}
+
+void
+kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
+{
+   const uint32_t n = q->coalesce.commit_count;
+   if (!n)
+      return;
+   struct kh_ctx *c = q->ctx;
+   const uint32_t cmd_count = q->coalesce.cmd_count;
+   const uint64_t first_no = q->coalesce.commits[0].commit_no;
+   const uint64_t last_no = q->coalesce.commits[n - 1].commit_no;
+   const uint64_t last_ring_end = q->coalesce.commits[n - 1].ring_end;
+
+   atomic_fetch_add_explicit(&c->host->st.coalesce_commits, n, memory_order_relaxed);
+   atomic_fetch_add_explicit(&c->host->st.coalesce_submits, 1, memory_order_relaxed);
+   atomic_max_u64(&c->host->st.coalesce_max_batch, n);
+   atomic_max_u64(&c->host->st.coalesce_max_cmds, cmd_count);
+   if (reason < KH_FLUSH_COUNT)
+      atomic_fetch_add_explicit(&c->host->st.coalesce_flush[reason], 1,
+                                memory_order_relaxed);
+
+   if (kh_no_gpu) {
+      uint32_t flags[KH_COALESCE_MAX_COMMITS];
+      double zeros[KH_COALESCE_MAX_COMMITS] = {0};
+      for (uint32_t i = 0; i < n; i++)
+         flags[i] = q->coalesce.commits[i].flags;
+      q->coalesce.commit_count = 0;
+      q->coalesce.cmd_count = 0;
+      q->coalesce.stream_records = 0;
+      if (!q->coalesce.encoding)
+         q->coalesce.cb_cursor = 0;
+      if (q->show_event) {
+         kh_x_signal_event_cpu(q->show_event, last_no);
+         q->show_signaled = last_no;
+         if (last_no > q->show_cpu_signaled)
+            q->show_cpu_signaled = last_no;
+      }
+      kh_commit_complete_batch(c, q->index, first_no, n, flags, zeros, zeros,
+                               0, 0, 0);
+      kh_mark_encoded(c, q, last_ring_end);
+      return;
+   }
+
+   void *pool = kh_x_pool_push();
+   for (uint32_t i = 0; i < n; i++) {
+      struct kh_feedback *fi = &q->fb[(first_no + i) % KH_WINDOW];
+      fi->ctx = c;
+      fi->queue = q->index;
+      fi->flags = q->coalesce.commits[i].flags;
+      fi->batch_count = (i == 0) ? n : 0;
+      fi->commit_no = first_no + i;
+      fi->prefix_start = q->coalesce.commits[i].prefix_start;
+      fi->prefix_end = q->coalesce.commits[i].prefix_end;
+   }
+   struct kh_feedback *f0 = &q->fb[first_no % KH_WINDOW];
+   mtl_commit_options *opt = mtl_new_commit_options();
+   mtl_commit_options_add_feedback_handler(opt, feedback, f0);
+   mtl_command_queue_commit(q->mtl_queue, q->coalesce.cmds, cmd_count, opt);
+   if (q->show_event) {
+      mtl_signal_event(q->mtl_queue, q->show_event, last_no);
+      q->show_signaled = last_no;
+   }
+   mtl_release(opt);
+   kh_x_pool_drain(&pool);
+
+   q->coalesce.commit_count = 0;
+   q->coalesce.cmd_count = 0;
+   q->coalesce.stream_records = 0;
+   if (!q->coalesce.encoding)
+      q->coalesce.cb_cursor = 0;
+   kh_mark_encoded(c, q, last_ring_end);
+}
+
+void
+kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
+{
+   struct kh_ctx *c = q->ctx;
+   const uint32_t ahead = kh_ahead();
+   uint64_t done = atomic_load_explicit((_Atomic uint64_t *)&q->done_upto,
+                                        memory_order_acquire);
+   if (w->commit_no - done > ahead) {
+      /* Flush buffered commits before waiting on done_upto to avoid self-deadlock. */
+      if (q->coalesce.commit_count > 0)
+         kh_coalesce_flush(q, KH_FLUSH_AHEAD);
+      done = atomic_load_explicit((_Atomic uint64_t *)&q->done_upto,
+                                  memory_order_acquire);
+      if (w->commit_no - done > ahead) {
+         pthread_mutex_lock(&c->compl_lock);
+         q->done_waiting = true;
+         while (w->commit_no - (done = atomic_load_explicit(
+                                   (_Atomic uint64_t *)&q->done_upto,
+                                   memory_order_relaxed)) > ahead) {
+            if (atomic_load(&c->refused) || q->stop) {
+               q->done_waiting = false;
+               pthread_mutex_unlock(&c->compl_lock);
+               kh_commit_skipped(q, w);
+               kh_mark_encoded(c, q, w->ring_end);
+               return;
+            }
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 20000000; /* 20 ms: wake for close/stop if commits stall */
+            if (ts.tv_nsec >= 1000000000) {
+               ts.tv_sec += 1;
+               ts.tv_nsec -= 1000000000;
+            }
+            pthread_cond_timedwait(&q->done_cond, &c->compl_lock, &ts);
+         }
+         q->done_waiting = false;
+         pthread_mutex_unlock(&c->compl_lock);
+      }
+   }
+   if (atomic_load(&c->refused) || atomic_load(&q->stop)) {
+      if (q->coalesce.commit_count > 0)
+         kh_coalesce_skip_all(q);
+      kh_commit_skipped(q, w);
+      kh_mark_encoded(c, q, w->ring_end);
+      return;
+   }
+
+   const uint32_t a = allocator_take(q, w->commit_no, done, ahead);
+   if (!q->allocator[a]) {
+      if (q->coalesce.commit_count > 0) {
+         if (!atomic_load_explicit(&c->refused, memory_order_acquire))
+            kh_coalesce_flush(q, KH_FLUSH_ERROR);
+         else
+            kh_coalesce_skip_all(q);
+      }
+      kh_refuse_text(c, KOSM_ERR_NO_MEMORY, w->ring_end, KOSM_OP_COMMIT, "",
+                     "no command allocator");
+      kh_commit_skipped(q, w);
+      kh_mark_encoded(c, q, w->ring_end);
+      return;
+   }
+   q->allocator_commit[a] = w->commit_no;
+   q->allocator_used[a]++;
+
+   if (q->coalesce.commit_count == 0)
+      q->coalesce.cb_cursor = 0;
+   const uint32_t base = q->coalesce.cb_cursor;
+   q->coalesce.cb_cursor = base + w->count;
+   q->coalesce.encoding = true;
+
+   const bool use_imp = kh_imp_cache_enabled();
+   void *pool = kh_x_pool_push();
+   uint32_t err = KOSM_ERR_NONE;
+   uint64_t commit_records = 0;
+   struct kh_batch batch = {.allocator = q->allocator[a]};
+   struct kh_stream s;
+   for (uint32_t i = 0; i < w->count && !err; i++) {
+      const uint32_t slot = base + i;
+      if (!q->cmdbuf[slot]) {
+         q->cmdbuf[slot] = mtl_new_command_buffer(c->host->device);
+         q->cmdbuf_imps[slot] = kh_imp_cmdbuf(q->cmdbuf[slot]);
+      }
+      if (!q->cmdbuf[slot]) {
+         err = KOSM_ERR_NO_MEMORY;
+         break;
+      }
+      memset(&s, 0, sizeof(s));
+      s.c = c;
+      s.q = q;
+      s.cmd = q->cmdbuf[slot];
+      s.use_imp = use_imp;
+      const struct kh_cmdbuf_imps *cbi = use_imp ? q->cmdbuf_imps[slot] : NULL;
+      if (__builtin_expect(cbi && cbi->begin, 1))
+         cbi->begin(s.cmd, cbi->sel_begin, q->allocator[a]);
+      else
+         mtl_begin_command_buffer(s.cmd, q->allocator[a]);
+      s.batch = &batch;
+      batch.cmds[batch.count++] = s.cmd;
+      err = encode_stream(&s, w->chunk[i]);
+      if (err)
+         end_encoder(&s);
+      if (__builtin_expect(cbi && cbi->end, 1))
+         cbi->end(s.cmd, cbi->sel_end);
+      else
+         mtl_end_command_buffer(s.cmd);
+      commit_records += s.records;
+      atomic_fetch_add(&c->host->st.stream_records, s.records);
+   }
+   q->coalesce.encoding = false;
+   kh_x_pool_drain(&pool);
+
+   if (err) {
+      if (q->coalesce.commit_count > 0) {
+         if (!atomic_load_explicit(&c->refused, memory_order_acquire))
+            kh_coalesce_flush(q, KH_FLUSH_ERROR);
+         else
+            kh_coalesce_skip_all(q);
+      } else {
+         q->coalesce.cb_cursor = 0;
+      }
+      char what[200] = "";
+      if (s.words) {
+         memcpy(what, "stream record, ", 15);
+         kh_describe(c, s.rec, s.words, what + 15, sizeof(what) - 15);
+      }
+      kh_refuse_text(c, err, w->ring_end, s.words ? kosm_hdr_op(s.rec[0]) : 0,
+                     what, s.why);
+      kh_commit_skipped(q, w);
+      kh_mark_encoded(c, q, w->ring_end);
+      return;
+   }
+   if (atomic_load_explicit(&c->refused, memory_order_acquire)) {
+      if (q->coalesce.commit_count > 0)
+         kh_coalesce_skip_all(q);
+      else
+         q->coalesce.cb_cursor = 0;
+      kh_commit_skipped(q, w);
+      kh_mark_encoded(c, q, w->ring_end);
+      return;
+   }
+
+   for (uint32_t i = 0; i < batch.count; i++)
+      q->coalesce.cmds[q->coalesce.cmd_count++] = batch.cmds[i];
+   struct kh_coalesce_entry *e = &q->coalesce.commits[q->coalesce.commit_count++];
+   e->commit_no = w->commit_no;
+   e->ring_end = w->ring_end;
+   e->flags = w->flags;
+   e->prefix_start = batch.gpu_start;
+   e->prefix_end = batch.gpu_end;
+   q->coalesce.stream_records += commit_records;
+}
+
 void
 kh_encode_commit(struct kh_queue *q, struct kh_work *w)
 {
@@ -4507,24 +5200,35 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    q->allocator_commit[a] = w->commit_no;
    q->allocator_used[a]++;
 
+   const bool use_imp = kh_imp_cache_enabled();
    void *pool = kh_x_pool_push();
    uint32_t err = KOSM_ERR_NONE;
    struct kh_batch batch = {.allocator = q->allocator[a]};
    struct kh_stream s;
    for (uint32_t i = 0; i < w->count && !err; i++) {
-      if (!q->cmdbuf[i])
+      if (!q->cmdbuf[i]) {
          q->cmdbuf[i] = mtl_new_command_buffer(c->host->device);
+         q->cmdbuf_imps[i] = kh_imp_cmdbuf(q->cmdbuf[i]);
+      }
       memset(&s, 0, sizeof(s));
       s.c = c;
       s.q = q;
       s.cmd = q->cmdbuf[i];
-      mtl_begin_command_buffer(s.cmd, q->allocator[a]);
+      s.use_imp = use_imp;
+      const struct kh_cmdbuf_imps *cbi = use_imp ? q->cmdbuf_imps[i] : NULL;
+      if (__builtin_expect(cbi && cbi->begin, 1))
+         cbi->begin(s.cmd, cbi->sel_begin, q->allocator[a]);
+      else
+         mtl_begin_command_buffer(s.cmd, q->allocator[a]);
       s.batch = &batch;
       batch.cmds[batch.count++] = s.cmd;
       err = encode_stream(&s, w->chunk[i]);
       if (err)
          end_encoder(&s);
-      mtl_end_command_buffer(s.cmd);
+      if (__builtin_expect(cbi && cbi->end, 1))
+         cbi->end(s.cmd, cbi->sel_end);
+      else
+         mtl_end_command_buffer(s.cmd);
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
    if (err) {
@@ -4562,6 +5266,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    f->ctx = c;
    f->queue = q->index;
    f->flags = w->flags;
+   f->batch_count = 1u;
    f->commit_no = w->commit_no;
    f->prefix_start = batch.gpu_start;
    f->prefix_end = batch.gpu_end;
@@ -4579,6 +5284,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
 void
 kh_ctx_release_all(struct kh_ctx *c)
 {
+   kh_vk_ctx_destroy(c);
    for (uint32_t p = 0; p < KH_PAGES; p++) {
       if (!c->pages[p])
          continue;
@@ -4610,3 +5316,5 @@ kh_ctx_release_all(struct kh_ctx *c)
    c->bufs = NULL;
    c->buf_count = c->buf_cap = 0;
 }
+
+#include "kosm_host_vk.c"

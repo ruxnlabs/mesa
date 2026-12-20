@@ -13,6 +13,9 @@
 #include "kk_air.h"
 #include "nir_to_air.h"
 #endif
+#if KK_METAL
+#include "kk_mtl_archive.h"
+#endif
 #include "kk_descriptor_set_layout.h"
 #include "kk_device.h"
 #include "kk_format.h"
@@ -1907,6 +1910,12 @@ kk_new_library(struct kk_device *device, const struct msl_compile_data *data)
    if (data->code_size)
       return mtl_new_library_with_data(device->mtl_compiler_handle, data->code,
                                        data->code_size);
+#if KK_METAL
+   if (device->mtl_archive)
+      return kk_mtl_archive_new_library(
+         device->mtl_archive, data->code, pdev->info.msl_version,
+         MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+#endif
    return mtl_new_library(device->mtl_compiler_handle, data->code,
                           pdev->info.msl_version, MTL_MATH_MODE_FAST,
                           MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
@@ -1924,8 +1933,17 @@ kk_compile_compute_pipeline(struct kk_device *device,
 
    mtl_function_descriptor *function =
       mtl_new_library_function_descriptor(library, data->entrypoint_name);
+#if KK_METAL
+   mtl_compute_pipeline_state *pipeline =
+      device->mtl_archive
+         ? kk_mtl_archive_new_compute_pipeline(device->mtl_archive, function,
+                                               local_size_threads)
+         : mtl_new_compute_pipeline_state(device->mtl_compiler_handle, function,
+                                          local_size_threads);
+#else
    mtl_compute_pipeline_state *pipeline = mtl_new_compute_pipeline_state(
       device->mtl_compiler_handle, function, local_size_threads);
+#endif
    mtl_release(function);
    mtl_release(library);
 
@@ -2329,8 +2347,17 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
          mtl_release(object_library);
    } else
 #endif
+#if KK_METAL
+      pipe->gfx.render =
+         device->mtl_archive
+            ? kk_mtl_archive_new_render_pipeline(device->mtl_archive,
+                                                 pipeline_descriptor)
+            : mtl_new_render_pipeline(device->mtl_compiler_handle,
+                                      pipeline_descriptor);
+#else
       pipe->gfx.render = mtl_new_render_pipeline(device->mtl_compiler_handle,
                                                  pipeline_descriptor);
+#endif
    if (pipe->gfx.render == NULL)
       result = VK_ERROR_INVALID_SHADER_NV;
 

@@ -5,6 +5,9 @@
  */
 
 #include "kk_device.h"
+#if KK_METAL
+#include "kk_mtl_archive.h"
+#endif
 #include "kk_physical_device.h"
 #include "kk_shader.h"
 
@@ -16,6 +19,9 @@
 
 #include "nir/nir.h"
 #include "nir/nir_builder.h"
+
+#include <stdlib.h>
+#include <string.h>
 
 /* One kernel's pipeline. Returns NULL where there is none: a kernel that
  * src/air could not take, or a library or pipeline that was not made. */
@@ -38,9 +44,21 @@ build_precompiled_shader(struct kk_device *dev, uint32_t i)
 #else
    const char *msl = (const char *)bin + sizeof(*info);
 
+#if KK_METAL
+   mtl_library *library =
+      dev->mtl_archive
+         ? kk_mtl_archive_new_library(dev->mtl_archive, msl,
+                                      pdev->info.msl_version,
+                                      MTL_MATH_MODE_FAST,
+                                      MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST)
+         : mtl_new_library(dev->mtl_compiler_handle, msl,
+                           pdev->info.msl_version, MTL_MATH_MODE_FAST,
+                           MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+#else
    mtl_library *library = mtl_new_library(
       dev->mtl_compiler_handle, msl, pdev->info.msl_version,
       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+#endif
 #endif
    if (library == NULL)
       return NULL;
@@ -51,8 +69,17 @@ build_precompiled_shader(struct kk_device *dev, uint32_t i)
    uint32_t local_size_threads = info->workgroup_size[0] *
                                  info->workgroup_size[1] *
                                  info->workgroup_size[2];
+#if KK_METAL
+   mtl_compute_pipeline_state *pipeline =
+      dev->mtl_archive
+         ? kk_mtl_archive_new_compute_pipeline(dev->mtl_archive, function,
+                                               local_size_threads)
+         : mtl_new_compute_pipeline_state(dev->mtl_compiler_handle, function,
+                                          local_size_threads);
+#else
    mtl_compute_pipeline_state *pipeline = mtl_new_compute_pipeline_state(
       dev->mtl_compiler_handle, function, local_size_threads);
+#endif
    mtl_release(function);
    mtl_release(library);
    return pipeline;
@@ -83,15 +110,19 @@ kk_device_init_lib(struct kk_device *dev)
    }
 
 #if !KK_AIR
-   /* Metal makes them all when the device is made. */
-   for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i) {
-      cache->shaders[i].pipeline = build_precompiled_shader(dev, i);
-      cache->tried[i] = true;
-      if (!cache->shaders[i].pipeline) {
-         finish_precompiled_shaders(dev);
-         simple_mtx_destroy(&cache->lock);
-         simple_mtx_destroy(&dev->xfb_kernels.lock);
-         return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+   const char *lazy_env = getenv("KK_LAZY_LIB");
+   bool lazy = lazy_env ? (strcmp(lazy_env, "0") != 0) : (bool)KK_METAL;
+   if (!lazy) {
+      /* Metal makes them all when the device is made unless lazy init is used. */
+      for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i) {
+         cache->shaders[i].pipeline = build_precompiled_shader(dev, i);
+         cache->tried[i] = true;
+         if (!cache->shaders[i].pipeline) {
+            finish_precompiled_shaders(dev);
+            simple_mtx_destroy(&cache->lock);
+            simple_mtx_destroy(&dev->xfb_kernels.lock);
+            return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+         }
       }
    }
 #endif

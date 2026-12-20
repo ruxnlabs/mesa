@@ -328,6 +328,7 @@ with_nouveau_vk = _vulkan_drivers.contains('nouveau')
 with_asahi_vk = _vulkan_drivers.contains('asahi')
 with_gfxstream_vk = _vulkan_drivers.contains('gfxstream')
 with_kosmickrisp_vk = _vulkan_drivers.contains('kosmickrisp')
+with_kosm_split = _vulkan_drivers.contains('kosm_split')
 with_any_vk = _vulkan_drivers.length() != 0
 
 with_llvm = with_llvm \
@@ -2769,6 +2770,9 @@ endif
 subdir('include')
 subdir('bin')
 subdir('src')
+if with_kosm_split and not with_kosmickrisp_vk
+  subdir('src/kosmickrisp/split')
+endif
 
 meson.add_devenv(devenv)
 

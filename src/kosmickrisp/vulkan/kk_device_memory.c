@@ -29,6 +29,9 @@
 #include <unistd.h>
 #endif
 
+extern void kk_host_take_next_host_mem_dealloc(void (**dealloc_out)(void *user),
+                                               void **user_out);
+
 /* Supports mtlheap only */
 const VkExternalMemoryProperties kk_mtlheap_mem_props = {
    .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
@@ -81,10 +84,9 @@ kk_GetMemoryMetalHandlePropertiesEXT(
    VK_FROM_HANDLE(kk_device, dev, device);
    struct kk_physical_device *pdev = kk_device_physical(dev);
 
-   /* We only support heaps since that's the backing for all our memory and
-    * simplifies implementation */
    switch (handleType) {
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT:
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT:
       break;
    default:
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
@@ -280,6 +282,10 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const VkImportMemoryHostPointerInfoEXT *host_info = vk_find_struct_const(
       pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
 
+   void (*host_dealloc)(void *user) = NULL;
+   void *host_dealloc_user = NULL;
+   kk_host_take_next_host_mem_dealloc(&host_dealloc, &host_dealloc_user);
+
    uint64_t alignment = 4096;
    os_get_page_size(&alignment);
 
@@ -349,21 +355,45 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       }
 
       if (import_metal) {
-         assert(metal_info->handleType ==
-                VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT);
-
-         /* We only support heaps since that's the backing for all our memory
-          * and simplifies implementation */
-         mem->bo->mtl_handle = mtl_retain(metal_info->handle);
-         mem->bo->map =
-            mtl_new_buffer_with_length(mem->bo->mtl_handle, mem->vk.size, 0u);
-         mem->bo->size_B = mtl_heap_get_size(mem->bo->mtl_handle);
-         kk_device_add_heap_to_residency_set(dev, mem->bo->mtl_handle);
+         if (metal_info->handleType ==
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT) {
+            mem->bo->mtl_handle = mtl_retain(metal_info->handle);
+            mem->bo->map =
+               mtl_new_buffer_with_length(mem->bo->mtl_handle, mem->vk.size, 0u);
+            mem->bo->size_B = mtl_heap_get_size(mem->bo->mtl_handle);
+            kk_device_add_heap_to_residency_set(dev, mem->bo->mtl_handle);
+         } else if (metal_info->handleType ==
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT) {
+            if (!metal_info->handle) {
+               FREE(mem->bo);
+               mem->bo = NULL;
+               result = vk_errorf(&dev->vk.base,
+                                  VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                                  "null MTLBuffer handle");
+               goto fail_alloc;
+            }
+            mem->bo->map = mtl_retain(metal_info->handle);
+            mem->bo->size_B = mtl_buffer_get_length(mem->bo->map);
+            kk_device_add_buffer_to_residency_set(dev, mem->bo->map);
+         } else {
+            FREE(mem->bo);
+            mem->bo = NULL;
+            result = vk_error(&dev->vk.base, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+            goto fail_alloc;
+         }
       } else if (import_host) {
          /* We can't create a heap from a host pointer. The imported memory will
-          * only be usable for buffers */
+          * only be usable for buffers and linear images */
+#if KK_METAL
+         mem->bo->map = mtl_new_buffer_with_bytes_no_copy_dealloc(
+            dev->mtl_handle, host_info->pHostPointer, mem->vk.size,
+            host_dealloc, host_dealloc_user);
+#else
+         (void)host_dealloc;
+         (void)host_dealloc_user;
          mem->bo->map = mtl_new_buffer_with_bytes_no_copy(
             dev->mtl_handle, host_info->pHostPointer, mem->vk.size);
+#endif
          if (!mem->bo->map) {
             /* The PVG bridge makes none: an error, not a read of no
              * buffer. */
@@ -558,23 +588,28 @@ kk_GetMemoryMetalHandleEXT(
    VkDevice device, const VkMemoryGetMetalHandleInfoEXT *pGetMetalHandleInfo,
    void **pHandle)
 {
-   /* We only support heaps since that's the backing for all our memory and
-    * simplifies implementation */
-   assert(pGetMetalHandleInfo->handleType ==
-          VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT);
    VK_FROM_HANDLE(kk_device_memory, mem, pGetMetalHandleInfo->memory);
-
-   /* In some cases, such as host pointer imports, we don't have a MTLHeap */
-   if (!mem->bo || !mem->bo->mtl_handle)
-      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
    /* From the Vulkan spec of vkGetMemoryMetalHandleEXT:
     *
     *    "Unless the app retains the handle object returned by the call,
     *     the lifespan will be the same as the associated VkDeviceMemory"
     */
-   *pHandle = mem->bo->mtl_handle;
-   return VK_SUCCESS;
+   switch (pGetMetalHandleInfo->handleType) {
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT:
+      /* In some cases, such as host pointer imports, we don't have a MTLHeap */
+      if (!mem->bo || !mem->bo->mtl_handle)
+         return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      *pHandle = mem->bo->mtl_handle;
+      return VK_SUCCESS;
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT:
+      if (!mem->bo || !mem->bo->map)
+         return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      *pHandle = mem->bo->map;
+      return VK_SUCCESS;
+   default:
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
 }
 #endif /* VK_USE_PLATFORM_METAL_EXT */
 

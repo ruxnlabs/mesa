@@ -10,6 +10,8 @@
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
+#include "vk_sync_binary.h"
+
 #include "util/os_time.h"
 
 #if KK_PVG && !defined(_WIN32)
@@ -127,6 +129,27 @@ const struct vk_sync_type kk_sync_type = {
    .export_win32_handle = NULL,
    .set_win32_export_params = NULL,
 };
+
+mtl_shared_event *
+kk_sync_retain_mtl_shared_event(struct vk_sync *sync)
+{
+   if (!sync)
+      return NULL;
+
+   struct vk_sync_binary *binary = vk_sync_as_binary(sync);
+   if (binary)
+      sync = &binary->timeline;
+
+   if (sync->type != &kk_sync_type)
+      return NULL;
+
+   struct kk_sync_timeline *timeline =
+      container_of(sync, struct kk_sync_timeline, base);
+   if (!timeline->mtl_handle)
+      return NULL;
+
+   return mtl_retain(timeline->mtl_handle);
+}
 
 #if KK_PVG && !defined(_WIN32)
 static struct kk_sync_file *

@@ -6,6 +6,8 @@
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
  *        kosm_host_fuzz irq-armed                     control-plane IRQ coalescing and Dekker race
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
+ *        kosm_host_fuzz coalesce                      multi-commit coalescing and flush boundaries
+ *        kosm_host_fuzz imp-cache                     cached ObjC IMP dispatch, proxy guard, toggle
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz pipe-async                    async library/function/pipeline pool stress
  *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice|overlap|callbacks]
@@ -55,6 +57,8 @@
 #include <errno.h>
 #include <mach-o/dyld.h>
 #include <fcntl.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -2361,6 +2365,846 @@ test_irq_armed(void)
    return 0;
 }
 
+/* ------------------------------------------------------------------------
+ * Multi-commit coalescing tests (coalesce)
+ * ------------------------------------------------------------------------ */
+
+static void
+rstage(uint32_t i, const void *rec, uint32_t len)
+{
+   struct kh_ctx *c = H->ctx[i];
+   uint8_t *ring = c->block + c->ring_offset;
+   const uint32_t rs = c->ring_size;
+   uint32_t idx = (uint32_t)(hc[i].head & (rs - 1));
+   if (len > rs - idx) {
+      *(uint32_t *)(ring + idx) = 0;
+      hc[i].head += rs - idx;
+      idx = 0;
+   }
+   memcpy(ring + idx, rec, len);
+   hc[i].head += len;
+   hc[i].dirty = true;
+}
+
+static void
+rflush_head(uint32_t i)
+{
+   struct kh_ctx *c = H->ctx[i];
+   atomic_store_explicit((_Atomic uint64_t *)&c->hdr->ring_head, hc[i].head,
+                         memory_order_release);
+   kosm_host_kick(H);
+}
+
+static void
+write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
+                     uint32_t dst_len, uint8_t byte_val)
+{
+   struct {
+      struct kosm_s_begin begin;
+      uint32_t compute;
+      struct kosm_s_fill_buffer fill;
+      uint32_t end_encoder, end;
+   } stream = {
+      .begin.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin), 0),
+      .compute = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0),
+      .fill = {
+         .hdr = KOSM_HDR(KOSM_OP_S_FILL_BUFFER, KOSM_WORDS(struct kosm_s_fill_buffer), byte_val),
+         .dst = {1, dst_off}, .length = dst_len,
+      },
+      .end_encoder = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .end = KOSM_HDR(KOSM_OP_S_END, 1, 0),
+   };
+   region_write(ctx_idx, 1, stream_off, &stream, sizeof(stream));
+}
+
+static int
+test_coalesce(void)
+{
+   start_helper(true);
+   const uint32_t max_c = kh_commit_coalesce_max();
+   const uint32_t ahead = kh_ahead();
+   const uint32_t C = 60, E = 61, CL = 62;
+   struct kh_ctx *cc = ctx_open_at(C, 64ull << 20, 601, 256u << 10);
+   struct kh_region *r1 = kh_region_get(cc, 1);
+   if (!r1 || !r1->ptr)
+      fail("coalesce: missing region 1");
+   memset(r1->ptr + 65536, 0, 65536);
+
+   /* 1. Back-to-back 16-commit burst with KOSM_COMMIT_FEEDBACK on every commit. */
+   const uint64_t c0 = atomic_load(&H->st.coalesce_commits);
+   const uint64_t s0 = atomic_load(&H->st.coalesce_submits);
+   const uint64_t dis0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_DISABLED]);
+   const uint64_t ah0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_AHEAD]);
+   uint64_t commit_no = 0;
+   for (uint32_t i = 0; i < 16; i++) {
+      uint32_t soff = i * 64u;
+      uint32_t doff = 65536u + i * 256u;
+      write_fill_stream_at(C, soff, doff, 256u, (uint8_t)(0x10u + i));
+      commit_no++;
+      uint32_t rec[6] = {
+         KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0,
+         (uint32_t)commit_no, (uint32_t)(commit_no >> 32), 1, soff,
+      };
+      rstage(C, rec, sizeof(rec));
+   }
+   rflush_head(C);
+   WAIT("coalesce burst 16 completed", ld(&cc->hdr->completed[0]) >= 16);
+   WAIT("coalesce burst 16 feedback", ld(&cc->hdr->compl_head) >= 16);
+   ctx_consumed(C);
+   if (ctx_dead(cc))
+      fail("coalesce: burst 16 context died");
+
+   struct kosm_completion *compls = (void *)(cc->block + cc->compl_offset);
+   for (uint32_t i = 0; i < 16; i++) {
+      struct kosm_completion *cp = &compls[i & (cc->compl_count - 1)];
+      if (cp->commit_no != i + 1 || cp->queue != 0 || cp->error != 0)
+         fail("coalesce: completion record out of order or error");
+      for (uint32_t b = 0; b < 256; b++) {
+         if (r1->ptr[65536u + i * 256u + b] != (uint8_t)(0x10u + i))
+            fail("coalesce: burst 16 output byte mismatch");
+      }
+   }
+   const uint64_t burst_commits = atomic_load(&H->st.coalesce_commits) - c0;
+   const uint64_t burst_submits = atomic_load(&H->st.coalesce_submits) - s0;
+   const uint64_t max_batch = atomic_load(&H->st.coalesce_max_batch);
+   if (burst_commits < 16)
+      fail("coalesce: burst_commits < 16");
+   if (max_c == 1) {
+      if (burst_submits != burst_commits || max_batch != 1 ||
+          atomic_load(&H->st.coalesce_flush[KH_FLUSH_DISABLED]) - dis0 < 16)
+         fail("coalesce: COALESCE=0 did not force 1 commit per submit");
+   } else if (ahead > 1) {
+      if (burst_submits >= burst_commits || max_batch < 2 || max_batch > max_c)
+         fail("coalesce: expected batching on 16-commit burst");
+   } else {
+      if (atomic_load(&H->st.coalesce_flush[KH_FLUSH_AHEAD]) - ah0 == 0 && burst_submits == 0)
+         fail("coalesce: ahead=1 burst did not submit");
+   }
+
+   /* 2. >32 CB command-buffer cap split: 3 commits x 16 CBs = 48 CBs total. */
+   const uint64_t mcb0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_MAX_CMDS]);
+   for (uint32_t cb = 0; cb < 48; cb++)
+      write_fill_stream_at(C, 4096u + cb * 64u, 73728u + cb * 64u, 64u, (uint8_t)(0x80u + cb));
+   for (uint32_t ci = 0; ci < 3; ci++) {
+      uint32_t rec[4 + 32] = {0};
+      commit_no++;
+      rec[0] = KOSM_HDR(KOSM_OP_COMMIT, 4 + 32,
+                        (KOSM_COMMIT_FEEDBACK << 8) | (15u << 4) | 0u);
+      rec[2] = (uint32_t)commit_no;
+      rec[3] = (uint32_t)(commit_no >> 32);
+      for (uint32_t k = 0; k < 16; k++) {
+         rec[4 + 2 * k] = 1;
+         rec[4 + 2 * k + 1] = 4096u + (ci * 16u + k) * 64u;
+      }
+      rstage(C, rec, sizeof(rec));
+   }
+   rflush_head(C);
+   WAIT("coalesce 48-CB split completed", ld(&cc->hdr->completed[0]) >= commit_no);
+   ctx_consumed(C);
+   if (ctx_dead(cc))
+      fail("coalesce: 48-CB split context died");
+   for (uint32_t cb = 0; cb < 48; cb++) {
+      for (uint32_t b = 0; b < 64; b++) {
+         if (r1->ptr[73728u + cb * 64u + b] != (uint8_t)(0x80u + cb))
+            fail("coalesce: 48-CB output byte mismatch");
+      }
+   }
+   if (atomic_load(&H->st.coalesce_max_cmds) > KH_COALESCE_MAX_CMDS)
+      fail("coalesce: max_cmds exceeded KH_COALESCE_MAX_CMDS");
+   if (max_c >= 3 && ahead >= 3 &&
+       atomic_load(&H->st.coalesce_flush[KH_FLUSH_MAX_CMDS]) == mcb0)
+      fail("coalesce: expected KH_FLUSH_MAX_CMDS split on 3x16 CB burst");
+
+   /* 3. Interleaved QUEUE_SIGNAL / QUEUE_WAIT: must flush before event ops. */
+   struct kosm_create_sync cs = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(cs), KOSM_SYNC_SHARED_EVENT),
+      .id = 1, .slot = 0, .pad = 0, .initial = kosm_u64_make(0),
+   };
+   rput(C, &cs, sizeof(cs));
+   ctx_read(C);
+   const uint64_t evf0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_EVENT_OP]);
+   write_fill_stream_at(C, 0, 81920u, 256u, 0x33);
+   write_fill_stream_at(C, 64, 82176u, 256u, 0x44);
+   write_fill_stream_at(C, 128, 82432u, 256u, 0x55);
+   uint64_t c_sig1 = ++commit_no;
+   uint32_t rec_s1[6] = {
+      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0,
+      (uint32_t)c_sig1, (uint32_t)(c_sig1 >> 32), 1, 0,
+   };
+   uint64_t c_sig2 = ++commit_no;
+   uint32_t rec_s2[6] = {
+      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0,
+      (uint32_t)c_sig2, (uint32_t)(c_sig2 >> 32), 1, 64,
+   };
+   struct kosm_queue_event qsig = {
+      .hdr = KOSM_HDR(KOSM_OP_QUEUE_SIGNAL, KOSM_WORDS(qsig), 0),
+      .event = 1, .value = kosm_u64_make(1),
+   };
+   struct kosm_queue_event qwait = {
+      .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT, KOSM_WORDS(qwait), 0),
+      .event = 1, .value = kosm_u64_make(2),
+   };
+   uint64_t c_after = ++commit_no;
+   uint32_t rec_s3[6] = {
+      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0,
+      (uint32_t)c_after, (uint32_t)(c_after >> 32), 1, 128,
+   };
+   memset(r1->ptr + 81920u, 0, 768u);
+   rstage(C, rec_s1, sizeof(rec_s1));
+   rstage(C, rec_s2, sizeof(rec_s2));
+   rstage(C, &qsig, sizeof(qsig));
+   rstage(C, &qwait, sizeof(qwait));
+   rstage(C, rec_s3, sizeof(rec_s3));
+   rflush_head(C);
+
+   uint64_t *ev_slots = (void *)(cc->block + cc->events_offset);
+   WAIT("coalesce QUEUE_SIGNAL reached 1", ld(&ev_slots[0]) >= 1);
+   if (r1->ptr[81920u] != 0x33 || r1->ptr[82176u] != 0x44)
+      fail("coalesce: pre-signal commits did not execute before QUEUE_SIGNAL");
+   if (r1->ptr[82432u] != 0x00 || ld(&cc->hdr->completed[0]) >= c_after)
+      fail("coalesce: commit after QUEUE_WAIT ran ahead of event");
+   if (max_c > 1 && ahead > 2 &&
+       atomic_load(&H->st.coalesce_flush[KH_FLUSH_EVENT_OP]) == evf0)
+      fail("coalesce: expected KH_FLUSH_EVENT_OP before QUEUE_SIGNAL");
+   struct kosm_event_set es = {
+      .hdr = KOSM_HDR(KOSM_OP_EVENT_SET, KOSM_WORDS(es), 0),
+      .event = 1, .value = kosm_u64_make(2),
+   };
+   rput(C, &es, sizeof(es));
+   WAIT("coalesce post-wait commit completed", ld(&cc->hdr->completed[0]) >= c_after);
+   ctx_consumed(C);
+   if (r1->ptr[81920u] != 0x33 || r1->ptr[82176u] != 0x44 || r1->ptr[82432u] != 0x55)
+      fail("coalesce: interleaved signal/wait data mismatch");
+
+   /* 4. SHOW_WAIT early flush: register show_wait_max on commit N while N+1..N+3 queued. */
+   const uint64_t swf0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_SHOW_WAIT]);
+   const uint64_t wait_target = commit_no + 2;
+   atomic_store_explicit(&cc->q[0].show_wait_max, wait_target, memory_order_release);
+   for (uint32_t i = 0; i < 4; i++) {
+      commit_no++;
+      uint32_t rec[6] = {
+         KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0,
+         (uint32_t)commit_no, (uint32_t)(commit_no >> 32), 1, 0,
+      };
+      rstage(C, rec, sizeof(rec));
+   }
+   rflush_head(C);
+   WAIT("coalesce SHOW_WAIT burst completed", ld(&cc->hdr->completed[0]) >= commit_no);
+   ctx_consumed(C);
+   if (max_c >= 4 && ahead >= 4 &&
+       atomic_load(&H->st.coalesce_flush[KH_FLUSH_SHOW_WAIT]) == swf0)
+      fail("coalesce: expected KH_FLUSH_SHOW_WAIT early flush");
+   ctx_close_at(C, 601);
+
+   /* 5. Mid-batch stream error: commit 1 valid (0x5a), commit 2 invalid stream op. */
+   struct kh_ctx *ce = ctx_open_at(E, 128ull << 20, 611, 64u << 10);
+   struct kh_region *er1 = kh_region_get(ce, 1);
+   memset(er1->ptr + 4096, 0, 4096);
+   write_fill_stream_at(E, 0, 4096, 4096, 0x5a);
+   uint32_t bad_stream[3] = {
+      KOSM_HDR(KOSM_OP_S_BEGIN, 2, 0), 0, KOSM_HDR(0xfe, 1, 0),
+   };
+   region_write(E, 1, 256, bad_stream, sizeof(bad_stream));
+   uint32_t e_c1[6] = {
+      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0, 1, 0, 1, 0,
+   };
+   uint32_t e_c2[6] = {
+      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0, 2, 0, 1, 256,
+   };
+   rstage(E, e_c1, sizeof(e_c1));
+   rstage(E, e_c2, sizeof(e_c2));
+   rflush_head(E);
+   WAIT("mid-batch error refused", ld32(&ce->hdr->state) == KOSM_STATE_REFUSED);
+   WAIT("mid-batch error both completed", ld(&ce->hdr->completed[0]) >= 2);
+   WAIT("mid-batch error feedback written", ld(&ce->hdr->compl_head) >= 2);
+   struct kosm_completion *ec = (void *)(ce->block + ce->compl_offset);
+   if (ec[0].commit_no != 1 || ec[0].error != 0)
+      fail("coalesce: mid-batch error corrupted prior valid commit 1");
+   if (ec[1].commit_no != 2 || ec[1].error == 0)
+      fail("coalesce: mid-batch error did not mark bad commit 2 with error");
+   for (uint32_t b = 0; b < 4096; b++) {
+      if (er1->ptr[4096 + b] != 0x5a)
+         fail("coalesce: prior valid commit 1 did not execute on GPU before error");
+   }
+   ctx_close_at(E, 611);
+
+   /* 6. K_CTX_CLOSE mid-batch with queued burst behind a blocked event. */
+   struct kh_ctx *ccl = ctx_open_at(CL, 192ull << 20, 621, 64u << 10);
+   write_fill_stream_at(CL, 0, 4096, 256, 0x77);
+   cs.id = 1;
+   cs.slot = 0;
+   rput(CL, &cs, sizeof(cs));
+   struct kosm_queue_event hold = {
+      .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT, KOSM_WORDS(hold), 0),
+      .event = 1, .value = kosm_u64_make(1),
+   };
+   rput(CL, &hold, sizeof(hold));
+   for (uint32_t i = 1; i <= 8; i++) {
+      uint32_t rec[6] = {
+         KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0, i, 0, 1, 0,
+      };
+      rstage(CL, rec, sizeof(rec));
+   }
+   rflush_head(CL);
+   WAIT("close-mid-batch handed 8", ccl->q[0].handed >= 8);
+   struct kh_obj *cev = kh_obj_get(ccl, 1, KH_SHARED_EVENT);
+   if (cev && cev->mtl)
+      kh_x_signal_event_cpu(cev->mtl, 1);
+   ctx_close_at(CL, 621);
+
+   if (!sentinel_ok())
+      fail("coalesce: sentinel lost");
+
+   const uint64_t tot_c = atomic_load(&H->st.coalesce_commits);
+   const uint64_t tot_s = atomic_load(&H->st.coalesce_submits);
+   const uint64_t tot_mb = atomic_load(&H->st.coalesce_max_batch);
+   const uint64_t tot_mc = atomic_load(&H->st.coalesce_max_cmds);
+   kosm_host_stop(H);
+   printf("PASS coalesce (max_c=%u ahead=%u): commits=%llu submits=%llu avg=%.2f "
+          "max_batch=%llu max_cmds=%llu\n",
+          max_c, ahead, (unsigned long long)tot_c, (unsigned long long)tot_s,
+          tot_s ? (double)tot_c / (double)tot_s : 0.0,
+          (unsigned long long)tot_mb, (unsigned long long)tot_mc);
+   return 0;
+}
+
+/* ------------------------------------------------------------------------
+ * Cached ObjC IMP dispatch tests (imp-cache)
+ * ------------------------------------------------------------------------ */
+
+static uint64_t proxy_addr_seen;
+static uint64_t proxy_idx_seen;
+static uint64_t proxy_tex_seen;
+static uint64_t proxy_tex_idx_seen;
+static id proxy_forward_target;
+
+static void
+proxy_set_address(id self, SEL _cmd, uint64_t addr, uint64_t idx)
+{
+   (void)self;
+   (void)_cmd;
+   proxy_addr_seen = addr;
+   proxy_idx_seen = idx;
+}
+
+static void
+target_set_texture(id self, SEL _cmd, struct kh_mtl_resource_id tex, uint64_t idx)
+{
+   (void)self;
+   (void)_cmd;
+   proxy_tex_seen = tex._impl;
+   proxy_tex_idx_seen = idx;
+}
+
+static id
+proxy_forwarding_target(id self, SEL _cmd, SEL aSelector)
+{
+   (void)self;
+   (void)_cmd;
+   if (aSelector == sel_registerName("setTexture:atIndex:"))
+      return proxy_forward_target;
+   return nil;
+}
+
+static uint32_t
+emit_imp_test_stream(uint8_t *dst, uint32_t tex_rt, uint32_t tex_samp,
+                     uint32_t arg_tbl, uint32_t rpipe, uint32_t cpipe,
+                     uint32_t dss, uint32_t fence_id,
+                     uint64_t r1_gpu, uint32_t out_pix_off,
+                     uint32_t out_comp_off, uint32_t out_copy_off,
+                     uint32_t out_fill_off, uint32_t vis_off,
+                     uint32_t idx_off, uint32_t draw_ind_off,
+                     uint32_t draw_idx_ind_off, uint32_t disp_ind_off,
+                     uint32_t ubo_off)
+{
+   uint32_t *w = (uint32_t *)dst;
+   uint32_t n = 0;
+#define EMIT(rec)                                                            \
+   do {                                                                      \
+      memcpy(w + n, &(rec), sizeof(rec));                                    \
+      n += (uint32_t)(sizeof(rec) / 4);                                      \
+   } while (0)
+#define EMIT_U32(val)                                                        \
+   do {                                                                      \
+      w[n++] = (val);                                                        \
+   } while (0)
+
+   struct kosm_s_begin beg = {
+      .hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(beg), 0),
+   };
+   EMIT(beg);
+
+   /* 1. Compute pass: fill, copy, arg table addr/delta/texture, dispatches, barriers, fence */
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0));
+   struct kosm_s_fill_buffer fb = {
+      .hdr = KOSM_HDR(KOSM_OP_S_FILL_BUFFER, KOSM_WORDS(fb), 0xab),
+      .dst = {1, out_fill_off}, .length = 256,
+   };
+   EMIT(fb);
+   struct kosm_s_barrier b_enc = {
+      .hdr = KOSM_HDR(KOSM_OP_S_BARRIER, KOSM_WORDS(b_enc), KOSM_BARRIER_ENCODER_STAGES),
+      .after = MTL_STAGE_BLIT, .before = MTL_STAGE_BLIT,
+   };
+   EMIT(b_enc);
+   struct kosm_s_copy_buffer cp = {
+      .hdr = KOSM_HDR(KOSM_OP_S_COPY_BUFFER, KOSM_WORDS(cp), 0),
+      .src = {1, out_fill_off}, .dst = {1, out_copy_off}, .size = 256,
+   };
+   EMIT(cp);
+   struct kosm_s_addr sa = {
+      .hdr = KOSM_HDR(KOSM_OP_S_ADDR, KOSM_WORDS(sa), 0),
+      .table = arg_tbl, .address = kosm_u64_make(r1_gpu + out_comp_off),
+   };
+   EMIT(sa);
+   struct kosm_s_addr sa1 = {
+      .hdr = KOSM_HDR(KOSM_OP_S_ADDR, KOSM_WORDS(sa1), 1),
+      .table = arg_tbl, .address = kosm_u64_make(r1_gpu + ubo_off),
+   };
+   EMIT(sa1);
+   /* delta +16 bytes on binding 1, then restore binding 1 */
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_ADDR_DELTA, 1, (1u << 14) | 1u));
+   EMIT(sa1);
+   struct kosm_s_texture stx = {
+      .hdr = KOSM_HDR(KOSM_OP_S_TEXTURE, KOSM_WORDS(stx), 0),
+      .table = arg_tbl, .texture = tex_samp,
+   };
+   EMIT(stx);
+   struct kosm_s_table ctbl = {
+      .hdr = KOSM_HDR(KOSM_OP_S_COMPUTE_TABLE, KOSM_WORDS(ctbl), 0),
+      .table = arg_tbl,
+   };
+   EMIT(ctbl);
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 1, cpipe));
+   struct kosm_s_dispatch d_thr = {
+      .hdr = KOSM_HDR(KOSM_OP_S_DISPATCH, KOSM_WORDS(d_thr), 0),
+      .grid = {16, 1, 1}, .local = {16, 1, 1},
+   };
+   EMIT(d_thr);
+   struct kosm_s_barrier b_disp = {
+      .hdr = KOSM_HDR(KOSM_OP_S_BARRIER, KOSM_WORDS(b_disp), KOSM_BARRIER_ENCODER_STAGES),
+      .after = MTL_STAGE_DISPATCH, .before = MTL_STAGE_DISPATCH,
+   };
+   EMIT(b_disp);
+   struct kosm_s_dispatch d_grp = {
+      .hdr = KOSM_HDR(KOSM_OP_S_DISPATCH_GROUPS, KOSM_WORDS(d_grp), 0),
+      .grid = {1, 1, 1}, .local = {16, 1, 1},
+   };
+   EMIT(d_grp);
+   EMIT(b_disp);
+   struct kosm_s_dispatch_indirect d_ind = {
+      .hdr = KOSM_HDR(KOSM_OP_S_DISPATCH_INDIRECT, KOSM_WORDS(d_ind), 0),
+      .indirect = kosm_u64_make(r1_gpu + disp_ind_off),
+      .local = {16, 1, 1},
+   };
+   EMIT(d_ind);
+   struct kosm_s_fence fu = {
+      .hdr = KOSM_HDR(KOSM_OP_S_FENCE_UPDATE, KOSM_WORDS(fu), 0),
+      .fence = fence_id, .stages = MTL_STAGE_DISPATCH | MTL_STAGE_BLIT,
+   };
+   EMIT(fu);
+   struct kosm_s_barrier b_st = {
+      .hdr = KOSM_HDR(KOSM_OP_S_BARRIER, KOSM_WORDS(b_st), KOSM_BARRIER_STAGES),
+      .after = MTL_STAGE_DISPATCH | MTL_STAGE_BLIT,
+      .before = MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT,
+   };
+   EMIT(b_st);
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0));
+
+   /* 2. Render pass: all cached render state setters + direct/indexed/indirect draws */
+   struct {
+      struct kosm_s_render_begin rb;
+      struct kosm_attachment att;
+      float clear[4];
+   } rbeg = {
+      .rb = {
+         .hdr = KOSM_HDR(KOSM_OP_S_RENDER_BEGIN,
+                         KOSM_WORDS(struct kosm_s_render_begin) +
+                            KOSM_WORDS(struct kosm_attachment) + 4,
+                         1u | (1u << 10) /* color 0 + visibility */),
+         .width = 16, .height = 16, .layers = 1, .samples = 1,
+         .visibility = {1, vis_off},
+      },
+      .att = {
+         .texture = tex_rt,
+         .actions = (2u << KOSM_ATT_LOAD_SHIFT) | (1u << KOSM_ATT_STORE_SHIFT) |
+                    KOSM_ATT_CLEAR,
+      },
+      .clear = {0.0f, 0.0f, 0.0f, 1.0f},
+   };
+   EMIT(rbeg);
+   struct kosm_s_fence fw = {
+      .hdr = KOSM_HDR(KOSM_OP_S_FENCE_WAIT, KOSM_WORDS(fw), 0),
+      .fence = fence_id, .stages = MTL_STAGE_VERTEX,
+   };
+   EMIT(fw);
+   struct kosm_s_barrier b_q = {
+      .hdr = KOSM_HDR(KOSM_OP_S_BARRIER, KOSM_WORDS(b_q), KOSM_BARRIER_QUEUE_STAGES),
+      .after = MTL_STAGE_DISPATCH, .before = MTL_STAGE_VERTEX,
+   };
+   EMIT(b_q);
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_RENDER_PIPELINE, 1, rpipe));
+   struct kosm_s_table rtbl = {
+      .hdr = KOSM_HDR(KOSM_OP_S_RENDER_TABLE, KOSM_WORDS(rtbl),
+                      MTL_RENDER_STAGE_VERTEX | MTL_RENDER_STAGE_FRAGMENT),
+      .table = arg_tbl,
+   };
+   EMIT(rtbl);
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_DEPTH_STENCIL, 1, dss));
+   /* First set raster, then delta-change cull+winding+clip */
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_RASTER, 1, 1u | (1u << 2) | (1u << 3)));
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_RASTER, 1, 0u));
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_STENCIL_REF, 1, 0x0505u));
+   struct kosm_s_depth_bias db = {
+      .hdr = KOSM_HDR(KOSM_OP_S_DEPTH_BIAS, KOSM_WORDS(db), 0),
+      .bias = 0.0f, .slope_scale = 0.0f, .clamp = 0.0f,
+   };
+   EMIT(db);
+   struct kosm_s_blend_color bc = {
+      .hdr = KOSM_HDR(KOSM_OP_S_BLEND_COLOR, KOSM_WORDS(bc), 0),
+      .r = 0.25f, .g = 0.5f, .b = 0.75f, .a = 1.0f,
+   };
+   EMIT(bc);
+   struct kosm_s_depth_bounds dbo = {
+      .hdr = KOSM_HDR(KOSM_OP_S_DEPTH_BOUNDS, KOSM_WORDS(dbo), 0),
+      .min = 0.0f, .max = 1.0f,
+   };
+   EMIT(dbo);
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_FILL_MODE, 1, 0));
+   struct {
+      uint32_t hdr;
+      struct kosm_viewport vp;
+   } svp = {
+      .hdr = KOSM_HDR(KOSM_OP_S_VIEWPORTS, 1 + KOSM_WORDS(struct kosm_viewport), 1),
+      .vp = {0.0, 0.0, 16.0, 16.0, 0.0, 1.0},
+   };
+   EMIT(svp);
+   struct {
+      uint32_t hdr;
+      struct kosm_scissor sc;
+   } ssc = {
+      .hdr = KOSM_HDR(KOSM_OP_S_SCISSORS, 1 + KOSM_WORDS(struct kosm_scissor), 1),
+      .sc = {0, 0, 16, 16},
+   };
+   EMIT(ssc);
+   struct kosm_s_visibility_mode vm_on = {
+      .hdr = KOSM_HDR(KOSM_OP_S_VISIBILITY_MODE, KOSM_WORDS(vm_on),
+                      MTL_VISIBILITY_RESULT_MODE_COUNTING),
+      .result = {1, vis_off},
+   };
+   EMIT(vm_on);
+   struct kosm_s_draw dr = {
+      .hdr = KOSM_HDR(KOSM_OP_S_DRAW, KOSM_WORDS(dr), MTL_PRIMITIVE_TYPE_TRIANGLE),
+      .vertex_start = 0, .vertex_count = 3, .instance_count = 1, .base_instance = 0,
+   };
+   EMIT(dr);
+   struct kosm_s_draw_short drs = {
+      .hdr = KOSM_HDR(KOSM_OP_S_DRAW_SHORT, KOSM_WORDS(drs), MTL_PRIMITIVE_TYPE_TRIANGLE),
+      .vertex_start = 0, .vertex_count = 3,
+   };
+   EMIT(drs);
+   struct kosm_s_index_base ib = {
+      .hdr = KOSM_HDR(KOSM_OP_S_INDEX_BASE, KOSM_WORDS(ib), 0),
+      .address = kosm_u64_make(r1_gpu + idx_off), .length = kosm_u64_make(16),
+   };
+   EMIT(ib);
+   struct kosm_s_draw_indexed dri = {
+      .hdr = KOSM_HDR(KOSM_OP_S_DRAW_INDEXED, KOSM_WORDS(dri),
+                      MTL_PRIMITIVE_TYPE_TRIANGLE | (MTL_INDEX_TYPE_UINT16 << 3)),
+      .index_count = 3, .instance_count = 1, .base_vertex = 0, .base_instance = 0,
+      .index_address = kosm_u64_make(r1_gpu + idx_off), .index_length = kosm_u64_make(16),
+   };
+   EMIT(dri);
+   struct kosm_s_draw_indexed_short dris = {
+      .hdr = KOSM_HDR(KOSM_OP_S_DRAW_INDEXED_SHORT, KOSM_WORDS(dris),
+                      MTL_PRIMITIVE_TYPE_TRIANGLE | (MTL_INDEX_TYPE_UINT16 << 3)),
+      .index_count = 3, .first_byte = 0, .base_vertex = 0,
+   };
+   EMIT(dris);
+   struct kosm_s_indirect d_in = {
+      .hdr = KOSM_HDR(KOSM_OP_S_DRAW_INDIRECT, KOSM_WORDS(d_in), MTL_PRIMITIVE_TYPE_TRIANGLE),
+      .indirect = kosm_u64_make(r1_gpu + draw_ind_off),
+   };
+   EMIT(d_in);
+   struct kosm_s_draw_indexed_indirect di_in = {
+      .hdr = KOSM_HDR(KOSM_OP_S_DRAW_INDEXED_INDIRECT, KOSM_WORDS(di_in),
+                      MTL_PRIMITIVE_TYPE_TRIANGLE | (MTL_INDEX_TYPE_UINT16 << 3)),
+      .index_address = kosm_u64_make(r1_gpu + idx_off), .index_length = kosm_u64_make(16),
+      .indirect = kosm_u64_make(r1_gpu + draw_idx_ind_off),
+   };
+   EMIT(di_in);
+   struct kosm_s_visibility_mode vm_off = {
+      .hdr = KOSM_HDR(KOSM_OP_S_VISIBILITY_MODE, KOSM_WORDS(vm_off),
+                      MTL_VISIBILITY_RESULT_MODE_DISABLED),
+      .result = {0, 0},
+   };
+   EMIT(vm_off);
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0));
+
+   /* 3. Copy rendered 16x16 BGRA8 texture into region 1 for pixel comparison */
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0));
+   struct kosm_s_copy_buffer_texture ctb = {
+      .hdr = KOSM_HDR(KOSM_OP_S_COPY_TEXTURE_BUFFER, KOSM_WORDS(ctb), 0),
+      .buffer = {1, out_pix_off}, .texture = tex_rt,
+      .stride = 16 * 4, .image_2d_bytes = 0, .level = 0, .slice = 0,
+      .origin = {0, 0, 0}, .size = {16, 16, 1},
+   };
+   EMIT(ctb);
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0));
+   EMIT_U32(KOSM_HDR(KOSM_OP_S_END, 1, 0));
+#undef EMIT
+#undef EMIT_U32
+   return n * 4u;
+}
+
+static int
+test_imp_cache(void)
+{
+   char sw_path[128];
+   snprintf(sw_path, sizeof(sw_path), "/tmp/kfz-imp-sw-%d", (int)getpid());
+   write_switch_file(sw_path, "0");
+   unsetenv("GUESTHOUSE_KOSM_NO_SWITCH_FILES");
+   setenv("GUESTHOUSE_KOSM_IMP_CACHE", "0", 1);
+   setenv("GUESTHOUSE_KOSM_IMP_CACHE_FILE", sw_path, 1);
+   /* Initialize switch before start_helper() sets GUESTHOUSE_KOSM_NO_SWITCH_FILES=1. */
+   if (kh_imp_cache_enabled())
+      fail("imp-cache: expected initially disabled via switch file");
+
+   start_helper(true);
+
+   /* Nil-receiver guard */
+   if (kh_imp_arg_table(NULL) || kh_imp_render_enc(NULL) ||
+       kh_imp_compute_enc(NULL) || kh_imp_cmdbuf(NULL))
+      fail("imp-cache: NULL receiver did not return NULL");
+
+   const uint32_t I = 65;
+   struct kh_ctx *ci = ctx_open_at(I, 64ull << 20, 651, 256u << 10);
+   struct kh_region *r1 = kh_region_get(ci, 1);
+   if (!r1 || !r1->ptr || !r1->gpu)
+      fail("imp-cache: missing region 1");
+   memset(r1->ptr, 0, 256u << 10);
+
+   /* Objects: 10=RT texture, 11=sampled texture, 12=arg table, 13=DSS, 14=fence,
+    * 1/2=VS, 3/4=FS, 5=render pipeline, 6/7=CS, 8=compute pipeline. */
+   struct kosm_create_texture rt = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_TEXTURE, KOSM_WORDS(rt), 0),
+      .id = 10, .serial = 1, .type = MTL_TEXTURE_TYPE_2D, .pixel_format = KH_SHOW_BGRA8,
+      .width = 16, .height = 16, .depth = 1, .layers = 1, .levels = 1, .samples = 1,
+      .usage = 0x05 /* ShaderRead | RenderTarget */, .memory = {KOSM_REGION_PRIVATE, 0},
+   };
+   rput(I, &rt, sizeof(rt));
+   struct kosm_create_texture st = rt;
+   st.id = 11;
+   st.serial = 2;
+   st.usage = 0x01; /* ShaderRead */
+   rput(I, &st, sizeof(st));
+
+   struct kosm_create_argument_table at = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_ARGUMENT_TABLE, KOSM_WORDS(at), 4 /* max_textures */),
+      .id = 12, .max_buffers = 4,
+   };
+   rput(I, &at, sizeof(at));
+
+   struct kosm_create_depth_stencil ds = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_DEPTH_STENCIL, KOSM_WORDS(ds), 0),
+      .id = 13, .depth_compare = 7 /* Always */, .depth_write = 0,
+   };
+   rput(I, &ds, sizeof(ds));
+
+   struct kosm_create_sync fn = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(fn), KOSM_SYNC_FENCE),
+      .id = 14,
+   };
+   rput(I, &fn, sizeof(fn));
+
+   const char *vs_src =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "vertex float4 vs_main(uint vid [[vertex_id]]) {\n"
+      "   const float2 p[3] = {float2(-1,-1), float2(3,-1), float2(-1,3)};\n"
+      "   return float4(p[vid % 3], 0.0, 1.0);\n"
+      "}\n";
+   const char *fs_src =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "fragment float4 fs_main(constant uint *u [[buffer(1)]]) {\n"
+      "   uint v = u[0];\n"
+      "   return float4(float((v >> 0) & 255) / 255.0, float((v >> 8) & 255) / 255.0,\n"
+      "                 float((v >> 16) & 255) / 255.0, 1.0);\n"
+      "}\n";
+   const char *cs_src =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "kernel void cs_main(device uint *out [[buffer(0)]], constant uint *u [[buffer(1)]],\n"
+      "                    uint tid [[thread_position_in_grid]]) {\n"
+      "   if (tid < 16) out[tid] += u[0] + tid;\n"
+      "}\n";
+   pipe_submit_msl(I, 4096, 1, 2, "vs_main", vs_src);
+   pipe_submit_msl(I, 8192, 3, 4, "fs_main", fs_src);
+   pipe_submit_render(I, 5, 2, 4);
+   pipe_submit_msl(I, 12288, 6, 7, "cs_main", cs_src);
+   pipe_submit_compute(I, 8, 7);
+   ctx_consumed(I);
+   if (ctx_dead(ci))
+      fail("imp-cache: object creation refused");
+
+   /* Shared input data in region 1 */
+   const uint32_t ubo_off = 16384;
+   const uint32_t idx_off = 16512;
+   const uint32_t draw_ind_off = 16640;
+   const uint32_t draw_idx_ind_off = 16768;
+   const uint32_t disp_ind_off = 16896;
+   uint32_t ubo_val = 0x004080c0u;
+   memcpy(r1->ptr + ubo_off, &ubo_val, 4);
+   uint16_t indices[4] = {0, 1, 2, 0};
+   memcpy(r1->ptr + idx_off, indices, sizeof(indices));
+   uint32_t draw_ind[4] = {3, 1, 0, 0};
+   memcpy(r1->ptr + draw_ind_off, draw_ind, sizeof(draw_ind));
+   uint32_t draw_idx_ind[5] = {3, 1, 0, 0, 0};
+   memcpy(r1->ptr + draw_idx_ind_off, draw_idx_ind, sizeof(draw_idx_ind));
+   uint32_t disp_ind[3] = {1, 1, 1};
+   memcpy(r1->ptr + disp_ind_off, disp_ind, sizeof(disp_ind));
+
+   /* Pass A: IMP_CACHE=0 (legacy objc_msgSend) -> outputs at 64 KiB.. */
+   const uint32_t s0_off = 32768;
+   emit_imp_test_stream(r1->ptr + s0_off, 10, 11, 12, 5, 8, 13, 14, r1->gpu,
+                        65536, 73728, 74240, 74752, 75264,
+                        idx_off, draw_ind_off, draw_idx_ind_off, disp_ind_off, ubo_off);
+   uint32_t cm1[6] = {
+      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0, 1, 0, 1, s0_off,
+   };
+   rput(I, cm1, sizeof(cm1));
+   WAIT("imp-cache pass A (disabled)", ld(&ci->hdr->completed[0]) >= 1);
+   ctx_consumed(I);
+   if (ctx_dead(ci) || atomic_load(&H->st.refusals) != 0)
+      fail("imp-cache: pass A failed");
+
+   /* Dynamic switch file toggle 0 -> 1 */
+   write_switch_file(sw_path, "1");
+   usleep(270000);
+   if (!kh_imp_cache_enabled())
+      fail("imp-cache: dynamic switch file 0 -> 1 did not take effect");
+
+   /* Pass B: IMP_CACHE=1 (cached IMPs) -> outputs at 96 KiB.. */
+   const uint32_t s1_off = 40960;
+   emit_imp_test_stream(r1->ptr + s1_off, 10, 11, 12, 5, 8, 13, 14, r1->gpu,
+                        98304, 106496, 107008, 107520, 108032,
+                        idx_off, draw_ind_off, draw_idx_ind_off, disp_ind_off, ubo_off);
+   uint32_t cm2[6] = {
+      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0, 2, 0, 1, s1_off,
+   };
+   rput(I, cm2, sizeof(cm2));
+   WAIT("imp-cache pass B (enabled)", ld(&ci->hdr->completed[0]) >= 2);
+   ctx_consumed(I);
+   if (ctx_dead(ci) || atomic_load(&H->st.refusals) != 0)
+      fail("imp-cache: pass B failed");
+
+   /* Verify bit-identical outputs (pixels, compute, copy, fill, visibility). */
+   if (memcmp(r1->ptr + 65536, r1->ptr + 98304, 16 * 16 * 4) != 0)
+      fail("imp-cache: rendered pixels differ between IMP_CACHE=0 and 1");
+   if (memcmp(r1->ptr + 73728, r1->ptr + 106496, 64) != 0)
+      fail("imp-cache: compute output differs between IMP_CACHE=0 and 1");
+   if (memcmp(r1->ptr + 74240, r1->ptr + 107008, 256) != 0)
+      fail("imp-cache: copy buffer differs between IMP_CACHE=0 and 1");
+   if (memcmp(r1->ptr + 74752, r1->ptr + 107520, 256) != 0)
+      fail("imp-cache: fill buffer differs between IMP_CACHE=0 and 1");
+   if (memcmp(r1->ptr + 75264, r1->ptr + 108032, 8) != 0)
+      fail("imp-cache: visibility result differs between IMP_CACHE=0 and 1");
+   /* Sanity check that rendering and compute actually produced non-zero results. */
+   uint32_t px0 = 0, c0_val = 0;
+   memcpy(&px0, r1->ptr + 98304, 4);
+   memcpy(&c0_val, r1->ptr + 106496, 4);
+   if (px0 == 0 || c0_val != 3u * ubo_val || r1->ptr[107008] != 0xab)
+      fail("imp-cache: unexpected rendered/compute/copy output values");
+
+   uint32_t c_arg = 0, c_render = 0, c_compute = 0, c_cb = 0;
+   kh_imp_class_counts(&c_arg, &c_render, &c_compute, &c_cb);
+   if (c_arg < 1 || c_render < 1 || c_compute < 1 || c_cb < 1)
+      fail("imp-cache: expected >= 1 cached class per Metal interface");
+
+   /* Dynamic switch file toggle 1 -> 0 -> 1 */
+   write_switch_file(sw_path, "0");
+   usleep(270000);
+   if (kh_imp_cache_enabled())
+      fail("imp-cache: dynamic switch file 1 -> 0 did not take effect");
+   uint32_t cm3[6] = {
+      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0, 3, 0, 1, s0_off,
+   };
+   rput(I, cm3, sizeof(cm3));
+   WAIT("imp-cache pass C (toggled off)", ld(&ci->hdr->completed[0]) >= 3);
+
+   write_switch_file(sw_path, "1");
+   usleep(270000);
+   if (!kh_imp_cache_enabled())
+      fail("imp-cache: dynamic switch file 0 -> 1 (second) did not take effect");
+   uint32_t cm4[6] = {
+      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0, 4, 0, 1, s1_off,
+   };
+   rput(I, cm4, sizeof(cm4));
+   WAIT("imp-cache pass D (toggled on)", ld(&ci->hdr->completed[0]) >= 4);
+   ctx_consumed(I);
+
+   /* 2. Synthetic ObjC proxy class switching & _objc_msgForward guard. */
+   Class ns_obj = objc_getClass("NSObject");
+   Class tgt_cls = objc_allocateClassPair(ns_obj, "KosmTestArgTableTarget", 0);
+   class_addMethod(tgt_cls, sel_registerName("setTexture:atIndex:"),
+                   (IMP)target_set_texture, "v@:{?=Q}Q");
+   objc_registerClassPair(tgt_cls);
+
+   Class prx_cls = objc_allocateClassPair(ns_obj, "KosmTestArgTableProxy", 0);
+   class_addMethod(prx_cls, sel_registerName("setAddress:atIndex:"),
+                   (IMP)proxy_set_address, "v@:QQ");
+   class_addMethod(prx_cls, sel_registerName("setTexture:atIndex:"),
+                   _objc_msgForward, "v@:{?=Q}Q");
+   class_addMethod(prx_cls, sel_registerName("forwardingTargetForSelector:"),
+                   (IMP)proxy_forwarding_target, "@@::");
+   objc_registerClassPair(prx_cls);
+
+   id (*alloc_fn)(Class, SEL) = (id (*)(Class, SEL))objc_msgSend;
+   id (*init_fn)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+   void (*rel_fn)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+   proxy_forward_target = init_fn(alloc_fn(tgt_cls, sel_registerName("alloc")),
+                                  sel_registerName("init"));
+   id proxy = init_fn(alloc_fn(prx_cls, sel_registerName("alloc")),
+                      sel_registerName("init"));
+
+   const struct kh_arg_table_imps *pi = kh_imp_arg_table((void *)proxy);
+   uint32_t c_arg2 = 0;
+   kh_imp_class_counts(&c_arg2, NULL, NULL, NULL);
+   if (!pi || pi->cls != (void *)prx_cls || c_arg2 != c_arg + 1)
+      fail("imp-cache: proxy did not populate distinct second class slot");
+   if (!pi->set_address)
+      fail("imp-cache: direct proxy selector setAddress:atIndex: was not cached");
+   if (pi->set_texture != NULL)
+      fail("imp-cache: forwarded selector _objc_msgForward was not rejected");
+   if (pi->set_resource != NULL)
+      fail("imp-cache: unimplemented selector was not NULL");
+
+   proxy_addr_seen = proxy_idx_seen = proxy_tex_seen = proxy_tex_idx_seen = 0;
+   pi->set_address((void *)proxy, pi->sel_set_address, 0xdeadbeef00ull, 3);
+   if (proxy_addr_seen != 0xdeadbeef00ull || proxy_idx_seen != 3)
+      fail("imp-cache: direct cached IMP invocation on proxy failed");
+
+   /* Forwarded selector falls back cleanly via objc_msgSend. */
+   void (*send_tex)(id, SEL, struct kh_mtl_resource_id, uint64_t) =
+      (void (*)(id, SEL, struct kh_mtl_resource_id, uint64_t))objc_msgSend;
+   send_tex(proxy, sel_registerName("setTexture:atIndex:"),
+            (struct kh_mtl_resource_id){0x123456789abcdef0ull}, 2);
+   if (proxy_tex_seen != 0x123456789abcdef0ull || proxy_tex_idx_seen != 2)
+      fail("imp-cache: forwarded fallback via objc_msgSend failed");
+
+   rel_fn(proxy, sel_registerName("release"));
+   rel_fn(proxy_forward_target, sel_registerName("release"));
+   proxy_forward_target = nil;
+
+   ctx_close_at(I, 651);
+   if (!sentinel_ok())
+      fail("imp-cache: sentinel lost");
+   kosm_host_stop(H);
+   unlink(sw_path);
+
+   printf("PASS imp-cache: bit-identical render+compute+blit (0 vs 1), dynamic toggle 0->1->0->1, "
+          "proxy class-switch + _objc_msgForward guard, classes(arg=%u render=%u compute=%u cb=%u)\n",
+          c_arg2, c_render, c_compute, c_cb);
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2382,6 +3226,10 @@ main(int argc, char **argv)
       return test_irq_armed();
    if (!strcmp(argv[1], "ray-query"))
       return test_ray_query();
+   if (!strcmp(argv[1], "coalesce"))
+      return test_coalesce();
+   if (!strcmp(argv[1], "imp-cache"))
+      return test_imp_cache();
    if (!strcmp(argv[1], "queue-wait-ctx"))
       return test_queue_wait_ctx();
    if (!strcmp(argv[1], "pipeline-quit"))

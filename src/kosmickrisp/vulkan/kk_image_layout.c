@@ -32,7 +32,8 @@ vk_image_to_mtl_texture_type(const struct vk_image *image,
        * shader are offered (VK_KHR_dynamic_rendering_local_read). */
       if (array_layers > 1 ||
           ((usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
-           !(KK_PVG && container_of(image, struct kk_image, vk)->scanout)))
+           !(KK_PVG && container_of(image, struct kk_image, vk)->scanout) &&
+           !(KK_METAL && image->tiling == VK_IMAGE_TILING_LINEAR)))
          return samples > 1u ? MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE
                              : MTL_TEXTURE_TYPE_2D_ARRAY;
       return samples > 1u ? MTL_TEXTURE_TYPE_2D_MULTISAMPLE

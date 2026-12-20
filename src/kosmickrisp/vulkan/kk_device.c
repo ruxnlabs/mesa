@@ -10,6 +10,9 @@
 #if KK_AIR
 #include "kk_air.h"
 #endif
+#if KK_METAL
+#include "kk_mtl_archive.h"
+#endif
 #include "kk_bo.h"
 #include "kk_buffer.h"
 #include "kk_buffer_view.h"
@@ -507,6 +510,9 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto fail_init;
    }
+#if KK_METAL
+   dev->mtl_archive = kk_mtl_archive_open(dev->mtl_handle);
+#endif
 
 #if !KK_REMOTE
    /* We need to initialize the device residency set before any bo is created. */
@@ -607,6 +613,10 @@ fail_vab_memory:
 fail_residency_mutex:
    simple_mtx_destroy(&dev->residency_set.mutex);
 #endif
+#if KK_METAL
+   kk_mtl_archive_close(dev->mtl_archive);
+   dev->mtl_archive = NULL;
+#endif
    kk_release_compiler(dev);
 fail_init:
 #if KK_REMOTE
@@ -665,6 +675,10 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->residency_set.mutex);
 #endif
 
+#if KK_METAL
+   kk_mtl_archive_close(dev->mtl_archive);
+   dev->mtl_archive = NULL;
+#endif
    kk_release_compiler(dev);
    kk_put_mtl_device(dev);
 

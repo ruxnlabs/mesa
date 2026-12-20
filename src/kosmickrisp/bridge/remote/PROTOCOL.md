@@ -18,6 +18,23 @@ protocol's working name.
 
 ## Version history
 
+### Host-memory PCI BAR 2 window (`KOSM_FEATURE_HOSTMEM_BAR`)
+
+The optional `KOSM_FEATURE_HOSTMEM_BAR` (bit 24) advertises that `KOSM_REGION_WINDOW`
+regions may be backed by a PCI BAR 2 host-memory window (`kosm_device_page.hostmem_bytes`
+on line 2, offset 280, carved from `pad2`, preserving all existing offsets and
+`sizeof(struct kosm_device_page)`).
+
+When the host helper starts with a nonzero `hostmem_bytes` configuration, it sets
+`KOSM_FEATURE_HOSTMEM_BAR` in `caps.features` and publishes `hostmem_bytes` in the
+device page. The guest kernel allocates 2 MiB slabs out of BAR 2 for `>= 2 MiB` data
+regions, emits `K_REGION_NEW` with `kind = KOSM_REGION_WINDOW` and `where` equal to
+the byte offset in BAR 2, maps the BAR 2 PFNs Normal WB Cacheable to userspace, and
+triggers host discard via BAR 4 page 1 registers (`DISCARD_OFF` at 0x38, `DISCARD_LEN`
+at 0x40) after both all guest VMAs and host `free_done`/`closed` have retired. The
+guest ICD sizes its host-visible Vulkan heap from `min(hostmem_bytes, recommended_working_set)`
+and derives its budget from Mac working-set headroom instead of clamping to guest RAM.
+
 ### Control-plane IRQ coalescing (`KOSM_FEATURE_IRQ_ARMED`)
 
 The optional `KOSM_FEATURE_IRQ_ARMED` (bit 22) enables self-negotiating

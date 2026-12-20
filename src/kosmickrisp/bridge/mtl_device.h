@@ -18,6 +18,9 @@ struct kk_image_layout;
 
 /* Kosmodrom sets errno on failure (ENODEV while the helper is restarting). */
 mtl_device *mtl_device_create(void);
+/* Override the MTLDevice returned by mtl_device_create() on native macOS
+ * (retains dev; NULL clears the override). */
+void mtl_device_set_override(mtl_device *dev);
 /* Whether the device can never work again (Kosmodrom: its context was lost,
  * or the Mac's helper that served it died); a new mtl_device_create may. */
 bool mtl_device_is_lost(mtl_device *dev);
@@ -38,6 +41,7 @@ uint32_t mtl_device_max_threadgroup_memory_length(mtl_device *dev);
 uint64_t mtl_device_max_buffer_length(mtl_device *dev);
 uint64_t mtl_device_recommended_max_working_set_size(mtl_device *dev);
 uint64_t mtl_device_sysmem_heap_size(mtl_device *dev);
+uint64_t mtl_device_hostmem_bytes(mtl_device *dev);
 uint64_t mtl_device_current_allocated_size(mtl_device *dev);
 uint32_t mtl_device_max_argument_buffer_sampler_count(mtl_device *dev);
 bool mtl_device_supports_bc_texture_compression(mtl_device *dev);
@@ -129,6 +133,9 @@ struct mtl_size mtl_sparse_tile_count(mtl_device *device,
 /* Resource creation */
 mtl_buffer *mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
                                               uint64_t size_B);
+mtl_buffer *mtl_new_buffer_with_bytes_no_copy_dealloc(
+   mtl_device *device, void *ptr, uint64_t size_B,
+   void (*dealloc)(void *user), void *user);
 mtl_command_allocator *mtl_new_command_allocator(mtl_device *device);
 mtl_command_buffer *mtl_new_command_buffer(mtl_device *device);
 bool mtl_device_has_private_buffers(mtl_device *device);
