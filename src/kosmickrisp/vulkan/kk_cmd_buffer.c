@@ -55,11 +55,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_stats, "KK_KOSM_MERGE_STATS", false)
  * buffers still need their queue for vkCmdExecuteCommands. */
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", false)
 #else
-static bool
-debug_get_option_kosm_primary_replay(void)
-{
-   return true;
-}
+DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", true)
 #endif
 
 bool

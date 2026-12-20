@@ -2548,8 +2548,12 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
    ctx.indentlevel--;
    P(&ctx, "}\n");
    char *ret = ctx.text->buf;
+   ralloc_steal(options->mem_ctx, ret);
+   char *trimmed = reralloc_size(options->mem_ctx, ret, ctx.text->length + 1);
+   if (trimmed)
+      ret = trimmed;
+   ctx.text->buf = NULL;
    _mesa_hash_table_destroy(ctx.types, NULL);
-   ralloc_steal(options->mem_ctx, ctx.text->buf);
    ralloc_free(ctx.text);
    return ret;
 }

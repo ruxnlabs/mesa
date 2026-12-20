@@ -190,6 +190,7 @@ struct kk_shader {
    struct msl_compile_data gs_main;
    /* Transform feedback passes of a GS, code NULL where there is none. */
    struct msl_compile_data gs_xfb[KK_XFB_PASS_NUM];
+   bool msl_dropped;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,

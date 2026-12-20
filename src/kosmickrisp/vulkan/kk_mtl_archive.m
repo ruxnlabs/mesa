@@ -41,22 +41,28 @@
 #define KK_MTL_ARCHIVE_SAVE_DELAY_S  3ULL
 #define KK_MTL_ARCHIVE_GENERATIONS   32u
 #define KK_MTL_ARCHIVE_STORE_MB      512ULL
+#define KK_MTL_ARCHIVE_LIB_CACHE_MAX 256u
+#define KK_MTL_ARCHIVE_QUEUE_MAX     128u
 
 struct kk_mtl_archive {
    id<MTLDevice> device;
    id<MTL4Compiler> builder;
+
+   /* Owned exclusively by store->archive_queue after open(). */
    id<MTL4Compiler> archiver;
    id<MTL4PipelineDataSetSerializer> serializer;
+   bool archiver_enabled;
+
+   /* Protected by lookup_mtx (readers take retained snapshots before Metal calls). */
+   pthread_mutex_t lookup_mtx;
    NSArray<id<MTL4Archive>> *lookup_archives;
    NSArray<NSURL *> *archive_urls;
    NSUInteger lookup_archives_count;
-   _Atomic uint8_t *archive_used;
+   _Atomic uint64_t archive_used_mask;
    MTL4CompilerTaskOptions *task_options;
 
    NSURL *store_url;
    NSURL *work_url;
-   NSURL *own_url;
-   uint64_t own_bytes;
    uint64_t cap_bytes;
 
    dispatch_semaphore_t build_slots;
@@ -64,15 +70,22 @@ struct kk_mtl_archive {
    dispatch_group_t archive_group;
    dispatch_group_t timer_group;
    dispatch_source_t save_timer;
+   _Atomic uint64_t last_timer_arm_ns;
+
+   /* Bounded in-flight archiver backlog. */
+   _Atomic uint32_t archive_pending;
+   uint32_t archive_queue_max;
 
    /* Serialized on archive_queue. */
    uint64_t dirty;
 
-   /* In-memory SHA-256 MTLLibrary deduplication cache with in-flight wait. */
+   /* Bounded LRU SHA-256 MTLLibrary cache with in-flight deduplication. */
    pthread_mutex_t lib_mtx;
    pthread_cond_t lib_cond;
    NSMutableDictionary<NSData *, id<MTLLibrary>> *libraries;
+   NSMutableOrderedSet<NSData *> *libraries_lru;
    NSMutableSet<NSData *> *libraries_inflight;
+   NSUInteger lib_cache_max;
 
    bool log_close;
    uint64_t open_ns;
@@ -82,9 +95,12 @@ struct kk_mtl_archive {
       _Atomic uint64_t archive_bytes;
       _Atomic uint64_t library_hits;
       _Atomic uint64_t library_misses;
+      _Atomic uint64_t library_evictions;
+      _Atomic uint64_t library_purges;
       _Atomic uint64_t archive_hits;
       _Atomic uint64_t archive_misses;
       _Atomic uint64_t archived;
+      _Atomic uint64_t archive_dropped;
       _Atomic uint64_t saves;
       _Atomic uint64_t pipeline_build_ns;
    } stats;
@@ -442,11 +458,190 @@ kk_store_load_archives(struct kk_mtl_archive *store)
       store->lookup_archives = [[NSArray alloc] initWithArray:loaded];
       store->archive_urls = [[NSArray alloc] initWithArray:urls];
       store->lookup_archives_count = loaded.count;
-      store->archive_used = calloc(loaded.count, sizeof(_Atomic uint8_t));
       store->stats.archives_loaded = (uint32_t)loaded.count;
       atomic_store(&store->stats.archive_bytes, total_bytes);
    }
 }
+
+static void
+kk_archive_arm_idle_timer(struct kk_mtl_archive *store, bool throttle)
+{
+   if (!store->save_timer)
+      return;
+   if (throttle) {
+      uint64_t now = kk_now_ns();
+      uint64_t prev =
+         atomic_load_explicit(&store->last_timer_arm_ns, memory_order_relaxed);
+      if (now - prev < 250ULL * NSEC_PER_MSEC)
+         return;
+      if (!atomic_compare_exchange_strong_explicit(
+             &store->last_timer_arm_ns, &prev, now,
+             memory_order_relaxed, memory_order_relaxed))
+         return;
+   }
+   dispatch_source_set_timer(
+      store->save_timer,
+      dispatch_time(DISPATCH_TIME_NOW,
+                    KK_MTL_ARCHIVE_SAVE_DELAY_S * NSEC_PER_SEC),
+      DISPATCH_TIME_FOREVER, 250ULL * NSEC_PER_MSEC);
+}
+
+static void
+kk_archive_purge_libraries(struct kk_mtl_archive *store)
+{
+   @autoreleasepool {
+      pthread_mutex_lock(&store->lib_mtx);
+      NSUInteger count = store->libraries.count;
+      if (count > 0) {
+         [store->libraries removeAllObjects];
+         [store->libraries_lru removeAllObjects];
+      }
+      pthread_mutex_unlock(&store->lib_mtx);
+      if (count > 0)
+         atomic_fetch_add(&store->stats.library_purges, count);
+   }
+}
+
+/* Must only run on store->archive_queue (or during open()). */
+static bool
+kk_archive_ensure_archiver_locked(struct kk_mtl_archive *store)
+{
+   if (store->archiver && store->serializer)
+      return true;
+   if (!store->work_url)
+      return false;
+
+   [store->archiver release];
+   store->archiver = nil;
+   [store->serializer release];
+   store->serializer = nil;
+
+   MTL4PipelineDataSetSerializerDescriptor *sd =
+      [MTL4PipelineDataSetSerializerDescriptor new];
+   sd.configuration =
+      MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+   store->serializer =
+      [store->device newPipelineDataSetSerializerWithDescriptor:sd];
+   [sd release];
+   if (!store->serializer)
+      return false;
+
+   MTL4CompilerDescriptor *ad = [MTL4CompilerDescriptor new];
+   ad.label = @"kk.vk.archiver";
+   ad.pipelineDataSetSerializer = store->serializer;
+   NSError *err = nil;
+   store->archiver = [store->device newCompilerWithDescriptor:ad error:&err];
+   [ad release];
+   if (!store->archiver) {
+      fprintf(stderr,
+              "kk-archive: failed to create archiver MTL4Compiler: %s\n",
+              err ? err.localizedDescription.UTF8String : "unknown");
+      [store->serializer release];
+      store->serializer = nil;
+      return false;
+   }
+   return true;
+}
+
+/* Must only run on store->archive_queue. */
+static void
+kk_archive_release_archiver_locked(struct kk_mtl_archive *store)
+{
+   [store->archiver release];
+   store->archiver = nil;
+   [store->serializer release];
+   store->serializer = nil;
+}
+
+/* Pin and attach a newly flushed generation so lookups in the same process hit
+ * it without waiting for restart. Must only run on store->archive_queue. */
+static void
+kk_archive_attach_generation_locked(struct kk_mtl_archive *store, NSURL *dst)
+{
+   if (!dst || !store->work_url)
+      return;
+
+   pthread_mutex_lock(&store->lookup_mtx);
+   NSUInteger cur_count = store->lookup_archives_count;
+   pthread_mutex_unlock(&store->lookup_mtx);
+   if (cur_count >= KK_MTL_ARCHIVE_GENERATIONS)
+      return;
+
+   NSURL *pin = [store->work_url URLByAppendingPathComponent:dst.lastPathComponent];
+   if (link(dst.fileSystemRepresentation, pin.fileSystemRepresentation) != 0) {
+      if (errno == EEXIST)
+         return; /* Already pinned and loaded. */
+      if (![[NSFileManager defaultManager] copyItemAtURL:dst
+                                                   toURL:pin
+                                                   error:nil])
+         return;
+   }
+
+   NSError *err = nil;
+   id<MTL4Archive> a = [store->device newArchiveWithURL:pin error:&err];
+   if (!a) {
+      unlink(pin.fileSystemRepresentation);
+      return;
+   }
+
+   pthread_mutex_lock(&store->lookup_mtx);
+   NSArray<id<MTL4Archive>> *old_archives = store->lookup_archives;
+   NSArray<NSURL *> *old_urls = store->archive_urls;
+   MTL4CompilerTaskOptions *old_opts = store->task_options;
+
+   if (store->lookup_archives_count >= KK_MTL_ARCHIVE_GENERATIONS) {
+      pthread_mutex_unlock(&store->lookup_mtx);
+      [a release];
+      unlink(pin.fileSystemRepresentation);
+      return;
+   }
+
+   NSMutableArray<id<MTL4Archive>> *new_archives =
+      old_archives ? [old_archives mutableCopy]
+                   : [[NSMutableArray alloc] initWithCapacity:1];
+   NSMutableArray<NSURL *> *new_urls =
+      old_urls ? [old_urls mutableCopy]
+               : [[NSMutableArray alloc] initWithCapacity:1];
+   [new_archives addObject:a];
+   [new_urls addObject:pin];
+
+   NSArray<id<MTL4Archive>> *immut_archives =
+      [[NSArray alloc] initWithArray:new_archives];
+   NSArray<NSURL *> *immut_urls = [[NSArray alloc] initWithArray:new_urls];
+   [new_archives release];
+   [new_urls release];
+
+   MTL4CompilerTaskOptions *new_opts = [MTL4CompilerTaskOptions new];
+   new_opts.lookupArchives = immut_archives;
+
+   store->lookup_archives = immut_archives;
+   store->archive_urls = immut_urls;
+   store->lookup_archives_count = immut_archives.count;
+   store->task_options = new_opts;
+   pthread_mutex_unlock(&store->lookup_mtx);
+
+   [a release];
+   [old_archives release];
+   [old_urls release];
+   [old_opts release];
+}
+
+static MTL4CompilerTaskOptions *
+kk_archive_copy_task_options(struct kk_mtl_archive *store)
+{
+   pthread_mutex_lock(&store->lookup_mtx);
+   MTL4CompilerTaskOptions *opts = [store->task_options retain];
+   pthread_mutex_unlock(&store->lookup_mtx);
+   return opts;
+}
+
+static id<MTLComputePipelineState>
+kk_archive_lookup_compute(struct kk_mtl_archive *store,
+                          MTL4ComputePipelineDescriptor *desc);
+
+static id<MTLRenderPipelineState>
+kk_archive_lookup_render(struct kk_mtl_archive *store,
+                         MTL4RenderPipelineDescriptor *desc);
 
 /* Must only run on store->archive_queue. */
 static void
@@ -472,6 +667,7 @@ kk_archive_flush_locked(struct kk_mtl_archive *store)
       if (bytes == 0) {
          [fm removeItemAtURL:tmp error:nil];
          store->dirty = 0;
+         kk_archive_release_archiver_locked(store);
          return;
       }
 
@@ -484,36 +680,39 @@ kk_archive_flush_locked(struct kk_mtl_archive *store)
       NSString *fname = [hash stringByAppendingPathExtension:@KK_MTL_ARCHIVE_EXT];
       NSURL *dst = [store->store_url URLByAppendingPathComponent:fname];
 
-      if (store->own_url && [store->own_url isEqual:dst]) {
-         [fm removeItemAtURL:tmp error:nil];
-         store->dirty = 0;
-         return;
-      }
-
       if (![fm createDirectoryAtURL:store->store_url
          withIntermediateDirectories:YES
                           attributes:nil
-                               error:nil] ||
-          rename(tmp.fileSystemRepresentation, dst.fileSystemRepresentation) != 0) {
-         fprintf(stderr, "kk-archive: rename failed: %s\n", strerror(errno));
+                               error:nil]) {
+         fprintf(stderr, "kk-archive: mkdir failed: %s\n", strerror(errno));
          [fm removeItemAtURL:tmp error:nil];
          return;
       }
 
-      if (store->own_url && ![store->own_url isEqual:dst])
-         [fm removeItemAtURL:store->own_url error:nil];
-      [store->own_url release];
-      store->own_url = [dst retain];
+      struct stat dst_st;
+      bool existed = (stat(dst.fileSystemRepresentation, &dst_st) == 0);
+      if (existed) {
+         [fm removeItemAtURL:tmp error:nil];
+         utimes(dst.fileSystemRepresentation, NULL);
+      } else if (rename(tmp.fileSystemRepresentation,
+                        dst.fileSystemRepresentation) != 0) {
+         fprintf(stderr, "kk-archive: rename failed: %s\n", strerror(errno));
+         [fm removeItemAtURL:tmp error:nil];
+         return;
+      } else {
+         atomic_fetch_add(&store->stats.archive_bytes, bytes);
+      }
 
-      if (bytes >= store->own_bytes)
-         atomic_fetch_add(&store->stats.archive_bytes, bytes - store->own_bytes);
-      else
-         atomic_fetch_sub(&store->stats.archive_bytes, store->own_bytes - bytes);
-      store->own_bytes = bytes;
       store->dirty = 0;
       atomic_fetch_add(&store->stats.saves, 1);
 
-      kk_store_trim(store, store->own_url);
+      /* Each flush after resetting the serializer is an independent immutable
+       * generation; never delete earlier generations here beyond store_trim. */
+      kk_store_trim(store, dst);
+      kk_archive_attach_generation_locked(store, dst);
+
+      /* Release Metal's in-RAM serialized binary set; recreated lazily on next miss. */
+      kk_archive_release_archiver_locked(store);
    }
 }
 
@@ -521,44 +720,67 @@ static void
 kk_archive_enqueue(struct kk_mtl_archive *store, MTL4PipelineDescriptor *desc,
                    bool is_compute)
 {
-   if (!store->archiver || !desc)
+   if (!store->archiver_enabled || !desc || store->archive_queue_max == 0)
       return;
+
+   uint32_t pending =
+      atomic_load_explicit(&store->archive_pending, memory_order_relaxed);
+   for (;;) {
+      if (pending >= store->archive_queue_max) {
+         atomic_fetch_add(&store->stats.archive_dropped, 1);
+         return;
+      }
+      if (atomic_compare_exchange_weak_explicit(
+             &store->archive_pending, &pending, pending + 1,
+             memory_order_acq_rel, memory_order_relaxed))
+         break;
+   }
 
    /* Copy the descriptor so the caller can release/modify its own immediately
     * without racing with the asynchronous background archiver. */
    MTL4PipelineDescriptor *copy = [desc copy];
-   if (!copy)
+   if (!copy) {
+      atomic_fetch_sub_explicit(&store->archive_pending, 1, memory_order_release);
       return;
+   }
 
    dispatch_group_enter(store->archive_group);
    dispatch_async(store->archive_queue, ^{
       @autoreleasepool {
-         NSError *err = nil;
-         id pso = nil;
-         if (is_compute) {
-            pso = [store->archiver
-               newComputePipelineStateWithDescriptor:
-                  (MTL4ComputePipelineDescriptor *)copy
-                                 compilerTaskOptions:store->task_options
-                                               error:&err];
-         } else {
-            pso = [store->archiver
-               newRenderPipelineStateWithDescriptor:copy
-                                compilerTaskOptions:store->task_options
-                                              error:&err];
-         }
-         if (pso) {
-            [pso release];
-            store->dirty++;
-            atomic_fetch_add(&store->stats.archived, 1);
-            if (store->save_timer) {
-               dispatch_source_set_timer(
-                  store->save_timer,
-                  dispatch_time(DISPATCH_TIME_NOW,
-                                KK_MTL_ARCHIVE_SAVE_DELAY_S * NSEC_PER_SEC),
-                  DISPATCH_TIME_FOREVER, 250ULL * NSEC_PER_MSEC);
+         id existing =
+            is_compute
+               ? (id)kk_archive_lookup_compute(
+                    store, (MTL4ComputePipelineDescriptor *)copy)
+               : (id)kk_archive_lookup_render(
+                    store, (MTL4RenderPipelineDescriptor *)copy);
+         if (existing) {
+            [existing release];
+         } else if (kk_archive_ensure_archiver_locked(store)) {
+            MTL4CompilerTaskOptions *opts = kk_archive_copy_task_options(store);
+            NSError *err = nil;
+            id pso = nil;
+            if (is_compute) {
+               pso = [store->archiver
+                  newComputePipelineStateWithDescriptor:
+                     (MTL4ComputePipelineDescriptor *)copy
+                                    compilerTaskOptions:opts
+                                                  error:&err];
+            } else {
+               pso = [store->archiver
+                  newRenderPipelineStateWithDescriptor:copy
+                                   compilerTaskOptions:opts
+                                                 error:&err];
+            }
+            [opts release];
+            if (pso) {
+               [pso release];
+               store->dirty++;
+               atomic_fetch_add(&store->stats.archived, 1);
+               kk_archive_arm_idle_timer(store, false);
             }
          }
+         atomic_fetch_sub_explicit(&store->archive_pending, 1,
+                                   memory_order_release);
          dispatch_group_leave(store->archive_group);
       }
    });
@@ -570,40 +792,64 @@ static id<MTLComputePipelineState>
 kk_archive_lookup_compute(struct kk_mtl_archive *store,
                           MTL4ComputePipelineDescriptor *desc)
 {
-   NSUInteger count = store->lookup_archives_count;
+   pthread_mutex_lock(&store->lookup_mtx);
+   NSArray<id<MTL4Archive>> *archives = [store->lookup_archives retain];
+   NSArray<NSURL *> *urls = [store->archive_urls retain];
+   pthread_mutex_unlock(&store->lookup_mtx);
+
+   id<MTLComputePipelineState> result = nil;
+   NSUInteger count = archives.count;
    for (NSUInteger i = 0; i < count; i++) {
-      id<MTL4Archive> a = [store->lookup_archives objectAtIndex:i];
+      id<MTL4Archive> a = [archives objectAtIndex:i];
       id<MTLComputePipelineState> p =
          [a newComputePipelineStateWithDescriptor:desc error:nil];
       if (p) {
-         if (store->archive_used && !atomic_exchange(&store->archive_used[i], 1)) {
-            NSURL *u = [store->archive_urls objectAtIndex:i];
-            utimes(u.fileSystemRepresentation, NULL);
+         if (i < 64) {
+            uint64_t bit = 1ULL << i;
+            if (!(atomic_fetch_or(&store->archive_used_mask, bit) & bit)) {
+               NSURL *u = [urls objectAtIndex:i];
+               utimes(u.fileSystemRepresentation, NULL);
+            }
          }
-         return p;
+         result = p;
+         break;
       }
    }
-   return nil;
+   [archives release];
+   [urls release];
+   return result;
 }
 
 static id<MTLRenderPipelineState>
 kk_archive_lookup_render(struct kk_mtl_archive *store,
                          MTL4RenderPipelineDescriptor *desc)
 {
-   NSUInteger count = store->lookup_archives_count;
+   pthread_mutex_lock(&store->lookup_mtx);
+   NSArray<id<MTL4Archive>> *archives = [store->lookup_archives retain];
+   NSArray<NSURL *> *urls = [store->archive_urls retain];
+   pthread_mutex_unlock(&store->lookup_mtx);
+
+   id<MTLRenderPipelineState> result = nil;
+   NSUInteger count = archives.count;
    for (NSUInteger i = 0; i < count; i++) {
-      id<MTL4Archive> a = [store->lookup_archives objectAtIndex:i];
+      id<MTL4Archive> a = [archives objectAtIndex:i];
       id<MTLRenderPipelineState> p =
          [a newRenderPipelineStateWithDescriptor:desc error:nil];
       if (p) {
-         if (store->archive_used && !atomic_exchange(&store->archive_used[i], 1)) {
-            NSURL *u = [store->archive_urls objectAtIndex:i];
-            utimes(u.fileSystemRepresentation, NULL);
+         if (i < 64) {
+            uint64_t bit = 1ULL << i;
+            if (!(atomic_fetch_or(&store->archive_used_mask, bit) & bit)) {
+               NSURL *u = [urls objectAtIndex:i];
+               utimes(u.fileSystemRepresentation, NULL);
+            }
          }
-         return p;
+         result = p;
+         break;
       }
    }
-   return nil;
+   [archives release];
+   [urls release];
+   return result;
 }
 
 struct kk_mtl_archive *
@@ -627,7 +873,7 @@ kk_mtl_archive_open(mtl_device *dev)
 
       const char *log_env = getenv("GUESTHOUSE_KOSM_VK_ARCHIVE_LOG");
       bool log_open = !(log_env && strcmp(log_env, "0") == 0);
-      store->log_close = (log_env && strcmp(log_env, "1") == 0);
+      store->log_close = log_open;
 
       const char *mb_env = getenv("GUESTHOUSE_KOSM_VK_ARCHIVE_MB");
       uint64_t cap_mb =
@@ -635,9 +881,31 @@ kk_mtl_archive_open(mtl_device *dev)
                                        : KK_MTL_ARCHIVE_STORE_MB;
       store->cap_bytes = cap_mb << 20;
 
+      store->lib_cache_max = KK_MTL_ARCHIVE_LIB_CACHE_MAX;
+      const char *lib_max_env = getenv("GUESTHOUSE_KOSM_LIB_CACHE_MAX");
+      if (lib_max_env && lib_max_env[0] != '\0') {
+         char *end = NULL;
+         errno = 0;
+         unsigned long val = strtoul(lib_max_env, &end, 10);
+         if (errno == 0 && end != lib_max_env && *end == '\0')
+            store->lib_cache_max = (NSUInteger)val;
+      }
+
+      store->archive_queue_max = KK_MTL_ARCHIVE_QUEUE_MAX;
+      const char *q_max_env = getenv("GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX");
+      if (q_max_env && q_max_env[0] != '\0') {
+         char *end = NULL;
+         errno = 0;
+         unsigned long val = strtoul(q_max_env, &end, 10);
+         if (errno == 0 && end != q_max_env && *end == '\0')
+            store->archive_queue_max = (uint32_t)(val > 4096ul ? 4096ul : val);
+      }
+
+      pthread_mutex_init(&store->lookup_mtx, NULL);
       pthread_mutex_init(&store->lib_mtx, NULL);
       pthread_cond_init(&store->lib_cond, NULL);
       store->libraries = [[NSMutableDictionary alloc] init];
+      store->libraries_lru = [[NSMutableOrderedSet alloc] init];
       store->libraries_inflight = [[NSMutableSet alloc] init];
       store->build_slots = dispatch_semaphore_create(KK_MTL_ARCHIVE_IN_FLIGHT);
       store->archive_queue = dispatch_queue_create(
@@ -672,49 +940,28 @@ kk_mtl_archive_open(mtl_device *dev)
       if (store->lookup_archives_count > 0)
          store->task_options.lookupArchives = store->lookup_archives;
 
-      /* Separate serial background archiver compiler with binary serializer. */
-      if (store->work_url) {
-         MTL4PipelineDataSetSerializerDescriptor *sd =
-            [MTL4PipelineDataSetSerializerDescriptor new];
-         sd.configuration =
-            MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
-         store->serializer =
-            [store->device newPipelineDataSetSerializerWithDescriptor:sd];
-         [sd release];
+      /* Verify Metal 4 archiver availability once at open; release again after
+       * each idle flush so serialized binaries do not accumulate in RAM. */
+      if (store->work_url && kk_archive_ensure_archiver_locked(store))
+         store->archiver_enabled = true;
 
-         if (store->serializer) {
-            MTL4CompilerDescriptor *ad = [MTL4CompilerDescriptor new];
-            ad.label = @"kk.vk.archiver";
-            ad.pipelineDataSetSerializer = store->serializer;
-            err = nil;
-            store->archiver =
-               [store->device newCompilerWithDescriptor:ad error:&err];
-            [ad release];
-            if (!store->archiver) {
-               fprintf(stderr,
-                       "kk-archive: failed to create archiver MTL4Compiler: %s\n",
-                       err ? err.localizedDescription.UTF8String : "unknown");
-               [store->serializer release];
-               store->serializer = nil;
-            }
-         }
-      }
-
-      if (store->archiver) {
-         store->save_timer = dispatch_source_create(
-            DISPATCH_SOURCE_TYPE_TIMER, 0, 0, store->archive_queue);
-         dispatch_source_set_timer(store->save_timer, DISPATCH_TIME_FOREVER,
-                                   DISPATCH_TIME_FOREVER, 0);
-         dispatch_source_set_event_handler(store->save_timer, ^{
-            kk_archive_flush_locked(store);
-         });
-         dispatch_group_t tg = store->timer_group;
-         dispatch_group_enter(tg);
-         dispatch_source_set_cancel_handler(store->save_timer, ^{
-            dispatch_group_leave(tg);
-         });
-         dispatch_resume(store->save_timer);
-      }
+      /* Always run the idle timer so store->libraries is purged after idle
+       * bursts even on 100% archive-hit runs. */
+      store->save_timer = dispatch_source_create(
+         DISPATCH_SOURCE_TYPE_TIMER, 0, 0, store->archive_queue);
+      dispatch_source_set_timer(store->save_timer, DISPATCH_TIME_FOREVER,
+                                DISPATCH_TIME_FOREVER, 0);
+      dispatch_source_set_event_handler(store->save_timer, ^{
+         kk_archive_flush_locked(store);
+         if (store->dirty == 0)
+            kk_archive_purge_libraries(store);
+      });
+      dispatch_group_t tg = store->timer_group;
+      dispatch_group_enter(tg);
+      dispatch_source_set_cancel_handler(store->save_timer, ^{
+         dispatch_group_leave(tg);
+      });
+      dispatch_resume(store->save_timer);
 
       store->open_ns = kk_now_ns() - t0;
       if (log_open) {
@@ -744,6 +991,7 @@ kk_mtl_archive_close(struct kk_mtl_archive *store)
          if (store->save_timer)
             dispatch_source_cancel(store->save_timer);
          kk_archive_flush_locked(store);
+         kk_archive_purge_libraries(store);
       });
    }
 
@@ -756,15 +1004,19 @@ kk_mtl_archive_close(struct kk_mtl_archive *store)
          kk_mtl_archive_stats(store, &st);
          fprintf(stderr,
                  "kk-archive: %s: %u archives, %llu bytes, "
-                 "hits=%llu misses=%llu saved=%llu "
-                 "lib_hits=%llu lib_misses=%llu build=%.2f ms\n",
+                 "hits=%llu misses=%llu saved=%llu dropped=%llu "
+                 "lib_hits=%llu lib_misses=%llu lib_evict=%llu lib_purge=%llu "
+                 "build=%.2f ms\n",
                  store->store_url ? store->store_url.path.UTF8String : "(none)",
                  st.archives_loaded, (unsigned long long)st.archive_bytes,
                  (unsigned long long)st.archive_hits,
                  (unsigned long long)st.archive_misses,
                  (unsigned long long)st.saves,
+                 (unsigned long long)st.archive_dropped,
                  (unsigned long long)st.library_hits,
                  (unsigned long long)st.library_misses,
+                 (unsigned long long)st.library_evictions,
+                 (unsigned long long)st.library_purges,
                  st.pipeline_build_ns / 1e6);
       }
 
@@ -790,6 +1042,7 @@ kk_mtl_archive_close(struct kk_mtl_archive *store)
       }
 
       [store->libraries release];
+      [store->libraries_lru release];
       [store->libraries_inflight release];
       pthread_cond_destroy(&store->lib_cond);
       pthread_mutex_destroy(&store->lib_mtx);
@@ -800,6 +1053,7 @@ kk_mtl_archive_close(struct kk_mtl_archive *store)
       [store->builder release];
       [store->lookup_archives release];
       [store->archive_urls release];
+      pthread_mutex_destroy(&store->lookup_mtx);
 
       if (store->work_url) {
          NSURL *work_root = [store->work_url URLByDeletingLastPathComponent];
@@ -809,12 +1063,10 @@ kk_mtl_archive_close(struct kk_mtl_archive *store)
          rmdir(work_root.fileSystemRepresentation);
          [store->work_url release];
       }
-      [store->own_url release];
       [store->store_url release];
       [store->device release];
    }
 
-   free(store->archive_used);
    free(store);
 }
 
@@ -857,6 +1109,11 @@ kk_mtl_archive_new_library(struct kk_mtl_archive *store, const char *src,
          id<MTLLibrary> cached = [store->libraries objectForKey:key];
          if (cached) {
             [cached retain];
+            NSUInteger idx = [store->libraries_lru indexOfObject:key];
+            if (idx != NSNotFound && idx + 1 < store->libraries_lru.count) {
+               [store->libraries_lru removeObjectAtIndex:idx];
+               [store->libraries_lru addObject:key];
+            }
             pthread_mutex_unlock(&store->lib_mtx);
             [key release];
             atomic_fetch_add(&store->stats.library_hits, 1);
@@ -902,10 +1159,27 @@ kk_mtl_archive_new_library(struct kk_mtl_archive *store, const char *src,
       [opts release];
       [ns_src release];
 
+      uint64_t evicted = 0;
+      bool cached_now = false;
       pthread_mutex_lock(&store->lib_mtx);
       [store->libraries_inflight removeObject:key];
       if (lib) {
-         [store->libraries setObject:lib forKey:key];
+         if (store->lib_cache_max > 0) {
+            if ([store->libraries objectForKey:key]) {
+               NSUInteger idx = [store->libraries_lru indexOfObject:key];
+               if (idx != NSNotFound)
+                  [store->libraries_lru removeObjectAtIndex:idx];
+            }
+            [store->libraries setObject:lib forKey:key];
+            [store->libraries_lru addObject:key];
+            while (store->libraries_lru.count > store->lib_cache_max) {
+               NSData *old_key = [store->libraries_lru objectAtIndex:0];
+               [store->libraries removeObjectForKey:old_key];
+               [store->libraries_lru removeObjectAtIndex:0];
+               evicted++;
+            }
+            cached_now = true;
+         }
          atomic_fetch_add(&store->stats.library_misses, 1);
       } else {
          fprintf(stderr, "kk-archive: failed to create MTLLibrary: %s\n",
@@ -913,6 +1187,11 @@ kk_mtl_archive_new_library(struct kk_mtl_archive *store, const char *src,
       }
       pthread_cond_broadcast(&store->lib_cond);
       pthread_mutex_unlock(&store->lib_mtx);
+
+      if (evicted > 0)
+         atomic_fetch_add(&store->stats.library_evictions, evicted);
+      if (cached_now)
+         kk_archive_arm_idle_timer(store, true);
 
       [key release];
       return (mtl_library *)lib;
@@ -936,20 +1215,20 @@ kk_mtl_archive_new_compute_pipeline(struct kk_mtl_archive *store,
       bool hit = false;
       id<MTLComputePipelineState> pipeline = nil;
 
-      if (store->lookup_archives_count > 0) {
-         pipeline = kk_archive_lookup_compute(store, desc);
-         if (pipeline)
-            hit = true;
-      }
+      pipeline = kk_archive_lookup_compute(store, desc);
+      if (pipeline)
+         hit = true;
 
       if (!pipeline) {
+         MTL4CompilerTaskOptions *opts = kk_archive_copy_task_options(store);
          NSError *err = nil;
          dispatch_semaphore_wait(store->build_slots, DISPATCH_TIME_FOREVER);
          pipeline =
             [store->builder newComputePipelineStateWithDescriptor:desc
-                                              compilerTaskOptions:store->task_options
+                                              compilerTaskOptions:opts
                                                             error:&err];
          dispatch_semaphore_signal(store->build_slots);
+         [opts release];
 
          if (!pipeline) {
             fprintf(stderr,
@@ -989,20 +1268,20 @@ kk_mtl_archive_new_render_pipeline(struct kk_mtl_archive *store,
       bool hit = false;
       id<MTLRenderPipelineState> pipeline = nil;
 
-      if (store->lookup_archives_count > 0) {
-         pipeline = kk_archive_lookup_render(store, desc);
-         if (pipeline)
-            hit = true;
-      }
+      pipeline = kk_archive_lookup_render(store, desc);
+      if (pipeline)
+         hit = true;
 
       if (!pipeline) {
+         MTL4CompilerTaskOptions *opts = kk_archive_copy_task_options(store);
          NSError *err = nil;
          dispatch_semaphore_wait(store->build_slots, DISPATCH_TIME_FOREVER);
          pipeline =
             [store->builder newRenderPipelineStateWithDescriptor:desc
-                                             compilerTaskOptions:store->task_options
+                                             compilerTaskOptions:opts
                                                            error:&err];
          dispatch_semaphore_signal(store->build_slots);
+         [opts release];
 
          if (!pipeline) {
             fprintf(stderr,
@@ -1045,4 +1324,7 @@ kk_mtl_archive_stats(const struct kk_mtl_archive *store,
    out->archived = atomic_load(&store->stats.archived);
    out->saves = atomic_load(&store->stats.saves);
    out->pipeline_build_ns = atomic_load(&store->stats.pipeline_build_ns);
+   out->archive_dropped = atomic_load(&store->stats.archive_dropped);
+   out->library_evictions = atomic_load(&store->stats.library_evictions);
+   out->library_purges = atomic_load(&store->stats.library_purges);
 }
