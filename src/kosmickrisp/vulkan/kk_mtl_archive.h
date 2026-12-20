@@ -22,6 +22,9 @@ struct kk_mtl_archive_stats {
    uint64_t archived;
    uint64_t saves;
    uint64_t pipeline_build_ns;
+   uint64_t archive_dropped;
+   uint64_t library_evictions;
+   uint64_t library_purges;
 };
 
 struct kk_mtl_archive *kk_mtl_archive_open(mtl_device *dev);

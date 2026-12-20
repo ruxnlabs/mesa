@@ -1283,6 +1283,24 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
 static const struct vk_shader_ops kk_shader_ops;
 
 static void
+kk_msl_free(struct msl_compile_data *data)
+{
+   ralloc_free((void *)data->entrypoint_name);
+   ralloc_free((void *)data->code);
+   *data = (struct msl_compile_data){0};
+}
+
+static void
+kk_shader_free_msl(struct kk_shader *shader)
+{
+   for (uint32_t i = 0u; i < MESA_SHADER_MESH_STAGES; ++i)
+      kk_msl_free(&shader->msl_data[i]);
+   kk_msl_free(&shader->gs_main);
+   for (uint32_t i = 0u; i < KK_XFB_PASS_NUM; ++i)
+      kk_msl_free(&shader->gs_xfb[i]);
+}
+
+static void
 kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
                   const VkAllocationCallbacks *pAllocator)
 {
@@ -1313,28 +1331,9 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
          mtl_release(pipe->gfx.ds_handle);
       pipe->gfx.render = NULL;
       pipe->gfx.ds_handle = NULL;
-
-      for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i)
-         mtl_release(pipe->gfx.pre_render[i]);
-
-      /* Serialization data. */
-      u_foreach_bit(i, shader->info.vs.additional_stages_bits) {
-         struct msl_compile_data *data = &shader->msl_data[i];
-         ralloc_free((void *)data->entrypoint_name);
-         ralloc_free((void *)data->code);
-      }
    }
 
-   struct msl_compile_data *data = &shader->msl_data[shader->info.stage];
-   ralloc_free((void *)data->entrypoint_name);
-   ralloc_free((void *)data->code);
-
-   ralloc_free((void *)shader->gs_main.entrypoint_name);
-   ralloc_free((void *)shader->gs_main.code);
-   for (uint32_t i = 0u; i < KK_XFB_PASS_NUM; ++i) {
-      ralloc_free((void *)shader->gs_xfb[i].entrypoint_name);
-      ralloc_free((void *)shader->gs_xfb[i].code);
-   }
+   kk_shader_free_msl(shader);
 
    vk_shader_free(&dev->vk, pAllocator, &shader->vk);
 }
@@ -2054,18 +2053,14 @@ kk_compile_depth_stencil_state(struct kk_device *device,
 }
 
 static void
-kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
+kk_msl_move(struct msl_compile_data *dst, struct msl_compile_data *src)
 {
-   if (src->code_size)
-      dst->code = ralloc_memdup(NULL, src->code, src->code_size);
-   else
-      dst->code = src->code ? ralloc_strdup(NULL, src->code) : NULL;
-   dst->code_size = src->code_size;
-   dst->entrypoint_name = ralloc_strdup(NULL, src->entrypoint_name);
+   *dst = *src;
+   *src = (struct msl_compile_data){0};
 }
 
-/* Copies all msl shader data to the vertex and gathers information for pipeline
- * compilation. */
+/* Moves all other-stage msl shader data to the pipeline-owning vertex/mesh
+ * shader and gathers information for pipeline compilation. */
 static void
 gather_graphics_pipeline_create_info(
    const struct vk_graphics_pipeline_state *state, struct kk_shader **shaders,
@@ -2129,8 +2124,8 @@ gather_graphics_pipeline_create_info(
       info->vs.sample_count = ms->rasterization_samples;
    }
 
-   /* We need to store all other stage sources in the vertex too otherwise we
-    * won't be able to create the whole pipeline correctly. */
+   /* Transfer all other stage MSL sources to the pipeline-owning stage;
+    * non-owner stages only retain kk_shader_info and never build Metal PSOs. */
    struct kk_shader *gs = NULL;
    for (uint32_t i = 0; i < shader_count; ++i) {
       struct kk_shader *s = shaders[i];
@@ -2139,7 +2134,7 @@ gather_graphics_pipeline_create_info(
       if (s->info.stage == MESA_SHADER_TASK)
          vs->info.payload_bytes = MAX2(vs->info.payload_bytes, s->info.payload_bytes);
       mesa_shader_stage stage = s->info.stage;
-      kk_msl_copy(&vs->msl_data[stage], &s->msl_data[stage]);
+      kk_msl_move(&vs->msl_data[stage], &s->msl_data[stage]);
 
       info->vs.additional_stages_bits |= BITFIELD_BIT(stage);
 
@@ -2147,10 +2142,10 @@ gather_graphics_pipeline_create_info(
          info->vs.tess_local_thread_size = s->info.tess.tcs_output_patch_size;
 
       if (s->info.stage == MESA_SHADER_GEOMETRY) {
-         kk_msl_copy(&vs->gs_main, &s->gs_main);
+         kk_msl_move(&vs->gs_main, &s->gs_main);
          for (uint32_t pass = 0u; pass < KK_XFB_PASS_NUM; ++pass) {
             if (s->gs_xfb[pass].entrypoint_name)
-               kk_msl_copy(&vs->gs_xfb[pass], &s->gs_xfb[pass]);
+               kk_msl_move(&vs->gs_xfb[pass], &s->gs_xfb[pass]);
          }
          info->vs.gs = s->info.gs;
          gs = s;
@@ -2813,14 +2808,17 @@ kk_has_gs_xfb(const struct kk_shader_info *info)
 static void
 kk_msl_serialize(const struct msl_compile_data *data, struct blob *blob)
 {
-   uint32_t entrypoint_length = strlen(data->entrypoint_name) + 1;
+   uint32_t entrypoint_length =
+      data->entrypoint_name ? strlen(data->entrypoint_name) + 1 : 0;
    uint32_t code_length =
       data->code_size ? data->code_size : (data->code ? strlen(data->code) + 1 : 0);
    blob_write_uint32(blob, entrypoint_length);
    blob_write_uint32(blob, code_length);
    blob_write_uint32(blob, data->code_size);
-   blob_write_bytes(blob, data->entrypoint_name, entrypoint_length);
-   blob_write_bytes(blob, data->code, code_length);
+   if (entrypoint_length > 0)
+      blob_write_bytes(blob, data->entrypoint_name, entrypoint_length);
+   if (code_length > 0)
+      blob_write_bytes(blob, data->code, code_length);
 }
 
 static bool
@@ -2828,6 +2826,9 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
                     struct blob *blob)
 {
    struct kk_shader *shader = container_of(vk_shader, struct kk_shader, vk);
+
+   if (shader->msl_dropped)
+      return false;
 
    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
    kk_msl_serialize(&shader->msl_data[shader->info.stage], blob);
@@ -2848,7 +2849,21 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
       }
    }
 
-   return !blob->out_of_memory;
+   if (blob->out_of_memory)
+      return false;
+
+   /* Shaders cached only in dev->vk.mem_cache (weak_ref, never exposed to
+    * vkGetPipelineCacheData) are serialized exactly once by
+    * vk_pipeline_cache_add_object() for disk_cache_put(). Release MSL source
+    * buffers immediately so living pipelines do not pin source text in RAM. */
+   if (vk_shader->pipeline.cache_obj.weak_owner != NULL &&
+       vk_shader->pipeline.cache_obj.weak_owner == vk_dev->mem_cache &&
+       !vk_validate_shader_binaries()) {
+      kk_shader_free_msl(shader);
+      shader->msl_dropped = true;
+   }
+
+   return true;
 }
 
 static VkResult
@@ -2857,16 +2872,29 @@ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
    const uint32_t entrypoint_length = blob_read_uint32(blob);
    const uint32_t code_length = blob_read_uint32(blob);
    data->code_size = blob_read_uint32(blob);
-   data->entrypoint_name = ralloc_array(NULL, char, entrypoint_length);
-   if (data->entrypoint_name == NULL)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (blob->overrun)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
 
-   data->code = ralloc_array(NULL, char, code_length);
-   if (data->code == NULL)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (entrypoint_length > 0) {
+      data->entrypoint_name = ralloc_array(NULL, char, entrypoint_length);
+      if (data->entrypoint_name == NULL)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+   } else {
+      data->entrypoint_name = NULL;
+   }
 
-   blob_copy_bytes(blob, (void *)data->entrypoint_name, entrypoint_length);
-   blob_copy_bytes(blob, (void *)data->code, code_length);
+   if (code_length > 0) {
+      data->code = ralloc_array(NULL, char, code_length);
+      if (data->code == NULL)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+   } else {
+      data->code = NULL;
+   }
+
+   if (entrypoint_length > 0)
+      blob_copy_bytes(blob, (void *)data->entrypoint_name, entrypoint_length);
+   if (code_length > 0)
+      blob_copy_bytes(blob, (void *)data->code, code_length);
 
    if (blob->overrun)
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
@@ -2937,6 +2965,17 @@ kk_deserialize_shader_now(struct vk_device *vk_dev, struct blob_reader *blob,
 
    if (result != VK_SUCCESS)
       goto fail;
+
+   /* All Metal PSOs are built and the shader is already persisted in
+    * disk_cache; release MSL source buffers immediately unless binary
+    * round-trip validation is enabled. */
+   if (!vk_validate_shader_binaries()) {
+      kk_shader_free_msl(shader);
+      if (info.stage == MESA_SHADER_COMPUTE ||
+          info.stage == MESA_SHADER_VERTEX ||
+          info.stage == MESA_SHADER_MESH)
+         shader->msl_dropped = true;
+   }
 
    *shader_out = &shader->vk;
 

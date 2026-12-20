@@ -66,6 +66,8 @@
  * (GUESTHOUSE_KOSM_ARCHIVE_MB). */
 #define KOSM_PIPELINE_GENERATIONS 32
 #define KOSM_PIPELINE_STORE_MB    512
+#define KOSM_PIPELINE_LIB_CACHE_MAX 256u
+#define KOSM_PIPELINE_ARCHIVE_QUEUE_MAX 128u
 #define KOSM_PIPELINE_STORE_VERSION "1"
 #define KOSM_PIPELINE_EXT         "mtl4archive"
 /* Builds the queue keeps in Metal's compiler at once. The rest
@@ -113,17 +115,18 @@ struct recent_compute {
 struct kosm_host_pipelines {
    id<MTLDevice> device;
    id<MTL4Compiler> compiler;    /* builder, no serializer */
-   id<MTL4Compiler> archiver;    /* nil: no archive */
+   /* Owned exclusively by save_queue after opened completes. */
+   id<MTL4Compiler> archiver;    /* nil when idle or no archive */
    id<MTL4PipelineDataSetSerializer> serializer; /* the archiver's */
-   NSArray<id<MTL4Archive>> *archives;           /* opened at start, newest first */
+   bool archiver_enabled;
+   os_unfair_lock archives_lock;
+   NSArray<id<MTL4Archive>> *archives;           /* opened at start + flushed generations */
    NSArray<NSURL *> *archive_urls;               /* their files */
-   _Atomic uint8_t *archive_used;                /* served a pipeline to this process */
+   _Atomic uint64_t archive_used_mask;           /* served a pipeline to this process */
    MTL4CompilerTaskOptions *options;
    NSURL *url;                   /* the archive path */
    NSURL *store;                 /* the folder of this macOS build's and GPU's generations */
    NSURL *work;                  /* private names for Metal's reads and unfinished writes */
-   NSURL *own;                   /* this process's generation, once saved */
-   uint64_t own_bytes;
    uint64_t cap_bytes;
    dispatch_group_t opened;      /* left once the store is open */
    dispatch_queue_t queue;       /* builds, QoS utility */
@@ -132,8 +135,13 @@ struct kosm_host_pipelines {
    dispatch_queue_t save_queue;  /* archiver builds and saves, QoS background */
    dispatch_block_t delayed_save; /* owned and cancelled on save_queue */
    dispatch_group_t inflight;    /* builds, archiver work and the stats timer */
+   _Atomic uint32_t archive_pending;
+   uint32_t archive_queue_max;
+   _Atomic uint64_t last_idle_bump_ns;
    os_unfair_lock lib_lock;
    NSMutableDictionary<NSData *, id<MTLLibrary>> *libraries;
+   NSMutableOrderedSet<NSData *> *libraries_lru;
+   NSUInteger lib_cache_max;
    os_unfair_lock recent_lock;
    struct recent_render *recent;
    unsigned recent_cap;
@@ -382,6 +390,7 @@ store_open(struct kosm_host_pipelines *p)
       p->work = store_work_dir(root);
    if (!p->work) {
       fprintf(stderr, "kosm: cannot prepare %s: no pipeline archive\n", p->store.path.UTF8String);
+      p->archiver_enabled = false;
       p->archiver = nil;
       p->serializer = nil;
       return;
@@ -477,15 +486,120 @@ store_open(struct kosm_host_pipelines *p)
    }
    free(pins);
    free(sizes);
-   p->archive_used = calloc(out.count + 1, 1);
-   p->archive_urls = urls;
-   p->archives = out;
-   if (out.count)
-      p->options.lookupArchives = out;
+   os_unfair_lock_lock(&p->archives_lock);
+   p->archive_urls = [urls copy];
+   p->archives = [out copy];
+   if (out.count) {
+      MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
+      opts.lookupArchives = p->archives;
+      p->options = opts;
+   }
+   os_unfair_lock_unlock(&p->archives_lock);
    p->archive_open_ns = now_ns() - t0;
    p->st.archive_bytes = bytes;
    fprintf(stderr, "kosm: pipeline store %s: %lu archives, %llu bytes, open after %.1f ms\n", p->store.path.UTF8String,
            (unsigned long)out.count, (unsigned long long)bytes, p->archive_open_ns / 1e6);
+}
+
+static MTL4CompilerTaskOptions *
+copy_options(struct kosm_host_pipelines *p)
+{
+   os_unfair_lock_lock(&p->archives_lock);
+   MTL4CompilerTaskOptions *opts = p->options;
+   os_unfair_lock_unlock(&p->archives_lock);
+   return opts;
+}
+
+static void
+purge_libraries(struct kosm_host_pipelines *p)
+{
+   @autoreleasepool {
+      os_unfair_lock_lock(&p->lib_lock);
+      if (p->libraries.count > 0) {
+         [p->libraries removeAllObjects];
+         [p->libraries_lru removeAllObjects];
+      }
+      os_unfair_lock_unlock(&p->lib_lock);
+   }
+}
+
+/* Must only run on save_queue (or during create()). */
+static bool
+ensure_archiver_locked(struct kosm_host_pipelines *p)
+{
+   if (p->archiver && p->serializer)
+      return true;
+   p->archiver = nil;
+   p->serializer = nil;
+   /* Binaries only: with descriptors too, serializeAsArchiveAndFlushToURL
+    * fails (no error given). */
+   MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new];
+   sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+   p->serializer = [p->device newPipelineDataSetSerializerWithDescriptor:sd];
+   if (!p->serializer)
+      return false;
+   MTL4CompilerDescriptor *ad = [MTL4CompilerDescriptor new];
+   ad.label = @"kosm archiver";
+   ad.pipelineDataSetSerializer = p->serializer;
+   NSError *err = nil;
+   p->archiver = [p->device newCompilerWithDescriptor:ad error:&err];
+   if (!p->archiver) {
+      fprintf(stderr, "kosm: no archiver: %s\n", err.localizedDescription.UTF8String);
+      p->serializer = nil;
+      return false;
+   }
+   return true;
+}
+
+static void
+release_archiver_locked(struct kosm_host_pipelines *p)
+{
+   p->archiver = nil;
+   p->serializer = nil;
+}
+
+/* Pin and append a newly saved generation to lookup archives so subsequent
+ * lookups in this process hit it. Runs on save_queue. */
+static void
+attach_generation_locked(struct kosm_host_pipelines *p, NSURL *to)
+{
+   if (!to || !p->work)
+      return;
+   os_unfair_lock_lock(&p->archives_lock);
+   NSUInteger count = p->archives.count;
+   os_unfair_lock_unlock(&p->archives_lock);
+   if (count >= KOSM_PIPELINE_GENERATIONS)
+      return;
+
+   NSURL *pin = [p->work URLByAppendingPathComponent:to.lastPathComponent];
+   if (link(to.fileSystemRepresentation, pin.fileSystemRepresentation) != 0)
+      return;
+   NSError *err = nil;
+   id<MTL4Archive> a = [p->device newArchiveWithURL:pin error:&err];
+   if (!a) {
+      unlink(pin.fileSystemRepresentation);
+      return;
+   }
+   os_unfair_lock_lock(&p->archives_lock);
+   if (p->archives.count >= KOSM_PIPELINE_GENERATIONS) {
+      os_unfair_lock_unlock(&p->archives_lock);
+      unlink(pin.fileSystemRepresentation);
+      return;
+   }
+   NSMutableArray<id<MTL4Archive>> *na =
+      p->archives ? [p->archives mutableCopy] : [NSMutableArray arrayWithCapacity:1];
+   NSMutableArray<NSURL *> *nu =
+      p->archive_urls ? [p->archive_urls mutableCopy] : [NSMutableArray arrayWithCapacity:1];
+   [na addObject:a];
+   [nu addObject:pin];
+   NSArray<id<MTL4Archive>> *immut_a = [na copy];
+   NSArray<NSURL *> *immut_u = [nu copy];
+   MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
+   opts.lookupArchives = immut_a;
+   p->archives = immut_a;
+   p->archive_urls = immut_u;
+   p->options = opts;
+   os_unfair_lock_unlock(&p->archives_lock);
 }
 
 /* Is the pipeline in an opened archive? The generation that has it is the
@@ -493,13 +607,21 @@ store_open(struct kosm_host_pipelines *p)
 static bool
 in_archives(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compute)
 {
+   os_unfair_lock_lock(&p->archives_lock);
+   NSArray<id<MTL4Archive>> *archives = p->archives;
+   NSArray<NSURL *> *urls = p->archive_urls;
+   os_unfair_lock_unlock(&p->archives_lock);
+
    NSUInteger i = 0;
-   for (id<MTL4Archive> a in p->archives) {
+   for (id<MTL4Archive> a in archives) {
       id o = compute ? (id)[a newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d error:nil]
                      : (id)[a newRenderPipelineStateWithDescriptor:d error:nil];
       if (o) {
-         if (!atomic_exchange(&p->archive_used[i], 1))
-            utimes(p->archive_urls[i].fileSystemRepresentation, NULL);
+         if (i < 64) {
+            uint64_t bit = 1ULL << i;
+            if (!(atomic_fetch_or(&p->archive_used_mask, bit) & bit))
+               utimes(urls[i].fileSystemRepresentation, NULL);
+         }
          return true;
       }
       i++;
@@ -619,9 +741,29 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       struct kosm_host_pipelines *p = calloc(1, sizeof(*p));
       p->device = (__bridge id<MTLDevice>)device;
       p->url = archive_url(archive_path);
+      p->archives_lock = OS_UNFAIR_LOCK_INIT;
       p->lib_lock = OS_UNFAIR_LOCK_INIT;
       p->recent_lock = OS_UNFAIR_LOCK_INIT;
       p->libraries = [NSMutableDictionary dictionary];
+      p->libraries_lru = [NSMutableOrderedSet orderedSet];
+      p->lib_cache_max = KOSM_PIPELINE_LIB_CACHE_MAX;
+      const char *lib_max = getenv("GUESTHOUSE_KOSM_LIB_CACHE_MAX");
+      if (lib_max && *lib_max) {
+         char *end = NULL;
+         errno = 0;
+         unsigned long val = strtoul(lib_max, &end, 10);
+         if (errno == 0 && end != lib_max && *end == '\0')
+            p->lib_cache_max = (NSUInteger)val;
+      }
+      p->archive_queue_max = KOSM_PIPELINE_ARCHIVE_QUEUE_MAX;
+      const char *q_max = getenv("GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX");
+      if (q_max && *q_max) {
+         char *end = NULL;
+         errno = 0;
+         unsigned long val = strtoul(q_max, &end, 10);
+         if (errno == 0 && end != q_max && *end == '\0')
+            p->archive_queue_max = (uint32_t)(val > 4096ul ? 4096ul : val);
+      }
       p->inflight = dispatch_group_create();
       p->queue = dispatch_queue_create("kosm.pipelines",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, pipeline_bg_qos(), 0));
@@ -637,21 +779,8 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       NSError *err = nil;
       MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
       cd.label = @"kosm";
-      if (p->url) {
-         /* Binaries only: with descriptors too, serializeAsArchiveAndFlushToURL
-          * fails (no error given). */
-         MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new];
-         sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
-         p->serializer = [p->device newPipelineDataSetSerializerWithDescriptor:sd];
-         MTL4CompilerDescriptor *ad = [MTL4CompilerDescriptor new];
-         ad.label = @"kosm archiver";
-         ad.pipelineDataSetSerializer = p->serializer;
-         p->archiver = [p->device newCompilerWithDescriptor:ad error:&err];
-         if (!p->archiver) {
-            fprintf(stderr, "kosm: no archiver: %s\n", err.localizedDescription.UTF8String);
-            p->serializer = nil;
-         }
-      }
+      if (p->url && ensure_archiver_locked(p))
+         p->archiver_enabled = true;
       p->compiler = [p->device newCompilerWithDescriptor:cd error:&err];
       if (!p->compiler) {
          fprintf(stderr, "kosm: no MTL4Compiler: %s\n", err.localizedDescription.UTF8String);
@@ -708,6 +837,22 @@ library_key(const struct kosm_create_library *rec, const void *bytes,
    return [NSData dataWithBytes:out length:CC_SHA256_DIGEST_LENGTH + 16];
 }
 
+static void save_later(struct kosm_host_pipelines *p);
+
+static void
+schedule_idle_purge(struct kosm_host_pipelines *p)
+{
+   uint64_t now = now_ns();
+   uint64_t prev = atomic_load_explicit(&p->last_idle_bump_ns, memory_order_relaxed);
+   if (now - prev < 250ULL * NSEC_PER_MSEC)
+      return;
+   if (!atomic_compare_exchange_strong_explicit(
+          &p->last_idle_bump_ns, &prev, now,
+          memory_order_relaxed, memory_order_relaxed))
+      return;
+   dispatch_async(p->save_queue, ^{ save_later(p); });
+}
+
 mtl_library *
 kosm_host_library_lookup(struct kosm_host_pipelines *p, const struct kosm_create_library *rec,
                          const void *bytes)
@@ -717,6 +862,13 @@ kosm_host_library_lookup(struct kosm_host_pipelines *p, const struct kosm_create
       NSData *k = library_key(rec, bytes, key);
       os_unfair_lock_lock(&p->lib_lock);
       id<MTLLibrary> lib = p->libraries[k];
+      if (lib) {
+         NSUInteger idx = [p->libraries_lru indexOfObject:k];
+         if (idx != NSNotFound && idx + 1 < p->libraries_lru.count) {
+            [p->libraries_lru removeObjectAtIndex:idx];
+            [p->libraries_lru addObject:k];
+         }
+      }
       os_unfair_lock_unlock(&p->lib_lock);
       if (lib) {
          atomic_fetch_add(&p->st.library_hits, 1);
@@ -737,6 +889,13 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
 
       os_unfair_lock_lock(&p->lib_lock);
       id<MTLLibrary> lib = p->libraries[k];
+      if (lib) {
+         NSUInteger idx = [p->libraries_lru indexOfObject:k];
+         if (idx != NSNotFound && idx + 1 < p->libraries_lru.count) {
+            [p->libraries_lru removeObjectAtIndex:idx];
+            [p->libraries_lru addObject:k];
+         }
+      }
       os_unfair_lock_unlock(&p->lib_lock);
       if (lib) {
          atomic_fetch_add(&p->st.library_hits, 1);
@@ -769,13 +928,24 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
       }
       if (p->dump)
          objc_setAssociatedObject(lib, &dump_key_tag, k, OBJC_ASSOCIATION_RETAIN);
+      bool cached_now = false;
       os_unfair_lock_lock(&p->lib_lock);
       id<MTLLibrary> had = p->libraries[k];
-      if (had)
+      if (had) {
          lib = had; /* another thread made it meanwhile */
-      else
+      } else if (p->lib_cache_max > 0) {
          p->libraries[k] = lib;
+         [p->libraries_lru addObject:k];
+         while (p->libraries_lru.count > p->lib_cache_max) {
+            NSData *evict = [p->libraries_lru objectAtIndex:0];
+            [p->libraries removeObjectForKey:evict];
+            [p->libraries_lru removeObjectAtIndex:0];
+         }
+         cached_now = true;
+      }
       os_unfair_lock_unlock(&p->lib_lock);
+      if (cached_now)
+         schedule_idle_purge(p);
       if (p->dump && !had) {
          NSString *name = hex(key, sizeof(key));
          [[NSData dataWithBytes:bytes length:rec->size]
@@ -794,7 +964,7 @@ static void
 save_now(struct kosm_host_pipelines *p)
 {
    uint64_t dirty = atomic_exchange(&p->dirty, 0);
-   if (!dirty || !p->archiver)
+   if (!dirty || !p->archiver || !p->serializer || !p->work)
       return;
    @autoreleasepool {
       NSFileManager *fm = [NSFileManager defaultManager];
@@ -806,24 +976,34 @@ save_now(struct kosm_host_pipelines *p)
          atomic_fetch_add(&p->dirty, dirty);
          return;
       }
-      /* Named by its bytes; this process's earlier, smaller generation goes. */
+      /* Named by its bytes; keep prior generations since serializer resets below. */
       NSString *h = file_hash(tmp);
       NSURL *to = h ? [p->store URLByAppendingPathComponent:[h stringByAppendingPathExtension:@KOSM_PIPELINE_EXT]] : nil;
       uint64_t bytes = file_size(tmp);
-      if (!to || ![fm createDirectoryAtURL:p->store withIntermediateDirectories:YES attributes:nil error:nil] ||
-          rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) {
+      if (!to || ![fm createDirectoryAtURL:p->store withIntermediateDirectories:YES attributes:nil error:nil]) {
          fprintf(stderr, "kosm: pipeline archive not moved into place: %s\n", strerror(errno));
          [fm removeItemAtURL:tmp error:nil];
          atomic_fetch_add(&p->dirty, dirty);
          return;
       }
-      if (p->own && ![p->own isEqual:to])
-         [fm removeItemAtURL:p->own error:nil];
-      p->own = to;
-      atomic_fetch_add(&p->st.archive_bytes, bytes - p->own_bytes);
-      p->own_bytes = bytes;
+      struct stat st;
+      bool existed = (stat(to.fileSystemRepresentation, &st) == 0);
+      if (existed) {
+         [fm removeItemAtURL:tmp error:nil];
+         utimes(to.fileSystemRepresentation, NULL);
+      } else if (rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) {
+         fprintf(stderr, "kosm: pipeline archive not moved into place: %s\n", strerror(errno));
+         [fm removeItemAtURL:tmp error:nil];
+         atomic_fetch_add(&p->dirty, dirty);
+         return;
+      } else {
+         atomic_fetch_add(&p->st.archive_bytes, bytes);
+      }
       atomic_fetch_add(&p->st.saves, 1);
-      store_trim(p, p->own);
+      store_trim(p, to);
+      attach_generation_locked(p, to);
+      release_archiver_locked(p);
+      purge_libraries(p);
    }
 }
 
@@ -833,18 +1013,18 @@ kosm_host_pipelines_save(struct kosm_host_pipelines *p)
    dispatch_sync(p->save_queue, ^{ save_now(p); });
 }
 
-/* A save a few seconds after the last build of a burst, never during one. */
+/* A save and library cache purge a few seconds after the last build of a burst. */
 static void
 save_later(struct kosm_host_pipelines *p)
 {
-   if (!p->archiver)
-      return;
    uint64_t gen = atomic_load(&p->generation);
    if (p->delayed_save)
       dispatch_block_cancel(p->delayed_save);
    p->delayed_save = dispatch_block_create(0, ^{
-      if (atomic_load(&p->generation) == gen && atomic_load(&p->pending) == 0)
+      if (atomic_load(&p->generation) == gen && atomic_load(&p->pending) == 0) {
          save_now(p);
+         purge_libraries(p);
+      }
    });
    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, KOSM_PIPELINE_SAVE_DELAY_S * NSEC_PER_SEC),
                   p->save_queue, p->delayed_save);
@@ -857,24 +1037,40 @@ save_later(struct kosm_host_pipelines *p)
 static void
 archive_later(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compute)
 {
+   if (p->archive_queue_max == 0)
+      return;
+   uint32_t queued = atomic_load_explicit(&p->archive_pending, memory_order_relaxed);
+   for (;;) {
+      if (queued >= p->archive_queue_max)
+         return;
+      if (atomic_compare_exchange_weak_explicit(
+             &p->archive_pending, &queued, queued + 1,
+             memory_order_acq_rel, memory_order_relaxed))
+         break;
+   }
    atomic_fetch_add(&p->pending, 1);
    dispatch_group_enter(p->inflight);
    dispatch_async(p->save_queue, ^{
       @autoreleasepool {
          NSError *e = nil;
          bool had = in_archives(p, d, compute);
-         id o = had ? nil : compute
-            ? (id)[p->archiver newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d
-                                                 compilerTaskOptions:p->options error:&e]
-            : (id)[p->archiver newRenderPipelineStateWithDescriptor:d compilerTaskOptions:p->options
-                                                               error:&e];
-         if (had)
+         id o = nil;
+         if (had) {
             atomic_fetch_add(&p->st.archive_hits, 1);
+         } else if (ensure_archiver_locked(p)) {
+            MTL4CompilerTaskOptions *opts = copy_options(p);
+            o = compute
+               ? (id)[p->archiver newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d
+                                                    compilerTaskOptions:opts error:&e]
+               : (id)[p->archiver newRenderPipelineStateWithDescriptor:d compilerTaskOptions:opts
+                                                                 error:&e];
+         }
          if (o) {
             atomic_fetch_add(&p->dirty, 1);
             atomic_fetch_add(&p->st.archived, 1);
          }
          atomic_fetch_add(&p->generation, 1);
+         atomic_fetch_sub_explicit(&p->archive_pending, 1, memory_order_release);
          bool last = atomic_fetch_sub(&p->pending, 1) == 1;
          dispatch_group_leave(p->inflight);
          if (last)
@@ -898,7 +1094,7 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
          pl->max_threads = (uint32_t)((id<MTLComputePipelineState>)object).maxTotalThreadsPerThreadgroup;
       pl->object = (__bridge_retained void *)object;
       atomic_fetch_add(&p->st.built, 1);
-      if (p->archiver && d)
+      if (p->archiver_enabled && d)
          archive_later(p, d, what[0] == 'c');
       atomic_store_explicit(&pl->state, PL_BUILT, memory_order_release);
    } else {
@@ -1173,7 +1369,7 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
          fill_color_attachments(d.colorAttachments, r.color_format, r.blend, kosm_hdr_arg(r.hdr));
          /* depth_format, stencil_format: MTL4RenderPipelineDescriptor has none. */
          [p->compiler newRenderPipelineStateWithDescriptor:d
-                                       compilerTaskOptions:p->options
+                                       compilerTaskOptions:copy_options(p)
                                          completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
                                             pipeline_ended(pl, s, e, "render", d);
                                          }];
@@ -1252,7 +1448,7 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
                                                 : MTL4AlphaToCoverageStateDisabled;
          fill_color_attachments(d.colorAttachments, r.color_format, r.blend, pl_arg);
          [p->compiler newRenderPipelineStateWithDescriptor:d
-                                       compilerTaskOptions:p->options
+                                       compilerTaskOptions:copy_options(p)
                                          completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
                                             pipeline_ended(pl, s, e, "mesh", d);
                                          }];
@@ -1344,7 +1540,7 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
          if (max_threads)
             d.maxTotalThreadsPerThreadgroup = max_threads;
          [p->compiler newComputePipelineStateWithDescriptor:d
-                                        compilerTaskOptions:p->options
+                                        compilerTaskOptions:copy_options(p)
                                           completionHandler:^(id<MTLComputePipelineState> s, NSError *e) {
                                              pipeline_ended(pl, s, e, "compute", d);
                                           }];
@@ -1505,13 +1701,13 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
       p->reporter = nil; p->dump_dir = nil; p->device = nil;
       p->compiler = nil; p->archiver = nil; p->serializer = nil;
       p->archives = nil; p->archive_urls = nil; p->store = nil;
-      p->opened = nil; p->own = nil; p->options = nil; p->url = nil;
+      p->opened = nil; p->options = nil; p->url = nil;
       if (p->work)
          [[NSFileManager defaultManager] removeItemAtURL:p->work error:nil];
       p->work = nil;
       p->queue = nil; p->urgent = nil; p->slots = nil;
       p->save_queue = nil; p->inflight = nil; p->libraries = nil;
+      p->libraries_lru = nil;
    }
-   free(p->archive_used);
    free(p);
 }

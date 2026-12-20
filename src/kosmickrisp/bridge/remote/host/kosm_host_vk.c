@@ -1219,11 +1219,29 @@ kvk_resolve_dylib_path(char *out, size_t out_size)
    return true;
 }
 
+static bool
+kvk_weak_pipe_cache_enabled(void)
+{
+   static _Atomic int cached = -1;
+   int v = atomic_load_explicit(&cached, memory_order_relaxed);
+   if (v >= 0)
+      return v != 0;
+   const char *env = getenv("GUESTHOUSE_KOSM_VK_WEAK_PIPE_CACHE");
+   v = (env && strcmp(env, "0") == 0) ? 0 : 1;
+   atomic_store_explicit(&cached, v, memory_order_relaxed);
+   return v != 0;
+}
+
 bool
 kh_vk_host_init(struct kosm_host *h)
 {
    if (!h || !h->device)
       return false;
+
+   /* Host primary command buffers are always recorded with
+    * VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT and reset after completion,
+    * so skip the 64 KiB replay cmd_queue unless explicitly overridden. */
+   setenv("KK_KOSM_PRIMARY_REPLAY", "0", 0);
 
    char path[PATH_MAX];
    if (!kvk_resolve_dylib_path(path, sizeof(path))) {
@@ -3241,6 +3259,8 @@ kvk_build_graphics_pipeline(struct kvk_host_dev *hdev,
       .subpass = r.subpass,
    };
 
+   if (kvk_weak_pipe_cache_enabled())
+      pipe_cache_vk = VK_NULL_HANDLE;
    res = hdev->fn.CreateGraphicsPipelines(hdev->dev, pipe_cache_vk, 1, &gpci, NULL, pipe_out);
 
 gp_cleanup_all:
@@ -3293,6 +3313,8 @@ kvk_build_compute_pipeline(struct kvk_host_dev *hdev,
       .stage = stage,
       .layout = layout_vk,
    };
+   if (kvk_weak_pipe_cache_enabled())
+      pipe_cache_vk = VK_NULL_HANDLE;
    res = hdev->fn.CreateComputePipelines(hdev->dev, pipe_cache_vk, 1, &cpci, NULL, pipe_out);
    free(spec_entries);
    return res;
@@ -5523,8 +5545,10 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       if (old_po)
          kvk_pipe_detach_or_destroy(vk, hdev, old_po, r.pipe_id);
 
+      const bool weak_pc = kvk_weak_pipe_cache_enabled();
       struct kvk_compile_pool *pool = vk->vhost->compile_pool;
-      if (!is_sync && pool && lo->extra && (!rpo || rpo->extra) && (!pco || pco->extra)) {
+      if (!is_sync && pool && lo->extra && (!rpo || rpo->extra) &&
+          (weak_pc || !pco || pco->extra)) {
          struct kvk_compile_job *j = calloc(1, sizeof(*j));
          uint8_t *copy = j ? malloc(size) : NULL;
          if (j && copy) {
@@ -5552,7 +5576,7 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
                j->render_pass = rpo->extra;
                kvk_ref_handle_retain(j->render_pass);
             }
-            if (pco) {
+            if (pco && !weak_pc) {
                j->pipe_cache = pco->extra;
                kvk_ref_handle_retain(j->pipe_cache);
             }
@@ -5573,7 +5597,7 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          hdev, buf, size,
          (VkPipelineLayout)(uintptr_t)lo->vk_handle,
          rpo ? (VkRenderPass)(uintptr_t)rpo->vk_handle : VK_NULL_HANDLE,
-         pco ? (VkPipelineCache)(uintptr_t)pco->vk_handle : VK_NULL_HANDLE,
+         (!weak_pc && pco) ? (VkPipelineCache)(uintptr_t)pco->vk_handle : VK_NULL_HANDLE,
          mod_vks, r.stage_count, &pipe);
       if (res == VK_SUCCESS) {
          if (!kvk_obj_insert(vk, r.pipe_id, KVK_OBJ_PIPELINE, r.dev_id,
@@ -5620,8 +5644,9 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       if (old_po)
          kvk_pipe_detach_or_destroy(vk, hdev, old_po, r.pipe_id);
 
+      const bool weak_pc = kvk_weak_pipe_cache_enabled();
       struct kvk_compile_pool *pool = vk->vhost->compile_pool;
-      if (!is_sync && pool && lo->extra && mo->extra && (!pco || pco->extra)) {
+      if (!is_sync && pool && lo->extra && mo->extra && (weak_pc || !pco || pco->extra)) {
          struct kvk_compile_job *j = calloc(1, sizeof(*j));
          uint8_t *copy = j ? malloc(size) : NULL;
          if (j && copy) {
@@ -5645,7 +5670,7 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
             j->payload_size = size;
             j->layout = lo->extra;
             kvk_ref_handle_retain(j->layout);
-            if (pco) {
+            if (pco && !weak_pc) {
                j->pipe_cache = pco->extra;
                kvk_ref_handle_retain(j->pipe_cache);
             }
@@ -5663,7 +5688,7 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
       VkResult res = kvk_build_compute_pipeline(
          hdev, buf, size,
          (VkPipelineLayout)(uintptr_t)lo->vk_handle,
-         pco ? (VkPipelineCache)(uintptr_t)pco->vk_handle : VK_NULL_HANDLE,
+         (!weak_pc && pco) ? (VkPipelineCache)(uintptr_t)pco->vk_handle : VK_NULL_HANDLE,
          (VkShaderModule)(uintptr_t)mo->vk_handle, &pipe);
       if (res == VK_SUCCESS) {
          if (!kvk_obj_insert(vk, r.pipe_id, KVK_OBJ_PIPELINE, r.dev_id,
@@ -5945,11 +5970,12 @@ kvk_exec_one_op(struct kh_vk_ctx *vk, const uint8_t *buf, uint32_t size,
          return VK_ERROR_DEVICE_LOST;
       if (r.initial_data_size > size - sizeof(r))
          return VK_ERROR_INITIALIZATION_FAILED;
+      const bool weak_pc = kvk_weak_pipe_cache_enabled();
       VkPipelineCacheCreateInfo pcci = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
          .flags = r.flags,
-         .initialDataSize = r.initial_data_size,
-         .pInitialData = r.initial_data_size ? (buf + sizeof(r)) : NULL,
+         .initialDataSize = (!weak_pc && r.initial_data_size) ? r.initial_data_size : 0u,
+         .pInitialData = (!weak_pc && r.initial_data_size) ? (buf + sizeof(r)) : NULL,
       };
       VkPipelineCache pc = VK_NULL_HANDLE;
       VkResult res = hdev->fn.CreatePipelineCache(hdev->dev, &pcci, NULL, &pc);
