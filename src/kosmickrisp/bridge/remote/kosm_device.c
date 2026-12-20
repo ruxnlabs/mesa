@@ -50,15 +50,31 @@ mtl_retain(void *handle)
    return handle;
 }
 
+bool
+kosm_reset_pool_enabled(void)
+{
+   static int cached = -1;
+   int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+   if (v < 0) {
+      const char *e = getenv("KK_CMD_RESET_POOL");
+      v = !(e && (strcmp(e, "0") == 0 || strcmp(e, "false") == 0 ||
+                  strcmp(e, "no") == 0 || strcmp(e, "n") == 0));
+      __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+   }
+   return v != 0;
+}
+
 void
 mtl_release(void *handle)
 {
    struct kosm_object *object = handle;
    if (object != NULL &&
        __atomic_sub_fetch(&object->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+      bool pooled = (object->type & KOSM_OBJ_POOLED) != 0;
       if (object->destroy)
          object->destroy(object);
-      free(object);
+      if (!pooled)
+         free(object);
    }
 }
 
@@ -429,15 +445,41 @@ kosm_as_new(struct kosm_device *dev, uint32_t id)
    return n;
 }
 
+/* Release all objects retained by a recording. Must be called with NO locks
+ * held so object destroy callbacks cannot invert lock order. */
+void
+kosm_rec_release_retained(struct kosm_rec *rec)
+{
+   util_dynarray_foreach(&rec->retained, void *, obj)
+      mtl_release(*obj);
+   if (rec->retained.capacity > KOSM_REC_RETAINED_MAX_CAP) {
+      util_dynarray_fini(&rec->retained);
+      util_dynarray_init(&rec->retained, NULL);
+   } else {
+      util_dynarray_clear(&rec->retained);
+   }
+}
+
 /* A recording completed, or was dropped without a commit: what it held
  * back may go. Called with no locks held so object destroy callbacks cannot
  * invert lock order. */
 void
 kosm_rec_done(struct kosm_device *dev, struct kosm_rec *rec)
 {
-   (void)dev;
-   util_dynarray_foreach(&rec->retained, void *, obj)
-      mtl_release(*obj);
+   kosm_rec_release_retained(rec);
+   if (dev && kosm_reset_pool_enabled()) {
+      pthread_mutex_lock(&dev->life_lock);
+      if (util_dynarray_num_elements(&dev->free_recs, struct kosm_rec *) <
+          KOSM_FREE_REC_MAX) {
+         rec->no = 0;
+         rec->in_flight = 0;
+         rec->closed = false;
+         util_dynarray_append(&dev->free_recs, rec);
+         pthread_mutex_unlock(&dev->life_lock);
+         return;
+      }
+      pthread_mutex_unlock(&dev->life_lock);
+   }
    util_dynarray_fini(&rec->retained);
    free(rec);
 }
@@ -456,6 +498,17 @@ kosm_mul_div_u64(uint64_t a, uint64_t b, uint64_t c, bool round_up)
    uint64_t rem = r * b + (round_up ? c - 1 : 0);
    return q * b + rem / c;
 #endif
+}
+
+static inline void
+pending_dynarray_reset(struct util_dynarray *a)
+{
+   if (a->capacity > KOSM_PENDING_DYNARRAY_CAP) {
+      util_dynarray_fini(a);
+      util_dynarray_init(a, NULL);
+   } else {
+      util_dynarray_clear(a);
+   }
 }
 
 static void
@@ -484,7 +537,6 @@ pending_free(struct kosm_device *dev, struct kosm_pending *p,
          util_dynarray_foreach(&p->stamps, uint64_t *, at)
             STORE_REL(*at, t);
       }
-      util_dynarray_fini(&p->stamps);
    }
    util_dynarray_foreach(&p->callbacks, struct kosm_feedback, f) {
       struct mtl_feedback_data data = {
@@ -502,6 +554,21 @@ pending_free(struct kosm_device *dev, struct kosm_pending *p,
    }
    util_dynarray_foreach(&p->recs, struct kosm_rec *, rec)
       kosm_rec_complete(dev, *rec);
+   if (kosm_reset_pool_enabled()) {
+      pending_dynarray_reset(&p->stamps);
+      pending_dynarray_reset(&p->callbacks);
+      pending_dynarray_reset(&p->recs);
+      pthread_mutex_lock(&dev->queue_lock);
+      if (util_dynarray_num_elements(&dev->free_pending,
+                                     struct kosm_pending *) <
+          KOSM_FREE_PENDING_MAX) {
+         util_dynarray_append(&dev->free_pending, p);
+         pthread_mutex_unlock(&dev->queue_lock);
+         return;
+      }
+      pthread_mutex_unlock(&dev->queue_lock);
+   }
+   util_dynarray_fini(&p->stamps);
    util_dynarray_fini(&p->callbacks);
    util_dynarray_fini(&p->recs);
    free(p);
@@ -878,6 +945,22 @@ device_destroy(struct kosm_object *object)
       pthread_join(dev->drain, NULL);
    }
    kosm_device_poll(dev);
+   pthread_mutex_lock(&dev->life_lock);
+   util_dynarray_foreach(&dev->free_recs, struct kosm_rec *, rec) {
+      util_dynarray_fini(&(*rec)->retained);
+      free(*rec);
+   }
+   util_dynarray_fini(&dev->free_recs);
+   pthread_mutex_unlock(&dev->life_lock);
+   pthread_mutex_lock(&dev->queue_lock);
+   util_dynarray_foreach(&dev->free_pending, struct kosm_pending *, p) {
+      util_dynarray_fini(&(*p)->stamps);
+      util_dynarray_fini(&(*p)->callbacks);
+      util_dynarray_fini(&(*p)->recs);
+      free(*p);
+   }
+   util_dynarray_fini(&dev->free_pending);
+   pthread_mutex_unlock(&dev->queue_lock);
    if (dev->sparse_heap) {
       util_vma_heap_finish(&dev->sparse_pages);
       mtl_release(dev->sparse_heap);
@@ -941,6 +1024,8 @@ mtl_device_create(void)
    util_dynarray_init(&dev->destroys, NULL);
    util_dynarray_init(&dev->free_value_ids, NULL);
    util_dynarray_init(&dev->free_ids, NULL);
+   util_dynarray_init(&dev->free_recs, NULL);
+   util_dynarray_init(&dev->free_pending, NULL);
    util_dynarray_init(&dev->arenas, NULL);
 #ifdef __linux__
    const char *compact = getenv("KOSM_COMPACT_ARENAS");

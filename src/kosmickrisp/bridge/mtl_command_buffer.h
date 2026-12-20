@@ -16,6 +16,7 @@ void mtl_command_allocator_reset(mtl_command_allocator *allocator);
 void mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
                               mtl_command_allocator *allocator);
 void mtl_end_command_buffer(mtl_command_buffer *command_buffer);
+void kosm_cmdbuf_release_stream(mtl_command_buffer *command_buffer);
 
 void mtl_command_resolve_counter_heap(mtl_command_buffer *command_buffer,
                                       mtl_counter_heap *heap,

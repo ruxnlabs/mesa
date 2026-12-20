@@ -27,6 +27,7 @@
 #ifndef KOSM_HOST_SURFACE_H
 #define KOSM_HOST_SURFACE_H 1
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -69,6 +70,42 @@ kosm_host_surface_open(const struct kosm_k_region_new *rec,
 struct kosm_host_surface *
 kosm_host_surface_open_over(const struct kosm_k_region_new *rec, void *buffer,
                            char *why, size_t why_room);
+
+/* Helper-owned scanout surface backed directly by a retained IOSurfaceRef:
+ * retains iosurface (+1) and creates textures via
+ * newTextureWithDescriptor:iosurface:plane:0. */
+struct kosm_host_surface *
+kosm_host_surface_open_iosurface(const struct kosm_k_region_new *rec,
+                                 void *iosurface, char *why, size_t why_room);
+
+/* Opens a read-only multi-planar IOSurface bound by kosm_host_vdec (NV12/P010).
+ * Takes ownership of the caller's +1 IOSurfaceRef on success (releases on error). */
+struct kosm_host_surface *
+kosm_host_surface_open_vdec(const struct kosm_k_region_new *rec,
+                           void *iosurface_ref, uint32_t fourcc,
+                           char *why, size_t why_room);
+
+/* Allocates a scanout-compatible IOSurfaceRef (+1) for BGRA8 / RGBA16F /
+ * BGR10A2 with exact bytesPerRow == pitch and allocSize >= size, or NULL. */
+void *kosm_host_surface_alloc_iosurface(uint32_t width, uint32_t height,
+                                        uint32_t pitch, uint32_t format,
+                                        uint64_t size);
+
+/* Validates an IOSurfaceRef against width, height, pitch, format and size;
+ * outputs its page-aligned base address and allocation size when valid. */
+bool kosm_host_surface_validate_iosurface(void *iosurface, uint32_t width,
+                                          uint32_t height, uint32_t pitch,
+                                          uint32_t format, uint64_t size,
+                                          void **base_out, uint64_t *alloc_out);
+
+/* Retain/release helpers for CoreFoundation IOSurfaceRef from plain C. */
+void *kosm_host_surface_retain_cf(void *iosurface);
+void kosm_host_surface_release_cf(void *iosurface);
+
+/* A shader-read Metal texture (+1) over an IOSurface for display fallback. */
+void *kosm_host_surface_read_iosurface_texture(void *device, void *iosurface,
+                                               uint32_t format, uint32_t width,
+                                               uint32_t height);
 
 /* A texture to read a surface of the helper's own through, for the display:
  * 2D, one level, shader read, over `buffer` (an id<MTLBuffer> over the

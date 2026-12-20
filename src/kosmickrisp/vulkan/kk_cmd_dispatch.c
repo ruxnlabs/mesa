@@ -28,7 +28,7 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
 
    if (desc->push_dirty)
       kk_cmd_buffer_flush_push_descriptors(cmd, desc);
-#if KK_PVG
+#if KK_PVG_TRACKING
    struct kk_shader *cs = cmd->state.shaders[MESA_SHADER_COMPUTE];
    uint32_t mask = cs ? cs->info.used_tex_sets_mask : ~0u;
    if (cmd->in_meta)
@@ -85,6 +85,7 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
 
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
 
+   cmd->cs_used = true;
    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
    desc->root_dirty |= desc->root.cs.base_group[0] != baseGroupX;
    desc->root_dirty |= desc->root.cs.base_group[1] != baseGroupY;
@@ -136,6 +137,7 @@ kk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
 
+   cmd->cs_used = true;
    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
    desc->root_dirty |= desc->root.cs.base_group[0] != 0;
    desc->root_dirty |= desc->root.cs.base_group[1] != 0;

@@ -2973,6 +2973,7 @@ kk_device_xfb_kernel(struct kk_device *dev, enum kk_xfb_kernel kernel)
 void
 kk_cmd_bind_compute_shader(struct kk_cmd_buffer *cmd, struct kk_shader *shader)
 {
+   cmd->cs_used = true;
    cmd->state.shaders[MESA_SHADER_COMPUTE] = shader;
 }
 
@@ -2981,6 +2982,7 @@ kk_cmd_bind_graphics_shader(struct kk_cmd_buffer *cmd,
                             const mesa_shader_stage stage,
                             struct kk_shader *shader)
 {
+   cmd->gfx_used = true;
    cmd->state.shaders[stage] = shader;
    cmd->state.dirty_shaders |= BITFIELD_BIT(stage);
 

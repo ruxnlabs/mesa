@@ -163,6 +163,15 @@ kosm_rec_complete(struct kosm_device *dev, struct kosm_rec *rec)
       kosm_rec_done(dev, rec);
 }
 
+static inline void
+retained_ht_reset(struct kosm_cmdbuf *cb)
+{
+   if (++cb->retained_gen == 0u) {
+      memset(cb->retained_ht, 0, sizeof(cb->retained_ht));
+      cb->retained_gen = 1u;
+   }
+}
+
 /* The stream's chunks go back once the helper read past the last commit
  * that named them, or at once if none did. */
 static void
@@ -196,10 +205,16 @@ stream_drop(struct kosm_cmdbuf *cb)
       rec_close(dev, cb->rec);
       cb->rec = NULL;
    }
-   memset(cb->retained_cache, 0, sizeof(cb->retained_cache));
-   cb->retained_cache_next = 0;
+   retained_ht_reset(cb);
    cb->committed = false;
    cb->at = cb->end = NULL;
+}
+
+void
+kosm_cmdbuf_release_stream(mtl_command_buffer *command_buffer)
+{
+   if (command_buffer)
+      stream_drop((struct kosm_cmdbuf *)command_buffer);
 }
 
 /* --- the stream writer --------------------------------------------------- */
@@ -251,17 +266,22 @@ rec_retain_obj(struct kosm_cmdbuf *cb, void *obj)
 {
    if (!cb->rec || !obj)
       return;
-   if (cb->retained_cache[0] == obj || cb->retained_cache[1] == obj ||
-       cb->retained_cache[2] == obj || cb->retained_cache[3] == obj)
+   const uint32_t idx =
+      (uint32_t)(((uintptr_t)obj >> 6) ^ ((uintptr_t)obj >> 12)) & 63u;
+   if (cb->retained_ht[idx].gen == cb->retained_gen &&
+       cb->retained_ht[idx].obj == obj)
       return;
-   cb->retained_cache[cb->retained_cache_next & 3] = obj;
-   cb->retained_cache_next = (uint8_t)((cb->retained_cache_next + 1) & 3);
    util_dynarray_foreach(&cb->rec->retained, void *, p) {
-      if (*p == obj)
+      if (*p == obj) {
+         cb->retained_ht[idx].obj = obj;
+         cb->retained_ht[idx].gen = cb->retained_gen;
          return;
+      }
    }
    mtl_retain(obj);
    util_dynarray_append(&cb->rec->retained, obj);
+   cb->retained_ht[idx].obj = obj;
+   cb->retained_ht[idx].gen = cb->retained_gen;
 }
 
 /* One-word form with the id in arg below 0x10000, else two words. */
@@ -326,10 +346,91 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
 {
    struct kosm_cmdbuf *cb = command_buffer;
    struct kosm_device *dev = cb->dev;
-   stream_drop(cb);
+   const bool pool_reuse = kosm_reset_pool_enabled();
+
+   util_dynarray_foreach(&cb->tables, struct kosm_table *, t) {
+      if ((*t)->cb == cb) {
+         (*t)->cb = NULL;
+         (*t)->rec = 0;
+      }
+      mtl_release(*t);
+   }
+   util_dynarray_clear(&cb->tables);
+
+   const unsigned nchunks =
+      util_dynarray_num_elements(&cb->chunks, struct kosm_chunk);
+   const bool keep_first =
+      pool_reuse && nchunks > 0 &&
+      (!cb->committed || kosm_device_consumed(dev) >= cb->last_commit_pos);
+   if (keep_first) {
+      struct kosm_chunk first =
+         *util_dynarray_element(&cb->chunks, struct kosm_chunk, 0);
+      if (nchunks > 1) {
+         pthread_mutex_lock(&dev->mem_lock);
+         for (unsigned i = 1; i < nchunks; i++) {
+            chunk_put_locked(
+               dev, *util_dynarray_element(&cb->chunks, struct kosm_chunk, i));
+         }
+         pthread_mutex_unlock(&dev->mem_lock);
+         cb->chunks.size = sizeof(struct kosm_chunk);
+      }
+      cb->cur = first;
+   } else if (nchunks > 0) {
+      pthread_mutex_lock(&dev->mem_lock);
+      util_dynarray_foreach(&cb->chunks, struct kosm_chunk, c) {
+         if (cb->committed) {
+            struct kosm_returning r = {.pos = cb->last_commit_pos, .chunk = *c};
+            util_dynarray_append(&dev->returning_chunks, r);
+            STORE_REL(&dev->reclaim_pending, true);
+         } else {
+            chunk_put_locked(dev, *c);
+         }
+      }
+      pthread_mutex_unlock(&dev->mem_lock);
+      util_dynarray_clear(&cb->chunks);
+   }
+   cb->committed = false;
+
+   struct kosm_rec *rec = NULL;
+   if (cb->rec) {
+      struct kosm_rec *old = cb->rec;
+      cb->rec = NULL;
+      pthread_mutex_lock(&dev->life_lock);
+      bool idle = old->in_flight == 0;
+      if (idle && pool_reuse) {
+         pthread_mutex_unlock(&dev->life_lock);
+         kosm_rec_release_retained(old);
+         rec = old;
+      } else {
+         old->closed = true;
+         pthread_mutex_unlock(&dev->life_lock);
+         if (idle)
+            kosm_rec_done(dev, old);
+      }
+   }
+   if (!rec && pool_reuse) {
+      pthread_mutex_lock(&dev->life_lock);
+      if (util_dynarray_num_elements(&dev->free_recs, struct kosm_rec *) > 0)
+         rec = util_dynarray_pop(&dev->free_recs, struct kosm_rec *);
+      pthread_mutex_unlock(&dev->life_lock);
+   }
+   if (!rec) {
+      rec = calloc(1, sizeof(*rec));
+      if (!rec) {
+         cb->at = cb->end = NULL;
+         cb->failed = true;
+         return;
+      }
+      util_dynarray_init(&rec->retained, NULL);
+   }
+   rec->in_flight = 0;
+   rec->closed = false;
+   rec->no = __atomic_fetch_add(&dev->next_rec, 1, __ATOMIC_RELAXED);
+   cb->rec = rec;
+   cb->rec_no = rec->no;
+
    cb->failed = cb->ended = false;
-   memset(cb->retained_cache, 0, sizeof(cb->retained_cache));
-   cb->retained_cache_next = 0;
+   retained_ht_reset(cb);
    cb->encoder_has_ts = false;
    cb->records = cb->bytes = 0;
    cb->table = 0;
@@ -339,21 +440,14 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cb->extra_jumps = 0;
    cb->mesh_body = false;
 
-   struct kosm_rec *rec = calloc(1, sizeof(*rec));
-   if (!rec) {
-      cb->failed = true;
-      return;
+   if (!keep_first) {
+      if (!kosm_chunk_get(dev, &cb->cur)) {
+         cb->at = cb->end = NULL;
+         cb->failed = true;
+         return;
+      }
+      util_dynarray_append(&cb->chunks, cb->cur);
    }
-   util_dynarray_init(&rec->retained, NULL);
-   rec->no = __atomic_fetch_add(&dev->next_rec, 1, __ATOMIC_RELAXED);
-   cb->rec = rec;
-   cb->rec_no = rec->no;
-
-   if (!kosm_chunk_get(dev, &cb->cur)) {
-      cb->failed = true;
-      return;
-   }
-   util_dynarray_append(&cb->chunks, cb->cur);
    cb->first = (struct kosm_ref){cb->cur.region->base.id, cb->cur.offset};
    cb->at = cb->cur.region->base.cpu + cb->cur.offset;
    cb->end = cb->at + KOSM_CHUNK_BYTES;
@@ -561,9 +655,11 @@ static void
 encoder_destroy(struct kosm_object *object)
 {
    struct kosm_encoder *e = (struct kosm_encoder *)object;
-   if (e->cb->encoder == e)
-      e->cb->encoder = NULL;
-   mtl_release(e->cb);
+   struct kosm_cmdbuf *cb = e->cb;
+   if (cb->encoder == e)
+      cb->encoder = NULL;
+   e->cb = NULL;
+   mtl_release(cb);
 }
 
 static void
@@ -595,8 +691,22 @@ encoder_state_reset(struct kosm_cmdbuf *cb)
 static struct kosm_encoder *
 encoder_new(struct kosm_cmdbuf *cb, bool render)
 {
-   struct kosm_encoder *e =
-      kosm_object_new(sizeof(*e), KOSM_T_ENCODER, encoder_destroy);
+   struct kosm_encoder *e = NULL;
+   if (kosm_reset_pool_enabled()) {
+      for (unsigned i = 0; i < ARRAY_SIZE(cb->enc_slot); i++) {
+         if (__atomic_load_n(&cb->enc_slot[i].base.refs,
+                             __ATOMIC_ACQUIRE) == 0) {
+            e = &cb->enc_slot[i];
+            memset(e, 0, sizeof(*e));
+            e->base.type = KOSM_T_ENCODER | KOSM_OBJ_POOLED;
+            e->base.refs = 1;
+            e->base.destroy = encoder_destroy;
+            break;
+         }
+      }
+   }
+   if (!e)
+      e = kosm_object_new(sizeof(*e), KOSM_T_ENCODER, encoder_destroy);
    if (!e)
       return NULL;
    e->cb = mtl_retain(cb);
@@ -1808,6 +1918,14 @@ mtl_new_commit_options(void)
 }
 
 void
+kosm_commit_options_clear(mtl_commit_options *options)
+{
+   struct kosm_commit_options *o = options;
+   if (o)
+      util_dynarray_clear(&o->feedback);
+}
+
+void
 mtl_commit_options_add_feedback_handler(mtl_commit_options *options,
                                         mtl_feedback_handler_callback callback,
                                         void *data)
@@ -1997,23 +2115,43 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          }
       }
 
-      struct kosm_pending *p = calloc(1, sizeof(*p));
-      if (!p) {
-         if (reserved_feedback) {
-            pthread_mutex_lock(&dev->queue_lock);
-            if (dev->feedback_in_flight)
-               dev->feedback_in_flight--;
-            pthread_mutex_unlock(&dev->queue_lock);
+      struct kosm_pending *p = NULL;
+      if (kosm_reset_pool_enabled()) {
+         pthread_mutex_lock(&dev->queue_lock);
+         if (util_dynarray_num_elements(&dev->free_pending,
+                                        struct kosm_pending *) > 0)
+            p = util_dynarray_pop(&dev->free_pending, struct kosm_pending *);
+         pthread_mutex_unlock(&dev->queue_lock);
+      }
+      if (p) {
+         p->commit_no = 0;
+         p->queue = 0;
+         p->feedback = false;
+         p->have_record = false;
+         p->failed = false;
+         memset(&p->record, 0, sizeof(p->record));
+         util_dynarray_clear(&p->callbacks);
+         util_dynarray_clear(&p->recs);
+         util_dynarray_clear(&p->stamps);
+      } else {
+         p = calloc(1, sizeof(*p));
+         if (!p) {
+            if (reserved_feedback) {
+               pthread_mutex_lock(&dev->queue_lock);
+               if (dev->feedback_in_flight)
+                  dev->feedback_in_flight--;
+               pthread_mutex_unlock(&dev->queue_lock);
+            }
+            return;
          }
-         return;
+         util_dynarray_init(&p->callbacks, NULL);
+         util_dynarray_init(&p->recs, NULL);
+         util_dynarray_init(&p->stamps, NULL);
       }
       p->queue = q->index;
       p->feedback = want && reserved_feedback;
       /* only the last part calls back: it carries every part's failure */
       p->failed = failed || (any_failed && last);
-      util_dynarray_init(&p->callbacks, NULL);
-      util_dynarray_init(&p->recs, NULL);
-      util_dynarray_init(&p->stamps, NULL);
       if (feedback && last)
          util_dynarray_append_dynarray(&p->callbacks, &o->feedback);
       for (uint32_t i = 0; stamped && i < n; i++)

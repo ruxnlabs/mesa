@@ -165,9 +165,15 @@ kk_resolve_store_url(id<MTLDevice> dev)
       return [NSURL fileURLWithPath:[NSString stringWithUTF8String:override_dir]
                         isDirectory:YES];
 
+   /* Keep split pipelines alongside the helper's other per-instance caches.
+    * The kit supplies its own support directory but inherits the Mac's HOME. */
+   const char *support = getenv("GUESTHOUSE_SUPPORT_DIR");
    const char *home = getenv("HOME");
    NSString *base_dir = nil;
-   if (home && home[0] != '\0') {
+   if (support && support[0] != '\0') {
+      base_dir = [[NSString stringWithUTF8String:support]
+         stringByAppendingPathComponent:@"kosm/vk-split-pipelines"];
+   } else if (home && home[0] != '\0') {
       base_dir = [[NSString stringWithUTF8String:home]
          stringByAppendingPathComponent:
             @"Library/Application Support/Guesthouse/kosm/vk-split-pipelines"];

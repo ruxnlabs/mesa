@@ -105,6 +105,7 @@ struct kh_obj {
     * path, bridge/pvg/mtl_heap.c) */
    uint8_t planes, level_base;
    uint32_t plane_base;
+   uint32_t root_tex_id;              /* underlying parent texture id (views & textures) */
    uint64_t gpu_resource_id;          /* cached MTLResourceID._impl (textures, views, AS) */
    /* argument tables */
    uint32_t max_buffers;
@@ -215,6 +216,7 @@ enum kh_flush_reason {
    KH_FLUSH_COMPILE_WAIT,
    KH_FLUSH_ERROR,
    KH_FLUSH_DISABLED,
+   KH_FLUSH_ADAPTIVE_IDLE,
    KH_FLUSH_COUNT,
 };
 
@@ -269,6 +271,8 @@ struct kh_queue {
    _Atomic bool stop;
    /* ring thread (or kvk-decode for Split-ICD contexts) */
    _Atomic uint64_t handed;           /* last commit_no handed */
+   /* encode thread -> ring thread adaptive coalescing visibility */
+   _Atomic uint64_t submitted_seq;    /* highest commit_no submitted to Metal */
    /* encode thread only */
    void *allocator[KH_ALLOCATORS];
    uint64_t allocator_commit[KH_ALLOCATORS]; /* the last commit encoded with it */
@@ -403,6 +407,19 @@ struct kh_ctx {
    struct kh_vk_ctx *vk;
 };
 
+/* The ring thread's priority (kosm_host_ring.c, raise_follow); ring thread
+ * only except published, which tests read. */
+enum { KH_RAISE_OFF, KH_RAISE_UP, KH_RAISE_DOWN, KH_RAISE_RT };
+struct kh_raise {
+   int mode;                           /* the switch's value applied */
+   int state;                          /* KH_RAISE_* */
+   _Atomic int published;              /* state, for other threads */
+   int started_pri, task_pri;          /* as started; at importance 0 */
+   bool touched;                       /* a policy was set: the class is gone */
+   uint64_t win_begin, win_slept;      /* the window, and its time asleep */
+   uint64_t logged_ns, changes, raises, lowers;
+};
+
 struct kosm_host {
    struct kosm_host_config cfg;
    struct kh_gpu_history gpu_history;
@@ -415,6 +432,7 @@ struct kosm_host {
    struct kosm_host_pipelines *pipelines;
    pthread_t ring_thread;
    mach_port_t ring_port;
+   struct kh_raise raise;
    _Atomic bool stop;
    int kick_pipe[2];
    struct kh_ctx *ctx[KOSM_MAX_CONTEXTS]; /* written by the ring thread under
@@ -461,6 +479,9 @@ struct kosm_host {
       _Atomic uint64_t coalesce_commits, coalesce_submits,
          coalesce_max_batch, coalesce_max_cmds;
       _Atomic uint64_t coalesce_flush[KH_FLUSH_COUNT];
+      _Atomic uint64_t adaptive_flush_idle, adaptive_coalesced_batches,
+         adaptive_max_batch;
+      _Atomic uint64_t rp_total, rp_merged;
    } st;
    uint64_t show_seq;                    /* ring thread: the last K_SHOW's seq */
    /* surfaces of the helper's own keeping (kosm_host_own.c); own is NULL
@@ -475,6 +496,14 @@ struct kosm_host {
    uint32_t own_fp16_align;              /* verified Metal row alignment, zero when disabled */
    uint32_t own_live;
    uint64_t own_made;
+   bool own_zero_copy;                   /* zero-copy IOSurface backing enabled */
+   kosm_host_surface_alloc_fn own_surface_alloc;
+   void *own_surface_alloc_user;
+   uint32_t own_mode_w[KOSM_MODES_MOST];
+   uint32_t own_mode_h[KOSM_MODES_MOST];
+   uint32_t own_mode_count;
+   uint32_t own_last_show_w;
+   uint32_t own_last_show_h;
    uint32_t show_complaints;             /* ring thread: refusals logged */
    uint32_t ctx_wait_complaints;         /* ring thread: unarrived QUEUE_WAIT_CTX logged */
    _Atomic uint64_t encode_cpu_retired;  /* CPU of encode threads that ended */
@@ -523,6 +552,9 @@ void kh_dump(uint32_t type, uint32_t ctx, uint32_t region, uint64_t where,
 /* GUESTHOUSE_KOSM_CLOSE_INLINE=1 (or its switch file): the ring thread
  * closes a context itself, as before the closer thread */
 bool kh_close_inline(void);
+/* GUESTHOUSE_KOSM_RAISE (or GUESTHOUSE_KOSM_RING_QOS): 1 default bounded
+ * timeshare 63, 2 RT, 0 off. */
+int kh_ring_qos(void);
 struct kh_obj *kh_obj_get(struct kh_ctx *c, uint32_t id, uint32_t kind);
 struct kh_region *kh_region_get(struct kh_ctx *c, uint32_t id);
 /* a context ring record (already copied, words checked): 0 or KOSM_ERR_* */
@@ -561,7 +593,13 @@ void kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w);
 void kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason);
 void kh_coalesce_skip_all(struct kh_queue *q);
 void kh_staged_flush(struct kh_ctx *c);
+int kh_coalesce_config_mode(void);
+uint32_t kh_adaptive_coalesce_target(int config_mode, uint64_t in_flight,
+                                     bool is_vk_split, bool sem_chained);
+uint32_t kh_queue_coalesce_target(const struct kh_queue *q,
+                                  bool *adaptive_idle_out);
 uint32_t kh_commit_coalesce_max(void);
+bool kh_rp_merge_enabled(void);
 bool kh_imp_cache_enabled(void);
 /* how many commits a queue's encode thread may be ahead of Metal's
  * completions (1..KH_AHEAD) */
@@ -601,10 +639,19 @@ void kh_own_new(struct kosm_host *h, const struct kosm_k_surface_new *rec);
 void kh_own_free(struct kosm_host *h, const struct kosm_k_surface_free *rec);
 /* a buffer (+1) over the surface a SURFACE region's record names with
  * KOSM_SURFACE_OWN, after the record was held against the surface; NULL with
- * a reason */
+ * a reason. When zero-copy IOSurface backing is active for the surface,
+ * *iosurface_out receives a retained IOSurfaceRef (+1) and the returned buffer
+ * wraps the IOSurface's base address with own_unref lifetime. */
+void *kh_own_region_open(struct kosm_host *h,
+                         const struct kosm_k_region_new *rec,
+                         void **iosurface_out, char *why, size_t why_len);
 void *kh_own_region_buffer(struct kosm_host *h,
                            const struct kosm_k_region_new *rec, char *why,
                            size_t why_len);
+void kh_own_note_modes(struct kosm_host *h, const uint64_t *modes,
+                       uint32_t count);
+void kh_own_note_show_size(struct kosm_host *h, uint32_t width,
+                           uint32_t height);
 /* whether a K_SHOW's words are those of a live surface of the helper's own */
 bool kh_own_shows(struct kosm_host *h, uint32_t mapping_id, uint32_t width,
                   uint32_t height, uint32_t pitch, uint32_t format);

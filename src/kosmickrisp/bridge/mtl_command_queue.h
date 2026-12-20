@@ -13,6 +13,7 @@
 
 /* MTL4CommitOptions */
 mtl_commit_options *mtl_new_commit_options(void);
+void kosm_commit_options_clear(mtl_commit_options *options);
 void
 mtl_commit_options_add_feedback_handler(mtl_commit_options *options,
                                         mtl_feedback_handler_callback callback,

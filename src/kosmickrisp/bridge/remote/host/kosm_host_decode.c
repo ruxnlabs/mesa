@@ -17,6 +17,7 @@
 #include "kosm_host_priv.h"
 #include "kosm_host_pipeline.h"
 #include "kosm_host_surface.h"
+#include "kosm_host_vdec.h"
 
 #include <mach/mach_time.h>
 #include <math.h>
@@ -768,12 +769,36 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
        * record against it); no buffer, no GPU address */
       char why[160] = "";
       if (rn->mapping_id & KOSM_SURFACE_OWN) {
-         /* one of the helper's own keeping (1.9): a buffer of this region's
-          * over the surface's pages, which the region's textures are laid
-          * over; the buffer holds the pages until Metal lets go of it */
-         r->over = kh_own_region_buffer(h, rn, why, sizeof(why));
-         if (r->over)
-            r->surface = kosm_host_surface_open_over(rn, r->over, why, sizeof(why));
+         if (kh_vdec_is_surface(rn->mapping_id)) {
+            uint32_t vw = 0, vh = 0, vfourcc = 0;
+            void *iosurf = kh_vdec_retain_iosurface(rn->mapping_id, &vw, &vh, &vfourcc);
+            if (iosurf)
+               r->surface = kosm_host_surface_open_vdec(rn, iosurf, vfourcc, why, sizeof(why));
+            if (!r->surface) {
+               kh_log(h, KOSM_HOST_LOG_WARN, "ctx %u: vdec surface region %u refused: %s",
+                      c->index, id, iosurf ? why : "vdec surface not bound");
+               status = KOSM_ERR_REGION;
+               goto answer;
+            }
+            atomic_store_explicit(&c->regions[id], r, memory_order_release);
+            goto answer;
+         }
+         /* one of the helper's own keeping (1.9): either backed directly by a
+          * helper-owned IOSurface for zero-copy scanout, or a buffer over the
+          * surface's guest pages; r->over holds the kh_own reference until
+          * Metal lets go of it */
+         void *iosurface = NULL;
+         r->over = kh_own_region_open(h, rn, &iosurface, why, sizeof(why));
+         if (r->over) {
+            if (iosurface) {
+               r->surface = kosm_host_surface_open_iosurface(rn, iosurface, why,
+                                                             sizeof(why));
+               kosm_host_surface_release_cf(iosurface);
+            } else {
+               r->surface = kosm_host_surface_open_over(rn, r->over, why,
+                                                        sizeof(why));
+            }
+         }
          if (!r->surface) {
             kh_log(h, KOSM_HOST_LOG_WARN, "ctx %u: surface region %u refused: %s",
                    c->index, id, why);
@@ -1007,6 +1032,7 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
    o->type = t->type;
    o->levels = t->levels;
    o->samples = t->samples;
+   o->root_tex_id = o->id;
 
    const bool want_region = t->memory.region != KOSM_REGION_PRIVATE &&
                             !(t->flags & KOSM_TEXTURE_HEAP) &&
@@ -1144,6 +1170,52 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
    uint32_t status = o->mtl ? KOSM_ERR_NONE : KOSM_ERR_NO_MEMORY;
    err = publish(c, o);
    value_write(c, t->id, t->serial, value, err ? err : status);
+   return err;
+}
+
+static uint32_t
+vdec_import_texture(struct kh_ctx *c, const struct kosm_vdec_import *v,
+                    uint32_t plane)
+{
+   if (plane > KOSM_VDEC_PLANE_BGRA || v->flags) {
+      kh_why(c, "vdec import: bad plane %u or flags %#x", plane, v->flags);
+      return KOSM_ERR_RANGE;
+   }
+   if (!kh_vdec_is_surface(v->surface_id)) {
+      kh_why(c, "vdec import: surface %#x not in vdec range", v->surface_id);
+      return KOSM_ERR_REGION;
+   }
+   struct kh_obj *o;
+   uint32_t err = new_obj(c, v->id, KH_TEXTURE, &o);
+   if (err)
+      return err;
+
+   uint32_t w = 0, h = 0, mtl_fmt = 0;
+   o->mtl = kh_vdec_retain_plane_texture(c->host, v->surface_id, plane, &w, &h,
+                                         &mtl_fmt);
+   if (!o->mtl) {
+      kh_why(c, "vdec import: surface %#x plane %u not bound", v->surface_id,
+             plane);
+      free(o);
+      return KOSM_ERR_REGION;
+   }
+   o->width = w;
+   o->height = h;
+   o->depth = 1;
+   o->layers = 1;
+   o->format = (uint16_t)mtl_fmt;
+   o->type = MTL_TEXTURE_TYPE_2D;
+   o->levels = 1;
+   o->samples = 1;
+   o->root_tex_id = o->id;
+   o->resident = 1;
+   mtl_residency_set_add_allocation(c->residency, o->mtl);
+   c->residency_dirty = true;
+
+   uint64_t value = mtl_texture_get_gpu_resource_id(o->mtl);
+   o->gpu_resource_id = value;
+   err = publish(c, o);
+   value_write(c, v->id, v->serial, value, err ? err : KOSM_ERR_NONE);
    return err;
 }
 
@@ -1291,6 +1363,7 @@ create_view(struct kh_ctx *c, const struct kosm_create_view *v)
    o->format = v->pixel_format;
    o->samples = v->samples;
    o->type = p->type;
+   o->root_tex_id = p->root_tex_id ? p->root_tex_id : p->id;
    if (why) {
       /* what the view was and the check that failed; a few lines a
        * context, then one that says the rest are not written */
@@ -2373,7 +2446,7 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
       mtl_residency_set_commit(c->residency);
       c->residency_dirty = false;
    }
-   const uint32_t max_c = kh_commit_coalesce_max();
+   const uint32_t max_c = kh_queue_coalesce_target(&c->q[queue], NULL);
    if (!sparse && max_c > 1) {
       if (c->staged_head &&
           (c->staged_count >= max_c || c->staged_cmds + count > KH_COALESCE_MAX_CMDS))
@@ -2617,6 +2690,9 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
    case KOSM_OP_CREATE_BUFFER:
       FIXED(struct kosm_create_buffer);
       return create_buffer(c, (const void *)rec, arg);
+   case KOSM_OP_VDEC_IMPORT:
+      FIXED(struct kosm_vdec_import);
+      return vdec_import_texture(c, (const void *)rec, arg);
    case KOSM_OP_DESTROY:
       return destroy(c, rec, words, arg);
    case KOSM_OP_COMMIT:
@@ -2651,6 +2727,45 @@ struct kh_table_state {
    uint32_t set;                    /* bit per binding */
 };
 
+#define KH_RP_DIRTY_RASTER        (1u << 0)
+#define KH_RP_DIRTY_DEPTH_STENCIL (1u << 1)
+#define KH_RP_DIRTY_STENCIL_REF   (1u << 2)
+#define KH_RP_DIRTY_DEPTH_BIAS    (1u << 3)
+#define KH_RP_DIRTY_DEPTH_BOUNDS  (1u << 4)
+#define KH_RP_DIRTY_BLEND_COLOR   (1u << 5)
+#define KH_RP_DIRTY_FILL_MODE     (1u << 6)
+#define KH_RP_DIRTY_VIEWPORTS     (1u << 7)
+#define KH_RP_DIRTY_SCISSORS      (1u << 8)
+
+struct kh_rp_att_sig {
+   void *mtl;
+   uint32_t tex_id;
+   uint32_t root_tex_id;
+   uint16_t format;
+   uint8_t samples;
+   uint32_t level;
+   uint32_t slice;
+   uint32_t plane;
+   bool is_3d;
+   uint8_t init_store;
+   uint8_t eff_store;
+};
+
+struct kh_rp_sig {
+   uint32_t color_mask;
+   bool has_depth;
+   bool has_stencil;
+   bool has_vis;
+   struct kosm_ref vis_ref;
+   uint16_t width, height, layers;
+   uint8_t raster_samples;
+   uint8_t positions;
+   struct mtl_sample_position pos[16];
+   struct kh_rp_att_sig color[KOSM_MAX_COLOR];
+   struct kh_rp_att_sig depth;
+   struct kh_rp_att_sig stencil;
+};
+
 struct kh_stream {
    struct kh_ctx *c;
    struct kh_region *r;               /* current chunk's region */
@@ -2667,6 +2782,10 @@ struct kh_stream {
    void *cmd;
    void *enc;
    uint32_t enc_kind;                 /* 0 none, 1 render, 2 compute */
+   bool rp_deferred;                  /* render endEncoding deferred for RP merge */
+   bool rp_mergeable;                 /* active render pass is hazard-free for merge */
+   uint32_t rp_state_dirty;           /* KH_RP_DIRTY_* state modified in active RP */
+   struct kh_rp_sig rp_sig;           /* active render pass attachment/area signature */
    uint32_t rt_width, rt_height;
    uint32_t rt_samples;               /* the pass's raster sample count */
    struct kh_obj *render_pipeline, *compute_pipeline;
@@ -2813,6 +2932,29 @@ kh_close_inline(void)
    return switch_value(&sw) > 0;
 }
 
+/* The ring thread's priority (kosm_host_ring.c, raise_follow). 1 (default):
+ * timeshare 63 while the thread sleeps most of its 20 ms window, base priority
+ * while it works more than half of it; 2: time-constraint RT for comparison;
+ * 0: as started (USER_INITIATED QoS). Checks GUESTHOUSE_KOSM_RAISE first,
+ * falling back to GUESTHOUSE_KOSM_RING_QOS (and switch files). */
+int
+kh_ring_qos(void)
+{
+   static struct kh_switch sw_raise = {"GUESTHOUSE_KOSM_RAISE",
+                                       "GUESTHOUSE_KOSM_RAISE_FILE",
+                                       "raise", 1, -1};
+   static struct kh_switch sw_legacy = {"GUESTHOUSE_KOSM_RING_QOS",
+                                        "GUESTHOUSE_KOSM_RING_QOS_FILE",
+                                        "ring-qos", 1, -1};
+   const char *e_raise = getenv(sw_raise.env);
+   const char *f_raise = getenv(sw_raise.file_env);
+   if (e_raise || f_raise)
+      return switch_value(&sw_raise);
+   if (getenv(sw_legacy.env) || getenv(sw_legacy.file_env))
+      return switch_value(&sw_legacy);
+   return switch_value(&sw_raise);
+}
+
 /* On unless GUESTHOUSE_KOSM_LATE_BARRIER=0; switch file
  * GUESTHOUSE_KOSM_LATE_BARRIER_FILE or kosm/late-barrier (0 or 1). */
 static int
@@ -2824,20 +2966,99 @@ late_barrier(void)
    return switch_value(&sw) > 0;
 }
 
-/* Multi-commit coalescing: 0 disables (1 commit/submit), 1 (default) enables
- * up to KH_COALESCE_DEFAULT_COMMITS (4), 2..16 sets an explicit batch cap. */
-uint32_t
-kh_commit_coalesce_max(void)
+/* Adaptive submit coalescing configuration:
+ * Returns 0 for adaptive ("auto", default), or explicit numeric cap 1..16.
+ * Checks GUESTHOUSE_KOSM_COALESCE first, falling back to legacy
+ * GUESTHOUSE_KOSM_COMMIT_COALESCE (and its switch file). */
+int
+kh_coalesce_config_mode(void)
 {
+   static _Atomic int cached = -1;
+   int mode = atomic_load_explicit(&cached, memory_order_acquire);
+   if (__builtin_expect(mode >= 0, 1))
+      return mode;
+
+   const char *e = getenv("GUESTHOUSE_KOSM_COALESCE");
+   if (e && *e) {
+      if (strcmp(e, "auto") == 0) {
+         mode = 0;
+      } else {
+         int v = atoi(e);
+         if (v <= 1)
+            mode = 1;
+         else if (v > (int)KH_COALESCE_MAX_COMMITS)
+            mode = (int)KH_COALESCE_MAX_COMMITS;
+         else
+            mode = v;
+      }
+      atomic_store_explicit(&cached, mode, memory_order_release);
+      return mode;
+   }
+
    static struct kh_switch sw = {"GUESTHOUSE_KOSM_COMMIT_COALESCE",
                                  "GUESTHOUSE_KOSM_COMMIT_COALESCE_FILE",
                                  "commit-coalesce", 1, -1};
+   const char *legacy = getenv(sw.env);
+   if (legacy && strcmp(legacy, "auto") == 0) {
+      atomic_store_explicit(&cached, 0, memory_order_release);
+      return 0;
+   }
    int v = switch_value(&sw);
    if (v <= 0)
+      mode = 1;
+   else if (v == 1)
+      mode = 0; /* default: adaptive auto */
+   else
+      mode = v > (int)KH_COALESCE_MAX_COMMITS ? (int)KH_COALESCE_MAX_COMMITS : v;
+   /* Only freeze cache when no live switch file is active. */
+   if (!sw.file)
+      atomic_store_explicit(&cached, mode, memory_order_release);
+   return mode;
+}
+
+uint32_t
+kh_adaptive_coalesce_target(int config_mode, uint64_t in_flight,
+                            bool is_vk_split, bool sem_chained)
+{
+   if (config_mode > 0)
+      return (uint32_t)config_mode;
+   if (in_flight == 0)
       return 1u;
-   if (v == 1)
-      return KH_COALESCE_DEFAULT_COMMITS;
-   return v > (int)KH_COALESCE_MAX_COMMITS ? KH_COALESCE_MAX_COMMITS : (uint32_t)v;
+   if (in_flight == 1)
+      return 2u;
+   return (is_vk_split && sem_chained) ? 8u : KH_COALESCE_DEFAULT_COMMITS;
+}
+
+uint32_t
+kh_queue_coalesce_target(const struct kh_queue *q, bool *adaptive_idle_out)
+{
+   const int mode = kh_coalesce_config_mode();
+   const uint64_t sub = atomic_load_explicit(&q->submitted_seq, memory_order_acquire);
+   const uint64_t done = atomic_load_explicit((_Atomic uint64_t *)&q->done_upto,
+                                              memory_order_acquire);
+   const uint64_t in_flight = sub > done ? sub - done : 0;
+   const uint32_t target = kh_adaptive_coalesce_target(mode, in_flight, false, false);
+   if (adaptive_idle_out)
+      *adaptive_idle_out = (mode == 0 && in_flight == 0);
+   return target;
+}
+
+/* Upper bound for commit coalescing batch capacity (1..16). */
+uint32_t
+kh_commit_coalesce_max(void)
+{
+   int mode = kh_coalesce_config_mode();
+   return mode == 0 ? KH_COALESCE_DEFAULT_COMMITS : (uint32_t)mode;
+}
+
+/* Conservative driver-side render-pass merging: 1 (default) enables, 0 disables. */
+bool
+kh_rp_merge_enabled(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_RP_MERGE",
+                                 "GUESTHOUSE_KOSM_RP_MERGE_FILE",
+                                 "rp-merge", 1, -1};
+   return switch_value(&sw) > 0;
 }
 
 /* Cached ObjC IMP dispatch: 1 (default) enables, 0 falls back to objc_msgSend. */
@@ -3168,6 +3389,23 @@ end_encoder(struct kh_stream *s)
    }
    s->held_after = s->held_before = 0;
    if (s->enc) {
+      if (s->enc_kind == 1 && kh_rp_merge_enabled()) {
+         for (uint32_t i = 0; i < KOSM_MAX_COLOR; i++) {
+            if ((s->rp_sig.color_mask & (1u << i)) &&
+                s->rp_sig.color[i].init_store == MTL_STORE_ACTION_UNKNOWN &&
+                s->rp_sig.color[i].eff_store != MTL_STORE_ACTION_UNKNOWN)
+               mtl_render_set_color_store_action(s->enc,
+                                                 s->rp_sig.color[i].eff_store, i);
+         }
+         if (s->rp_sig.has_depth &&
+             s->rp_sig.depth.init_store == MTL_STORE_ACTION_UNKNOWN &&
+             s->rp_sig.depth.eff_store != MTL_STORE_ACTION_UNKNOWN)
+            kh_x_depth_store(s->enc, s->rp_sig.depth.eff_store);
+         if (s->rp_sig.has_stencil &&
+             s->rp_sig.stencil.init_store == MTL_STORE_ACTION_UNKNOWN &&
+             s->rp_sig.stencil.eff_store != MTL_STORE_ACTION_UNKNOWN)
+            kh_x_stencil_store(s->enc, s->rp_sig.stencil.eff_store);
+      }
       const struct kh_common_enc_imps *ci = stream_common_imps(s);
       if (__builtin_expect(ci && ci->end_encoding, 1))
          ci->end_encoding(s->enc, ci->sel_end_encoding);
@@ -3177,12 +3415,208 @@ end_encoder(struct kh_stream *s)
    }
    s->enc = NULL;
    s->enc_kind = 0;
+   s->rp_deferred = false;
+   s->rp_mergeable = false;
+   s->rp_state_dirty = 0;
    s->render_imps = NULL;
    s->compute_imps = NULL;
    s->vis = NULL;
    s->vis_region = 0;
    s->render_pipeline_set = s->compute_pipeline_set = false;
    s->raster_set = false;
+}
+
+static bool
+rp_sig_uses_texture(const struct kh_rp_sig *sig, uint32_t tex_id,
+                    uint32_t root_tex_id, void *mtl)
+{
+   for (uint32_t i = 0; i < KOSM_MAX_COLOR; i++) {
+      if (!(sig->color_mask & (1u << i)))
+         continue;
+      if (sig->color[i].tex_id == tex_id ||
+          (root_tex_id && sig->color[i].root_tex_id == root_tex_id) ||
+          (mtl && sig->color[i].mtl == mtl))
+         return true;
+   }
+   if (sig->has_depth &&
+       (sig->depth.tex_id == tex_id ||
+        (root_tex_id && sig->depth.root_tex_id == root_tex_id) ||
+        (mtl && sig->depth.mtl == mtl)))
+      return true;
+   if (sig->has_stencil &&
+       (sig->stencil.tex_id == tex_id ||
+        (root_tex_id && sig->stencil.root_tex_id == root_tex_id) ||
+        (mtl && sig->stencil.mtl == mtl)))
+      return true;
+   return false;
+}
+
+static bool
+rp_all_store(const struct kh_rp_sig *sig)
+{
+   for (uint32_t i = 0; i < KOSM_MAX_COLOR; i++) {
+      if (!(sig->color_mask & (1u << i)))
+         continue;
+      if (sig->color[i].eff_store != MTL_STORE_ACTION_STORE)
+         return false;
+   }
+   if (sig->has_depth && sig->depth.eff_store != MTL_STORE_ACTION_STORE)
+      return false;
+   if (sig->has_stencil && sig->stencil.eff_store != MTL_STORE_ACTION_STORE)
+      return false;
+   return true;
+}
+
+static bool
+rp_att_compatible(const struct kh_rp_att_sig *prev,
+                  const struct kh_rp_att_sig *next, uint32_t next_load,
+                  bool next_has_resolve)
+{
+   if (next_has_resolve)
+      return false;
+   if (prev->mtl != next->mtl || prev->format != next->format ||
+       prev->samples != next->samples || prev->level != next->level ||
+       prev->slice != next->slice || prev->plane != next->plane ||
+       prev->is_3d != next->is_3d)
+      return false;
+   if (next_load != MTL_LOAD_ACTION_LOAD ||
+       prev->eff_store != MTL_STORE_ACTION_STORE)
+      return false;
+   return prev->init_store == next->init_store &&
+          (prev->init_store == MTL_STORE_ACTION_STORE ||
+           prev->init_store == MTL_STORE_ACTION_UNKNOWN);
+}
+
+/* Peek ahead across a render pass's initial setup records (PAD, default
+ * amplification, argument table bindings) to refuse merging if the incoming
+ * pass begins with a cross-pass consumer barrier, fence wait, visibility
+ * query, timestamp, or binds a current render target as a sampled texture. */
+static bool
+rp_next_has_hazard(const struct kh_stream *s)
+{
+   const struct kh_region *r = s->r;
+   if (!r || !r->ptr)
+      return true;
+   uint64_t pos = s->pos;
+   for (uint32_t step = 0; step < 8; step++) {
+      if (pos + 4 > r->size)
+         return false;
+      uint32_t h0 = *(const volatile uint32_t *)(r->ptr + pos);
+      uint32_t words = kosm_hdr_words(h0);
+      if (words == 0 || pos + words * 4ull > r->size)
+         return true;
+      uint32_t op = kosm_hdr_op(h0);
+      uint32_t arg = kosm_hdr_arg(h0);
+      if (op == KOSM_OP_S_BARRIER || op == KOSM_OP_S_FENCE_WAIT ||
+          op == KOSM_OP_S_FENCE_UPDATE || op == KOSM_OP_S_VISIBILITY_MODE ||
+          op == KOSM_OP_S_RENDER_TIMESTAMP || op == KOSM_OP_VDEC_IMPORT)
+         return true;
+      if (op == KOSM_OP_S_TEXTURE && words == KOSM_WORDS(struct kosm_s_texture)) {
+         struct kosm_s_texture st;
+         memcpy(&st, r->ptr + pos, sizeof(st));
+         struct kh_obj *tx = kh_obj_get(s->c, st.texture, KH_TEXTURE);
+         if (tx && rp_sig_uses_texture(&s->rp_sig, tx->id, tx->root_tex_id, tx->mtl))
+            return true;
+         pos += words * 4ull;
+         continue;
+      }
+      if (op == KOSM_OP_PAD || op == KOSM_OP_S_RENDER_TABLE ||
+          op == KOSM_OP_S_ADDR || op == KOSM_OP_S_ADDR_DELTA) {
+         pos += words * 4ull;
+         continue;
+      }
+      if (op == KOSM_OP_S_AMPLIFICATION) {
+         if (arg != 1 || words != 2)
+            return true;
+         uint32_t layer0 = 0;
+         memcpy(&layer0, r->ptr + pos + 4, 4);
+         if (layer0 != 0)
+            return true;
+         pos += words * 4ull;
+         continue;
+      }
+      break;
+   }
+   return false;
+}
+
+static void
+rp_reset_dirty_state(struct kh_stream *s)
+{
+   const struct kh_render_enc_imps *ri = s->render_imps;
+   const uint32_t dirty = s->rp_state_dirty;
+   s->render_pipeline = NULL;
+   s->render_pipeline_set = false;
+   s->skip_draws = false;
+   s->raster_set = false;
+   s->raster_state = 0;
+
+   if (dirty & KH_RP_DIRTY_RASTER) {
+      if (__builtin_expect(ri && ri->set_cull_mode, 1))
+         ri->set_cull_mode(s->enc, ri->sel_set_cull_mode, 0);
+      else
+         mtl_set_cull_mode(s->enc, 0);
+      if (__builtin_expect(ri && ri->set_front_winding, 1))
+         ri->set_front_winding(s->enc, ri->sel_set_front_winding, 0);
+      else
+         mtl_set_front_face_winding(s->enc, 0);
+      if (__builtin_expect(ri && ri->set_depth_clip, 1))
+         ri->set_depth_clip(s->enc, ri->sel_set_depth_clip, 0);
+      else
+         mtl_set_depth_clip_mode(s->enc, 0);
+   }
+   if (dirty & KH_RP_DIRTY_DEPTH_STENCIL) {
+      if (__builtin_expect(ri && ri->set_depth_stencil, 1))
+         ri->set_depth_stencil(s->enc, ri->sel_set_depth_stencil, NULL);
+      else
+         mtl_set_depth_stencil_state(s->enc, NULL);
+   }
+   if (dirty & KH_RP_DIRTY_STENCIL_REF) {
+      if (__builtin_expect(ri && ri->set_stencil_ref, 1))
+         ri->set_stencil_ref(s->enc, ri->sel_set_stencil_ref, 0, 0);
+      else
+         mtl_set_stencil_references(s->enc, 0, 0);
+   }
+   if (dirty & KH_RP_DIRTY_DEPTH_BIAS) {
+      if (__builtin_expect(ri && ri->set_depth_bias, 1))
+         ri->set_depth_bias(s->enc, ri->sel_set_depth_bias, 0.0f, 0.0f, 0.0f);
+      else
+         mtl_set_depth_bias(s->enc, 0.0f, 0.0f, 0.0f);
+   }
+   if (dirty & KH_RP_DIRTY_DEPTH_BOUNDS) {
+      if (__builtin_expect(ri && ri->set_depth_bounds, 1))
+         ri->set_depth_bounds(s->enc, ri->sel_set_depth_bounds, 0.0f, 1.0f);
+      else
+         mtl_set_depth_test_bounds(s->enc, 0.0f, 1.0f);
+   }
+   if (dirty & KH_RP_DIRTY_BLEND_COLOR) {
+      if (__builtin_expect(ri && ri->set_blend_color, 1))
+         ri->set_blend_color(s->enc, ri->sel_set_blend_color, 0.0f, 0.0f, 0.0f, 0.0f);
+      else
+         kh_x_blend_color(s->enc, 0.0f, 0.0f, 0.0f, 0.0f);
+   }
+   if (dirty & KH_RP_DIRTY_FILL_MODE) {
+      if (__builtin_expect(ri && ri->set_fill_mode, 1))
+         ri->set_fill_mode(s->enc, ri->sel_set_fill_mode, 0);
+      else
+         kh_x_fill_mode(s->enc, 0);
+   }
+   if (dirty & KH_RP_DIRTY_VIEWPORTS) {
+      struct mtl_viewport vp = {0.0, 0.0, (double)s->rt_width,
+                                (double)s->rt_height, 0.0, 1.0};
+      if (__builtin_expect(ri && ri->set_viewports, 1))
+         ri->set_viewports(s->enc, ri->sel_set_viewports, &vp, 1);
+      else
+         mtl_set_viewports(s->enc, &vp, 1);
+   }
+   if (dirty & KH_RP_DIRTY_SCISSORS) {
+      struct mtl_scissor_rect sr = {0, 0, s->rt_width, s->rt_height};
+      if (__builtin_expect(ri && ri->set_scissors, 1))
+         ri->set_scissors(s->enc, ri->sel_set_scissors, &sr, 1);
+      else
+         mtl_set_scissor_rects(s->enc, &sr, 1);
+   }
+   s->rp_state_dirty = 0;
 }
 
 static uint32_t
@@ -3293,6 +3727,61 @@ att_setup(struct kh_stream *s, mtl_render_pass_attachment_descriptor *d,
 }
 
 static uint32_t
+att_validate_sig(struct kh_stream *s, const struct kosm_attachment *a,
+                 bool depth_stencil, const struct kosm_s_render_begin *b,
+                 uint32_t *samples, struct kh_rp_att_sig *sig_out,
+                 uint32_t *load_out, bool *resolve_out)
+{
+   struct kh_obj *t, *rt;
+   uint32_t err = texture_target(s->c, a->texture, a->level, a->slice, &t);
+   if (err)
+      return err;
+   err = att_fits(t, a->level, b);
+   if (err)
+      return err;
+   if (*samples && *samples != t->samples)
+      return KOSM_ERR_RANGE;
+   *samples = t->samples;
+   uint32_t load = (a->actions >> KOSM_ATT_LOAD_SHIFT) & 3;
+   uint32_t store = (a->actions >> KOSM_ATT_STORE_SHIFT) & 7;
+   if (load > 2 || store > 5 || (a->actions & 0x80))
+      return KOSM_ERR_RANGE;
+   bool has_resolve = (a->actions & KOSM_ATT_RESOLVE) != 0;
+   if (has_resolve) {
+      err = texture_target(s->c, a->resolve_texture, a->resolve_level,
+                           a->resolve_slice, &rt);
+      if (err)
+         return err;
+      if (a->resolve_filter > (depth_stencil ? 2u : 0u))
+         return KOSM_ERR_RANGE;
+      if (t->samples < 2 || rt->samples != 1 || ms_type(rt->type) ||
+          rt->format != t->format || att_fits(rt, a->resolve_level, b))
+         return KOSM_ERR_RANGE;
+   } else if (a->resolve_texture || a->resolve_level || a->resolve_slice ||
+              a->resolve_filter) {
+      return KOSM_ERR_OP;
+   }
+   uint32_t level = a->level, slice = a->slice, plane = 0;
+   bool is_3d = tex_plane(t, &level, &slice, &plane);
+   *sig_out = (struct kh_rp_att_sig){
+      .mtl = t->mtl,
+      .tex_id = t->id,
+      .root_tex_id = t->root_tex_id ? t->root_tex_id : t->id,
+      .format = t->format,
+      .samples = t->samples,
+      .level = level,
+      .slice = slice,
+      .plane = plane,
+      .is_3d = is_3d,
+      .init_store = (uint8_t)store,
+      .eff_store = (uint8_t)store,
+   };
+   *load_out = load;
+   *resolve_out = has_resolve;
+   return KOSM_ERR_NONE;
+}
+
+static uint32_t
 render_begin(struct kh_stream *s)
 {
    const struct kosm_s_render_begin *b = (const void *)s->rec;
@@ -3301,24 +3790,33 @@ render_begin(struct kh_stream *s)
    bool has_depth = arg & (1u << 8), has_stencil = arg & (1u << 9);
    bool vis = arg & (1u << 10);
    uint32_t positions = arg >> 11;
-   if (s->enc || b->pad ||
-       (!vis && (b->visibility.region || b->visibility.offset)))
-      return s->enc ? KOSM_ERR_STREAM : KOSM_ERR_OP;
+   if ((s->enc && !s->rp_deferred) || b->pad ||
+       (!vis && (b->visibility.region || b->visibility.offset))) {
+      if (s->rp_deferred)
+         end_encoder(s);
+      return (s->enc && !s->rp_deferred) ? KOSM_ERR_STREAM : KOSM_ERR_OP;
+   }
    /* KosmicKrisp names its device's occlusion buffer in every pass: the
     * pass's visibility buffer is that whole region, and S_VISIBILITY_MODE
     * (1.3) names each result's place in it. 1.4 also allows KH_BUFFER. */
    struct kh_region *vr = NULL;
    void *vis_buf = NULL;
    if (vis) {
-      if (!buf_ref_check(s->c, b->visibility, 8, &vis_buf))
+      if (!buf_ref_check(s->c, b->visibility, 8, &vis_buf)) {
+         if (s->rp_deferred)
+            end_encoder(s);
          return KOSM_ERR_REGION;
+      }
       if (!(b->visibility.region & KOSM_REF_BUFFER_BIT))
          vr = kh_region_get(s->c, b->visibility.region);
    }
    uint32_t n = (uint32_t)__builtin_popcount(color_mask) + has_depth + has_stencil;
    uint32_t need = KOSM_WORDS(*b) + n * 4;
-   if (s->words < need)
+   if (s->words < need) {
+      if (s->rp_deferred)
+         end_encoder(s);
       return KOSM_ERR_OP;
+   }
    const struct kosm_attachment *att = (const void *)(s->rec + KOSM_WORDS(*b));
    uint32_t clear_words = 0;
    for (uint32_t i = 0; i < n; i++) {
@@ -3328,15 +3826,146 @@ render_begin(struct kh_stream *s)
       }
    }
    need += clear_words + positions * 2;
-   if (s->words != need)
+   if (s->words != need) {
+      if (s->rp_deferred)
+         end_encoder(s);
       return KOSM_ERR_OP;
+   }
    if (b->width == 0 || b->height == 0 || b->layers == 0 ||
-       b->layers > MAX_LAYERS || !samples_ok(b->samples) || positions > 16)
+       b->layers > MAX_LAYERS || !samples_ok(b->samples) || positions > 16) {
+      if (s->rp_deferred)
+         end_encoder(s);
       return KOSM_ERR_RANGE;
-
+   }
    if (b->width > max_dim(s->c) || b->height > max_dim(s->c) ||
-       !samples_offered(s->c, b->samples))
+       !samples_offered(s->c, b->samples)) {
+      if (s->rp_deferred)
+         end_encoder(s);
       return KOSM_ERR_RANGE;
+   }
+
+   /* Validate all attachments, clear values and sample positions into a clean
+    * signature before deciding whether to merge into a deferred encoder. */
+   struct kh_rp_sig next_sig;
+   memset(&next_sig, 0, sizeof(next_sig));
+   next_sig.color_mask = color_mask;
+   next_sig.has_depth = has_depth;
+   next_sig.has_stencil = has_stencil;
+   next_sig.has_vis = vis;
+   next_sig.vis_ref = b->visibility;
+   next_sig.width = b->width;
+   next_sig.height = b->height;
+   next_sig.layers = b->layers;
+   next_sig.positions = (uint8_t)positions;
+
+   uint32_t color_load[KOSM_MAX_COLOR] = {0}, depth_load = 0, stencil_load = 0;
+   bool color_res[KOSM_MAX_COLOR] = {0}, depth_res = false, stencil_res = false;
+   bool any_resolve = false, any_bad_store = false;
+   uint32_t ai = 0, err = KOSM_ERR_NONE, samples = 0;
+   const uint32_t *clear_check = s->rec + KOSM_WORDS(*b) + n * 4;
+   for (uint32_t i = 0; i < KOSM_MAX_COLOR && !err; i++) {
+      if (!(color_mask & (1u << i)))
+         continue;
+      const struct kosm_attachment *a = &att[ai++];
+      err = att_validate_sig(s, a, false, b, &samples, &next_sig.color[i],
+                             &color_load[i], &color_res[i]);
+      any_resolve |= color_res[i];
+      if (next_sig.color[i].init_store != MTL_STORE_ACTION_STORE &&
+          next_sig.color[i].init_store != MTL_STORE_ACTION_UNKNOWN)
+         any_bad_store = true;
+      if (!err && (a->actions & KOSM_ATT_CLEAR))
+         clear_check += 4;
+   }
+   if (!err && has_depth) {
+      const struct kosm_attachment *a = &att[ai++];
+      err = att_validate_sig(s, a, true, b, &samples, &next_sig.depth,
+                             &depth_load, &depth_res);
+      any_resolve |= depth_res;
+      if (next_sig.depth.init_store != MTL_STORE_ACTION_STORE &&
+          next_sig.depth.init_store != MTL_STORE_ACTION_UNKNOWN)
+         any_bad_store = true;
+      if (!err && (a->actions & KOSM_ATT_CLEAR)) {
+         float fl;
+         memcpy(&fl, clear_check++, 4);
+         if (!(fl >= 0.0f && fl <= 1.0f))
+            err = KOSM_ERR_RANGE;
+      }
+   }
+   if (!err && has_stencil) {
+      const struct kosm_attachment *a = &att[ai++];
+      err = att_validate_sig(s, a, true, b, &samples, &next_sig.stencil,
+                             &stencil_load, &stencil_res);
+      any_resolve |= stencil_res;
+      if (next_sig.stencil.init_store != MTL_STORE_ACTION_STORE &&
+          next_sig.stencil.init_store != MTL_STORE_ACTION_UNKNOWN)
+         any_bad_store = true;
+      if (!err && (a->actions & KOSM_ATT_CLEAR))
+         clear_check++;
+   }
+   uint32_t raster = b->samples;
+   if (!err && samples) {
+      if (b->samples != 1 && b->samples != samples)
+         err = KOSM_ERR_RANGE;
+      raster = samples;
+   }
+   next_sig.raster_samples = (uint8_t)raster;
+   if (!err && positions) {
+      memcpy(next_sig.pos, clear_check, positions * 8);
+      for (uint32_t i = 0; i < positions; i++)
+         if (!(next_sig.pos[i].x >= 0.0f && next_sig.pos[i].x < 1.0f &&
+               next_sig.pos[i].y >= 0.0f && next_sig.pos[i].y < 1.0f))
+            err = KOSM_ERR_RANGE;
+   }
+   if (err) {
+      if (s->rp_deferred)
+         end_encoder(s);
+      return err;
+   }
+
+   /* Conservative render-pass merge check when the previous encoder is deferred. */
+   if (s->rp_deferred) {
+      bool can_merge =
+         s->enc && s->enc_kind == 1 &&
+         next_sig.color_mask == s->rp_sig.color_mask &&
+         next_sig.has_depth == s->rp_sig.has_depth &&
+         next_sig.has_stencil == s->rp_sig.has_stencil &&
+         next_sig.has_vis == s->rp_sig.has_vis &&
+         (!next_sig.has_vis ||
+          (next_sig.vis_ref.region == s->rp_sig.vis_ref.region &&
+           next_sig.vis_ref.offset == s->rp_sig.vis_ref.offset)) &&
+         next_sig.width == s->rp_sig.width &&
+         next_sig.height == s->rp_sig.height &&
+         next_sig.layers == s->rp_sig.layers &&
+         next_sig.raster_samples == s->rp_sig.raster_samples &&
+         next_sig.positions == s->rp_sig.positions &&
+         (next_sig.positions == 0 ||
+          memcmp(next_sig.pos, s->rp_sig.pos,
+                 next_sig.positions * sizeof(next_sig.pos[0])) == 0);
+      for (uint32_t i = 0; i < KOSM_MAX_COLOR && can_merge; i++) {
+         if (!(next_sig.color_mask & (1u << i)))
+            continue;
+         can_merge = rp_att_compatible(&s->rp_sig.color[i], &next_sig.color[i],
+                                       color_load[i], color_res[i]);
+      }
+      if (can_merge && next_sig.has_depth)
+         can_merge = rp_att_compatible(&s->rp_sig.depth, &next_sig.depth,
+                                       depth_load, depth_res);
+      if (can_merge && next_sig.has_stencil)
+         can_merge = rp_att_compatible(&s->rp_sig.stencil, &next_sig.stencil,
+                                       stencil_load, stencil_res);
+      if (can_merge && rp_next_has_hazard(s))
+         can_merge = false;
+      if (can_merge) {
+         s->rp_deferred = false;
+         s->rp_mergeable = !any_resolve && !any_bad_store;
+         rp_reset_dirty_state(s);
+         atomic_fetch_add_explicit(&s->c->host->st.rp_total, 1, memory_order_relaxed);
+         atomic_fetch_add_explicit(&s->c->host->st.rp_merged, 1, memory_order_relaxed);
+         return KOSM_ERR_NONE;
+      }
+      end_encoder(s);
+   }
+
    mtl_render_pass_descriptor *d = NULL;
    if (s->q) {
       if (!s->q->rp_desc)
@@ -3351,7 +3980,8 @@ render_begin(struct kh_stream *s)
    bool touched_depth = false, touched_stencil = false;
    bool touched_vis = false, touched_positions = false;
    const uint32_t *clear = s->rec + KOSM_WORDS(*b) + n * 4;
-   uint32_t ai = 0, err = KOSM_ERR_NONE, samples = 0;
+   ai = 0;
+   samples = 0;
    for (uint32_t i = 0; i < KOSM_MAX_COLOR && !err; i++) {
       if (!(color_mask & (1u << i)))
          continue;
@@ -3404,20 +4034,6 @@ render_begin(struct kh_stream *s)
       if (!err && (a->actions & KOSM_ATT_CLEAR))
          mtl_render_pass_attachment_descriptor_set_clear_stencil(ad, *clear++ & 0xff);
    }
-   /* The pass's raster sample count. With attachments it is theirs:
-    * KosmicKrisp sets a default raster sample count only for passes
-    * without attachments, and Kosmodrom's guest records 1 when none was set. A
-    * default of 1 in a pass of 4-sample attachments made every 4-sample
-    * pipeline's draw disagree with the pass (Metal's validation layer:
-    * "The raster sample count (1) does not match the renderPipelineState's
-    * raster sample count (4)"); unchecked, that restarted the Mac's GPU in
-    * the CTS's renderpass group. A count other than 1 must be the attachments'. */
-   uint32_t raster = b->samples;
-   if (!err && samples) {
-      if (b->samples != 1 && b->samples != samples)
-         err = KOSM_ERR_RANGE;
-      raster = samples;
-   }
    if (!err) {
       mtl_render_pass_descriptor_set_render_target_width(d, b->width);
       mtl_render_pass_descriptor_set_render_target_height(d, b->height);
@@ -3429,16 +4045,8 @@ render_begin(struct kh_stream *s)
       }
       mtl_render_pass_descriptor_set_default_raster_sample_count(d, raster);
       if (positions) {
-         struct mtl_sample_position pos[16];
-         memcpy(pos, clear, positions * 8);
-         for (uint32_t i = 0; i < positions; i++)
-            if (!(pos[i].x >= 0.0f && pos[i].x < 1.0f && pos[i].y >= 0.0f &&
-                  pos[i].y < 1.0f))
-               err = KOSM_ERR_RANGE;
-         if (!err) {
-            touched_positions = true;
-            mtl_render_pass_descriptor_set_sample_positions(d, pos, positions);
-         }
+         touched_positions = true;
+         mtl_render_pass_descriptor_set_sample_positions(d, next_sig.pos, positions);
       }
    }
    if (!err) {
@@ -3447,6 +4055,10 @@ render_begin(struct kh_stream *s)
          err = KOSM_ERR_RANGE;
       } else {
          s->enc_kind = 1;
+         s->rp_deferred = false;
+         s->rp_mergeable = !any_resolve && !any_bad_store;
+         s->rp_state_dirty = 0;
+         s->rp_sig = next_sig;
          s->render_imps = s->use_imp ? kh_imp_render_enc(s->enc) : NULL;
          pend_take(s, 1);
          s->vis = vr;
@@ -3454,6 +4066,7 @@ render_begin(struct kh_stream *s)
          s->rt_width = b->width;
          s->rt_height = b->height;
          s->rt_samples = raster;
+         atomic_fetch_add_explicit(&s->c->host->st.rp_total, 1, memory_order_relaxed);
       }
    }
    if (s->q)
@@ -3570,6 +4183,16 @@ stream_record(struct kh_stream *s, bool *end)
    if (s->held_after && op != KOSM_OP_S_END_ENCODER)
       held_flush(s);
 
+   /* Flush a deferred render encoder before any op that cannot safely precede
+    * a merged back-to-back render pass (compute, blit, barrier, vdec import,
+    * end, errors). KOSM_OP_VDEC_IMPORT is always a hard pass boundary. */
+   if (s->rp_deferred &&
+       op != KOSM_OP_S_RENDER_BEGIN && op != KOSM_OP_PAD &&
+       op != KOSM_OP_S_JUMP && op != KOSM_OP_S_INDEX_BASE &&
+       op != KOSM_OP_S_ADDR && op != KOSM_OP_S_ADDR_DELTA &&
+       op != KOSM_OP_S_TEXTURE)
+      end_encoder(s);
+
 #define WANT(n)                                                              \
    do {                                                                      \
       if (words != (n))                                                      \
@@ -3653,6 +4276,11 @@ stream_record(struct kh_stream *s, bool *end)
       WANT(1);
       if (arg || !s->enc)
          return arg ? KOSM_ERR_OP : KOSM_ERR_STREAM;
+      if (s->enc_kind == 1 && kh_rp_merge_enabled() && s->rp_mergeable &&
+          !s->held_after && rp_all_store(&s->rp_sig)) {
+         s->rp_deferred = true;
+         return KOSM_ERR_NONE;
+      }
       end_encoder(s);
       return KOSM_ERR_NONE;
    case KOSM_OP_S_BARRIER: {
@@ -3662,6 +4290,8 @@ stream_record(struct kh_stream *s, bool *end)
           (b->after & ~(uint32_t)MTL_STAGE_ALL) ||
           (b->before & ~(uint32_t)MTL_STAGE_ALL))
          return !s->enc ? KOSM_ERR_STREAM : KOSM_ERR_RANGE;
+      if (s->enc_kind == 1)
+         s->rp_mergeable = false;
       /* Metal takes no barrier without stages, and an encoder barrier only
        * with stages its encoder has (KosmicKrisp writes none other) */
       const uint32_t mine =
@@ -3870,6 +4500,7 @@ stream_record(struct kh_stream *s, bool *end)
          ri->set_depth_stencil(s->enc, ri->sel_set_depth_stencil, d->mtl);
       else
          mtl_set_depth_stencil_state(s->enc, d->mtl);
+      s->rp_state_dirty |= KH_RP_DIRTY_DEPTH_STENCIL;
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_RASTER: {
@@ -3877,6 +4508,7 @@ stream_record(struct kh_stream *s, bool *end)
       RENDER();
       if ((arg & 3) > 2 || (arg >> 4))
          return (arg >> 4) ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+      s->rp_state_dirty |= KH_RP_DIRTY_RASTER;
       const struct kh_render_enc_imps *ri = s->render_imps;
       if (!s->raster_set) {
          if (__builtin_expect(ri && ri->set_cull_mode, 1))
@@ -3919,6 +4551,7 @@ stream_record(struct kh_stream *s, bool *end)
    }
    case KOSM_OP_S_STENCIL_REF: {
       RENDER();
+      s->rp_state_dirty |= KH_RP_DIRTY_STENCIL_REF;
       const struct kh_render_enc_imps *ri = s->render_imps;
       if (words == 1) {
          if (__builtin_expect(ri && ri->set_stencil_ref, 1))
@@ -3941,6 +4574,7 @@ stream_record(struct kh_stream *s, bool *end)
       RENDER();
       if (arg)
          return KOSM_ERR_OP;
+      s->rp_state_dirty |= KH_RP_DIRTY_DEPTH_BIAS;
       const struct kosm_s_depth_bias *b = (const void *)rec;
       const struct kh_render_enc_imps *ri = s->render_imps;
       if (__builtin_expect(ri && ri->set_depth_bias, 1))
@@ -3976,6 +4610,7 @@ stream_record(struct kh_stream *s, bool *end)
          ri->set_viewports(s->enc, ri->sel_set_viewports, vp, arg);
       else
          mtl_set_viewports(s->enc, vp, arg);
+      s->rp_state_dirty |= KH_RP_DIRTY_VIEWPORTS;
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_SCISSORS: {
@@ -4001,6 +4636,7 @@ stream_record(struct kh_stream *s, bool *end)
          ri->set_scissors(s->enc, ri->sel_set_scissors, sr, arg);
       else
          mtl_set_scissor_rects(s->enc, sr, arg);
+      s->rp_state_dirty |= KH_RP_DIRTY_SCISSORS;
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_AMPLIFICATION: {
@@ -4011,6 +4647,8 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t ids[8];
       memcpy(ids, rec + 1, arg * 4);
       mtl_set_vertex_amplification_count(s->enc, ids, arg);
+      if (arg != 1 || ids[0] != 0)
+         s->rp_mergeable = false;
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_STORE_ACTION: {
@@ -4019,12 +4657,37 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t which = arg & 3, index = (arg >> 2) & 7, action = (arg >> 5) & 7;
       if (which > 2 || action > 5 || (arg >> 8) || (which && index))
          return KOSM_ERR_RANGE;
-      if (which == 0)
-         mtl_render_set_color_store_action(s->enc, action, index);
-      else if (which == 1)
-         kh_x_depth_store(s->enc, action);
-      else
-         kh_x_stencil_store(s->enc, action);
+      const bool defer_unknown = kh_rp_merge_enabled();
+      if (which == 0) {
+         if (defer_unknown && (s->rp_sig.color_mask & (1u << index)) &&
+             s->rp_sig.color[index].init_store == MTL_STORE_ACTION_UNKNOWN)
+            s->rp_sig.color[index].eff_store = (uint8_t)action;
+         else {
+            mtl_render_set_color_store_action(s->enc, action, index);
+            if (s->rp_sig.color_mask & (1u << index))
+               s->rp_sig.color[index].eff_store = (uint8_t)action;
+         }
+      } else if (which == 1) {
+         if (defer_unknown && s->rp_sig.has_depth &&
+             s->rp_sig.depth.init_store == MTL_STORE_ACTION_UNKNOWN)
+            s->rp_sig.depth.eff_store = (uint8_t)action;
+         else {
+            kh_x_depth_store(s->enc, action);
+            if (s->rp_sig.has_depth)
+               s->rp_sig.depth.eff_store = (uint8_t)action;
+         }
+      } else {
+         if (defer_unknown && s->rp_sig.has_stencil &&
+             s->rp_sig.stencil.init_store == MTL_STORE_ACTION_UNKNOWN)
+            s->rp_sig.stencil.eff_store = (uint8_t)action;
+         else {
+            kh_x_stencil_store(s->enc, action);
+            if (s->rp_sig.has_stencil)
+               s->rp_sig.stencil.eff_store = (uint8_t)action;
+         }
+      }
+      if (action != MTL_STORE_ACTION_STORE)
+         s->rp_mergeable = false;
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_DRAW: {
@@ -4364,6 +5027,7 @@ stream_record(struct kh_stream *s, bool *end)
    case KOSM_OP_S_VISIBILITY_MODE: { /* 1.3 */
       WANT(KOSM_WORDS(struct kosm_s_visibility_mode));
       RENDER();
+      s->rp_mergeable = false;
       const struct kosm_s_visibility_mode *v = (const void *)rec;
       if (arg > MTL_VISIBILITY_RESULT_MODE_COUNTING)
          return arg & ~3u ? KOSM_ERR_OP : KOSM_ERR_RANGE;
@@ -4410,6 +5074,7 @@ stream_record(struct kh_stream *s, bool *end)
          ri->set_depth_bounds(s->enc, ri->sel_set_depth_bounds, lo, hi);
       else
          mtl_set_depth_test_bounds(s->enc, lo, hi);
+      s->rp_state_dirty |= KH_RP_DIRTY_DEPTH_BOUNDS;
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_COPY_TEXTURE: { /* 1.3 */
@@ -4477,6 +5142,8 @@ stream_record(struct kh_stream *s, bool *end)
       WANT(KOSM_WORDS(struct kosm_s_fence));
       if (arg || !s->enc)
          return !s->enc ? KOSM_ERR_STREAM : KOSM_ERR_OP;
+      if (s->enc_kind == 1)
+         s->rp_mergeable = false;
       const struct kosm_s_fence *f = (const void *)rec;
       if (f->stages & ~(uint32_t)MTL_STAGE_ALL)
          return KOSM_ERR_RANGE;
@@ -4515,6 +5182,13 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_ID;
       if (arg >= tb->max_textures)
          return KOSM_ERR_RANGE;
+      if (s->enc_kind == 1 &&
+          rp_sig_uses_texture(&s->rp_sig, tx->id, tx->root_tex_id, tx->mtl)) {
+         if (s->rp_deferred)
+            end_encoder(s);
+         else
+            s->rp_mergeable = false;
+      }
       const struct kh_arg_table_imps *ai = s->use_imp ? tb->arg_imps : NULL;
       if (__builtin_expect(ai && ai->set_texture && tx->gpu_resource_id, 1))
          ai->set_texture(tb->mtl, ai->sel_set_texture,
@@ -4572,6 +5246,7 @@ stream_record(struct kh_stream *s, bool *end)
                              bc->r, bc->g, bc->b, bc->a);
       else
          kh_x_blend_color(s->enc, bc->r, bc->g, bc->b, bc->a);
+      s->rp_state_dirty |= KH_RP_DIRTY_BLEND_COLOR;
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_DISPATCH_GROUPS: { /* 1.4 */
@@ -4606,6 +5281,7 @@ stream_record(struct kh_stream *s, bool *end)
          ri->set_fill_mode(s->enc, ri->sel_set_fill_mode, arg);
       else
          kh_x_fill_mode(s->enc, arg);
+      s->rp_state_dirty |= KH_RP_DIRTY_FILL_MODE;
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_DRAW_MESH: { /* 1.10 */
@@ -4643,6 +5319,7 @@ stream_record(struct kh_stream *s, bool *end)
    case KOSM_OP_S_RENDER_TIMESTAMP: { /* 1.10 */
       WANT(KOSM_WORDS(struct kosm_s_timestamp));
       RENDER();
+      s->rp_mergeable = false;
       if (arg & ~0x11fu)
          return KOSM_ERR_OP;
       uint32_t stages = arg & 0x1fu;
@@ -4889,6 +5566,8 @@ kh_coalesce_skip_all(struct kh_queue *q)
    q->coalesce.stream_records = 0;
    if (!q->coalesce.encoding)
       q->coalesce.cb_cursor = 0;
+   if (last_no > atomic_load_explicit(&q->submitted_seq, memory_order_relaxed))
+      atomic_store_explicit(&q->submitted_seq, last_no, memory_order_release);
 
    if (q->show_event && last_no > q->show_signaled) {
       if (!kh_no_gpu && q->mtl_queue &&
@@ -4925,6 +5604,16 @@ kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
    if (reason < KH_FLUSH_COUNT)
       atomic_fetch_add_explicit(&c->host->st.coalesce_flush[reason], 1,
                                 memory_order_relaxed);
+   if (reason == KH_FLUSH_ADAPTIVE_IDLE)
+      atomic_fetch_add_explicit(&c->host->st.adaptive_flush_idle, 1,
+                                memory_order_relaxed);
+   if (n > 1) {
+      atomic_fetch_add_explicit(&c->host->st.adaptive_coalesced_batches, 1,
+                                memory_order_relaxed);
+      atomic_max_u64(&c->host->st.adaptive_max_batch, n);
+   }
+   if (last_no > atomic_load_explicit(&q->submitted_seq, memory_order_relaxed))
+      atomic_store_explicit(&q->submitted_seq, last_no, memory_order_release);
 
    if (kh_no_gpu) {
       uint32_t flags[KH_COALESCE_MAX_COMMITS];
@@ -4975,6 +5664,8 @@ kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
    q->coalesce.stream_records = 0;
    if (!q->coalesce.encoding)
       q->coalesce.cb_cursor = 0;
+   if (last_no > atomic_load_explicit(&q->submitted_seq, memory_order_relaxed))
+      atomic_store_explicit(&q->submitted_seq, last_no, memory_order_release);
    kh_mark_encoded(c, q, last_ring_end);
 }
 
@@ -5176,6 +5867,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          atomic_store_explicit(&w->sparse_buffer->sparse_pages[w->bind.first_page + i],
                                w->bind.heap_page != KOSM_SPARSE_UNMAP, memory_order_relaxed);
       if (kh_no_gpu) {
+         if (w->commit_no > atomic_load_explicit(&q->submitted_seq, memory_order_relaxed))
+            atomic_store_explicit(&q->submitted_seq, w->commit_no, memory_order_release);
          if (q->show_event) {
             kh_x_signal_event_cpu(q->show_event, w->commit_no);
             q->show_signaled = w->commit_no;
@@ -5187,6 +5880,9 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          kh_refuse_text(c, KOSM_ERR_NO_MEMORY, w->ring_end, KOSM_OP_COMMIT, "",
                         "sparse buffer mapping submission");
          kh_commit_skipped(q, w);
+      } else {
+         if (w->commit_no > atomic_load_explicit(&q->submitted_seq, memory_order_relaxed))
+            atomic_store_explicit(&q->submitted_seq, w->commit_no, memory_order_release);
       }
       return;
    }
@@ -5252,6 +5948,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    }
    if (kh_no_gpu) {
       /* the fuzz harness: encoded, never run (fuzz/kosm_host_fuzz.c) */
+      if (w->commit_no > atomic_load_explicit(&q->submitted_seq, memory_order_relaxed))
+         atomic_store_explicit(&q->submitted_seq, w->commit_no, memory_order_release);
       if (q->show_event) {
          kh_x_signal_event_cpu(q->show_event, w->commit_no);
          q->show_signaled = w->commit_no;
@@ -5262,6 +5960,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
       return;
    }
+   if (w->commit_no > atomic_load_explicit(&q->submitted_seq, memory_order_relaxed))
+      atomic_store_explicit(&q->submitted_seq, w->commit_no, memory_order_release);
    struct kh_feedback *f = &q->fb[w->commit_no % KH_WINDOW];
    f->ctx = c;
    f->queue = q->index;

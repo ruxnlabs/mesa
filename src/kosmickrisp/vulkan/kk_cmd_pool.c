@@ -47,10 +47,18 @@ kk_cmd_bo_destroy(struct kk_cmd_pool *pool, struct kk_cmd_bo *bo)
 static void
 kk_cmd_pool_destroy_bos(struct kk_cmd_pool *pool)
 {
+   struct kk_device *dev = kk_cmd_pool_device(pool);
+
    list_for_each_entry_safe(struct kk_cmd_bo, bo, &pool->free_bos, link)
       kk_cmd_bo_destroy(pool, bo);
 
    list_inithead(&pool->free_bos);
+   pool->num_free_bos = 0u;
+
+   if (pool->free_gpu_bo != NULL) {
+      kk_destroy_bo(dev, pool->free_gpu_bo);
+      pool->free_gpu_bo = NULL;
+   }
 }
 
 VkResult
@@ -76,7 +84,7 @@ kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos)
 {
    list_for_each_entry_safe(struct kk_cmd_bo, bo, bos, link) {
       list_del(&bo->link);
-      if (pool->num_free_bos > KK_CMD_POOL_BO_MAX) {
+      if (pool->num_free_bos >= KK_CMD_POOL_BO_MAX) {
          kk_cmd_bo_destroy(pool, bo);
       } else {
          list_addtail(&bo->link, &pool->free_bos);
@@ -144,8 +152,8 @@ kk_CreateCommandPool(VkDevice _device,
    VK_FROM_HANDLE(kk_device, device, _device);
    struct kk_cmd_pool *pool;
 
-   pool = vk_alloc2(&device->vk.alloc, pAllocator, sizeof(*pool), 8,
-                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   pool = vk_zalloc2(&device->vk.alloc, pAllocator, sizeof(*pool), 8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (pool == NULL)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -211,6 +219,7 @@ kk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
       return result;
 
    if (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) {
+      kk_cmd_pool_destroy_bos(pool);
       kk_cmd_pool_release_mtl_objects(pool);
    }
 
@@ -232,4 +241,6 @@ kk_cmd_pool_set_label(struct kk_cmd_pool *pool, const char *label)
 {
    list_for_each_entry(struct kk_cmd_bo, bo, &pool->free_bos, link)
       kk_bo_set_label(bo->bo, label);
+   if (pool->free_gpu_bo != NULL)
+      kk_bo_set_label(pool->free_gpu_bo, label);
 }

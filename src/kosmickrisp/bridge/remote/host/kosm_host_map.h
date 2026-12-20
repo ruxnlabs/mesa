@@ -65,7 +65,7 @@ void
 kh_mapper_start(struct kosm_host *h)
 {
    const char *opt = getenv("GUESTHOUSE_KOSM_MAP_ASYNC");
-   if (!opt || strcmp(opt, "1"))
+   if (opt && strcmp(opt, "0") == 0)
       return;
    /* The dump needs a PAGES table before the corresponding kernel record.
     * With no kick pipe a sleeping ring could miss completion for 50 ms. */

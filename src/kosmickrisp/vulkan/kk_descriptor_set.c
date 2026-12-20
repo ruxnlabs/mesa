@@ -13,6 +13,7 @@
 #include "kk_bo.h"
 #include "kk_buffer.h"
 #include "kk_buffer_view.h"
+#include "kk_cmd_buffer.h"
 #include "kk_debug.h"
 #include "kk_descriptor_set_layout.h"
 #include "kk_device.h"
@@ -27,14 +28,14 @@
 #include "kk_sampler.h"
 
 #include "kosmickrisp/bridge/mtl_texture.h"
-#if KK_PVG
+#if KK_PVG_TRACKING
 #include "kosmickrisp/bridge/pvg/pvg_private.h"
 #include "kosmickrisp/bridge/pvg/pvg_render.h"
-#include "util/u_atomic.h"
 #endif
 
 #include "util/format/u_format.h"
 #include "util/half_float.h"
+#include "util/u_atomic.h"
 
 static inline uint32_t
 align_u32(uint32_t v, uint32_t a)
@@ -83,6 +84,20 @@ write_accels(struct kk_descriptor_set *set, const VkWriteDescriptorSet *write)
 #endif
 
 #if KK_PVG
+static inline uint64_t
+pvg_get_or_place_tex_id(uint64_t *cached, mtl_texture *tex)
+{
+   uint64_t id = p_atomic_read(cached);
+   if (unlikely(!id && tex)) {
+      id = mtl_texture_get_gpu_resource_id(tex);
+      if (id)
+         p_atomic_set(cached, id);
+   }
+   return id;
+}
+#endif
+
+#if KK_PVG_TRACKING
 #define PVG_SLOT_WRITABLE 0x80000000u
 #define PVG_SLOT_ID_MASK  0x7fffffffu
 
@@ -282,18 +297,6 @@ kk_descriptor_set_emit_pvg_uses(struct kk_descriptor_set *set, void *encoder,
    }
    pvg_encoder_cache_set(encoder, set, set->pvg_gen, stages);
    simple_mtx_unlock(&set->pvg_lock);
-}
-
-static inline uint64_t
-pvg_get_or_place_tex_id(uint64_t *cached, mtl_texture *tex)
-{
-   uint64_t id = p_atomic_read(cached);
-   if (unlikely(!id && tex)) {
-      id = mtl_texture_get_gpu_resource_id(tex);
-      if (id)
-         p_atomic_set(cached, id);
-   }
-   return id;
 }
 
 static void
@@ -552,7 +555,7 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
 
 static void
 write_sampled_image_view_desc(struct kk_descriptor_set *set,
-                              struct kk_push_descriptor_set *push_set,
+                              UNUSED struct kk_push_descriptor_set *push_set,
                               const VkDescriptorImageInfo *const _info,
                               uint32_t binding, uint32_t elem,
                               VkDescriptorType descriptor_type)
@@ -575,7 +578,7 @@ write_sampled_image_view_desc(struct kk_descriptor_set *set,
       descriptor_type, &info, dst, dst_size,
       descriptor_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
 
-#if KK_PVG
+#if KK_PVG_TRACKING
    uint32_t ids[3] = {0, 0, 0};
    uint32_t id_count = 0;
    if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER &&
@@ -644,7 +647,7 @@ get_storage_image_view_desc(
 
 static void
 write_storage_image_view_desc(struct kk_descriptor_set *set,
-                              struct kk_push_descriptor_set *push_set,
+                              UNUSED struct kk_push_descriptor_set *push_set,
                               const VkDescriptorImageInfo *const info,
                               uint32_t binding, uint32_t elem)
 {
@@ -654,7 +657,7 @@ write_storage_image_view_desc(struct kk_descriptor_set *set,
       &set->layout->binding[binding];
    get_storage_image_view_desc(binding_layout, info, dst, dst_size);
 
-#if KK_PVG
+#if KK_PVG_TRACKING
    uint32_t id = 0;
    if (info && info->imageView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(kk_image_view, view, info->imageView);
@@ -705,12 +708,12 @@ write_dynamic_buffer_desc(struct kk_descriptor_set *set,
 
 static void
 write_buffer_view_desc(struct kk_descriptor_set *set,
-                       struct kk_push_descriptor_set *push_set,
+                       UNUSED struct kk_push_descriptor_set *push_set,
                        const VkBufferView bufferView, uint32_t binding,
                        uint32_t elem)
 {
    struct kk_texel_buffer_descriptor desc = {};
-#if KK_PVG
+#if KK_PVG_TRACKING
    uint32_t id = 0;
 #endif
    if (bufferView != VK_NULL_HANDLE) {
@@ -735,7 +738,9 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
                                                    view->mtl_texel_buffer_handle);
          assert(gpu_id);
          desc.image_gpu_resource_id = gpu_id;
+#if KK_PVG_TRACKING
          id = pvg_texture_resource_id(view->mtl_texel_buffer_handle, NULL);
+#endif
 #else
          assert(view->texel_buffer_gpu_id);
          desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
@@ -743,7 +748,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
       }
    }
    write_desc(set, binding, elem, &desc, kk_texel_buffer_desc_size());
-#if KK_PVG
+#if KK_PVG_TRACKING
    bool writable =
       (push_set ? push_set->layout : set->layout)->binding[binding].type ==
       VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
@@ -767,7 +772,7 @@ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
                         uint32_t descriptorCopyCount,
                         const VkCopyDescriptorSet *pDescriptorCopies)
 {
-#if KK_PVG
+#if KK_PVG_TRACKING
    pvg_preplace_descriptor_writes(descriptorWriteCount, pDescriptorWrites);
 #endif
    for (uint32_t w = 0; w < descriptorWriteCount; w++) {
@@ -880,7 +885,7 @@ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          break;
       }
 
-#if KK_PVG
+#if KK_PVG_TRACKING
       struct kk_descriptor_set *first =
          (uintptr_t)src < (uintptr_t)dst ? src : dst;
       struct kk_descriptor_set *second = first == src ? dst : src;
@@ -934,7 +939,7 @@ kk_push_descriptor_set_update(struct kk_push_descriptor_set *push_set,
       .mapped_ptr = push_set->data,
    };
 
-#if KK_PVG
+#if KK_PVG_TRACKING
    pvg_preplace_descriptor_writes(write_count, writes);
 #endif
 
@@ -1000,18 +1005,276 @@ kk_descriptor_pool_set_label(struct kk_descriptor_pool *pool, const char *label)
       kk_bo_set_label(pool->bo, label);
 }
 
-/* What a set holds but its link and its range of the pool's heap. */
-static void
-kk_descriptor_set_release(struct kk_device *dev, struct kk_descriptor_set *set)
+static inline void
+kk_desc_set_object_base_finish(struct kk_descriptor_set *set)
 {
-#if KK_PVG
+   if (unlikely(set->base.object_name != NULL ||
+                set->base.private_data.root != 0))
+      vk_object_base_finish(&set->base);
+}
+
+static inline void
+kk_descriptor_set_pvg_fini(UNUSED struct kk_descriptor_set *set)
+{
+#if KK_PVG_TRACKING
    free(set->pvg_tex_slots);
    util_dynarray_fini(&set->pvg_unique_ids);
    util_dynarray_fini(&set->pvg_rw_unique_ids);
    simple_mtx_destroy(&set->pvg_lock);
 #endif
-   vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
-   vk_object_free(&dev->vk, NULL, set);
+}
+
+static inline void
+kk_descriptor_set_pvg_init(UNUSED struct kk_descriptor_set *set,
+                           UNUSED struct kk_descriptor_set_layout *layout,
+                           UNUSED uint32_t variable_count)
+{
+#if KK_PVG_TRACKING
+#define KK_PVG_MAX_TRACKED_SLOTS 262144u
+   simple_mtx_init(&set->pvg_lock, mtx_plain);
+   {
+      uint64_t total_slots = 0;
+      for (uint32_t b = 0; b < layout->binding_count; b++) {
+         uint32_t per_elem = pvg_binding_slots_per_elem(layout->binding[b].type);
+         if (per_elem == 0)
+            continue;
+         uint32_t count = layout->binding[b].array_size;
+         if (layout->binding[b].flags &
+             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
+            count = variable_count;
+         total_slots += (uint64_t)count * per_elem;
+         if (total_slots > KK_PVG_MAX_TRACKED_SLOTS) {
+            set->pvg_use_all = true;
+            break;
+         }
+      }
+      if (!set->pvg_use_all && total_slots > 0) {
+         set->pvg_tex_slots = calloc((size_t)total_slots, sizeof(uint32_t));
+         if (set->pvg_tex_slots)
+            set->pvg_tex_slot_count = (uint32_t)total_slots;
+         else
+            set->pvg_use_all = true;
+      }
+   }
+   util_dynarray_init(&set->pvg_unique_ids, NULL);
+   util_dynarray_init(&set->pvg_rw_unique_ids, NULL);
+#endif
+}
+
+static inline uint8_t *
+kk_desc_set_slab_data(struct kk_desc_set_slab *slab)
+{
+   return (uint8_t *)slab + align_u32((uint32_t)sizeof(*slab), 8u);
+}
+
+static struct kk_descriptor_set *
+kk_desc_set_slab_alloc(struct kk_device *dev, struct kk_descriptor_pool *pool,
+                       uint32_t mem_size)
+{
+   const uint32_t aligned = align_u32(mem_size, 8u);
+   if (unlikely(aligned > KK_DESC_SET_SLAB_SIZE))
+      return NULL;
+
+   struct kk_desc_set_slab *slab = pool->cur_slab;
+   while (slab != NULL) {
+      if (slab->used <= slab->capacity && aligned <= slab->capacity - slab->used) {
+         void *ptr = kk_desc_set_slab_data(slab) + slab->used;
+         slab->used += aligned;
+         pool->cur_slab = slab;
+         return (struct kk_descriptor_set *)ptr;
+      }
+      if (slab->link.next == &pool->set_slabs)
+         break;
+      slab = list_entry(slab->link.next, struct kk_desc_set_slab, link);
+   }
+
+   const uint32_t hdr_size = align_u32((uint32_t)sizeof(*slab), 8u);
+   slab = vk_alloc(&dev->vk.alloc, hdr_size + KK_DESC_SET_SLAB_SIZE, 8,
+                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (unlikely(slab == NULL))
+      return NULL;
+
+   slab->capacity = KK_DESC_SET_SLAB_SIZE;
+   slab->used = aligned;
+   list_addtail(&slab->link, &pool->set_slabs);
+   pool->cur_slab = slab;
+   pool->slab_bytes += slab->capacity;
+   return (struct kk_descriptor_set *)kk_desc_set_slab_data(slab);
+}
+
+static void
+kk_desc_set_slab_rewind(struct kk_descriptor_pool *pool,
+                        struct kk_desc_set_slab *saved_slab,
+                        uint32_t saved_used)
+{
+   if (list_is_empty(&pool->set_slabs)) {
+      pool->cur_slab = NULL;
+      return;
+   }
+   if (saved_slab == NULL) {
+      list_for_each_entry(struct kk_desc_set_slab, slab, &pool->set_slabs, link)
+         slab->used = 0u;
+      pool->cur_slab =
+         list_first_entry(&pool->set_slabs, struct kk_desc_set_slab, link);
+      return;
+   }
+   saved_slab->used = saved_used;
+   struct list_head *pos = saved_slab->link.next;
+   while (pos != &pool->set_slabs) {
+      struct kk_desc_set_slab *slab =
+         list_entry(pos, struct kk_desc_set_slab, link);
+      slab->used = 0u;
+      pos = pos->next;
+   }
+   pool->cur_slab = saved_slab;
+}
+
+static void
+kk_desc_set_slabs_reset(struct kk_device *dev, struct kk_descriptor_pool *pool)
+{
+   if (list_is_empty(&pool->set_slabs)) {
+      pool->cur_slab = NULL;
+      return;
+   }
+
+   const uint64_t scaled = (uint64_t)pool->max_sets * 128u;
+   const uint64_t cap = MAX2(256u * 1024u, MIN2(4u * 1024u * 1024u, scaled));
+   uint64_t kept_bytes = 0;
+   struct kk_desc_set_slab *first = NULL;
+
+   list_for_each_entry_safe(struct kk_desc_set_slab, slab, &pool->set_slabs,
+                            link) {
+      if (first == NULL || kept_bytes + slab->capacity <= cap) {
+         slab->used = 0u;
+         kept_bytes += slab->capacity;
+         if (first == NULL)
+            first = slab;
+      } else {
+         list_del(&slab->link);
+         pool->slab_bytes -= slab->capacity;
+         vk_free(&dev->vk.alloc, slab);
+      }
+   }
+   pool->cur_slab = first;
+}
+
+static void
+kk_desc_set_slabs_destroy(struct kk_device *dev,
+                          struct kk_descriptor_pool *pool)
+{
+   list_for_each_entry_safe(struct kk_desc_set_slab, slab, &pool->set_slabs,
+                            link) {
+      list_del(&slab->link);
+      vk_free(&dev->vk.alloc, slab);
+   }
+   pool->cur_slab = NULL;
+   pool->slab_bytes = 0;
+}
+
+static void
+kk_desc_set_freelist_destroy(struct kk_device *dev,
+                             struct kk_descriptor_pool *pool)
+{
+   list_for_each_entry_safe(struct kk_descriptor_set, set, &pool->free_set_objs,
+                            link) {
+      list_del(&set->link);
+      vk_free(&dev->vk.alloc, set);
+   }
+   pool->free_set_obj_count = 0u;
+}
+
+static struct kk_descriptor_set *
+kk_descriptor_set_alloc_obj(struct kk_device *dev,
+                            struct kk_descriptor_pool *pool,
+                            struct kk_descriptor_set_layout *layout,
+                            uint32_t mem_size, uint8_t *alloc_kind_out)
+{
+   struct kk_descriptor_set *set = NULL;
+
+   if (!pool->can_free && kk_cmd_reset_pool_enabled()) {
+      set = kk_desc_set_slab_alloc(dev, pool, mem_size);
+      if (likely(set != NULL)) {
+         memset(set, 0, mem_size);
+         vk_object_base_init(&dev->vk, &set->base,
+                             VK_OBJECT_TYPE_DESCRIPTOR_SET);
+         *alloc_kind_out = KK_DESC_SET_ALLOC_SLAB;
+         return set;
+      }
+   } else if (pool->can_free && layout->vk.dynamic_descriptor_count == 0 &&
+              kk_cmd_reset_pool_enabled()) {
+      if (!list_is_empty(&pool->free_set_objs)) {
+         set = list_first_entry(&pool->free_set_objs,
+                                struct kk_descriptor_set, link);
+         list_del(&set->link);
+         pool->free_set_obj_count--;
+         memset(set, 0, mem_size);
+         vk_object_base_init(&dev->vk, &set->base,
+                             VK_OBJECT_TYPE_DESCRIPTOR_SET);
+         *alloc_kind_out = KK_DESC_SET_ALLOC_FREELIST;
+         return set;
+      }
+      set = vk_object_zalloc(&dev->vk, NULL, mem_size,
+                             VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      if (set != NULL)
+         *alloc_kind_out = KK_DESC_SET_ALLOC_FREELIST;
+      return set;
+   }
+
+   set = vk_object_zalloc(&dev->vk, NULL, mem_size,
+                          VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   if (set != NULL)
+      *alloc_kind_out = KK_DESC_SET_ALLOC_HEAP;
+   return set;
+}
+
+static void
+kk_descriptor_set_free_obj(struct kk_device *dev,
+                           struct kk_descriptor_pool *pool,
+                           struct kk_descriptor_set *set, bool recycle)
+{
+   kk_desc_set_object_base_finish(set);
+
+   if (set->alloc_kind == KK_DESC_SET_ALLOC_SLAB)
+      return;
+
+   if (recycle && set->alloc_kind == KK_DESC_SET_ALLOC_FREELIST &&
+       kk_cmd_reset_pool_enabled() &&
+       pool->free_set_obj_count < KK_DESC_SET_FREE_MAX) {
+      list_add(&set->link, &pool->free_set_objs);
+      pool->free_set_obj_count++;
+      return;
+   }
+
+   vk_free(&dev->vk.alloc, set);
+}
+
+static void
+kk_descriptor_set_init_immutable_samplers(
+   struct kk_descriptor_set *set, struct kk_descriptor_set_layout *layout,
+   uint32_t variable_count)
+{
+   if (likely(!layout->has_immutable_samplers))
+      return;
+
+   for (uint32_t b = 0; b < layout->binding_count; b++) {
+      if (layout->binding[b].type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+          layout->binding[b].type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+         continue;
+
+      if (layout->binding[b].immutable_samplers == NULL)
+         continue;
+
+      uint32_t array_size = layout->binding[b].array_size;
+      if (layout->binding[b].flags &
+          VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
+         array_size = variable_count;
+
+      const VkDescriptorImageInfo empty = {};
+      for (uint32_t j = 0; j < array_size; j++) {
+         write_sampled_image_view_desc(set, NULL, &empty, b, j,
+                                       layout->binding[b].type);
+      }
+   }
 }
 
 static void
@@ -1020,9 +1283,46 @@ kk_descriptor_set_destroy(struct kk_device *dev,
                           struct kk_descriptor_set *set)
 {
    list_del(&set->link);
-   if (set->size > 0)
+   if (set->size > 0 && !pool->use_bump)
       kk_descriptor_pool_free(pool, set->addr, set->size);
-   kk_descriptor_set_release(dev, set);
+   kk_descriptor_set_pvg_fini(set);
+   vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
+   kk_descriptor_set_free_obj(dev, pool, set, true);
+}
+
+static void
+kk_descriptor_pool_release_sets(struct kk_device *dev,
+                                struct kk_descriptor_pool *pool, bool recycle)
+{
+   struct kk_descriptor_set_layout *run_layout = NULL;
+   uint32_t run_count = 0;
+
+   list_for_each_entry_safe(struct kk_descriptor_set, set, &pool->sets, link) {
+      struct kk_descriptor_set_layout *layout = set->layout;
+      list_del(&set->link);
+      kk_descriptor_set_pvg_fini(set);
+      kk_descriptor_set_free_obj(dev, pool, set, recycle);
+
+      if (layout == run_layout) {
+         run_count++;
+      } else {
+         if (run_layout != NULL) {
+            if (p_atomic_add_return(&run_layout->vk.ref_cnt,
+                                    (uint32_t)(0u - run_count)) == 0)
+               run_layout->vk.destroy(&dev->vk, &run_layout->vk);
+         }
+         run_layout = layout;
+         run_count = 1;
+      }
+   }
+
+   if (run_layout != NULL) {
+      if (p_atomic_add_return(&run_layout->vk.ref_cnt,
+                              (uint32_t)(0u - run_count)) == 0)
+         run_layout->vk.destroy(&dev->vk, &run_layout->vk);
+   }
+
+   list_inithead(&pool->sets);
 }
 
 static void
@@ -1030,10 +1330,12 @@ kk_destroy_descriptor_pool(struct kk_device *dev,
                            const VkAllocationCallbacks *pAllocator,
                            struct kk_descriptor_pool *pool)
 {
-   list_for_each_entry_safe(struct kk_descriptor_set, set, &pool->sets, link)
-      kk_descriptor_set_destroy(dev, pool, set);
+   kk_descriptor_pool_release_sets(dev, pool, false);
+   kk_desc_set_freelist_destroy(dev, pool);
+   kk_desc_set_slabs_destroy(dev, pool);
 
-   util_vma_heap_finish(&pool->heap);
+   if (!pool->use_bump)
+      util_vma_heap_finish(&pool->heap);
 
    if (pool->bo != NULL)
       kk_destroy_bo(dev, pool->bo);
@@ -1057,6 +1359,16 @@ kk_CreateDescriptorPool(VkDevice _device,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    list_inithead(&pool->sets);
+   list_inithead(&pool->set_slabs);
+   list_inithead(&pool->free_set_objs);
+   list_inithead(&pool->heap.holes);
+
+   pool->can_free =
+      (pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT) !=
+      0;
+   pool->use_bump = !pool->can_free && kk_cmd_reset_pool_enabled();
+   pool->max_sets = pCreateInfo->maxSets;
+   pool->bump_offset = 0;
 
    const VkMutableDescriptorTypeCreateInfoEXT *mutable_info =
       vk_find_struct_const(pCreateInfo->pNext,
@@ -1110,8 +1422,9 @@ kk_CreateDescriptorPool(VkDevice _device,
        * make that extra space available to the client.
        */
       assert(pool->bo->size_B >= mem_size);
-      util_vma_heap_init(&pool->heap, pool->bo->gpu, pool->bo->size_B);
-   } else {
+      if (!pool->use_bump)
+         util_vma_heap_init(&pool->heap, pool->bo->gpu, pool->bo->size_B);
+   } else if (!pool->use_bump) {
       util_vma_heap_init(&pool->heap, 0, 0);
    }
 
@@ -1125,6 +1438,18 @@ kk_descriptor_pool_alloc(struct kk_descriptor_pool *pool, uint64_t size,
 {
    assert(size > 0);
    assert(size % alignment == 0);
+
+   if (pool->use_bump) {
+      if (pool->bo == NULL)
+         return VK_ERROR_OUT_OF_POOL_MEMORY;
+      const uint64_t offset = align64(pool->bump_offset, alignment);
+      if (offset > pool->bo->size_B || size > pool->bo->size_B - offset)
+         return VK_ERROR_OUT_OF_POOL_MEMORY;
+      pool->bump_offset = offset + size;
+      *addr_out = pool->bo->gpu + offset;
+      *map_out = (char *)pool->bo->cpu + offset;
+      return VK_SUCCESS;
+   }
 
    if (size > pool->heap.free_size)
       return VK_ERROR_OUT_OF_POOL_MEMORY;
@@ -1147,6 +1472,7 @@ static void
 kk_descriptor_pool_free(struct kk_descriptor_pool *pool, uint64_t addr,
                         uint64_t size)
 {
+   assert(!pool->use_bump);
    assert(size > 0);
    assert(addr >= pool->bo->gpu);
    assert(addr + size <= pool->bo->gpu + pool->bo->size_B);
@@ -1161,15 +1487,16 @@ kk_descriptor_set_create(struct kk_device *dev, struct kk_descriptor_pool *pool,
 {
    struct kk_descriptor_set *set;
    VkResult result = VK_SUCCESS;
+   uint8_t alloc_kind = KK_DESC_SET_ALLOC_HEAP;
 
    uint32_t mem_size =
       sizeof(struct kk_descriptor_set) +
       layout->vk.dynamic_descriptor_count * sizeof(struct kk_buffer_address);
-   set =
-      vk_object_zalloc(&dev->vk, NULL, mem_size, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   set = kk_descriptor_set_alloc_obj(dev, pool, layout, mem_size, &alloc_kind);
    if (!set)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   set->alloc_kind = alloc_kind;
    set->size = layout->non_variable_descriptor_buffer_size;
 
    if (layout->binding_count > 0 &&
@@ -1186,7 +1513,7 @@ kk_descriptor_set_create(struct kk_device *dev, struct kk_descriptor_pool *pool,
       result = kk_descriptor_pool_alloc(pool, set->size, alignment, &set->addr,
                                         &set->mapped_ptr);
       if (result != VK_SUCCESS) {
-         vk_object_free(&dev->vk, NULL, set);
+         kk_descriptor_set_free_obj(dev, pool, set, true);
          return result;
       }
    }
@@ -1194,61 +1521,101 @@ kk_descriptor_set_create(struct kk_device *dev, struct kk_descriptor_pool *pool,
    vk_descriptor_set_layout_ref(&layout->vk);
    set->layout = layout;
 
-#if KK_PVG
-#define KK_PVG_MAX_TRACKED_SLOTS 262144u
-   simple_mtx_init(&set->pvg_lock, mtx_plain);
-   {
-      uint64_t total_slots = 0;
-      for (uint32_t b = 0; b < layout->binding_count; b++) {
-         uint32_t per_elem = pvg_binding_slots_per_elem(layout->binding[b].type);
-         if (per_elem == 0)
-            continue;
-         uint32_t count = layout->binding[b].array_size;
-         if (layout->binding[b].flags &
-             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
-            count = variable_count;
-         total_slots += (uint64_t)count * per_elem;
-         if (total_slots > KK_PVG_MAX_TRACKED_SLOTS) {
-            set->pvg_use_all = true;
-            break;
-         }
-      }
-      if (!set->pvg_use_all && total_slots > 0) {
-         set->pvg_tex_slots = calloc((size_t)total_slots, sizeof(uint32_t));
-         if (set->pvg_tex_slots)
-            set->pvg_tex_slot_count = (uint32_t)total_slots;
-         else
-            set->pvg_use_all = true;
-      }
-   }
-   util_dynarray_init(&set->pvg_unique_ids, NULL);
-   util_dynarray_init(&set->pvg_rw_unique_ids, NULL);
-#endif
-
-   for (uint32_t b = 0; b < layout->binding_count; b++) {
-      if (layout->binding[b].type != VK_DESCRIPTOR_TYPE_SAMPLER &&
-          layout->binding[b].type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-         continue;
-
-      if (layout->binding[b].immutable_samplers == NULL)
-         continue;
-
-      uint32_t array_size = layout->binding[b].array_size;
-      if (layout->binding[b].flags &
-          VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
-         array_size = variable_count;
-
-      const VkDescriptorImageInfo empty = {};
-      for (uint32_t j = 0; j < array_size; j++) {
-         write_sampled_image_view_desc(set, NULL, &empty, b, j,
-                                       layout->binding[b].type);
-      }
-   }
+   kk_descriptor_set_pvg_init(set, layout, variable_count);
+   kk_descriptor_set_init_immutable_samplers(set, layout, variable_count);
 
    list_addtail(&set->link, &pool->sets);
    *out_set = set;
 
    return result;
+}
+
+static VkResult
+kk_allocate_descriptor_sets_bulk(struct kk_device *dev,
+                                 struct kk_descriptor_pool *pool,
+                                 struct kk_descriptor_set_layout *layout,
+                                 uint32_t count,
+                                 VkDescriptorSet *pDescriptorSets,
+                                 bool *fragmented_out)
+{
+   *fragmented_out = false;
+
+   const uint32_t alignment = kk_min_cbuf_alignment();
+   const uint32_t set_size =
+      align64(layout->non_variable_descriptor_buffer_size, alignment);
+   const uint32_t mem_size =
+      sizeof(struct kk_descriptor_set) +
+      layout->vk.dynamic_descriptor_count * sizeof(struct kk_buffer_address);
+
+   const uint64_t saved_bump = pool->bump_offset;
+   struct kk_desc_set_slab *const saved_slab = pool->cur_slab;
+   const uint32_t saved_slab_used = saved_slab ? saved_slab->used : 0u;
+
+   uint64_t base_addr = 0;
+   void *base_map = NULL;
+   const uint64_t total_size = (uint64_t)count * set_size;
+   if (set_size > 0) {
+      VkResult result = kk_descriptor_pool_alloc(pool, total_size, alignment,
+                                                 &base_addr, &base_map);
+      if (result == VK_ERROR_FRAGMENTED_POOL) {
+         *fragmented_out = true;
+         return result;
+      }
+      if (result != VK_SUCCESS) {
+         for (uint32_t k = 0; k < count; k++)
+            pDescriptorSets[k] = VK_NULL_HANDLE;
+         return result;
+      }
+   }
+
+   /* Single atomic reference increment for the entire homogeneous batch. */
+   p_atomic_add(&layout->vk.ref_cnt, count);
+
+   uint32_t i = 0;
+   for (; i < count; i++) {
+      uint8_t alloc_kind = KK_DESC_SET_ALLOC_HEAP;
+      struct kk_descriptor_set *set =
+         kk_descriptor_set_alloc_obj(dev, pool, layout, mem_size, &alloc_kind);
+      if (unlikely(set == NULL))
+         goto fail_oom;
+
+      set->alloc_kind = alloc_kind;
+      set->size = set_size;
+      if (set_size > 0) {
+         set->addr = base_addr + (uint64_t)i * set_size;
+         set->mapped_ptr = (char *)base_map + (uint64_t)i * set_size;
+      }
+      set->layout = layout;
+
+      kk_descriptor_set_pvg_init(set, layout, 0u);
+      kk_descriptor_set_init_immutable_samplers(set, layout, 0u);
+
+      list_addtail(&set->link, &pool->sets);
+      pDescriptorSets[i] = kk_descriptor_set_to_handle(set);
+   }
+
+   return VK_SUCCESS;
+
+fail_oom:
+   for (uint32_t k = 0; k < i; k++) {
+      VK_FROM_HANDLE(kk_descriptor_set, set, pDescriptorSets[k]);
+      list_del(&set->link);
+      kk_descriptor_set_pvg_fini(set);
+      kk_descriptor_set_free_obj(dev, pool, set, true);
+   }
+   if (set_size > 0) {
+      if (pool->use_bump)
+         pool->bump_offset = saved_bump;
+      else
+         kk_descriptor_pool_free(pool, base_addr, total_size);
+   }
+   if (!pool->can_free)
+      kk_desc_set_slab_rewind(pool, saved_slab, saved_slab_used);
+   if (p_atomic_add_return(&layout->vk.ref_cnt, (uint32_t)(0u - count)) == 0)
+      layout->vk.destroy(&dev->vk, &layout->vk);
+   for (uint32_t k = 0; k < count; k++)
+      pDescriptorSets[k] = VK_NULL_HANDLE;
+   return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1259,27 +1626,54 @@ kk_AllocateDescriptorSets(VkDevice device,
    VK_FROM_HANDLE(kk_device, dev, device);
    VK_FROM_HANDLE(kk_descriptor_pool, pool, pAllocateInfo->descriptorPool);
 
-   VkResult result = VK_SUCCESS;
-   uint32_t i;
-
-   struct kk_descriptor_set *set = NULL;
+   const uint32_t count = pAllocateInfo->descriptorSetCount;
+   if (count == 0)
+      return VK_SUCCESS;
 
    const VkDescriptorSetVariableDescriptorCountAllocateInfo *var_desc_count =
       vk_find_struct_const(
          pAllocateInfo->pNext,
          DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO);
 
+   const bool has_var_counts =
+      var_desc_count && var_desc_count->descriptorSetCount > 0;
+
+   if (kk_cmd_reset_pool_enabled() && count > 1 && !has_var_counts) {
+      bool homogeneous = true;
+      VkDescriptorSetLayout first = pAllocateInfo->pSetLayouts[0];
+      for (uint32_t k = 1; k < count; k++) {
+         if (pAllocateInfo->pSetLayouts[k] != first) {
+            homogeneous = false;
+            break;
+         }
+      }
+      if (homogeneous) {
+         VK_FROM_HANDLE(kk_descriptor_set_layout, layout, first);
+         bool fragmented = false;
+         VkResult bulk_res = kk_allocate_descriptor_sets_bulk(
+            dev, pool, layout, count, pDescriptorSets, &fragmented);
+         if (!fragmented)
+            return bulk_res;
+      }
+   }
+
+   const uint64_t saved_bump = pool->bump_offset;
+   struct kk_desc_set_slab *const saved_slab = pool->cur_slab;
+   const uint32_t saved_slab_used = saved_slab ? saved_slab->used : 0u;
+
+   VkResult result = VK_SUCCESS;
+   uint32_t i;
+   struct kk_descriptor_set *set = NULL;
+
    /* allocate a set of buffers for each shader to contain descriptors */
-   for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
+   for (i = 0; i < count; i++) {
       VK_FROM_HANDLE(kk_descriptor_set_layout, layout,
                      pAllocateInfo->pSetLayouts[i]);
       /* If descriptorSetCount is zero or this structure is not included in
        * the pNext chain, then the variable lengths are considered to be zero.
        */
       const uint32_t variable_count =
-         var_desc_count && var_desc_count->descriptorSetCount > 0
-            ? var_desc_count->pDescriptorCounts[i]
-            : 0;
+         has_var_counts ? var_desc_count->pDescriptorCounts[i] : 0;
 
       result =
          kk_descriptor_set_create(dev, pool, layout, variable_count, &set);
@@ -1292,7 +1686,11 @@ kk_AllocateDescriptorSets(VkDevice device,
    if (result != VK_SUCCESS) {
       kk_FreeDescriptorSets(device, pAllocateInfo->descriptorPool, i,
                             pDescriptorSets);
-      for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
+      if (pool->use_bump)
+         pool->bump_offset = saved_bump;
+      if (!pool->can_free)
+         kk_desc_set_slab_rewind(pool, saved_slab, saved_slab_used);
+      for (i = 0; i < count; i++) {
          pDescriptorSets[i] = VK_NULL_HANDLE;
       }
    }
@@ -1336,24 +1734,27 @@ kk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
    VK_FROM_HANDLE(kk_device, dev, device);
    VK_FROM_HANDLE(kk_descriptor_pool, pool, descriptorPool);
 
-   /* Every set goes: the heap starts empty again rather than being given
-    * back each set's range, one by one. */
-   list_for_each_entry_safe(struct kk_descriptor_set, set, &pool->sets, link)
-      kk_descriptor_set_release(dev, set);
-   list_inithead(&pool->sets);
+   /* Every set goes: the pool's backing memory starts empty again rather than
+    * freeing each set's range individually. */
+   kk_descriptor_pool_release_sets(dev, pool, true);
+   kk_desc_set_slabs_reset(dev, pool);
 
-   util_vma_heap_finish(&pool->heap);
-   if (pool->bo != NULL)
-      util_vma_heap_init(&pool->heap, pool->bo->gpu, pool->bo->size_B);
-   else
-      util_vma_heap_init(&pool->heap, 0, 0);
+   if (pool->use_bump) {
+      pool->bump_offset = 0;
+   } else {
+      util_vma_heap_finish(&pool->heap);
+      if (pool->bo != NULL)
+         util_vma_heap_init(&pool->heap, pool->bo->gpu, pool->bo->size_B);
+      else
+         util_vma_heap_init(&pool->heap, 0, 0);
+   }
 
    return VK_SUCCESS;
 }
 
 static void
 kk_descriptor_set_write_template(
-   struct kk_descriptor_set *set, struct kk_push_descriptor_set *push_set,
+   struct kk_descriptor_set *set, UNUSED struct kk_push_descriptor_set *push_set,
    const struct vk_descriptor_update_template *template, const void *data)
 {
    for (uint32_t i = 0; i < template->entry_count; i++) {
@@ -1447,7 +1848,7 @@ kk_UpdateDescriptorSetWithTemplate(
    VK_FROM_HANDLE(vk_descriptor_update_template, template,
                   descriptorUpdateTemplate);
 
-#if KK_PVG
+#if KK_PVG_TRACKING
    pvg_preplace_template(template, pData);
 #endif
    kk_descriptor_set_write_template(set, NULL, template, pData);
@@ -1464,7 +1865,7 @@ kk_push_descriptor_set_update_template(
       .size = sizeof(push_set->data),
       .mapped_ptr = push_set->data,
    };
-#if KK_PVG
+#if KK_PVG_TRACKING
    pvg_preplace_template(template, data);
 #endif
    kk_descriptor_set_write_template(&tmp_set, push_set, template, data);

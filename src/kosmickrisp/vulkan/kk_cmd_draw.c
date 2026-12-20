@@ -449,8 +449,20 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    vk_cmd_set_rendering_attachment_locations(&cmd->vk, &ral_info);
 
    kk_cmd_buffer_dirty_render_pass(cmd);
+   cmd->gfx_used = true;
+#if KK_REMOTE
+   mtl_render_pass_descriptor *pass_descriptor;
+   if (kk_cmd_reset_pool_enabled()) {
+      if (cmd->cached_rpd == NULL)
+         cmd->cached_rpd = mtl_new_render_pass_descriptor();
+      pass_descriptor = cmd->cached_rpd;
+   } else {
+      pass_descriptor = mtl_new_render_pass_descriptor();
+   }
+#else
    mtl_render_pass_descriptor *pass_descriptor =
       mtl_new_render_pass_descriptor();
+#endif
 
    /* Framebufferless rendering, need to set pass_descriptors
     * renderTargetWidth/Height to non-0 values and defaultRasterSampleCount.
@@ -824,7 +836,16 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cmd->profile->watching = true;
       cmd->profile->between = true;
    }
+#if KK_REMOTE
+   if (cmd->state.gfx.render_pass_descriptor == cmd->cached_rpd &&
+       cmd->cached_rpd != NULL) {
+      kosm_render_pass_descriptor_reset(cmd->cached_rpd);
+   } else {
+      mtl_release(cmd->state.gfx.render_pass_descriptor);
+   }
+#else
    mtl_release(cmd->state.gfx.render_pass_descriptor);
+#endif
    cmd->state.gfx.render_pass_descriptor = NULL;
 
    if (render->flags &
@@ -929,6 +950,7 @@ kk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
 
+   cmd->gfx_used = true;
    cmd->state.gfx.index.gpu.addr = pInfo->addressRange.address;
    cmd->state.gfx.index.gpu.range = pInfo->addressRange.size;
    cmd->state.gfx.index.bytes_per_index =
@@ -943,6 +965,7 @@ kk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
 
+   cmd->gfx_used = true;
    vk_cmd_set_vertex_binding_strides2(&cmd->vk, firstBinding, bindingCount,
                                       pBindingInfos);
 
@@ -1618,7 +1641,7 @@ kk_dispatch_xfb_kernel(struct kk_cmd_buffer *cmd, enum kk_xfb_kernel kernel,
    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
                                     MTL_STAGE_DISPATCH,
                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
-#if KK_PVG
+#if KK_PVG_TRACKING
    pvg_encoder_set_bound_tracking(enc);
 #endif
 
@@ -1943,7 +1966,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
    }
 }
 
-#if KK_PVG
+#if KK_PVG_TRACKING
 static inline uint32_t
 kk_gfx_pre_frag_used_tex_sets_mask(const struct kk_cmd_buffer *cmd)
 {
@@ -2048,7 +2071,7 @@ kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
    if (desc->push_dirty)
       kk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
-#if KK_PVG
+#if KK_PVG_TRACKING
    kk_pvg_flush_descriptor_uses(desc, cmd->metal.render,
                                 kk_gfx_pre_frag_used_tex_sets_mask(cmd),
                                 kk_gfx_frag_used_tex_sets_mask(cmd));
@@ -2887,7 +2910,7 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
    }
 
    /* First launch the VS and TCS */
-#if KK_PVG
+#if KK_PVG_TRACKING
    kk_pvg_flush_descriptor_uses(&gfx->descriptors, enc, 0u,
                                 kk_gfx_pre_frag_used_tex_sets_mask(cmd));
 #endif
@@ -3063,7 +3086,7 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
    uint32_t pre_render_count = vs->pipeline.gfx.pre_render_count;
    struct mtl_size local_size = {KK_POLY_WG_SIZE, 1, 1};
 
-#if KK_PVG
+#if KK_PVG_TRACKING
    kk_pvg_flush_descriptor_uses(&gfx->descriptors, enc, 0u,
                                 kk_gfx_pre_frag_used_tex_sets_mask(cmd));
 #endif

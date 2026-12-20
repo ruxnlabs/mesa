@@ -1615,7 +1615,7 @@ test_map_life(const char *action, struct kh_ctx *c, struct kosm_k_region_new r,
 {
    const bool stop = !strcmp(action, "stop"), close = !strcmp(action, "close");
    if (!H->mapper || (!stop && !close && strcmp(action, "free")))
-      fail("GUESTHOUSE_KOSM_MAP_ASYNC=1 required for map-life free|close|stop");
+      fail("async mapper required for map-life free|close|stop");
    const uint32_t index = c->index, serial = c->open_serial;
    struct kosm_device_page *dp = H->dp;
    struct kosm_kernel_ctx *k = &kb->ctx[index];
@@ -1682,7 +1682,8 @@ test_map(const char *action)
       log_level = KOSM_HOST_LOG_INFO;
    start_helper(true);
    const char *opt = getenv("GUESTHOUSE_KOSM_MAP_ASYNC");
-   if ((H->mapper != NULL) != (opt && !strcmp(opt, "1")))
+   const bool want_async = !(opt && !strcmp(opt, "0"));
+   if ((H->mapper != NULL) != want_async)
       fail("unexpected mapping mode");
    struct kh_ctx *c = ctx_open_at(index, 1ull << 30, 710, 64u << 10);
    struct kosm_region_slot *slot =

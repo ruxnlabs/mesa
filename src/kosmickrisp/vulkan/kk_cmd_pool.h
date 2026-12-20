@@ -34,6 +34,9 @@ struct kk_cmd_pool {
    struct list_head free_bos;
    uint32_t num_free_bos;
 
+   /* 1-slot cached 2 MiB private scratch BO for kk_pool_alloc_gpu */
+   struct kk_bo *free_gpu_bo;
+
    struct {
       struct util_dynarray free_allocators;
       struct util_dynarray free_cmd_bufs;
