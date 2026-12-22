@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread/qos.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
@@ -1251,7 +1252,14 @@ kh_vk_host_init(struct kosm_host *h)
 
    void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
    if (!dl) {
-      kh_log(h, KOSM_HOST_LOG_INFO, "vk-split: unavailable (%s: %s)", path, dlerror());
+      /* Metal-only bundles omit the optional sibling. Keep load errors for
+       * installed libraries and explicit overrides visible at info level. */
+      const char *why = dlerror();
+      const char *override = getenv("GUESTHOUSE_KOSM_VK_LIB");
+      struct stat st;
+      bool missing = (!override || !*override) && lstat(path, &st) < 0 && errno == ENOENT;
+      kh_log(h, missing ? KOSM_HOST_LOG_DEBUG : KOSM_HOST_LOG_INFO,
+             "vk-split: unavailable (%s: %s)", path, why);
       return false;
    }
 

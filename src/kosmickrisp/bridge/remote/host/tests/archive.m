@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * Usage: archive STORE KERNEL [--reader] (driven by archive.py).
+ * Usage: archive STORE KERNEL [KERNEL ... | --reader] (driven by archive.py).
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -69,8 +69,9 @@ int
 main(int argc, char **argv)
 {
    @autoreleasepool {
-      if (argc != 3 && !(argc == 4 && !strcmp(argv[3], "--reader")))
+      if (argc < 3)
          return 2;
+      bool reader = argc == 4 && !strcmp(argv[3], "--reader");
       if (@available(macOS 26.0, *)) {
          id<MTLDevice> device = MTLCreateSystemDefaultDevice();
          if (!device || ![device supportsFamily:MTLGPUFamilyMetal4])
@@ -82,21 +83,27 @@ main(int argc, char **argv)
          /* Compiling a known hit waits for the asynchronous store open.
           * Halt on stdin until the other process has evicted a generation. */
          bool ok = true;
-         if (argc == 4) {
+         if (reader) {
             ok = build(p, device, "seed0");
             if (ok) {
+               kosm_host_pipelines_save(p); /* drain the hit's timestamp update */
                puts("ready");
                fflush(stdout);
                ok = getchar() == 'g';
             }
          }
-         if (ok)
-            ok = !strcmp(argv[2], "render") ? render(p, device) : build(p, device, argv[2]);
-         kosm_host_pipelines_save(p);
+         /* Flush each kernel separately to simulate idle bursts in one helper. */
+         for (int i = 2; ok && i < (reader ? 3 : argc); i++) {
+            @autoreleasepool {
+               ok = !strcmp(argv[i], "render") ? render(p, device) : build(p, device, argv[i]);
+               kosm_host_pipelines_save(p);
+            }
+         }
          struct kosm_host_pipeline_stats st;
          kosm_host_pipelines_stats(p, &st);
          kosm_host_pipelines_destroy(p);
-         printf("%llu %llu\n", (unsigned long long)st.archive_hits, (unsigned long long)st.archived);
+         printf("%llu %llu %llu\n", (unsigned long long)st.archive_hits,
+                (unsigned long long)st.archived, (unsigned long long)st.archive_bytes);
          return ok && !st.refused ? 0 : 1;
       }
       return 77;

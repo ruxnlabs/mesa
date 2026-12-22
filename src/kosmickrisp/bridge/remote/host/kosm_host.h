@@ -35,8 +35,8 @@
  * the GPU addresses and residency changes before decoding the affected context.
  * Surfaces, record dumps and requests that do not fit the queue stay synchronous.
  *
- * GUESTHOUSE_KOSM_BG_QOS (default background; overrides utility|default|
- * initiated|inherit) sets the QoS class of background worker threads
+ * GUESTHOUSE_KOSM_BG_QOS (default utility; overrides background|default|
+ * initiated|inherit) sets the QoS class of the worker threads
  * (kosm-pipe-*, kosm-map, kosm-close, kvk-compile, kosm.pipelines); blocking
  * draws temporarily boost pipeline workers to user-initiated.
  *

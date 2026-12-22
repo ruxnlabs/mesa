@@ -10,6 +10,13 @@
  *        kosm_host_fuzz multi [look|refuse|cost [MAX] [LIVE] [PASSES]]
  *                                                     multi draws against single ones, refusals
  *                                                     (both without an argument), and their cost
+ *        kosm_host_fuzz parts [order|barrier|refused|closes|late|behind|behind-short|hang|slow|long|
+ *                              multi|multi-late|multi-long|late-metal]
+ *                                                     long commits submitted in parts (all but
+ *                                                     the last without an argument)
+ *        kosm_host_fuzz view-formats                  the view check against Metal, every pair of formats
+ *        kosm_host_fuzz quit SEED SECONDS             contexts closed while long commits are encoded
+ *        kosm_host_fuzz cost [ENCODERS]               the encode thread's CPU a commit, allocator memory
  *        kosm_host_fuzz imp-cache                     cached ObjC IMP dispatch, proxy guard, toggle
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz pipeline-formats              colour formats of pipelines against Metal's word
@@ -78,6 +85,7 @@
 #include <unistd.h>
 
 #include "mtl_bridge.h"
+#include "kk_image_layout.h"
 
 #define RAM_SIZE      (5ull << 30)
 #define RAM_INPUTS    (4ull << 30)       /* inputs' guest memory; above it the sentinel */
@@ -401,6 +409,24 @@ region_write(uint32_t i, uint32_t region, uint64_t offset, const void *p,
 
 static uint32_t surfaces[64], nsurfaces;
 
+/* Where the process's line (ring_head) of the block of a K_CTX_OPEN lies in
+ * guest RAM, or NULL. */
+static uint8_t *
+block_line(const struct kosm_k_ctx_open *o)
+{
+   uint64_t gpa = kosm_u64_get(o->gpa);
+   if (o->kind == KOSM_REGION_PAGES) {
+      struct kosm_region_piece first;
+      if (gpa > RAM_INPUTS - sizeof(first))
+         return NULL;
+      memcpy(&first, ram + gpa, sizeof(first));
+      gpa = kosm_u64_get(first.gpa);
+   }
+   if (gpa > RAM_INPUTS - sizeof(struct kosm_ctx_header))
+      return NULL;
+   return ram + gpa + offsetof(struct kosm_ctx_header, ring_head);
+}
+
 static void
 kput(const struct ev *e)
 {
@@ -441,8 +467,13 @@ kput(const struct ev *e)
       all_quiet();
       hc[arg].head = 0;
       hc[arg].dirty = false;
+      if (e->bytes == sizeof(struct kosm_k_ctx_open)) {
+         open_ctx = arg;
+         open_line = block_line((const void *)rec);
+      }
    }
    kput_raw(rec, e->bytes);
+   open_line = NULL; /* the record was read: the helper maps no more for it */
 }
 
 /* ------------------------------------------------------------------------
@@ -1798,8 +1829,9 @@ test_queue_wait_ctx(void)
    const uint32_t PS = 100, CS = 200, P2S = 300, BADS = 400;
    struct kh_ctx *cp = ctx_open_at(P, 64ull << 20, PS, 64u << 10);
    struct kh_ctx *cc = ctx_open_at(C, 128ull << 20, CS, 64u << 10);
-   if (!cp->q[0].show_event || !cc->q[0].show_event)
-      fail("show_event not initialized on started queue");
+   /* a queue starts at its first work, with the event its waiters need */
+   if (cp->q[0].thread_started || cp->q[0].mtl_queue || cp->q[0].show_event)
+      fail("a queue without work was started");
    write_fill_stream(P, 0xaa);
    write_fill_stream(C, 0xbb);
 
@@ -1818,6 +1850,8 @@ test_queue_wait_ctx(void)
    send_commit(P, 0, 1, true);
    ctx_read(P);
    WAIT("P handed commit 1", cp->q[0].handed == 1);
+   if (!cp->q[0].show_event)
+      fail("show_event not initialized on started queue");
    if (ld(&cp->hdr->completed[0]) != 0)
       fail("P commit 1 completed before event set");
 
@@ -2425,6 +2459,77 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 }
 
 #include "kosm_host_multi_tests.h"
+#include "kosm_host_parts_tests.h"
+#include "kosm_host_alloc_tests.h"
+
+/* How many commits go in one submit follows the commits in flight
+ * (kh_adaptive_coalesce_target): on an idle queue the first goes alone, and
+ * what the next ones join depends on the GPU's pace. So that a burst's
+ * batches are known, two commits are held in flight behind an event, and the
+ * encode thread waits at a gate until the whole burst was handed to it. Not
+ * with a GUESTHOUSE_KOSM_AHEAD too small for the held ones and a burst. */
+struct coalesce_hold {
+   struct kh_ctx *c;
+   void *event;                         /* NULL: nothing is held */
+   uint32_t gate;
+};
+
+static struct coalesce_hold
+coalesce_hold(uint32_t ctx, uint64_t *commit_no)
+{
+   static uint32_t holds;
+   struct coalesce_hold h = {.c = H->ctx[ctx], .gate = 32u + holds};
+   if (kh_ahead() < 8)
+      return h;
+   const uint32_t id = 100u + holds, slot = 8u + holds;
+   holds++;
+   struct kosm_create_sync cs = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(cs), KOSM_SYNC_SHARED_EVENT),
+      .id = id, .slot = slot, .pad = 0, .initial = kosm_u64_make(0),
+   };
+   rput(ctx, &cs, sizeof(cs));
+   ctx_read(ctx);
+   struct kh_obj *ev = kh_obj_get(h.c, id, KH_SHARED_EVENT);
+   if (!ev || !ev->mtl)
+      fail("coalesce: no event to hold commits with");
+   h.event = ev->mtl;
+   write_fill_stream_at(ctx, 12288u, 16384u, 256u, 0x11);
+   struct kosm_queue_event wait = {
+      .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT, KOSM_WORDS(wait), 0),
+      .event = id, .value = kosm_u64_make(1),
+   };
+   rstage(ctx, &wait, sizeof(wait));
+   parts_commit(ctx, ++*commit_no, 12288u);
+   parts_commit(ctx, ++*commit_no, 12288u);
+   rflush_head(ctx);
+   WAIT("coalesce held commits submitted",
+        atomic_load(&h.c->q[0].submitted_seq) >= *commit_no);
+   struct kosm_queue_event gate = {
+      .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT_GATE, KOSM_WORDS(gate), 0),
+      .event = h.gate, .value = kosm_u64_make(1),
+   };
+   rstage(ctx, &gate, sizeof(gate));
+   return h;
+}
+
+/* The burst up to commit last is encoded and submitted, the held commits
+ * still in flight. */
+static void
+coalesce_encode(const struct coalesce_hold *h, uint64_t last)
+{
+   if (h->event) {
+      WAIT("coalesce burst handed", h->c->q[0].handed >= last);
+      atomic_store((_Atomic uint64_t *)(h->c->block + h->c->events_offset) + h->gate, 1);
+   }
+   WAIT("coalesce burst submitted", atomic_load(&h->c->q[0].submitted_seq) >= last);
+}
+
+static void
+coalesce_release(const struct coalesce_hold *h)
+{
+   if (h->event)
+      kh_x_signal_event_cpu(h->event, 1);
+}
 
 static int
 test_coalesce(void)
@@ -2482,7 +2587,8 @@ test_coalesce(void)
       if (burst_submits != burst_commits || max_batch != 1 ||
           atomic_load(&H->st.coalesce_flush[KH_FLUSH_DISABLED]) - dis0 < 16)
          fail("coalesce: COALESCE=0 did not force 1 commit per submit");
-   } else if (ahead > 1) {
+   } else if (ahead > (kh_coalesce_config_mode() ? 1u : 2u)) {
+      /* adaptive: two pair up only behind a third in flight */
       if (burst_submits >= burst_commits || max_batch < 2 || max_batch > max_c)
          fail("coalesce: expected batching on 16-commit burst");
    } else {
@@ -2491,7 +2597,9 @@ test_coalesce(void)
    }
 
    /* 2. >32 CB command-buffer cap split: 3 commits x 16 CBs = 48 CBs total. */
+   struct coalesce_hold hold2 = coalesce_hold(C, &commit_no);
    const uint64_t mcb0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_MAX_CMDS]);
+   const uint64_t mcs0 = atomic_load(&H->st.coalesce_submits);
    for (uint32_t cb = 0; cb < 48; cb++)
       write_fill_stream_at(C, 4096u + cb * 64u, 73728u + cb * 64u, 64u, (uint8_t)(0x80u + cb));
    for (uint32_t ci = 0; ci < 3; ci++) {
@@ -2508,6 +2616,10 @@ test_coalesce(void)
       rstage(C, rec, sizeof(rec));
    }
    rflush_head(C);
+   coalesce_encode(&hold2, commit_no);
+   const uint64_t mcb = atomic_load(&H->st.coalesce_flush[KH_FLUSH_MAX_CMDS]) - mcb0;
+   const uint64_t mcs = atomic_load(&H->st.coalesce_submits) - mcs0;
+   coalesce_release(&hold2);
    WAIT("coalesce 48-CB split completed", ld(&cc->hdr->completed[0]) >= commit_no);
    ctx_consumed(C);
    if (ctx_dead(cc))
@@ -2520,8 +2632,9 @@ test_coalesce(void)
    }
    if (atomic_load(&H->st.coalesce_max_cmds) > KH_COALESCE_MAX_CMDS)
       fail("coalesce: max_cmds exceeded KH_COALESCE_MAX_CMDS");
-   if (max_c >= 3 && ahead >= 3 &&
-       atomic_load(&H->st.coalesce_flush[KH_FLUSH_MAX_CMDS]) == mcb0)
+   if (max_c >= 3 && hold2.event &&
+       (mcb != 1 || mcs != 2 ||
+        atomic_load(&H->st.coalesce_max_cmds) != KH_COALESCE_MAX_CMDS))
       fail("coalesce: expected KH_FLUSH_MAX_CMDS split on 3x16 CB burst");
 
    /* 3. Interleaved QUEUE_SIGNAL / QUEUE_WAIT: must flush before event ops. */
@@ -2531,10 +2644,10 @@ test_coalesce(void)
    };
    rput(C, &cs, sizeof(cs));
    ctx_read(C);
-   const uint64_t evf0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_EVENT_OP]);
    write_fill_stream_at(C, 0, 81920u, 256u, 0x33);
    write_fill_stream_at(C, 64, 82176u, 256u, 0x44);
    write_fill_stream_at(C, 128, 82432u, 256u, 0x55);
+   struct coalesce_hold hold3 = coalesce_hold(C, &commit_no);
    uint64_t c_sig1 = ++commit_no;
    uint32_t rec_s1[6] = {
       KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0,
@@ -2559,6 +2672,8 @@ test_coalesce(void)
       (uint32_t)c_after, (uint32_t)(c_after >> 32), 1, 128,
    };
    memset(r1->ptr + 81920u, 0, 768u);
+   const uint64_t evf0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_EVENT_OP]);
+   const uint64_t evs0 = atomic_load(&H->st.coalesce_submits);
    rstage(C, rec_s1, sizeof(rec_s1));
    rstage(C, rec_s2, sizeof(rec_s2));
    rstage(C, &qsig, sizeof(qsig));
@@ -2566,14 +2681,17 @@ test_coalesce(void)
    rstage(C, rec_s3, sizeof(rec_s3));
    rflush_head(C);
 
+   coalesce_encode(&hold3, c_after);
+   const uint64_t evf = atomic_load(&H->st.coalesce_flush[KH_FLUSH_EVENT_OP]) - evf0;
+   const uint64_t evs = atomic_load(&H->st.coalesce_submits) - evs0;
+   coalesce_release(&hold3);
    uint64_t *ev_slots = (void *)(cc->block + cc->events_offset);
    WAIT("coalesce QUEUE_SIGNAL reached 1", ld(&ev_slots[0]) >= 1);
    if (r1->ptr[81920u] != 0x33 || r1->ptr[82176u] != 0x44)
       fail("coalesce: pre-signal commits did not execute before QUEUE_SIGNAL");
    if (r1->ptr[82432u] != 0x00 || ld(&cc->hdr->completed[0]) >= c_after)
       fail("coalesce: commit after QUEUE_WAIT ran ahead of event");
-   if (max_c > 1 && ahead > 2 &&
-       atomic_load(&H->st.coalesce_flush[KH_FLUSH_EVENT_OP]) == evf0)
+   if (max_c >= 3 && hold3.event && (evf != 1 || evs != 2))
       fail("coalesce: expected KH_FLUSH_EVENT_OP before QUEUE_SIGNAL");
    struct kosm_event_set es = {
       .hdr = KOSM_HDR(KOSM_OP_EVENT_SET, KOSM_WORDS(es), 0),
@@ -2586,7 +2704,9 @@ test_coalesce(void)
       fail("coalesce: interleaved signal/wait data mismatch");
 
    /* 4. SHOW_WAIT early flush: register show_wait_max on commit N while N+1..N+3 queued. */
+   struct coalesce_hold hold4 = coalesce_hold(C, &commit_no);
    const uint64_t swf0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_SHOW_WAIT]);
+   const uint64_t sws0 = atomic_load(&H->st.coalesce_submits);
    const uint64_t wait_target = commit_no + 2;
    atomic_store_explicit(&cc->q[0].show_wait_max, wait_target, memory_order_release);
    for (uint32_t i = 0; i < 4; i++) {
@@ -2598,14 +2718,18 @@ test_coalesce(void)
       rstage(C, rec, sizeof(rec));
    }
    rflush_head(C);
+   coalesce_encode(&hold4, commit_no);
+   const uint64_t swf = atomic_load(&H->st.coalesce_flush[KH_FLUSH_SHOW_WAIT]) - swf0;
+   const uint64_t sws = atomic_load(&H->st.coalesce_submits) - sws0;
+   coalesce_release(&hold4);
    WAIT("coalesce SHOW_WAIT burst completed", ld(&cc->hdr->completed[0]) >= commit_no);
    ctx_consumed(C);
-   if (max_c >= 4 && ahead >= 4 &&
-       atomic_load(&H->st.coalesce_flush[KH_FLUSH_SHOW_WAIT]) == swf0)
+   if (max_c >= 3 && hold4.event && (swf != 1 || sws != 2))
       fail("coalesce: expected KH_FLUSH_SHOW_WAIT early flush");
    ctx_close_at(C, 601);
 
-   /* 5. Mid-batch stream error: commit 1 valid (0x5a), commit 2 invalid stream op. */
+   /* 5. Mid-batch stream error: a valid commit (0x5a) pending when the next
+    * one's stream has an invalid op. */
    struct kh_ctx *ce = ctx_open_at(E, 128ull << 20, 611, 64u << 10);
    struct kh_region *er1 = kh_region_get(ce, 1);
    memset(er1->ptr + 4096, 0, 4096);
@@ -2614,26 +2738,29 @@ test_coalesce(void)
       KOSM_HDR(KOSM_OP_S_BEGIN, 2, 0), 0, KOSM_HDR(0xfe, 1, 0),
    };
    region_write(E, 1, 256, bad_stream, sizeof(bad_stream));
-   uint32_t e_c1[6] = {
-      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0, 1, 0, 1, 0,
-   };
-   uint32_t e_c2[6] = {
-      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0, 2, 0, 1, 256,
-   };
-   rstage(E, e_c1, sizeof(e_c1));
-   rstage(E, e_c2, sizeof(e_c2));
+   uint64_t e_no = 0;
+   struct coalesce_hold hold5 = coalesce_hold(E, &e_no);
+   const uint64_t erf0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_ERROR]);
+   const uint64_t e_good = ++e_no, e_bad = ++e_no;
+   parts_commit(E, e_good, 0);
+   parts_commit(E, e_bad, 256);
    rflush_head(E);
+   coalesce_encode(&hold5, e_bad);
    WAIT("mid-batch error refused", ld32(&ce->hdr->state) == KOSM_STATE_REFUSED);
-   WAIT("mid-batch error both completed", ld(&ce->hdr->completed[0]) >= 2);
-   WAIT("mid-batch error feedback written", ld(&ce->hdr->compl_head) >= 2);
+   const uint64_t erf = atomic_load(&H->st.coalesce_flush[KH_FLUSH_ERROR]) - erf0;
+   coalesce_release(&hold5);
+   WAIT("mid-batch error both completed", ld(&ce->hdr->completed[0]) >= e_bad);
+   WAIT("mid-batch error feedback written", ld(&ce->hdr->compl_head) >= e_bad);
+   if (max_c >= 2 && hold5.event && erf != 1)
+      fail("coalesce: expected KH_FLUSH_ERROR of the pending valid commit");
    struct kosm_completion *ec = (void *)(ce->block + ce->compl_offset);
-   if (ec[0].commit_no != 1 || ec[0].error != 0)
-      fail("coalesce: mid-batch error corrupted prior valid commit 1");
-   if (ec[1].commit_no != 2 || ec[1].error == 0)
-      fail("coalesce: mid-batch error did not mark bad commit 2 with error");
+   if (ec[e_good - 1].commit_no != e_good || ec[e_good - 1].error != 0)
+      fail("coalesce: mid-batch error corrupted the prior valid commit");
+   if (ec[e_bad - 1].commit_no != e_bad || ec[e_bad - 1].error == 0)
+      fail("coalesce: mid-batch error did not mark the bad commit with error");
    for (uint32_t b = 0; b < 4096; b++) {
       if (er1->ptr[4096 + b] != 0x5a)
-         fail("coalesce: prior valid commit 1 did not execute on GPU before error");
+         fail("coalesce: the prior valid commit did not execute on GPU before error");
    }
    ctx_close_at(E, 611);
 
@@ -2951,6 +3078,13 @@ emit_imp_test_stream(uint8_t *dst, uint32_t tex_rt, uint32_t tex_samp,
 
    /* 3. Copy rendered 16x16 BGRA8 texture into region 1 for pixel comparison */
    EMIT_U32(KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0));
+   /* Metal 4 orders no encoders by itself: the copy waits for the pass by a
+    * consumer barrier, as KosmicKrisp writes it */
+   struct kosm_s_barrier b_rt = {
+      .hdr = KOSM_HDR(KOSM_OP_S_BARRIER, KOSM_WORDS(b_rt), KOSM_BARRIER_QUEUE_STAGES),
+      .after = MTL_STAGE_FRAGMENT, .before = MTL_STAGE_BLIT,
+   };
+   EMIT(b_rt);
    struct kosm_s_copy_buffer_texture ctb = {
       .hdr = KOSM_HDR(KOSM_OP_S_COPY_TEXTURE_BUFFER, KOSM_WORDS(ctb), 0),
       .buffer = {1, out_pix_off}, .texture = tex_rt,
@@ -3215,6 +3349,88 @@ test_imp_cache(void)
 }
 
 #include "kosm_host_format_tests.h"
+/* kh_view_class against Metal: a view of every format of a texture of every
+ * format, where Metal's assertion (a SIGABRT) is its no. Of a 2D, a 2D array
+ * and a 3D texture. */
+static sigjmp_buf view_no;
+
+static void
+view_abort(int sig)
+{
+   (void)sig;
+   siglongjmp(view_no, 1);
+}
+
+static int
+test_view_formats(void)
+{
+   id (*send)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+   void (*set)(id, SEL, uint64_t) = (void (*)(id, SEL, uint64_t))objc_msgSend;
+   id (*make)(id, SEL, id) = (id (*)(id, SEL, id))objc_msgSend;
+   static const uint32_t types[][2] = {{MTL_TEXTURE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D},
+                                       {MTL_TEXTURE_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_ARRAY},
+                                       {MTL_TEXTURE_TYPE_3D, VK_IMAGE_VIEW_TYPE_3D}};
+   void *pool = kh_x_pool_push();
+   id dev = (id)mtl_device_create();
+   if (!dev)
+      fail("view-formats: no device");
+   void (*was)(int) = signal(SIGABRT, view_abort);
+   const int err = dup(2), null = open("/dev/null", O_WRONLY);
+   dup2(null, 2); /* a line of Metal's for each no */
+   volatile uint32_t yes = 0, no = 0, wrong = 0;
+   for (volatile uint32_t t = 0; t < 3; t++)
+      for (volatile uint32_t i = 0; i < KOSM_PIXEL_FORMATS; i++) {
+         const struct kh_format *f = kh_format(i);
+         if (!f)
+            continue;
+         id d = send(send((id)objc_getClass("MTLTextureDescriptor"), sel_registerName("new")),
+                     sel_registerName("autorelease"));
+         set(d, sel_registerName("setTextureType:"), types[t][0]);
+         set(d, sel_registerName("setPixelFormat:"), i);
+         set(d, sel_registerName("setWidth:"), 64);
+         set(d, sel_registerName("setHeight:"), 64);
+         set(d, sel_registerName("setStorageMode:"), 2 /* private */);
+         set(d, sel_registerName("setUsage:"), 0x11 /* read, format view */);
+         void *volatile parent = NULL;
+         if (!sigsetjmp(view_no, 1))
+            parent = (void *)make(dev, sel_registerName("newTextureWithDescriptor:"), d);
+         if (!parent)
+            continue; /* no such texture (a 3D depth texture) */
+         for (volatile uint32_t j = 0; j < KOSM_PIXEL_FORMATS; j++) {
+            const struct kh_format *g = kh_format(j);
+            if (!g)
+               continue;
+            struct kk_view_layout l = {.view_type = (VkImageViewType)types[t][1],
+                                       .sample_count_sa = 1, .num_levels = 1, .array_len = 1};
+            l.format.mtl = j;
+            volatile bool takes = false;
+            if (!sigsetjmp(view_no, 1)) {
+               void *v = mtl_new_texture_view_with(parent, &l, false);
+               takes = v != NULL;
+               if (v)
+                  mtl_release(v);
+            }
+            takes ? yes++ : no++;
+            if (takes != (kh_view_class(f) == kh_view_class(g))) {
+               wrong++;
+               printf("view-formats: type %u, format %u as %u: Metal %s\n", types[t][0], i, j,
+                      takes ? "makes it" : "does not");
+            }
+         }
+         mtl_release(parent);
+      }
+   dup2(err, 2);
+   close(err);
+   close(null);
+   signal(SIGABRT, was);
+   kh_x_pool_drain(&pool);
+   printf("view-formats: %u views Metal makes, %u it does not, %u where the check differs\n",
+          yes, no, wrong);
+   if (wrong || !yes || !no)
+      fail("view-formats");
+   puts("PASS view-formats");
+   return 0;
+}
 
 int
 main(int argc, char **argv)
@@ -3241,6 +3457,18 @@ main(int argc, char **argv)
       return test_coalesce();
    if (!strcmp(argv[1], "multi"))
       return test_multi(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "parts"))
+      return test_parts(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "view-formats"))
+      return test_view_formats();
+   if (!strcmp(argv[1], "quit") && argc == 4) {
+      start_helper(true);
+      return alloc_quit((uint32_t)atoi(argv[2]), atof(argv[3]));
+   }
+   if (!strcmp(argv[1], "cost")) {
+      start_helper(true);
+      return alloc_cost(argc > 2 ? (uint32_t)atoi(argv[2]) : 120);
+   }
    if (!strcmp(argv[1], "imp-cache"))
       return test_imp_cache();
    if (!strcmp(argv[1], "queue-wait-ctx"))

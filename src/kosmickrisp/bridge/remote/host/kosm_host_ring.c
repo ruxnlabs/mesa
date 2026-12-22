@@ -89,21 +89,25 @@ kh_qos_name(qos_class_t q)
    }
 }
 
+/* GUESTHOUSE_KOSM_BG_QOS: the class of the threads that map, close and
+ * compile beside the ring. A program often waits for a pipeline within the
+ * same image, so utility by default: background keeps them on the
+ * efficiency cores, where a build took three to six times as long. */
 static qos_class_t
 bg_qos_parse(const char **name_out, bool *unknown_out)
 {
    const char *v = getenv("GUESTHOUSE_KOSM_BG_QOS");
    if (unknown_out)
       *unknown_out = false;
-   if (!v || !*v || strcmp(v, "background") == 0) {
-      if (name_out)
-         *name_out = "background";
-      return QOS_CLASS_BACKGROUND;
-   }
-   if (strcmp(v, "utility") == 0) {
+   if (!v || !*v || strcmp(v, "utility") == 0) {
       if (name_out)
          *name_out = "utility";
       return QOS_CLASS_UTILITY;
+   }
+   if (strcmp(v, "background") == 0) {
+      if (name_out)
+         *name_out = "background";
+      return QOS_CLASS_BACKGROUND;
    }
    if (strcmp(v, "default") == 0) {
       if (name_out)
@@ -123,8 +127,8 @@ bg_qos_parse(const char **name_out, bool *unknown_out)
    if (unknown_out)
       *unknown_out = true;
    if (name_out)
-      *name_out = "background";
-   return QOS_CLASS_BACKGROUND;
+      *name_out = "utility";
+   return QOS_CLASS_UTILITY;
 }
 
 qos_class_t
@@ -526,6 +530,46 @@ kh_mark_encoded(struct kh_ctx *c, struct kh_queue *q, uint64_t ring_end)
       kh_maybe_irq(c, KOSM_WAIT_CONSUMED);
 }
 
+static void
+done_put(struct kh_queue *q, uint64_t commit_no, uint32_t flags, uint32_t error,
+         double start, double end)
+{
+   uint32_t i = commit_no % KH_WINDOW;
+   q->done[i] = 1;
+   q->done_flags[i] = (uint8_t)flags;
+   q->done_error[i] = error;
+   q->done_start[i] = (uint64_t)(start * 1e9);
+   q->done_end[i] = (uint64_t)(end * 1e9);
+}
+
+/* kh_ahead() keeps commits that run inside the window. Those a refused
+ * context's encode thread skips come all at once, however many were handed,
+ * while one before them may still run or wait: they queue up here. */
+static void
+late_put(struct kh_queue *q, uint64_t commit_no, uint32_t flags, uint32_t error)
+{
+   struct kh_late_done *l = malloc(sizeof(*l));
+   if (!l)
+      return; /* the close ends at its limit then */
+   *l = (struct kh_late_done){.commit_no = commit_no, .flags = flags, .error = error};
+   if (q->late)
+      q->late_tail->next = l;
+   else
+      q->late = l;
+   q->late_tail = l;
+}
+
+static void
+late_take(struct kh_queue *q)
+{
+   struct kh_late_done *l;
+   while ((l = q->late) && l->commit_no - q->done_upto <= KH_WINDOW) {
+      done_put(q, l->commit_no, l->flags, l->error, 0, 0);
+      q->late = l->next;
+      free(l);
+   }
+}
+
 void
 kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
                          uint32_t count, const uint32_t *flags,
@@ -542,17 +586,17 @@ kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
    const bool gone = atomic_load_explicit(&c->gone, memory_order_relaxed);
    for (uint32_t m = 0; m < count; m++) {
       const uint64_t commit_no = first_no + m;
-      if (commit_no > q->done_upto && commit_no - q->done_upto <= KH_WINDOW) {
-         uint32_t i = commit_no % KH_WINDOW;
-         q->done[i] = 1;
-         q->done_flags[i] = (uint8_t)flags[m];
-         q->done_error[i] = error;
-         q->done_start[i] = (uint64_t)(starts[m] * 1e9);
-         q->done_end[i] = (uint64_t)(ends[m] * 1e9);
-      }
+      if (commit_no <= q->done_upto)
+         continue;
+      if (commit_no - q->done_upto <= KH_WINDOW)
+         done_put(q, commit_no, flags[m], error, starts[m], ends[m]);
+      else
+         late_put(q, commit_no, flags[m], error);
    }
    /* in order: the helper holds back a later one until earlier ones */
    for (;;) {
+      if (__builtin_expect(q->late != NULL, 0))
+         late_take(q);
       uint64_t next = q->done_upto + 1;
       uint32_t i = next % KH_WINDOW;
       if (!q->done[i])
@@ -601,7 +645,15 @@ kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
       atomic_store_explicit((_Atomic uint64_t *)&c->kctx->completed[queue],
                             q->done_upto, memory_order_release);
    }
+   const bool multi_late = q->multi_late && q->done_upto >= q->handed;
+   if (multi_late)
+      q->multi_late = false;
    pthread_mutex_unlock(&c->compl_lock);
+   if (multi_late) {
+      void *pool = kh_x_pool_push();
+      kh_multi_release(q, NULL);
+      kh_x_pool_drain(&pool);
+   }
    if (!gone) {
       kh_gpu_record(&c->host->gpu_history, gpu_start, gpu_end);
       if (completed_n) {
@@ -638,6 +690,27 @@ kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
    kh_commit_complete(c, queue, commit_no, flags, error, start, end, 0, 0);
 }
 
+/* Nothing more of the commit will reach Metal: the display and other queues
+ * that wait for it go on. */
+void
+kh_commit_passed(struct kh_queue *q, uint64_t commit_no)
+{
+   uint64_t cur_sub = atomic_load_explicit(&q->submitted_seq, memory_order_relaxed);
+   if (commit_no > cur_sub)
+      atomic_store_explicit(&q->submitted_seq, commit_no, memory_order_release);
+   if (q->show_event && commit_no > q->show_signaled) {
+      if (!kh_no_gpu && q->mtl_queue &&
+          !atomic_load_explicit(&q->ctx->refused, memory_order_acquire)) {
+         mtl_signal_event(q->mtl_queue, q->show_event, commit_no);
+      } else {
+         kh_x_signal_event_cpu(q->show_event, commit_no);
+         if (commit_no > q->show_cpu_signaled)
+            q->show_cpu_signaled = commit_no;
+      }
+      q->show_signaled = commit_no;
+   }
+}
+
 /* A handed commit that never reaches Metal (its context was refused, or
  * its streams were): completed at once with an error, in order behind the
  * commits Metal still runs. Without it done_upto stays below handed for
@@ -646,20 +719,7 @@ kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
 void
 kh_commit_skipped(struct kh_queue *q, const struct kh_work *w)
 {
-   uint64_t cur_sub = atomic_load_explicit(&q->submitted_seq, memory_order_relaxed);
-   if (w->commit_no > cur_sub)
-      atomic_store_explicit(&q->submitted_seq, w->commit_no, memory_order_release);
-   if (q->show_event && w->commit_no > q->show_signaled) {
-      if (!kh_no_gpu && q->mtl_queue &&
-          !atomic_load_explicit(&q->ctx->refused, memory_order_acquire)) {
-         mtl_signal_event(q->mtl_queue, q->show_event, w->commit_no);
-      } else {
-         kh_x_signal_event_cpu(q->show_event, w->commit_no);
-         if (w->commit_no > q->show_cpu_signaled)
-            q->show_cpu_signaled = w->commit_no;
-      }
-      q->show_signaled = w->commit_no;
-   }
+   kh_commit_passed(q, w->commit_no);
    kh_commit_done(q->ctx, q->index, w->commit_no, w->flags,
                   MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED, 0, 0);
 }
@@ -2101,7 +2161,7 @@ kosm_host_start(const struct kosm_host_config *config)
    (void)bg_qos_parse(NULL, &unknown_bg_qos);
    if (unknown_bg_qos)
       kh_log(h, KOSM_HOST_LOG_WARN,
-             "unknown GUESTHOUSE_KOSM_BG_QOS=\"%s\", falling back to background",
+             "unknown GUESTHOUSE_KOSM_BG_QOS=\"%s\", falling back to utility",
              getenv("GUESTHOUSE_KOSM_BG_QOS"));
 
    pthread_mutex_init(&h->gpu_history.lock, NULL);
@@ -2164,13 +2224,17 @@ kosm_host_stop(struct kosm_host *h)
    pthread_join(h->ring_thread, NULL);
    kh_pipe_async_stop(h);
    kh_mapper_stop(h);
-   closer_stop(h);
+   /* all at once, so that they wait side by side and one limit holds for all */
+   struct kh_ctx *open[KOSM_MAX_CONTEXTS];
+   uint32_t n = 0;
    for (uint32_t i = 0; i < KOSM_MAX_CONTEXTS; i++)
       if (h->ctx[i]) {
-         struct kh_ctx *c = h->ctx[i];
-         ctx_detach(h, c);
-         ctx_let_go(h, c);
+         open[n] = h->ctx[i];
+         ctx_detach(h, open[n++]);
       }
+   for (uint32_t i = 0; i < n; i++)
+      ctx_let_go(h, open[i]);
+   closer_stop(h);
    h->dp->helper_state = KOSM_HELPER_GONE;
    kh_own_stop(h);
    kh_vk_host_fini(h);
@@ -2192,7 +2256,7 @@ kosm_host_stop(struct kosm_host *h)
           "commit_coalesce: commits=%llu submits=%llu avg=%.2f max_batch=%llu max_cmds=%llu "
           "adaptive(idle=%llu batches=%llu max=%llu) "
           "flushes(empty=%llu max_c=%llu max_cb=%llu max_rec=%llu event=%llu sparse=%llu "
-          "show=%llu ahead=%llu prefix=%llu compile=%llu err=%llu dis=%llu idle=%llu)",
+          "show=%llu ahead=%llu prefix=%llu compile=%llu err=%llu dis=%llu idle=%llu part=%llu) parts=%llu",
           (unsigned long long)cc, (unsigned long long)cs,
           cs ? (double)cc / (double)cs : 0.0,
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_max_batch, memory_order_relaxed),
@@ -2212,7 +2276,9 @@ kosm_host_stop(struct kosm_host *h)
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_COMPILE_WAIT], memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_ERROR], memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_DISABLED], memory_order_relaxed),
-          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_ADAPTIVE_IDLE], memory_order_relaxed));
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_ADAPTIVE_IDLE], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_PART], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.parts, memory_order_relaxed));
    kh_log(h, KOSM_HOST_LOG_INFO,
           "rp_merge: enabled=%d rp_total=%llu rp_merged=%llu",
           kh_rp_merge_enabled() ? 1 : 0,

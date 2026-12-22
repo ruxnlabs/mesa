@@ -14,6 +14,13 @@
 
 /* A close waits this long after its last completion (ctx_close_due). */
 #define CLOSE_LIMIT_NS 2000000000ull
+/* While the host stops, a close waits no longer than this in all, however
+ * steadily its commits complete. Guesthouse kills the process some 6 s after
+ * it asked for the stop: 4 s give work that runs twice the time of a queue
+ * that stands still and leave 2 s for the rest of kosm_host_stop. A host that
+ * goes on has no such limit: the guest waits for "closed" before it uses the
+ * memory again, and other closes do not wait for this one. */
+#define CLOSE_STOP_LIMIT_NS 4000000000ull
 /* Hard bound on waiting for stuck async compiles or callbacks so one context
  * never blocks closer_main() indefinitely for other closing contexts. */
 #define CLOSE_STUCK_LIMIT_NS 5000000000ull
@@ -59,14 +66,18 @@ ctx_detach(struct kosm_host *h, struct kh_ctx *c)
       }
    c->close_begin = kh_now_ns();
    c->close_left = ctx_outstanding(c);
+   c->close_parts = atomic_load_explicit(&c->parts_done, memory_order_relaxed);
    c->close_deadline = c->close_begin + CLOSE_LIMIT_NS;
 }
 
 /* Whether a closing context's wait for its commits is over: all done, or
- * CLOSE_LIMIT_NS without a completion. The limit counts from the last
- * completion seen, not from the close, so work that runs finishes clean
- * (its regions go back to the guest only once the GPU let go of them) and
- * only a queue that stands still ends at the limit. */
+ * CLOSE_LIMIT_NS without a completion, of a commit or of a part of one. The
+ * limit counts from the last completion seen, not from the close, so work
+ * that runs finishes clean (its regions go back to the guest only once the
+ * GPU let go of them) and only a queue that stands still ends at the limit.
+ * A host that stops waits CLOSE_STOP_LIMIT_NS from the close at most, and at
+ * either limit it leaves the work all it uses (close_keep): one command buffer
+ * that runs for long looks like a queue that stands still. */
 static bool
 ctx_close_due(struct kh_ctx *c, uint64_t now)
 {
@@ -81,11 +92,19 @@ ctx_close_due(struct kh_ctx *c, uint64_t now)
    const uint64_t left = ctx_outstanding(c);
    if (!left)
       return true;
-   if (left < c->close_left) {
+   const uint64_t parts = atomic_load_explicit(&c->parts_done, memory_order_relaxed);
+   if (left < c->close_left || parts != c->close_parts) {
       c->close_left = left;
+      c->close_parts = parts;
       c->close_deadline = now + CLOSE_LIMIT_NS;
    }
-   return now >= c->close_deadline;
+   /* kosm_host_vk.c's work runs in a library that the stop unloads: it keeps
+    * nothing and has no limit in all */
+   const bool stop = atomic_load(&c->host->stop) && !c->vk;
+   if (now < c->close_deadline && !(stop && now - c->close_begin >= CLOSE_STOP_LIMIT_NS))
+      return false;
+   c->close_keep = stop;
+   return true;
 }
 
 /* Exclude writers before reusing a kernel slot or releasing its block. */
@@ -97,6 +116,39 @@ ctx_mark_gone(struct kh_ctx *c)
    pthread_mutex_unlock(&c->compl_lock);
 }
 
+/* A stopping host cannot wait for the GPU's work any longer, nor end it. All
+ * that this work may use stays as it is, for good: buffers and textures, the
+ * guest's memory under them (its pages belong to Metal's buffers too, also
+ * after the caller unmapped them), pipelines, residency set, queue, the
+ * commands of multi draws. Only what would call back into the host is taken
+ * off. */
+static void
+ctx_keep_all(struct kosm_host *h, struct kh_ctx *c)
+{
+   for (uint32_t p = 0; p < KH_PAGES; p++)
+      for (uint32_t i = 0; c->pages[p] && i < (1u << KH_PAGE_BITS); i++) {
+         struct kh_obj *o = atomic_load(&c->pages[p][i]);
+         if (o && o->listener_ctx) {
+            kh_x_unlisten(o->listener_ctx);
+            o->listener_ctx = NULL;
+         }
+      }
+   for (struct kh_grave *g = c->graves; g; g = g->next)
+      if (g->obj && g->obj->listener_ctx) {
+         kh_x_unlisten(g->obj->listener_ctx);
+         g->obj->listener_ctx = NULL;
+      }
+   pthread_mutex_lock(&h->ctx_lock);
+   if (h->closing[c->index] == c)
+      h->closing[c->index] = NULL;
+   pthread_mutex_unlock(&h->ctx_lock);
+   kh_log(h, KOSM_HOST_LOG_WARN,
+          "ctx %u (pid %u): the host stops with %llu commits still running %.1f s after "
+          "its close; all of its memory is kept for their completions",
+          c->index, c->pid, (unsigned long long)ctx_outstanding(c),
+          (kh_now_ns() - c->close_begin) / 1e9);
+}
+
 /* The rest of a close, once its commits are done or their time is up (the
  * closer thread, or the ring thread with the switch). The context is no
  * longer in any table: only Metal's completions still reach it. */
@@ -104,6 +156,7 @@ static void
 ctx_finish(struct kosm_host *h, struct kh_ctx *c)
 {
    void *pool = kh_x_pool_push();
+   const bool keep = c->close_keep;
    if (c->maps)
       kh_maps_finish(c, false);
    for (uint32_t i = 0; i < c->queues; i++) {
@@ -124,14 +177,21 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
             mtl_release(w->wait_event);
          free(w);
       }
-      kh_multi_release(q);
-      for (uint32_t a = 0; a < KH_ALLOCATORS; a++)
-         if (q->allocator[a])
-            mtl_release(q->allocator[a]);
-      for (uint32_t b = 0; b < KH_COALESCE_MAX_CMDS; b++)
+      if (!keep && q->multi) {
+         /* at the limit it stays for the commits still out */
+         pthread_mutex_lock(&c->compl_lock);
+         q->multi_late = q->done_upto < q->handed;
+         const bool late = q->multi_late;
+         pthread_mutex_unlock(&c->compl_lock);
+         if (!late)
+            kh_multi_release(q, q->mtl_queue);
+      }
+      for (uint32_t a = 0; !keep && a < q->alloc_count; a++)
+         mtl_release(q->alloc[a].mtl);
+      for (uint32_t b = 0; !keep && b < KH_COALESCE_MAX_CMDS; b++)
          if (q->cmdbuf[b])
             mtl_release(q->cmdbuf[b]);
-      if (q->mtl_queue) {
+      if (!keep && q->mtl_queue) {
          mtl_command_queue_remove_residency_set(q->mtl_queue, c->residency);
          mtl_release(q->mtl_queue);
       }
@@ -143,7 +203,8 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
             target = wait_max;
          if (target > 0)
             kh_x_signal_event_cpu(q->show_event, target);
-         mtl_release(q->show_event);
+         if (!keep)
+            mtl_release(q->show_event);
          q->show_event = NULL;
       }
    }
@@ -177,9 +238,18 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
       struct timespec ts = {0, 10000};
       nanosleep(&ts, NULL);
    }
+   /* The commits before the callbacks: a completion that comes only now
+    * enters callbacks before it counts its commit, so with every commit
+    * counted, no callback left means that none still looks at c. */
+   if (keep) {
+      ctx_keep_all(h, c);
+      kh_x_pool_drain(&pool);
+      return;
+   }
+   const bool commits_done = ctx_outstanding(c) == 0;
    const bool cbs_done = atomic_load_explicit(&c->callbacks, memory_order_acquire) == 0;
    const bool compiles_done = atomic_load_explicit(&c->pending_compiles, memory_order_acquire) == 0;
-   const bool done = ctx_outstanding(c) == 0 && cbs_done && compiles_done;
+   const bool done = commits_done && cbs_done && compiles_done;
    kh_ctx_release_all(c);
    mtl_release(c->residency);
    if (compiles_done) {
@@ -234,9 +304,10 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
  * end holds every later close. The waits an encode thread can sit in end
  * on refused (the gate, the back pressure, a pipeline build:
  * kosm_host_pipeline_get_unless, the drain of guest event waits before a
- * prefix) except kh_x_submit_prefix's wait for its own prefix, which no
- * guest wait precedes any more and which therefore ends with the GPU's work
- * or with Metal's own timeout for a GPU that hangs. */
+ * prefix, the wait for the parts of its commit) except kh_x_submit_prefix's
+ * wait for its own prefix, which no guest wait precedes any more and which
+ * therefore ends with the GPU's work or with Metal's own timeout for a GPU
+ * that hangs. */
 static void *
 closer_main(void *arg)
 {

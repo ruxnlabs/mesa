@@ -586,16 +586,18 @@ kh_multi_commands(const struct kh_multi *m)
    return m ? m->commands : 0;
 }
 
-/* The queue's commits are done or were never given to Metal. */
+/* The queue's commits are done or were never given to Metal: at its close, or
+ * at the last completion when the close ended at its limit before. The GPU
+ * takes commands from this memory, so it never goes back earlier. */
 void
-kh_multi_release(struct kh_queue *q)
+kh_multi_release(struct kh_queue *q, void *mtl_queue)
 {
    struct kh_multi *m = q->multi;
    if (!m)
       return;
    q->multi = NULL;
-   if (q->mtl_queue)
-      [(id<MTL4CommandQueue>)q->mtl_queue removeResidencySet:m->set];
+   if (mtl_queue)
+      [(id<MTL4CommandQueue>)mtl_queue removeResidencySet:m->set];
    while (m->slab_count)
       multi_slab_free(m, m->slab_count - 1);
    while (m->pages) {

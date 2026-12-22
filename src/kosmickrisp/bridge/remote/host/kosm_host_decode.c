@@ -19,8 +19,10 @@
 #include "kosm_host_surface.h"
 #include "kosm_host_vdec.h"
 
+#include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <os/lock.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1277,6 +1279,12 @@ view_check(struct kh_ctx *c, const struct kh_obj *p, const struct kosm_create_vi
    CHECK(v->swizzle[0] > 5 || v->swizzle[1] > 5 || v->swizzle[2] > 5 ||
          v->swizzle[3] > 5, KOSM_ERR_RANGE);
    CHECK(!p->mtl, KOSM_ERR_RANGE);
+   const struct kh_format *pf = kh_format(p->format);
+   if (pf && kh_view_class(kh_format(v->pixel_format)) != kh_view_class(pf)) {
+      kh_why(c, "Metal makes no view of format %u of a texture of format %u",
+             v->pixel_format, p->format);
+      return KOSM_ERR_RANGE;
+   }
    const uint32_t vt = view_mtl_type(v->view_type, v->samples);
    uint32_t slices;
    if (p->type == MTL_TEXTURE_TYPE_3D &&
@@ -3242,6 +3250,10 @@ held_flush(struct kh_stream *s)
  * stages of the encoders before it and holds back the stages its own
  * encoder has: the same order between all work there is, said with fewer
  * stages. Metal's cost for the barrier follows the stages named.
+ * A stage the encoder has not stays pending for the first later encoder that
+ * has it: kk names the application's own stages, and a dispatch the
+ * fragment stage waits for may be followed by another compute encoder
+ * before the render pass that reads its result.
  *
  * Measured 2026-12-06 in Counter-Strike 2 (one match, the camera fixed,
  * three windows of each in turn): the helper's CPU an image 5.73 -> 4.97 ms
@@ -3288,19 +3300,16 @@ static void
 pend_take(struct kh_stream *s, uint32_t kind)
 {
    if (s->q && s->q->pend_after && s->enc) {
-      uint32_t after = s->q->pend_after, before = s->q->pend_before;
-      const bool few = barrier_stages();
-      if (few) {
+      uint32_t all = 0, mine = 0, after, before;
+      if (barrier_stages()) {
          uint32_t compute = KH_STAGES_COMPUTE;
          if (s->c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY)
             compute |= MTL_STAGE_ACCELERATION_STRUCTURE;
-         after &= KH_STAGES_RENDER | compute;
-         before &= kind == 1 ? KH_STAGES_RENDER : compute;
+         all = KH_STAGES_RENDER | compute;
+         mine = kind == 1 ? KH_STAGES_RENDER : compute;
       }
-      /* with none of its stages left there is nothing to order */
-      if (!few || (after && before))
+      if (kh_pend_split(&s->q->pend_after, &s->q->pend_before, all, mine, &after, &before))
          imp_barrier_after_queue_stages(s, after, before);
-      s->q->pend_after = s->q->pend_before = 0;
    }
 }
 
@@ -3438,6 +3447,8 @@ table_state(struct kh_stream *s, struct kh_obj *t)
    s->tables[i].set = 0;
    return &s->tables[i];
 }
+
+static void commit_part(struct kh_stream *s);
 
 static void
 end_encoder(struct kh_stream *s)
@@ -4026,6 +4037,7 @@ render_begin(struct kh_stream *s)
       end_encoder(s);
    }
 
+   commit_part(s);
    mtl_render_pass_descriptor *d = NULL;
    if (s->q) {
       if (!s->q->rp_desc)
@@ -4115,6 +4127,8 @@ render_begin(struct kh_stream *s)
          err = KOSM_ERR_RANGE;
       } else {
          s->enc_kind = 1;
+         if (s->batch)
+            s->batch->encoders++;
          s->rp_deferred = false;
          s->rp_mergeable = !any_resolve && !any_bad_store;
          s->rp_state_dirty = 0;
@@ -4325,10 +4339,13 @@ stream_record(struct kh_stream *s, bool *end)
       WANT(1);
       if (arg || s->enc)
          return arg ? KOSM_ERR_OP : KOSM_ERR_STREAM;
+      commit_part(s);
       s->enc = mtl_new_compute_command_encoder(s->cmd);
       if (!s->enc)
          return KOSM_ERR_RANGE;
       s->enc_kind = 2;
+      if (s->batch)
+         s->batch->encoders++;
       s->compute_imps = s->use_imp ? kh_imp_compute_enc(s->enc) : NULL;
       pend_take(s, 2);
       return KOSM_ERR_NONE;
@@ -5535,6 +5552,252 @@ encode_stream(struct kh_stream *s, struct kosm_ref first)
    return KOSM_ERR_NONE;
 }
 
+/* An allocator for the next commit or the next part of one (encode thread),
+ * reset: the first nobody has (its memory is warm), or a new one. Never one
+ * the GPU still has work from (struct kh_allocator). There is always room:
+ * kh_ahead() bounds the commits, which have one each at the end, and
+ * KH_PART_ALLOCATORS the parts before. Allocators hold their memory; those
+ * only a burst needed are at the end of the row and go when they were not
+ * taken for KH_ALLOCATOR_IDLE takes. NULL: Metal gives none. */
+static struct kh_allocator *
+allocator_take(struct kh_queue *q)
+{
+   const uint64_t take = ++q->allocator_takes;
+   struct kh_allocator *a = q->alloc_count ? &q->alloc[q->alloc_count - 1] : NULL;
+   if (a && !atomic_load_explicit(&a->taken, memory_order_acquire) &&
+       take - a->last > KH_ALLOCATOR_IDLE) {
+      mtl_release(a->mtl);
+      a->mtl = NULL;
+      q->alloc_count--;
+   }
+   uint32_t i = 0;
+   while (i < q->alloc_count &&
+          atomic_load_explicit(&q->alloc[i].taken, memory_order_acquire))
+      i++;
+   if (i == KH_ALLOCATORS)
+      return NULL;
+   a = &q->alloc[i];
+   if (i == q->alloc_count) {
+      a->mtl = mtl_new_command_allocator(q->ctx->host->device);
+      if (!a->mtl)
+         return NULL;
+      a->used = false;
+      q->alloc_count++;
+   }
+   if (a->used)
+      mtl_command_allocator_reset(a->mtl);
+   a->used = true;
+   a->last = take;
+   a->parts = NULL;
+   atomic_store_explicit(&a->taken, true, memory_order_relaxed);
+   return a;
+}
+
+/* What was encoded with it has completed, or never went to Metal. */
+static void
+allocator_give(struct kh_allocator *a)
+{
+   atomic_store_explicit(&a->taken, false, memory_order_release);
+}
+
+/* ------------------------------------------------------------------------
+ * Commits in parts
+ *
+ * A game's frame can be one command buffer of more than a hundred encoders.
+ * Metal gets such a commit in parts, each submitted at an encoder's end
+ * once split_encoders() encoders are in it, for two reasons. The GPU
+ * starts on the first while the rest is still encoded. And a long command
+ * buffer runs out of something in the GPU's queue: on an M6 Counter-Strike
+ * 2's command buffer of 122 encoders stood still for 0.45 to 0.7 ms before
+ * its 82nd, whichever pass that was, in every image.
+ *
+ * The parts are command buffers of one queue in the same order, so the
+ * encoders' barriers hold across them. For the guest there is still one
+ * commit: it completes when its last part and all before have, with the
+ * first one's start and an error of any. A commit refused on the way
+ * completes when the parts submitted by then have (parts_drop).
+ * ------------------------------------------------------------------------ */
+struct kh_parts {
+   dispatch_group_t early;            /* the parts submitted before the last */
+   os_unfair_lock lock;
+   uint32_t left;                     /* parts not completed, the last one too */
+   double start, end;
+   uint32_t error;
+   /* what the last part's feedback says of the batch it ends */
+   struct kh_ctx *ctx;
+   uint32_t queue, count;
+   uint64_t first_no;
+   uint32_t flags[KH_COALESCE_MAX_COMMITS];
+   double starts[KH_COALESCE_MAX_COMMITS], ends[KH_COALESCE_MAX_COMMITS];
+};
+
+/* GUESTHOUSE_KOSM_SPLIT_ENCODERS: encoders to a part, 0 for whole commits;
+ * switch file GUESTHOUSE_KOSM_SPLIT_ENCODERS_FILE or kosm/split-encoders. */
+static uint32_t
+split_encoders(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_SPLIT_ENCODERS",
+                                 "GUESTHOUSE_KOSM_SPLIT_ENCODERS_FILE",
+                                 "split-encoders", KH_SPLIT_ENCODERS, -1};
+   int v = switch_value(&sw);
+   return v < 0 ? 0 : (uint32_t)v;
+}
+
+static void
+parts_free(struct kh_parts *p)
+{
+   dispatch_release(p->early);
+   free(p);
+}
+
+bool
+kh_parts_wait(struct kh_queue *q)
+{
+   while (q->parts &&
+          dispatch_group_wait(q->parts->early, dispatch_time(DISPATCH_TIME_NOW, 20000000)))
+      if (atomic_load(&q->ctx->refused))
+         return false;
+   return true;
+}
+
+/* One part is done. The one that ends last completes the batch. */
+static void
+parts_done(struct kh_parts *p, uint32_t error, double start, double end)
+{
+   os_unfair_lock_lock(&p->lock);
+   if (start > 0 && (!p->start || start < p->start))
+      p->start = start;
+   if (end > p->end)
+      p->end = end;
+   if (!p->error)
+      p->error = error;
+   const bool last = --p->left == 0;
+   os_unfair_lock_unlock(&p->lock);
+   if (!last)
+      return;
+   if (p->start > 0)
+      p->starts[0] = p->start;
+   for (uint32_t i = 0; i < p->count; i++)
+      if (p->ends[i] < p->end)
+         p->ends[i] = p->end;
+   kh_commit_complete_batch(p->ctx, p->queue, p->first_no, p->count, p->flags,
+                            p->starts, p->ends, p->error, 0, 0); /* each part recorded its time */
+   parts_free(p);
+}
+
+/* A batch that will not run to its end, its first commit submitted in part:
+ * the last part, which never comes, counts as done with an error, and the
+ * batch completes when the parts that were submitted have. Its objects and
+ * allocator stay until then, and later commits complete behind it. Nobody
+ * waits here: the parts may stand behind an event that is never signalled,
+ * and a close joins this thread. */
+static void
+parts_drop(struct kh_queue *q, struct kh_parts *p, uint64_t first_no, uint32_t count,
+           const uint32_t *flags)
+{
+   p->count = count;
+   p->first_no = first_no;
+   memcpy(p->flags, flags, count * sizeof(flags[0]));
+   parts_done(p, MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED, 0, 0);
+}
+
+/* The commit being encoded is given up, whether parts of it run or not. */
+static void
+commit_drop(struct kh_queue *q, const struct kh_work *w)
+{
+   struct kh_parts *p = q->parts;
+   if (!p) {
+      kh_commit_skipped(q, w);
+      return;
+   }
+   q->parts = NULL;
+   kh_commit_passed(q, w->commit_no);
+   parts_drop(q, p, w->commit_no, 1, &w->flags);
+}
+
+static void
+part_feedback(struct mtl_feedback_data *d)
+{
+   struct kh_allocator *a = d->user_data;
+   struct kh_parts *p = a->parts;
+   dispatch_group_t early = p->early;
+   dispatch_retain(early);
+   /* the host may have gone while this part waited */
+   kh_commit_gpu_time(p->ctx, d->gpu_start, d->gpu_end);
+   atomic_fetch_add_explicit(&p->ctx->parts_done, 1, memory_order_relaxed);
+   /* given back before it counts as back: commit_part relies on one being free */
+   allocator_give(a);
+   atomic_fetch_sub_explicit(&p->ctx->q[p->queue].parts_out, 1, memory_order_release);
+   parts_done(p, d->error, d->gpu_start, d->gpu_end);
+   dispatch_group_leave(early);
+   dispatch_release(early);
+}
+
+/* Between two encoders: submits what the commit has so far, if enough. The
+ * commit goes on with another allocator; with KH_PART_ALLOCATORS parts in
+ * flight it goes on as it is, and tries again after the next encoder. */
+static void
+commit_part(struct kh_stream *s)
+{
+   struct kh_queue *q = s->q;
+   struct kh_batch *b = s->batch;
+   if (!q || !b || kh_no_gpu)
+      return;
+   const uint32_t most = split_encoders();
+   if (!most || b->encoders < most ||
+       atomic_load_explicit(&s->c->refused, memory_order_acquire) ||
+       atomic_load_explicit(&q->parts_out, memory_order_acquire) >= KH_PART_ALLOCATORS)
+      return;
+   struct kh_allocator *next = allocator_take(q);
+   if (!next)
+      return;
+   mtl_commit_options *opt = mtl_new_commit_options();
+   if (!opt) {
+      allocator_give(next);
+      return;
+   }
+   struct kh_parts *p = q->parts;
+   if (!p) {
+      p = calloc(1, sizeof(*p));
+      dispatch_group_t early = p ? dispatch_group_create() : NULL;
+      if (!early) {
+         free(p);
+         mtl_release(opt);
+         allocator_give(next);
+         return;
+      }
+      p->early = early;
+      p->lock = OS_UNFAIR_LOCK_INIT;
+      p->left = 1;
+      p->ctx = s->c;
+      p->queue = q->index;
+      q->parts = p;
+   }
+   /* commits before this one go first, so it will be the first of its batch,
+    * the only one whose parts are looked at */
+   if (q->coalesce.commit_count > 0)
+      kh_coalesce_flush(q, KH_FLUSH_PART);
+   os_unfair_lock_lock(&p->lock);
+   p->left++;
+   os_unfair_lock_unlock(&p->lock);
+   dispatch_group_enter(p->early);
+   atomic_fetch_add_explicit(&q->parts_out, 1, memory_order_relaxed);
+   q->cur_alloc->parts = p;
+   mtl_commit_options_add_feedback_handler(opt, part_feedback, q->cur_alloc);
+   mtl_end_command_buffer(s->cmd);
+   mtl_command_queue_commit(q->mtl_queue, b->cmds, b->count, opt);
+   mtl_release(opt);
+   /* a committed command buffer may begin again at once, its allocator only
+    * once this part has completed */
+   q->cur_alloc = next;
+   b->allocator = next->mtl;
+   mtl_begin_command_buffer(s->cmd, b->allocator);
+   b->cmds[0] = s->cmd;
+   b->count = 1;
+   b->encoders = 0;
+   atomic_fetch_add_explicit(&s->c->host->st.parts, 1, memory_order_relaxed);
+}
+
 static void
 feedback(struct mtl_feedback_data *d)
 {
@@ -5556,6 +5819,18 @@ feedback(struct mtl_feedback_data *d)
       flags[i] = fi->flags;
       starts[i] = fi->prefix_start ? fi->prefix_start : d->gpu_start;
       ends[i] = d->gpu_end ? d->gpu_end : fi->prefix_end;
+      allocator_give(fi->allocator);
+   }
+   struct kh_parts *p = f0->parts;
+   if (p) {
+      p->count = count;
+      p->first_no = first_no;
+      memcpy(p->flags, flags, count * sizeof(flags[0]));
+      memcpy(p->starts, starts, count * sizeof(starts[0]));
+      memcpy(p->ends, ends, count * sizeof(ends[0]));
+      kh_commit_gpu_time(ctx, d->gpu_start, d->gpu_end);
+      parts_done(p, d->error, starts[0], d->gpu_end);
+      return;
    }
    /* The guest completion spans the whole commit. Only the suffix ran
     * during this Metal submission; prefixes recorded their own feedback. */
@@ -5568,8 +5843,8 @@ feedback(struct mtl_feedback_data *d)
  * and the encode thread asked for that every 20 us. A program that hands a
  * frame's commits in one burst (23 in the CS2-like load) had most of them
  * wait for the GPU that way, and the naps cost CPU. Now the thread goes on:
- * allocators are shared by commits (allocator_take) and it waits only when
- * kh_ahead() commits are in flight.
+ * every commit has an allocator of its own (allocator_take) and it waits only
+ * when kh_ahead() commits are in flight.
  *
  * Measured 2026-12-06 in the CS2-like load, old pace against this in one
  * boot, 13 pairs: the helper's CPU an image 3.52 -> 3.08 ms (-12 %, from
@@ -5592,60 +5867,6 @@ kh_ahead(void)
                                  KH_AHEAD, -1};
    int v = switch_value(&sw);
    return v < 1 ? 1 : v > (int)KH_AHEAD ? KH_AHEAD : (uint32_t)v;
-}
-
-/* The allocator for the next commit (encode thread): the one in use, reset
- * if all its commits completed (done_upto reached its last), else as it is
- * while it has served fewer than KH_ALLOCATOR_COMMITS; then another that is
- * free, or a new one; with none, the one in use goes on. At the old pace
- * (ahead <= 8) every commit has a reset allocator, as before. Allocators
- * hold their memory: a light queue stays with one, a frame's burst of 23
- * commits takes three, and one not used for 4096 commits is released. */
-static uint32_t
-allocator_take(struct kh_queue *q, uint64_t no, uint64_t done, uint32_t ahead)
-{
-   uint32_t a = q->cur_allocator;
-   const uint32_t share = ahead <= 8 ? 1 : KH_ALLOCATOR_COMMITS;
-   if (q->allocator[a] && q->allocator_commit[a] > done &&
-       q->allocator_used[a] >= share) {
-      /* the free one used last (its memory is warm), else an empty slot */
-      uint32_t best = UINT32_MAX, empty = UINT32_MAX;
-      for (uint32_t i = 0; i < KH_ALLOCATORS; i++) {
-         if (!q->allocator[i]) {
-            if (empty == UINT32_MAX)
-               empty = i;
-         } else if (q->allocator_commit[i] <= done) {
-            if (no - q->allocator_commit[i] > 4096) {
-               /* free and long unused (a burst's): its memory goes back */
-               mtl_release(q->allocator[i]);
-               q->allocator[i] = NULL;
-               if (empty == UINT32_MAX)
-                  empty = i;
-            } else if (best == UINT32_MAX ||
-                       q->allocator_commit[i] > q->allocator_commit[best]) {
-               best = i;
-            }
-         }
-      }
-      if (best != UINT32_MAX)
-         a = best;
-      else if (empty != UINT32_MAX)
-         a = empty;
-   }
-   if (!q->allocator[a]) {
-      q->allocator[a] = mtl_new_command_allocator(q->ctx->host->device);
-      q->allocator_commit[a] = 0;
-      q->allocator_used[a] = 0;
-      if (!q->allocator[a])
-         a = q->cur_allocator; /* go on with the one in use, if any */
-   }
-   if (q->allocator[a] && q->allocator_commit[a] <= done &&
-       q->allocator_used[a]) {
-      mtl_command_allocator_reset(q->allocator[a]);
-      q->allocator_used[a] = 0;
-   }
-   q->cur_allocator = a;
-   return a;
 }
 
 static inline void
@@ -5673,6 +5894,7 @@ kh_coalesce_skip_all(struct kh_queue *q)
    double zeros[KH_COALESCE_MAX_COMMITS] = {0};
    for (uint32_t i = 0; i < n; i++)
       flags[i] = q->coalesce.commits[i].flags;
+   struct kh_parts *parts = q->coalesce.commits[0].parts;
 
    q->coalesce.commit_count = 0;
    q->coalesce.cmd_count = 0;
@@ -5693,8 +5915,11 @@ kh_coalesce_skip_all(struct kh_queue *q)
       }
       q->show_signaled = last_no;
    }
-   kh_commit_complete_batch(c, q->index, first_no, n, flags, zeros, zeros,
-                            MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED, 0, 0);
+   if (parts)
+      parts_drop(q, parts, first_no, n, flags);
+   else
+      kh_commit_complete_batch(c, q->index, first_no, n, flags, zeros, zeros,
+                               MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED, 0, 0);
    kh_mark_encoded(c, q, last_ring_end);
 }
 
@@ -5731,8 +5956,10 @@ kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
    if (kh_no_gpu) {
       uint32_t flags[KH_COALESCE_MAX_COMMITS];
       double zeros[KH_COALESCE_MAX_COMMITS] = {0};
-      for (uint32_t i = 0; i < n; i++)
+      for (uint32_t i = 0; i < n; i++) {
          flags[i] = q->coalesce.commits[i].flags;
+         allocator_give(q->coalesce.commits[i].allocator);
+      }
       q->coalesce.commit_count = 0;
       q->coalesce.cmd_count = 0;
       q->coalesce.stream_records = 0;
@@ -5757,6 +5984,8 @@ kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
       fi->queue = q->index;
       fi->flags = q->coalesce.commits[i].flags;
       fi->batch_count = (i == 0) ? n : 0;
+      fi->parts = q->coalesce.commits[i].parts;
+      fi->allocator = q->coalesce.commits[i].allocator;
       fi->commit_no = first_no + i;
       fi->prefix_start = q->coalesce.commits[i].prefix_start;
       fi->prefix_end = q->coalesce.commits[i].prefix_end;
@@ -5831,8 +6060,8 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
 
    if (q->multi)
       kh_multi_idle(q, w->commit_no);
-   const uint32_t a = allocator_take(q, w->commit_no, done, ahead);
-   if (!q->allocator[a]) {
+   q->cur_alloc = allocator_take(q);
+   if (!q->cur_alloc) {
       if (q->coalesce.commit_count > 0) {
          if (!atomic_load_explicit(&c->refused, memory_order_acquire))
             kh_coalesce_flush(q, KH_FLUSH_ERROR);
@@ -5845,9 +6074,6 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       kh_mark_encoded(c, q, w->ring_end);
       return;
    }
-   q->allocator_commit[a] = w->commit_no;
-   q->allocator_used[a]++;
-
    if (q->coalesce.commit_count == 0)
       q->coalesce.cb_cursor = 0;
    const uint32_t base = q->coalesce.cb_cursor;
@@ -5858,7 +6084,7 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
    void *pool = kh_x_pool_push();
    uint32_t err = KOSM_ERR_NONE;
    uint64_t commit_records = 0;
-   struct kh_batch batch = {.allocator = q->allocator[a]};
+   struct kh_batch batch = {.allocator = q->cur_alloc->mtl};
    struct kh_stream s;
    for (uint32_t i = 0; i < w->count && !err; i++) {
       const uint32_t slot = base + i;
@@ -5877,9 +6103,9 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       s.use_imp = use_imp;
       const struct kh_cmdbuf_imps *cbi = use_imp ? q->cmdbuf_imps[slot] : NULL;
       if (__builtin_expect(cbi && cbi->begin, 1))
-         cbi->begin(s.cmd, cbi->sel_begin, q->allocator[a]);
+         cbi->begin(s.cmd, cbi->sel_begin, batch.allocator);
       else
-         mtl_begin_command_buffer(s.cmd, q->allocator[a]);
+         mtl_begin_command_buffer(s.cmd, batch.allocator);
       s.batch = &batch;
       s.commit_no = w->commit_no;
       batch.cmds[batch.count++] = s.cmd;
@@ -5912,7 +6138,7 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       }
       kh_refuse_text(c, err, w->ring_end, s.words ? kosm_hdr_op(s.rec[0]) : 0,
                      what, s.why);
-      kh_commit_skipped(q, w);
+      commit_drop(q, w);
       kh_mark_encoded(c, q, w->ring_end);
       return;
    }
@@ -5921,7 +6147,7 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
          kh_coalesce_skip_all(q);
       else
          q->coalesce.cb_cursor = 0;
-      kh_commit_skipped(q, w);
+      commit_drop(q, w);
       kh_mark_encoded(c, q, w->ring_end);
       return;
    }
@@ -5932,6 +6158,9 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
    e->commit_no = w->commit_no;
    e->ring_end = w->ring_end;
    e->flags = w->flags;
+   e->allocator = q->cur_alloc;
+   e->parts = q->parts;
+   q->parts = NULL;
    e->prefix_start = batch.gpu_start;
    e->prefix_end = batch.gpu_end;
    q->coalesce.stream_records += commit_records;
@@ -6004,20 +6233,17 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    }
    if (q->multi)
       kh_multi_idle(q, w->commit_no);
-   const uint32_t a = allocator_take(q, w->commit_no, done, ahead);
-   if (!q->allocator[a]) {
+   q->cur_alloc = allocator_take(q);
+   if (!q->cur_alloc) {
       kh_refuse_text(c, KOSM_ERR_NO_MEMORY, w->ring_end, KOSM_OP_COMMIT, "",
                      "no command allocator");
       kh_commit_skipped(q, w);
       return;
    }
-   q->allocator_commit[a] = w->commit_no;
-   q->allocator_used[a]++;
-
    const bool use_imp = kh_imp_cache_enabled();
    void *pool = kh_x_pool_push();
    uint32_t err = KOSM_ERR_NONE;
-   struct kh_batch batch = {.allocator = q->allocator[a]};
+   struct kh_batch batch = {.allocator = q->cur_alloc->mtl};
    struct kh_stream s;
    for (uint32_t i = 0; i < w->count && !err; i++) {
       if (!q->cmdbuf[i]) {
@@ -6031,9 +6257,9 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       s.use_imp = use_imp;
       const struct kh_cmdbuf_imps *cbi = use_imp ? q->cmdbuf_imps[i] : NULL;
       if (__builtin_expect(cbi && cbi->begin, 1))
-         cbi->begin(s.cmd, cbi->sel_begin, q->allocator[a]);
+         cbi->begin(s.cmd, cbi->sel_begin, batch.allocator);
       else
-         mtl_begin_command_buffer(s.cmd, q->allocator[a]);
+         mtl_begin_command_buffer(s.cmd, batch.allocator);
       s.batch = &batch;
       s.commit_no = w->commit_no;
       batch.cmds[batch.count++] = s.cmd;
@@ -6076,6 +6302,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
             q->show_cpu_signaled = w->commit_no;
       }
       kh_x_pool_drain(&pool);
+      allocator_give(q->cur_alloc);
       kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
       return;
    }
@@ -6086,6 +6313,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    f->queue = q->index;
    f->flags = w->flags;
    f->batch_count = 1u;
+   f->allocator = q->cur_alloc;
    f->commit_no = w->commit_no;
    f->prefix_start = batch.gpu_start;
    f->prefix_end = batch.gpu_end;

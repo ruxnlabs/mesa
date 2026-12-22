@@ -23,10 +23,10 @@
  * compilers: a file whose bytes do not hash to its name is removed unopened
  * (Metal crashes in newArchiveWithURL on some damaged files: random bytes, a
  * damaged header), and a file whose last open did not return (a marker beside
- * it) is removed too. A serializer only holds what its own process built, so
- * each process writes a generation of its own holding only the pipelines
- * none of the opened archives had (checked with MTL4Archive's own lookup,
- * which never compiles); a process that built nothing new writes nothing.
+ * it) is removed too. Each idle flush writes one generation holding only
+ * the pipelines none of the opened archives had (checked with MTL4Archive's
+ * own lookup, which never compiles). A process that built nothing new
+ * writes nothing.
  * A generation that serves a pipeline gets the time of that use; when the
  * store holds more than its cap (bytes, files) the least recently used go
  * (their pipelines are built again once and land in a new generation).
@@ -62,9 +62,9 @@
 #define KOSM_PIPELINE_DEFAULT_ID  "com.ruxn.guesthouse.pvg-host"
 #define KOSM_PIPELINE_ARCHIVE_NAME "kosm-pipelines.mtl4archive"
 #define KOSM_PIPELINE_SAVE_DELAY_S 3
-/* The store's caps: files (each costs every build a lookup) and bytes
- * (GUESTHOUSE_KOSM_ARCHIVE_MB). */
-#define KOSM_PIPELINE_GENERATIONS 32
+/* Each idle flush adds a generation. Allow many small bursts, but bound
+ * startup and the number of Metal lookups per miss by default. */
+#define KOSM_PIPELINE_GENERATIONS 128
 #define KOSM_PIPELINE_STORE_MB    512
 #define KOSM_PIPELINE_LIB_CACHE_MAX 256u
 #define KOSM_PIPELINE_ARCHIVE_QUEUE_MAX 128u
@@ -120,16 +120,20 @@ struct kosm_host_pipelines {
    id<MTL4PipelineDataSetSerializer> serializer; /* the archiver's */
    bool archiver_enabled;
    os_unfair_lock archives_lock;
-   NSArray<id<MTL4Archive>> *archives;           /* opened at start + flushed generations */
-   NSArray<NSURL *> *archive_urls;               /* their files */
-   _Atomic uint64_t archive_used_mask;           /* served a pipeline to this process */
+   NSArray<id<MTL4Archive>> *archives;           /* active lookup window, newest first */
+   NSArray<NSURL *> *archive_urls;               /* their files, parallel to archives */
+   NSMutableArray<id<MTL4Archive>> *retired_archives; /* replaced during session, held until destroy */
+   NSMutableSet<NSString *> *archive_used;       /* filenames touched on save_queue */
    MTL4CompilerTaskOptions *options;
    NSURL *url;                   /* the archive path */
    NSURL *store;                 /* the folder of this macOS build's and GPU's generations */
    NSURL *work;                  /* private names for Metal's reads and unfinished writes */
    uint64_t cap_bytes;
+   uint64_t pinned_bytes;        /* private links, including retired generations */
+   NSUInteger cap_files;
+   NSUInteger pinned_files;      /* private links in work, including retired generations */
    dispatch_group_t opened;      /* left once the store is open */
-   dispatch_queue_t queue;       /* builds, QoS utility */
+   dispatch_queue_t queue;       /* builds, GUESTHOUSE_KOSM_BG_QOS */
    dispatch_queue_t urgent;      /* builds a waiter started, QoS user-initiated */
    dispatch_semaphore_t slots;   /* builds of the queue in Metal's compiler */
    dispatch_queue_t save_queue;  /* archiver builds and saves, QoS background */
@@ -306,6 +310,17 @@ store_files(struct kosm_host_pipelines *p)
    return files;
 }
 
+/* The public store and the helper's private pins have the same limits. */
+static const char *
+store_limit(struct kosm_host_pipelines *p, NSUInteger count, uint64_t bytes, uint64_t next)
+{
+   if (count >= p->cap_files)
+      return "file";
+   if (bytes > p->cap_bytes || next > p->cap_bytes - bytes)
+      return "byte";
+   return NULL;
+}
+
 /* Removes the least recently used generations beyond the caps, never
  * `keep` (this process's own). Returns the kept generations, newest first. */
 static NSMutableArray<NSURL *> *
@@ -313,17 +328,19 @@ store_trim(struct kosm_host_pipelines *p, NSURL *keep)
 {
    NSFileManager *fm = [NSFileManager defaultManager];
    uint64_t bytes = keep ? file_size(keep) : 0;
-   unsigned count = keep ? 1 : 0;
-   bool full = false;
+   NSUInteger count = keep ? 1 : 0;
+   const char *limit = NULL;
    NSMutableArray<NSURL *> *kept = [NSMutableArray array];
    for (NSURL *u in store_files(p)) {
       if (keep && [u.lastPathComponent isEqual:keep.lastPathComponent])
          continue;
       uint64_t n = file_size(u);
       /* from the first that does not fit on, all go: none older stays in its place */
-      full = full || count >= KOSM_PIPELINE_GENERATIONS || bytes + n > p->cap_bytes;
-      if (full) {
-         fprintf(stderr, "kosm: pipeline archive %s leaves the store (its cap)\n", u.lastPathComponent.UTF8String);
+      if (!limit)
+         limit = store_limit(p, count, bytes, n);
+      if (limit) {
+         fprintf(stderr, "kosm: pipeline archive %s leaves the store (%s cap)\n",
+                 u.lastPathComponent.UTF8String, limit);
          [fm removeItemAtURL:u error:nil];
          continue;
       }
@@ -331,6 +348,8 @@ store_trim(struct kosm_host_pipelines *p, NSURL *keep)
       count++;
       [kept addObject:u];
    }
+   if (keep)
+      p->st.archive_bytes = bytes;
    return kept;
 }
 
@@ -490,6 +509,8 @@ store_open(struct kosm_host_pipelines *p)
    os_unfair_lock_lock(&p->archives_lock);
    p->archive_urls = [urls copy];
    p->archives = [out copy];
+   p->pinned_bytes = bytes;
+   p->pinned_files = out.count;
    if (out.count) {
       MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
       opts.lookupArchives = p->archives;
@@ -559,17 +580,32 @@ release_archiver_locked(struct kosm_host_pipelines *p)
    p->serializer = nil;
 }
 
-/* Pin and append a newly saved generation to lookup archives so subsequent
- * lookups in this process hit it. Runs on save_queue. */
+/* Private pins in p->work stay alive until destroy because Metal may reopen
+ * an archive by path. Give steady-state sessions bounded headroom (up to 2x
+ * the public store caps) so newly flushed generations can still attach even
+ * when startup already opened a full store, while lookupArchives stays bounded
+ * at cap_files. Runs on save_queue. */
+static bool
+pin_budget_allows(struct kosm_host_pipelines *p, uint64_t bytes)
+{
+   NSUInteger max_files = p->cap_files <= NSUIntegerMax / 2 ? p->cap_files * 2 : NSUIntegerMax;
+   uint64_t max_bytes = p->cap_bytes <= UINT64_MAX / 2 ? p->cap_bytes * 2 : UINT64_MAX;
+   if (p->pinned_files >= max_files)
+      return false;
+   if (p->pinned_bytes > max_bytes || bytes > max_bytes - p->pinned_bytes)
+      return false;
+   return true;
+}
+
 static void
-attach_generation_locked(struct kosm_host_pipelines *p, NSURL *to)
+attach_generation_locked(struct kosm_host_pipelines *p, NSURL *to, uint64_t bytes)
 {
    if (!to || !p->work)
       return;
    os_unfair_lock_lock(&p->archives_lock);
-   NSUInteger count = p->archives.count;
+   bool ok = pin_budget_allows(p, bytes);
    os_unfair_lock_unlock(&p->archives_lock);
-   if (count >= KOSM_PIPELINE_GENERATIONS)
+   if (!ok)
       return;
 
    NSURL *pin = [p->work URLByAppendingPathComponent:to.lastPathComponent];
@@ -581,30 +617,34 @@ attach_generation_locked(struct kosm_host_pipelines *p, NSURL *to)
       unlink(pin.fileSystemRepresentation);
       return;
    }
+   /* Only save_queue mutates archives after store_open has completed. Insert
+    * newest-first and retire the oldest lookup entry once at cap_files so
+    * Metal's lookupArchives stays bounded while in-session flushes still hit. */
    os_unfair_lock_lock(&p->archives_lock);
-   if (p->archives.count >= KOSM_PIPELINE_GENERATIONS) {
-      os_unfair_lock_unlock(&p->archives_lock);
-      unlink(pin.fileSystemRepresentation);
-      return;
-   }
    NSMutableArray<id<MTL4Archive>> *na =
       p->archives ? [p->archives mutableCopy] : [NSMutableArray arrayWithCapacity:1];
    NSMutableArray<NSURL *> *nu =
       p->archive_urls ? [p->archive_urls mutableCopy] : [NSMutableArray arrayWithCapacity:1];
-   [na addObject:a];
-   [nu addObject:pin];
+   [na insertObject:a atIndex:0];
+   [nu insertObject:pin atIndex:0];
+   while (na.count > p->cap_files) {
+      [p->retired_archives addObject:na.lastObject];
+      [na removeLastObject];
+      [nu removeLastObject];
+   }
    NSArray<id<MTL4Archive>> *immut_a = [na copy];
    NSArray<NSURL *> *immut_u = [nu copy];
    MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
    opts.lookupArchives = immut_a;
    p->archives = immut_a;
    p->archive_urls = immut_u;
+   p->pinned_bytes += bytes;
+   p->pinned_files += 1;
    p->options = opts;
    os_unfair_lock_unlock(&p->archives_lock);
 }
 
-/* Is the pipeline in an opened archive? The generation that has it is the
- * one in use: it gets this moment as its time, once a process. */
+/* Runs on the serial save_queue. */
 static bool
 in_archives(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compute)
 {
@@ -618,10 +658,10 @@ in_archives(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compu
       id o = compute ? (id)[a newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d error:nil]
                      : (id)[a newRenderPipelineStateWithDescriptor:d error:nil];
       if (o) {
-         if (i < 64) {
-            uint64_t bit = 1ULL << i;
-            if (!(atomic_fetch_or(&p->archive_used_mask, bit) & bit))
-               utimes(urls[i].fileSystemRepresentation, NULL);
+         NSString *name = urls[i].lastPathComponent;
+         if (name && ![p->archive_used containsObject:name]) {
+            [p->archive_used addObject:name];
+            utimes(urls[i].fileSystemRepresentation, NULL);
          }
          return true;
       }
@@ -720,19 +760,29 @@ dump_function(MTL4FunctionDescriptor *f)
    return [NSString stringWithFormat:@"%@ %@", k ? hex(k.bytes, k.length) : @"-", l.name ?: @"-"];
 }
 
+static uint64_t
+archive_limit(const char *name, uint64_t fallback, uint64_t max)
+{
+   const char *s = getenv(name);
+   if (!s || *s < '0' || *s > '9')
+      return fallback;
+   char *end;
+   errno = 0;
+   uint64_t n = strtoull(s, &end, 10);
+   return !errno && !*end && n <= max ? n : fallback;
+}
+
 static dispatch_qos_class_t
 pipeline_bg_qos(void)
 {
    const char *v = getenv("GUESTHOUSE_KOSM_BG_QOS");
-   if (!v || !*v || strcmp(v, "background") == 0)
+   if (v && strcmp(v, "background") == 0)
       return QOS_CLASS_BACKGROUND;
-   if (strcmp(v, "utility") == 0 || strcmp(v, "inherit") == 0)
-      return QOS_CLASS_UTILITY;
-   if (strcmp(v, "default") == 0)
+   if (v && strcmp(v, "default") == 0)
       return QOS_CLASS_DEFAULT;
-   if (strcmp(v, "initiated") == 0)
+   if (v && strcmp(v, "initiated") == 0)
       return QOS_CLASS_USER_INITIATED;
-   return QOS_CLASS_BACKGROUND;
+   return QOS_CLASS_UTILITY; /* the default, as kh_bg_qos()'s, and inherit */
 }
 
 struct kosm_host_pipelines *
@@ -774,8 +824,12 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       p->save_queue = dispatch_queue_create("kosm.pipelines.save",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0));
       p->opened = dispatch_group_create();
-      const char *mb = getenv("GUESTHOUSE_KOSM_ARCHIVE_MB");
-      p->cap_bytes = (mb && atoll(mb) > 0 ? (uint64_t)atoll(mb) : KOSM_PIPELINE_STORE_MB) << 20;
+      uint64_t mb = archive_limit("GUESTHOUSE_KOSM_ARCHIVE_MB", 0, UINT64_MAX >> 20);
+      p->cap_bytes = (mb ? mb : KOSM_PIPELINE_STORE_MB) << 20;
+      p->cap_files = archive_limit("GUESTHOUSE_KOSM_ARCHIVE_FILES",
+                                   KOSM_PIPELINE_GENERATIONS, NSUIntegerMax);
+      if (!p->cap_files)
+         p->cap_files = NSUIntegerMax; /* explicit 0: enforce only the byte budget */
 
       NSError *err = nil;
       MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
@@ -790,6 +844,8 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       }
       p->options = [MTL4CompilerTaskOptions new];
       if (p->url) {
+         p->archive_used = [NSMutableSet set];
+         p->retired_archives = [NSMutableArray array];
          /* The store opens in the background (hashing its files takes a
           * moment); every build waits for it. */
          p->store = store_url(p);
@@ -977,10 +1033,20 @@ save_now(struct kosm_host_pipelines *p)
          atomic_fetch_add(&p->dirty, dirty);
          return;
       }
+      /* A single oversized flush cannot be reopened within the budget.
+       * Publishing it would evict every usable generation in the store. */
+      uint64_t bytes = file_size(tmp);
+      if (bytes > p->cap_bytes) {
+         fprintf(stderr, "kosm: pipeline archive flush skipped (%llu bytes exceeds %llu byte cap)\n",
+                 (unsigned long long)bytes, (unsigned long long)p->cap_bytes);
+         [fm removeItemAtURL:tmp error:nil];
+         release_archiver_locked(p);
+         purge_libraries(p);
+         return;
+      }
       /* Named by its bytes; keep prior generations since serializer resets below. */
       NSString *h = file_hash(tmp);
       NSURL *to = h ? [p->store URLByAppendingPathComponent:[h stringByAppendingPathExtension:@KOSM_PIPELINE_EXT]] : nil;
-      uint64_t bytes = file_size(tmp);
       if (!to || ![fm createDirectoryAtURL:p->store withIntermediateDirectories:YES attributes:nil error:nil]) {
          fprintf(stderr, "kosm: pipeline archive not moved into place: %s\n", strerror(errno));
          [fm removeItemAtURL:tmp error:nil];
@@ -997,12 +1063,10 @@ save_now(struct kosm_host_pipelines *p)
          [fm removeItemAtURL:tmp error:nil];
          atomic_fetch_add(&p->dirty, dirty);
          return;
-      } else {
-         atomic_fetch_add(&p->st.archive_bytes, bytes);
       }
       atomic_fetch_add(&p->st.saves, 1);
       store_trim(p, to);
-      attach_generation_locked(p, to);
+      attach_generation_locked(p, to, bytes);
       release_archiver_locked(p);
       purge_libraries(p);
    }
@@ -1735,7 +1799,8 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
       }
       p->reporter = nil; p->dump_dir = nil; p->device = nil;
       p->compiler = nil; p->archiver = nil; p->serializer = nil;
-      p->archives = nil; p->archive_urls = nil; p->store = nil;
+      p->archives = nil; p->archive_urls = nil; p->retired_archives = nil;
+      p->archive_used = nil; p->store = nil;
       p->opened = nil; p->options = nil; p->url = nil;
       if (p->work)
          [[NSFileManager defaultManager] removeItemAtURL:p->work error:nil];

@@ -12,6 +12,13 @@ static _Atomic uint32_t hold_region;
 static _Atomic bool held, hold_release;
 static _Atomic uint64_t nested_lines;
 
+/* The process's line of the block that a K_CTX_OPEN is about to give the
+ * helper (kput): a guest's kernel hands out a zeroed block, while an input may
+ * open one block twice. It is cleared when the helper maps the block, which it
+ * does on the ring thread after it took the index's context before away. */
+static uint8_t *open_line;
+static uint32_t open_ctx;
+
 static void *
 map_cb(void *user, uint32_t ctx, uint32_t region, uint32_t kind, uint64_t where,
        uint64_t size)
@@ -23,6 +30,10 @@ map_cb(void *user, uint32_t ctx, uint32_t region, uint32_t kind, uint64_t where,
          struct timespec ts = {0, 50000};
          nanosleep(&ts, NULL);
       }
+   }
+   if (open_line && ctx == open_ctx && region == 0) {
+      memset(open_line, 0, KOSM_LINE);
+      open_line = NULL;
    }
    if (kind != KOSM_REGION_GUEST || (where & (KOSM_HOST_PAGE - 1)) || !size ||
        where >= RAM_SIZE || size > RAM_SIZE - where)
