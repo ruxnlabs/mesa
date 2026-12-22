@@ -9,7 +9,7 @@
  *  - pipeline workers (or the ring thread with GUESTHOUSE_KOSM_PIPE_ASYNC=0)
  *    call kosm_host_library_get() and kosm_host_pipeline_render() / _compute().
  *    Libraries are made from bytes (no compile for AIR). Pipelines are queued
- *    at GUESTHOUSE_KOSM_BG_QOS (background by default), at most
+ *    at GUESTHOUSE_KOSM_BG_QOS (utility by default), at most
  *    KOSM_PIPELINE_IN_FLIGHT of them in Metal's compiler at once, and the
  *    handle is usable at once;
  *  - an encode thread calls kosm_host_pipeline_get() at the first draw or

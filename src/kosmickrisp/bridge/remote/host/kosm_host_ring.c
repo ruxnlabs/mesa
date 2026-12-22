@@ -89,21 +89,25 @@ kh_qos_name(qos_class_t q)
    }
 }
 
+/* GUESTHOUSE_KOSM_BG_QOS: the class of the threads that map, close and
+ * compile beside the ring. A program often waits for a pipeline within the
+ * same image, so utility by default: background keeps them on the
+ * efficiency cores, where a build took three to six times as long. */
 static qos_class_t
 bg_qos_parse(const char **name_out, bool *unknown_out)
 {
    const char *v = getenv("GUESTHOUSE_KOSM_BG_QOS");
    if (unknown_out)
       *unknown_out = false;
-   if (!v || !*v || strcmp(v, "background") == 0) {
-      if (name_out)
-         *name_out = "background";
-      return QOS_CLASS_BACKGROUND;
-   }
-   if (strcmp(v, "utility") == 0) {
+   if (!v || !*v || strcmp(v, "utility") == 0) {
       if (name_out)
          *name_out = "utility";
       return QOS_CLASS_UTILITY;
+   }
+   if (strcmp(v, "background") == 0) {
+      if (name_out)
+         *name_out = "background";
+      return QOS_CLASS_BACKGROUND;
    }
    if (strcmp(v, "default") == 0) {
       if (name_out)
@@ -123,8 +127,8 @@ bg_qos_parse(const char **name_out, bool *unknown_out)
    if (unknown_out)
       *unknown_out = true;
    if (name_out)
-      *name_out = "background";
-   return QOS_CLASS_BACKGROUND;
+      *name_out = "utility";
+   return QOS_CLASS_UTILITY;
 }
 
 qos_class_t
@@ -2101,7 +2105,7 @@ kosm_host_start(const struct kosm_host_config *config)
    (void)bg_qos_parse(NULL, &unknown_bg_qos);
    if (unknown_bg_qos)
       kh_log(h, KOSM_HOST_LOG_WARN,
-             "unknown GUESTHOUSE_KOSM_BG_QOS=\"%s\", falling back to background",
+             "unknown GUESTHOUSE_KOSM_BG_QOS=\"%s\", falling back to utility",
              getenv("GUESTHOUSE_KOSM_BG_QOS"));
 
    pthread_mutex_init(&h->gpu_history.lock, NULL);

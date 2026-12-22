@@ -776,15 +776,13 @@ static dispatch_qos_class_t
 pipeline_bg_qos(void)
 {
    const char *v = getenv("GUESTHOUSE_KOSM_BG_QOS");
-   if (!v || !*v || strcmp(v, "background") == 0)
+   if (v && strcmp(v, "background") == 0)
       return QOS_CLASS_BACKGROUND;
-   if (strcmp(v, "utility") == 0 || strcmp(v, "inherit") == 0)
-      return QOS_CLASS_UTILITY;
-   if (strcmp(v, "default") == 0)
+   if (v && strcmp(v, "default") == 0)
       return QOS_CLASS_DEFAULT;
-   if (strcmp(v, "initiated") == 0)
+   if (v && strcmp(v, "initiated") == 0)
       return QOS_CLASS_USER_INITIATED;
-   return QOS_CLASS_BACKGROUND;
+   return QOS_CLASS_UTILITY; /* the default, as kh_bg_qos()'s, and inherit */
 }
 
 struct kosm_host_pipelines *
