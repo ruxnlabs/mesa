@@ -455,7 +455,10 @@ attachment or in copies, its value the 3D texture's resource id; a 3D attachment
 depth plane. `S_DEPTH_BOUNDS` is clamped to [0, 1], min > max is no refusal; a dispatch larger than
 its pipeline's `maxTotalThreadsPerThreadgroup` is skipped and counted in `refusals`. A pipeline an
 encode thread waits for is built first at user-initiated QoS. A refused context's handed commits
-complete with `NOT_PERMITTED` without running, so its frees and close are answered. A pass's raster
+that were not yet submitted complete with `NOT_PERMITTED` without running, so its frees and close are
+answered. A long commit is submitted in parts while it is encoded (`GUESTHOUSE_KOSM_SPLIT_ENCODERS`
+encoders each, 32 by default, 0 for whole commits): one refused on the way has run up to its last
+submitted part, and completes, with an error, only when those parts have. A pass's raster
 sample count is its attachments'; a draw whose pipeline's sample count differs is skipped (a pass
 count of 1 under 4-sample pipelines restarted the Mac's GPU in the CTS's renderpass group). Every
 pass with a visibility region accumulates (`visibilityResultType`): under Metal 4's default reset
@@ -1098,9 +1101,10 @@ value slot is written only after its object exists).
   `GUESTHOUSE_KOSM_PIPE_ASYNC=0` moves these steps back to the ring thread. Metal builds up to
   32 queued pipelines concurrently. An encode thread blocked on an object temporarily boosts
   the workers and can start a queued build immediately at user-initiated QoS.
-  `GUESTHOUSE_KOSM_BG_QOS` defaults to `background` to limit competition with encoding and display.
-  Raising it to `utility`, `default` or `initiated` can shorten cold builds but also raises the
-  priority of mapping, closing and Split-ICD compile workers. `inherit` leaves worker thread
+  `GUESTHOUSE_KOSM_BG_QOS` defaults to `utility`, since a program often waits for a pipeline within
+  the same image. `background` limits competition with encoding and display but keeps the builds on
+  the efficiency cores; `default` or `initiated` gained little more in Counter-Strike 2. The class
+  is also that of the mapping, closing and Split-ICD compile workers. `inherit` leaves worker thread
   QoS unspecified and uses utility for the pipeline queue. Archive saves stay at background QoS.
 - **Optional render reuse** (`GUESTHOUSE_KOSM_REUSE_RENDER=1` in the helper, off by default).
   The ring retains the last 64 render builds in insertion order. Identical requests share

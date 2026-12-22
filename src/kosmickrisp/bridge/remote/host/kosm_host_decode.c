@@ -19,8 +19,10 @@
 #include "kosm_host_surface.h"
 #include "kosm_host_vdec.h"
 
+#include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <os/lock.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3292,20 +3294,16 @@ static void
 pend_take(struct kh_stream *s, uint32_t kind)
 {
    if (s->q && s->q->pend_after && s->enc) {
-      uint32_t after = s->q->pend_after, before = s->q->pend_before;
-      uint32_t later = 0;
+      uint32_t all = 0, mine = 0, after, before;
       if (barrier_stages()) {
          uint32_t compute = KH_STAGES_COMPUTE;
          if (s->c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY)
             compute |= MTL_STAGE_ACCELERATION_STRUCTURE;
-         kh_barrier_split(&after, &before, &later, KH_STAGES_RENDER | compute,
-                          kind == 1 ? KH_STAGES_RENDER : compute);
+         all = KH_STAGES_RENDER | compute;
+         mine = kind == 1 ? KH_STAGES_RENDER : compute;
       }
-      /* with none of its stages left there is nothing to order here */
-      if (after && before)
+      if (kh_pend_split(&s->q->pend_after, &s->q->pend_before, all, mine, &after, &before))
          imp_barrier_after_queue_stages(s, after, before);
-      s->q->pend_after = later ? after : 0;
-      s->q->pend_before = later;
    }
 }
 
@@ -3443,6 +3441,8 @@ table_state(struct kh_stream *s, struct kh_obj *t)
    s->tables[i].set = 0;
    return &s->tables[i];
 }
+
+static void commit_part(struct kh_stream *s);
 
 static void
 end_encoder(struct kh_stream *s)
@@ -4031,6 +4031,7 @@ render_begin(struct kh_stream *s)
       end_encoder(s);
    }
 
+   commit_part(s);
    mtl_render_pass_descriptor *d = NULL;
    if (s->q) {
       if (!s->q->rp_desc)
@@ -4120,6 +4121,8 @@ render_begin(struct kh_stream *s)
          err = KOSM_ERR_RANGE;
       } else {
          s->enc_kind = 1;
+         if (s->batch)
+            s->batch->encoders++;
          s->rp_deferred = false;
          s->rp_mergeable = !any_resolve && !any_bad_store;
          s->rp_state_dirty = 0;
@@ -4330,10 +4333,13 @@ stream_record(struct kh_stream *s, bool *end)
       WANT(1);
       if (arg || s->enc)
          return arg ? KOSM_ERR_OP : KOSM_ERR_STREAM;
+      commit_part(s);
       s->enc = mtl_new_compute_command_encoder(s->cmd);
       if (!s->enc)
          return KOSM_ERR_RANGE;
       s->enc_kind = 2;
+      if (s->batch)
+         s->batch->encoders++;
       s->compute_imps = s->use_imp ? kh_imp_compute_enc(s->enc) : NULL;
       pend_take(s, 2);
       return KOSM_ERR_NONE;
@@ -5540,6 +5546,184 @@ encode_stream(struct kh_stream *s, struct kosm_ref first)
    return KOSM_ERR_NONE;
 }
 
+/* ------------------------------------------------------------------------
+ * Commits in parts
+ *
+ * A game's frame can be one command buffer of more than a hundred encoders.
+ * Metal gets such a commit in parts, each submitted at an encoder's end
+ * once split_encoders() encoders are in it, for two reasons. The GPU
+ * starts on the first while the rest is still encoded. And a long command
+ * buffer runs out of something in the GPU's queue: on an M6 Counter-Strike
+ * 2's command buffer of 122 encoders stood still for 0.45 to 0.7 ms before
+ * its 82nd, whichever pass that was, in every image.
+ *
+ * The parts are command buffers of one queue in the same order, so the
+ * encoders' barriers hold across them. For the guest there is still one
+ * commit: it completes when its last part and all before have, with the
+ * first one's start and an error of any. A commit refused on the way
+ * completes when the parts submitted by then have (parts_drop).
+ * ------------------------------------------------------------------------ */
+struct kh_parts {
+   dispatch_group_t early;            /* the parts submitted before the last */
+   os_unfair_lock lock;
+   uint32_t left;                     /* parts not completed, the last one too */
+   double start, end;
+   uint32_t error;
+   /* what the last part's feedback says of the batch it ends */
+   struct kh_ctx *ctx;
+   uint32_t queue, count;
+   uint64_t first_no;
+   uint32_t flags[KH_COALESCE_MAX_COMMITS];
+   double starts[KH_COALESCE_MAX_COMMITS], ends[KH_COALESCE_MAX_COMMITS];
+};
+
+/* GUESTHOUSE_KOSM_SPLIT_ENCODERS: encoders to a part, 0 for whole commits;
+ * switch file GUESTHOUSE_KOSM_SPLIT_ENCODERS_FILE or kosm/split-encoders. */
+static uint32_t
+split_encoders(void)
+{
+   static struct kh_switch sw = {"GUESTHOUSE_KOSM_SPLIT_ENCODERS",
+                                 "GUESTHOUSE_KOSM_SPLIT_ENCODERS_FILE",
+                                 "split-encoders", KH_SPLIT_ENCODERS, -1};
+   int v = switch_value(&sw);
+   return v < 0 ? 0 : (uint32_t)v;
+}
+
+static void
+parts_free(struct kh_parts *p)
+{
+   dispatch_release(p->early);
+   free(p);
+}
+
+void
+kh_parts_wait(struct kh_queue *q)
+{
+   if (q->parts)
+      dispatch_group_wait(q->parts->early, DISPATCH_TIME_FOREVER);
+}
+
+/* One part is done. The one that ends last completes the batch. */
+static void
+parts_done(struct kh_parts *p, uint32_t error, double start, double end)
+{
+   os_unfair_lock_lock(&p->lock);
+   if (start > 0 && (!p->start || start < p->start))
+      p->start = start;
+   if (end > p->end)
+      p->end = end;
+   if (!p->error)
+      p->error = error;
+   const bool last = --p->left == 0;
+   os_unfair_lock_unlock(&p->lock);
+   if (!last)
+      return;
+   if (p->start > 0)
+      p->starts[0] = p->start;
+   for (uint32_t i = 0; i < p->count; i++)
+      if (p->ends[i] < p->end)
+         p->ends[i] = p->end;
+   kh_commit_complete_batch(p->ctx, p->queue, p->first_no, p->count, p->flags,
+                            p->starts, p->ends, p->error, 0, 0); /* each part recorded its time */
+   parts_free(p);
+}
+
+/* A batch that will not run to its end, its first commit submitted in part:
+ * the last part, which never comes, counts as done with an error, and the
+ * batch completes when the parts that were submitted have. Its objects and
+ * allocator stay until then, and later commits complete behind it. Nobody
+ * waits here: the parts may stand behind an event that is never signalled,
+ * and a close joins this thread. */
+static void
+parts_drop(struct kh_queue *q, struct kh_parts *p, uint64_t first_no, uint32_t count,
+           const uint32_t *flags)
+{
+   p->queue = q->index;
+   p->count = count;
+   p->first_no = first_no;
+   memcpy(p->flags, flags, count * sizeof(flags[0]));
+   parts_done(p, MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED, 0, 0);
+}
+
+/* The commit being encoded is given up, whether parts of it run or not. */
+static void
+commit_drop(struct kh_queue *q, const struct kh_work *w)
+{
+   struct kh_parts *p = q->parts;
+   if (!p) {
+      kh_commit_skipped(q, w);
+      return;
+   }
+   q->parts = NULL;
+   kh_commit_passed(q, w->commit_no);
+   parts_drop(q, p, w->commit_no, 1, &w->flags);
+}
+
+static void
+part_feedback(struct mtl_feedback_data *d)
+{
+   struct kh_parts *p = d->user_data;
+   dispatch_group_t early = p->early;
+   dispatch_retain(early);
+   /* the host may have gone while this part waited */
+   kh_commit_gpu_time(p->ctx, d->gpu_start, d->gpu_end);
+   atomic_fetch_add_explicit(&p->ctx->parts_done, 1, memory_order_relaxed);
+   parts_done(p, d->error, d->gpu_start, d->gpu_end);
+   dispatch_group_leave(early);
+   dispatch_release(early);
+}
+
+/* Between two encoders: submits what the commit has so far, if enough. */
+static void
+commit_part(struct kh_stream *s)
+{
+   struct kh_queue *q = s->q;
+   struct kh_batch *b = s->batch;
+   if (!q || !b || kh_no_gpu)
+      return;
+   const uint32_t most = split_encoders();
+   if (!most || b->encoders < most ||
+       atomic_load_explicit(&s->c->refused, memory_order_acquire))
+      return;
+   mtl_commit_options *opt = mtl_new_commit_options();
+   if (!opt)
+      return;
+   struct kh_parts *p = q->parts;
+   if (!p) {
+      p = calloc(1, sizeof(*p));
+      dispatch_group_t early = p ? dispatch_group_create() : NULL;
+      if (!early) {
+         free(p);
+         mtl_release(opt);
+         return;
+      }
+      p->early = early;
+      p->lock = OS_UNFAIR_LOCK_INIT;
+      p->left = 1;
+      p->ctx = s->c;
+      q->parts = p;
+   }
+   /* commits before this one go first, so it will be the first of its batch,
+    * the only one whose parts are looked at */
+   if (q->coalesce.commit_count > 0)
+      kh_coalesce_flush(q, KH_FLUSH_PART);
+   os_unfair_lock_lock(&p->lock);
+   p->left++;
+   os_unfair_lock_unlock(&p->lock);
+   dispatch_group_enter(p->early);
+   mtl_commit_options_add_feedback_handler(opt, part_feedback, p);
+   mtl_end_command_buffer(s->cmd);
+   mtl_command_queue_commit(q->mtl_queue, b->cmds, b->count, opt);
+   mtl_release(opt);
+   /* a committed command buffer may begin again at once; its allocator is
+    * reset only when the whole commit has completed */
+   mtl_begin_command_buffer(s->cmd, b->allocator);
+   b->cmds[0] = s->cmd;
+   b->count = 1;
+   b->encoders = 0;
+   atomic_fetch_add_explicit(&s->c->host->st.parts, 1, memory_order_relaxed);
+}
+
 static void
 feedback(struct mtl_feedback_data *d)
 {
@@ -5561,6 +5745,18 @@ feedback(struct mtl_feedback_data *d)
       flags[i] = fi->flags;
       starts[i] = fi->prefix_start ? fi->prefix_start : d->gpu_start;
       ends[i] = d->gpu_end ? d->gpu_end : fi->prefix_end;
+   }
+   struct kh_parts *p = f0->parts;
+   if (p) {
+      p->queue = queue;
+      p->count = count;
+      p->first_no = first_no;
+      memcpy(p->flags, flags, count * sizeof(flags[0]));
+      memcpy(p->starts, starts, count * sizeof(starts[0]));
+      memcpy(p->ends, ends, count * sizeof(ends[0]));
+      kh_commit_gpu_time(ctx, d->gpu_start, d->gpu_end);
+      parts_done(p, d->error, starts[0], d->gpu_end);
+      return;
    }
    /* The guest completion spans the whole commit. Only the suffix ran
     * during this Metal submission; prefixes recorded their own feedback. */
@@ -5678,6 +5874,7 @@ kh_coalesce_skip_all(struct kh_queue *q)
    double zeros[KH_COALESCE_MAX_COMMITS] = {0};
    for (uint32_t i = 0; i < n; i++)
       flags[i] = q->coalesce.commits[i].flags;
+   struct kh_parts *parts = q->coalesce.commits[0].parts;
 
    q->coalesce.commit_count = 0;
    q->coalesce.cmd_count = 0;
@@ -5698,8 +5895,11 @@ kh_coalesce_skip_all(struct kh_queue *q)
       }
       q->show_signaled = last_no;
    }
-   kh_commit_complete_batch(c, q->index, first_no, n, flags, zeros, zeros,
-                            MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED, 0, 0);
+   if (parts)
+      parts_drop(q, parts, first_no, n, flags);
+   else
+      kh_commit_complete_batch(c, q->index, first_no, n, flags, zeros, zeros,
+                               MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED, 0, 0);
    kh_mark_encoded(c, q, last_ring_end);
 }
 
@@ -5762,6 +5962,7 @@ kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
       fi->queue = q->index;
       fi->flags = q->coalesce.commits[i].flags;
       fi->batch_count = (i == 0) ? n : 0;
+      fi->parts = q->coalesce.commits[i].parts;
       fi->commit_no = first_no + i;
       fi->prefix_start = q->coalesce.commits[i].prefix_start;
       fi->prefix_end = q->coalesce.commits[i].prefix_end;
@@ -5917,7 +6118,7 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       }
       kh_refuse_text(c, err, w->ring_end, s.words ? kosm_hdr_op(s.rec[0]) : 0,
                      what, s.why);
-      kh_commit_skipped(q, w);
+      commit_drop(q, w);
       kh_mark_encoded(c, q, w->ring_end);
       return;
    }
@@ -5926,7 +6127,7 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
          kh_coalesce_skip_all(q);
       else
          q->coalesce.cb_cursor = 0;
-      kh_commit_skipped(q, w);
+      commit_drop(q, w);
       kh_mark_encoded(c, q, w->ring_end);
       return;
    }
@@ -5937,6 +6138,8 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
    e->commit_no = w->commit_no;
    e->ring_end = w->ring_end;
    e->flags = w->flags;
+   e->parts = q->parts;
+   q->parts = NULL;
    e->prefix_start = batch.gpu_start;
    e->prefix_end = batch.gpu_end;
    q->coalesce.stream_records += commit_records;

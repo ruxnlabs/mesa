@@ -13,7 +13,9 @@
 
 enum { V = 1, F = 2, D = 4, B = 8, RENDER = V | F, COMPUTE = D | B, ALL = RENDER | COMPUTE, ODD = 64 };
 
-/* What one queue holds back, and what each encoder in turn waits for. */
+/* What one queue holds back, and what each encoder in turn waits for, by the
+ * function the host calls at an encoder's begin (pend_take). That the host
+ * keeps the rest from encoder to encoder is for fuzz/'s "parts barrier". */
 static uint32_t pend_after, pend_before;
 
 static void
@@ -26,13 +28,10 @@ hold(uint32_t after, uint32_t before)
 static void
 encoder(uint32_t mine, uint32_t want_after, uint32_t want_before)
 {
-   uint32_t after = pend_after, before = pend_before, later = 0;
-   kh_barrier_split(&after, &before, &later, ALL, mine);
-   if (!after || !before)
+   uint32_t after, before;
+   if (!kh_pend_split(&pend_after, &pend_before, ALL, mine, &after, &before))
       after = before = 0;
    assert(after == want_after && before == want_before);
-   pend_after = later ? pend_after : 0;
-   pend_before = later;
 }
 
 int
@@ -64,6 +63,12 @@ main(void)
    hold(D, ODD);
    encoder(COMPUTE, 0, 0);
    assert(!pend_after && !pend_before);
+
+   /* without the switch the first encoder takes it all, as written */
+   uint32_t after, before;
+   hold(D, F);
+   assert(kh_pend_split(&pend_after, &pend_before, 0, 0, &after, &before));
+   assert(after == D && before == F && !pend_after && !pend_before);
    puts("barrier_split: ok");
    return 0;
 }

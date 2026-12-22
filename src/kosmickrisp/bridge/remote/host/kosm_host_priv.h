@@ -83,6 +83,7 @@ struct kh_batch {
    uint32_t count;
    void *allocator;
    double gpu_start, gpu_end;         /* completed prefixes of this commit */
+   uint32_t encoders;                 /* begun since the last part was submitted */
 };
 
 /* One object; immutable once published in the table (atomic pointer), freed
@@ -196,6 +197,7 @@ struct kh_work {
 #define KH_SHOW_RGB10 90u
 #define KH_SHOW_BGR10 94u
 #define KH_SHOW_FP16 115u             /* MTLPixelFormatRGBA16Float */
+#define KH_SPLIT_ENCODERS 32           /* encoders to a part of a commit (split_encoders()) */
 #define KH_AHEAD 128u                 /* commits in flight a queue, at most */
 #define KH_WINDOW 256u                /* completions held out of order, > AHEAD */
 #define KH_BUF_CACHE 4u               /* encode-thread KH_BUFFER address cache */
@@ -218,6 +220,7 @@ enum kh_flush_reason {
    KH_FLUSH_ERROR,
    KH_FLUSH_DISABLED,
    KH_FLUSH_ADAPTIVE_IDLE,
+   KH_FLUSH_PART,
    KH_FLUSH_COUNT,
 };
 
@@ -230,9 +233,11 @@ struct kh_buf_hit {
 struct kh_ctx;
 
 struct kh_multi;                      /* kosm_host_multi.h */
+struct kh_parts;
 
 struct kh_feedback {
    struct kh_ctx *ctx;
+   struct kh_parts *parts;            /* of the batch's first commit, or NULL */
    uint32_t queue;
    uint32_t flags;
    uint32_t batch_count;              /* > 0 on batch head slot (1..KH_COALESCE_MAX_COMMITS) */
@@ -241,6 +246,7 @@ struct kh_feedback {
 };
 
 struct kh_coalesce_entry {
+   struct kh_parts *parts;            /* the batch's first commit's only, or NULL */
    uint64_t commit_no;
    uint64_t ring_end;
    uint32_t flags;
@@ -267,6 +273,24 @@ kh_barrier_split(uint32_t *after, uint32_t *before, uint32_t *later,
    *after &= all;
    *later = *after ? *before & all & ~mine : 0;
    *before &= mine;
+}
+
+/* What an encoder that has the stages mine takes of its queue's pending
+ * barrier, at its begin; the rest stays pending. all: every stage there is,
+ * or 0 to give the first encoder the whole barrier as it was written. False
+ * when there is nothing to order here. */
+static inline bool
+kh_pend_split(uint32_t *pend_after, uint32_t *pend_before, uint32_t all, uint32_t mine,
+              uint32_t *after, uint32_t *before)
+{
+   uint32_t later = 0;
+   *after = *pend_after;
+   *before = *pend_before;
+   if (all)
+      kh_barrier_split(after, before, &later, all, mine);
+   *pend_after = later ? *after : 0;
+   *pend_before = later;
+   return *after && *before;
 }
 
 struct kh_queue {
@@ -296,6 +320,7 @@ struct kh_queue {
    void *cmdbuf[KH_COALESCE_MAX_CMDS];
    const struct kh_cmdbuf_imps *cmdbuf_imps[KH_COALESCE_MAX_CMDS];
    struct kh_coalesce coalesce;
+   struct kh_parts *parts;            /* of the commit being encoded, from its first one on */
    void *rp_desc;                     /* reusable MTL4RenderPassDescriptor */
    struct kh_buf_hit buf_hit[KH_BUF_CACHE];
    uint32_t buf_hit_next;
@@ -312,7 +337,15 @@ struct kh_queue {
    uint8_t done_flags[KH_WINDOW];
    uint32_t done_error[KH_WINDOW];
    uint64_t done_start[KH_WINDOW], done_end[KH_WINDOW];
+   struct kh_late_done *late, *late_tail; /* skipped commits past the window, in order */
    struct kh_feedback fb[KH_WINDOW];  /* fixed per-in-flight feedback slots (commit_no % KH_WINDOW) */
+};
+
+/* A commit given up more than KH_WINDOW past the queue's last completed one. */
+struct kh_late_done {
+   struct kh_late_done *next;
+   uint64_t commit_no;
+   uint32_t flags, error;
 };
 
 struct kh_buf_range {
@@ -391,6 +424,8 @@ struct kh_ctx {
    uint64_t close_begin;              /* when the ring thread let go of it */
    uint64_t close_deadline;           /* the wait for its commits ends here */
    uint64_t close_left;               /* commits outstanding at the last look */
+   uint64_t close_parts;              /* and parts_done */
+   _Atomic uint64_t parts_done;       /* early parts of commits that ended */
    struct kh_ctx *close_next;         /* the closer's list, or the ring thread's deferred one */
    void *residency;
    struct kh_queue q[KOSM_MAX_QUEUES];
@@ -495,6 +530,7 @@ struct kosm_host {
       _Atomic uint64_t coalesce_commits, coalesce_submits,
          coalesce_max_batch, coalesce_max_cmds;
       _Atomic uint64_t coalesce_flush[KH_FLUSH_COUNT];
+      _Atomic uint64_t parts;         /* submitted before their commit's last */
       _Atomic uint64_t adaptive_flush_idle, adaptive_coalesced_batches,
          adaptive_max_batch;
       _Atomic uint64_t rp_total, rp_merged;
@@ -544,6 +580,7 @@ void kh_refuse_rec(struct kh_ctx *c, uint32_t err, uint64_t pos,
                    const uint32_t *rec, uint32_t words);
 /* a handed commit that is not run (refused context): completed at once,
  * so the queue's done_upto reaches what was handed and graves go */
+void kh_commit_passed(struct kh_queue *q, uint64_t commit_no);
 void kh_commit_skipped(struct kh_queue *q, const struct kh_work *w);
 void kh_mark_encoded(struct kh_ctx *c, struct kh_queue *q, uint64_t ring_end);
 void kh_values_bumped(struct kh_ctx *c);
@@ -754,6 +791,8 @@ void kh_x_fill_mode(void *encoder, uint32_t mode);
 uint64_t kh_x_geometry_sizes(void *device, uint32_t shape, uint32_t count);
 uint64_t kh_x_as_id(void *as);
 bool kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch);
+/* Waits for the submitted parts of the commit being encoded. */
+void kh_parts_wait(struct kh_queue *q);
 uint32_t kh_x_snapshot_instances(struct kh_queue *q, struct kh_batch *batch, void *source,
                                  uint64_t offset, uint32_t *count, void *staging,
                                  struct kh_as_children *children, void **snapshot);

@@ -59,14 +59,15 @@ ctx_detach(struct kosm_host *h, struct kh_ctx *c)
       }
    c->close_begin = kh_now_ns();
    c->close_left = ctx_outstanding(c);
+   c->close_parts = atomic_load_explicit(&c->parts_done, memory_order_relaxed);
    c->close_deadline = c->close_begin + CLOSE_LIMIT_NS;
 }
 
 /* Whether a closing context's wait for its commits is over: all done, or
- * CLOSE_LIMIT_NS without a completion. The limit counts from the last
- * completion seen, not from the close, so work that runs finishes clean
- * (its regions go back to the guest only once the GPU let go of them) and
- * only a queue that stands still ends at the limit. */
+ * CLOSE_LIMIT_NS without a completion, of a commit or of a part of one. The
+ * limit counts from the last completion seen, not from the close, so work
+ * that runs finishes clean (its regions go back to the guest only once the
+ * GPU let go of them) and only a queue that stands still ends at the limit. */
 static bool
 ctx_close_due(struct kh_ctx *c, uint64_t now)
 {
@@ -81,8 +82,10 @@ ctx_close_due(struct kh_ctx *c, uint64_t now)
    const uint64_t left = ctx_outstanding(c);
    if (!left)
       return true;
-   if (left < c->close_left) {
+   const uint64_t parts = atomic_load_explicit(&c->parts_done, memory_order_relaxed);
+   if (left < c->close_left || parts != c->close_parts) {
       c->close_left = left;
+      c->close_parts = parts;
       c->close_deadline = now + CLOSE_LIMIT_NS;
    }
    return now >= c->close_deadline;
@@ -238,9 +241,10 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
  * end holds every later close. The waits an encode thread can sit in end
  * on refused (the gate, the back pressure, a pipeline build:
  * kosm_host_pipeline_get_unless, the drain of guest event waits before a
- * prefix) except kh_x_submit_prefix's wait for its own prefix, which no
- * guest wait precedes any more and which therefore ends with the GPU's work
- * or with Metal's own timeout for a GPU that hangs. */
+ * prefix) except kh_x_submit_prefix's wait for its own prefix and the parts
+ * of the commit before it, which no guest wait precedes any more and which
+ * therefore ends with the GPU's work or with Metal's own timeout for a GPU
+ * that hangs. */
 static void *
 closer_main(void *arg)
 {

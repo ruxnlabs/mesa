@@ -10,6 +10,10 @@
  *        kosm_host_fuzz multi [look|refuse|cost [MAX] [LIVE] [PASSES]]
  *                                                     multi draws against single ones, refusals
  *                                                     (both without an argument), and their cost
+ *        kosm_host_fuzz parts [order|barrier|refused|closes|late|behind|behind-short|hang|slow|
+ *                              multi|late-metal]
+ *                                                     long commits submitted in parts (all but
+ *                                                     the last without an argument)
  *        kosm_host_fuzz imp-cache                     cached ObjC IMP dispatch, proxy guard, toggle
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz pipeline-formats              colour formats of pipelines against Metal's word
@@ -2425,6 +2429,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 }
 
 #include "kosm_host_multi_tests.h"
+#include "kosm_host_parts_tests.h"
 
 static int
 test_coalesce(void)
@@ -3241,6 +3246,8 @@ main(int argc, char **argv)
       return test_coalesce();
    if (!strcmp(argv[1], "multi"))
       return test_multi(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "parts"))
+      return test_parts(argc - 2, argv + 2);
    if (!strcmp(argv[1], "imp-cache"))
       return test_imp_cache();
    if (!strcmp(argv[1], "queue-wait-ctx"))
