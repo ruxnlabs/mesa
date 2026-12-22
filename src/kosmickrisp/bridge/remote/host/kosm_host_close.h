@@ -177,9 +177,13 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
       struct timespec ts = {0, 10000};
       nanosleep(&ts, NULL);
    }
+   /* The commits before the callbacks: a completion that comes only now
+    * enters callbacks before it counts its commit, so with every commit
+    * counted, no callback left means that none still looks at c. */
+   const bool commits_done = ctx_outstanding(c) == 0;
    const bool cbs_done = atomic_load_explicit(&c->callbacks, memory_order_acquire) == 0;
    const bool compiles_done = atomic_load_explicit(&c->pending_compiles, memory_order_acquire) == 0;
-   const bool done = ctx_outstanding(c) == 0 && cbs_done && compiles_done;
+   const bool done = commits_done && cbs_done && compiles_done;
    kh_ctx_release_all(c);
    mtl_release(c->residency);
    if (compiles_done) {
