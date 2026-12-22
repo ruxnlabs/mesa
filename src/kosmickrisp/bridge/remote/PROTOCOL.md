@@ -571,7 +571,7 @@ caps (§2, §5); estimate with 7 commits and re-sent encoder state (§11).
 | Completion | Helper writes `completed[queue]` (commit numbers) into the process's page and the kernel's page, plus a completion record when asked; shared-event values from Metal's own event notification; an MSI on a new vector only when the kernel says a thread or a fence waits. Exported fences fail after 30 s. |
 | Memory | Regions: guest RAM, contiguous or in pieces listed in a table (pattern 1), or helper memory shown through the BAR (pattern 2), all `region id + offset`; one `MTLBuffer` per region over the same bytes. Optimal textures are the helper's alone (private memory type, no guest pages). |
 | Display | Swapchain images are textures over **surface regions** named by the mapper's mapping id; the helper renders into the guest's surface through its IOSurface; the fence back is `completed[]` turned into a `sync_file` by the kernel. |
-| Shaders | The guest compiler's AIR in a metallib via `newLibraryWithData` (MSL text allowed as a second form). Pipelines build async on the helper's own queue at QoS utility, ids usable at once, a missing one holds its command buffer on the encode thread, never the ring. |
+| Shaders | The guest compiler's AIR in a metallib via `newLibraryWithData` (MSL text allowed as a second form). Pipelines build async on the helper's own queue at background QoS by default, ids usable at once, a missing one holds its command buffer on the encode thread, never the ring. |
 | Discovery | New ioctls on the guest's pvg DRM node (`linux-pvg`), a kernel ring to the helper, one device page with caps. No new PCI device: `pvg-fwd` gets BAR 4 and MSI vector 2. |
 | Errors | One state word per context (`OK`, `REFUSED`, `LOST`, `HELPER_GONE`); the kernel only compares numbers it reads from the helper, in its own block; the helper takes a context's layout only from the kernel. |
 | Helper side | A dylib `libkosm_host` built from this Mesa tree (decoder + upstream `bridge/*.m`), loaded by the Rust helper. Section 12. |
@@ -1093,9 +1093,15 @@ value slot is written only after its object exists).
   and as a fallback (AIR against MSL is not measured, section 14). `CREATE_LIBRARY` carries a hash
   of the bytes, which the helper does not trust: its library cache across processes is keyed by its
   own SHA-256 of the bytes, never by the guest's hash.
-- **Async:** `CREATE_RENDER_PIPELINE` and `CREATE_COMPUTE_PIPELINE` return nothing; the id is valid at
-  once. The ring thread queues the build on the helper's pipeline queue at QoS utility (measured:
-  the command thread is held at most 3.6 ms that way, 13-61 ms at default QoS).
+- **Async.** `CREATE_RENDER_PIPELINE` and `CREATE_COMPUTE_PIPELINE` return nothing. The id is valid at
+  once. Two workers handle library misses, one creates functions and one queues pipelines.
+  `GUESTHOUSE_KOSM_PIPE_ASYNC=0` moves these steps back to the ring thread. Metal builds up to
+  32 queued pipelines concurrently. An encode thread blocked on an object temporarily boosts
+  the workers and can start a queued build immediately at user-initiated QoS.
+  `GUESTHOUSE_KOSM_BG_QOS` defaults to `background` to limit competition with encoding and display.
+  Raising it to `utility`, `default` or `initiated` can shorten cold builds but also raises the
+  priority of mapping, closing and Split-ICD compile workers. `inherit` leaves worker thread
+  QoS unspecified and uses utility for the pipeline queue. Archive saves stay at background QoS.
 - **Optional render reuse** (`GUESTHOUSE_KOSM_REUSE_RENDER=1` in the helper, off by default).
   The ring retains the last 64 render builds in insertion order. Identical requests share
   the handle even during compilation. Refused builds are skipped. The key compares the
@@ -1126,7 +1132,7 @@ value slot is written only after its object exists).
   identity shares). The archive is Metal 4's `MTL4Archive`, kept in generations in a store: the
   folder named after the archive path without its extension, and in it one folder a macOS build
   and GPU (`<build>-<GPU architecture>-1`; the folders of others are removed at start). Each
-  process writes a generation with only the pipelines its opened archives lack, through
+  flush writes a generation with only the pipelines missing from the open archives, through
   `MTL4PipelineDataSetSerializer` on a separate archiver compiler, one build at a time (the
   serializer crashes with several async builds in flight).
   - **A generation's name is the SHA-256 of its bytes** (the first 16 bytes, hex). At start the
@@ -1143,11 +1149,15 @@ value slot is written only after its object exists).
     link is a cache miss. The serializer also writes there, then the helper renames
     the finished archive into the store. A helper removes its directory on shutdown
     and reclaims those of dead helpers at startup. Evicted bytes can stay on disk
-    until the last reader releases its link. The [archive test](host/tests/README.md)
+    until the last reader releases its link. The same budgets separately bound each
+    helper's pinned generations. The [archive test](host/tests/README.md)
     exercises eviction with a live reader and recovery after a reader dies.
-  - **The store cleans itself:** a generation that serves a pipeline gets that moment as its
-    time, once a process; beyond 32 files or 512 MiB (`GUESTHOUSE_KOSM_ARCHIVE_MB`) the least
-    recently used go, at start and after each save. Their pipelines are built again once and land
+  - **The store cleans itself.** A generation's first hit in a process updates its modification
+    time. At startup and after each save the helper evicts the least recently used generations
+    above 512 MiB (`GUESTHOUSE_KOSM_ARCHIVE_MB`) or 128 files (`GUESTHOUSE_KOSM_ARCHIVE_FILES`).
+    Set the file limit to `0` to use only the byte budget. More files cost time at startup and
+    on each lookup miss. A flush larger than the entire budget is discarded.
+    Pipelines from evicted generations are built again once and land
     in a new generation. Entries are found by what they are made of (library bytes, entry
     points, the pipeline's descriptor), so those of different games, guests and guest driver
     versions lie in one store and never serve one another.

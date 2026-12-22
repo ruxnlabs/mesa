@@ -19,12 +19,17 @@ blocks on a pipe while the parent changes the store.
 
 1. Move the entire public store after the reader opens it. A render
    pipeline created earlier must still be a hit.
-2. Fill the store to its 32-generation limit. Check that the open reader
-   holds each generation by inode. Have a second process save a new one
-   and verify eviction while the reader is still alive. The reader must
+2. Fill the store to its default 128 generations by flushing after each
+   kernel. Verify a hit in the last generation before restarting. Have
+   a reader hit the oldest generation and hold each generation by inode.
+   A second process must evict the next oldest file. The reader must
    compile a new pipeline and remove its working directory on close.
 3. Kill a paused test child. Verify that the next process reclaims the
    stale links and reopens the new pipeline from disk.
+4. Check the defaults on malformed or overflowing limits. Disable the file
+   limit, grow the store past 128 generations and set the byte budget to
+   1 MiB. Check the exact files retained after a save and the byte counter.
+5. Check that a custom limit of three files applies on open and after a save.
 
 The test checks both archive hits and newly archived pipelines. It makes
 no assumption about the time taken by the Metal compiler. The subprocess

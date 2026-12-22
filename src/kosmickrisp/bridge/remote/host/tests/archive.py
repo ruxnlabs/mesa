@@ -13,7 +13,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 HOST = HERE.parent
 MESA = HOST.parents[4]
-CAP = 32  # KOSM_PIPELINE_GENERATIONS
+CAP = 128  # KOSM_PIPELINE_GENERATIONS
 
 
 def require(condition, message):
@@ -51,38 +51,51 @@ def exercise(tmp):
     store = tmp / 'test'
     work = tmp / '.test.work'
 
-    def run(tag, expected):
-        result = subprocess.run([*command, tag], env=env, stdout=subprocess.PIPE, timeout=20)
+    def files():
+        return set(store.glob('*/*.mtl4archive'))
+
+    def run(hits, inserts, *tags, **overrides):
+        result = subprocess.run([*command, *tags], env={**env, **overrides},
+                                stdout=subprocess.PIPE, timeout=20)
         if result.returncode == 77:
             print('SKIP: Metal 4 unavailable')
             sys.exit(77)
         result.check_returncode()
-        require(result.stdout.strip() == expected, f'{tag}: unexpected hits and inserts {result.stdout!r}')
+        expected = (hits, inserts, sum(f.stat().st_size for f in files()))
+        counts = tuple(map(int, result.stdout.split()))
+        require(counts == expected, f'{tags[0]}: hits, inserts, bytes {counts}, expected {expected}')
 
-    run('seed0', b'0 1')
-    run('render', b'0 1')
+    run(0, 1, 'seed0')
+    run(0, 1, 'render')
     with reader(command, env, 'render') as child:
         # Simulate another helper replacing the entire public store.
         store.rename(tmp / 'moved')
         output, _ = child.communicate(b'g', timeout=20)
-        require(child.returncode == 0 and output.strip() == b'2 0',
+        require(child.returncode == 0 and output.startswith(b'2 0 '),
                 f'render after rename: status {child.returncode}, counts {output!r}')
     print('PASS: compute and render hits survive a store rename')
 
-    for i in range(CAP):
-        run(f'seed{i}', b'0 1')
-    before = set(store.glob('*/*.mtl4archive'))
+    run(0, 1, 'seed0')
+    seed, = files()
+    tags = [f'seed{i}' for i in range(1, CAP)]
+    run(1, len(tags), *tags, tags[-1])
+    before = files()
     require(len(before) == CAP, 'failed to fill the store')
+    print('PASS: idle bursts retained and last generation hit in the same process')
+
+    # Force seed0 beyond index 63. Its hit must save it from eviction.
+    victim = next(iter(before - {seed}))
+    os.utime(seed, (1, 1))
+    os.utime(victim, (2, 2))
     with reader(command, env, 'fresh') as child:
         pins = {f.name: f for f in work.glob('*/*.mtl4archive')}
         require(all(p.name in pins and pins[p.name].samefile(p) for p in before),
                 'reader did not retain all generations')
-        run('evictor', b'0 1')
-        gone = before - set(store.glob('*/*.mtl4archive'))
-        require(len(gone) == 1, 'expected exactly one eviction')
-        require(pins[gone.pop().name].exists(), 'reader lost an evicted generation')
+        run(0, 1, 'evictor')
+        require(before - files() == {victim}, 'expected just the least recently used generation to go')
+        require(pins[victim.name].exists(), 'reader lost an evicted generation')
         output, _ = child.communicate(b'g', timeout=20)
-        require(child.returncode == 0 and output.strip() == b'1 1',
+        require(child.returncode == 0 and output.startswith(b'1 1 '),
                 f'reader exited {child.returncode}, hits and inserts {output!r}')
     require(not list(work.iterdir()), 'private files left behind on close')
     print('PASS: new pipeline after concurrent eviction')
@@ -91,10 +104,49 @@ def exercise(tmp):
         child.kill()
         child.wait(timeout=5)
     require(list(work.glob('*/*.mtl4archive')), 'expected stale links after reader death')
-    run('fresh', b'1 0')
+    run(1, 0, 'fresh')
     require(not list(work.iterdir()), 'stale links survived the next open')
-    require(len(list(store.glob('*/*.mtl4archive'))) == CAP, 'unexpected generation count')
+    require(len(files()) == CAP, 'unexpected generation count')
     print('PASS: killed reader reclaimed, new pipeline reopened from disk')
+
+    run(0, 1, 'invalid', GUESTHOUSE_KOSM_ARCHIVE_FILES='3junk',
+        GUESTHOUSE_KOSM_ARCHIVE_MB=str(1 << 44))  # overflows uint64_t in bytes
+    require(len(files()) == CAP, 'invalid limits did not use the defaults')
+    run(1, 0, 'invalid', GUESTHOUSE_KOSM_ARCHIVE_FILES='-1',
+        GUESTHOUSE_KOSM_ARCHIVE_MB='0')
+    require(len(files()) == CAP, 'negative/zero-MB limits did not use the defaults')
+
+    # The Metal archive size varies across devices. Exceed both the default
+    # file limit and a 1 MiB test budget before lowering the byte limit.
+    env['GUESTHOUSE_KOSM_ARCHIVE_FILES'] = '0'
+    budget = 1 << 20
+    run(0, 1, 'extra')
+    require(len(files()) == CAP + 1, 'zero file limit still evicted a generation')
+    while sum(f.stat().st_size for f in files()) <= budget:
+        start = len(files())
+        run(0, 32, *(f'extra{i}' for i in range(start, start + 32)))
+        require(len(files()) == start + 32, 'failed to grow store past the byte budget')
+    before = sorted(files())
+    for i, f in enumerate(reversed(before), 1):
+        os.utime(f, (i, i))  # distinct mtimes, newest first in before
+    sizes = [f.stat().st_size for f in before]
+    run(0, 1, 'budget', GUESTHOUSE_KOSM_ARCHIVE_MB='1')
+    after = files()
+    added = after - set(before)
+    kept = len(after) - 1
+    size = sum(f.stat().st_size for f in after)
+    require(len(added) == 1 and 0 < kept < len(before) and after - added == set(before[:kept]),
+            'byte trim did not keep the new generation and the most recent old ones')
+    require(size <= budget < size + sizes[kept], 'byte trim kept too many or too few generations')
+    print('PASS: byte budget alone governs eviction with the file limit disabled')
+
+    run(1, 0, 'budget', GUESTHOUSE_KOSM_ARCHIVE_FILES='3')
+    require(len(files()) == 3, 'configured file limit ignored at open')
+    # Even when startup opens a full store at cap_files, a newly flushed
+    # generation in the same process must attach and hit for subsequent builds.
+    run(1, 1, 'limited', 'limited', GUESTHOUSE_KOSM_ARCHIVE_FILES='3')
+    require(len(files()) == 3, 'configured file limit ignored after save')
+    print('PASS: custom file limit enforced on open and save (steady-state hit)')
 
 
 if __name__ == '__main__':

@@ -6,10 +6,10 @@
  *
  * One kosm_host_pipelines per helper (per Metal device), shared by every
  * context. Threads:
- *  - the ring thread calls kosm_host_library_get() and
- *    kosm_host_pipeline_render() / _compute(); neither waits for Metal's
- *    compiler: libraries are made from bytes (no compile for AIR), pipelines
- *    are queued on the module's own queue at QoS utility, at most
+ *  - pipeline workers (or the ring thread with GUESTHOUSE_KOSM_PIPE_ASYNC=0)
+ *    call kosm_host_library_get() and kosm_host_pipeline_render() / _compute().
+ *    Libraries are made from bytes (no compile for AIR). Pipelines are queued
+ *    at GUESTHOUSE_KOSM_BG_QOS (background by default), at most
  *    KOSM_PIPELINE_IN_FLIGHT of them in Metal's compiler at once, and the
  *    handle is usable at once;
  *  - an encode thread calls kosm_host_pipeline_get() at the first draw or
@@ -46,8 +46,9 @@ bool kosm_host_logic_supported(void);
  * kosm-pipelines.mtl4archive. An empty string turns the archive off. The
  * archives lie in a store, the folder named after the path without its
  * extension (PROTOCOL.md section 8): checked and opened in the background,
- * builds wait for it; capped at 512 MiB (GUESTHOUSE_KOSM_ARCHIVE_MB) and 32
- * files, least recently used first out. NULL if Metal refuses a compiler. */
+ * builds wait for it. Least recently used files go first above 512 MiB
+ * (GUESTHOUSE_KOSM_ARCHIVE_MB) or 128 files (GUESTHOUSE_KOSM_ARCHIVE_FILES,
+ * 0 for bytes only). NULL if Metal refuses a compiler. */
 struct kosm_host_pipelines *
 kosm_host_pipelines_create(mtl_device *device, const char *archive_path);
 
