@@ -149,6 +149,8 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
                        KOSM_FEATURE_SURFACE_TEXTURE_WIDTH |
                        KOSM_FEATURE_MESH | KOSM_FEATURE_TIMESTAMPS |
                        KOSM_FEATURE_MESH_RANGE;
+      if (kh_x_multi_supported(dev))
+         caps->features |= KOSM_FEATURE_MULTI_DRAW;
       const char *ray_query = getenv("KK_KOSM_RAY_QUERY");
       if (ray_query && !strcmp(ray_query, "1") && dev.supportsRaytracing)
          caps->features |= KOSM_FEATURE_RAY_QUERY;
@@ -1413,3 +1415,5 @@ kh_imp_class_counts(uint32_t *arg, uint32_t *render, uint32_t *compute,
 }
 
 #undef KH_IMP_FILL
+
+#include "kosm_host_multi.h"

@@ -124,6 +124,7 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
             mtl_release(w->wait_event);
          free(w);
       }
+      kh_multi_release(q);
       for (uint32_t a = 0; a < KH_ALLOCATORS; a++)
          if (q->allocator[a])
             mtl_release(q->allocator[a]);

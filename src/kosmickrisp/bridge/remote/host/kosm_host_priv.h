@@ -99,6 +99,7 @@ struct kh_obj {
    uint32_t width, height, depth, layers;
    uint16_t format;
    uint8_t type, levels, samples, is_view, from_region, resident;
+   bool multi_draw;                   /* a pipeline S_MULTI_DRAW may use, whole or one by one */
    /* a 2D or 2D-array view of a 3D texture: Metal makes no such
     * view, so mtl is the 3D texture itself and the view's slice s is its
     * depth plane plane_base + s at level level_base + level (as on the PVG
@@ -228,6 +229,8 @@ struct kh_buf_hit {
 
 struct kh_ctx;
 
+struct kh_multi;                      /* kosm_host_multi.h */
+
 struct kh_feedback {
    struct kh_ctx *ctx;
    uint32_t queue;
@@ -284,6 +287,7 @@ struct kh_queue {
    void *rp_desc;                     /* reusable MTL4RenderPassDescriptor */
    struct kh_buf_hit buf_hit[KH_BUF_CACHE];
    uint32_t buf_hit_next;
+   struct kh_multi *multi;            /* from the first S_MULTI_PREPARE on */
    bool pending_event_wait;           /* queue wait preceding a synchronous AS build */
    /* late barriers: an encoder's last barrierAfterStages, moved to the
     * next encoder of this queue as barrierAfterQueueStages */
@@ -763,5 +767,17 @@ void kh_x_draw_mesh(void *encoder, const uint32_t grid[3],
                     const uint32_t object_tg[3], const uint32_t mesh_tg[3]);
 void kh_x_draw_mesh_indirect(void *encoder, uint64_t indirect_addr,
                              const uint32_t object_tg[3], const uint32_t mesh_tg[3]);
+
+/* Multi draws (kosm_host_multi.h), encode thread. table: the compute
+ * encoder's, set again after. The records' values are checked before. */
+bool kh_x_multi_supported(void *device);
+uint32_t kh_multi_prepare(struct kh_queue *q, uint64_t commit_no, void *encoder, void *table,
+                          uint32_t slot, const struct kosm_s_multi_prepare *r);
+uint32_t kh_multi_draw(struct kh_queue *q, uint64_t commit_no, void *encoder, uint32_t slot,
+                       bool draw, bool whole, bool *drawn);
+void kh_multi_idle(struct kh_queue *q, uint64_t commit_no);
+void kh_multi_release(struct kh_queue *q);
+/* room in the queue's indirect command buffers (tests) */
+uint64_t kh_multi_commands(const struct kh_multi *m);
 
 #endif /* KOSM_HOST_PRIV_H */

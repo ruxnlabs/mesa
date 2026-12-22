@@ -110,6 +110,10 @@ void *kosm_host_pipeline_get_unless(struct kosm_host_pipeline *pl, _Atomic bool 
  * call after kosm_host_pipeline_get() returned it. */
 uint32_t kosm_host_pipeline_max_threads(const struct kosm_host_pipeline *pl);
 
+/* Whether a built render pipeline may stand under an indirect command buffer:
+ * asked for with KOSM_PL_MULTI_DRAW and taken by Metal. */
+bool kosm_host_pipeline_multi(const struct kosm_host_pipeline *pl);
+
 /* MTLRenderPassAttachmentDescriptor.depthPlane (resolve: resolveDepthPlane),
  * which the bridge's .m files do not set; here because the helper's other
  * Objective-C file is built without ARC. */

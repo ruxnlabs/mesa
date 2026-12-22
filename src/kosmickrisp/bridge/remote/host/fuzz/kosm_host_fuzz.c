@@ -7,6 +7,9 @@
  *        kosm_host_fuzz irq-armed                     control-plane IRQ coalescing and Dekker race
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
  *        kosm_host_fuzz coalesce                      multi-commit coalescing and flush boundaries
+ *        kosm_host_fuzz multi [look|refuse|cost [MAX] [LIVE] [PASSES]]
+ *                                                     multi draws against single ones, refusals
+ *                                                     (both without an argument), and their cost
  *        kosm_host_fuzz imp-cache                     cached ObjC IMP dispatch, proxy guard, toggle
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz pipeline-formats              colour formats of pipelines against Metal's word
@@ -68,6 +71,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -721,7 +725,7 @@ static const uint8_t stream_ops[] = {
    0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x50, 0x51, 0x52,
    0x53, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62,
    0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x70, 0x71, 0x72, 0x73, 0x74,
-   0x75, 0x76, 0x77, 0x78, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+   0x75, 0x76, 0x77, 0x78, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x8e, 0x8f,
 };
 
 /* One record at p (words of it): a field, its header, or bits. */
@@ -2420,6 +2424,8 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
    region_write(ctx_idx, 1, stream_off, &stream, sizeof(stream));
 }
 
+#include "kosm_host_multi_tests.h"
+
 static int
 test_coalesce(void)
 {
@@ -3233,6 +3239,8 @@ main(int argc, char **argv)
       return test_ray_query();
    if (!strcmp(argv[1], "coalesce"))
       return test_coalesce();
+   if (!strcmp(argv[1], "multi"))
+      return test_multi(argc - 2, argv + 2);
    if (!strcmp(argv[1], "imp-cache"))
       return test_imp_cache();
    if (!strcmp(argv[1], "queue-wait-ctx"))

@@ -1820,6 +1820,10 @@ create_render_pipeline(struct kh_ctx *c,
                        const struct kosm_create_render_pipeline *p,
                        uint32_t arg, uint64_t pos)
 {
+   const bool multi = arg & KOSM_PL_MULTI_DRAW;
+   if (multi && !(c->host->dp->caps.features & KOSM_FEATURE_MULTI_DRAW))
+      return KOSM_ERR_OP;
+   arg &= ~KOSM_PL_MULTI_DRAW;
    if (arg & KOSM_PL_LOGIC_ENABLE) {
       if (!(c->host->dp->caps.features & KOSM_FEATURE_LOGIC_OP) ||
           (arg & ~(KOSM_PL_WRITE_MASK | KOSM_PL_ALPHA_TO_COVERAGE |
@@ -1863,6 +1867,7 @@ create_render_pipeline(struct kh_ctx *c,
    if (err)
       return err;
    struct kosm_create_render_pipeline rec = *p;
+   o->multi_draw = multi;
    /* the raster sample count the pipeline is built with (checked
     * against the pass's at its first draw) */
    o->samples = p->raster_samples ? p->raster_samples : 1;
@@ -2831,6 +2836,7 @@ struct kh_stream {
    char why[96];                      /* the check that failed, if it says */
    /* encoder state */
    struct kh_batch *batch;
+   uint64_t commit_no;
    void *cmd;
    void *enc;
    uint32_t enc_kind;                 /* 0 none, 1 render, 2 compute */
@@ -2846,6 +2852,7 @@ struct kh_stream {
    uint8_t raster_state;
    bool raster_set;
    uint32_t compute_max_threads;      /* the set pipeline's */
+   void *compute_table;               /* the compute encoder's, NULL: none yet */
    bool said_threads;
    struct kh_table_state *cur_table;
    struct kh_table_state tables[MAX_TABLES];
@@ -3476,6 +3483,7 @@ end_encoder(struct kh_stream *s)
    s->vis_region = 0;
    s->render_pipeline_set = s->compute_pipeline_set = false;
    s->raster_set = false;
+   s->compute_table = NULL;
 }
 
 static bool
@@ -4508,6 +4516,7 @@ stream_record(struct kh_stream *s, bool *end)
             ci->set_arg_table(s->enc, ci->sel_set_arg_table, o->mtl);
          else
             mtl_compute_set_argument_table(s->enc, o->mtl);
+         s->compute_table = o->mtl;
       }
       return KOSM_ERR_NONE;
    }
@@ -5368,6 +5377,58 @@ stream_record(struct kh_stream *s, bool *end)
          kh_x_draw_mesh_indirect(s->enc, ind, d->object_tg, d->mesh_tg);
       return KOSM_ERR_NONE;
    }
+   case KOSM_OP_S_MULTI_PREPARE: {
+      WANT(KOSM_WORDS(struct kosm_s_multi_prepare));
+      COMPUTE();
+      if (!(c->host->dp->caps.features & KOSM_FEATURE_MULTI_DRAW) || !s->q)
+         return KOSM_ERR_OP;
+      const struct kosm_s_multi_prepare *m = (const void *)rec;
+      const bool indexed = m->flags & KOSM_MULTI_INDEXED;
+      const uint64_t count = kosm_u64_get(m->count);
+      const uint64_t index = kosm_u64_get(m->index_address);
+      const uint64_t index_bytes = kosm_u64_get(m->index_length);
+      if (m->pad || (m->flags & ~(KOSM_MULTI_INDEXED | 0xfu)) ||
+          (!indexed && ((m->flags & 8u) || index || index_bytes)) || (!count && m->first))
+         return KOSM_ERR_OP;
+      const uint32_t size = indexed ? 20 : 16;
+      if (arg >= KOSM_MULTI_SLOTS || (m->flags & 7u) > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP ||
+          !m->max_count || m->max_count > KOSM_MULTI_COUNT_MOST || (m->stride & 3) ||
+          m->stride < size || m->stride > KOSM_MULTI_STRIDE_MOST ||
+          (index & ((m->flags & 8u) ? 3u : 1u)) || index_bytes > UINT32_MAX * 4ull)
+         return KOSM_ERR_RANGE;
+      uint32_t err = addr_check(s, kosm_u64_get(m->args),
+                                (uint64_t)m->stride * (m->max_count - 1) + size);
+      if (!err && count)
+         err = addr_check(s, count, 4);
+      /* the kernel holds the indices to index_length, so that must be ours */
+      if (!err && indexed)
+         err = addr_check(s, index & ~3ull, index_bytes + (index & 3u));
+      if (err)
+         return err;
+      err = kh_multi_prepare(s->q, s->commit_no, s->enc, s->compute_table, arg, m);
+      s->compute_pipeline = NULL;
+      s->compute_pipeline_set = false;
+      return err;
+   }
+   case KOSM_OP_S_MULTI_DRAW: {
+      WANT(1);
+      RENDER();
+      if (!(c->host->dp->caps.features & KOSM_FEATURE_MULTI_DRAW) || !s->q)
+         return KOSM_ERR_OP;
+      if (arg >= KOSM_MULTI_SLOTS)
+         return KOSM_ERR_RANGE;
+      if (!s->render_pipeline || !s->render_pipeline->multi_draw)
+         return KOSM_ERR_STREAM;
+      bool drawn = false;
+      const bool draw = draw_ready(s);
+      /* the GPU faults on a pipeline built without */
+      const bool whole = draw && kosm_host_pipeline_multi(s->render_pipeline->pl);
+      const uint32_t err =
+         kh_multi_draw(s->q, s->commit_no, s->enc, arg, draw, whole, &drawn);
+      if (!err && !drawn)
+         atomic_fetch_add(&c->host->st.refusals, 1);
+      return err;
+   }
    case KOSM_OP_S_RENDER_TIMESTAMP: { /* 1.10 */
       WANT(KOSM_WORDS(struct kosm_s_timestamp));
       RENDER();
@@ -5768,6 +5829,8 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       return;
    }
 
+   if (q->multi)
+      kh_multi_idle(q, w->commit_no);
    const uint32_t a = allocator_take(q, w->commit_no, done, ahead);
    if (!q->allocator[a]) {
       if (q->coalesce.commit_count > 0) {
@@ -5818,6 +5881,7 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       else
          mtl_begin_command_buffer(s.cmd, q->allocator[a]);
       s.batch = &batch;
+      s.commit_no = w->commit_no;
       batch.cmds[batch.count++] = s.cmd;
       err = encode_stream(&s, w->chunk[i]);
       if (err)
@@ -5938,6 +6002,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       }
       return;
    }
+   if (q->multi)
+      kh_multi_idle(q, w->commit_no);
    const uint32_t a = allocator_take(q, w->commit_no, done, ahead);
    if (!q->allocator[a]) {
       kh_refuse_text(c, KOSM_ERR_NO_MEMORY, w->ring_end, KOSM_OP_COMMIT, "",
@@ -5969,6 +6035,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       else
          mtl_begin_command_buffer(s.cmd, q->allocator[a]);
       s.batch = &batch;
+      s.commit_no = w->commit_no;
       batch.cmds[batch.count++] = s.cmd;
       err = encode_stream(&s, w->chunk[i]);
       if (err)

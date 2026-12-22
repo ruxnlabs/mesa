@@ -176,6 +176,7 @@ struct kosm_host_pipeline {
    dispatch_block_t start;        /* hands the build to Metal's compiler */
    uint64_t start_ns;             /* when it was handed over */
    uint32_t max_threads;          /* compute: maxTotalThreadsPerThreadgroup */
+   bool multi;                    /* built for indirect command buffers */
 };
 
 static uint64_t
@@ -1332,6 +1333,11 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
             return;
          }
          uint32_t arg = kosm_hdr_arg(r.hdr);
+         /* Metal refuses some functions for indirect command buffers, those
+          * with textures bound to them for one: built without then, and
+          * S_MULTI_DRAW draws one by one. So it does with vertex
+          * amplification, which their commands don't have. */
+         const bool multi = (arg & KOSM_PL_MULTI_DRAW) && r.max_amplification <= 1;
          if (arg & KOSM_PL_LOGIC_ENABLE) {
             MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
             d.vertexFunction = logic_function(vs);
@@ -1351,9 +1357,19 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
             d.stencilAttachmentPixelFormat = formats.stencil;
             d.alphaToCoverageEnabled = (arg & KOSM_PL_ALPHA_TO_COVERAGE) != 0;
             logic_colors(d, d.colorAttachments, r.color_format, r.blend, arg);
+            d.supportIndirectCommandBuffers = multi;
             [p->device newRenderPipelineStateWithDescriptor:d
                   completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
-                     pipeline_ended(pl, s, e, "logic render", nil);
+                     if (s || !multi) {
+                        pl->multi = multi;
+                        pipeline_ended(pl, s, e, "logic render", nil);
+                        return;
+                     }
+                     d.supportIndirectCommandBuffers = NO;
+                     [p->device newRenderPipelineStateWithDescriptor:d
+                           completionHandler:^(id<MTLRenderPipelineState> s2, NSError *e2) {
+                              pipeline_ended(pl, s2, e2, "logic render", nil);
+                           }];
                   }];
             return;
          }
@@ -1367,11 +1383,24 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
          d.rasterizationEnabled = r.rasterization != 0;
          d.maxVertexAmplificationCount = r.max_amplification ? r.max_amplification : 1;
          fill_color_attachments(d.colorAttachments, r.color_format, r.blend, kosm_hdr_arg(r.hdr));
+         if (multi)
+            d.supportIndirectCommandBuffers = MTL4IndirectCommandBufferSupportStateEnabled;
          /* depth_format, stencil_format: MTL4RenderPipelineDescriptor has none. */
          [p->compiler newRenderPipelineStateWithDescriptor:d
                                        compilerTaskOptions:copy_options(p)
                                          completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
-                                            pipeline_ended(pl, s, e, "render", d);
+                                            if (s || !multi) {
+                                               pl->multi = multi;
+                                               pipeline_ended(pl, s, e, "render", d);
+                                               return;
+                                            }
+                                            d.supportIndirectCommandBuffers =
+                                               MTL4IndirectCommandBufferSupportStateDisabled;
+                                            [p->compiler newRenderPipelineStateWithDescriptor:d
+                                                                          compilerTaskOptions:copy_options(p)
+                                                                            completionHandler:^(id<MTLRenderPipelineState> s2, NSError *e2) {
+                                                                               pipeline_ended(pl, s2, e2, "render", d);
+                                                                            }];
                                          }];
       }
    };
@@ -1560,6 +1589,12 @@ uint32_t
 kosm_host_pipeline_max_threads(const struct kosm_host_pipeline *pl)
 {
    return atomic_load_explicit(&pl->state, memory_order_acquire) == PL_BUILT ? pl->max_threads : 0;
+}
+
+bool
+kosm_host_pipeline_multi(const struct kosm_host_pipeline *pl)
+{
+   return atomic_load_explicit(&pl->state, memory_order_acquire) == PL_BUILT && pl->multi;
 }
 
 void

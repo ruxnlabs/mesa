@@ -159,6 +159,55 @@ The decoder checks records again on every iteration, accepts counts up to
 2^22 and limits expanded range data across the stream to 64 MiB. The
 ordinary stream jump limit still applies.
 
+### Many indirect draws in two records
+
+Direct3D 12's `ExecuteIndirect` names the most commands there can be and a
+count in GPU memory. One indirect draw record a command costs the guest, the
+decoder and Metal's encoder time for each, drawn or not. With
+`KOSM_FEATURE_MULTI_DRAW` (bit 27) two records stand for up to 2^18 draws of one
+primitive type, index buffer and argument stride.
+
+`S_MULTI_PREPARE` (0x8e, 14 words, in a compute encoder) names a slot, the
+arguments, their stride, the index range and an optional count address. The GPU
+builds `max_count` commands in an indirect command buffer of the helper's, or
+with a count address the first `*count - first` of them if that is less (none if
+it is not above 0); `first` is how many commands of the application's list went
+before in other records. `S_MULTI_DRAW` (0x8f, one word, in a render encoder)
+draws the slot and empties it. Slots live within one commit. Preparing a slot
+again before its draw replaces what it had. After a prepare the compute encoder
+has the guest's argument table again and no pipeline.
+
+The order is split so:
+
+- The guest orders the prepare behind whatever writes the arguments and the
+  count, as it orders a dispatch that reads them: `S_BARRIER` or a fence before
+  the dispatch stage of the prepare's encoder, or an encoder barrier behind a
+  write in the same encoder. The helper adds none for this. Writes of a render
+  pass can only be ordered before a prepare in a later encoder, so a guest that
+  places its prepares before the pass has to end the pass first.
+- The indices are read by the draw, not by the prepare: they are ordered as for
+  any indexed draw.
+- The helper orders the draw behind the prepare, and its own memory when it uses
+  that again.
+
+The pipeline must have been created with `KOSM_PL_MULTI_DRAW` (arg bit 9), or the
+draw is `KOSM_ERR_STREAM`. Where Metal refuses a function for indirect command
+buffers (one with textures bound to it, for example), and with vertex
+amplification, the helper builds the pipeline without, and draws the slot one
+indirect draw after another from a copy of the arguments that is zero past the
+count. The guest cannot tell, except by the time it takes, which then grows with
+`max_count`.
+
+The arguments, the count and the indices must lie in the context's memory. The
+kernels read each value once and cut an indexed draw at `index_length`. The slots
+of a commit that wait for their draw may hold 2^20 commands together, by
+`max_count` and in any split (`KOSM_ERR_LIMIT` above that), since Metal takes
+about 700 bytes for each. The helper uses that memory again behind a barrier once
+the draws are encoded, and frees it after 1,024 commits without a prepare. When
+Metal has no memory for it a slot's draws are left out and counted as a refusal.
+`GUESTHOUSE_KOSM_MULTI_DRAW=0` in the helper's environment leaves the bit out. A
+guest without the bit goes on with one record a draw.
+
 ### Inline ray queries
 
 A ray-tracing Metal device offers `KOSM_FEATURE_RAY_QUERY` (bit 18) when
