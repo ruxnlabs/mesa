@@ -1463,11 +1463,17 @@ create_sampler(struct kh_ctx *c, const struct kosm_create_sampler *s)
 /* A Metal library file (src/air/air_metallib.c writes it): its header's
  * sections inside the file, the function list's entries and the metadata
  * groups behind it each a row of tagged fields that ends with ENDT exactly
- * at its length, a NAME with its 0, and where a function's parts begin
- * inside their sections. Metal reads these parts lazily, at the first
- * pipeline that names a function, and asserts on one that ends early
- * ("Invalid library file/data (unexpected end of file)"): in the helper,
- * that is every context's end. Checked here, on the helper's copy. */
+ * at its length, a NAME with its 0, and where a function's parts begin: the
+ * code inside its section, the metadata at the start of a group. Metal reads
+ * these parts lazily, at the first pipeline that names a function, and
+ * asserts on one that ends early ("Invalid library file/data (unexpected end
+ * of file)"); a function without a VERS crashes it while it refuses the
+ * pipeline. In the helper, that is every context's end. Checked here, on the
+ * helper's copy.
+ *
+ * Not checked: what a metadata field says, the versions (Metal refuses a
+ * library with one it does not know) and the bitcode, which Metal's compiler
+ * reads in a process of its own and answers with an error. */
 static uint64_t
 le(const uint8_t *p, unsigned n)
 {
@@ -1478,16 +1484,16 @@ le(const uint8_t *p, unsigned n)
 }
 
 /* the tagged fields in [at, end), ending with ENDT at end; MDSZ's and
- * OFFT's data to *mdsz and *offt when asked, which also asks for a NAME
- * and a TYPE (a function's entry) */
+ * OFFT's data to *mdsz and *offt when asked, which also asks for a NAME,
+ * a TYPE and a VERS (a function's entry) */
 static bool
 metallib_fields(const uint8_t *b, uint64_t at, uint64_t end,
                 const uint8_t **mdsz, const uint8_t **offt)
 {
-   bool name = false, type = false;
+   bool name = false, type = false, vers = false;
    while (at + 4 <= end) {
       if (!memcmp(b + at, "ENDT", 4))
-         return at + 4 == end && (!offt || (name && type));
+         return at + 4 == end && (!offt || (name && type && vers));
       if (end - at < 6)
          return false;
       const uint64_t n = le(b + at + 4, 2);
@@ -1498,6 +1504,7 @@ metallib_fields(const uint8_t *b, uint64_t at, uint64_t end,
          return false;
       name |= !memcmp(b + at, "NAME", 4);
       type |= !memcmp(b + at, "TYPE", 4);
+      vers |= !memcmp(b + at, "VERS", 4) && n == 8;
       /* the function's kind: 0 vertex, 1 fragment, 2 kernel (and 7 mesh, 8
        * object for 1.10); Metal's validation asserts on a kind it does not
        * know when the function's type is asked for */
@@ -1513,18 +1520,71 @@ metallib_fields(const uint8_t *b, uint64_t at, uint64_t end,
    return false;
 }
 
-/* groups of a u32 length and their fields, back to back, filling a section */
-static bool
+/* Groups of a u32 length and their fields, back to back, filling a section.
+ * Where each starts: a bit for each byte of the section, to be freed; NULL
+ * when they are damaged (or no memory). */
+static uint8_t *
 metallib_groups(const uint8_t *b, uint64_t at, uint64_t size)
 {
-   const uint64_t end = at + size;
-   while (at < end) {
-      if (end - at < 8)
+   uint8_t *starts = calloc(1, size / 8 + 1);
+   for (uint64_t i = 0; starts && i < size;) {
+      const uint64_t n = size - i < 8 ? 0 : le(b + at + i, 4);
+      if (n < 4 || n > size - i - 4 ||
+          !metallib_fields(b, at + i + 4, at + i + 4 + n, NULL, NULL)) {
+         free(starts);
+         return NULL;
+      }
+      starts[i / 8] |= 1u << (i % 8);
+      i += 4 + n;
+   }
+   return starts;
+}
+
+/* a function's metadata: at a group's start, or none in an empty section */
+static bool
+metallib_group_at(const uint8_t *starts, uint64_t size, uint64_t off)
+{
+   return size ? off < size && (starts[off / 8] >> (off % 8) & 1) : !off;
+}
+
+/* the function list, with the groups' starts of the sections behind it */
+static bool
+metallib_functions_ok(struct kh_ctx *c, const uint8_t *b, uint64_t size, const uint64_t at[4],
+                      const uint64_t len[4], const uint8_t *const starts[2])
+{
+   /* the function list: a count, the entries (each with its length word),
+    * an end mark; the header's length leaves out the count and the mark */
+   const uint64_t count = at[0] + 4 <= size ? le(b + at[0], 4) : 0;
+   uint64_t e = at[0] + 4;
+   const uint64_t list_end = at[0] + 4 + len[0];
+   if (!count || count > 65536 || list_end > size - 4 ||
+       memcmp(b + list_end, "ENDT", 4)) {
+      kh_why(c, "metallib: a function list of %llu", (unsigned long long)count);
+      return false;
+   }
+   for (uint64_t i = 0; i < count; i++) {
+      const uint64_t n = e + 4 <= list_end ? le(b + e, 4) : 0;
+      const uint8_t *mdsz = NULL, *offt = NULL;
+      if (n < 8 || n > list_end - e ||
+          !metallib_fields(b, e + 4, e + n, &mdsz, &offt)) {
+         kh_why(c, "metallib: function entry %llu of %llu", (unsigned long long)i,
+                (unsigned long long)count);
          return false;
-      const uint64_t n = le(b + at, 4);
-      if (n < 4 || n > end - at - 4 || !metallib_fields(b, at + 4, at + 4 + n, NULL, NULL))
+      }
+      /* where its parts begin: in the two metadata sections and the code */
+      if (offt && (!metallib_group_at(starts[0], len[1], le(offt, 8)) ||
+                   !metallib_group_at(starts[1], len[2], le(offt + 8, 8)) ||
+                   le(offt + 16, 8) > len[3] ||
+                   (mdsz && le(mdsz, 8) > len[3] - le(offt + 16, 8)))) {
+         kh_why(c, "metallib: function entry %llu points out of its sections",
+                (unsigned long long)i);
          return false;
-      at += 4 + n;
+      }
+      e += n;
+   }
+   if (e != list_end) {
+      kh_why(c, "metallib: the function list's length");
+      return false;
    }
    return true;
 }
@@ -1553,41 +1613,15 @@ metallib_ok(struct kh_ctx *c, const uint8_t *b, uint64_t size)
          return false;
       }
    }
-   /* the function list: a count, the entries (each with its length word),
-    * an end mark; the header's length leaves out the count and the mark */
-   const uint64_t count = at[0] + 4 <= size ? le(b + at[0], 4) : 0;
-   uint64_t e = at[0] + 4;
-   const uint64_t list_end = at[0] + 4 + len[0];
-   if (!count || count > 65536 || list_end > size - 4 ||
-       memcmp(b + list_end, "ENDT", 4)) {
-      kh_why(c, "metallib: a function list of %llu", (unsigned long long)count);
-      return false;
-   }
-   for (uint64_t i = 0; i < count; i++) {
-      const uint64_t n = e + 4 <= list_end ? le(b + e, 4) : 0;
-      const uint8_t *mdsz = NULL, *offt = NULL;
-      if (n < 8 || n > list_end - e ||
-          !metallib_fields(b, e + 4, e + n, &mdsz, &offt)) {
-         kh_why(c, "metallib: function entry %llu of %llu", (unsigned long long)i,
-                (unsigned long long)count);
-         return false;
-      }
-      /* where its parts begin: in the two metadata sections and the code */
-      if (offt && (le(offt, 8) > len[1] || le(offt + 8, 8) > len[2] ||
-                   le(offt + 16, 8) > len[3] ||
-                   (mdsz && le(mdsz, 8) > len[3] - le(offt + 16, 8)))) {
-         kh_why(c, "metallib: function entry %llu points out of its sections",
-                (unsigned long long)i);
-         return false;
-      }
-      e += n;
-   }
-   if (e != list_end || !metallib_groups(b, at[1], len[1]) ||
-       !metallib_groups(b, at[2], len[2])) {
+   uint8_t *starts[2] = {metallib_groups(b, at[1], len[1]), metallib_groups(b, at[2], len[2])};
+   bool ok = starts[0] && starts[1];
+   if (!ok)
       kh_why(c, "metallib: the metadata after the function list");
-      return false;
-   }
-   return true;
+   else
+      ok = metallib_functions_ok(c, b, size, at, len, (const uint8_t *const *)starts);
+   free(starts[0]);
+   free(starts[1]);
+   return ok;
 }
 
 static uint32_t
