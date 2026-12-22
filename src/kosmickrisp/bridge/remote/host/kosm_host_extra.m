@@ -1413,3 +1413,5 @@ kh_imp_class_counts(uint32_t *arg, uint32_t *render, uint32_t *compute,
 }
 
 #undef KH_IMP_FILL
+
+#include "kosm_host_multi.h"
