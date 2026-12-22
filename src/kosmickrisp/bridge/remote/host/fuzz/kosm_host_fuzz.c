@@ -3047,6 +3047,13 @@ emit_imp_test_stream(uint8_t *dst, uint32_t tex_rt, uint32_t tex_samp,
 
    /* 3. Copy rendered 16x16 BGRA8 texture into region 1 for pixel comparison */
    EMIT_U32(KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0));
+   /* Metal 4 orders no encoders by itself: the copy waits for the pass by a
+    * consumer barrier, as KosmicKrisp writes it */
+   struct kosm_s_barrier b_rt = {
+      .hdr = KOSM_HDR(KOSM_OP_S_BARRIER, KOSM_WORDS(b_rt), KOSM_BARRIER_QUEUE_STAGES),
+      .after = MTL_STAGE_FRAGMENT, .before = MTL_STAGE_BLIT,
+   };
+   EMIT(b_rt);
    struct kosm_s_copy_buffer_texture ctb = {
       .hdr = KOSM_HDR(KOSM_OP_S_COPY_TEXTURE_BUFFER, KOSM_WORDS(ctb), 0),
       .buffer = {1, out_pix_off}, .texture = tex_rt,
