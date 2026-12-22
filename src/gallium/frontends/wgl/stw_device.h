@@ -103,6 +103,9 @@ stw_init_screen(HDC hdc);
 struct stw_device *
 stw_get_device(void);
 
+bool
+stw_process_exiting(void);
+
 char *
 stw_get_config_xml(void);
 

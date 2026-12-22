@@ -397,8 +397,10 @@ stw_wglDeleteContext(HGLRC hglrc)
 BOOL APIENTRY
 DrvDeleteContext(DHGLRC dhglrc)
 {
-   /* opengl32 deletes leftover contexts at exit, after the tracer may be gone */
-   if (!stw_dev)
+   /* opengl32 deletes leftover contexts at exit, after the tracer may be gone
+    * and, if it's detached before us, while stw_dev is still set
+    */
+   if (!stw_dev || stw_process_exiting())
       return false;
 
    return STW_WGL(wglDeleteContext)((HGLRC)(UINT_PTR)dhglrc);
@@ -426,7 +428,7 @@ DrvReleaseContext(DHGLRC dhglrc)
 {
    struct stw_context *ctx;
 
-   if (!stw_dev)
+   if (!stw_dev || stw_process_exiting())
       return false;
 
    stw_lock_contexts(stw_dev);
@@ -1065,6 +1067,9 @@ PGLCLTPROCTABLE APIENTRY
 DrvSetContext(HDC hdc, DHGLRC dhglrc, PFN_SETPROCTABLE pfnSetProcTable)
 {
    PGLCLTPROCTABLE r = (PGLCLTPROCTABLE)&cpt;
+
+   if (!stw_dev || stw_process_exiting())
+      return NULL;
 
    if (!STW_WGL(wglMakeCurrent)(hdc, (HGLRC)(UINT_PTR)dhglrc))
       r = NULL;

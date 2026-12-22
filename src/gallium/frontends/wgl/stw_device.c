@@ -51,6 +51,11 @@
 
 struct stw_device *stw_dev = NULL;
 
+/* ntdll exports this, but no SDK header declares it */
+typedef BOOLEAN (WINAPI *PFN_RtlDllShutdownInProgress)(void);
+
+static PFN_RtlDllShutdownInProgress pfnRtlDllShutdownInProgress = NULL;
+
 
 /** Get the refresh rate for the monitor, in Hz */
 static int
@@ -154,6 +159,12 @@ stw_init(const struct stw_winsys *stw_winsys)
 
    assert(!stw_dev);
 
+   /* Look this up now, ntdll is always loaded and exit is no time for it. */
+   HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+   if (ntdll)
+      pfnRtlDllShutdownInProgress = (PFN_RtlDllShutdownInProgress)
+         GetProcAddress(ntdll, "RtlDllShutdownInProgress");
+
    stw_tls_init();
 
    stw_dev = &stw_dev_storage;
@@ -220,6 +231,20 @@ struct stw_device *
 stw_get_device(void)
 {
    return stw_dev;
+}
+
+/**
+ * Whether the process is ending and its DLLs are being detached.
+ *
+ * Windows has ended all other threads by then, so nothing may wait for one:
+ * neither for a queue or fence that a thread serves nor for a lock that a
+ * thread may have held.  This is false while FreeLibrary() unloads a DLL
+ * from a process that lives on.
+ */
+bool
+stw_process_exiting(void)
+{
+   return pfnRtlDllShutdownInProgress && pfnRtlDllShutdownInProgress();
 }
 
 bool
