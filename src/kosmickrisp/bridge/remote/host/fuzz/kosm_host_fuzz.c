@@ -2431,6 +2431,75 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 #include "kosm_host_multi_tests.h"
 #include "kosm_host_parts_tests.h"
 
+/* How many commits go in one submit follows the commits in flight
+ * (kh_adaptive_coalesce_target): on an idle queue the first goes alone, and
+ * what the next ones join depends on the GPU's pace. So that a burst's
+ * batches are known, two commits are held in flight behind an event, and the
+ * encode thread waits at a gate until the whole burst was handed to it. Not
+ * with a GUESTHOUSE_KOSM_AHEAD too small for the held ones and a burst. */
+struct coalesce_hold {
+   struct kh_ctx *c;
+   void *event;                         /* NULL: nothing is held */
+   uint32_t gate;
+};
+
+static struct coalesce_hold
+coalesce_hold(uint32_t ctx, uint64_t *commit_no)
+{
+   static uint32_t holds;
+   struct coalesce_hold h = {.c = H->ctx[ctx], .gate = 32u + holds};
+   if (kh_ahead() < 8)
+      return h;
+   const uint32_t id = 100u + holds, slot = 8u + holds;
+   holds++;
+   struct kosm_create_sync cs = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(cs), KOSM_SYNC_SHARED_EVENT),
+      .id = id, .slot = slot, .pad = 0, .initial = kosm_u64_make(0),
+   };
+   rput(ctx, &cs, sizeof(cs));
+   ctx_read(ctx);
+   struct kh_obj *ev = kh_obj_get(h.c, id, KH_SHARED_EVENT);
+   if (!ev || !ev->mtl)
+      fail("coalesce: no event to hold commits with");
+   h.event = ev->mtl;
+   write_fill_stream_at(ctx, 12288u, 16384u, 256u, 0x11);
+   struct kosm_queue_event wait = {
+      .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT, KOSM_WORDS(wait), 0),
+      .event = id, .value = kosm_u64_make(1),
+   };
+   rstage(ctx, &wait, sizeof(wait));
+   parts_commit(ctx, ++*commit_no, 12288u);
+   parts_commit(ctx, ++*commit_no, 12288u);
+   rflush_head(ctx);
+   WAIT("coalesce held commits submitted",
+        atomic_load(&h.c->q[0].submitted_seq) >= *commit_no);
+   struct kosm_queue_event gate = {
+      .hdr = KOSM_HDR(KOSM_OP_QUEUE_WAIT_GATE, KOSM_WORDS(gate), 0),
+      .event = h.gate, .value = kosm_u64_make(1),
+   };
+   rstage(ctx, &gate, sizeof(gate));
+   return h;
+}
+
+/* The burst up to commit last is encoded and submitted, the held commits
+ * still in flight. */
+static void
+coalesce_encode(const struct coalesce_hold *h, uint64_t last)
+{
+   if (h->event) {
+      WAIT("coalesce burst handed", h->c->q[0].handed >= last);
+      atomic_store((_Atomic uint64_t *)(h->c->block + h->c->events_offset) + h->gate, 1);
+   }
+   WAIT("coalesce burst submitted", atomic_load(&h->c->q[0].submitted_seq) >= last);
+}
+
+static void
+coalesce_release(const struct coalesce_hold *h)
+{
+   if (h->event)
+      kh_x_signal_event_cpu(h->event, 1);
+}
+
 static int
 test_coalesce(void)
 {
@@ -2487,7 +2556,8 @@ test_coalesce(void)
       if (burst_submits != burst_commits || max_batch != 1 ||
           atomic_load(&H->st.coalesce_flush[KH_FLUSH_DISABLED]) - dis0 < 16)
          fail("coalesce: COALESCE=0 did not force 1 commit per submit");
-   } else if (ahead > 1) {
+   } else if (ahead > (kh_coalesce_config_mode() ? 1u : 2u)) {
+      /* adaptive: two pair up only behind a third in flight */
       if (burst_submits >= burst_commits || max_batch < 2 || max_batch > max_c)
          fail("coalesce: expected batching on 16-commit burst");
    } else {
@@ -2496,7 +2566,9 @@ test_coalesce(void)
    }
 
    /* 2. >32 CB command-buffer cap split: 3 commits x 16 CBs = 48 CBs total. */
+   struct coalesce_hold hold2 = coalesce_hold(C, &commit_no);
    const uint64_t mcb0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_MAX_CMDS]);
+   const uint64_t mcs0 = atomic_load(&H->st.coalesce_submits);
    for (uint32_t cb = 0; cb < 48; cb++)
       write_fill_stream_at(C, 4096u + cb * 64u, 73728u + cb * 64u, 64u, (uint8_t)(0x80u + cb));
    for (uint32_t ci = 0; ci < 3; ci++) {
@@ -2513,6 +2585,10 @@ test_coalesce(void)
       rstage(C, rec, sizeof(rec));
    }
    rflush_head(C);
+   coalesce_encode(&hold2, commit_no);
+   const uint64_t mcb = atomic_load(&H->st.coalesce_flush[KH_FLUSH_MAX_CMDS]) - mcb0;
+   const uint64_t mcs = atomic_load(&H->st.coalesce_submits) - mcs0;
+   coalesce_release(&hold2);
    WAIT("coalesce 48-CB split completed", ld(&cc->hdr->completed[0]) >= commit_no);
    ctx_consumed(C);
    if (ctx_dead(cc))
@@ -2525,8 +2601,9 @@ test_coalesce(void)
    }
    if (atomic_load(&H->st.coalesce_max_cmds) > KH_COALESCE_MAX_CMDS)
       fail("coalesce: max_cmds exceeded KH_COALESCE_MAX_CMDS");
-   if (max_c >= 3 && ahead >= 3 &&
-       atomic_load(&H->st.coalesce_flush[KH_FLUSH_MAX_CMDS]) == mcb0)
+   if (max_c >= 3 && hold2.event &&
+       (mcb != 1 || mcs != 2 ||
+        atomic_load(&H->st.coalesce_max_cmds) != KH_COALESCE_MAX_CMDS))
       fail("coalesce: expected KH_FLUSH_MAX_CMDS split on 3x16 CB burst");
 
    /* 3. Interleaved QUEUE_SIGNAL / QUEUE_WAIT: must flush before event ops. */
@@ -2536,10 +2613,10 @@ test_coalesce(void)
    };
    rput(C, &cs, sizeof(cs));
    ctx_read(C);
-   const uint64_t evf0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_EVENT_OP]);
    write_fill_stream_at(C, 0, 81920u, 256u, 0x33);
    write_fill_stream_at(C, 64, 82176u, 256u, 0x44);
    write_fill_stream_at(C, 128, 82432u, 256u, 0x55);
+   struct coalesce_hold hold3 = coalesce_hold(C, &commit_no);
    uint64_t c_sig1 = ++commit_no;
    uint32_t rec_s1[6] = {
       KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0,
@@ -2564,6 +2641,8 @@ test_coalesce(void)
       (uint32_t)c_after, (uint32_t)(c_after >> 32), 1, 128,
    };
    memset(r1->ptr + 81920u, 0, 768u);
+   const uint64_t evf0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_EVENT_OP]);
+   const uint64_t evs0 = atomic_load(&H->st.coalesce_submits);
    rstage(C, rec_s1, sizeof(rec_s1));
    rstage(C, rec_s2, sizeof(rec_s2));
    rstage(C, &qsig, sizeof(qsig));
@@ -2571,14 +2650,17 @@ test_coalesce(void)
    rstage(C, rec_s3, sizeof(rec_s3));
    rflush_head(C);
 
+   coalesce_encode(&hold3, c_after);
+   const uint64_t evf = atomic_load(&H->st.coalesce_flush[KH_FLUSH_EVENT_OP]) - evf0;
+   const uint64_t evs = atomic_load(&H->st.coalesce_submits) - evs0;
+   coalesce_release(&hold3);
    uint64_t *ev_slots = (void *)(cc->block + cc->events_offset);
    WAIT("coalesce QUEUE_SIGNAL reached 1", ld(&ev_slots[0]) >= 1);
    if (r1->ptr[81920u] != 0x33 || r1->ptr[82176u] != 0x44)
       fail("coalesce: pre-signal commits did not execute before QUEUE_SIGNAL");
    if (r1->ptr[82432u] != 0x00 || ld(&cc->hdr->completed[0]) >= c_after)
       fail("coalesce: commit after QUEUE_WAIT ran ahead of event");
-   if (max_c > 1 && ahead > 2 &&
-       atomic_load(&H->st.coalesce_flush[KH_FLUSH_EVENT_OP]) == evf0)
+   if (max_c >= 3 && hold3.event && (evf != 1 || evs != 2))
       fail("coalesce: expected KH_FLUSH_EVENT_OP before QUEUE_SIGNAL");
    struct kosm_event_set es = {
       .hdr = KOSM_HDR(KOSM_OP_EVENT_SET, KOSM_WORDS(es), 0),
@@ -2591,7 +2673,9 @@ test_coalesce(void)
       fail("coalesce: interleaved signal/wait data mismatch");
 
    /* 4. SHOW_WAIT early flush: register show_wait_max on commit N while N+1..N+3 queued. */
+   struct coalesce_hold hold4 = coalesce_hold(C, &commit_no);
    const uint64_t swf0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_SHOW_WAIT]);
+   const uint64_t sws0 = atomic_load(&H->st.coalesce_submits);
    const uint64_t wait_target = commit_no + 2;
    atomic_store_explicit(&cc->q[0].show_wait_max, wait_target, memory_order_release);
    for (uint32_t i = 0; i < 4; i++) {
@@ -2603,14 +2687,18 @@ test_coalesce(void)
       rstage(C, rec, sizeof(rec));
    }
    rflush_head(C);
+   coalesce_encode(&hold4, commit_no);
+   const uint64_t swf = atomic_load(&H->st.coalesce_flush[KH_FLUSH_SHOW_WAIT]) - swf0;
+   const uint64_t sws = atomic_load(&H->st.coalesce_submits) - sws0;
+   coalesce_release(&hold4);
    WAIT("coalesce SHOW_WAIT burst completed", ld(&cc->hdr->completed[0]) >= commit_no);
    ctx_consumed(C);
-   if (max_c >= 4 && ahead >= 4 &&
-       atomic_load(&H->st.coalesce_flush[KH_FLUSH_SHOW_WAIT]) == swf0)
+   if (max_c >= 3 && hold4.event && (swf != 1 || sws != 2))
       fail("coalesce: expected KH_FLUSH_SHOW_WAIT early flush");
    ctx_close_at(C, 601);
 
-   /* 5. Mid-batch stream error: commit 1 valid (0x5a), commit 2 invalid stream op. */
+   /* 5. Mid-batch stream error: a valid commit (0x5a) pending when the next
+    * one's stream has an invalid op. */
    struct kh_ctx *ce = ctx_open_at(E, 128ull << 20, 611, 64u << 10);
    struct kh_region *er1 = kh_region_get(ce, 1);
    memset(er1->ptr + 4096, 0, 4096);
@@ -2619,26 +2707,29 @@ test_coalesce(void)
       KOSM_HDR(KOSM_OP_S_BEGIN, 2, 0), 0, KOSM_HDR(0xfe, 1, 0),
    };
    region_write(E, 1, 256, bad_stream, sizeof(bad_stream));
-   uint32_t e_c1[6] = {
-      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0, 1, 0, 1, 0,
-   };
-   uint32_t e_c2[6] = {
-      KOSM_HDR(KOSM_OP_COMMIT, 6, (KOSM_COMMIT_FEEDBACK << 8) | 0u), 0, 2, 0, 1, 256,
-   };
-   rstage(E, e_c1, sizeof(e_c1));
-   rstage(E, e_c2, sizeof(e_c2));
+   uint64_t e_no = 0;
+   struct coalesce_hold hold5 = coalesce_hold(E, &e_no);
+   const uint64_t erf0 = atomic_load(&H->st.coalesce_flush[KH_FLUSH_ERROR]);
+   const uint64_t e_good = ++e_no, e_bad = ++e_no;
+   parts_commit(E, e_good, 0);
+   parts_commit(E, e_bad, 256);
    rflush_head(E);
+   coalesce_encode(&hold5, e_bad);
    WAIT("mid-batch error refused", ld32(&ce->hdr->state) == KOSM_STATE_REFUSED);
-   WAIT("mid-batch error both completed", ld(&ce->hdr->completed[0]) >= 2);
-   WAIT("mid-batch error feedback written", ld(&ce->hdr->compl_head) >= 2);
+   const uint64_t erf = atomic_load(&H->st.coalesce_flush[KH_FLUSH_ERROR]) - erf0;
+   coalesce_release(&hold5);
+   WAIT("mid-batch error both completed", ld(&ce->hdr->completed[0]) >= e_bad);
+   WAIT("mid-batch error feedback written", ld(&ce->hdr->compl_head) >= e_bad);
+   if (max_c >= 2 && hold5.event && erf != 1)
+      fail("coalesce: expected KH_FLUSH_ERROR of the pending valid commit");
    struct kosm_completion *ec = (void *)(ce->block + ce->compl_offset);
-   if (ec[0].commit_no != 1 || ec[0].error != 0)
-      fail("coalesce: mid-batch error corrupted prior valid commit 1");
-   if (ec[1].commit_no != 2 || ec[1].error == 0)
-      fail("coalesce: mid-batch error did not mark bad commit 2 with error");
+   if (ec[e_good - 1].commit_no != e_good || ec[e_good - 1].error != 0)
+      fail("coalesce: mid-batch error corrupted the prior valid commit");
+   if (ec[e_bad - 1].commit_no != e_bad || ec[e_bad - 1].error == 0)
+      fail("coalesce: mid-batch error did not mark the bad commit with error");
    for (uint32_t b = 0; b < 4096; b++) {
       if (er1->ptr[4096 + b] != 0x5a)
-         fail("coalesce: prior valid commit 1 did not execute on GPU before error");
+         fail("coalesce: the prior valid commit did not execute on GPU before error");
    }
    ctx_close_at(E, 611);
 
