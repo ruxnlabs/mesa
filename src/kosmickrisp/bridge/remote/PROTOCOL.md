@@ -833,6 +833,12 @@ value slot is written only after its object exists).
   `KOSM_ERR_REGION` in the region slot. From there the region is as a `GUEST` one: one `MTLBuffer`
   over the range, one GPU address, streams and blobs read in place. The process maps the same
   pieces in a row through the DRM node.
+- **A buffer object's pages as a region.** `BYPASS_REGION` of kind `GUEST` with the handle of a
+  surface buffer (`PVG_FEATURE_BO_MEMORY`) announces that buffer's pages as a `PAGES` region with
+  `KOSM_REGION_IMPORTED`; nothing is new for the helper. So a dma-buf that is no BGRA8 picture comes
+  in: KosmicKrisp makes the planes of a video frame linear textures (R8 and RG8, or R16 and RG16) at
+  their offsets in it. The kernel refuses a buffer that the helper knows as a surface, whose content
+  may lie in memory of the helper's.
 - The helper wraps a GUEST, WINDOW or PAGES region as one `MTLBuffer` over the same bytes
   (`newBufferWithBytesNoCopy`, storage shared, default cache, untracked) and writes its
   `gpuAddress` into the region slot. Buffers are `region + offset`; their GPU address is base +

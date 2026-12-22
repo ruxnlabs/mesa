@@ -33,6 +33,11 @@ mtl_heap *mtl_new_heap_surface(mtl_device *device, uint32_t width,
 mtl_heap *mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
                                     uint32_t *width, uint32_t *height);
 
+/* The same dma-buf as plain memory, whatever picture its buffer was made as:
+ * buffers and linear textures of any format lie in it at any offset, as the
+ * planes of a video frame do. Only where mtl_device_takes_dma_buf_memory. */
+mtl_heap *mtl_new_heap_from_dma_buf_memory(mtl_device *device, int fd);
+
 /* A heap that is a buffer object of its own, never a piece of a larger one,
  * so that offsets into it count from its start: as the host of the guest's
  * bridges counts a pass's visibility results (with Kosmodrom a region of

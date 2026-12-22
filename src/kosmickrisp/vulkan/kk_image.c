@@ -132,6 +132,46 @@ kk_is_surface_form(struct kk_physical_device *pdev, VkFormat format,
                      VK_IMAGE_CREATE_DISJOINT_BIT));
 }
 
+/* What else comes in as a dma-buf of the LINEAR modifier: one plane of a video
+ * frame, or a whole frame in a format of one plane each, anywhere in a buffer
+ * of the kernel driver. The frame's writer laid the planes out (the VA-API
+ * driver puts Y before UV in one buffer), so the image says offset and pitch,
+ * and its texture is a linear one over the buffer's pages. An image made here
+ * from a list of modifiers lies in ordinary memory in the same way, with rows
+ * this driver chooses; that memory has no buffer that could go out. */
+static bool
+kk_is_dma_buf_plane_format(struct kk_physical_device *pdev, VkFormat format)
+{
+#if KK_REMOTE && DETECT_OS_LINUX
+   if (format != VK_FORMAT_R8_UNORM && format != VK_FORMAT_R8G8_UNORM &&
+       format != VK_FORMAT_R16_UNORM && format != VK_FORMAT_R16G16_UNORM)
+      return false;
+   bool takes = mtl_device_takes_dma_buf_memory(kk_lock_mtl_device(pdev));
+   kk_unlock_mtl_device(pdev);
+   return takes;
+#else
+   return false;
+#endif
+}
+
+static bool
+kk_is_dma_buf_plane_form(struct kk_physical_device *pdev, VkFormat format,
+                         VkImageType type, VkImageTiling tiling,
+                         uint32_t levels, uint32_t layers,
+                         VkSampleCountFlagBits samples,
+                         VkImageCreateFlags flags)
+{
+   return tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+          type == VK_IMAGE_TYPE_2D && levels == 1 && layers == 1 &&
+          samples == VK_SAMPLE_COUNT_1_BIT &&
+          !(flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                     VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                     VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+                     VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+                     VK_IMAGE_CREATE_DISJOINT_BIT)) &&
+          kk_is_dma_buf_plane_format(pdev, format);
+}
+
 /* The rows of a surface the bridge makes for an image this wide: the surface
  * is made as wide as the next multiple of four pixels, since Metal takes an
  * IOSurface's texture only with rows a multiple of 16 bytes apart (the
@@ -416,12 +456,17 @@ kk_get_image_format_features(struct kk_physical_device *pdev,
 }
 
 #if KK_PVG
-/* The features of the one modifier, LINEAR, for a format: only BGRA8, unorm
- * or sRGB, has it, as a surface. */
+/* The features of the one modifier, LINEAR, for a format: BGRA8, unorm or
+ * sRGB, has it as a surface, and what a video frame's planes are as linear
+ * textures. */
 VkFormatFeatureFlags2
 kk_get_linear_modifier_features(struct kk_physical_device *pdev,
                                 VkFormat vk_format)
 {
+   if (kk_is_dma_buf_plane_format(pdev, vk_format))
+      return kk_get_image_plane_format_features(pdev, vk_format,
+                                                VK_IMAGE_TILING_LINEAR, 0) &
+             KK_SURFACE_FEATURES;
    if (!kk_is_surface_format(pdev, vk_format))
       return 0;
    return kk_get_image_plane_format_features(pdev, vk_format,
@@ -528,7 +573,12 @@ kk_GetPhysicalDeviceImageFormatProperties2(
    }
 
 #if KK_PVG
-   /* The one modifier is LINEAR, and an image of it is a surface. */
+   /* The one modifier is LINEAR, and an image of it is a surface or a plane
+    * of a video frame. */
+   const bool dma_buf_plane = kk_is_dma_buf_plane_form(
+      pdev, pImageFormatInfo->format, pImageFormatInfo->type,
+      pImageFormatInfo->tiling, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+      pImageFormatInfo->flags);
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info =
          vk_find_struct_const(
@@ -536,10 +586,11 @@ kk_GetPhysicalDeviceImageFormatProperties2(
             PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
       if (mod_info == NULL ||
           mod_info->drmFormatModifier != KK_DRM_FORMAT_MOD_LINEAR ||
-          !kk_is_surface_form(pdev, pImageFormatInfo->format,
-                              pImageFormatInfo->type, 1, 1,
-                              VK_SAMPLE_COUNT_1_BIT,
-                              pImageFormatInfo->flags) ||
+          (!dma_buf_plane &&
+           !kk_is_surface_form(pdev, pImageFormatInfo->format,
+                               pImageFormatInfo->type, 1, 1,
+                               VK_SAMPLE_COUNT_1_BIT,
+                               pImageFormatInfo->flags)) ||
           (all_usage & ~(VkImageUsageFlags2KHR)KK_SURFACE_USAGE))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
@@ -709,6 +760,11 @@ kk_GetPhysicalDeviceImageFormatProperties2(
 #if KK_PVG
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+         if (dma_buf_plane && external_info->handleType ==
+                                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
+            ext_mem_props = &kk_dma_buf_plane_mem_props;
+            break;
+         }
          /* What another file takes is a surface: BGRA8 in 2D. An image
           * of another format would go out as memory laid out for the GPU,
           * and a client that picked one (es2gears took a 10-bit config)
@@ -986,6 +1042,41 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
          for (uint32_t i = 0; i < mod_list->drmFormatModifierCount; i++)
             linear |= mod_list->pDrmFormatModifiers[i] ==
                       KK_DRM_FORMAT_MOD_LINEAR;
+      }
+      if (kk_is_dma_buf_plane_form(
+             kk_device_physical(dev), pCreateInfo->format,
+             pCreateInfo->imageType, pCreateInfo->tiling,
+             pCreateInfo->mipLevels, pCreateInfo->arrayLayers,
+             pCreateInfo->samples, pCreateInfo->flags)) {
+         const uint32_t width_B =
+            pCreateInfo->extent.width * vk_format_get_blocksize(pCreateInfo->format);
+         /* What Metal wants of a linear texture's rows and start. */
+         const uint64_t align_B =
+            mtl_minimum_linear_texture_alignment_for_pixel_format(
+               dev->mtl_handle,
+               vk_format_to_mtl_pixel_format(pCreateInfo->format));
+         /* With a list the layout is ours: from the start, rows as close as
+          * Metal takes them. */
+         const VkSubresourceLayout own = {
+            .rowPitch = align64(width_B, align_B),
+         };
+         const VkSubresourceLayout *plane = linear ? &own : NULL;
+         if (mod_explicit && mod_explicit->drmFormatModifierPlaneCount == 1 &&
+             mod_explicit->drmFormatModifier == KK_DRM_FORMAT_MOD_LINEAR)
+            plane = &mod_explicit->pPlaneLayouts[0];
+         if (!plane || plane->rowPitch < width_B ||
+             plane->rowPitch > UINT32_MAX || plane->rowPitch % align_B ||
+             plane->offset > UINT32_MAX || plane->offset % align_B) {
+            vk_image_finish(&image->vk);
+            return vk_errorf(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
+                             "a plane of a video frame is LINEAR, its start "
+                             "and rows a multiple of %u bytes",
+                             (unsigned)align_B);
+         }
+         image->dma_buf_plane = true;
+         image->dma_buf_offset_B = plane->offset;
+         image->dma_buf_pitch_B = plane->rowPitch;
+         linear = surface_form = true;
       } else if (mod_explicit) {
          linear =
             mod_explicit->drmFormatModifier == KK_DRM_FORMAT_MOD_LINEAR &&
@@ -999,7 +1090,7 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
                           "the one modifier is LINEAR, a surface of BGRA8 "
                           "with four bytes a pixel");
       image->vk.drm_format_mod = KK_DRM_FORMAT_MOD_LINEAR;
-      image->scanout = true;
+      image->scanout = !image->dma_buf_plane;
    } else if (surface_form && (image->vk.external_handle_types &
                                KK_SURFACE_HANDLE_TYPES)) {
       image->scanout = true;
@@ -1087,6 +1178,16 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
          (uint64_t)layout->linear_stride_B * image->vk.extent.height;
       layout->size_B = layout->layer_stride_B;
       image->scanout_pitch_B = layout->linear_stride_B;
+   }
+   if (image->dma_buf_plane) {
+      struct kk_image_layout *layout = &image->planes[0].layout;
+      layout->linear = true;
+      layout->linear_stride_B = image->dma_buf_pitch_B;
+      layout->layer_stride_B =
+         (uint64_t)image->dma_buf_pitch_B * image->vk.extent.height;
+      layout->size_B = layout->layer_stride_B;
+      layout->level_offsets_B[0] = 0;
+      layout->level_offsets_B[1] = layout->layer_stride_B;
    }
 #endif
 
@@ -1267,6 +1368,8 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
       }
    }
 
+   size_B += image->dma_buf_offset_B;
+
    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;
    pMemoryRequirements->memoryRequirements.alignment = align_B;
    pMemoryRequirements->memoryRequirements.size = size_B;
@@ -1395,7 +1498,7 @@ kk_get_image_subresource_layout(struct kk_device *dev, struct kk_image *image,
    const uint8_t p = kk_image_memory_aspects_to_plane(image, isr->aspectMask);
    const struct kk_image_plane *plane = &image->planes[p];
 
-   uint64_t offset_B = 0;
+   uint64_t offset_B = image->dma_buf_offset_B;
    if (!image->disjoint) {
       uint32_t align_B = 0;
       for (unsigned i = 0; i < p; i++) {
@@ -1554,7 +1657,12 @@ kk_bind_image_memory(struct kk_device *dev, const VkBindImageMemoryInfo *info)
    }
 #endif
 
-   uint64_t offset_B = info->memoryOffset;
+   uint64_t offset_B = info->memoryOffset + image->dma_buf_offset_B;
+   if (image->dma_buf_plane &&
+       (!mem->bo || offset_B > mem->bo->size_B ||
+        image->planes[0].layout.size_B > mem->bo->size_B - offset_B))
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "a plane that ends past its memory");
    if (image->disjoint) {
       const VkBindImagePlaneMemoryInfo *plane_info =
          vk_find_struct_const(info->pNext, BIND_IMAGE_PLANE_MEMORY_INFO);

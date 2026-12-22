@@ -82,6 +82,10 @@ bool mtl_device_has_pageless_heaps(mtl_device *dev);
  * Only the bridges of the Linux guest: Kosmodrom's when its helper says so,
  * PVG's not. */
 bool mtl_device_surface_takes_rgba8(mtl_device *dev);
+
+/* Whether mtl_new_heap_from_dma_buf_memory is there. Only the bridge of the
+ * Linux guest over Kosmodrom, with a kernel driver that has it. */
+bool mtl_device_takes_dma_buf_memory(mtl_device *dev);
 uint64_t mtl_device_pageless_allocated_size(mtl_device *dev);
 /* The bytes of this process's heaps that have pages (mtl_new_heap,
  * mtl_new_heap_alone). Only Kosmodrom's bridge, where

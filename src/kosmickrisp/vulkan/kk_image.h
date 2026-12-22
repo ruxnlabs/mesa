@@ -69,6 +69,12 @@ struct kk_image {
     * row pitch is set when that memory is made. */
    bool scanout;
    uint32_t scanout_pitch_B;
+   /* A plane of a video frame, at this place in its memory and with these rows
+    * (kk_is_dma_buf_plane_format): a dma-buf that came in, or ordinary memory.
+    * Else 0. */
+   bool dma_buf_plane;
+   uint32_t dma_buf_pitch_B;
+   uint64_t dma_buf_offset_B;
    /* An image of Mesa's window system (wsi_image_create_info): its memory
     * has pages, whatever else it is. */
    bool wsi;

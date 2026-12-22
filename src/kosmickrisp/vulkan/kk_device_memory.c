@@ -66,6 +66,14 @@ const VkExternalMemoryProperties kk_surface_mem_props = {
                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
 };
 
+/* A plane of a video frame: it comes in and does not go out. */
+const VkExternalMemoryProperties kk_dma_buf_plane_mem_props = {
+   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT |
+                             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+   .exportFromImportedHandleTypes = 0,
+   .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+};
+
 const VkExternalMemoryProperties kk_host_mem_props = {
    .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
    .exportFromImportedHandleTypes = 0,
@@ -163,6 +171,27 @@ static VkResult
 kk_import_dma_buf(struct kk_device *dev, int fd, struct kk_image *image,
                   struct kk_bo **bo_out)
 {
+#if KK_REMOTE
+   if (image && image->dma_buf_plane) {
+      mtl_heap *memory = mtl_new_heap_from_dma_buf_memory(dev->mtl_handle, fd);
+      if (memory == NULL)
+         return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "the dma-buf is not one of this device");
+      VkResult result =
+         kk_bo_from_surface_heap(dev, memory, NULL, 0, true, bo_out);
+      if (result != VK_SUCCESS)
+         return result;
+      if (!(*bo_out)->gpu) {
+         kk_destroy_bo(dev, *bo_out);
+         *bo_out = NULL;
+         return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "the host refused the dma-buf's memory");
+      }
+      close(fd);
+      return VK_SUCCESS;
+   }
+#endif
+
    bool surface = false;
    uint32_t width = 0, height = 0;
    mtl_heap *heap =
@@ -343,6 +372,13 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             goto fail_alloc;
          *pMem = kk_device_memory_to_handle(mem);
          return VK_SUCCESS;
+      }
+      /* It would be ordinary memory, which has no dma-buf: said here, not
+       * when the file is asked for (kk_dma_buf_plane_mem_props). */
+      if (image->dma_buf_plane && mem->vk.export_handle_types) {
+         result = vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                            "a plane of a video frame does not go out");
+         goto fail_alloc;
       }
    }
 #endif

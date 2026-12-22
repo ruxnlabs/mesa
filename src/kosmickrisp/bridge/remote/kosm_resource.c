@@ -56,11 +56,11 @@ heap_destroy(struct kosm_object *object)
    }
    /* a surface or a region of its own goes back to the kernel: not before
     * the helper read the records that name it (PROTOCOL.md 3) */
-   if (heap->is_surface || !heap->arena)
+   if (heap->is_surface || heap->is_bo_memory || !heap->arena)
       kosm_ring_read_wait(dev, __atomic_load_n(&heap->named_pos,
                                                __ATOMIC_ACQUIRE));
    pthread_mutex_lock(&dev->mem_lock);
-   if (heap->is_surface) {
+   if (heap->is_surface || heap->is_bo_memory) {
       util_dynarray_delete_unordered(&dev->surface_heaps, struct kosm_heap *,
                                      heap);
       /* Keep mem_lock across GEM handle close so a concurrent PRIME import
@@ -245,7 +245,8 @@ mtl_new_heap_pageless(mtl_device *device, uint64_t size)
 }
 
 /* A surface (swapchain image) or an imported surface: a region of kind
- * SURFACE that kosm_wsi.c makes. */
+ * SURFACE that kosm_wsi.c makes, or one of kind GUEST over an imported
+ * buffer's pages. */
 static struct kosm_heap *
 surface_heap_locked(struct kosm_device *dev,
                     const struct kosm_wsi_surface *surface)
@@ -253,7 +254,8 @@ surface_heap_locked(struct kosm_device *dev,
    struct kosm_heap *heap = heap_new(dev, surface->size);
    if (!heap)
       return NULL;
-   heap->is_surface = true;
+   heap->is_surface = !surface->memory;
+   heap->is_bo_memory = surface->memory;
    heap->surface = *surface;
    heap->surface_region = (struct kosm_region){
       .id = surface->region,
@@ -310,19 +312,10 @@ mtl_new_heap_surface(mtl_device *device, uint32_t width, uint32_t height,
    return heap;
 }
 
-mtl_heap *
-mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
-                          uint32_t *width, uint32_t *height)
+#ifndef _WIN32
+static struct kosm_heap *
+heap_from_dma_buf(struct kosm_device *dev, int fd, bool memory)
 {
-   struct kosm_device *dev = device;
-   *surface = false;
-#ifdef _WIN32
-   (void)dev;
-   (void)fd;
-   (void)width;
-   (void)height;
-   return NULL;
-#else
    if (dev->k.fd < 0) {
       kosm_unsupported("dma-buf import without the DRM node (loopback)");
       return NULL;
@@ -360,16 +353,19 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
          continue;
       }
       if (own) {
-         *surface = true;
-         *width = own->surface.width;
-         *height = own->surface.height;
          pthread_mutex_unlock(&dev->mem_lock);
+         if (own->is_bo_memory != memory) {
+            kosm_unsupported("a dma-buf as a surface and as memory at once");
+            mtl_release(own);
+            return NULL;
+         }
          return own;
       }
       struct kosm_wsi_surface s;
       bool is_surface = false;
-      int ret = kosm_wsi_surface_import_handle(&dev->k, prime.handle, &s,
-                                               &is_surface);
+      int ret = memory ? kosm_wsi_memory_import_handle(&dev->k, prime.handle, &s)
+                       : kosm_wsi_surface_import_handle(&dev->k, prime.handle,
+                                                        &s, &is_surface);
       if (ret) {
          pthread_mutex_unlock(&dev->mem_lock);
          if (ret == -ENOTSUP)
@@ -383,11 +379,42 @@ mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
          return NULL;
       }
       pthread_mutex_unlock(&dev->mem_lock);
-      *surface = true;
-      *width = s.width;
-      *height = s.height;
       return heap;
    }
+}
+#endif
+
+mtl_heap *
+mtl_new_heap_from_dma_buf(mtl_device *device, int fd, bool *surface,
+                          uint32_t *width, uint32_t *height)
+{
+   *surface = false;
+#ifdef _WIN32
+   (void)device;
+   (void)fd;
+   (void)width;
+   (void)height;
+   return NULL;
+#else
+   struct kosm_heap *heap = heap_from_dma_buf(device, fd, false);
+   if (heap) {
+      *surface = true;
+      *width = heap->surface.width;
+      *height = heap->surface.height;
+   }
+   return heap;
+#endif
+}
+
+mtl_heap *
+mtl_new_heap_from_dma_buf_memory(mtl_device *device, int fd)
+{
+#ifdef _WIN32
+   (void)device;
+   (void)fd;
+   return NULL;
+#else
+   return heap_from_dma_buf(device, fd, true);
 #endif
 }
 
@@ -427,7 +454,7 @@ int
 mtl_heap_export_dma_buf(mtl_heap *heap_handle)
 {
    struct kosm_heap *heap = heap_handle;
-   if (heap->is_surface) {
+   if (heap->is_surface || heap->is_bo_memory) {
       int fd = kosm_wsi_surface_export(&heap->dev->k, &heap->surface);
       return fd < 0 ? -1 : fd;
    }
@@ -847,7 +874,7 @@ mtl_get_contents(mtl_buffer *buffer)
    if (!heap->region)
       return NULL;
    uint8_t *cpu = LOAD_ACQ(&heap->region->cpu);
-   if (!cpu && heap->is_surface) {
+   if (!cpu && (heap->is_surface || heap->is_bo_memory)) {
       struct kosm_device *dev = heap->dev;
       pthread_mutex_lock(&dev->mem_lock);
       if (!heap->surface.cpu) {

@@ -26,6 +26,7 @@ struct kosm_wsi_surface {
    uint64_t map_offset; /* mmap offset on k->fd, for lazy CPU map */
    void *cpu;           /* the BO mapped, read-write, or NULL */
    bool imported;       /* from a dma-buf: the handle may be shared */
+   bool memory;         /* its region is the pages, not the picture */
 };
 
 /* mtl_new_heap_surface: a new surface of width x height, BGRA8. 0 or a
@@ -39,6 +40,12 @@ int kosm_wsi_surface_new(struct kosm_kernel *k, uint32_t width, uint32_t height,
 int kosm_wsi_surface_import_handle(struct kosm_kernel *k, uint32_t handle,
                                   struct kosm_wsi_surface *out,
                                   bool *is_surface);
+
+/* The same for the buffer's pages as plain memory: a region of kind GUEST
+ * (PVG_FEATURE_BO_MEMORY, which kosm_wsi_takes_memory asks for). */
+int kosm_wsi_memory_import_handle(struct kosm_kernel *k, uint32_t handle,
+                                 struct kosm_wsi_surface *out);
+bool kosm_wsi_takes_memory(struct kosm_kernel *k);
 
 /* mtl_new_heap_from_dma_buf for a dma-buf of this device: 0 and a surface
  * region, -ENOTSUP for a dma-buf that is no surface (*is_surface false),

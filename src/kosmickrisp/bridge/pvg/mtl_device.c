@@ -496,6 +496,12 @@ mtl_device_surface_takes_rgba8(mtl_device *device)
 }
 
 bool
+mtl_device_takes_dma_buf_memory(mtl_device *device)
+{
+   return false;
+}
+
+bool
 mtl_device_has_private_buffers(mtl_device *device)
 {
    return false;
