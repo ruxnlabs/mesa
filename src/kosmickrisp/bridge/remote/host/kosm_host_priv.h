@@ -809,6 +809,26 @@ bool kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch);
 /* Waits for the submitted parts of the commit being encoded; false when the
  * context was refused meanwhile. */
 bool kh_parts_wait(struct kh_queue *q);
+
+/* Formats Metal makes views of each other between: one value for each class.
+ * Metal asserts, and so ends the helper, on a view of another class. Read off
+ * Metal for every pair of the formats the helper takes ("view-formats" of the
+ * fuzz harness does it again); the same with and without
+ * MTLTextureUsagePixelFormatView. */
+static inline uint32_t
+kh_view_class(const struct kh_format *f)
+{
+   const uint32_t mtl = f->mtl;
+   if (f->cls == KH_FMT_DEPTH || f->cls == KH_FMT_STENCIL || f->cls == KH_FMT_DS)
+      return 0x1000u | (mtl == 261u ? 260u : mtl); /* X32_Stencil8 of Depth32Float_Stencil8 */
+   if (f->bytes)
+      return f->bytes;                /* as many bytes a pixel */
+   if (mtl >= 186u)                   /* ASTC: sRGB, LDR and HDR of a block size */
+      return 0x2000u | (mtl - 186u) % 18u;
+   if (mtl >= 170u && mtl <= 177u)    /* EAC R11, RG11: unorm and snorm, two apart */
+      return 0x3000u | ((mtl - 170u) & ~3u);
+   return 0x4000u | (mtl & ~1u);      /* BC, ETC2: a format and its other one */
+}
 uint32_t kh_x_snapshot_instances(struct kh_queue *q, struct kh_batch *batch, void *source,
                                  uint64_t offset, uint32_t *count, void *staging,
                                  struct kh_as_children *children, void **snapshot);

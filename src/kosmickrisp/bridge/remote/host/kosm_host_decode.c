@@ -1279,6 +1279,12 @@ view_check(struct kh_ctx *c, const struct kh_obj *p, const struct kosm_create_vi
    CHECK(v->swizzle[0] > 5 || v->swizzle[1] > 5 || v->swizzle[2] > 5 ||
          v->swizzle[3] > 5, KOSM_ERR_RANGE);
    CHECK(!p->mtl, KOSM_ERR_RANGE);
+   const struct kh_format *pf = kh_format(p->format);
+   if (pf && kh_view_class(kh_format(v->pixel_format)) != kh_view_class(pf)) {
+      kh_why(c, "Metal makes no view of format %u of a texture of format %u",
+             v->pixel_format, p->format);
+      return KOSM_ERR_RANGE;
+   }
    const uint32_t vt = view_mtl_type(v->view_type, v->samples);
    uint32_t slices;
    if (p->type == MTL_TEXTURE_TYPE_3D &&

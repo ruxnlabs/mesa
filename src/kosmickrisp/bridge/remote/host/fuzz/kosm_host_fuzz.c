@@ -14,6 +14,7 @@
  *                              multi|multi-late|multi-long|late-metal]
  *                                                     long commits submitted in parts (all but
  *                                                     the last without an argument)
+ *        kosm_host_fuzz view-formats                  the view check against Metal, every pair of formats
  *        kosm_host_fuzz quit SEED SECONDS             contexts closed while long commits are encoded
  *        kosm_host_fuzz cost [ENCODERS]               the encode thread's CPU a commit, allocator memory
  *        kosm_host_fuzz imp-cache                     cached ObjC IMP dispatch, proxy guard, toggle
@@ -84,6 +85,7 @@
 #include <unistd.h>
 
 #include "mtl_bridge.h"
+#include "kk_image_layout.h"
 
 #define RAM_SIZE      (5ull << 30)
 #define RAM_INPUTS    (4ull << 30)       /* inputs' guest memory; above it the sentinel */
@@ -3324,6 +3326,88 @@ test_imp_cache(void)
 }
 
 #include "kosm_host_format_tests.h"
+/* kh_view_class against Metal: a view of every format of a texture of every
+ * format, where Metal's assertion (a SIGABRT) is its no. Of a 2D, a 2D array
+ * and a 3D texture. */
+static sigjmp_buf view_no;
+
+static void
+view_abort(int sig)
+{
+   (void)sig;
+   siglongjmp(view_no, 1);
+}
+
+static int
+test_view_formats(void)
+{
+   id (*send)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+   void (*set)(id, SEL, uint64_t) = (void (*)(id, SEL, uint64_t))objc_msgSend;
+   id (*make)(id, SEL, id) = (id (*)(id, SEL, id))objc_msgSend;
+   static const uint32_t types[][2] = {{MTL_TEXTURE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D},
+                                       {MTL_TEXTURE_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_ARRAY},
+                                       {MTL_TEXTURE_TYPE_3D, VK_IMAGE_VIEW_TYPE_3D}};
+   void *pool = kh_x_pool_push();
+   id dev = (id)mtl_device_create();
+   if (!dev)
+      fail("view-formats: no device");
+   void (*was)(int) = signal(SIGABRT, view_abort);
+   const int err = dup(2), null = open("/dev/null", O_WRONLY);
+   dup2(null, 2); /* a line of Metal's for each no */
+   volatile uint32_t yes = 0, no = 0, wrong = 0;
+   for (volatile uint32_t t = 0; t < 3; t++)
+      for (volatile uint32_t i = 0; i < KOSM_PIXEL_FORMATS; i++) {
+         const struct kh_format *f = kh_format(i);
+         if (!f)
+            continue;
+         id d = send(send((id)objc_getClass("MTLTextureDescriptor"), sel_registerName("new")),
+                     sel_registerName("autorelease"));
+         set(d, sel_registerName("setTextureType:"), types[t][0]);
+         set(d, sel_registerName("setPixelFormat:"), i);
+         set(d, sel_registerName("setWidth:"), 64);
+         set(d, sel_registerName("setHeight:"), 64);
+         set(d, sel_registerName("setStorageMode:"), 2 /* private */);
+         set(d, sel_registerName("setUsage:"), 0x11 /* read, format view */);
+         void *volatile parent = NULL;
+         if (!sigsetjmp(view_no, 1))
+            parent = (void *)make(dev, sel_registerName("newTextureWithDescriptor:"), d);
+         if (!parent)
+            continue; /* no such texture (a 3D depth texture) */
+         for (volatile uint32_t j = 0; j < KOSM_PIXEL_FORMATS; j++) {
+            const struct kh_format *g = kh_format(j);
+            if (!g)
+               continue;
+            struct kk_view_layout l = {.view_type = (VkImageViewType)types[t][1],
+                                       .sample_count_sa = 1, .num_levels = 1, .array_len = 1};
+            l.format.mtl = j;
+            volatile bool takes = false;
+            if (!sigsetjmp(view_no, 1)) {
+               void *v = mtl_new_texture_view_with(parent, &l, false);
+               takes = v != NULL;
+               if (v)
+                  mtl_release(v);
+            }
+            takes ? yes++ : no++;
+            if (takes != (kh_view_class(f) == kh_view_class(g))) {
+               wrong++;
+               printf("view-formats: type %u, format %u as %u: Metal %s\n", types[t][0], i, j,
+                      takes ? "makes it" : "does not");
+            }
+         }
+         mtl_release(parent);
+      }
+   dup2(err, 2);
+   close(err);
+   close(null);
+   signal(SIGABRT, was);
+   kh_x_pool_drain(&pool);
+   printf("view-formats: %u views Metal makes, %u it does not, %u where the check differs\n",
+          yes, no, wrong);
+   if (wrong || !yes || !no)
+      fail("view-formats");
+   puts("PASS view-formats");
+   return 0;
+}
 
 int
 main(int argc, char **argv)
@@ -3352,6 +3436,8 @@ main(int argc, char **argv)
       return test_multi(argc - 2, argv + 2);
    if (!strcmp(argv[1], "parts"))
       return test_parts(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "view-formats"))
+      return test_view_formats();
    if (!strcmp(argv[1], "quit") && argc == 4) {
       start_helper(true);
       return alloc_quit((uint32_t)atoi(argv[2]), atof(argv[3]));
