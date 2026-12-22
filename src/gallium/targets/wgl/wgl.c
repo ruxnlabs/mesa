@@ -315,6 +315,9 @@ DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
          // if Microsoft OPENGL32.DLL's DllMain is called after us, it will
          // still try to invoke DrvDeleteContext to destroys all outstanding,
          // so set stw_dev to NULL to return immediately if that happens.
+         //
+         // If its DllMain is called before us instead, stw_process_exiting()
+         // makes DrvDeleteContext return immediately.
          stw_dev = NULL;
       }
       break;
