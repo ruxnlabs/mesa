@@ -626,6 +626,21 @@ struct kh_format {
 #define KH_FMT_STENCIL 4u
 #define KH_FMT_DS      5u
 const struct kh_format *kh_format(uint32_t mtl_format);
+/* What Metal does with a format in a colour attachment. The same on every GPU
+ * with Metal 4 (family Apple7 on): Apple's Metal feature set tables give each
+ * uncompressed colour format as a target, multisampled too, and each that is
+ * not of integers blending. "pipeline-formats" of the fuzz harness asks the
+ * Mac's Metal. */
+static inline bool
+kh_format_renderable(const struct kh_format *f)
+{
+   return f && f->bytes && f->cls <= KH_FMT_SINT;
+}
+static inline bool
+kh_format_blendable(const struct kh_format *f)
+{
+   return kh_format_renderable(f) && f->cls == KH_FMT_FLOAT;
+}
 void kh_x_fill_caps(void *device, struct kosm_caps *caps);
 uint32_t kh_x_owned_align(void *device, uint32_t format, uint8_t align_log2);
 void kh_x_clock(void *device, struct kosm_device_page *dp, int64_t counter_offset);

@@ -1741,8 +1741,13 @@ logic_attachments_ok(uint16_t depth, uint16_t stencil)
           (!stencil || (s && s->cls == KH_FMT_STENCIL && s->bytes));
 }
 
+/* Metal asserts on a pipeline with a colour format it cannot render to (block
+ * compressed, depth, stencil), with blending of integers, and with alpha to
+ * coverage from an integer attachment 0, and so ends the helper. A fragment
+ * function of another type than its attachment and a sample count the GPU does
+ * not have are an error of Metal's, the pipeline's alone. */
 static uint32_t
-pipeline_color_check(const uint16_t color_format[KOSM_MAX_COLOR],
+pipeline_color_check(struct kh_ctx *c, const uint16_t color_format[KOSM_MAX_COLOR],
                      const struct kosm_blend blend[KOSM_MAX_COLOR],
                      uint32_t arg)
 {
@@ -1751,14 +1756,27 @@ pipeline_color_check(const uint16_t color_format[KOSM_MAX_COLOR],
       return KOSM_ERR_OP;
    for (uint32_t i = 0; i < KOSM_MAX_COLOR; i++) {
       const struct kosm_blend *b = &blend[i];
-      if (color_format[i] && !kh_format(color_format[i]))
+      const struct kh_format *f = kh_format(color_format[i]);
+      if (color_format[i] && !kh_format_renderable(f)) {
+         kh_why(c, "colour %u: pixel format %u is no render target", i, color_format[i]);
          return KOSM_ERR_RANGE;
+      }
       if ((!write_mask_allowed && b->pad) || (write_mask_allowed && b->pad > 0xf) ||
           (b->enabled && (arg & KOSM_PL_LOGIC_ENABLE)) ||
           b->enabled > 1 || b->src_rgb > 18 || b->dst_rgb > 18 ||
           b->src_alpha > 18 || b->dst_alpha > 18 || b->op_rgb > 4 ||
           b->op_alpha > 4)
          return (!write_mask_allowed && b->pad) ? KOSM_ERR_OP : KOSM_ERR_RANGE;
+      if (f && b->enabled && !kh_format_blendable(f)) {
+         kh_why(c, "colour %u: pixel format %u does not blend", i, color_format[i]);
+         return KOSM_ERR_RANGE;
+      }
+   }
+   if ((arg & KOSM_PL_ALPHA_TO_COVERAGE) && color_format[0] &&
+       !kh_format_blendable(kh_format(color_format[0]))) {
+      kh_why(c, "alpha to coverage: pixel format %u of colour 0 has no alpha for it",
+             color_format[0]);
+      return KOSM_ERR_RANGE;
    }
    return KOSM_ERR_NONE;
 }
@@ -1803,7 +1821,7 @@ create_render_pipeline(struct kh_ctx *c,
        (p->depth_format && !kh_format(p->depth_format)) ||
        (p->stencil_format && !kh_format(p->stencil_format)))
       return KOSM_ERR_RANGE;
-   uint32_t err = pipeline_color_check(p->color_format, p->blend, arg);
+   uint32_t err = pipeline_color_check(c, p->color_format, p->blend, arg);
    if (err)
       return err;
    struct kh_obj *o;
@@ -1881,7 +1899,7 @@ create_mesh_pipeline(struct kh_ctx *c,
        p->rasterization > 1 || p->max_amplification > 8 ||
        p->payload_bytes > 16384u)
       return KOSM_ERR_RANGE;
-   uint32_t err = pipeline_color_check(p->color_format, p->blend, arg);
+   uint32_t err = pipeline_color_check(c, p->color_format, p->blend, arg);
    if (err)
       return err;
    struct kh_obj *o;

@@ -24,7 +24,7 @@ cc() { # SRC [extra flags]: an object when its source is newer
 	xcrun clang $FLAGS "$@" -c "$src" -o "$o" &
 }
 for f in kosm_host_decode.c kosm_host_extra.m kosm_host_own.c kosm_host_pieces.c kosm_host_ring.c \
-	kosm_host_surface.m; do cc "$HO/$f"; done
+	kosm_host_surface.m kosm_host_vdec.m; do cc "$HO/$f"; done
 cc "$HO/kosm_host_pipeline.m" -fobjc-arc
 for f in mtl_argument_table.m mtl_bridge.m mtl_buffer.m mtl_command_buffer.m mtl_command_queue.m \
 	mtl_compiler.m mtl_device.m mtl_encoder.m mtl_heap.m mtl_render_state.m mtl_residency_set.m \
