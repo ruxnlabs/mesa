@@ -257,6 +257,18 @@ struct kh_coalesce {
    uint64_t stream_records;
 };
 
+/* Splits a pending barrier at an encoder that has the stages mine, of all the
+ * stages any encoder has. *before keeps those that wait here, *later gets
+ * those only a later encoder has, which must still wait for *after. */
+static inline void
+kh_barrier_split(uint32_t *after, uint32_t *before, uint32_t *later,
+                 uint32_t all, uint32_t mine)
+{
+   *after &= all;
+   *later = *after ? *before & all & ~mine : 0;
+   *before &= mine;
+}
+
 struct kh_queue {
    struct kh_ctx *ctx;
    uint32_t index;
@@ -289,8 +301,8 @@ struct kh_queue {
    uint32_t buf_hit_next;
    struct kh_multi *multi;            /* from the first S_MULTI_PREPARE on */
    bool pending_event_wait;           /* queue wait preceding a synchronous AS build */
-   /* late barriers: an encoder's last barrierAfterStages, moved to the
-    * next encoder of this queue as barrierAfterQueueStages */
+   /* late barriers: an encoder's last barrierAfterStages, moved to the next
+    * encoders of this queue that have its stages as barrierAfterQueueStages */
    uint32_t pend_after, pend_before;
    /* completion (Metal's feedback thread, under ctx->compl_lock) */
    pthread_cond_t done_cond;          /* signaled under ctx->compl_lock when done_upto moves or refused */

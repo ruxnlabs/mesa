@@ -3242,6 +3242,10 @@ held_flush(struct kh_stream *s)
  * stages of the encoders before it and holds back the stages its own
  * encoder has: the same order between all work there is, said with fewer
  * stages. Metal's cost for the barrier follows the stages named.
+ * A stage the encoder has not stays pending for the first later encoder that
+ * has it: kk names the application's own stages, and a dispatch the
+ * fragment stage waits for may be followed by another compute encoder
+ * before the render pass that reads its result.
  *
  * Measured 2026-12-06 in Counter-Strike 2 (one match, the camera fixed,
  * three windows of each in turn): the helper's CPU an image 5.73 -> 4.97 ms
@@ -3289,18 +3293,19 @@ pend_take(struct kh_stream *s, uint32_t kind)
 {
    if (s->q && s->q->pend_after && s->enc) {
       uint32_t after = s->q->pend_after, before = s->q->pend_before;
-      const bool few = barrier_stages();
-      if (few) {
+      uint32_t later = 0;
+      if (barrier_stages()) {
          uint32_t compute = KH_STAGES_COMPUTE;
          if (s->c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY)
             compute |= MTL_STAGE_ACCELERATION_STRUCTURE;
-         after &= KH_STAGES_RENDER | compute;
-         before &= kind == 1 ? KH_STAGES_RENDER : compute;
+         kh_barrier_split(&after, &before, &later, KH_STAGES_RENDER | compute,
+                          kind == 1 ? KH_STAGES_RENDER : compute);
       }
-      /* with none of its stages left there is nothing to order */
-      if (!few || (after && before))
+      /* with none of its stages left there is nothing to order here */
+      if (after && before)
          imp_barrier_after_queue_stages(s, after, before);
-      s->q->pend_after = s->q->pend_before = 0;
+      s->q->pend_after = later ? after : 0;
+      s->q->pend_before = later;
    }
 }
 
