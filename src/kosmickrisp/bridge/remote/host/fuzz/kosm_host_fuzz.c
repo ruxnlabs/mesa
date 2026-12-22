@@ -14,6 +14,8 @@
  *                              multi|late-metal]
  *                                                     long commits submitted in parts (all but
  *                                                     the last without an argument)
+ *        kosm_host_fuzz quit SEED SECONDS             contexts closed while long commits are encoded
+ *        kosm_host_fuzz cost [ENCODERS]               the encode thread's CPU a commit, allocator memory
  *        kosm_host_fuzz imp-cache                     cached ObjC IMP dispatch, proxy guard, toggle
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz pipeline-formats              colour formats of pipelines against Metal's word
@@ -2433,6 +2435,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 
 #include "kosm_host_multi_tests.h"
 #include "kosm_host_parts_tests.h"
+#include "kosm_host_alloc_tests.h"
 
 /* How many commits go in one submit follows the commits in flight
  * (kh_adaptive_coalesce_target): on an idle queue the first goes alone, and
@@ -3349,6 +3352,14 @@ main(int argc, char **argv)
       return test_multi(argc - 2, argv + 2);
    if (!strcmp(argv[1], "parts"))
       return test_parts(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "quit") && argc == 4) {
+      start_helper(true);
+      return alloc_quit((uint32_t)atoi(argv[2]), atof(argv[3]));
+   }
+   if (!strcmp(argv[1], "cost")) {
+      start_helper(true);
+      return alloc_cost(argc > 2 ? (uint32_t)atoi(argv[2]) : 120);
+   }
    if (!strcmp(argv[1], "imp-cache"))
       return test_imp_cache();
    if (!strcmp(argv[1], "queue-wait-ctx"))

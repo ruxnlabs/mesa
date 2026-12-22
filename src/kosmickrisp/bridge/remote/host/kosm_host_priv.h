@@ -77,7 +77,8 @@ struct kh_as {
 };
 
 /* Metal buffers pending in one KOSM commit. An AS build can submit a
- * prefix and restart the last buffer with the same allocator. */
+ * prefix and restart the last buffer with the same allocator, since it waits
+ * for the prefix first. */
 struct kh_batch {
    void *cmds[16];
    uint32_t count;
@@ -186,13 +187,6 @@ struct kh_work {
    };
 };
 
-/* Command allocators, a queue. An allocator is reset only when every commit
- * encoded with it has completed. The encode thread does not wait for that:
- * it goes on with the allocator in use for up to KH_ALLOCATOR_COMMITS
- * commits, then takes another that is free, or makes one (kh_encode_commit).
- * It waits only when KH_AHEAD commits are in flight (kh_ahead()). */
-#define KH_ALLOCATORS 16u
-#define KH_ALLOCATOR_COMMITS 8u
 #define KH_SHOW_BGRA8 80u             /* MTLPixelFormatBGRA8Unorm */
 #define KH_SHOW_RGB10 90u
 #define KH_SHOW_BGR10 94u
@@ -200,6 +194,9 @@ struct kh_work {
 #define KH_SPLIT_ENCODERS 32           /* encoders to a part of a commit (split_encoders()) */
 #define KH_AHEAD 128u                 /* commits in flight a queue, at most */
 #define KH_WINDOW 256u                /* completions held out of order, > AHEAD */
+#define KH_PART_ALLOCATORS 32u        /* early parts in flight a queue, at most */
+#define KH_ALLOCATORS (KH_AHEAD + KH_PART_ALLOCATORS)
+#define KH_ALLOCATOR_IDLE 4096u       /* takes after which an unused one goes */
 #define KH_BUF_CACHE 4u               /* encode-thread KH_BUFFER address cache */
 #define KH_COALESCE_DEFAULT_COMMITS 4u
 #define KH_COALESCE_MAX_COMMITS 16u
@@ -235,8 +232,22 @@ struct kh_ctx;
 struct kh_multi;                      /* kosm_host_multi.h */
 struct kh_parts;
 
+/* A command allocator, for one commit or one early part of one at a time:
+ * nothing is encoded with it while the GPU still has something from it.
+ * Metal allows that, but with an allocator encoded with while an earlier
+ * submission from it completes, the process at times ended on an assertion of
+ * Metal's when the allocator was released. */
+struct kh_allocator {
+   void *mtl;
+   struct kh_parts *parts;            /* of the early part encoded with it */
+   _Atomic bool taken;                /* by the encode thread, until Metal's feedback */
+   bool used;                         /* encoded with since its reset */
+   uint64_t last;                     /* q->allocator_takes when last taken */
+};
+
 struct kh_feedback {
    struct kh_ctx *ctx;
+   struct kh_allocator *allocator;
    struct kh_parts *parts;            /* of the batch's first commit, or NULL */
    uint32_t queue;
    uint32_t flags;
@@ -246,6 +257,7 @@ struct kh_feedback {
 };
 
 struct kh_coalesce_entry {
+   struct kh_allocator *allocator;
    struct kh_parts *parts;            /* the batch's first commit's only, or NULL */
    uint64_t commit_no;
    uint64_t ring_end;
@@ -313,10 +325,11 @@ struct kh_queue {
    /* encode thread -> ring thread adaptive coalescing visibility */
    _Atomic uint64_t submitted_seq;    /* highest commit_no submitted to Metal */
    /* encode thread only */
-   void *allocator[KH_ALLOCATORS];
-   uint64_t allocator_commit[KH_ALLOCATORS]; /* the last commit encoded with it */
-   uint32_t allocator_used[KH_ALLOCATORS];   /* commits since its reset */
-   uint32_t cur_allocator;
+   struct kh_allocator alloc[KH_ALLOCATORS]; /* the first alloc_count are there */
+   uint32_t alloc_count;
+   uint64_t allocator_takes;
+   struct kh_allocator *cur_alloc;    /* the one being encoded with */
+   _Atomic uint32_t parts_out;        /* early parts in flight */
    void *cmdbuf[KH_COALESCE_MAX_CMDS];
    const struct kh_cmdbuf_imps *cmdbuf_imps[KH_COALESCE_MAX_CMDS];
    struct kh_coalesce coalesce;
