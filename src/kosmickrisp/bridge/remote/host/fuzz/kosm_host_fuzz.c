@@ -9,6 +9,7 @@
  *        kosm_host_fuzz coalesce                      multi-commit coalescing and flush boundaries
  *        kosm_host_fuzz imp-cache                     cached ObjC IMP dispatch, proxy guard, toggle
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
+ *        kosm_host_fuzz pipeline-formats              colour formats of pipelines against Metal's word
  *        kosm_host_fuzz pipe-async                    async library/function/pipeline pool stress
  *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice|overlap|callbacks]
  *        kosm_host_fuzz close [nested|reopen|busy|lives|switches]  closes in a nested drain, a reopen,
@@ -61,6 +62,7 @@
 #include <objc/runtime.h>
 #include <poll.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3206,6 +3208,8 @@ test_imp_cache(void)
    return 0;
 }
 
+#include "kosm_host_format_tests.h"
+
 int
 main(int argc, char **argv)
 {
@@ -3235,6 +3239,8 @@ main(int argc, char **argv)
       return test_queue_wait_ctx();
    if (!strcmp(argv[1], "pipeline-quit"))
       return test_pipeline_quit();
+   if (!strcmp(argv[1], "pipeline-formats"))
+      return test_pipeline_formats();
    if (!strcmp(argv[1], "pipe-async"))
       return test_pipe_async();
    if (!strcmp(argv[1], "closex"))
