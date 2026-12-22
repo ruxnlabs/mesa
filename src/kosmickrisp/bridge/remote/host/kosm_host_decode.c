@@ -5644,11 +5644,14 @@ parts_free(struct kh_parts *p)
    free(p);
 }
 
-void
+bool
 kh_parts_wait(struct kh_queue *q)
 {
-   if (q->parts)
-      dispatch_group_wait(q->parts->early, DISPATCH_TIME_FOREVER);
+   while (q->parts &&
+          dispatch_group_wait(q->parts->early, dispatch_time(DISPATCH_TIME_NOW, 20000000)))
+      if (atomic_load(&q->ctx->refused))
+         return false;
+   return true;
 }
 
 /* One part is done. The one that ends last completes the batch. */
@@ -5716,8 +5719,9 @@ part_feedback(struct mtl_feedback_data *d)
    /* the host may have gone while this part waited */
    kh_commit_gpu_time(p->ctx, d->gpu_start, d->gpu_end);
    atomic_fetch_add_explicit(&p->ctx->parts_done, 1, memory_order_relaxed);
-   atomic_fetch_sub_explicit(&p->ctx->q[p->queue].parts_out, 1, memory_order_relaxed);
+   /* given back before it counts as back: commit_part relies on one being free */
    allocator_give(a);
+   atomic_fetch_sub_explicit(&p->ctx->q[p->queue].parts_out, 1, memory_order_release);
    parts_done(p, d->error, d->gpu_start, d->gpu_end);
    dispatch_group_leave(early);
    dispatch_release(early);
@@ -5736,7 +5740,7 @@ commit_part(struct kh_stream *s)
    const uint32_t most = split_encoders();
    if (!most || b->encoders < most ||
        atomic_load_explicit(&s->c->refused, memory_order_acquire) ||
-       atomic_load_explicit(&q->parts_out, memory_order_relaxed) >= KH_PART_ALLOCATORS)
+       atomic_load_explicit(&q->parts_out, memory_order_acquire) >= KH_PART_ALLOCATORS)
       return;
    struct kh_allocator *next = allocator_take(q);
    if (!next)

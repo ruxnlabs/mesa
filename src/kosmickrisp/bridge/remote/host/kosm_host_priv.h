@@ -338,6 +338,7 @@ struct kh_queue {
    struct kh_buf_hit buf_hit[KH_BUF_CACHE];
    uint32_t buf_hit_next;
    struct kh_multi *multi;            /* from the first S_MULTI_PREPARE on */
+   bool multi_late;                   /* the last completion frees it (under ctx->compl_lock) */
    bool pending_event_wait;           /* queue wait preceding a synchronous AS build */
    /* late barriers: an encoder's last barrierAfterStages, moved to the next
     * encoders of this queue that have its stages as barrierAfterQueueStages */
@@ -438,6 +439,7 @@ struct kh_ctx {
    uint64_t close_deadline;           /* the wait for its commits ends here */
    uint64_t close_left;               /* commits outstanding at the last look */
    uint64_t close_parts;              /* and parts_done */
+   bool close_keep;                   /* the host stops while its commits run */
    _Atomic uint64_t parts_done;       /* early parts of commits that ended */
    struct kh_ctx *close_next;         /* the closer's list, or the ring thread's deferred one */
    void *residency;
@@ -804,8 +806,9 @@ void kh_x_fill_mode(void *encoder, uint32_t mode);
 uint64_t kh_x_geometry_sizes(void *device, uint32_t shape, uint32_t count);
 uint64_t kh_x_as_id(void *as);
 bool kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch);
-/* Waits for the submitted parts of the commit being encoded. */
-void kh_parts_wait(struct kh_queue *q);
+/* Waits for the submitted parts of the commit being encoded; false when the
+ * context was refused meanwhile. */
+bool kh_parts_wait(struct kh_queue *q);
 uint32_t kh_x_snapshot_instances(struct kh_queue *q, struct kh_batch *batch, void *source,
                                  uint64_t offset, uint32_t *count, void *staging,
                                  struct kh_as_children *children, void **snapshot);
@@ -840,7 +843,8 @@ uint32_t kh_multi_prepare(struct kh_queue *q, uint64_t commit_no, void *encoder,
 uint32_t kh_multi_draw(struct kh_queue *q, uint64_t commit_no, void *encoder, uint32_t slot,
                        bool draw, bool whole, bool *drawn);
 void kh_multi_idle(struct kh_queue *q, uint64_t commit_no);
-void kh_multi_release(struct kh_queue *q);
+/* mtl_queue: NULL when the close let go of the queue before */
+void kh_multi_release(struct kh_queue *q, void *mtl_queue);
 /* room in the queue's indirect command buffers (tests) */
 uint64_t kh_multi_commands(const struct kh_multi *m);
 

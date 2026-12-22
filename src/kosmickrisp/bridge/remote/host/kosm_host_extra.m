@@ -961,7 +961,8 @@ kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch)
    /* its own wait below then waits for this prefix's GPU work alone */
    if (drain_guest_waits(q))
       return false;
-   kh_parts_wait(q);
+   if (!kh_parts_wait(q))
+      return false;
    id<MTL4CommandQueue> queue = q->mtl_queue;
    MTL4CommitOptions *opts = [[MTL4CommitOptions new] autorelease];
    dispatch_semaphore_t done = dispatch_semaphore_create(0);

@@ -355,6 +355,79 @@ parts_slow(void)
    puts("PASS parts slow: a close waits for a refused commit's parts that run");
 }
 
+/* A host that stops while a long commit runs for longer than a stop may take:
+ * it does not wait for all of it, and what the GPU still writes to stays. The
+ * last encoder's value arrives in the guest's memory after the host is gone.
+ * Two contexts do so: the limit is one for both, not one after the other. */
+static void
+parts_long(void)
+{
+   enum { ENCODERS = 900, FILLS = 16 };
+   const uint32_t A = 61, bytes = 64u << 20, dst = 1u << 20;
+   struct kh_ctx *a[2] = {ctx_open_at(A, 1ull << 30, 702, bytes),
+                          ctx_open_at(A + 1, (1ull << 30) + (256ull << 20), 703, bytes)};
+   volatile uint8_t *data[2] = {kh_region_get(a[0], 1)->ptr, kh_region_get(a[1], 1)->ptr};
+   struct {
+      uint32_t compute;
+      struct kosm_s_fill_buffer fill[FILLS];
+      struct kosm_s_barrier barrier;
+      uint32_t end_encoder;
+   } enc = {
+      .compute = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0),
+      .barrier = {.hdr = KOSM_HDR(KOSM_OP_S_BARRIER, KOSM_WORDS(struct kosm_s_barrier),
+                                  KOSM_BARRIER_STAGES),
+                  .after = MTL_STAGE_BLIT, .before = MTL_STAGE_BLIT},
+      .end_encoder = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+   };
+   const uint32_t begin[2] = {KOSM_HDR(KOSM_OP_S_BEGIN, 2, 0), 0};
+   const uint32_t end = KOSM_HDR(KOSM_OP_S_END, 1, 0);
+   for (uint32_t k = 0; k < 2; k++) {
+      uint32_t off = 0;
+      region_write(A + k, 1, off, begin, sizeof(begin));
+      off += sizeof(begin);
+      for (uint32_t i = 0; i < ENCODERS; i++, off += sizeof(enc)) {
+         for (uint32_t f = 0; f < FILLS; f++)
+            enc.fill[f] = (struct kosm_s_fill_buffer){
+               .hdr = KOSM_HDR(KOSM_OP_S_FILL_BUFFER, KOSM_WORDS(struct kosm_s_fill_buffer),
+                               i + 1 < ENCODERS ? 1 : 0xa5),
+               .dst = {1, dst}, .length = bytes - dst};
+         region_write(A + k, 1, off, &enc, sizeof(enc));
+      }
+      region_write(A + k, 1, off, &end, sizeof(end));
+      if (off + sizeof(end) > dst)
+         fail("parts long: the stream reaches into what it fills (test broken)");
+      parts_commit(A + k, 1, 0);
+      rflush_head(A + k);
+      ctx_consumed(A + k);
+   }
+   const uint64_t t0 = now_ns();
+   kosm_host_stop(H);
+   const double s = (now_ns() - t0) / 1e9;
+   const bool ran = !ld(&a[0]->q[0].done_upto) && !ld(&a[1]->q[0].done_upto);
+   printf("parts long: the stop took %.2f s, the commits %s\n", s, ran ? "still run" : "are done");
+   if (!ran) {
+      puts("parts long: the GPU was through before the limit, nothing was tried (more encoders needed)");
+      return;
+   }
+   if (s > 4.5)
+      fail("parts long: the stop waited past its limit");
+   if (data[0][dst] == 0xa5 || data[1][dst] == 0xa5)
+      fail("parts long: the last encoder is through (test broken)");
+   for (uint32_t k = 0; k < 2; k++) {
+      /* the helper, which is gone, kept it: no kick */
+      for (uint32_t i = 0; i < 2000 && !ld(&a[k]->q[0].done_upto); i++)
+         usleep(10000);
+      if (ld(&a[k]->q[0].done_upto) != 1)
+         fail("parts long: the commit never completed");
+      if (a[k]->q[0].done_error[1])
+         fail("parts long: the GPU's work failed after the host was gone");
+      if (data[k][dst] != 0xa5 || data[k][bytes - 1] != 0xa5)
+         fail("parts long: the last encoder's bytes did not arrive");
+   }
+   printf("PASS parts long: a stop leaves work that runs its memory (done after %.2f s)\n",
+          (now_ns() - t0) / 1e9);
+}
+
 /* The queue barriers the host's encoders get, in the order of encoding: the
  * cached IMP of each encoder class is replaced by one that takes notes. */
 static struct {
@@ -688,31 +761,161 @@ parts_multi(void)
           (unsigned long long)parts);
 }
 
-/* parts [order|barrier|refused|closes|late|behind|behind-short|hang|slow|multi|late-metal]:
- * all but the last, side by side and each in a helper of its own, without one */
+/* A close ends at its limit with a multi draw behind an event: its slabs stay
+ * until the last completion, and go with it. What else the draw uses is kept
+ * alive here, so that the image shows whether it still had its commands. */
+static void
+parts_multi_late(void)
+{
+   if (!(H->dp->caps.features & KOSM_FEATURE_MULTI_DRAW)) {
+      puts("SKIP parts multi-late: the helper does not offer it");
+      return;
+   }
+   struct md_case k[PM_ROUNDS];
+   md_open(750);
+   pm_cases(k, PM_ROUNDS);
+   struct kh_ctx *a = md_ctx;
+   struct kh_queue *q = &a->q[0];
+   /* the images it must make, and the same commit once more, waiting */
+   pm_stream(k);
+   md_commit(0);
+   md_wait();
+   pm_compare(k, "before the close");
+   uint8_t *images = kh_region_get(a, 1)->ptr + MD_OUT;
+   uint8_t *want = malloc(PM_ROUNDS * MD_IMAGE);
+   memcpy(want, images, PM_ROUNDS * MD_IMAGE);
+   memset(images, 0, PM_ROUNDS * MD_IMAGE);
+   parts_event(MD_CTX);
+   parts_wait_event(MD_CTX, 1);
+   rflush_head(MD_CTX);
+   pm_stream(k);
+   md_commit(0);
+   ctx_consumed(MD_CTX);
+   const uint64_t most = md_commits;
+
+   void *ev = mtl_retain(kh_obj_get(a, 1, KH_SHARED_EVENT)->mtl);
+   void *set = mtl_new_residency_set(H->device);
+   mtl_residency_set_add_allocation(set, mtl_retain(kh_region_get(a, 1)->buffer));
+   for (uint32_t t = 10; t < 13; t++)
+      mtl_residency_set_add_allocation(set, mtl_retain(kh_obj_get(a, t, KH_TEXTURE)->mtl));
+   mtl_retain(kh_obj_get(a, 60, KH_ARG_TABLE)->mtl);
+   mtl_residency_set_commit(set);
+   mtl_command_queue_add_residency_set(q->mtl_queue, set);
+   ctx_close_at(MD_CTX, 750);
+   if (ld(&q->done_upto) != most - 1)
+      fail("parts multi-late: the commit did not wait (test broken)");
+   if (!q->multi)
+      fail("parts multi-late: the close freed commands that wait for the GPU");
+   kosm_host_stop(H);
+   kh_x_signal_event_cpu(ev, 1);
+   for (uint32_t i = 0; i < 1000 && ld(&q->done_upto) < most; i++)
+      usleep(10000);
+   usleep(50000);
+   if (ld(&q->done_upto) != most || q->done_error[most % KH_WINDOW])
+      fail("parts multi-late: the commit failed or never completed");
+   if (q->multi)
+      fail("parts multi-late: the last completion left the slabs");
+   if (memcmp(images, want, PM_ROUNDS * MD_IMAGE))
+      fail("parts multi-late: other images than before the close");
+   puts("PASS parts multi-late: slabs stay past a close's limit, until the last completion");
+}
+
+/* A host that stops while a slot prepared in the first part waits for its draw
+ * in the last one, behind more work than a stop waits for. */
+static void
+parts_multi_long(void)
+{
+   if (!(H->dp->caps.features & KOSM_FEATURE_MULTI_DRAW)) {
+      puts("SKIP parts multi-long: the helper does not offer it");
+      return;
+   }
+   enum { ENCODERS = 900, FILLS = 16 };
+   const uint32_t dst = 4u << 20;
+   struct md_case k;
+   md_open(750);
+   pm_cases(&k, 1);
+   struct kh_ctx *a = md_ctx;
+   md_begin();
+   md_bind();
+   md_clear_texture();
+   md_render(10, 33);
+   md_one_by_one(&k);
+   md_word(KOSM_OP_S_END_ENCODER, 0);
+   md_read_back(10, 0);
+   md_commit(0);
+   md_wait();
+
+   md_begin();
+   md_bind();
+   pm_prepare(&k, 0);
+   for (uint32_t i = 0; i < ENCODERS; i++) {
+      md_compute();
+      for (uint32_t f = 0; f < FILLS; f++) {
+         const struct kosm_s_fill_buffer r = {
+            .hdr = KOSM_HDR(KOSM_OP_S_FILL_BUFFER, KOSM_WORDS(r), 1),
+            .dst = {1, dst}, .length = MD_ARGS - dst};
+         md_put(&r, sizeof(r));
+      }
+      md_word(KOSM_OP_S_END_ENCODER, 0);
+   }
+   pm_draw(0);
+   md_read_back(11, 1);
+   if (md_at > dst)
+      fail("parts multi-long: the stream reaches into what it fills (test broken)");
+   md_commit(0);
+   ctx_consumed(MD_CTX);
+   const uint64_t t0 = now_ns();
+   kosm_host_stop(H);
+   const double s = (now_ns() - t0) / 1e9;
+   if (ld(&a->q[0].done_upto) == md_commits) {
+      printf("parts multi-long: the GPU was through after %.2f s, nothing was tried\n", s);
+      return;
+   }
+   if (s > 4.5)
+      fail("parts multi-long: the stop waited past its limit");
+   if (!a->q[0].multi)
+      fail("parts multi-long: the stop freed commands that wait for the GPU");
+   for (uint32_t i = 0; i < 3000 && ld(&a->q[0].done_upto) < md_commits; i++)
+      usleep(10000);
+   if (ld(&a->q[0].done_upto) != md_commits || a->q[0].done_error[md_commits % KH_WINDOW])
+      fail("parts multi-long: the commit failed or never completed");
+   const uint8_t *images = kh_region_get(a, 1)->ptr + MD_OUT;
+   if (memcmp(images, images + MD_IMAGE, MD_IMAGE))
+      fail("parts multi-long: the draw after the stop made another image");
+   printf("PASS parts multi-long: a stop after %.2f s leaves a draw its commands\n", s);
+}
+
+/* parts [order|barrier|refused|closes|late|behind|behind-short|hang|slow|long|multi|multi-late|multi-long|late-metal]:
+ * all but the last without one, each in a helper of its own, side by side but
+ * for those that keep the GPU busy */
 static int
 test_parts(int argc, char **argv)
 {
    static const char *const names[] = {
-      "order", "barrier", "refused", "closes", "late", "behind", "behind-short", "hang", "slow", "multi",
+      "order", "barrier", "refused", "closes", "late", "behind", "behind-short", "hang", "multi", "multi-late",
+      "slow", "long", "multi-long",
    };
-   enum { N = sizeof(names) / sizeof(names[0]) };
+   enum { N = sizeof(names) / sizeof(names[0]), HEAVY = 3 };
    if (argc == 0) {
       pid_t pid[N];
+      const char *bad = NULL;
       fflush(stdout);
-      for (unsigned i = 0; i < N; i++) {
+      for (unsigned i = 0, from = 0; i < N; i++) {
          pid[i] = fork();
          if (pid[i] == 0) {
             execl(self, self, "parts", names[i], (char *)NULL);
             _exit(127);
          }
-      }
-      const char *bad = NULL;
-      for (unsigned i = 0; i < N; i++) {
-         int st = 0;
-         if (pid[i] < 0 || waitpid(pid[i], &st, 0) != pid[i] || !WIFEXITED(st) || WEXITSTATUS(st)) {
-            fprintf(stderr, "parts %s failed\n", names[i]);
-            bad = names[i];
+         /* the last ones keep the GPU busy for seconds */
+         if (i + 1 < N - HEAVY)
+            continue;
+         for (; from <= i; from++) {
+            int st = 0;
+            if (pid[from] < 0 || waitpid(pid[from], &st, 0) != pid[from] || !WIFEXITED(st) ||
+                WEXITSTATUS(st)) {
+               fprintf(stderr, "parts %s failed\n", names[from]);
+               bad = names[from];
+            }
          }
       }
       if (bad)
@@ -738,9 +941,15 @@ test_parts(int argc, char **argv)
       parts_hang();
    else if (!strcmp(argv[0], "slow"))
       parts_slow();
+   else if (!strcmp(argv[0], "long"))
+      parts_long();
    else if (!strcmp(argv[0], "multi"))
       parts_multi();
+   else if (!strcmp(argv[0], "multi-late"))
+      parts_multi_late();
+   else if (!strcmp(argv[0], "multi-long"))
+      parts_multi_long();
    else
-      fail("parts order|barrier|refused|closes|late|behind|behind-short|hang|slow|multi|late-metal");
+      fail("parts order|barrier|refused|closes|late|behind|behind-short|hang|slow|long|multi|multi-late|multi-long|late-metal");
    return 0;
 }

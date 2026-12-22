@@ -10,8 +10,8 @@
  *        kosm_host_fuzz multi [look|refuse|cost [MAX] [LIVE] [PASSES]]
  *                                                     multi draws against single ones, refusals
  *                                                     (both without an argument), and their cost
- *        kosm_host_fuzz parts [order|barrier|refused|closes|late|behind|behind-short|hang|slow|
- *                              multi|late-metal]
+ *        kosm_host_fuzz parts [order|barrier|refused|closes|late|behind|behind-short|hang|slow|long|
+ *                              multi|multi-late|multi-long|late-metal]
  *                                                     long commits submitted in parts (all but
  *                                                     the last without an argument)
  *        kosm_host_fuzz quit SEED SECONDS             contexts closed while long commits are encoded

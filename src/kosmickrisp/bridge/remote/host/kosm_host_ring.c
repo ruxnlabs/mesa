@@ -645,7 +645,15 @@ kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
       atomic_store_explicit((_Atomic uint64_t *)&c->kctx->completed[queue],
                             q->done_upto, memory_order_release);
    }
+   const bool multi_late = q->multi_late && q->done_upto >= q->handed;
+   if (multi_late)
+      q->multi_late = false;
    pthread_mutex_unlock(&c->compl_lock);
+   if (multi_late) {
+      void *pool = kh_x_pool_push();
+      kh_multi_release(q, NULL);
+      kh_x_pool_drain(&pool);
+   }
    if (!gone) {
       kh_gpu_record(&c->host->gpu_history, gpu_start, gpu_end);
       if (completed_n) {
@@ -2216,13 +2224,17 @@ kosm_host_stop(struct kosm_host *h)
    pthread_join(h->ring_thread, NULL);
    kh_pipe_async_stop(h);
    kh_mapper_stop(h);
-   closer_stop(h);
+   /* all at once, so that they wait side by side and one limit holds for all */
+   struct kh_ctx *open[KOSM_MAX_CONTEXTS];
+   uint32_t n = 0;
    for (uint32_t i = 0; i < KOSM_MAX_CONTEXTS; i++)
       if (h->ctx[i]) {
-         struct kh_ctx *c = h->ctx[i];
-         ctx_detach(h, c);
-         ctx_let_go(h, c);
+         open[n] = h->ctx[i];
+         ctx_detach(h, open[n++]);
       }
+   for (uint32_t i = 0; i < n; i++)
+      ctx_let_go(h, open[i]);
+   closer_stop(h);
    h->dp->helper_state = KOSM_HELPER_GONE;
    kh_own_stop(h);
    kh_vk_host_fini(h);
