@@ -409,6 +409,24 @@ region_write(uint32_t i, uint32_t region, uint64_t offset, const void *p,
 
 static uint32_t surfaces[64], nsurfaces;
 
+/* Where the process's line (ring_head) of the block of a K_CTX_OPEN lies in
+ * guest RAM, or NULL. */
+static uint8_t *
+block_line(const struct kosm_k_ctx_open *o)
+{
+   uint64_t gpa = kosm_u64_get(o->gpa);
+   if (o->kind == KOSM_REGION_PAGES) {
+      struct kosm_region_piece first;
+      if (gpa > RAM_INPUTS - sizeof(first))
+         return NULL;
+      memcpy(&first, ram + gpa, sizeof(first));
+      gpa = kosm_u64_get(first.gpa);
+   }
+   if (gpa > RAM_INPUTS - sizeof(struct kosm_ctx_header))
+      return NULL;
+   return ram + gpa + offsetof(struct kosm_ctx_header, ring_head);
+}
+
 static void
 kput(const struct ev *e)
 {
@@ -449,8 +467,13 @@ kput(const struct ev *e)
       all_quiet();
       hc[arg].head = 0;
       hc[arg].dirty = false;
+      if (e->bytes == sizeof(struct kosm_k_ctx_open)) {
+         open_ctx = arg;
+         open_line = block_line((const void *)rec);
+      }
    }
    kput_raw(rec, e->bytes);
+   open_line = NULL; /* the record was read: the helper maps no more for it */
 }
 
 /* ------------------------------------------------------------------------
