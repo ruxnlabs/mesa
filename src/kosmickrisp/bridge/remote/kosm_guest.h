@@ -173,6 +173,7 @@ struct kosm_heap {
    struct kosm_arena *arena;   /* NULL: a region of its own, or private */
    uint64_t offset, size;     /* in the region */
    bool is_surface;           /* a surface region (kosm_wsi.c) */
+   bool is_bo_memory;         /* an imported buffer's pages (kosm_wsi.c) */
    uint64_t named_pos;        /* ring position after the last record that
                                  names its region; its free waits for it
                                  (PROTOCOL.md 3) */
@@ -538,6 +539,7 @@ struct kosm_device {
    struct util_dynarray free_event_slots; /* struct kosm_free_event_slot,
                                              under id_lock */
    struct util_dynarray surface_heaps; /* struct kosm_heap *, not retained */
+   bool bo_memory; /* an imported buffer's pages can be a region */
    /* Buffers bound to private memory (kosm_resource.c): a heap's priv_buf
     * and range, a buffer's priv, the chunks. A lock of its own, taken before
     * ring_lock and never under it or under mem_lock. */

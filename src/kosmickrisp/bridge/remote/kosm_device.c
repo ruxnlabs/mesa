@@ -1047,6 +1047,7 @@ mtl_device_create(void)
    util_dynarray_init(&dev->returning_chunks, NULL);
    util_dynarray_init(&dev->returning_blobs, NULL);
    util_dynarray_init(&dev->surface_heaps, NULL);
+   dev->bo_memory = kosm_wsi_takes_memory(&dev->k);
    util_dynarray_init(&dev->free_event_slots, NULL);
    dev->next_value_id = 1;
    dev->next_id = MAX2(dev->k.values_count, 1);
@@ -1234,6 +1235,12 @@ mtl_device_surface_takes_rgba8(mtl_device *dev)
 #else
    return CAPS(dev)->features & KOSM_FEATURE_SURFACE_RGBA8;
 #endif
+}
+
+bool
+mtl_device_takes_dma_buf_memory(mtl_device *dev)
+{
+   return ((struct kosm_device *)dev)->bo_memory;
 }
 
 bool

@@ -63,6 +63,7 @@ struct kosm_wsi_surface {
    uint64_t map_offset; /* mmap offset on k->fd, for lazy CPU map */
    void *cpu;           /* the BO mapped, read-write, or NULL */
    bool imported;       /* from a dma-buf: the handle may be shared */
+   bool memory;         /* its region is the pages, not the picture */
 };
 
 /* mtl_new_heap_surface: a new surface of width x height, BGRA8. 0 or a
@@ -76,6 +77,12 @@ int kosm_wsi_surface_new(struct kosm_kernel *k, uint32_t width, uint32_t height,
 int kosm_wsi_surface_import_handle(struct kosm_kernel *k, uint32_t handle,
                                   struct kosm_wsi_surface *out,
                                   bool *is_surface);
+
+/* The same for the buffer's pages as plain memory: a region of kind GUEST
+ * (PVG_FEATURE_BO_MEMORY, which kosm_wsi_takes_memory asks for). */
+int kosm_wsi_memory_import_handle(struct kosm_kernel *k, uint32_t handle,
+                                 struct kosm_wsi_surface *out);
+bool kosm_wsi_takes_memory(struct kosm_kernel *k);
 
 /* mtl_new_heap_from_dma_buf for a dma-buf of this device: 0 and a surface
  * region, -ENOTSUP for a dma-buf that is no surface (*is_surface false),
@@ -161,8 +168,8 @@ uint32_t kosm_wsi_gates_take(struct kosm_wsi_gates *gates, uint32_t queue,
  * kosm_drm.h has them, this struct and its request go and the real ones take
  * their place (one line each below). */
 struct kosm_wsi_bypass_region {
-   __u64 size;          /* in: 0 for SURFACE (the BO's); out: bytes */
-   __u32 kind;          /* in: KOSM_REGION_SURFACE */
+   __u64 size;          /* in: 0 (the BO's); out: bytes */
+   __u32 kind;          /* in: KOSM_REGION_SURFACE, or GUEST for the pages */
    __u32 flags;         /* in: KOSM_REGION_IMPORTED for a PRIME import */
    __u32 region;        /* out */
    __u32 serial;        /* out */
@@ -197,6 +204,12 @@ struct drm_pvg_bo_info {
    DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_BO_INFO, struct drm_pvg_bo_info)
 #endif
 
+#ifndef PVG_FEATURE_BO_MEMORY
+/* Of version 4 of the pvg interface: a buffer's pages as a GUEST region. */
+#define PVG_PARAM_FEATURES 9
+#define PVG_FEATURE_BO_MEMORY (1 << 9)
+#endif
+
 static int
 wsi_ioctl(int fd, unsigned long request, void *arg)
 {
@@ -225,7 +238,7 @@ static int
 surface_region(struct kosm_kernel *k, struct kosm_wsi_surface *s)
 {
    struct kosm_wsi_bypass_region r = {
-      .kind = KOSM_REGION_SURFACE,
+      .kind = s->memory ? KOSM_REGION_GUEST : KOSM_REGION_SURFACE,
       .flags = s->imported ? KOSM_REGION_IMPORTED : 0,
       .handle = s->handle,
    };
@@ -289,9 +302,9 @@ kosm_wsi_surface_new(struct kosm_kernel *k, uint32_t width, uint32_t height,
    return 0;
 }
 
-int
-kosm_wsi_surface_import_handle(struct kosm_kernel *k, uint32_t handle,
-                              struct kosm_wsi_surface *out, bool *is_surface)
+static int
+import_handle(struct kosm_kernel *k, uint32_t handle, bool memory,
+              struct kosm_wsi_surface *out, bool *is_surface)
 {
    memset(out, 0, sizeof(*out));
    *is_surface = false;
@@ -322,6 +335,7 @@ kosm_wsi_surface_import_handle(struct kosm_kernel *k, uint32_t handle,
    out->size = info.size;
    out->map_offset = info.offset;
    out->imported = true;
+   out->memory = memory;
    ret = surface_region(k, out);
    if (ret) {
       wsi_log("imported surface region", ret);
@@ -330,6 +344,29 @@ kosm_wsi_surface_import_handle(struct kosm_kernel *k, uint32_t handle,
       return ret;
    }
    return 0;
+}
+
+int
+kosm_wsi_surface_import_handle(struct kosm_kernel *k, uint32_t handle,
+                              struct kosm_wsi_surface *out, bool *is_surface)
+{
+   return import_handle(k, handle, false, out, is_surface);
+}
+
+int
+kosm_wsi_memory_import_handle(struct kosm_kernel *k, uint32_t handle,
+                             struct kosm_wsi_surface *out)
+{
+   bool is_surface;
+   return import_handle(k, handle, true, out, &is_surface);
+}
+
+bool
+kosm_wsi_takes_memory(struct kosm_kernel *k)
+{
+   struct drm_pvg_get_param get = {.param = PVG_PARAM_FEATURES};
+   return k->fd >= 0 && !wsi_ioctl(k->fd, DRM_IOCTL_PVG_GET_PARAM, &get) &&
+          (get.value & PVG_FEATURE_BO_MEMORY);
 }
 
 int

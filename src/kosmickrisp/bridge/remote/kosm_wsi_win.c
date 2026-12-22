@@ -50,6 +50,13 @@ kosm_wsi_surface_import(struct kosm_kernel *k, int dmabuf_fd,
    return -ENOTSUP;
 }
 
+bool
+kosm_wsi_takes_memory(struct kosm_kernel *k)
+{
+   (void)k;
+   return false;
+}
+
 void *
 kosm_wsi_surface_map(struct kosm_kernel *k, struct kosm_wsi_surface *s)
 {
