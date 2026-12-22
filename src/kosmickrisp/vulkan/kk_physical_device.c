@@ -58,6 +58,7 @@
 
 #if KK_GUEST_HEAP
 #include <stdlib.h>
+#include "kk_guest_heap.h"
 #include "util/os_misc.h"
 #endif
 
@@ -1274,11 +1275,16 @@ kk_physical_device_free_disk_cache(struct kk_physical_device *pdev)
  * it was more than the guest has (11.84 GiB to a guest of 10). What this
  * process holds of the heap is there the bytes of its own regions' heaps
  * (mtl_device_paged_allocated_size): the bridge's figure of what is
- * allocated is the Mac's, of every process together. */
-#define KK_GUEST_HEAP_SHARE   4
-#define KK_GUEST_HEAP_LEAST_B (256ull << 20)
-#define KK_GUEST_BUDGET_SHARE 2
-
+ * allocated is the Mac's, of every process together.
+ *
+ * A host may offer a window of its own memory for regions
+ * (KOSM_FEATURE_HOSTMEM_BAR). It raises the heap where it is larger than the
+ * guest's rule gives, and never lowers it: told as the whole heap, a window
+ * of 2 GiB left a game in a guest of 16 with half of what it had been told
+ * before, also where the kernel driver does not know the window. The budget
+ * does not count on the window: the kernel driver may not use it, and does
+ * not say how much of it other processes hold. Nor is the budget more than
+ * the Mac has room for. The arithmetic is in kk_guest_heap.h. */
 static void
 kk_guest_heap(struct kk_physical_device *pdev)
 {
@@ -1288,28 +1294,19 @@ kk_guest_heap(struct kk_physical_device *pdev)
       mtl_device_hostmem_bytes(pdev->mtl_dev_handle);
    uint64_t heap_B = task_B, total_B;
    bool by_rule = false;
-   bool by_hostmem = false;
 
    const char *by_hand = getenv("KK_PVG_HEAP_MB");
    if (by_hand && *by_hand) {
       const uint64_t mib = strtoull(by_hand, NULL, 10);
       if (mib)
          heap_B = MIN2(mib << 20, task_B);
-   } else if (hostmem_B > 0) {
-      heap_B = MIN2(hostmem_B, task_B);
-      by_hostmem = true;
    } else if (os_get_total_physical_memory(&total_B)) {
-      heap_B = MAX2(total_B / KK_GUEST_HEAP_SHARE, KK_GUEST_HEAP_LEAST_B);
-      heap_B = MIN2(ROUND_DOWN_TO(heap_B, 1 << 20), task_B);
-#if defined(_WIN32) && !defined(_WIN64)
-      heap_B = MIN2(heap_B, 256ull << 20);
-#endif
+      heap_B = kk_guest_heap_size(total_B, hostmem_B, task_B);
       by_rule = true;
    }
 
    pdev->guest_heap_B = heap_B;
    pdev->guest_heap_by_rule = by_rule;
-   pdev->guest_heap_by_hostmem = by_hostmem;
 }
 #endif
 
@@ -1365,21 +1362,15 @@ kk_get_sysmem_heap_budget(struct kk_physical_device *pdev)
    uint64_t used = kk_get_sysmem_heap_used(pdev);
 
 #if KK_GUEST_HEAP
-   if (pdev->guest_heap_by_hostmem) {
+   /* The guest's rule, see kk_guest_heap. */
+   uint64_t free_B;
+   if (pdev->guest_heap_by_rule && os_get_available_system_memory(&free_B)) {
       const uint64_t limit =
          (mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle) /
           100) * 95;
       const uint64_t held = kk_device_memory_held(pdev->mtl_dev_handle);
-      const uint64_t room = held < limit ? limit - held : 0;
-      uint64_t budget = ROUND_DOWN_TO(MIN2(heap_size, used + room), 1 << 20);
-      return MAX2(budget, 1ull << 20);
-   }
-   /* The guest's rule, see kk_guest_heap. A budget is never zero. */
-   uint64_t free_B;
-   if (pdev->guest_heap_by_rule && os_get_available_system_memory(&free_B)) {
-      uint64_t budget = (used + free_B) / KK_GUEST_BUDGET_SHARE;
-      budget = ROUND_DOWN_TO(MIN2(budget, heap_size), 1 << 20);
-      return MAX2(budget, 1ull << 20);
+      return kk_guest_heap_budget(heap_size, used, free_B,
+                                  held < limit ? limit - held : 0);
    }
 #endif
 
@@ -1427,9 +1418,10 @@ kk_get_sysmem_heap_budget(struct kk_physical_device *pdev)
  * the working set has beyond the guest's whole memory, and never less than
  * the heap of guest pages, which is what the PVG bridge tells: 2.4 GiB to a
  * guest of 10 GiB on a Mac whose working set is 11.84 GiB, 4.1 GiB to one
- * of 8. Before, it was told as the working set itself, 11.84 GiB to either,
- * and a game laid its textures out for that. KK_PVG_HEAP_MB=0 tells both
- * heaps as the working set again.
+ * of 8. A window of the host's memory (kk_guest_heap) is the Mac's too and
+ * comes off as the guest's memory does. Before, the heap was told as the
+ * working set itself, 11.84 GiB to either, and a game laid its textures out
+ * for that. KK_PVG_HEAP_MB=0 tells both heaps as the working set again.
  *
  * The budget is the heap, as long as the Mac has room for it: no more than
  * what this process holds and what kk_alloc_bo_pageless would still give.
@@ -1457,9 +1449,10 @@ kk_get_texture_heap_size(struct kk_physical_device *pdev)
       uint64_t heap_B = kk_get_sysmem_heap_size(pdev);
 #if KK_REMOTE
       uint64_t total_B;
-      if (pdev->guest_heap_by_rule && os_get_total_physical_memory(&total_B) &&
-          total_B < task_B)
-         heap_B = MAX2(heap_B, ROUND_DOWN_TO(task_B - total_B, 1 << 20));
+      if (pdev->guest_heap_by_rule && os_get_total_physical_memory(&total_B))
+         heap_B = kk_guest_texture_heap_size(
+            heap_B, total_B, mtl_device_hostmem_bytes(pdev->mtl_dev_handle),
+            task_B);
 #endif
       pdev->texture_heap_B = mib ? MIN2(mib << 20, task_B) : heap_B;
 #endif

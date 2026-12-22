@@ -32,8 +32,12 @@ regions, emits `K_REGION_NEW` with `kind = KOSM_REGION_WINDOW` and `where` equal
 the byte offset in BAR 2, maps the BAR 2 PFNs Normal WB Cacheable to userspace, and
 triggers host discard via BAR 4 page 1 registers (`DISCARD_OFF` at 0x38, `DISCARD_LEN`
 at 0x40) after both all guest VMAs and host `free_done`/`closed` have retired. The
-guest ICD sizes its host-visible Vulkan heap from `min(hostmem_bytes, recommended_working_set)`
-and derives its budget from Mac working-set headroom instead of clamping to guest RAM.
+guest ICD tells a host-visible Vulkan heap of at least `hostmem_bytes`, within the Mac's
+working set; the window never lowers what the guest's own memory gives, since regions beyond
+it, and all regions of a kernel driver that does not know it, are the guest's pages. For the
+same reason the budget (`VK_EXT_memory_budget`) does not count on the window: the kernel driver
+may not use it, and has no call that says how much of it is free. The budget is never more than
+the process holds and the Mac's working set has room for.
 
 ### Control-plane IRQ coalescing (`KOSM_FEATURE_IRQ_ARMED`)
 
@@ -901,8 +905,8 @@ value slot is written only after its object exists).
   (`kk_device_memory_held`; the sum refused a game at a third of the working set). The device
   page's `private_bytes` is not written by the helper so far and reads 0. What a Linux guest is
   told: the heap of guest pages by the guest's own memory (a quarter of it), the private heap as
-  what the working set has beyond the guest's memory and no less than the other heap
-  (`vulkan/kk_physical_device.c`, `kk_guest_heap` and `kk_get_texture_heap_size`).
+  what the working set has beyond the guest's memory and its host-memory window, and no less than
+  the other heap (`vulkan/kk_guest_heap.h`, `vulkan/kk_physical_device.c`, `kk_guest_heap` and `kk_get_texture_heap_size`).
 - **Not offered:** `mtl_new_buffer_with_bytes_no_copy` on process memory (`VK_EXT_external_memory_host`):
   a process's pages are not the kernel's to pin and list (a `PAGES` region of pinned process pages
   would be the way).
