@@ -1802,8 +1802,9 @@ test_queue_wait_ctx(void)
    const uint32_t PS = 100, CS = 200, P2S = 300, BADS = 400;
    struct kh_ctx *cp = ctx_open_at(P, 64ull << 20, PS, 64u << 10);
    struct kh_ctx *cc = ctx_open_at(C, 128ull << 20, CS, 64u << 10);
-   if (!cp->q[0].show_event || !cc->q[0].show_event)
-      fail("show_event not initialized on started queue");
+   /* a queue starts at its first work, with the event its waiters need */
+   if (cp->q[0].thread_started || cp->q[0].mtl_queue || cp->q[0].show_event)
+      fail("a queue without work was started");
    write_fill_stream(P, 0xaa);
    write_fill_stream(C, 0xbb);
 
@@ -1822,6 +1823,8 @@ test_queue_wait_ctx(void)
    send_commit(P, 0, 1, true);
    ctx_read(P);
    WAIT("P handed commit 1", cp->q[0].handed == 1);
+   if (!cp->q[0].show_event)
+      fail("show_event not initialized on started queue");
    if (ld(&cp->hdr->completed[0]) != 0)
       fail("P commit 1 completed before event set");
 
