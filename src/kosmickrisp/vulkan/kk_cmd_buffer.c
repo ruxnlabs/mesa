@@ -972,6 +972,13 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
    if (render->write_available && (dst & texture_read_access))
       return true;
 
+#if KK_REMOTE
+   if (render->storage_write_available &&
+       (dst & (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+               VK_ACCESS_2_MEMORY_READ_BIT)))
+      return true;
+#endif
+
    return (render->ds_write_available || render->storage_write_available) &&
           (dst & VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
 }

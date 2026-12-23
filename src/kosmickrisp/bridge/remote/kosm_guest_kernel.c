@@ -483,6 +483,33 @@ lb_stream_record(struct kosm_loopback *lb, const uint32_t *r, uint32_t words,
       CHECK(st->compute, KOSM_ERR_OP, "copy outside a compute encoder");
       break;
    }
+   case KOSM_OP_S_MULTI_PREPARE: {
+      SIZE(sizeof(struct kosm_s_multi_prepare));
+      CHECK(st->compute, KOSM_ERR_OP, "multi prepare outside a compute encoder");
+      CHECK(arg < KOSM_MULTI_SLOTS, KOSM_ERR_RANGE, "multi draw slot");
+      const struct kosm_s_multi_prepare *m = (const void *)r;
+      const bool indexed = m->flags & KOSM_MULTI_INDEXED;
+      const uint64_t count = kosm_u64_get(m->count);
+      const uint64_t index = kosm_u64_get(m->index_address);
+      const uint64_t index_bytes = kosm_u64_get(m->index_length);
+      const uint32_t size = indexed ? 20u : 16u;
+      CHECK(!m->pad && !(m->flags & ~(KOSM_MULTI_INDEXED | 0xfu)) &&
+               (!indexed ? (!(m->flags & 8u) && !index && !index_bytes) : true) &&
+               !(!count && m->first),
+            KOSM_ERR_OP, "multi prepare flags");
+      CHECK((m->flags & 7u) <= 4u && m->max_count &&
+               m->max_count <= KOSM_MULTI_COUNT_MOST && !(m->stride & 3u) &&
+               m->stride >= size && m->stride <= KOSM_MULTI_STRIDE_MOST &&
+               !(index & ((m->flags & 8u) ? 3u : 1u)) &&
+               index_bytes <= UINT32_MAX * 4ull,
+            KOSM_ERR_RANGE, "multi prepare range");
+      break;
+   }
+   case KOSM_OP_S_MULTI_DRAW:
+      SIZE(4);
+      CHECK(st->render, KOSM_ERR_STREAM, "multi draw outside a render encoder");
+      CHECK(arg < KOSM_MULTI_SLOTS, KOSM_ERR_RANGE, "multi draw slot");
+      break;
    case KOSM_OP_S_COPY_BUFFER_TEXTURE:
    case KOSM_OP_S_COPY_TEXTURE_BUFFER: {
       SIZE(52);
@@ -678,7 +705,8 @@ lb_ring_record(struct kosm_loopback *lb, const uint32_t *r, uint32_t words,
       break;
    }
    case KOSM_OP_CREATE_RENDER_PIPELINE: {
-      SIZE(struct kosm_create_render_pipeline); ARG0();
+      SIZE(struct kosm_create_render_pipeline);
+      CHECK((arg & ~KOSM_PL_MULTI_DRAW) == 0, KOSM_ERR_OP, "arg");
       const struct kosm_create_render_pipeline *c = (const void *)r;
       CHECK(!c->vertex || lb_kind_is(lb, c->vertex, LB_FUNCTION), KOSM_ERR_ID,
             "vertex");
@@ -988,7 +1016,8 @@ lb_fill_page(struct kosm_device_page *p)
    c->sample_counts = (1u << 1) | (1u << 2) | (1u << 4);
    c->features = KOSM_FEATURE_BC | KOSM_FEATURE_FLOAT32_FILTERING |
                  KOSM_FEATURE_BC_3D | KOSM_FEATURE_PRIVATE_TEXTURES |
-                 KOSM_FEATURE_METALLIB | KOSM_FEATURE_MSL;
+                 KOSM_FEATURE_METALLIB | KOSM_FEATURE_MSL |
+                 KOSM_FEATURE_MULTI_DRAW;
    c->sparse_tile_bytes = 0;
    c->buffer_align = 256;
    c->region_align = KOSM_HOST_PAGE;

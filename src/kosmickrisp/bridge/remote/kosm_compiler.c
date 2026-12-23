@@ -272,9 +272,13 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
    if (!p)
       return NULL;
    struct kosm_create_render_pipeline r = *RP(descriptor);
+   const bool multi =
+      kosm_device_supports_multi_draw(c->dev) && r.max_amplification <= 1;
    r.hdr = KOSM_HDR(KOSM_OP_CREATE_RENDER_PIPELINE,
-                   KOSM_WORDS(struct kosm_create_render_pipeline), 0);
+                   KOSM_WORDS(struct kosm_create_render_pipeline),
+                   multi ? KOSM_PL_MULTI_DRAW : 0);
    r.id = p->h.id;
+   p->multi_draw = multi;
    kosm_ring_write(c->dev, &r, sizeof(r), false);
    return p;
 }

@@ -1320,6 +1320,19 @@ kosm_device_supports_mesh_range(mtl_device *dev)
    return (CAPS(dev)->features & KOSM_FEATURE_MESH_RANGE) != 0;
 }
 
+bool
+kosm_device_supports_multi_draw(mtl_device *dev)
+{
+   static int enabled = -1;
+   int v = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+   if (v < 0) {
+      const char *e = getenv("KK_KOSM_MULTI_INDIRECT");
+      v = !(e && e[0] == '0' && e[1] == '\0');
+      __atomic_store_n(&enabled, v, __ATOMIC_RELAXED);
+   }
+   return v && (CAPS(dev)->features & KOSM_FEATURE_MULTI_DRAW) != 0;
+}
+
 uint64_t
 mtl_device_timestamp_frequency(mtl_device *dev)
 {

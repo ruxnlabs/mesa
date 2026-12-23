@@ -145,6 +145,12 @@ void mtl_render_set_argument_table(mtl_render_encoder *encoder,
 bool kosm_hoist_dispatch(mtl_render_encoder *encoder, mtl_argument_table *table,
                          uint64_t root, mtl_compute_pipeline_state *pipeline,
                          struct mtl_size grid, struct mtl_size local);
+bool kosm_multi_draw_indirect(mtl_render_encoder *encoder,
+                              enum mtl_primitive_type primitive_type,
+                              bool indexed, enum mtl_index_type index_type,
+                              uint64_t index_addr, uint64_t index_bytes,
+                              uint64_t args_addr, uint64_t count_addr,
+                              uint32_t stride, uint32_t max_count);
 void kosm_mesh_range(mtl_command_buffer *cmd, uint64_t count);
 void kosm_mesh_next(mtl_command_buffer *cmd);
 void kosm_draw_mesh(mtl_render_encoder *encoder, const uint32_t grid[3],

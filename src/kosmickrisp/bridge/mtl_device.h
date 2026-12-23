@@ -111,6 +111,7 @@ uint64_t mtl_device_get_gpu_timestamp(mtl_device *dev);
 /* Frequency of the GPU timestamp counter in ticks per second. */
 bool kosm_device_supports_mesh(mtl_device *dev);
 bool kosm_device_supports_mesh_range(mtl_device *dev);
+bool kosm_device_supports_multi_draw(mtl_device *dev);
 uint64_t mtl_device_timestamp_frequency(mtl_device *dev);
 /* Counter heap holding `count` GPU timestamp entries. Retained; release with
  * mtl_release. */
