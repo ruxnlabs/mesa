@@ -257,6 +257,7 @@ struct kosm_named {
    struct kosm_object base;
    struct kosm_device *dev;
    struct kosm_hobj h;
+   bool multi_draw;
 };
 
 struct kosm_counter_heap {
@@ -429,6 +430,7 @@ struct kosm_cmdbuf {
    uint32_t render_tables[5];   /* bound table id per render stage (bits 0..4) */
    uint32_t compute_table;      /* bound compute table id */
    uint32_t pipeline, depth_stencil;
+   bool pipeline_multi_draw;
    uint32_t raster, raster_sent; /* KOSM_RASTER_ARG; sent: +1 */
    uint32_t stencil_front, stencil_back;
    bool stencil_sent, bias_sent, depth_bounds_sent;
@@ -460,14 +462,18 @@ struct kosm_cmdbuf {
    uint64_t hoist_addr;         /* what its binding 0 was told there */
    bool hoist_addr_sent;
    uint32_t extra_jumps;        /* jumps that do not end a chunk */
+   uint32_t multi_slots;        /* S_MULTI_PREPARE slots used in this render encoder */
+   uint32_t multi_waiting;      /* summed max_count across prepared slots in this render encoder */
    bool mesh_body;              /* between S_MESH_RANGE and S_MESH_NEXT */
 };
 
 struct kosm_hoist {
+   bool is_multi;
    uint32_t table, pipeline;
    uint64_t root;               /* the table's binding 0 for this dispatch */
    uint32_t grid[3];
    uint16_t local[3];
+   struct kosm_s_multi_prepare multi;
 };
 
 /* A commit waiting for the helper. */

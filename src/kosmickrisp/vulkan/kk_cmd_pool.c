@@ -55,10 +55,13 @@ kk_cmd_pool_destroy_bos(struct kk_cmd_pool *pool)
    list_inithead(&pool->free_bos);
    pool->num_free_bos = 0u;
 
-   if (pool->free_gpu_bo != NULL) {
-      kk_destroy_bo(dev, pool->free_gpu_bo);
-      pool->free_gpu_bo = NULL;
-   }
+   const uint32_t cached =
+      util_dynarray_num_elements(&pool->free_gpu_bos, struct kk_bo *);
+   if (cached)
+      __atomic_fetch_sub(&dev->cached_gpu_bos, cached, __ATOMIC_RELAXED);
+   util_dynarray_foreach(&pool->free_gpu_bos, struct kk_bo *, bo)
+      kk_destroy_bo(dev, *bo);
+   util_dynarray_clear(&pool->free_gpu_bos);
 }
 
 VkResult
@@ -164,6 +167,7 @@ kk_CreateCommandPool(VkDevice _device,
       return result;
    }
 
+   pool->free_gpu_bos = UTIL_DYNARRAY_INIT;
    pool->metal.free_allocators = UTIL_DYNARRAY_INIT;
    pool->metal.free_cmd_bufs = UTIL_DYNARRAY_INIT;
 
@@ -203,6 +207,7 @@ kk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
    vk_command_pool_finish(&pool->vk);
    kk_cmd_pool_destroy_bos(pool);
    kk_cmd_pool_release_mtl_objects(pool);
+   util_dynarray_fini(&pool->free_gpu_bos);
    util_dynarray_fini(&pool->metal.free_allocators);
    util_dynarray_fini(&pool->metal.free_cmd_bufs);
    vk_free2(&device->vk.alloc, pAllocator, pool);
@@ -241,6 +246,6 @@ kk_cmd_pool_set_label(struct kk_cmd_pool *pool, const char *label)
 {
    list_for_each_entry(struct kk_cmd_bo, bo, &pool->free_bos, link)
       kk_bo_set_label(bo->bo, label);
-   if (pool->free_gpu_bo != NULL)
-      kk_bo_set_label(pool->free_gpu_bo, label);
+   util_dynarray_foreach(&pool->free_gpu_bos, struct kk_bo *, bo)
+      kk_bo_set_label(*bo, label);
 }

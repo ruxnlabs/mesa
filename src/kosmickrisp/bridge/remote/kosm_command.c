@@ -438,6 +438,9 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    util_dynarray_clear(&cb->hoists);
    cb->hoist_jump = NULL;
    cb->extra_jumps = 0;
+   cb->multi_slots = 0;
+   cb->multi_waiting = 0;
+   cb->pipeline_multi_draw = false;
    cb->mesh_body = false;
 
    if (!keep_first) {
@@ -669,6 +672,7 @@ encoder_state_reset(struct kosm_cmdbuf *cb)
    cb->compute_used_stages = 0;
    cb->encoder_has_ts = false;
    cb->pipeline = cb->depth_stencil = 0;
+   cb->pipeline_multi_draw = false;
    memset(cb->render_tables, 0, sizeof(cb->render_tables));
    cb->compute_table = 0;
    cb->raster = KOSM_RASTER_ARG(MTL_CULL_MODE_NONE, MTL_WINDING_CLOCKWISE,
@@ -759,6 +763,8 @@ static void
 hoist_mark(struct kosm_cmdbuf *cb)
 {
    cb->hoist_jump = NULL;
+   cb->multi_slots = 0;
+   cb->multi_waiting = 0;
    util_dynarray_clear(&cb->hoists);
    /* The helper replays a mesh range's body once per instance and counts
     * each jump it takes there, so the body gets none. */
@@ -814,6 +820,8 @@ hoist_flush(struct kosm_cmdbuf *cb)
 {
    struct kosm_s_jump *first = (void *)cb->hoist_jump;
    cb->hoist_jump = NULL;
+   cb->multi_slots = 0;
+   cb->multi_waiting = 0;
    if (!first || cb->failed || !cb->at ||
        !util_dynarray_num_elements(&cb->hoists, struct kosm_hoist)) {
       util_dynarray_clear(&cb->hoists);
@@ -832,10 +840,19 @@ hoist_flush(struct kosm_cmdbuf *cb)
    const struct kosm_ref block = s_ref(cb, begin);
    *begin = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0);
 
-   const struct kosm_hoist *h0 = util_dynarray_begin(&cb->hoists);
-   struct kosm_s_table *t = (void *)s_reserve(cb, sizeof(*t));
-   t->hdr = KOSM_HDR(KOSM_OP_S_COMPUTE_TABLE, KOSM_WORDS(struct kosm_s_table), 0);
-   t->table = h0->table;
+   uint32_t table_id = 0;
+   util_dynarray_foreach(&cb->hoists, struct kosm_hoist, h) {
+      if (!h->is_multi) {
+         table_id = h->table;
+         break;
+      }
+   }
+   if (table_id) {
+      struct kosm_s_table *t = (void *)s_reserve(cb, sizeof(*t));
+      t->hdr =
+         KOSM_HDR(KOSM_OP_S_COMPUTE_TABLE, KOSM_WORDS(struct kosm_s_table), 0);
+      t->table = table_id;
+   }
    /* The application's own barrier toward the draw may stand at the render
     * encoder, which the stream reaches after this block: wait here for all
     * that came before. */
@@ -845,6 +862,13 @@ hoist_flush(struct kosm_cmdbuf *cb)
    util_dynarray_foreach(&cb->hoists, struct kosm_hoist, h) {
       hoist_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, MTL_STAGE_DISPATCH,
                     MTL_STAGE_DISPATCH);
+      if (h->is_multi) {
+         struct kosm_s_multi_prepare *m = (void *)s_reserve(cb, sizeof(*m));
+         *m = h->multi;
+         /* Host unsets compute_pipeline after S_MULTI_PREPARE. */
+         pipeline = 0;
+         continue;
+      }
       hoist_addr(cb, h->table, h->root);
       if (h->pipeline != pipeline) {
          s_object(cb, KOSM_OP_S_COMPUTE_PIPELINE, h->pipeline);
@@ -858,8 +882,8 @@ hoist_flush(struct kosm_cmdbuf *cb)
    }
    hoist_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, MTL_STAGE_DISPATCH,
                  MTL_STAGE_DISPATCH);
-   if (cb->hoist_addr_sent)
-      hoist_addr(cb, h0->table, cb->hoist_addr);
+   if (table_id && cb->hoist_addr_sent)
+      hoist_addr(cb, table_id, cb->hoist_addr);
    /* All stages, not the dispatch alone: the helper may hold an encoder's
     * last barrier for the next encoder only, and the one held before this
     * block was meant for the render encoder that follows it. */
@@ -893,9 +917,15 @@ kosm_hoist_dispatch(mtl_render_encoder *encoder, mtl_argument_table *table,
    /* One table, and the one the stream had at the jump if it had one. */
    if (cb->hoist_table && cb->hoist_table != t->n.h.id)
       return false;
-   if (n && ((const struct kosm_hoist *)util_dynarray_begin(&cb->hoists))->table !=
-               t->n.h.id)
-      return false;
+   if (n) {
+      util_dynarray_foreach(&cb->hoists, struct kosm_hoist, prev) {
+         if (!prev->is_multi) {
+            if (prev->table != t->n.h.id)
+               return false;
+            break;
+         }
+      }
+   }
    struct kosm_hoist h = {
       .table = t->n.h.id,
       .pipeline = p->h.id,
@@ -906,6 +936,72 @@ kosm_hoist_dispatch(mtl_render_encoder *encoder, mtl_argument_table *table,
    util_dynarray_append(&cb->hoists, h);
    rec_retain_obj(cb, t);
    rec_retain_obj(cb, p);
+   return true;
+}
+
+static void raster_flush(struct kosm_cmdbuf *cb);
+
+bool
+kosm_multi_draw_indirect(mtl_render_encoder *encoder,
+                         enum mtl_primitive_type primitive_type,
+                         bool indexed, enum mtl_index_type index_type,
+                         uint64_t index_addr, uint64_t index_bytes,
+                         uint64_t args_addr, uint64_t count_addr,
+                         uint32_t stride, uint32_t max_count)
+{
+   struct kosm_encoder *e = encoder;
+   struct kosm_cmdbuf *cb = e->cb;
+   if (!e->render || cb->encoder != e || !cb->hoist_jump || cb->failed ||
+       !cb->pipeline || !cb->pipeline_multi_draw ||
+       !kosm_device_supports_multi_draw(cb->dev))
+      return false;
+   if (primitive_type > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP ||
+       !max_count || !args_addr || (args_addr & 3u) || (count_addr & 3u) ||
+       (stride & 3u) || stride > KOSM_MULTI_STRIDE_MOST ||
+       stride < (indexed ? 20u : 16u))
+      return false;
+   if (indexed && (!index_addr || !index_bytes ||
+                   (index_addr & (index_type == MTL_INDEX_TYPE_UINT32 ? 3u : 1u)) ||
+                   index_bytes > UINT32_MAX * 4ull))
+      return false;
+   const uint32_t chunks =
+      (max_count + KOSM_MULTI_COUNT_MOST - 1u) / KOSM_MULTI_COUNT_MOST;
+   const uint32_t hoists =
+      util_dynarray_num_elements(&cb->hoists, struct kosm_hoist);
+   if (chunks > KOSM_MULTI_SLOTS - cb->multi_slots ||
+       max_count > KOSM_MULTI_COMMIT_MOST - cb->multi_waiting ||
+       hoists + chunks > 4096u)
+      return false;
+
+   const uint32_t flags =
+      KOSM_DRAW_ARG(primitive_type, indexed ? index_type : 0, 0) |
+      (indexed ? KOSM_MULTI_INDEXED : 0u);
+   raster_flush(cb);
+   uint32_t done = 0;
+   while (done < max_count) {
+      const uint32_t take = MIN2(max_count - done, KOSM_MULTI_COUNT_MOST);
+      const uint32_t slot = cb->multi_slots++;
+      struct kosm_hoist h = {
+         .is_multi = true,
+         .multi = {
+            .hdr = KOSM_HDR(KOSM_OP_S_MULTI_PREPARE,
+                            KOSM_WORDS(struct kosm_s_multi_prepare), slot),
+            .flags = flags,
+            .args = kosm_u64_make(args_addr + (uint64_t)done * stride),
+            .count = kosm_u64_make(count_addr),
+            .stride = stride,
+            .max_count = take,
+            .first = count_addr ? done : 0u,
+            .pad = 0,
+            .index_address = kosm_u64_make(indexed ? index_addr : 0u),
+            .index_length = kosm_u64_make(indexed ? index_bytes : 0u),
+         },
+      };
+      util_dynarray_append(&cb->hoists, h);
+      s_word(cb, KOSM_OP_S_MULTI_DRAW, slot);
+      done += take;
+   }
+   cb->multi_waiting += max_count;
    return true;
 }
 
@@ -1417,6 +1513,7 @@ mtl_render_set_pipeline_state(mtl_render_encoder *encoder,
    s_object(cb, KOSM_OP_S_RENDER_PIPELINE, p->h.id);
    rec_retain_obj(cb, p);
    cb->pipeline = p->h.id;
+   cb->pipeline_multi_draw = p->multi_draw;
 }
 
 void

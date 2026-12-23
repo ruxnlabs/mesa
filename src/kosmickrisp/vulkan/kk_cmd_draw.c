@@ -3279,6 +3279,77 @@ kk_count_draw(struct kk_cmd_buffer *cmd, const struct kk_draw_command *data,
                           &a, sizeof(a));
 }
 
+#if KK_REMOTE
+static bool
+kk_has_active_stats(struct kk_cmd_buffer *cmd)
+{
+   const uint64_t *stats = cmd->state.gfx.descriptors.root.statistics;
+   return !cmd->in_meta &&
+          (stats[KK_STAT(INPUT_ASSEMBLY_VERTICES)] ||
+           stats[KK_STAT(INPUT_ASSEMBLY_PRIMITIVES)] ||
+           stats[KK_STAT(TESSELLATION_CONTROL_SHADER_PATCHES)] ||
+           stats[KK_STAT(CLIPPING_INVOCATIONS)] ||
+           stats[KK_STAT(CLIPPING_PRIMITIVES)]);
+}
+
+static bool
+kk_try_kosm_multi_indirect(struct kk_cmd_buffer *cmd,
+                           struct kk_draw_command *data)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   if (!kosm_device_supports_multi_draw(dev->mtl_handle))
+      return false;
+   if (!data->indirect || data->draw_count < 32u ||
+       data->indirect_command.stride > 4096u ||
+       (data->indirect_command.stride & 3u) ||
+       data->indirect_command.stride < (data->indexed ? 20u : 16u))
+      return false;
+   if (cmd->state.cond_render.enabled || data->upload_mask ||
+       kk_has_active_stats(cmd))
+      return false;
+   if (data->predicate_count > 1u ||
+       (data->predicate_count == 1u &&
+        data->predicate_op[0] != KK_PREDICATE_GT_DRAW_ID))
+      return false;
+   if (cmd->state.shaders[MESA_SHADER_TESS_EVAL] || kk_gs_info(cmd) ||
+       mesa_prim_has_adjacency(data->prim) ||
+       unroll_reason(cmd, data) != KK_UNROLL_NONE)
+      return false;
+   if (data->indexed && data->index_buffer_el_size_B != 2u &&
+       data->index_buffer_el_size_B != 4u)
+      return false;
+
+   enum mtl_primitive_type prim = mesa_prim_to_mtl_primitive_type(data->prim);
+   if (prim > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP)
+      return false;
+
+   struct kk_addr_range index_range = {0};
+   enum mtl_index_type idx_type = MTL_INDEX_TYPE_UINT16;
+   if (data->indexed) {
+      index_range = kk_sanitize_index_range(cmd, data->index_buffer);
+      idx_type =
+         index_size_in_bytes_to_mtl_index_type(data->index_buffer_el_size_B);
+   }
+
+   mtl_render_encoder *enc = cs_get_render(cmd);
+   if (!enc)
+      return false;
+   const uint64_t count_addr =
+      data->predicate_count == 1u ? data->predicate_addr[0] : 0u;
+   if (!kosm_multi_draw_indirect(enc, prim, data->indexed, idx_type,
+                                 index_range.addr, index_range.range,
+                                 data->indirect_command.addr, count_addr,
+                                 data->indirect_command.stride,
+                                 data->draw_count))
+      return false;
+
+   if (cmd->state.shaders[MESA_SHADER_FRAGMENT])
+      kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_VERTEX);
+   return true;
+}
+#endif
+
 static void
 kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
                  const uint32_t *draw_ids)
@@ -3292,6 +3363,11 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    data->restart_index = dyn->ia.primitive_restart_index;
    data->flatshade_first =
       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+
+#if KK_REMOTE
+   if (kk_try_kosm_multi_indirect(cmd, data))
+      return;
+#endif
 
    /* Convert to indirect and process predicates. Skip draw if we fail. */
    bool draw_was_predicated = data->predicate_count > 0;

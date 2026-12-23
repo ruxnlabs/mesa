@@ -1363,6 +1363,57 @@ logic_colors(id descriptor, MTLRenderPipelineColorAttachmentDescriptorArray *arr
    }
 }
 
+static bool
+void_vertex_refused(NSError *e)
+{
+   return [e.localizedDescription containsString:@"RasterizationEnabled is true"] &&
+          [e.localizedDescription containsString:@"return type is void"];
+}
+
+static void
+build_render(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl,
+             MTL4RenderPipelineDescriptor *d, bool multi)
+{
+   [p->compiler newRenderPipelineStateWithDescriptor:d
+                                 compilerTaskOptions:copy_options(p)
+                                   completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
+                                      if (!s && d.rasterizationEnabled && void_vertex_refused(e)) {
+                                         d.rasterizationEnabled = NO;
+                                         build_render(p, pl, d, multi);
+                                         return;
+                                      }
+                                      if (!s && multi) {
+                                         d.supportIndirectCommandBuffers =
+                                            MTL4IndirectCommandBufferSupportStateDisabled;
+                                         build_render(p, pl, d, false);
+                                         return;
+                                      }
+                                      pl->multi = multi;
+                                      pipeline_ended(pl, s, e, "render", d);
+                                   }];
+}
+
+static void
+build_logic_render(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl,
+                   MTLRenderPipelineDescriptor *d, bool multi)
+{
+   [p->device newRenderPipelineStateWithDescriptor:d
+         completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
+            if (!s && d.rasterizationEnabled && void_vertex_refused(e)) {
+               d.rasterizationEnabled = NO;
+               build_logic_render(p, pl, d, multi);
+               return;
+            }
+            if (!s && multi) {
+               d.supportIndirectCommandBuffers = NO;
+               build_logic_render(p, pl, d, false);
+               return;
+            }
+            pl->multi = multi;
+            pipeline_ended(pl, s, e, "logic render", nil);
+         }];
+}
+
 struct kosm_host_pipeline *
 kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_create_render_pipeline *rec,
                          mtl_function_descriptor *vertex, mtl_function_descriptor *fragment)
@@ -1422,19 +1473,7 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
             d.alphaToCoverageEnabled = (arg & KOSM_PL_ALPHA_TO_COVERAGE) != 0;
             logic_colors(d, d.colorAttachments, r.color_format, r.blend, arg);
             d.supportIndirectCommandBuffers = multi;
-            [p->device newRenderPipelineStateWithDescriptor:d
-                  completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
-                     if (s || !multi) {
-                        pl->multi = multi;
-                        pipeline_ended(pl, s, e, "logic render", nil);
-                        return;
-                     }
-                     d.supportIndirectCommandBuffers = NO;
-                     [p->device newRenderPipelineStateWithDescriptor:d
-                           completionHandler:^(id<MTLRenderPipelineState> s2, NSError *e2) {
-                              pipeline_ended(pl, s2, e2, "logic render", nil);
-                           }];
-                  }];
+            build_logic_render(p, pl, d, multi);
             return;
          }
          MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
@@ -1450,22 +1489,7 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
          if (multi)
             d.supportIndirectCommandBuffers = MTL4IndirectCommandBufferSupportStateEnabled;
          /* depth_format, stencil_format: MTL4RenderPipelineDescriptor has none. */
-         [p->compiler newRenderPipelineStateWithDescriptor:d
-                                       compilerTaskOptions:copy_options(p)
-                                         completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
-                                            if (s || !multi) {
-                                               pl->multi = multi;
-                                               pipeline_ended(pl, s, e, "render", d);
-                                               return;
-                                            }
-                                            d.supportIndirectCommandBuffers =
-                                               MTL4IndirectCommandBufferSupportStateDisabled;
-                                            [p->compiler newRenderPipelineStateWithDescriptor:d
-                                                                          compilerTaskOptions:copy_options(p)
-                                                                            completionHandler:^(id<MTLRenderPipelineState> s2, NSError *e2) {
-                                                                               pipeline_ended(pl, s2, e2, "render", d);
-                                                                            }];
-                                         }];
+         build_render(p, pl, d, multi);
       }
    };
    if (slot) {

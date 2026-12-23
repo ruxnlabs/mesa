@@ -110,6 +110,9 @@ struct kk_device {
       struct list_head chunks; /* struct kk_buffer_chunk */
    } buffer_pages;
 
+   /* Cached 2 MiB pageless scratch BOs across all command pools (atomic). */
+   uint32_t cached_gpu_bos;
+
    struct kk_precompiled_cache precompiled_cache;
 
    bool has_queue;

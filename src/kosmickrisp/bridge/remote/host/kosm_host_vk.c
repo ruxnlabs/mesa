@@ -8654,6 +8654,7 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
    pthread_mutex_unlock(&vk->complete_lock);
 
    atomic_fetch_add(&c->host->st.commits, 1);
+   atomic_fetch_add_explicit(&c->commits_made, 1, memory_order_relaxed);
    return KOSM_ERR_NONE;
 }
 

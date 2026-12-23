@@ -280,13 +280,31 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
    pthread_mutex_unlock(&h->ctx_lock);
    if (answer)
       kh_maybe_irq(c, KOSM_WAIT_CLOSE);
-   kh_log(h, KOSM_HOST_LOG_INFO,
-          "ctx %u closed (pid %u; buffers of its own made: %u, %llu bytes; "
-          "of them over ranges: %u, %llu bytes; ranges: %u, %llu bytes)",
-          c->index, c->pid, c->buffers_made,
-          (unsigned long long)c->buffer_bytes_made, c->range_buffers_made,
-          (unsigned long long)c->range_buffer_bytes_made, c->ranges_made,
-          (unsigned long long)c->range_bytes_made);
+   if (atomic_load_explicit(&c->is_vk_split, memory_order_relaxed)) {
+      kh_log(h, KOSM_HOST_LOG_INFO,
+             "ctx %u closed (pid %u; commits: %llu; "
+             "buffers of its own made: %u, %llu bytes; "
+             "of them over ranges: %u, %llu bytes; ranges: %u, %llu bytes)",
+             c->index, c->pid,
+             (unsigned long long)atomic_load_explicit(&c->commits_made, memory_order_relaxed),
+             c->buffers_made,
+             (unsigned long long)c->buffer_bytes_made, c->range_buffers_made,
+             (unsigned long long)c->range_buffer_bytes_made, c->ranges_made,
+             (unsigned long long)c->range_bytes_made);
+   } else {
+      kh_log(h, KOSM_HOST_LOG_INFO,
+             "ctx %u closed (pid %u; commits: %llu, render passes: %llu, encode (incl. waits): %llu us; "
+             "buffers of its own made: %u, %llu bytes; "
+             "of them over ranges: %u, %llu bytes; ranges: %u, %llu bytes)",
+             c->index, c->pid,
+             (unsigned long long)atomic_load_explicit(&c->commits_made, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&c->render_passes_made, memory_order_relaxed),
+             (unsigned long long)(atomic_load_explicit(&c->encode_ns_total, memory_order_relaxed) / 1000u),
+             c->buffers_made,
+             (unsigned long long)c->buffer_bytes_made, c->range_buffers_made,
+             (unsigned long long)c->range_buffer_bytes_made, c->ranges_made,
+             (unsigned long long)c->range_bytes_made);
+   }
    if (done)
       free(c);
    else

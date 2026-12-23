@@ -2532,12 +2532,14 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
       if (c->staged_count >= max_c || c->staged_cmds >= KH_COALESCE_MAX_CMDS)
          kh_staged_flush(c);
       atomic_fetch_add(&c->host->st.commits, 1);
+      atomic_fetch_add_explicit(&c->commits_made, 1, memory_order_relaxed);
       return KOSM_ERR_NONE;
    }
    uint32_t err = hand(c, queue, w);
    if (err)
       return err;
    atomic_fetch_add(&c->host->st.commits, 1);
+   atomic_fetch_add_explicit(&c->commits_made, 1, memory_order_relaxed);
    return KOSM_ERR_NONE;
 }
 
@@ -3398,15 +3400,33 @@ static uint32_t
 stream_next(struct kh_stream *s)
 {
    struct kh_region *r = s->r;
-   if (s->pos + 4 > r->size)
+   if (s->pos + 4 > r->size) {
+      snprintf(s->why, sizeof(s->why),
+               "stream header past end of region (pos 0x%llx, size 0x%llx)",
+               (unsigned long long)s->pos, (unsigned long long)r->size);
       return KOSM_ERR_STREAM;
+   }
    uint32_t h0 = *(volatile uint32_t *)(r->ptr + s->pos);
    uint32_t words = kosm_hdr_words(h0);
-   if (words == 0 || s->pos + words * 4ull > r->size)
+   if (words == 0) {
+      snprintf(s->why, sizeof(s->why),
+               "empty stream record header (0x%08x at pos 0x%llx)", h0,
+               (unsigned long long)s->pos);
       return KOSM_ERR_STREAM;
+   }
+   if (s->pos + words * 4ull > r->size) {
+      snprintf(s->why, sizeof(s->why),
+               "stream record past end of region (%u words at pos 0x%llx, size 0x%llx)",
+               words, (unsigned long long)s->pos, (unsigned long long)r->size);
+      return KOSM_ERR_STREAM;
+   }
    memcpy(s->rec, r->ptr + s->pos, words * 4u);
-   if (s->rec[0] != h0)
+   if (s->rec[0] != h0) {
+      snprintf(s->why, sizeof(s->why),
+               "stream header changed during read at pos 0x%llx",
+               (unsigned long long)s->pos);
       return KOSM_ERR_STREAM; /* changed while we read it */
+   }
    s->words = words;
    if (s->mesh_left) {
       s->mesh_bytes += words * 4u;
@@ -3422,11 +3442,27 @@ static uint32_t
 stream_at(struct kh_stream *s, struct kosm_ref ref)
 {
    struct kh_region *r = kh_region_get(s->c, ref.region);
-   if (!r || !(r->flags & KOSM_REGION_STREAMS) || (ref.offset & 3) ||
-       ref.offset >= r->size)
+   if (!r) {
+      snprintf(s->why, sizeof(s->why), "stream region %u gone", ref.region);
       return KOSM_ERR_STREAM;
-   if (++s->chunks > KOSM_MAX_STREAM_CHUNKS)
+   }
+   if (!(r->flags & KOSM_REGION_STREAMS)) {
+      snprintf(s->why, sizeof(s->why),
+               "region %u is not a stream region (flags 0x%x)", ref.region,
+               r->flags);
       return KOSM_ERR_STREAM;
+   }
+   if ((ref.offset & 3) || ref.offset >= r->size) {
+      snprintf(s->why, sizeof(s->why),
+               "bad stream offset 0x%x in region %u (size 0x%llx)",
+               ref.offset, ref.region, (unsigned long long)r->size);
+      return KOSM_ERR_STREAM;
+   }
+   if (++s->chunks > KOSM_MAX_STREAM_CHUNKS) {
+      snprintf(s->why, sizeof(s->why), "stream exceeded %u chunks",
+               KOSM_MAX_STREAM_CHUNKS);
+      return KOSM_ERR_STREAM;
+   }
    s->r = r;
    s->pos = ref.offset;
    return KOSM_ERR_NONE;
@@ -4032,6 +4068,7 @@ render_begin(struct kh_stream *s)
          rp_reset_dirty_state(s);
          atomic_fetch_add_explicit(&s->c->host->st.rp_total, 1, memory_order_relaxed);
          atomic_fetch_add_explicit(&s->c->host->st.rp_merged, 1, memory_order_relaxed);
+         atomic_fetch_add_explicit(&s->c->render_passes_made, 1, memory_order_relaxed);
          return KOSM_ERR_NONE;
       }
       end_encoder(s);
@@ -4127,6 +4164,7 @@ render_begin(struct kh_stream *s)
          err = KOSM_ERR_RANGE;
       } else {
          s->enc_kind = 1;
+         atomic_fetch_add_explicit(&s->c->render_passes_made, 1, memory_order_relaxed);
          if (s->batch)
             s->batch->encoders++;
          s->rp_deferred = false;
@@ -6084,6 +6122,7 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
    void *pool = kh_x_pool_push();
    uint32_t err = KOSM_ERR_NONE;
    uint64_t commit_records = 0;
+   const uint64_t enc_t0 = kh_now_ns();
    struct kh_batch batch = {.allocator = q->cur_alloc->mtl};
    struct kh_stream s;
    for (uint32_t i = 0; i < w->count && !err; i++) {
@@ -6119,6 +6158,8 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       commit_records += s.records;
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
+   atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
+                             memory_order_relaxed);
    q->coalesce.encoding = false;
    kh_x_pool_drain(&pool);
 
@@ -6243,6 +6284,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    const bool use_imp = kh_imp_cache_enabled();
    void *pool = kh_x_pool_push();
    uint32_t err = KOSM_ERR_NONE;
+   const uint64_t enc_t0 = kh_now_ns();
    struct kh_batch batch = {.allocator = q->cur_alloc->mtl};
    struct kh_stream s;
    for (uint32_t i = 0; i < w->count && !err; i++) {
@@ -6272,6 +6314,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          mtl_end_command_buffer(s.cmd);
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
+   atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
+                             memory_order_relaxed);
    if (err) {
       /* the stream record's words in the line (this thread's own
        * text: c->what and c->why are the ring thread's) */
