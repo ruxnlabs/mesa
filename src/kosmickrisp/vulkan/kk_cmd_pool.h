@@ -16,6 +16,8 @@
 
 #define KK_CMD_BO_SIZE            (1024 * 128)
 #define KK_CMD_POOL_BO_MAX        32
+#define KK_CMD_POOL_GPU_BO_MAX    64
+#define KK_DEV_GPU_BO_MAX         128
 #define KK_CMD_POOL_CMD_BUF_MAX   8
 #define KK_CMD_POOL_ALLOCATOR_MAX 16
 
@@ -34,8 +36,8 @@ struct kk_cmd_pool {
    struct list_head free_bos;
    uint32_t num_free_bos;
 
-   /* 1-slot cached 2 MiB private scratch BO for kk_pool_alloc_gpu */
-   struct kk_bo *free_gpu_bo;
+   /* Cached 2 MiB private scratch BOs for kk_pool_alloc_gpu */
+   struct util_dynarray free_gpu_bos;
 
    struct {
       struct util_dynarray free_allocators;

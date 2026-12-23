@@ -133,6 +133,27 @@ kk_push_cache_release(struct kk_cmd_buffer *cmd, bool release_resources)
    cmd->state.cs.descriptors.push_dirty = 0u;
 }
 
+static bool
+kk_cmd_pool_try_cache_gpu_bo(struct kk_device *dev, struct kk_cmd_pool *pool,
+                             struct kk_bo *bo)
+{
+   if (!bo->pageless || bo->size_B != (2u << 20) ||
+       util_dynarray_num_elements(&pool->free_gpu_bos, struct kk_bo *) >=
+          KK_CMD_POOL_GPU_BO_MAX)
+      return false;
+
+   uint32_t cur = __atomic_load_n(&dev->cached_gpu_bos, __ATOMIC_RELAXED);
+   while (cur < KK_DEV_GPU_BO_MAX) {
+      if (__atomic_compare_exchange_n(&dev->cached_gpu_bos, &cur, cur + 1u,
+                                      true, __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED)) {
+         util_dynarray_append(&pool->free_gpu_bos, bo);
+         return true;
+      }
+   }
+   return false;
+}
+
 static void
 kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd,
                          bool release_resources)
@@ -185,19 +206,16 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd,
    }
 
    if (cmd->gpu_bo != NULL) {
-      if (pool_reuse && cmd->gpu_bo->size_B == (2u << 20) &&
-          pool->free_gpu_bo == NULL) {
-         pool->free_gpu_bo = cmd->gpu_bo;
-      } else {
+      if (!pool_reuse || !kk_cmd_pool_try_cache_gpu_bo(dev, pool, cmd->gpu_bo))
          kk_destroy_bo(dev, cmd->gpu_bo);
-      }
       cmd->gpu_bo = NULL;
    }
    cmd->gpu_offset = 0u;
 
-   /* Release all non-standard large BOs */
+   /* Return 2 MiB pageless scratch chunks to the pool cache; destroy others */
    util_dynarray_foreach(&cmd->large_bos, struct kk_bo *, bo) {
-      kk_destroy_bo(dev, *bo);
+      if (!pool_reuse || !kk_cmd_pool_try_cache_gpu_bo(dev, pool, *bo))
+         kk_destroy_bo(dev, *bo);
    }
    kk_dynarray_reset(&cmd->large_bos, release_resources);
    kk_dynarray_reset(&cmd->post_render_writes, release_resources);
@@ -1356,12 +1374,11 @@ kk_pool_alloc_gpu(struct kk_cmd_buffer *cmd, uint32_t size_B,
       const uint32_t chunk_B = 2u << 20;
       const uint32_t alloc_B = MAX2(chunk_B, size_B);
       struct kk_bo *buffer = NULL;
-      if (size_B <= chunk_B && cmd->gpu_bo == NULL &&
-          kk_cmd_reset_pool_enabled()) {
+      if (size_B <= chunk_B && kk_cmd_reset_pool_enabled()) {
          struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
-         if (pool->free_gpu_bo != NULL) {
-            buffer = pool->free_gpu_bo;
-            pool->free_gpu_bo = NULL;
+         if (util_dynarray_num_elements(&pool->free_gpu_bos, struct kk_bo *) > 0) {
+            buffer = util_dynarray_pop(&pool->free_gpu_bos, struct kk_bo *);
+            __atomic_fetch_sub(&dev->cached_gpu_bos, 1u, __ATOMIC_RELAXED);
          }
       }
       if (buffer == NULL) {
