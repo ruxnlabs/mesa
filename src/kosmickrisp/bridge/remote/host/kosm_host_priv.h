@@ -399,6 +399,9 @@ struct kh_ctx {
    uint64_t range_bytes_made;         /* their sizes */
    uint32_t range_buffers_made;       /* buffers_made's part over such heaps */
    uint64_t range_buffer_bytes_made;
+   _Atomic uint64_t commits_made;
+   _Atomic uint64_t render_passes_made;
+   _Atomic uint64_t encode_ns_total;
    uint64_t block_size;
    /* layout from K_CTX_OPEN, checked */
    uint32_t ring_offset, ring_size;

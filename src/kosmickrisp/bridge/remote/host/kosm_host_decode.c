@@ -2532,12 +2532,14 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
       if (c->staged_count >= max_c || c->staged_cmds >= KH_COALESCE_MAX_CMDS)
          kh_staged_flush(c);
       atomic_fetch_add(&c->host->st.commits, 1);
+      atomic_fetch_add_explicit(&c->commits_made, 1, memory_order_relaxed);
       return KOSM_ERR_NONE;
    }
    uint32_t err = hand(c, queue, w);
    if (err)
       return err;
    atomic_fetch_add(&c->host->st.commits, 1);
+   atomic_fetch_add_explicit(&c->commits_made, 1, memory_order_relaxed);
    return KOSM_ERR_NONE;
 }
 
@@ -4066,6 +4068,7 @@ render_begin(struct kh_stream *s)
          rp_reset_dirty_state(s);
          atomic_fetch_add_explicit(&s->c->host->st.rp_total, 1, memory_order_relaxed);
          atomic_fetch_add_explicit(&s->c->host->st.rp_merged, 1, memory_order_relaxed);
+         atomic_fetch_add_explicit(&s->c->render_passes_made, 1, memory_order_relaxed);
          return KOSM_ERR_NONE;
       }
       end_encoder(s);
@@ -4161,6 +4164,7 @@ render_begin(struct kh_stream *s)
          err = KOSM_ERR_RANGE;
       } else {
          s->enc_kind = 1;
+         atomic_fetch_add_explicit(&s->c->render_passes_made, 1, memory_order_relaxed);
          if (s->batch)
             s->batch->encoders++;
          s->rp_deferred = false;
@@ -6118,6 +6122,7 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
    void *pool = kh_x_pool_push();
    uint32_t err = KOSM_ERR_NONE;
    uint64_t commit_records = 0;
+   const uint64_t enc_t0 = kh_now_ns();
    struct kh_batch batch = {.allocator = q->cur_alloc->mtl};
    struct kh_stream s;
    for (uint32_t i = 0; i < w->count && !err; i++) {
@@ -6153,6 +6158,8 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       commit_records += s.records;
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
+   atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
+                             memory_order_relaxed);
    q->coalesce.encoding = false;
    kh_x_pool_drain(&pool);
 
@@ -6277,6 +6284,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    const bool use_imp = kh_imp_cache_enabled();
    void *pool = kh_x_pool_push();
    uint32_t err = KOSM_ERR_NONE;
+   const uint64_t enc_t0 = kh_now_ns();
    struct kh_batch batch = {.allocator = q->cur_alloc->mtl};
    struct kh_stream s;
    for (uint32_t i = 0; i < w->count && !err; i++) {
@@ -6306,6 +6314,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          mtl_end_command_buffer(s.cmd);
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
+   atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
+                             memory_order_relaxed);
    if (err) {
       /* the stream record's words in the line (this thread's own
        * text: c->what and c->why are the ring thread's) */

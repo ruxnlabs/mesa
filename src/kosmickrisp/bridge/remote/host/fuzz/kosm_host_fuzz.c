@@ -320,7 +320,7 @@ ctx_of(uint32_t i)
 static bool
 ctx_dead(struct kh_ctx *c)
 {
-   return !c || atomic_load(&c->refused);
+   return !c || (atomic_load(&c->refused) && ld32(&c->hdr->state) == KOSM_STATE_REFUSED);
 }
 
 /* every record written so far decoded (ring_tail), or the context refused */
@@ -2148,6 +2148,84 @@ test_pipe_async(void)
    ctx_consumed(X);
    if (ctx_dead(cx) || atomic_load(&H->st.refusals) != 0)
       fail("async pipeline commit refused or skipped draws");
+
+   /* 1b. Void vertex shader with rasterization=1 (LAB-121): host retries with
+    *     rasterizationEnabled=NO so the draw runs and writes the output buffer. */
+   struct kh_region *xr1 = kh_region_get(cx, 1);
+   if (!xr1 || !xr1->ptr || !xr1->gpu)
+      fail("missing region 1 on void-VS context");
+   const uint32_t void_out_off = 32768;
+   memset(xr1->ptr + void_out_off, 0, 16);
+   struct kosm_create_argument_table vat = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_ARGUMENT_TABLE, KOSM_WORDS(vat), 1),
+      .id = 12, .max_buffers = 2,
+   };
+   rput(X, &vat, sizeof(vat));
+   const char *void_vs_src =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "vertex void vs_void(device uint *out [[buffer(0)]], uint vid [[vertex_id]]) {\n"
+      "   out[vid] = 0x12345678u + vid;\n"
+      "}\n";
+   kh_pipe_async_test_hold_ms = 0;
+   pipe_submit_msl(X, 24576, 30, 31, "vs_void", void_vs_src);
+   pipe_submit_render(X, 32, 31, 0);
+   struct {
+      struct kosm_s_begin begin;
+      struct kosm_s_render_begin r_begin;
+      struct kosm_attachment att;
+      uint32_t r_pipe;
+      struct kosm_s_addr addr;
+      struct kosm_s_table tbl;
+      struct kosm_s_draw_short draw;
+      uint32_t r_end;
+      uint32_t end;
+   } vstream = {
+      .begin.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(struct kosm_s_begin), 0),
+      .r_begin = {
+         .hdr = KOSM_HDR(KOSM_OP_S_RENDER_BEGIN,
+                         KOSM_WORDS(struct kosm_s_render_begin) + KOSM_WORDS(struct kosm_attachment),
+                         1u /* color 0 */),
+         .width = 16, .height = 16, .layers = 1, .samples = 1,
+      },
+      .att = {
+         .texture = 10,
+         .actions = (0u << KOSM_ATT_LOAD_SHIFT) | (1u << KOSM_ATT_STORE_SHIFT),
+      },
+      .r_pipe = KOSM_HDR(KOSM_OP_S_RENDER_PIPELINE, 1, 32),
+      .addr = {
+         .hdr = KOSM_HDR(KOSM_OP_S_ADDR, KOSM_WORDS(struct kosm_s_addr), 0),
+         .table = 12,
+         .address = kosm_u64_make(xr1->gpu + void_out_off),
+      },
+      .tbl = {
+         .hdr = KOSM_HDR(KOSM_OP_S_RENDER_TABLE, KOSM_WORDS(struct kosm_s_table),
+                         MTL_RENDER_STAGE_VERTEX),
+         .table = 12,
+      },
+      .draw = {
+         .hdr = KOSM_HDR(KOSM_OP_S_DRAW_SHORT, KOSM_WORDS(struct kosm_s_draw_short),
+                         MTL_PRIMITIVE_TYPE_TRIANGLE),
+         .vertex_start = 0, .vertex_count = 3,
+      },
+      .r_end = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0),
+      .end = KOSM_HDR(KOSM_OP_S_END, 1, 0),
+   };
+   const uint32_t void_stream_off = 28672;
+   region_write(X, 1, void_stream_off, &vstream, sizeof(vstream));
+   uint32_t vcm[6] = {KOSM_OP_COMMIT | 6u << 8, 0, 2, 0, 1, void_stream_off};
+   rput(X, vcm, sizeof(vcm));
+   WAIT("void VS commit", ctx_dead(cx) || ld(&cx->hdr->completed[0]) >= 2);
+   ctx_consumed(X);
+   uint32_t got[3];
+   memcpy(got, xr1->ptr + void_out_off, sizeof(got));
+   if (ctx_dead(cx) || atomic_load(&H->st.refusals) != 0 ||
+       got[0] != 0x12345678u || got[1] != 0x12345679u || got[2] != 0x1234567au)
+      fail("void VS buffer write failed or refused (LAB-121)");
+   /* Also verify pipeline refusal count stayed 0 (no silent fallback refusal). */
+   struct kosm_host_pipeline_stats pstats;
+   kosm_host_pipelines_stats(H->pipelines, &pstats);
+   if (pstats.refused != 0)
+      fail("void VS left pipeline refusal count non-zero");
 
    /* 2. Early DESTROY while library/function/pipeline are still pending. */
    const char *cs_early =
