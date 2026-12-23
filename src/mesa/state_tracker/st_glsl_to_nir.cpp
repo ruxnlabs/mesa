@@ -572,6 +572,8 @@ st_link_glsl_to_nir(struct gl_context *ctx,
 
          assert(!prog->nir);
          prog->nir = _mesa_spirv_to_nir(ctx, shader_program, shader->Stage, options);
+         if (!prog->nir)
+            return GL_FALSE;
       } else {
          assert(prog->nir);
          prog->nir->info.name =

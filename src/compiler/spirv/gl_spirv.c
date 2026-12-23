@@ -234,7 +234,7 @@ spirv_verify_gl_specialization_constants(
                                               &options);
 
    if (b == NULL)
-      return false;
+      return SPIRV_VERIFY_PARSER_ERROR;
 
    /* See also _vtn_fail() */
    if (vtn_setjmp(b->fail_jump)) {

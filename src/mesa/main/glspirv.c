@@ -231,6 +231,15 @@ _mesa_spirv_link_shaders(struct gl_context *ctx, struct gl_shader_program *prog)
    }
 }
 
+static void
+spirv_link_log(void *data, enum nir_spirv_debug_level level,
+               size_t offset, const char *msg)
+{
+   struct gl_shader_program_data *d = data;
+   if (level == NIR_SPIRV_DEBUG_LEVEL_ERROR)
+      ralloc_asprintf_append(&d->InfoLog, "%s\n", msg);
+}
+
 nir_shader *
 _mesa_spirv_to_nir(struct gl_context *ctx,
                    const struct gl_shader_program *prog,
@@ -276,6 +285,7 @@ _mesa_spirv_to_nir(struct gl_context *ctx,
       .shared_addr_format = nir_address_format_32bit_offset,
 
       .group_non_uniform_subgroup_size = ctx->screen->caps.shader_subgroup_size,
+      .debug = { .func = spirv_link_log, .private_data = prog->data },
    };
 
    nir_shader *nir =
@@ -287,7 +297,8 @@ _mesa_spirv_to_nir(struct gl_context *ctx,
                    options);
    vtn_free_specialization(spec);
 
-   assert(nir);
+   if (!nir)
+      return NULL;
    assert(nir->info.stage == stage);
 
    nir->options = options;
