@@ -82,6 +82,7 @@ struct air_binding {
     * for a buffer's length. It is SPIRV-Cross's spvBufferSizeConstants,
     * at the slot SPIRV-Cross gives it. */
    bool buffer_sizes;
+   bool query_sbt;
    /* A texture: its type as Metal's source would name it. */
    char type_name[48];
    char name[48];
@@ -115,6 +116,8 @@ struct air_shader_info {
    struct air_binding bindings[AIR_MAX_BINDINGS];
    unsigned num_bindings;
    unsigned num_ray_queries;
+   bool indirect_ray_queries;
+   bool uses_query_sbt;
 
    /* Vertex: the attributes the function reads. */
    struct air_io inputs[AIR_MAX_IO];
@@ -182,6 +185,9 @@ struct air_options {
     * with the winding turned too. */
    bool flip_y;
    bool ray_query;
+   /* Byte offset of the query SBT directory pointer in buffer 0. With
+    * zero, standalone shaders take the directory as a separate binding. */
+   uint32_t query_sbt_offset;
 
    /* A local array of more bytes than this that is indexed by a variable
     * goes to the function's own memory, an alloca, in place of a choice

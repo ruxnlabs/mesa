@@ -438,6 +438,10 @@ kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
    if (kk_air_atomic64_lock_bytes())
       options.atomic64_locks_offset =
          offsetof(struct kk_root_descriptor_table, atomic_locks);
+   /* Defined by the guest once it populates the SBT directory pointer. */
+#ifdef KK_QUERY_SBT_OFFSET
+   options.query_sbt_offset = KK_QUERY_SBT_OFFSET;
+#endif
    const char *rq = getenv("KK_KOSM_RAY_QUERY");
    options.ray_query = rq && !strcmp(rq, "1");
    char *error = NULL;
@@ -483,13 +487,17 @@ kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
       fprintf(stderr, "kk: air: %s\n", error ? error : "lowering failed");
       goto out;
    }
+   if (info->uses_query_sbt && !options.query_sbt_offset) {
+      fprintf(stderr, "kk: air: no instance SBT directory in the root table\n");
+      goto out;
+   }
    if (info->num_bindings) {
       fprintf(stderr, "kk: air: the shader still names %u bindings\n",
               info->num_bindings);
       goto out;
    }
    /* The argument table's buffers, as Metal's source declares them. */
-   if (state.uses_slot[0] || info->uses_atomic64_locks)
+   if (state.uses_slot[0] || info->uses_atomic64_locks || info->uses_query_sbt)
       add_buffer(info, 0, 8, "buf0");
    if (state.uses_slot[1])
       add_buffer(info, 1, 4096 * 8, "sampler_table");
