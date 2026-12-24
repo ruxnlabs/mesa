@@ -313,6 +313,13 @@ enum kosm_op {
    KOSM_OP_S_BUILD_AS = 0x7a,
    KOSM_OP_S_BIND_AS = 0x7b,
 
+   /* RT v2 (KOSM_FEATURE2_RT_V2): kosm_records.h */
+   KOSM_OP_QUERY_AS_SIZES2 = 0x0e,
+   KOSM_OP_CREATE_AS2 = 0x0f,
+   KOSM_OP_S_BUILD_AS2 = 0x7c,
+   KOSM_OP_S_COPY_AS = 0x7d,
+   KOSM_OP_S_WRITE_AS_SIZE = 0x7e,
+
    KOSM_OP_EXTENDED = 0xff,
 };
 
@@ -391,6 +398,16 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 #define KOSM_FEATURE_VDEC_IOSURFACE    (1u << 26)
 /* S_MULTI_PREPARE, S_MULTI_DRAW and KOSM_PL_MULTI_DRAW. */
 #define KOSM_FEATURE_MULTI_DRAW        (1u << 27)
+/* Bits 28..31 are free and kept for what the guest's kernel must know; what
+ * only a process reads goes into features2. */
+
+/* kosm_caps.features2: 0 from every helper before it had a name (pad0), so
+ * a set bit needs no other sign. A guest ignores bits it does not know. */
+#define KOSM_FEATURE2_RT_V2            (1u << 0) /* the RT v2 records and kosm_rt_caps */
+/* Metal's supportsRaytracingFromRender: vertex, fragment, object and mesh
+ * functions may run ray queries. Without it only kernels may. Only together
+ * with KOSM_FEATURE_RAY_QUERY or KOSM_FEATURE2_RT_V2. */
+#define KOSM_FEATURE2_RT_RENDER        (1u << 1)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
@@ -411,7 +428,7 @@ struct kosm_caps {
    uint32_t max_region_size;           /* bytes, <= 4 GiB - KOSM_HOST_PAGE */
    uint32_t os_version;                /* the Mac's macOS: major << 16 |
                                           minor << 8 | patch (1.1) */
-   uint32_t pad0;
+   uint32_t features2;                 /* KOSM_FEATURE2_*; was pad0, 0 */
    /* log2 of minimumLinearTextureAlignmentForPixelFormat, by MTLPixelFormat;
     * 0xff: no linear texture of that format. */
    uint8_t linear_align_log2[KOSM_PIXEL_FORMATS];
@@ -421,6 +438,7 @@ KOSM_STATIC_ASSERT(offsetof(struct kosm_caps, registry_id) == 96, "caps");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_caps, apple_family) == 128, "caps");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_caps, max_region_size) == 172, "caps");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_caps, os_version) == 176, "caps");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_caps, features2) == 180, "caps");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_caps, linear_align_log2) == 184, "caps");
 
 /* kosm_device_page.helper_state */
@@ -474,6 +492,30 @@ KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, clock_seq) == 384, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, counter_frequency) == 416, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, caps) == 512, "caps at 512");
 KOSM_STATIC_ASSERT(sizeof(struct kosm_device_page) <= KOSM_HOST_PAGE, "one page");
+
+/* In the device page, on lines of its own behind kosm_device_page: written
+ * by the helper before magic, there only with KOSM_FEATURE2_RT_V2. */
+#define KOSM_RT_CAPS_OFFSET 1408u
+struct kosm_rt_caps {
+   uint32_t bytes;            /* of this structure written; more is a later helper's */
+   uint32_t flags;            /* 0 */
+   uint32_t max_geometries;   /* what this helper takes, at most the ...MOST below */
+   uint32_t max_instances;
+   uint32_t max_primitives;
+   uint32_t max_structures;   /* alive in a context */
+   uint32_t max_primitive_data; /* bytes a primitive */
+   uint32_t scratch_align;    /* KOSM_AS2_SCRATCH_ALIGN or less */
+   uint64_t vertex_formats;   /* bit n: KOSM_AS_FORMAT_* n */
+   uint64_t max_as_bytes;     /* of one structure */
+   uint64_t budget_bytes;     /* of a context's structures together */
+   uint64_t pad[9];
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_rt_caps) == KOSM_LINE, "rt caps");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_rt_caps, vertex_formats) == 32, "rt caps");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_rt_caps, budget_bytes) == 48, "rt caps");
+KOSM_STATIC_ASSERT(KOSM_RT_CAPS_OFFSET % KOSM_LINE == 0 &&
+                   KOSM_RT_CAPS_OFFSET >= sizeof(struct kosm_device_page) &&
+                   KOSM_RT_CAPS_OFFSET + KOSM_LINE <= KOSM_HOST_PAGE, "rt caps place");
 
 /* ------------------------------------------------------------------------
  * Shared page 2: the kernel block. One per guest, kernel-only (never mapped

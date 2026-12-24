@@ -1464,7 +1464,7 @@ test_ray_query(void)
    if (!(H->dp->caps.features & KOSM_FEATURE_RAY_QUERY))
       fail("ray tracing unavailable");
    const uint32_t short_query[] = {KOSM_HDR(KOSM_OP_QUERY_AS_SIZES, 3, 0), 30, 1};
-   if (H->dp->caps.pad0 || kh_decode_ring(c, short_query, 3, 0) != KOSM_ERR_OP)
+   if (H->dp->caps.features2 || kh_decode_ring(c, short_query, 3, 0) != KOSM_ERR_OP)
       fail("unexpected ray-query capability or record layout");
    struct kh_region *r = kh_region_get(c, 1);
    uint64_t triangle = test_as_storage(c, 1, KOSM_AS_TRIANGLES, 1);

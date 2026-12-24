@@ -14,6 +14,11 @@
 #include "kosm_protocol.h"
 
 KOSM_STATIC_ASSERT(sizeof(float) == 4, "float is IEEE single");
+#ifdef __cplusplus
+#define KOSM_ALIGNOF alignof
+#else
+#define KOSM_ALIGNOF _Alignof
+#endif
 
 /* ------------------------------------------------------------------------
  * Context ring records, final (vkcube subset)
@@ -263,11 +268,7 @@ KOSM_STATIC_ASSERT(offsetof(struct kosm_queue_wait_ctx, producer_queue) == 8, "q
 KOSM_STATIC_ASSERT(offsetof(struct kosm_queue_wait_ctx, producer_open_serial) == 12, "qwc");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_queue_wait_ctx, producer_commit_no) == 16, "qwc");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_queue_wait_ctx, pad) == 24, "qwc");
-#ifdef __cplusplus
-KOSM_STATIC_ASSERT(alignof(struct kosm_queue_wait_ctx) == 4, "qwc align");
-#else
-KOSM_STATIC_ASSERT(_Alignof(struct kosm_queue_wait_ctx) == 4, "qwc align");
-#endif
+KOSM_STATIC_ASSERT(KOSM_ALIGNOF(struct kosm_queue_wait_ctx) == 4, "qwc align");
 
 /* KOSM_OP_EVENT_SET: mtl_shared_event_set_signaled_value from the CPU */
 struct kosm_event_set {
@@ -843,5 +844,156 @@ struct kosm_vdec_import {
    uint32_t flags;            /* reserved, must be 0 */
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_vdec_import) == 20, "vdec import");
+
+/* RT v2 (KOSM_FEATURE2_RT_V2): the rules are in PROTOCOL.md, "Acceleration
+ * structures, second version". v1's records name v1's structures only, these
+ * only those of CREATE_AS2. */
+#define KOSM_RT_LAYOUT(type, size) \
+   KOSM_STATIC_ASSERT(sizeof(struct type) == (size) && KOSM_ALIGNOF(struct type) == 4, #type)
+#define KOSM_RT_AT(type, field, at) \
+   KOSM_STATIC_ASSERT(offsetof(struct type, field) == (at), #type "." #field)
+
+/* No helper takes more, whatever its caps say. */
+#define KOSM_AS2_GEOMETRIES_MOST  (1u << 16)       /* of one structure */
+#define KOSM_AS2_PRIMITIVES_MOST  ((1u << 28) - 1) /* of one structure, summed */
+#define KOSM_AS2_INSTANCES_MOST   ((1u << 24) - 1)
+#define KOSM_AS2_COMMIT_GEOMETRIES_MOST (1u << 20)
+#define KOSM_AS2_STRUCTURES_MOST  (1u << 16)
+#define KOSM_AS2_PRIMITIVE_DATA_MOST 4096u
+#define KOSM_AS2_SCRATCH_ALIGN    256u
+
+/* COMMIT flag (beside KOSM_COMMIT_FEEDBACK): a stream of it has S_BUILD_AS2,
+ * S_COPY_AS or S_WRITE_AS_SIZE; without it they are refused. */
+#define KOSM_COMMIT_AS (1u << 2)
+/* type */
+#define KOSM_AS2_GENERIC 0u /* CREATE_AS2 only: the first build or copy decides */
+#define KOSM_AS2_BOTTOM  1u
+#define KOSM_AS2_TOP     2u
+/* flags of a query and a build: VkBuildAccelerationStructureFlagBitsKHR */
+#define KOSM_AS2_ALLOW_UPDATE      (1u << 0)
+#define KOSM_AS2_ALLOW_COMPACTION  (1u << 1)
+#define KOSM_AS2_PREFER_FAST_TRACE (1u << 2) /* not together with the next */
+#define KOSM_AS2_PREFER_FAST_BUILD (1u << 3)
+#define KOSM_AS2_LOW_MEMORY        (1u << 4)
+
+/* kosm_as_geometry.vertex_format: MTLAttributeFormat's values; 0 for boxes.
+ * RGB10A2 is VK_FORMAT_A2B10G10R10_UNORM_PACK32. */
+enum kosm_as_format {
+   KOSM_AS_FORMAT_RG8_UNORM = 7, KOSM_AS_FORMAT_RGBA8_UNORM = 9,
+   KOSM_AS_FORMAT_RG8_SNORM = 10, KOSM_AS_FORMAT_RGBA8_SNORM = 12,
+   KOSM_AS_FORMAT_RG16_UNORM = 19, KOSM_AS_FORMAT_RGBA16_UNORM = 21,
+   KOSM_AS_FORMAT_RG16_SNORM = 22, KOSM_AS_FORMAT_RGBA16_SNORM = 24,
+   KOSM_AS_FORMAT_RG16_FLOAT = 25, KOSM_AS_FORMAT_RGBA16_FLOAT = 27,
+   KOSM_AS_FORMAT_RG32_FLOAT = 29, KOSM_AS_FORMAT_RGB32_FLOAT = 30,
+   KOSM_AS_FORMAT_RGBA32_FLOAT = 31, KOSM_AS_FORMAT_RGB10A2_UNORM = 41,
+};
+
+/* kosm_as_geometry.index_type */
+#define KOSM_AS_INDEX_NONE   0u
+#define KOSM_AS_INDEX_UINT16 1u
+#define KOSM_AS_INDEX_UINT32 2u
+/* kosm_as_geometry.flags */
+#define KOSM_AS_GEOMETRY_OPAQUE       (1u << 0)
+#define KOSM_AS_GEOMETRY_NO_DUPLICATE (1u << 1) /* any-hit runs once a primitive */
+#define KOSM_AS_GEOMETRY_TRANSFORM    (1u << 2) /* triangles: transform is there */
+
+/* One geometry of a bottom structure, in the array a query and a build name
+ * by kosm_ref. Addresses are the guest's GPU addresses, all 0 in a query and
+ * with no primitives. What a type or flag does not use is 0. */
+struct kosm_as_geometry {
+   uint32_t type;             /* KOSM_AS_TRIANGLES or _BOXES, the same in all */
+   uint32_t flags;            /* KOSM_AS_GEOMETRY_* */
+   uint32_t primitives;
+   uint16_t vertex_format, index_type;
+   uint32_t stride;           /* bytes a vertex or box */
+   uint32_t data_bytes;       /* a primitive's data, 0 none; a multiple of 4 */
+   uint32_t data_stride, pad;
+   struct kosm_u64 input;     /* first vertex used, or first box (6 floats) */
+   struct kosm_u64 input_bytes; /* triangles: from input to the last vertex's end */
+   struct kosm_u64 indices;
+   struct kosm_u64 transform; /* 3 rows of 4 floats, as VkTransformMatrixKHR */
+   struct kosm_u64 data, pad2;
+};
+KOSM_RT_LAYOUT(kosm_as_geometry, 80);
+KOSM_RT_AT(kosm_as_geometry, vertex_format, 12);
+KOSM_RT_AT(kosm_as_geometry, input, 32);
+KOSM_RT_AT(kosm_as_geometry, data, 64);
+
+/* KOSM_OP_QUERY_AS_SIZES2, arg 0. count: geometries, or a top structure's
+ * instances, whose geometries is {0, 0}. */
+struct kosm_query_as_sizes2 {
+   uint32_t hdr, serial;
+   uint32_t slot[3];          /* value slots: structure, build and update scratch, in bytes */
+   uint32_t type, flags, count;
+   struct kosm_ref geometries;
+};
+KOSM_RT_LAYOUT(kosm_query_as_sizes2, 40);
+KOSM_RT_AT(kosm_query_as_sizes2, geometries, 32);
+
+/* KOSM_OP_CREATE_AS2, arg 0. Values: the MTLResourceID at id, the token at
+ * token_slot. */
+struct kosm_create_as2 {
+   uint32_t hdr, id, serial, token_slot;
+   struct kosm_u64 size;
+   uint32_t type, pad;
+};
+KOSM_RT_LAYOUT(kosm_create_as2, 32);
+KOSM_RT_AT(kosm_create_as2, size, 16);
+
+/* KOSM_OP_S_BUILD_AS2, in a compute encoder, arg KOSM_AS2_BUILD or _UPDATE */
+#define KOSM_AS2_BUILD  0u
+#define KOSM_AS2_UPDATE 1u
+struct kosm_s_build_as2 {
+   uint32_t hdr, dst, src;    /* src: UPDATE only, may be dst; else 0 */
+   uint32_t type, flags, count;
+   struct kosm_ref geometries;
+   struct kosm_u64 instances; /* top: count kosm_as_instance, 8-byte aligned */
+   struct kosm_u64 scratch, scratch_bytes, pad;
+};
+KOSM_RT_LAYOUT(kosm_s_build_as2, 64);
+KOSM_RT_AT(kosm_s_build_as2, geometries, 24);
+KOSM_RT_AT(kosm_s_build_as2, scratch, 40);
+
+/* KOSM_OP_S_COPY_AS, in a compute encoder, arg = VkCopyAccelerationStructureModeKHR */
+#define KOSM_AS2_CLONE   0u
+#define KOSM_AS2_COMPACT 1u
+struct kosm_s_copy_as {
+   uint32_t hdr, src, dst;
+};
+KOSM_RT_LAYOUT(kosm_s_copy_as, 12);
+
+/* KOSM_OP_S_WRITE_AS_SIZE, in a compute encoder, arg 0: the compacted size,
+ * 64 bits, at the GPU address dst, 8-byte aligned */
+struct kosm_s_write_as_size {
+   uint32_t hdr, id;
+   struct kosm_u64 dst;
+};
+KOSM_RT_LAYOUT(kosm_s_write_as_size, 16);
+
+/* An instance as the guest prepares it: Metal's indirect descriptor with a
+ * token (or KOSM_AS_INACTIVE) for the resource ID. v1's layout too. */
+struct kosm_as_instance {
+   float transform[12];       /* 4 columns of 3 */
+   uint32_t options, mask;    /* VkGeometryInstanceFlagsKHR's bits 0..3; 8 bits */
+   uint32_t function_offset, user_id; /* 24 bits each */
+   struct kosm_u64 token;
+};
+KOSM_RT_LAYOUT(kosm_as_instance, 72);
+KOSM_RT_AT(kosm_as_instance, options, 48);
+KOSM_RT_AT(kosm_as_instance, token, 64);
+
+/* What lies at a structure's device address, in the guest's own buffer. The
+ * guest writes it; the helper never reads it. */
+#define KOSM_AS_HEADER_VERSION 2u
+struct kosm_as_header {
+   struct kosm_u64 token;     /* at 0, where v1's guest kernels read it */
+   struct kosm_u64 resource_id; /* MTLResourceID, for OpConvertUToAccelerationStructureKHR */
+   struct kosm_u64 size;      /* CREATE_AS2's */
+   uint32_t type, version;    /* KOSM_AS2_BOTTOM or _TOP; KOSM_AS_HEADER_VERSION */
+   uint32_t pad[8];
+};
+KOSM_RT_LAYOUT(kosm_as_header, 64);
+KOSM_RT_AT(kosm_as_header, resource_id, 8);
+KOSM_RT_AT(kosm_as_header, version, 28);
 
 #endif /* KOSM_RECORDS_H */
