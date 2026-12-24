@@ -102,6 +102,7 @@ struct kh_obj {
    uint16_t format;
    uint8_t type, levels, samples, is_view, from_region, resident;
    bool multi_draw;                   /* a pipeline S_MULTI_DRAW may use, whole or one by one */
+   bool mesh;                         /* a pipeline of CREATE_MESH_PIPELINE */
    /* a 2D or 2D-array view of a 3D texture: Metal makes no such
     * view, so mtl is the 3D texture itself and the view's slice s is its
     * depth plane plane_base + s at level level_base + level (as on the PVG

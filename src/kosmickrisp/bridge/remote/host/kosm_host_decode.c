@@ -1955,6 +1955,7 @@ create_mesh_pipeline(struct kh_ctx *c,
       return err;
    struct kosm_create_mesh_pipeline rec = *p;
    o->samples = p->raster_samples ? p->raster_samples : 1;
+   o->mesh = true;
    if (pending && c->host->pipe_async) {
       struct kh_pipe_job *j = calloc(1, sizeof(*j));
       if (!j) {
@@ -2803,6 +2804,10 @@ struct kh_table_state {
 #define KH_RP_DIRTY_FILL_MODE     (1u << 6)
 #define KH_RP_DIRTY_VIEWPORTS     (1u << 7)
 #define KH_RP_DIRTY_SCISSORS      (1u << 8)
+
+/* Replays of a mesh range's body the fuzz harness encodes (kh_no_gpu), of
+ * the up to 2^22 a count may ask for: each repeats the same checks. */
+#define KH_NO_GPU_REPLAYS 64u
 
 struct kh_rp_att_sig {
    void *mtl;
@@ -4227,7 +4232,11 @@ draw_ready(struct kh_stream *s)
       }
       s->render_pipeline_set = true;
    }
-   if (s->skip_draws) {
+   /* nor does a mesh draw without a mesh pipeline, or another draw with one:
+    * Metal's encoder reads a state the pipeline does not have and crashes */
+   const uint32_t op = kosm_hdr_op(s->rec[0]);
+   const bool mesh = op == KOSM_OP_S_DRAW_MESH || op == KOSM_OP_S_DRAW_MESH_INDIRECT;
+   if (s->skip_draws || s->render_pipeline->mesh != mesh) {
       atomic_fetch_add(&s->c->host->st.refusals, 1);
       s->c->hdr->refusals++;
       return false;
@@ -4343,13 +4352,17 @@ stream_record(struct kh_stream *s, bool *end)
       if (err || !r || !r->ptr || (r->flags & KOSM_REGION_STREAMS))
          return KOSM_ERR_REGION;
       /* Finish the GPU count producer before reading its single word.
-       * No guest-provided jump target and no wait per repeated batch. */
-      if (!kh_x_submit_prefix(s->q, s->batch))
+       * No guest-provided jump target and no wait per repeated batch.
+       * Without a GPU (the fuzz harness) nothing may be submitted: the
+       * count is the word the input left there. */
+      if (!kh_no_gpu && !kh_x_submit_prefix(s->q, s->batch))
          return KOSM_ERR_STREAM;
       uint32_t n;
       memcpy(&n, r->ptr + (addr - r->gpu), sizeof(n));
       if (n > (1u << 22))
          return KOSM_ERR_RANGE;
+      if (kh_no_gpu && n > KH_NO_GPU_REPLAYS)
+         n = KH_NO_GPU_REPLAYS;
       s->mesh_left = n ? n : 1;
       s->mesh_region = s->r;
       s->mesh_pos = s->pos;
