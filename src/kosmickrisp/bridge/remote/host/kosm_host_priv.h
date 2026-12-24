@@ -103,6 +103,7 @@ struct kh_obj {
    uint8_t type, levels, samples, is_view, from_region, resident;
    bool multi_draw;                   /* a pipeline S_MULTI_DRAW may use, whole or one by one */
    bool mesh;                         /* a pipeline of CREATE_MESH_PIPELINE */
+   bool target;                       /* a texture Metal draws into */
    /* a 2D or 2D-array view of a 3D texture: Metal makes no such
     * view, so mtl is the 3D texture itself and the view's slice s is its
     * depth plane plane_base + s at level level_base + level (as on the PVG
@@ -754,6 +755,7 @@ void kh_pieces_unmap(uint8_t *ptr, uint64_t size);
 void *kh_x_texture(void *device, void *buffer, uint64_t offset, uint32_t stride,
                    const struct kosm_create_texture *t);
 void *kh_x_library(void *device, uint32_t kind, const void *bytes, uint64_t size);
+bool kh_x_is_target(void *texture); /* MTLTextureUsageRenderTarget */
 uint32_t kh_x_function_type(void *library, const char *name);
 #define KH_FN_VERTEX   1u  /* MTLFunctionType */
 #define KH_FN_FRAGMENT 2u

@@ -1169,6 +1169,7 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
    }
    uint64_t value = o->mtl ? mtl_texture_get_gpu_resource_id(o->mtl) : 0;
    o->gpu_resource_id = value;
+   o->target = o->mtl && kh_x_is_target(o->mtl);
    uint32_t status = o->mtl ? KOSM_ERR_NONE : KOSM_ERR_NO_MEMORY;
    err = publish(c, o);
    value_write(c, t->id, t->serial, value, err ? err : status);
@@ -1216,6 +1217,7 @@ vdec_import_texture(struct kh_ctx *c, const struct kosm_vdec_import *v,
 
    uint64_t value = mtl_texture_get_gpu_resource_id(o->mtl);
    o->gpu_resource_id = value;
+   o->target = kh_x_is_target(o->mtl);
    err = publish(c, o);
    value_write(c, v->id, v->serial, value, err ? err : KOSM_ERR_NONE);
    return err;
@@ -1370,7 +1372,9 @@ create_view(struct kh_ctx *c, const struct kosm_create_view *v)
    o->levels = v->num_levels;
    o->format = v->pixel_format;
    o->samples = v->samples;
-   o->type = p->type;
+   /* num_layers counts a cube's faces one by one */
+   o->type = p->type == MTL_TEXTURE_TYPE_CUBE || p->type == MTL_TEXTURE_TYPE_CUBE_ARRAY
+                ? MTL_TEXTURE_TYPE_2D_ARRAY : p->type;
    o->root_tex_id = p->root_tex_id ? p->root_tex_id : p->id;
    if (why) {
       /* what the view was and the check that failed; a few lines a
@@ -1418,6 +1422,7 @@ create_view(struct kh_ctx *c, const struct kosm_create_view *v)
    }
    uint64_t value = o->mtl ? mtl_texture_get_gpu_resource_id(o->mtl) : 0;
    o->gpu_resource_id = value;
+   o->target = o->mtl && kh_x_is_target(o->mtl);
    uint32_t status = o->mtl ? KOSM_ERR_NONE : why ? why : KOSM_ERR_NO_MEMORY;
    err = publish(c, o);
    value_write(c, v->id, v->serial, value, err ? err : status);
@@ -2821,7 +2826,11 @@ struct kh_rp_att_sig {
    bool is_3d;
    uint8_t init_store;
    uint8_t eff_store;
+   bool resolve;
 };
+
+/* what an attachment is, as S_STORE_ACTION's arg names it */
+enum kh_att_kind { KH_ATT_COLOR, KH_ATT_DEPTH, KH_ATT_STENCIL };
 
 struct kh_rp_sig {
    uint32_t color_mask;
@@ -3771,38 +3780,126 @@ tex_plane(const struct kh_obj *t, uint32_t *level, uint32_t *slice,
 }
 
 /* An attachment (or resolve) texture against the pass: the render
- * area inside its level, the layers inside its slices. */
+ * area inside its level, the layers from slice on inside its slices (a 3D
+ * texture's: the depth planes of the level). */
 static uint32_t
-att_fits(const struct kh_obj *t, uint32_t level,
+att_fits(const struct kh_obj *t, uint32_t level, uint32_t slice,
          const struct kosm_s_render_begin *b)
 {
    if (minify(t->width, level) < b->width || minify(t->height, level) < b->height)
       return KOSM_ERR_RANGE;
-   if (b->layers > 1 && b->layers > tex_slices(t))
+   const uint32_t slices =
+      t->type == MTL_TEXTURE_TYPE_3D ? minify(t->depth, level) : tex_slices(t);
+   if (slice >= slices || b->layers > slices - slice)
       return KOSM_ERR_RANGE;
    return KOSM_ERR_NONE;
 }
 
-static uint32_t
-att_setup(struct kh_stream *s, mtl_render_pass_attachment_descriptor *d,
-          const struct kosm_attachment *a, bool depth_stencil,
-          const struct kosm_s_render_begin *b, uint32_t *samples)
+/* The store actions Metal takes of an attachment. It ends the process on
+ * others: on an unknown one even without its validation layer. A resolve
+ * texture wants an action that resolves and such an action the texture;
+ * MTLStoreActionUnknown leaves both to S_STORE_ACTION. Custom sample
+ * positions are kept for depth only. */
+static bool
+att_store_ok(enum kh_att_kind kind, uint32_t store, bool resolve)
 {
-   struct kh_obj *t, *rt;
+   switch (store) {
+   case MTL_STORE_ACTION_DONT_CARE:
+   case MTL_STORE_ACTION_STORE:
+      return !resolve;
+   case MTL_STORE_ACTION_MULTISAMPLE_RESOLVE:
+   case MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE:
+      return resolve;
+   case MTL_STORE_ACTION_UNKNOWN:
+      return true;
+   case MTL_STORE_ACTION_CUSTOM_SAMPLE_DEPTH_STORE:
+      return kind == KH_ATT_DEPTH && !resolve;
+   default:
+      return false;
+   }
+}
+
+/* Whether Metal draws into the texture as this kind of attachment. */
+static bool
+att_format_ok(enum kh_att_kind kind, const struct kh_obj *t)
+{
+   const struct kh_format *f = kh_format(t->format);
+   if (!f || !t->target || t->type == MTL_TEXTURE_TYPE_1D ||
+       t->type == MTL_TEXTURE_TYPE_1D_ARRAY || t->type == MTL_TEXTURE_TYPE_TEXTURE_BUFFER)
+      return false;
+   switch (kind) {
+   case KH_ATT_COLOR:
+      return kh_format_renderable(f);
+   case KH_ATT_DEPTH:
+      return f->cls == KH_FMT_DEPTH || f->cls == KH_FMT_DS;
+   case KH_ATT_STENCIL:
+      return f->cls == KH_FMT_STENCIL || f->cls == KH_FMT_DS;
+   }
+   return false;
+}
+
+/* One attachment of a pass against what Metal takes, before anything of the
+ * pass reaches it: 0 or KOSM_ERR_*. *rt is its resolve texture or NULL. */
+static uint32_t
+att_check(struct kh_stream *s, const struct kosm_attachment *a, enum kh_att_kind kind,
+          const struct kosm_s_render_begin *b, uint32_t *samples,
+          struct kh_obj **t_out, struct kh_obj **rt_out)
+{
+   struct kh_obj *t, *rt = NULL;
    uint32_t err = texture_target(s->c, a->texture, a->level, a->slice, &t);
    if (err)
       return err;
-   err = att_fits(t, a->level, b);
+   err = att_fits(t, a->level, a->slice, b);
    if (err)
       return err;
    /* every attachment of a pass has one sample count */
    if (*samples && *samples != t->samples)
       return KOSM_ERR_RANGE;
    *samples = t->samples;
-   uint32_t load = (a->actions >> KOSM_ATT_LOAD_SHIFT) & 3;
-   uint32_t store = (a->actions >> KOSM_ATT_STORE_SHIFT) & 7;
-   if (load > 2 || store > 5 || (a->actions & 0x80))
+   const uint32_t load = (a->actions >> KOSM_ATT_LOAD_SHIFT) & 3;
+   const uint32_t store = (a->actions >> KOSM_ATT_STORE_SHIFT) & 7;
+   const bool resolve = a->actions & KOSM_ATT_RESOLVE;
+   if (load > MTL_LOAD_ACTION_CLEAR || (a->actions & 0x80) || !att_format_ok(kind, t))
       return KOSM_ERR_RANGE;
+   if (!att_store_ok(kind, store, resolve)) {
+      snprintf(s->why, sizeof(s->why), "%s attachment: store action %u %s a resolve texture",
+               kind == KH_ATT_COLOR ? "colour" : kind == KH_ATT_DEPTH ? "depth" : "stencil",
+               store, resolve ? "with" : "without");
+      return KOSM_ERR_RANGE;
+   }
+   if (resolve) {
+      err = texture_target(s->c, a->resolve_texture, a->resolve_level,
+                           a->resolve_slice, &rt);
+      if (err)
+         return err;
+      /* Sample0, Min, Max; Sample0, DepthResolvedSample */
+      if (a->resolve_filter > (kind == KH_ATT_DEPTH ? 2u : kind == KH_ATT_STENCIL ? 1u : 0u))
+         return KOSM_ERR_RANGE;
+      /* a resolve: multisampled into one sample, the same format, the
+       * render area and layers inside the resolve level; none of integers */
+      if (t->samples < 2 || rt->samples != 1 || ms_type(rt->type) ||
+          rt->format != t->format || !att_format_ok(kind, rt) ||
+          (kind == KH_ATT_COLOR && kh_format(t->format)->cls != KH_FMT_FLOAT) ||
+          att_fits(rt, a->resolve_level, a->resolve_slice, b))
+         return KOSM_ERR_RANGE;
+   } else if (a->resolve_texture || a->resolve_level || a->resolve_slice ||
+              a->resolve_filter) {
+      return KOSM_ERR_OP;
+   }
+   *t_out = t;
+   *rt_out = rt;
+   return KOSM_ERR_NONE;
+}
+
+static uint32_t
+att_setup(struct kh_stream *s, mtl_render_pass_attachment_descriptor *d,
+          const struct kosm_attachment *a, enum kh_att_kind kind,
+          const struct kosm_s_render_begin *b, uint32_t *samples)
+{
+   struct kh_obj *t, *rt;
+   uint32_t err = att_check(s, a, kind, b, samples, &t, &rt);
+   if (err)
+      return err;
    mtl_render_pass_attachment_descriptor_set_texture(d, t->mtl);
    {
       uint32_t level = a->level, slice = a->slice, plane;
@@ -3811,68 +3908,32 @@ att_setup(struct kh_stream *s, mtl_render_pass_attachment_descriptor *d,
       mtl_render_pass_attachment_descriptor_set_level(d, level);
       mtl_render_pass_attachment_descriptor_set_slice(d, slice);
    }
-   mtl_render_pass_attachment_descriptor_set_load_action(d, load);
-   mtl_render_pass_attachment_descriptor_set_store_action(d, store);
-   if (a->actions & KOSM_ATT_RESOLVE) {
-      err = texture_target(s->c, a->resolve_texture, a->resolve_level,
-                           a->resolve_slice, &rt);
-      if (err)
-         return err;
-      if (a->resolve_filter > (depth_stencil ? 2u : 0u))
-         return KOSM_ERR_RANGE;
-      /* a resolve: multisampled into one sample, the same format, the
-       * render area and layers inside the resolve level */
-      if (t->samples < 2 || rt->samples != 1 || ms_type(rt->type) ||
-          rt->format != t->format || att_fits(rt, a->resolve_level, b))
-         return KOSM_ERR_RANGE;
+   mtl_render_pass_attachment_descriptor_set_load_action(
+      d, (a->actions >> KOSM_ATT_LOAD_SHIFT) & 3);
+   mtl_render_pass_attachment_descriptor_set_store_action(
+      d, (a->actions >> KOSM_ATT_STORE_SHIFT) & 7);
+   if (rt) {
       mtl_render_pass_attachment_descriptor_set_resolve_texture(d, rt->mtl);
       uint32_t level = a->resolve_level, slice = a->resolve_slice, plane;
       if (tex_plane(rt, &level, &slice, &plane))
          kosm_host_attachment_depth_plane(d, plane, true);
       mtl_render_pass_attachment_descriptor_set_resolve_level(d, level);
       mtl_render_pass_attachment_descriptor_set_resolve_slice(d, slice);
-   } else if (a->resolve_texture || a->resolve_level || a->resolve_slice ||
-              a->resolve_filter) {
-      return KOSM_ERR_OP;
    }
    return KOSM_ERR_NONE;
 }
 
 static uint32_t
 att_validate_sig(struct kh_stream *s, const struct kosm_attachment *a,
-                 bool depth_stencil, const struct kosm_s_render_begin *b,
+                 enum kh_att_kind kind, const struct kosm_s_render_begin *b,
                  uint32_t *samples, struct kh_rp_att_sig *sig_out,
                  uint32_t *load_out, bool *resolve_out)
 {
    struct kh_obj *t, *rt;
-   uint32_t err = texture_target(s->c, a->texture, a->level, a->slice, &t);
+   uint32_t err = att_check(s, a, kind, b, samples, &t, &rt);
    if (err)
       return err;
-   err = att_fits(t, a->level, b);
-   if (err)
-      return err;
-   if (*samples && *samples != t->samples)
-      return KOSM_ERR_RANGE;
-   *samples = t->samples;
-   uint32_t load = (a->actions >> KOSM_ATT_LOAD_SHIFT) & 3;
-   uint32_t store = (a->actions >> KOSM_ATT_STORE_SHIFT) & 7;
-   if (load > 2 || store > 5 || (a->actions & 0x80))
-      return KOSM_ERR_RANGE;
-   bool has_resolve = (a->actions & KOSM_ATT_RESOLVE) != 0;
-   if (has_resolve) {
-      err = texture_target(s->c, a->resolve_texture, a->resolve_level,
-                           a->resolve_slice, &rt);
-      if (err)
-         return err;
-      if (a->resolve_filter > (depth_stencil ? 2u : 0u))
-         return KOSM_ERR_RANGE;
-      if (t->samples < 2 || rt->samples != 1 || ms_type(rt->type) ||
-          rt->format != t->format || att_fits(rt, a->resolve_level, b))
-         return KOSM_ERR_RANGE;
-   } else if (a->resolve_texture || a->resolve_level || a->resolve_slice ||
-              a->resolve_filter) {
-      return KOSM_ERR_OP;
-   }
+   const uint32_t store = (a->actions >> KOSM_ATT_STORE_SHIFT) & 7;
    uint32_t level = a->level, slice = a->slice, plane = 0;
    bool is_3d = tex_plane(t, &level, &slice, &plane);
    *sig_out = (struct kh_rp_att_sig){
@@ -3887,9 +3948,59 @@ att_validate_sig(struct kh_stream *s, const struct kosm_attachment *a,
       .is_3d = is_3d,
       .init_store = (uint8_t)store,
       .eff_store = (uint8_t)store,
+      .resolve = rt != NULL,
    };
-   *load_out = load;
-   *resolve_out = has_resolve;
+   *load_out = (a->actions >> KOSM_ATT_LOAD_SHIFT) & 3;
+   *resolve_out = rt != NULL;
+   return KOSM_ERR_NONE;
+}
+
+/* Metal's rules for the attachments of a pass together: no two colour
+ * attachments the same place; a texture of depth and stencil is both
+ * attachments or one, at one level and slice, and so is what it resolves
+ * into; and of two store actions known now, a MultisampleResolve goes only
+ * with itself or DontCare (S_STORE_ACTION may mix them). */
+static uint32_t
+pass_check(struct kh_stream *s, const struct kh_rp_sig *sig,
+           const struct kosm_attachment *depth, const struct kosm_attachment *stencil)
+{
+   for (uint32_t i = 0; i < KOSM_MAX_COLOR; i++)
+      for (uint32_t j = 0; j < i; j++)
+         if ((sig->color_mask >> i) & (sig->color_mask >> j) & 1 &&
+             sig->color[i].mtl == sig->color[j].mtl &&
+             sig->color[i].level == sig->color[j].level &&
+             sig->color[i].slice == sig->color[j].slice &&
+             sig->color[i].plane == sig->color[j].plane) {
+            snprintf(s->why, sizeof(s->why), "colour attachments %u and %u are one place", j, i);
+            return KOSM_ERR_RANGE;
+         }
+   if (!depth || !stencil)
+      return KOSM_ERR_NONE;
+   const struct kh_format *zf = kh_format(sig->depth.format), *sf = kh_format(sig->stencil.format);
+   if (zf->cls == KH_FMT_DS || sf->cls == KH_FMT_DS) {
+      if (sig->depth.mtl != sig->stencil.mtl || sig->depth.level != sig->stencil.level ||
+          sig->depth.slice != sig->stencil.slice) {
+         snprintf(s->why, sizeof(s->why), "depth and stencil of two textures or places");
+         return KOSM_ERR_RANGE;
+      }
+      if (sig->depth.resolve && sig->stencil.resolve &&
+          (kh_obj_get(s->c, depth->resolve_texture, KH_TEXTURE)->mtl !=
+              kh_obj_get(s->c, stencil->resolve_texture, KH_TEXTURE)->mtl ||
+           depth->resolve_level != stencil->resolve_level ||
+           depth->resolve_slice != stencil->resolve_slice)) {
+         snprintf(s->why, sizeof(s->why), "depth and stencil resolved into two places");
+         return KOSM_ERR_RANGE;
+      }
+   }
+   const uint32_t z = sig->depth.init_store, st = sig->stencil.init_store;
+   const uint32_t keeps = 1u << MTL_STORE_ACTION_STORE |
+                          1u << MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE |
+                          1u << MTL_STORE_ACTION_CUSTOM_SAMPLE_DEPTH_STORE;
+   if ((z == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE && ((keeps >> st) & 1)) ||
+       (st == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE && ((keeps >> z) & 1))) {
+      snprintf(s->why, sizeof(s->why), "depth store action %u with stencil's %u", z, st);
+      return KOSM_ERR_RANGE;
+   }
    return KOSM_ERR_NONE;
 }
 
@@ -3979,7 +4090,7 @@ render_begin(struct kh_stream *s)
       if (!(color_mask & (1u << i)))
          continue;
       const struct kosm_attachment *a = &att[ai++];
-      err = att_validate_sig(s, a, false, b, &samples, &next_sig.color[i],
+      err = att_validate_sig(s, a, KH_ATT_COLOR, b, &samples, &next_sig.color[i],
                              &color_load[i], &color_res[i]);
       any_resolve |= color_res[i];
       if (next_sig.color[i].init_store != MTL_STORE_ACTION_STORE &&
@@ -3990,7 +4101,7 @@ render_begin(struct kh_stream *s)
    }
    if (!err && has_depth) {
       const struct kosm_attachment *a = &att[ai++];
-      err = att_validate_sig(s, a, true, b, &samples, &next_sig.depth,
+      err = att_validate_sig(s, a, KH_ATT_DEPTH, b, &samples, &next_sig.depth,
                              &depth_load, &depth_res);
       any_resolve |= depth_res;
       if (next_sig.depth.init_store != MTL_STORE_ACTION_STORE &&
@@ -4005,7 +4116,7 @@ render_begin(struct kh_stream *s)
    }
    if (!err && has_stencil) {
       const struct kosm_attachment *a = &att[ai++];
-      err = att_validate_sig(s, a, true, b, &samples, &next_sig.stencil,
+      err = att_validate_sig(s, a, KH_ATT_STENCIL, b, &samples, &next_sig.stencil,
                              &stencil_load, &stencil_res);
       any_resolve |= stencil_res;
       if (next_sig.stencil.init_store != MTL_STORE_ACTION_STORE &&
@@ -4013,6 +4124,11 @@ render_begin(struct kh_stream *s)
          any_bad_store = true;
       if (!err && (a->actions & KOSM_ATT_CLEAR))
          clear_check++;
+   }
+   if (!err) {
+      const uint32_t colors = (uint32_t)__builtin_popcount(color_mask);
+      err = pass_check(s, &next_sig, has_depth ? &att[colors] : NULL,
+                       has_stencil ? &att[colors + has_depth] : NULL);
    }
    uint32_t raster = b->samples;
    if (!err && samples) {
@@ -4103,7 +4219,7 @@ render_begin(struct kh_stream *s)
       mtl_render_pass_attachment_descriptor *ad =
          mtl_render_pass_descriptor_get_color_attachment(d, i);
       touched_color |= 1u << i;
-      err = att_setup(s, ad, a, false, b, &samples);
+      err = att_setup(s, ad, a, KH_ATT_COLOR, b, &samples);
       if (!err && (a->actions & KOSM_ATT_CLEAR)) {
          struct kh_obj *t = kh_obj_get(s->c, a->texture, KH_TEXTURE);
          const struct kh_format *f = kh_format(t->format);
@@ -4129,7 +4245,7 @@ render_begin(struct kh_stream *s)
       mtl_render_pass_attachment_descriptor *ad =
          mtl_render_pass_descriptor_get_depth_attachment(d);
       touched_depth = true;
-      err = att_setup(s, ad, a, true, b, &samples);
+      err = att_setup(s, ad, a, KH_ATT_DEPTH, b, &samples);
       if (!err && (a->actions & KOSM_ATT_CLEAR)) {
          float fl;
          memcpy(&fl, clear++, 4);
@@ -4144,7 +4260,7 @@ render_begin(struct kh_stream *s)
       mtl_render_pass_attachment_descriptor *ad =
          mtl_render_pass_descriptor_get_stencil_attachment(d);
       touched_stencil = true;
-      err = att_setup(s, ad, a, true, b, &samples);
+      err = att_setup(s, ad, a, KH_ATT_STENCIL, b, &samples);
       if (!err && (a->actions & KOSM_ATT_CLEAR))
          mtl_render_pass_attachment_descriptor_set_clear_stencil(ad, *clear++ & 0xff);
    }
@@ -4786,35 +4902,29 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t which = arg & 3, index = (arg >> 2) & 7, action = (arg >> 5) & 7;
       if (which > 2 || action > 5 || (arg >> 8) || (which && index))
          return KOSM_ERR_RANGE;
-      const bool defer_unknown = kh_rp_merge_enabled();
-      if (which == 0) {
-         if (defer_unknown && (s->rp_sig.color_mask & (1u << index)) &&
-             s->rp_sig.color[index].init_store == MTL_STORE_ACTION_UNKNOWN)
-            s->rp_sig.color[index].eff_store = (uint8_t)action;
-         else {
-            mtl_render_set_color_store_action(s->enc, action, index);
-            if (s->rp_sig.color_mask & (1u << index))
-               s->rp_sig.color[index].eff_store = (uint8_t)action;
-         }
-      } else if (which == 1) {
-         if (defer_unknown && s->rp_sig.has_depth &&
-             s->rp_sig.depth.init_store == MTL_STORE_ACTION_UNKNOWN)
-            s->rp_sig.depth.eff_store = (uint8_t)action;
-         else {
-            kh_x_depth_store(s->enc, action);
-            if (s->rp_sig.has_depth)
-               s->rp_sig.depth.eff_store = (uint8_t)action;
-         }
-      } else {
-         if (defer_unknown && s->rp_sig.has_stencil &&
-             s->rp_sig.stencil.init_store == MTL_STORE_ACTION_UNKNOWN)
-            s->rp_sig.stencil.eff_store = (uint8_t)action;
-         else {
-            kh_x_stencil_store(s->enc, action);
-            if (s->rp_sig.has_stencil)
-               s->rp_sig.stencil.eff_store = (uint8_t)action;
-         }
+      /* Metal takes one for an attachment the pass has, begun with
+       * MTLStoreActionUnknown, and only a known action */
+      struct kh_rp_att_sig *sig =
+         which == KH_ATT_COLOR ? ((s->rp_sig.color_mask >> index) & 1 ? &s->rp_sig.color[index] : NULL)
+         : which == KH_ATT_DEPTH ? (s->rp_sig.has_depth ? &s->rp_sig.depth : NULL)
+                                 : (s->rp_sig.has_stencil ? &s->rp_sig.stencil : NULL);
+      if (!sig || action == MTL_STORE_ACTION_UNKNOWN ||
+          !att_store_ok((enum kh_att_kind)which, action, sig->resolve) ||
+          (sig->init_store != MTL_STORE_ACTION_UNKNOWN && sig->init_store != action)) {
+         snprintf(s->why, sizeof(s->why), "store action %u for %s attachment %u", action,
+                  sig ? "the" : "no", which ? 7 + which : index);
+         return KOSM_ERR_RANGE;
       }
+      /* with merged passes end_encoder sets it */
+      if (sig->init_store == MTL_STORE_ACTION_UNKNOWN && !kh_rp_merge_enabled()) {
+         if (which == KH_ATT_COLOR)
+            mtl_render_set_color_store_action(s->enc, action, index);
+         else if (which == KH_ATT_DEPTH)
+            kh_x_depth_store(s->enc, action);
+         else
+            kh_x_stencil_store(s->enc, action);
+      }
+      sig->eff_store = (uint8_t)action;
       if (action != MTL_STORE_ACTION_STORE)
          s->rp_mergeable = false;
       return KOSM_ERR_NONE;
@@ -5279,17 +5389,22 @@ stream_record(struct kh_stream *s, bool *end)
       struct kh_obj *fo = kh_obj_get(c, f->fence, KH_FENCE);
       if (!fo || !fo->mtl)
          return KOSM_ERR_ID;
+      /* Metal takes the encoder's own stages only, and at least one: of
+       * others all the encoder has */
+      const uint32_t mine =
+         s->enc_kind == 1 ? KH_STAGES_RENDER_ALL : KH_STAGES_COMPUTE_ALL;
+      const uint32_t stages = f->stages & mine ? f->stages & mine : mine;
       const struct kh_common_enc_imps *ci = stream_common_imps(s);
       if (op == KOSM_OP_S_FENCE_UPDATE) {
          if (__builtin_expect(ci && ci->update_fence, 1))
-            ci->update_fence(s->enc, ci->sel_update_fence, fo->mtl, f->stages);
+            ci->update_fence(s->enc, ci->sel_update_fence, fo->mtl, stages);
          else
-            mtl_update_fence(s->enc, fo->mtl, f->stages);
+            mtl_update_fence(s->enc, fo->mtl, stages);
       } else {
          if (__builtin_expect(ci && ci->wait_for_fence, 1))
-            ci->wait_for_fence(s->enc, ci->sel_wait_for_fence, fo->mtl, f->stages);
+            ci->wait_for_fence(s->enc, ci->sel_wait_for_fence, fo->mtl, stages);
          else
-            mtl_wait_for_fence(s->enc, fo->mtl, f->stages);
+            mtl_wait_for_fence(s->enc, fo->mtl, stages);
       }
       return KOSM_ERR_NONE;
    }

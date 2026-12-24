@@ -18,6 +18,8 @@
  *        kosm_host_fuzz quit SEED SECONDS             contexts closed while long commits are encoded
  *        kosm_host_fuzz cost [ENCODERS]               the encode thread's CPU a commit, allocator memory
  *        kosm_host_fuzz imp-cache                     cached ObjC IMP dispatch, proxy guard, toggle
+ *        kosm_host_fuzz attachments [DIR]             render pass attachments Metal does not take;
+ *                                                     with DIR the inputs of regress/ made from them
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz pipeline-formats              colour formats of pipelines against Metal's word
  *        kosm_host_fuzz pipe-async                    async library/function/pipeline pool stress
@@ -542,6 +544,11 @@ sentinel_ok(void)
    ctx_consumed(SENT);
    return !ctx_dead(c) && ld32(&c->hdr->state) == KOSM_STATE_OK;
 }
+
+static void ctx_open_rec(struct kosm_k_ctx_open *o, uint32_t index, uint64_t gpa, uint32_t serial);
+static void region_rec(struct kosm_k_region_new *r, uint32_t index, uint32_t id, uint64_t gpa,
+                       uint32_t bytes);
+#include "kosm_host_seeds.h"
 
 /* ------------------------------------------------------------------------
  * Playing an input
@@ -1616,6 +1623,7 @@ test_ray_query(void)
 }
 
 #include "kosm_host_close_tests.h"
+#include "kosm_host_attachment_tests.h"
 
 /* map-life free|close|stop, one per process. Observe the usual mapping
  * callback without delaying it. At piece 2 the first remap has finished,
@@ -3551,6 +3559,8 @@ main(int argc, char **argv)
       return test_imp_cache();
    if (!strcmp(argv[1], "queue-wait-ctx"))
       return test_queue_wait_ctx();
+   if (!strcmp(argv[1], "attachments"))
+      return test_attachments(argc > 2 ? argv[2] : NULL);
    if (!strcmp(argv[1], "pipeline-quit"))
       return test_pipeline_quit();
    if (!strcmp(argv[1], "pipeline-formats"))

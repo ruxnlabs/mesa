@@ -363,6 +363,12 @@ kh_x_function_type(void *library, const char *name)
    }
 }
 
+bool
+kh_x_is_target(void *texture)
+{
+   return ((id<MTLTexture>)texture).usage & MTLTextureUsageRenderTarget;
+}
+
 /* The fork's depth and stencil store actions (upstream .m lack them). */
 void
 kh_x_depth_store(void *encoder, uint32_t action)
