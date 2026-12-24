@@ -64,7 +64,7 @@ idep_air = declare_dependency(
 
 # airc also runs one of KosmicKrisp's passes, for a test: its file is built
 # here as it is.
-executable(
+airc = executable(
   'airc',
   files('airc.c', '../kosmickrisp/compiler/msl_nir_lower_common.c'),
   include_directories : [inc_include, inc_src,
@@ -106,4 +106,28 @@ if host_machine.system() == 'darwin'
     dependencies : [idep_nir, idep_vtn, idep_mesautil],
     gnu_symbol_visibility : 'hidden',
   )
+endif
+
+air_query_test = executable(
+  'air_query_test',
+  files('tests/query_test.c'),
+  include_directories : [inc_include, inc_src],
+  dependencies : [idep_air],
+)
+test('air_query', air_query_test, suite : ['air'])
+
+# The NIR test above works without glslang or an Apple SDK.
+if prog_glslang.found() and _glslang_version.version_compare('>= 14.0')
+  query_args = [
+    files('tests/query.py'), prog_glslang.full_path(), airc, air_query_test,
+  ]
+  if host_machine.system() == 'darwin'
+    query_args += executable(
+      'air_query_metal',
+      files('tests/query_metal.m'),
+      objc_args : ['-fobjc-arc'],
+      dependencies : dependency('appleframeworks', modules : ['Foundation', 'Metal']),
+    )
+  endif
+  test('air_query_stages', prog_python, args : query_args, suite : ['air'])
 endif
