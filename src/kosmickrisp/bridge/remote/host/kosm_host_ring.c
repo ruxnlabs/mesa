@@ -1024,6 +1024,24 @@ kh_ensure_residency(struct kh_ctx *c)
    return c->residency != NULL;
 }
 
+/* What stands in for the argument tables and addresses a guest leaves out
+ * (ring thread, before an encode thread or a table needs it). Committed here:
+ * a queue may start after its commit saw to the residency set. */
+bool
+kh_ensure_nothing(struct kh_ctx *c)
+{
+   if (c->no_table)
+      return true;
+   if (!kh_ensure_residency(c))
+      return false;
+   c->no_table = kh_x_no_table(c->host->device, &c->nothing, &c->nothing_gpu);
+   if (!c->no_table)
+      return false;
+   mtl_residency_set_add_allocation(c->residency, c->nothing);
+   mtl_residency_set_commit(c->residency);
+   return true;
+}
+
 /* A queue's Metal queue and encode thread, at its first work (ring thread). */
 bool
 kh_queue_start(struct kh_ctx *c, uint32_t index)
@@ -1031,7 +1049,7 @@ kh_queue_start(struct kh_ctx *c, uint32_t index)
    struct kh_queue *q = &c->q[index];
    if (q->thread_started)
       return true;
-   if (!kh_ensure_residency(c))
+   if (!kh_ensure_nothing(c))
       return false;
    if (!q->mtl_queue) {
       q->mtl_queue = mtl_new_command_queue(c->host->device);

@@ -27,6 +27,9 @@
  *        kosm_host_fuzz imp-cache                     cached ObjC IMP dispatch, proxy guard, toggle
  *        kosm_host_fuzz attachments [DIR]             render pass attachments Metal does not take;
  *                                                     with DIR the inputs of regress/ made from them
+ *        kosm_host_fuzz draw-formats [DIR]            pipelines against the attachments of their pass;
+ *                                                     with DIR its inputs of regress/, as below
+ *        kosm_host_fuzz unbound [DIR]                 draws and dispatches with bindings left out
  *        kosm_host_fuzz mesh-range [COUNT]            a body replayed so often, and the memory it takes
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz pipeline-formats              colour formats of pipelines against Metal's word
@@ -1781,6 +1784,7 @@ test_ray_query(void)
 
 #include "kosm_host_close_tests.h"
 #include "kosm_host_attachment_tests.h"
+#include "kosm_host_draw_tests.h"
 #include "kosm_host_mesh_tests.h"
 
 /* map-life free|close|stop, one per process. Observe the usual mapping
@@ -3623,6 +3627,7 @@ test_view_formats(void)
    const int err = dup(2), null = open("/dev/null", O_WRONLY);
    dup2(null, 2); /* a line of Metal's for each no */
    volatile uint32_t yes = 0, no = 0, wrong = 0;
+   for (volatile uint32_t u = 0; u < 2; u++)    /* made for views in other formats, or not */
    for (volatile uint32_t t = 0; t < 3; t++)
       for (volatile uint32_t i = 0; i < KOSM_PIXEL_FORMATS; i++) {
          const struct kh_format *f = kh_format(i);
@@ -3635,7 +3640,7 @@ test_view_formats(void)
          set(d, sel_registerName("setWidth:"), 64);
          set(d, sel_registerName("setHeight:"), 64);
          set(d, sel_registerName("setStorageMode:"), 2 /* private */);
-         set(d, sel_registerName("setUsage:"), 0x11 /* read, format view */);
+         set(d, sel_registerName("setUsage:"), u ? 0x1 : 0x11 /* read, format view */);
          void *volatile parent = NULL;
          if (!sigsetjmp(view_no, 1))
             parent = (void *)make(dev, sel_registerName("newTextureWithDescriptor:"), d);
@@ -3656,9 +3661,10 @@ test_view_formats(void)
                   mtl_release(v);
             }
             takes ? yes++ : no++;
-            if (takes != (kh_view_class(f) == kh_view_class(g))) {
+            if (takes != (kh_view_class(f) == kh_view_class(g) &&
+                          (!u || kh_linear_format(i) == kh_linear_format(j)))) {
                wrong++;
-               printf("view-formats: type %u, format %u as %u: Metal %s\n", types[t][0], i, j,
+               printf("view-formats: type %u, usage %u, format %u as %u: Metal %s\n", types[t][0], u, i, j,
                       takes ? "makes it" : "does not");
             }
          }
@@ -3724,6 +3730,10 @@ main(int argc, char **argv)
       return test_mesh_range(argc > 2 ? (uint32_t)atoi(argv[2]) : 100000);
    if (!strcmp(argv[1], "attachments"))
       return test_attachments(argc > 2 ? argv[2] : NULL);
+   if (!strcmp(argv[1], "draw-formats"))
+      return test_draw_formats(argc > 2 ? argv[2] : NULL);
+   if (!strcmp(argv[1], "unbound"))
+      return test_unbound(argc > 2 ? argv[2] : NULL);
    if (!strcmp(argv[1], "pipeline-quit"))
       return test_pipeline_quit();
    if (!strcmp(argv[1], "pipeline-formats"))

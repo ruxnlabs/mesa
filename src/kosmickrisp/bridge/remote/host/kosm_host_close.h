@@ -257,6 +257,10 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
    const bool done = commits_done && cbs_done && compiles_done;
    kh_ctx_release_all(c);
    mtl_release(c->residency);
+   if (c->no_table) {
+      mtl_release(c->no_table);
+      mtl_release(c->nothing);
+   }
    if (compiles_done) {
       pthread_cond_destroy(&c->compile_cond);
       pthread_mutex_destroy(&c->compile_lock);

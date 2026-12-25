@@ -245,6 +245,10 @@ struct kh_obj {
    uint8_t type, levels, samples, is_view, from_region, resident;
    bool multi_draw;                   /* a pipeline S_MULTI_DRAW may use, whole or one by one */
    bool mesh;                         /* a pipeline of CREATE_MESH_PIPELINE */
+   /* a render pipeline's attachment formats, which a pass must have (pass_fits) */
+   bool ds_fixed;                     /* depth and stencil too: Metal's classic vertex pipelines */
+   uint16_t color_format[KOSM_MAX_COLOR];
+   uint16_t depth_format, stencil_format;
    bool target;                       /* a texture Metal draws into */
    /* a 2D or 2D-array view of a 3D texture: Metal makes no such
     * view, so mtl is the 3D texture itself and the view's slice s is its
@@ -549,6 +553,9 @@ struct kh_ctx {
    uint64_t range_bytes_made;         /* their sizes */
    uint32_t range_buffers_made;       /* buffers_made's part over such heaps */
    uint64_t range_buffer_bytes_made;
+   /* kh_ensure_nothing(): from the first queue or argument table on */
+   void *no_table, *nothing;
+   uint64_t nothing_gpu;
    uint64_t as_bytes;                 /* ring thread, then closer: of structures not released */
    _Atomic(struct kh_as2_ctx *) as2;
    /* Commits with KOSM_COMMIT_AS are encoded in ring order, over all queues:
@@ -779,6 +786,7 @@ void kh_raise_irq(struct kosm_host *h);
 void kh_maybe_irq_index(struct kosm_host *h, uint32_t index, uint32_t bits);
 void kh_maybe_irq(struct kh_ctx *c, uint32_t bits);
 bool kh_ensure_residency(struct kh_ctx *c);
+bool kh_ensure_nothing(struct kh_ctx *c);
 bool kh_queue_start(struct kh_ctx *c, uint32_t index);
 void *kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
                             uint32_t prod_queue, uint32_t prod_serial,
@@ -926,6 +934,13 @@ void *kh_x_texture(void *device, void *buffer, uint64_t offset, uint32_t stride,
                    const struct kosm_create_texture *t);
 void *kh_x_library(void *device, uint32_t kind, const void *bytes, uint64_t size);
 bool kh_x_is_target(void *texture); /* MTLTextureUsageRenderTarget */
+bool kh_x_is_format_view(void *texture); /* made with MTLTextureUsagePixelFormatView */
+/* A table for stages the guest gave none, and what an empty binding of any
+ * table leads to: memory of the context's own, zero at first; *buffer is the
+ * caller's to release. */
+void *kh_x_no_table(void *device, void **buffer, uint64_t *gpu);
+/* Every binding of a new table to that. */
+void kh_x_table_empty(void *table, uint32_t buffers, uint32_t textures, uint64_t gpu);
 uint32_t kh_x_function_type(void *library, const char *name);
 #define KH_FN_VERTEX   1u  /* MTLFunctionType */
 #define KH_FN_FRAGMENT 2u
@@ -1006,6 +1021,20 @@ kh_view_class(const struct kh_format *f)
    if (mtl >= 170u && mtl <= 177u)    /* EAC R11, RG11: unorm and snorm, two apart */
       return 0x3000u | ((mtl - 170u) & ~3u);
    return 0x4000u | (mtl & ~1u);      /* BC, ETC2: a format and its other one */
+}
+
+/* A format without its sRGB encoding: views from one to the other need no
+ * usage flag, but for ETC2_RGB8A1 (182, 183), whose do ("view-formats"). */
+static inline uint32_t
+kh_linear_format(uint32_t mtl)
+{
+   switch (mtl) {
+   case 11: case 31: case 71: case 81: case 131: case 133: case 135: case 153:
+   case 161: case 163: case 165: case 167: case 179: case 181: case 553: case 555:
+      return mtl - 1;
+   default:
+      return mtl >= 186 && mtl <= 200 ? mtl + 18 : mtl; /* ASTC */
+   }
 }
 uint32_t kh_x_snapshot_instances(struct kh_queue *q, struct kh_batch *batch, void *source,
                                  uint64_t offset, uint32_t *count, void *staging,

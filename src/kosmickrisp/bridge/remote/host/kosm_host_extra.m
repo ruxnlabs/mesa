@@ -371,6 +371,12 @@ kh_x_is_target(void *texture)
    return ((id<MTLTexture>)texture).usage & MTLTextureUsageRenderTarget;
 }
 
+bool
+kh_x_is_format_view(void *texture)
+{
+   return ((id<MTLTexture>)texture).usage & MTLTextureUsagePixelFormatView;
+}
+
 /* The fork's depth and stencil store actions (upstream .m lack them). */
 void
 kh_x_depth_store(void *encoder, uint32_t action)
@@ -728,6 +734,46 @@ kh_x_arg_table(void *device, uint32_t max_buffers, uint32_t max_textures)
       if (max_textures)
          d.maxTextureBindCount = max_textures;
       return [dev newArgumentTableWithDescriptor:d error:NULL];
+   }
+}
+
+void
+kh_x_table_empty(void *table, uint32_t buffers, uint32_t textures, uint64_t gpu)
+{
+   id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
+   for (uint32_t i = 0; i < buffers; i++)
+      [t setAddress:gpu atIndex:i];
+   for (uint32_t i = 0; i < textures; i++)
+      [t setTexture:(MTLResourceID){0} atIndex:i];
+}
+
+/* Metal takes no draw or dispatch whose function names a binding that was
+ * never set, an address 0 or a stage without a table: its validation layer ends
+ * the process there. */
+void *
+kh_x_no_table(void *device, void **buffer, uint64_t *gpu)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTL4ArgumentTableDescriptor *d = [[MTL4ArgumentTableDescriptor new] autorelease];
+      d.maxBufferBindCount = 31;
+      d.maxTextureBindCount = 128;
+      d.maxSamplerStateBindCount = 16;
+      id<MTL4ArgumentTable> t = [dev newArgumentTableWithDescriptor:d error:NULL];
+      id<MTLBuffer> b = [dev newBufferWithLength:KOSM_HOST_PAGE
+                                         options:MTLResourceStorageModeShared |
+                                                 MTLResourceHazardTrackingModeUntracked];
+      if (!t || !b) {
+         [t release];
+         [b release];
+         return NULL;
+      }
+      kh_x_table_empty(t, 31, 128, b.gpuAddress);
+      for (uint32_t i = 0; i < 16; i++)
+         [t setSamplerState:(MTLResourceID){0} atIndex:i];
+      *buffer = b;
+      *gpu = b.gpuAddress;
+      return t;
    }
 }
 

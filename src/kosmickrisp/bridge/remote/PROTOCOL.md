@@ -821,7 +821,21 @@ answered. A long commit is submitted in parts while it is encoded (`GUESTHOUSE_K
 encoders each, 32 by default, 0 for whole commits): one refused on the way has run up to its last
 submitted part, and completes, with an error, only when those parts have. A pass's raster
 sample count is its attachments'; a draw whose pipeline's sample count differs is skipped (a pass
-count of 1 under 4-sample pipelines restarted the Mac's GPU in the CTS's renderpass group). Every
+count of 1 under 4-sample pipelines restarted the Mac's GPU in the CTS's renderpass group). A draw
+whose pipeline was built for other attachments than the pass has is `KOSM_ERR_STREAM`, before any of
+it reaches Metal: each of the eight colour slots wants the very format the pass has there (sRGB and
+not are two), and none where the pass has none. Depth and stencil are held against it only for a
+`CREATE_RENDER_PIPELINE` with a logic operation, whose Metal descriptor names them; elsewhere a pass
+may have either. A pipeline that does not rasterize goes with any attachments. A mesh
+draw whose groups a logic pipeline does not take (more threads than its functions allow, or no multiple
+of the execution width where `CREATE_MESH_PIPELINE` promised one) is skipped and counted. A binding
+that was never set or lies past the table's `max_buffers`, one set to address 0, and a stage without a table lead to memory of the context's
+own, zero until the guest writes there: Metal takes none of these. Nor does it take a draw of no
+instance or a dispatch with a 0 in its grid, which do nothing here. `S_THREADGROUP_MEMORY` is
+`KOSM_ERR_RANGE` past index 30, over `caps.max_threadgroup_memory` and for no multiple of 16 bytes; so is
+a dispatch of more than 2^32 - 1 threads in a dimension, counted in whole groups, and a copy between a
+buffer and a texture whose buffer offset is no multiple of a texel's or block's bytes. A `CREATE_VIEW` in another format than the texture's,
+sRGB or not aside, fails alone when the texture's usage lacks 0x10 (`PixelFormatView`). Every
 pass with a visibility region accumulates (`visibilityResultType`): under Metal 4's default reset
 about 16,383 results of a command buffer's passes in a row are kept and later ones read 0; the guest
 zeroes queries when it resets them. Metal writes a visibility result only below 256 KiB from the start
