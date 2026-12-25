@@ -1258,7 +1258,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
 {
    nir_function *fn = nir_function_create(ctx->uber, "rt_traversal");
    nir_function_impl *impl = nir_function_impl_create(fn);
-   nir_builder b_ = nir_builder_create(impl);
+   nir_builder b_ = nir_builder_at(nir_before_impl(impl));
    nir_builder *b = &b_;
    struct kk_rt_uber_vars *v = &ctx->vars;
 
