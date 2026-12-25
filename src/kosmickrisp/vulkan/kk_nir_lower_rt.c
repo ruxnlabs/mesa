@@ -19,6 +19,7 @@
 #include "compiler/spirv/spirv.h"
 
 #include "util/hash_table.h"
+#include "util/set.h"
 #include "util/u_atomic.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
@@ -186,6 +187,24 @@ kk_rt_preprocess_stage(struct kk_device *dev, nir_shader *nir,
 #endif
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
             kk_buffer_addr_format(rs->uniform_buffers));
+
+   /* Keep inline rayQueryEXT variables out of function_temp so
+    * nir_lower_explicit_io does not lower their derefs to integer offsets;
+    * kk_rt_lower_stage_descriptors restores them to locals afterwards. */
+   {
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      bool moved_rq = false;
+      nir_foreach_function_temp_variable_safe(var, impl) {
+         if (!var->data.ray_query)
+            continue;
+         exec_node_remove(&var->node);
+         var->data.mode = nir_var_shader_temp;
+         nir_shader_add_variable(nir, var);
+         moved_rq = true;
+      }
+      if (moved_rq)
+         nir_fixup_deref_modes(nir);
+   }
 
    /* Lower call payloads, hit attributes, and any remaining function_temp
     * variables to explicit scratch offsets. */
@@ -600,7 +619,8 @@ scan_stage_usage(struct kk_rt_uber_ctx *ctx, nir_shader *nir)
 }
 
 /* Clone `src`'s entrypoint into `ctx->uber` as a helper nir_function,
- * merging any constant_data and shifting load_constant bases. */
+ * merging any constant_data and shifting load_constant bases.
+ * Returns NULL on overflow or allocation failure. */
 static nir_function *
 clone_stage_into_uber(struct kk_rt_uber_ctx *ctx, nir_shader *src,
                       const char *fn_name)
@@ -608,9 +628,15 @@ clone_stage_into_uber(struct kk_rt_uber_ctx *ctx, nir_shader *src,
    nir_shader *uber = ctx->uber;
    unsigned const_base = 0;
    if (src->constant_data_size > 0) {
-      const_base = align(uber->constant_data_size, 16u);
-      unsigned new_size = const_base + src->constant_data_size;
+      const uint64_t base64 = align64((uint64_t)uber->constant_data_size, 16ull);
+      const uint64_t total64 = base64 + (uint64_t)src->constant_data_size;
+      if (total64 > UINT32_MAX || total64 > (uint64_t)SIZE_MAX)
+         return NULL;
+      const_base = (unsigned)base64;
+      unsigned new_size = (unsigned)total64;
       uint8_t *new_data = ralloc_size(uber, new_size);
+      if (!new_data)
+         return NULL;
       if (uber->constant_data && uber->constant_data_size > 0)
          memcpy(new_data, uber->constant_data, uber->constant_data_size);
       if (const_base > uber->constant_data_size)
@@ -1565,6 +1591,86 @@ optimize_uber_nir(nir_shader *nir)
    } while (progress && iter < 8);
 }
 
+/* Detect inline rayQueryEXT variables used in a resume shader without a
+ * matching rq_initialize in that part (i.e. live across a shader call). */
+static bool
+stage_part_has_uninit_rq(const nir_shader *part)
+{
+   struct set *inited = _mesa_pointer_set_create(NULL);
+   bool bad = false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(part);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_rq_initialize) {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            nir_variable *v = d ? nir_deref_instr_get_variable(d) : NULL;
+            if (v)
+               _mesa_set_add(inited, v);
+         }
+      }
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_rq_proceed:
+         case nir_intrinsic_rq_terminate:
+         case nir_intrinsic_rq_confirm_intersection:
+         case nir_intrinsic_rq_generate_intersection:
+         case nir_intrinsic_rq_load: {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            nir_variable *v = d ? nir_deref_instr_get_variable(d) : NULL;
+            if (!v || !_mesa_set_search(inited, v))
+               bad = true;
+            break;
+         }
+         default:
+            break;
+         }
+      }
+   }
+
+   _mesa_set_destroy(inited, NULL);
+   return bad;
+}
+
+uint32_t
+kk_rt_measure_recursive_stage_stack(const nir_shader *nir)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   nir_shader *work = nir_shader_clone(mem_ctx, nir);
+   if (!work) {
+      ralloc_free(mem_ctx);
+      return align(MAX2(nir->scratch_size, KK_RT_FRAME_HEADER_SIZE), 16u);
+   }
+
+   NIR_PASS(_, work, hoist_rt_intrinsics_to_top);
+   NIR_PASS(_, work, nir_opt_cse);
+
+   const nir_lower_shader_calls_options call_opts = {
+      .address_format = nir_address_format_32bit_offset,
+      .stack_alignment = 16,
+      .localized_loads = true,
+   };
+   nir_shader **resumes = NULL;
+   uint32_t num_resumes = 0;
+   nir_lower_shader_calls(work, &call_opts, &resumes, &num_resumes, mem_ctx);
+
+   uint32_t max_stage_stack = measure_max_call_stack(work);
+   for (uint32_t r = 0; r < num_resumes; r++)
+      max_stage_stack = MAX2(max_stage_stack, measure_max_call_stack(resumes[r]));
+
+   ralloc_free(mem_ctx);
+   return align(MAX2(max_stage_stack, KK_RT_FRAME_HEADER_SIZE), 16u);
+}
+
 VkResult
 kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
                         const struct vk_pipeline_layout *layout,
@@ -1654,6 +1760,14 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       char name[48];
       snprintf(name, sizeof(name), "rt_ahit_%u", st->shader_id);
       nir_function *fn = clone_stage_into_uber(&ctx, work, name);
+      if (!fn) {
+         util_dynarray_fini(&ctx.main_cases);
+         util_dynarray_fini(&ctx.anyhit_cases);
+         util_dynarray_fini(&ctx.isec_cases);
+         ralloc_free(tmp_ctx);
+         ralloc_free(ctx.uber);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
       struct lower_fn_ctx lctx = {
          .uber_ctx = &ctx,
          .stage = MESA_SHADER_ANY_HIT,
@@ -1691,6 +1805,14 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       char name[48];
       snprintf(name, sizeof(name), "rt_isec_%u", st->shader_id);
       nir_function *fn = clone_stage_into_uber(&ctx, work, name);
+      if (!fn) {
+         util_dynarray_fini(&ctx.main_cases);
+         util_dynarray_fini(&ctx.anyhit_cases);
+         util_dynarray_fini(&ctx.isec_cases);
+         ralloc_free(tmp_ctx);
+         ralloc_free(ctx.uber);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
       struct lower_fn_ctx lctx = {
          .uber_ctx = &ctx,
          .stage = MESA_SHADER_INTERSECTION,
@@ -1759,6 +1881,14 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
        * sampler handles are never spilled across calls. */
       for (uint32_t p = 0; p <= num_resumes; p++) {
          nir_shader *part = (p == 0) ? work : resumes[p - 1];
+         if (p > 0 && stage_part_has_uninit_rq(part)) {
+            util_dynarray_fini(&ctx.main_cases);
+            util_dynarray_fini(&ctx.anyhit_cases);
+            util_dynarray_fini(&ctx.isec_cases);
+            ralloc_free(tmp_ctx);
+            ralloc_free(ctx.uber);
+            return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+         }
          uint32_t part_tex_mask = 0;
          kk_rt_lower_stage_descriptors(dev, part, &st->robustness,
                                        layout ? layout->set_count : 0u,
@@ -1778,6 +1908,14 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
                   _mesa_shader_stage_to_string(st->stage), st->shader_id,
                   p == 0 ? "_entry" : "_res", p);
          nir_function *fn = clone_stage_into_uber(&ctx, part, name);
+         if (!fn) {
+            util_dynarray_fini(&ctx.main_cases);
+            util_dynarray_fini(&ctx.anyhit_cases);
+            util_dynarray_fini(&ctx.isec_cases);
+            ralloc_free(tmp_ctx);
+            ralloc_free(ctx.uber);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
          struct lower_fn_ctx lctx = {
             .uber_ctx = &ctx,
             .stage = st->stage,
@@ -1805,15 +1943,30 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
 
    /* Record computed stack sizes & descriptor set usage on pipeline. */
    pipeline->used_tex_sets_mask = used_tex_sets;
-   const uint32_t rec = pipeline->max_recursion_depth;
-   const uint32_t max_hit_or_miss =
-      MAX3(max_chit_stack, max_miss_stack, max_isec_stack + max_ahit_stack);
-   const uint32_t default_call_stack =
-      max_raygen_stack +
-      rec * max_hit_or_miss +
-      (ctx.uses_callable ? 4u * max_callable_stack : 0u);
-   pipeline->default_stack_size = align(MAX2(default_call_stack, 256u), 16u);
-   pipeline->min_stack_size = align(MAX2(max_raygen_stack, 256u), 16u);
+   const uint64_t max_call_stack =
+      ((uint64_t)(KK_RT_MAX_SCRATCH_BYTES / KK_RT_LOCAL_SIZE) & ~15ull) -
+      KK_RT_WORKER_HEADER_SIZE;
+   const uint64_t rec = pipeline->max_recursion_depth;
+   const uint64_t max_hit_or_miss =
+      MAX3((uint64_t)max_chit_stack, (uint64_t)max_miss_stack,
+           (uint64_t)max_isec_stack + (uint64_t)max_ahit_stack);
+   const uint64_t default_call_stack =
+      (uint64_t)max_raygen_stack + rec * max_hit_or_miss +
+      (ctx.uses_callable ? 4ull * (uint64_t)max_callable_stack : 0ull);
+   const uint64_t min_stack64 =
+      align64(MAX2((uint64_t)max_raygen_stack, 256ull), 16ull);
+   if (min_stack64 > max_call_stack) {
+      util_dynarray_fini(&ctx.main_cases);
+      util_dynarray_fini(&ctx.anyhit_cases);
+      util_dynarray_fini(&ctx.isec_cases);
+      ralloc_free(tmp_ctx);
+      ralloc_free(ctx.uber);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   const uint64_t def_stack64 =
+      MIN2(align64(MAX2(default_call_stack, 256ull), 16ull), max_call_stack);
+   pipeline->default_stack_size = (uint32_t)def_stack64;
+   pipeline->min_stack_size = (uint32_t)min_stack64;
 
    /* Build Uber-Compute entrypoint with bounded persistent-worker grid-stride
     * loop and switch-dispatch state machine. */

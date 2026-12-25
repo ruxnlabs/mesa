@@ -164,6 +164,8 @@ void kk_rt_preprocess_stage(struct kk_device *dev, struct nir_shader *nir,
                             const struct vk_pipeline_robustness_state *rs,
                             uint32_t *est_stack_size_out);
 
+uint32_t kk_rt_measure_recursive_stage_stack(const struct nir_shader *nir);
+
 VkResult kk_rt_build_uber_shader(struct kk_device *dev,
                                  struct kk_rt_pipeline *pipeline,
                                  const struct vk_pipeline_layout *layout,

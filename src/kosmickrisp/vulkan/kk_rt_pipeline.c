@@ -7,6 +7,7 @@
 
 #include "kk_bo.h"
 #include "kk_cmd_buffer.h"
+#include "kk_debug.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
@@ -172,6 +173,16 @@ kk_rt_init_stages(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       vk_pipeline_robustness_state_fill(&dev->vk.robustness_state,
                                         &dst->robustness, create_info->pNext,
                                         sinfo->pNext);
+      if (KK_DEBUG(FORCE_ROBUSTNESS)) {
+         dst->robustness.storage_buffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
+         dst->robustness.uniform_buffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
+         dst->robustness.vertex_inputs =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
+         dst->robustness.images =
+            VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2;
+      }
       struct spirv_to_nir_options spirv_opts =
          kk_rt_spirv_options(&dst->robustness);
 
@@ -186,6 +197,12 @@ kk_rt_init_stages(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       dst->nir = nir;
       dst->stage = nir->info.stage;
       dst->shader_id = p_atomic_inc_return(&dev->rt.next_shader_id);
+
+      if (pipeline->is_library &&
+          dst->stage != MESA_SHADER_ANY_HIT &&
+          dst->stage != MESA_SHADER_INTERSECTION) {
+         dst->stack_size = kk_rt_measure_recursive_stage_stack(nir);
+      }
    }
 
    if (create_info->pLibraryInfo) {
@@ -366,9 +383,22 @@ kk_create_rt_pipeline_one(struct kk_device *dev,
       for (uint32_t i = 0; i < create_info->pLibraryInfo->libraryCount; i++) {
          VK_FROM_HANDLE(kk_rt_pipeline, lib,
                         create_info->pLibraryInfo->pLibraries[i]);
+         if (lib->stage_count > UINT32_MAX - total_stages ||
+             lib->group_count > UINT32_MAX - total_groups) {
+            kk_rt_pipeline_destroy(&dev->vk, &pipeline->vk, pAllocator);
+            *out_pipeline = VK_NULL_HANDLE;
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
          total_stages += lib->stage_count;
          total_groups += lib->group_count;
       }
+   }
+
+   if (total_stages > SIZE_MAX / sizeof(*pipeline->stages) ||
+       total_groups > SIZE_MAX / sizeof(*pipeline->groups)) {
+      kk_rt_pipeline_destroy(&dev->vk, &pipeline->vk, pAllocator);
+      *out_pipeline = VK_NULL_HANDLE;
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
    pipeline->stage_count = total_stages;
@@ -377,8 +407,8 @@ kk_create_rt_pipeline_one(struct kk_device *dev,
    VkResult result = VK_SUCCESS;
    if (total_stages > 0) {
       pipeline->stages = vk_zalloc2(&dev->vk.alloc, pAllocator,
-                                    sizeof(*pipeline->stages) * total_stages, 8,
-                                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+                                    (size_t)total_stages * sizeof(*pipeline->stages),
+                                    8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!pipeline->stages) {
          result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          goto fail;
@@ -387,8 +417,8 @@ kk_create_rt_pipeline_one(struct kk_device *dev,
 
    if (total_groups > 0) {
       pipeline->groups = vk_zalloc2(&dev->vk.alloc, pAllocator,
-                                    sizeof(*pipeline->groups) * total_groups, 8,
-                                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+                                    (size_t)total_groups * sizeof(*pipeline->groups),
+                                    8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!pipeline->groups) {
          result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          goto fail;
@@ -464,6 +494,9 @@ kk_CreateRayTracingPipelinesKHR(
    for (; i < createInfoCount; i++)
       pPipelines[i] = VK_NULL_HANDLE;
 
+   if (result == VK_SUCCESS && deferredOperation != VK_NULL_HANDLE)
+      return VK_OPERATION_NOT_DEFERRED_KHR;
+
    return result;
 }
 
@@ -479,7 +512,7 @@ kk_GetRayTracingShaderGroupHandlesKHR(VkDevice _device, VkPipeline _pipeline,
        groupCount > pipeline->group_count - firstGroup)
       return vk_error(dev, VK_ERROR_UNKNOWN);
 
-   if (dataSize < (size_t)groupCount * KK_RT_HANDLE_SIZE)
+   if (groupCount > dataSize / KK_RT_HANDLE_SIZE)
       return vk_error(dev, VK_ERROR_UNKNOWN);
 
    uint8_t *dst = pData;
@@ -577,21 +610,25 @@ kk_rt_compute_worker_budget(const struct kk_cmd_buffer *cmd,
                             uint32_t *stack_stride_out,
                             uint32_t *max_workers_out)
 {
-   uint32_t call_stack = pipeline->default_stack_size;
-   if (cmd->state.rt.stack_size_set)
-      call_stack = MAX2(cmd->state.rt.stack_size, pipeline->min_stack_size);
+   const uint64_t max_stride =
+      (uint64_t)(KK_RT_MAX_SCRATCH_BYTES / KK_RT_LOCAL_SIZE) & ~15ull;
+   const uint64_t max_call_stack = max_stride - KK_RT_WORKER_HEADER_SIZE;
 
-   uint32_t stack_stride =
-      align(KK_RT_WORKER_HEADER_SIZE + MAX2(call_stack, 256u), 16u);
+   uint64_t call_stack = pipeline->default_stack_size;
+   if (cmd->state.rt.stack_size_set)
+      call_stack = MAX2((uint64_t)cmd->state.rt.stack_size,
+                        (uint64_t)pipeline->min_stack_size);
+
+   call_stack = CLAMP(call_stack, 256ull, max_call_stack);
+
+   uint64_t stride64 = align64(KK_RT_WORKER_HEADER_SIZE + call_stack, 16ull);
+   stride64 = MIN2(stride64, max_stride);
+   uint32_t stack_stride = (uint32_t)stride64;
+
    uint32_t cap_workers = KK_RT_MAX_SCRATCH_BYTES / stack_stride;
    cap_workers &= ~(KK_RT_LOCAL_SIZE - 1u);
-   if (cap_workers < KK_RT_LOCAL_SIZE) {
-      /* Clamp per-worker stack if an extreme dynamic stack size was requested
-       * so at least one full workgroup fits inside the bounded scratch cap. */
+   if (cap_workers < KK_RT_LOCAL_SIZE)
       cap_workers = KK_RT_LOCAL_SIZE;
-      stack_stride =
-         MIN2(stack_stride, (KK_RT_MAX_SCRATCH_BYTES / KK_RT_LOCAL_SIZE) & ~15u);
-   }
 
    *stack_stride_out = stack_stride;
    *max_workers_out = MIN2(cap_workers, KK_RT_MAX_WORKERS);
@@ -600,8 +637,11 @@ kk_rt_compute_worker_budget(const struct kk_cmd_buffer *cmd,
 static uint64_t
 kk_rt_ensure_scratch(struct kk_cmd_buffer *cmd, uint32_t needed_bytes)
 {
-   if (cmd->state.rt.scratch_gpu && cmd->state.rt.scratch_capacity >= needed_bytes)
+   if (cmd->state.rt.scratch_gpu && cmd->state.rt.scratch_capacity >= needed_bytes) {
+      cs_get_compute(cmd);
+      kk_cmd_barrier(cmd, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH);
       return cmd->state.rt.scratch_gpu;
+   }
 
    struct kk_ptr ptr = kk_pool_alloc_gpu(cmd, needed_bytes, 256u);
    if (unlikely(!ptr.gpu))

@@ -228,8 +228,17 @@ cmd_begin(const struct ctx *c)
 }
 
 static void
+cmd_mem_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage,
+                VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
+                VkAccessFlags2 dst_access);
+
+static void
 cmd_submit_wait(const struct ctx *c, VkCommandBuffer cmd)
 {
+   cmd_mem_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_HOST_BIT,
+                   VK_ACCESS_2_HOST_READ_BIT);
    VK_CHECK(vkEndCommandBuffer(cmd));
    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
    VkFence fence;
@@ -291,8 +300,16 @@ check_default_off(void)
 
    bool checked_any = false;
    for (uint32_t i = 0; i < dev_count; i++) {
-      VkPhysicalDeviceProperties props;
-      vkGetPhysicalDeviceProperties(devs[i], &props);
+      VkPhysicalDeviceDriverProperties dp = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+      };
+      VkPhysicalDeviceProperties2 p2 = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+         .pNext = &dp,
+      };
+      vkGetPhysicalDeviceProperties2(devs[i], &p2);
+      if (dp.driverID != VK_DRIVER_ID_MESA_KOSMICKRISP)
+         continue;
 
       uint32_t ec = 0;
       vkEnumerateDeviceExtensionProperties(devs[i], NULL, &ec, NULL);
@@ -306,9 +323,9 @@ check_default_off(void)
       free(exts);
 
       CHECK(!has_rtp, "device %s advertised VK_KHR_ray_tracing_pipeline by default",
-            props.deviceName);
+            p2.properties.deviceName);
       CHECK(!has_plib, "device %s advertised VK_KHR_pipeline_library by default",
-            props.deviceName);
+            p2.properties.deviceName);
       checked_any = true;
    }
    free(devs);
@@ -343,6 +360,17 @@ ctx_init(struct ctx *c)
 
    bool found = false;
    for (uint32_t i = 0; i < dev_count; i++) {
+      VkPhysicalDeviceDriverProperties dp = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+      };
+      VkPhysicalDeviceProperties2 dp2 = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+         .pNext = &dp,
+      };
+      vkGetPhysicalDeviceProperties2(devs[i], &dp2);
+      if (dp.driverID != VK_DRIVER_ID_MESA_KOSMICKRISP)
+         continue;
+
       uint32_t ec = 0;
       vkEnumerateDeviceExtensionProperties(devs[i], NULL, &ec, NULL);
       VkExtensionProperties *exts = calloc(ec, sizeof(*exts));
@@ -1137,6 +1165,13 @@ case_triangle_hit(const struct ctx *c)
       group_general(1),
       group_tri_hit(2, VK_SHADER_UNUSED_KHR),
    };
+   const VkDynamicState dyn_stack =
+      VK_DYNAMIC_STATE_RAY_TRACING_PIPELINE_STACK_SIZE_KHR;
+   VkPipelineDynamicStateCreateInfo dyn_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = 1,
+      .pDynamicStates = &dyn_stack,
+   };
    VkRayTracingPipelineCreateInfoKHR pci = {
       .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
       .stageCount = 3,
@@ -1144,6 +1179,7 @@ case_triangle_hit(const struct ctx *c)
       .groupCount = 3,
       .pGroups = groups,
       .maxPipelineRayRecursionDepth = 1,
+      .pDynamicState = &dyn_ci,
       .layout = layout,
    };
    VkPipeline pipe = VK_NULL_HANDLE;
@@ -1423,6 +1459,20 @@ case_sbt_records(const struct ctx *c)
    if (c->has_pipeline_library) {
       CHECK(memcmp(handles + 2 * hsz, lib_handles, 2 * hsz) == 0,
             "linked pipeline library handles did not match library handles");
+      VkDeviceSize lib_miss_stack = c->get_rt_stack_size(
+         c->dev, lib, 0, VK_SHADER_GROUP_SHADER_GENERAL_KHR);
+      VkDeviceSize lib_chit_stack = c->get_rt_stack_size(
+         c->dev, lib, 1, VK_SHADER_GROUP_SHADER_CLOSEST_HIT_KHR);
+      VkDeviceSize pipe_miss_stack = c->get_rt_stack_size(
+         c->dev, pipe, 2, VK_SHADER_GROUP_SHADER_GENERAL_KHR);
+      VkDeviceSize pipe_chit_stack = c->get_rt_stack_size(
+         c->dev, pipe, 3, VK_SHADER_GROUP_SHADER_CLOSEST_HIT_KHR);
+      CHECK(lib_miss_stack > 0 && lib_miss_stack == pipe_miss_stack,
+            "library miss stack %" PRIu64 " != linked %" PRIu64,
+            (uint64_t)lib_miss_stack, (uint64_t)pipe_miss_stack);
+      CHECK(lib_chit_stack > 0 && lib_chit_stack == pipe_chit_stack,
+            "library chit stack %" PRIu64 " != linked %" PRIu64,
+            (uint64_t)lib_chit_stack, (uint64_t)pipe_chit_stack);
    }
 
    /* Non-minimal strides: rgen=128, miss=192, hit=256 (all >= baseAlign=64). */
@@ -1528,11 +1578,10 @@ case_sbt_records(const struct ctx *c)
    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pipe);
    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, layout,
                            0, 1, &ds, 0, NULL);
+   /* Run two independent traces back-to-back with no user barrier between them
+    * (rg0 writes slots 0..5, rg1 writes slots 6..7) to verify internal scratch
+    * stack synchronization across concurrent MTL4 compute dispatches. */
    c->cmd_trace_rays(cmd, &rg0, &miss_reg, &hit_reg, &empty, 6, 1, 1);
-   cmd_mem_barrier(cmd, VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
-                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
-                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
    c->cmd_trace_rays(cmd, &rg1, &miss_reg, &hit_reg, &empty, 2, 1, 1);
    cmd_submit_wait(c, cmd);
 
@@ -1593,7 +1642,9 @@ case_anyhit(const struct ctx *c)
       0, 0, 4,  4, 0, 4,  0, 4, 4,
       0, 0, 6,  4, 0, 6,  0, 4, 6,
    };
-   struct accel blas = build_tri_blas_2geom(c, verts, 3, NULL, 0, 0);
+   struct accel blas = build_tri_blas_2geom(
+      c, verts, 3, NULL, 0,
+      VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR);
    VkAccelerationStructureInstanceKHR inst =
       make_inst(mat_scale_translate(1, 1, 1, 0, 0, 0), 0, 0, blas.addr);
    struct accel tlas = build_tlas(c, 1, &inst);
@@ -2422,6 +2473,13 @@ case_indirect(const struct ctx *c)
       group_general(1),
       group_tri_hit(2, VK_SHADER_UNUSED_KHR),
    };
+   const VkDynamicState dyn_stack =
+      VK_DYNAMIC_STATE_RAY_TRACING_PIPELINE_STACK_SIZE_KHR;
+   VkPipelineDynamicStateCreateInfo dyn_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = 1,
+      .pDynamicStates = &dyn_stack,
+   };
    VkRayTracingPipelineCreateInfoKHR pci = {
       .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
       .stageCount = 3,
@@ -2429,6 +2487,7 @@ case_indirect(const struct ctx *c)
       .groupCount = 3,
       .pGroups = groups,
       .maxPipelineRayRecursionDepth = 1,
+      .pDynamicState = &dyn_ci,
       .layout = layout,
    };
    VkPipeline pipe = VK_NULL_HANDLE;
@@ -2519,11 +2578,13 @@ case_indirect(const struct ctx *c)
             "zero-dim trace overwrote out[%u] with %#x", i, out[i]);
    }
 
-   /* Now run non-zero indirect trace (4 x 3 x 2 = 24 invocations) */
+   /* Also exercise an extreme dynamic stack size (0xFFFFFFC0) to confirm no
+    * 32-bit overflow or divide-by-zero in worker stack budgeting. */
    cmd = cmd_begin(c);
    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pipe);
    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, layout,
                            0, 1, &ds, 0, NULL);
+   c->cmd_set_rt_stack_size(cmd, 0xFFFFFFC0u);
    c->cmd_trace_rays_indirect(
       cmd, &rgen, &miss, &hit, &empty,
       ind_buf.addr + sizeof(VkTraceRaysIndirectCommandKHR));

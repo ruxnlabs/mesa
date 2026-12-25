@@ -59,6 +59,7 @@ struct kk_root_descriptor_table {
       } draw;
       struct {
          uint32_t base_group[3];
+         uint32_t pad;
          uint64_t rt_params;
       } cs;
    };
