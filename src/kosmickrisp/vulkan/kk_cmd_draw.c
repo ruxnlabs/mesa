@@ -1945,8 +1945,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       desc->root_dirty = true;
    }
 
-   if (desc->root_dirty || (!desc->root.addr && (dev->atomic_locks ||
-       dev->vk.physical->supported_features.pipelineStatisticsQuery)))
+   if (kk_root_needs_upload(cmd, desc))
       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
 
    if (desc->root.addr) {
@@ -4156,9 +4155,7 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
    struct kk_descriptor_state *desc = &gfx->descriptors;
    if (desc->push_dirty)
       kk_cmd_buffer_flush_push_descriptors(cmd, desc);
-   if (desc->root_dirty ||
-       (!desc->root.addr && (dev->atomic_locks ||
-          dev->vk.physical->supported_features.pipelineStatisticsQuery)))
+   if (kk_root_needs_upload(cmd, desc))
       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (desc->root.addr)
       kk_cmd_bind_root_to_argument_table(cmd, desc->root.addr);
@@ -4341,17 +4338,21 @@ kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t ad
                            grid, address, stride, count);
       return;
    }
+   /* Reset paired-grid X-tiling fields so untiled and indirect draws see 0. */
+   cmd->state.gfx.per_draw_data.mesh_batch_start = 0;
+   cmd->state.gfx.per_draw_data.mesh_tile_base = 0;
    uint32_t paired[3];
+   bool tile_paired_x = false;
    if (mesh->pair_mesh_grid) {
       if (grid) {
-         if (grid[0] > UINT32_MAX / 2u) {
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-            return;
+         if (grid[0] > 32767u) {
+            tile_paired_x = true;
+         } else {
+            paired[0] = 2u * grid[0];
+            paired[1] = grid[1];
+            paired[2] = grid[2];
+            grid = paired;
          }
-         paired[0] = 2u * grid[0];
-         paired[1] = grid[1];
-         paired[2] = grid[2];
-         grid = paired;
       } else {
          unsigned size = sizeof(VkDrawMeshTasksIndirectCommandEXT);
          if (count > UINT32_MAX / size) {
@@ -4382,13 +4383,29 @@ kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t ad
    mtl_render_set_argument_table(enc, cmd->argument_table,
                                  MTL_RENDER_STAGE_MESH | MTL_RENDER_STAGE_OBJECT);
    uint32_t upload = build_per_draw_upload_mask(cmd);
-   for (uint32_t i = 0; i < count; ++i) {
-      if (upload)
-         kk_upload_per_draw_data(cmd, upload, i, NULL, false);
-      if (grid)
-         kosm_draw_mesh(enc, grid, object_tg, mesh_tg);
-      else
-         kosm_draw_mesh_indirect(enc, address + (uint64_t)i * stride, object_tg, mesh_tg);
+   if (tile_paired_x) {
+      /* Paired object groups double X; tile X in chunks of 32767 logical
+       * groups (<= 65534 Metal object groups) to fit Metal's 16-bit X limit. */
+      cmd->state.gfx.per_draw_data.mesh_tile_base = grid[0];
+      for (uint32_t x_base = 0; x_base < grid[0]; x_base += 32767u) {
+         const uint32_t chunk = MIN2(grid[0] - x_base, 32767u);
+         const uint32_t tile_grid[3] = {2u * chunk, grid[1], grid[2]};
+         cmd->state.gfx.per_draw_data.mesh_batch_start = x_base;
+         if (upload)
+            kk_upload_per_draw_data(cmd, upload, 0, NULL, false);
+         kosm_draw_mesh(enc, tile_grid, object_tg, mesh_tg);
+      }
+      cmd->state.gfx.per_draw_data.mesh_batch_start = 0;
+      cmd->state.gfx.per_draw_data.mesh_tile_base = 0;
+   } else {
+      for (uint32_t i = 0; i < count; ++i) {
+         if (upload)
+            kk_upload_per_draw_data(cmd, upload, i, NULL, false);
+         if (grid)
+            kosm_draw_mesh(enc, grid, object_tg, mesh_tg);
+         else
+            kosm_draw_mesh_indirect(enc, address + (uint64_t)i * stride, object_tg, mesh_tg);
+      }
    }
    kk_mesh_clear_stage_chains(cmd);
 }

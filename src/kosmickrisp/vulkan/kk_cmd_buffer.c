@@ -8,6 +8,9 @@
 #include <stdio.h>
 #include "kk_cmd_buffer.h"
 
+#if KK_RAY_QUERY
+#include "kk_acceleration.h"
+#endif
 #include "kk_buffer.h"
 #include "kk_cmd_pool.h"
 #include "kk_descriptor_set_layout.h"
@@ -1437,6 +1440,25 @@ kk_pool_upload(struct kk_cmd_buffer *cmd, const void *data, uint32_t size,
    return T;
 }
 
+bool
+kk_root_needs_upload(struct kk_cmd_buffer *cmd,
+                     const struct kk_descriptor_state *desc)
+{
+   if (desc->root_dirty)
+      return true;
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   if (!desc->root.addr &&
+       (dev->atomic_locks ||
+        dev->vk.physical->supported_features.pipelineStatisticsQuery))
+      return true;
+#if KK_RAY_QUERY
+   uint64_t sbt = kk_as_query_sbt_addr(dev);
+   if (sbt && (!desc->root.addr || desc->root.query_sbt != sbt))
+      return true;
+#endif
+   return false;
+}
+
 uint64_t
 kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
                           VkPipelineBindPoint bind_point)
@@ -1450,6 +1472,11 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
    root->addr = root_ptr.gpu;
    struct kk_bo *locks = kk_cmd_buffer_device(cmd)->atomic_locks;
    root->atomic_locks = locks ? locks->gpu : 0;
+#if KK_RAY_QUERY
+   root->query_sbt = kk_as_cmd_use_sbt_dir(cmd);
+#else
+   root->query_sbt = 0;
+#endif
 
    memcpy(root_ptr.cpu, root, sizeof(*root));
    if (cmd->in_meta) {
