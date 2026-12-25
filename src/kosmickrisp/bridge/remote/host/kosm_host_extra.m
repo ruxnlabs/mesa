@@ -154,6 +154,8 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
       const char *ray_query = getenv("KK_KOSM_RAY_QUERY");
       if (ray_query && !strcmp(ray_query, "1") && dev.supportsRaytracing)
          caps->features |= KOSM_FEATURE_RAY_QUERY;
+      if ((caps->features & KOSM_FEATURE_RAY_QUERY) && dev.supportsRaytracingFromRender)
+         caps->features2 |= KOSM_FEATURE2_RT_RENDER;
       if (dev.supportsBCTextureCompression)
          caps->features |= KOSM_FEATURE_BC | KOSM_FEATURE_BC_3D;
       if (dev.supports32BitFloatFiltering)
@@ -909,7 +911,7 @@ kh_x_geometry_sizes(void *device, uint32_t shape, uint32_t count)
 }
 
 void *
-kh_x_new_as(void *device, uint32_t bytes)
+kh_x_new_as(void *device, uint64_t bytes)
 {
    return [(id<MTLDevice>)device newAccelerationStructureWithSize:bytes];
 }
@@ -1428,3 +1430,4 @@ kh_imp_class_counts(uint32_t *arg, uint32_t *render, uint32_t *compute,
 #undef KH_IMP_FILL
 
 #include "kosm_host_multi.h"
+#include "kosm_host_as2.h"

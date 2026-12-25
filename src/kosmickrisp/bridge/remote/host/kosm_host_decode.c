@@ -404,6 +404,14 @@ kh_range_unref(void *range)
    free(r);
 }
 
+/* RT v2 (kosm_host_as2_decode.h) */
+static void as2_free(struct kh_obj *o);
+static void as2_destroy(struct kh_ctx *c, struct kh_obj *o);
+static void as2_grave_release(struct kh_ctx *c, struct kh_as2_grave *g, bool closing);
+static void as2_ctx_end(struct kh_ctx *c);
+static uint32_t as2_query(struct kh_ctx *c, const struct kosm_query_as_sizes2 *r, uint32_t arg);
+static uint32_t as2_create(struct kh_ctx *c, const struct kosm_create_as2 *r, uint32_t arg);
+
 static void
 release_as_children(struct kh_as_children *children)
 {
@@ -428,6 +436,13 @@ kh_obj_release(struct kh_obj *o)
       release_as_children(o->as->children);
       free(o->as);
    }
+   if (o->as2) {
+      if (atomic_fetch_sub_explicit(&o->as2->refs, 1, memory_order_acq_rel) != 1)
+         return;
+      as2_free(o);
+   }
+   if (o->as_bytes) /* ring thread or closer; other kinds may end elsewhere */
+      o->ctx->as_bytes -= o->as_bytes;
    if (o->sparse_heap_refs && --o->sparse_heap_refs)
       return;
    if (o->kind == KH_BUFFER && o->gpu && o->ctx)
@@ -591,6 +606,7 @@ kh_reap(struct kh_ctx *c)
       struct kh_grave *g = ready;
       ready = g->next;
       release_as_children(g->as_children);
+      as2_grave_release(c, g->as2, false);
       kh_obj_release(g->obj);
       if (g->region)
          kh_region_release(c, g->region);
@@ -2209,6 +2225,8 @@ create_as(struct kh_ctx *c, const struct kosm_create_as_storage *r)
    if (resource) {
       mtl_residency_set_add_allocation(c->residency, o->mtl);
       c->residency_dirty = o->resident = true;
+      o->as_bytes = kh_x_as_allocated(o->mtl); /* counts, but is never refused for it */
+      c->as_bytes += o->as_bytes;
    }
    err = publish(c, o);
    uint32_t status = err ? err : resource ? KOSM_ERR_NONE : KOSM_ERR_NO_MEMORY;
@@ -2404,6 +2422,8 @@ destroy(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg)
       if (!o)
          return KOSM_ERR_ID;
       obj_put(c, id, NULL);
+      if (o->kind == KH_AS2)
+         as2_destroy(c, o);
       kh_bury(c, o, NULL, 0);
    }
    return KOSM_ERR_NONE;
@@ -2476,7 +2496,10 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
    const uint32_t payload_words = sparse ? KOSM_WORDS(struct kosm_sparse_buffer_range)
                                          : 2 * count;
    if (words != KOSM_WORDS(*cm) + payload_words || cm->pad ||
-       (flags & ~(KOSM_COMMIT_FEEDBACK | KOSM_COMMIT_SPARSE_BUFFER)))
+       (flags & ~(KOSM_COMMIT_FEEDBACK | KOSM_COMMIT_SPARSE_BUFFER | KOSM_COMMIT_AS)))
+      return KOSM_ERR_OP;
+   if ((flags & KOSM_COMMIT_AS) &&
+       (sparse || !(c->host->dp->caps.features2 & KOSM_FEATURE2_RT_V2)))
       return KOSM_ERR_OP;
    if (sparse && (count != 1 ||
                   !(c->host->dp->caps.features & KOSM_FEATURE_SPARSE_BUFFER_BIND)))
@@ -2762,6 +2785,16 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
       if (arg || !(c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY))
          return KOSM_ERR_OP;
       return create_as(c, (const void *)rec);
+   case KOSM_OP_QUERY_AS_SIZES2:
+      FIXED(struct kosm_query_as_sizes2);
+      if (!(c->host->dp->caps.features2 & KOSM_FEATURE2_RT_V2))
+         return KOSM_ERR_OP;
+      return as2_query(c, (const void *)rec, arg);
+   case KOSM_OP_CREATE_AS2:
+      FIXED(struct kosm_create_as2);
+      if (!(c->host->dp->caps.features2 & KOSM_FEATURE2_RT_V2))
+         return KOSM_ERR_OP;
+      return as2_create(c, (const void *)rec, arg);
    case KOSM_OP_CREATE_HEAP:
       FIXED(struct kosm_create_heap);
       return create_heap(c, (const void *)rec, arg);
@@ -3325,6 +3358,26 @@ barrier_stages(void)
    return switch_value(&sw) > 0;
 }
 
+/* Whether anything builds acceleration structures. */
+static bool
+builds_as(const struct kh_stream *s)
+{
+   const struct kosm_caps *caps = &s->c->host->dp->caps;
+   return (caps->features & KOSM_FEATURE_RAY_QUERY) || (caps->features2 & KOSM_FEATURE2_RT_V2);
+}
+
+/* The stages of a guest's barrier or fence. A build of RT v2 reads its
+ * instances in a dispatch, and a compacted size is copied in a blit: the
+ * guest, who need not know, means those too with ACCELERATION_STRUCTURE. */
+static uint32_t
+as_stages(const struct kh_stream *s, uint32_t stages)
+{
+   if ((stages & MTL_STAGE_ACCELERATION_STRUCTURE) &&
+       (s->c->host->dp->caps.features2 & KOSM_FEATURE2_RT_V2))
+      stages |= MTL_STAGE_DISPATCH | MTL_STAGE_BLIT;
+   return stages;
+}
+
 /* kind: 1 a render encoder, 2 a compute encoder (as s->enc_kind) */
 static void
 pend_take(struct kh_stream *s, uint32_t kind)
@@ -3333,7 +3386,7 @@ pend_take(struct kh_stream *s, uint32_t kind)
       uint32_t all = 0, mine = 0, after, before;
       if (barrier_stages()) {
          uint32_t compute = KH_STAGES_COMPUTE;
-         if (s->c->host->dp->caps.features & KOSM_FEATURE_RAY_QUERY)
+         if (builds_as(s))
             compute |= MTL_STAGE_ACCELERATION_STRUCTURE;
          all = KH_STAGES_RENDER | compute;
          mine = kind == 1 ? KH_STAGES_RENDER : compute;
@@ -3343,12 +3396,14 @@ pend_take(struct kh_stream *s, uint32_t kind)
    }
 }
 
-/* An indirect argument address (1.3): inside one of the context's regions
- * with room for bytes, 4-byte aligned. 0 or KOSM_ERR_REGION. */
+/* An address inside one of the context's regions or buffers with room for
+ * bytes, aligned to align (a power of two): 0, KOSM_ERR_RANGE when it is not
+ * aligned, or KOSM_ERR_REGION. */
 static uint32_t
-addr_resolve(struct kh_stream *s, uint64_t addr, uint64_t bytes, void **buffer)
+addr_resolve_aligned(struct kh_stream *s, uint64_t addr, uint64_t bytes, uint32_t align,
+                     void **buffer)
 {
-   if (addr & 3)
+   if (addr & (align - 1))
       return KOSM_ERR_RANGE;
    struct kh_region *r = s->addr_hit;
    if (r && addr >= r->gpu && bytes <= r->size && addr - r->gpu <= r->size - bytes) {
@@ -3416,11 +3471,20 @@ addr_resolve(struct kh_stream *s, uint64_t addr, uint64_t bytes, void **buffer)
    return KOSM_ERR_REGION;
 }
 
+/* An indirect argument address (1.3), 4-byte aligned. */
+static uint32_t
+addr_resolve(struct kh_stream *s, uint64_t addr, uint64_t bytes, void **buffer)
+{
+   return addr_resolve_aligned(s, addr, bytes, 4, buffer);
+}
+
 static uint32_t
 addr_check(struct kh_stream *s, uint64_t addr, uint64_t bytes)
 {
    return addr_resolve(s, addr, bytes, NULL);
 }
+
+#include "kosm_host_as2_decode.h"
 
 /* Copy the next record into s->rec: header read once, length checked
  * against the region, the bytes copied, the copied header compared. */
@@ -4578,15 +4642,16 @@ stream_record(struct kh_stream *s, bool *end)
                   b->after, b->before, s->enc_kind == 1 ? "render" : "compute");
          return KOSM_ERR_RANGE;
       }
-      if (arg == KOSM_BARRIER_STAGES && late_barrier() && s->q && b->after) {
-         s->held_after = b->after;
-         s->held_before = b->before;
+      const uint32_t after = as_stages(s, b->after), before = as_stages(s, b->before);
+      if (arg == KOSM_BARRIER_STAGES && late_barrier() && s->q) {
+         s->held_after = after;
+         s->held_before = before;
       } else if (arg == KOSM_BARRIER_STAGES)
-         imp_barrier_after_stages(s, b->after, b->before);
+         imp_barrier_after_stages(s, after, before);
       else if (arg == KOSM_BARRIER_ENCODER_STAGES)
-         imp_barrier_after_encoder_stages(s, b->after, b->before);
+         imp_barrier_after_encoder_stages(s, after, before);
       else
-         imp_barrier_after_queue_stages(s, b->after, b->before);
+         imp_barrier_after_queue_stages(s, after, before);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_BUILD_AS: {
@@ -4650,6 +4715,15 @@ stream_record(struct kh_stream *s, bool *end)
       o->as->kind = kind;
       return KOSM_ERR_NONE;
    }
+   case KOSM_OP_S_BUILD_AS2:
+      WANT(KOSM_WORDS(struct kosm_s_build_as2));
+      return as2_build(s, (const void *)rec, arg);
+   case KOSM_OP_S_COPY_AS:
+      WANT(KOSM_WORDS(struct kosm_s_copy_as));
+      return as2_copy(s, (const void *)rec, arg);
+   case KOSM_OP_S_WRITE_AS_SIZE:
+      WANT(KOSM_WORDS(struct kosm_s_write_as_size));
+      return as2_write_size(s, (const void *)rec, arg);
    case KOSM_OP_S_BIND_AS: {
       WANT(KOSM_WORDS(struct kosm_s_bind_as));
       COMPUTE();
@@ -5429,7 +5503,8 @@ stream_record(struct kh_stream *s, bool *end)
        * others all the encoder has */
       const uint32_t mine =
          s->enc_kind == 1 ? KH_STAGES_RENDER_ALL : KH_STAGES_COMPUTE_ALL;
-      const uint32_t stages = f->stages & mine ? f->stages & mine : mine;
+      const uint32_t own = as_stages(s, f->stages) & mine;
+      const uint32_t stages = own ? own : mine;
       const struct kh_common_enc_imps *ci = stream_common_imps(s);
       if (op == KOSM_OP_S_FENCE_UPDATE) {
          if (__builtin_expect(ci && ci->update_fence, 1))
@@ -6262,6 +6337,7 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
 
    if (q->multi)
       kh_multi_idle(q, w->commit_no);
+   kh_as2_idle(q, w->commit_no);
    q->cur_alloc = allocator_take(q);
    if (!q->cur_alloc) {
       if (q->coalesce.commit_count > 0) {
@@ -6287,7 +6363,9 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
    uint32_t err = KOSM_ERR_NONE;
    uint64_t commit_records = 0;
    const uint64_t enc_t0 = kh_now_ns();
-   struct kh_batch batch = {.allocator = q->cur_alloc->mtl};
+   struct kh_batch batch = {.allocator = q->cur_alloc->mtl, .as = w->flags & KOSM_COMMIT_AS};
+   if (batch.as)
+      as2_commit(q, true);
    struct kh_stream s;
    for (uint32_t i = 0; i < w->count && !err; i++) {
       const uint32_t slot = base + i;
@@ -6322,6 +6400,8 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       commit_records += s.records;
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
+   if (batch.as)
+      as2_commit(q, false);
    atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
                              memory_order_relaxed);
    q->coalesce.encoding = false;
@@ -6438,6 +6518,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    }
    if (q->multi)
       kh_multi_idle(q, w->commit_no);
+   kh_as2_idle(q, w->commit_no);
    q->cur_alloc = allocator_take(q);
    if (!q->cur_alloc) {
       kh_refuse_text(c, KOSM_ERR_NO_MEMORY, w->ring_end, KOSM_OP_COMMIT, "",
@@ -6449,7 +6530,9 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    void *pool = kh_x_pool_push();
    uint32_t err = KOSM_ERR_NONE;
    const uint64_t enc_t0 = kh_now_ns();
-   struct kh_batch batch = {.allocator = q->cur_alloc->mtl};
+   struct kh_batch batch = {.allocator = q->cur_alloc->mtl, .as = w->flags & KOSM_COMMIT_AS};
+   if (batch.as)
+      as2_commit(q, true);
    struct kh_stream s;
    for (uint32_t i = 0; i < w->count && !err; i++) {
       if (!q->cmdbuf[i]) {
@@ -6478,6 +6561,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          mtl_end_command_buffer(s.cmd);
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
+   if (batch.as)
+      as2_commit(q, false);
    atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
                              memory_order_relaxed);
    if (err) {
@@ -6557,10 +6642,12 @@ kh_ctx_release_all(struct kh_ctx *c)
       struct kh_grave *g = c->graves;
       c->graves = g->next;
       release_as_children(g->as_children);
+      as2_grave_release(c, g->as2, true);
       kh_obj_release(g->obj);
       kh_region_release(c, g->region);
       free(g);
    }
+   as2_ctx_end(c);
    for (uint32_t i = 0; i < c->queues; i++) {
       if (c->q[i].rp_desc) {
          mtl_release(c->q[i].rp_desc);

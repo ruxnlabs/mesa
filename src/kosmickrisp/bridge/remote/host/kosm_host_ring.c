@@ -1536,7 +1536,8 @@ ctx_decode(struct kosm_host *h, struct kh_ctx *c)
    uint8_t *ring = c->block + c->ring_offset;
    uint32_t n = 0;
    uint32_t rec[256];
-   while (c->tail < head && n < PASS_RECORDS) {
+   c->pass_extra = 0;
+   while (c->tail < head && n + c->pass_extra < PASS_RECORDS) {
       uint32_t idx = (uint32_t)(c->tail & (c->ring_size - 1));
       uint32_t hdr = *(volatile uint32_t *)(ring + idx);
       uint32_t op = kosm_hdr_op(hdr), words = kosm_hdr_words(hdr);
@@ -2123,6 +2124,12 @@ kosm_host_start(const struct kosm_host_config *config)
       dp->caps.features |= KOSM_FEATURE_DISPLAY;
    if (has_show && h->cfg.display)
       dp->caps.features |= KOSM_FEATURE_DISPLAY_ALL;
+   /* RT v2: its caps before magic, on lines of their own */
+   struct kosm_rt_caps *rt = (struct kosm_rt_caps *)((uint8_t *)dp + KOSM_RT_CAPS_OFFSET);
+   kh_x_as2_start(h);
+   *rt = h->rt;
+   if (h->rt.bytes)
+      dp->caps.features2 |= KOSM_FEATURE2_RT_V2;
    if (h->cfg.show_wait)
       dp->caps.features |= KOSM_FEATURE_SHOW_WAIT;
    if (h->cfg.hostmem_bytes > 0) {
@@ -2185,6 +2192,8 @@ kosm_host_start(const struct kosm_host_config *config)
       kh_log(h, KOSM_HOST_LOG_ERROR, "no ring thread");
       kh_vk_host_fini(h);
       kosm_host_pipelines_destroy(h->pipelines);
+      if (h->as2_empty)
+         mtl_release(h->as2_empty);
       mtl_release(h->device);
       free(h);
       return NULL;
@@ -2239,6 +2248,8 @@ kosm_host_stop(struct kosm_host *h)
    kh_own_stop(h);
    kh_vk_host_fini(h);
    kosm_host_pipelines_destroy(h->pipelines);
+   if (h->as2_empty)
+      mtl_release(h->as2_empty); /* a context whose work goes on has its own reference */
    mtl_release(h->device);
    if (h->ring_port)
       mach_port_deallocate(mach_task_self(), h->ring_port);

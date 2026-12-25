@@ -192,6 +192,9 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
          if (q->cmdbuf[b])
             mtl_release(q->cmdbuf[b]);
       if (!keep && q->mtl_queue) {
+         struct kh_as2_ctx *as2 = atomic_load(&c->as2);
+         if (as2)
+            kh_x_as2_detach(as2, q);
          mtl_command_queue_remove_residency_set(q->mtl_queue, c->residency);
          mtl_release(q->mtl_queue);
       }
