@@ -24,6 +24,7 @@
 #define RP_FIRST  (32u << 20)          /* of the data region: for what a dispatch has */
 #define RP_COUNTS (12u << 20)          /* 64 counters, a page */
 #define RP_STATIC (13u << 20)          /* the shader binding table, boxes */
+#define RP_JUNK   (RP_STATIC + 8192u)  /* live-mutated indirect args, never aliased by 0xff poison */
 #define RP_SCENE  110u
 #define RP_RAYS   9u                   /* eight instances, then a miss */
 #define RP_BUFFER 60u                  /* a CREATE_BUFFER buffer */
@@ -136,6 +137,7 @@ rp_open(uint32_t serial)
    sbt[16] = 7;
    const float box[6] = {0, 0, -1, 1, 1, 0};
    memcpy(rt_ptr + RP_STATIC + 4096, box, sizeof(box));
+   memset(rt_ptr + RP_JUNK, 0, 64);
    memset(rt_ptr + RP_COUNTS, 0, 4096);
 }
 
@@ -328,9 +330,11 @@ rp_destroy_all(void)
 }
 
 /* The context's end, all of its streams encoded: closed, or another opened in
- * its place and that one closed. How long it took, in ns. */
+ * its place and that one closed. How long it took, in ns.
+ * wait_commits[] is the number of accepted GPU commits per queue that must
+ * finish before the caller reuses rt_ptr for the next context. */
 static uint64_t
-rp_close(uint32_t *serial, bool reopen)
+rp_close(uint32_t *serial, bool reopen, const uint64_t wait_commits[2])
 {
    const struct kosm_ctx_header *hdr = rt_ctx->hdr;
    const uint64_t t0 = now_ns();
@@ -344,11 +348,13 @@ rp_close(uint32_t *serial, bool reopen)
     * work that still runs must not see the next test's memory (below) */
    if (took > 1500000000ull)
       fail("rt-pipeline: a close waited for more than the work there was");
-   /* Nobody says when the one before is closed, whose commits run on. The next
-    * test has the same memory: an indirect dispatch that still runs would take
-    * its size from what is written there then, and may never end. */
+   /* When reopened, ctx_close_at only waited for the replacement context while
+    * the old context drains asynchronously. Wait for every accepted commit of
+    * the old context before reusing rt_ptr (and for closed contexts, ctx_close_at
+    * already drained them synchronously). */
    for (uint32_t q = 0; reopen && q < 2; q++)
-      WAIT("the commits of the context before", ld(&hdr->completed[q]) >= rt_commits[q]);
+      if (wait_commits[q])
+         WAIT("the commits of the context before", ld(&hdr->completed[q]) >= wait_commits[q]);
    return took;
 }
 
@@ -700,7 +706,8 @@ rp_teardown_test(void)
       }
       if (end == 3)
          usleep(round * 2000);
-      const uint64_t took = rp_close(&serial, end == 2);
+      const uint64_t wait_commits[2] = {rt_commits[0], rt_commits[1]};
+      const uint64_t took = rp_close(&serial, end == 2, wait_commits);
       slowest = took > slowest ? took : slowest;
       if (!sentinel_ok())
          fail("rt-pipeline teardown: the sentinel is lost");
@@ -838,7 +845,8 @@ rp_storm_test(uint64_t seed, double seconds)
       struct rp_slot slot[COMMITS * 3];
       uint32_t slots = 0, left_out = 0, last = 0;
       rp_open(++serial);
-      const uint32_t junk = rp_room(64);
+      const uint32_t junk = RP_JUNK;
+      memset(rt_ptr + junk, 0, 64);
       bool swapped = below(&s, 2);
       rt_begin();
       rt_compute();
@@ -884,6 +892,7 @@ rp_storm_test(uint64_t seed, double seconds)
             atomic_store_explicit((_Atomic uint32_t *)(rt_ptr + junk) + k, k < 3 ? below(&s, 64) : (uint32_t)rnd(&s),
                                   memory_order_relaxed);
       }
+      const uint64_t accepted[2] = {rt_commits[0], rt_commits[1]};
       const uint32_t end = below(&s, ENDS);
       ends[end]++;
       if (end == BAD) {
@@ -909,7 +918,7 @@ rp_storm_test(uint64_t seed, double seconds)
          if (ld(&rt_ctx->hdr->refusals) != left_out)
             fail("rt-pipeline storm: another number of dispatches left out");
       }
-      const uint64_t took = rp_close(&serial, end == REOPEN);
+      const uint64_t took = rp_close(&serial, end == REOPEN, accepted);
       slowest = took > slowest ? took : slowest;
       if (!sentinel_ok())
          fail("rt-pipeline storm: the sentinel is lost");
