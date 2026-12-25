@@ -347,6 +347,8 @@ kk_get_device_features(
                              info->gpu_apple_family >= 10,
       /* Vulkan 1.0 */
       .accelerationStructure = supported_extensions->KHR_acceleration_structure,
+      .descriptorBindingAccelerationStructureUpdateAfterBind =
+         supported_extensions->KHR_acceleration_structure,
       .rayQuery = supported_extensions->KHR_ray_query,
       .rayTracingPositionFetch =
          supported_extensions->KHR_ray_tracing_position_fetch,

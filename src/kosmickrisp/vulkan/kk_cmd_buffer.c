@@ -996,6 +996,49 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
           (dst & VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
 }
 
+enum mtl_stages
+kk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
+                                 bool cond_rendering_ext_enabled)
+{
+   if (stages & VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR) {
+      stages &= ~VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+      stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+   }
+   return vk_pipeline_stages_to_mtl_stages(stages, is_src,
+                                           cond_rendering_ext_enabled);
+}
+
+void
+kk_dependency_info_to_mtl(const VkDependencyInfo *pDependencyInfo,
+                          enum mtl_stages *after_stages,
+                          enum mtl_stages *before_stages,
+                          bool cond_rendering_ext_enabled)
+{
+   VkPipelineStageFlags2 src_stages = 0;
+   VkPipelineStageFlags2 dst_stages = 0;
+
+   for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
+      src_stages |= pDependencyInfo->pMemoryBarriers[i].srcStageMask;
+      dst_stages |= pDependencyInfo->pMemoryBarriers[i].dstStageMask;
+   }
+   for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
+      src_stages |= pDependencyInfo->pBufferMemoryBarriers[i].srcStageMask;
+      dst_stages |= pDependencyInfo->pBufferMemoryBarriers[i].dstStageMask;
+   }
+   for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+      src_stages |= pDependencyInfo->pImageMemoryBarriers[i].srcStageMask;
+      dst_stages |= pDependencyInfo->pImageMemoryBarriers[i].dstStageMask;
+   }
+
+   if (after_stages)
+      *after_stages = kk_pipeline_stages_to_mtl_stages(
+         src_stages, true, cond_rendering_ext_enabled);
+   if (before_stages)
+      *before_stages = kk_pipeline_stages_to_mtl_stages(
+         dst_stages, false, cond_rendering_ext_enabled);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
@@ -1005,7 +1048,7 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    enum mtl_stages after_stages = 0u;
    enum mtl_stages before_stages = 0u;
-   vk_dependency_info_to_mtl(pDependencyInfo, &after_stages, &before_stages,
+   kk_dependency_info_to_mtl(pDependencyInfo, &after_stages, &before_stages,
                              dev->vk.enabled_features.conditionalRendering);
 
    enum mtl_stages enabled_stages = kk_enabled_stages(dev);
@@ -1817,7 +1860,7 @@ kk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
     * the purpose. */
    struct mtl_compute_encoder *enc = cs_get_compute(cmd);
 
-   enum mtl_stages marker_stages = vk_pipeline_stages_to_mtl_stages(
+   enum mtl_stages marker_stages = kk_pipeline_stages_to_mtl_stages(
       pInfo->stage, true, dev->vk.enabled_features.conditionalRendering);
    marker_stages &= kk_enabled_stages(dev);
    marker_stages |= MTL_STAGE_DISPATCH; // The order between marker writes needs

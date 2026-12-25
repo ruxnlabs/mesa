@@ -1255,6 +1255,12 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
    if (features & KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED)
       NIR_PASS(_, nir, kk_nir_lower_image_view_min_lod);
 
+#if KK_RAY_QUERY
+   /* Must run once before kk_nir_lower_descriptors so descriptor-backed
+    * acceleration structures are still identifiable as load_vulkan_descriptor. */
+   NIR_PASS(_, nir, kk_nir_lower_rq_addresses);
+#endif
+
    /* Descriptor lowering needs to happen after lowering blend since we will
     * generate a nir_intrinsic_load_blend_const_color_rgba which gets lowered by
     * the lower descriptor pass
@@ -3080,17 +3086,10 @@ kk_deserialize_shader_now(struct vk_device *vk_dev, struct blob_reader *blob,
    if (result != VK_SUCCESS)
       goto fail;
 
-   /* All Metal PSOs are built and the shader is already persisted in
-    * disk_cache; release MSL source buffers immediately unless binary
-    * round-trip validation is enabled. */
-   if (!vk_validate_shader_binaries()) {
-      kk_shader_free_msl(shader);
-      if (info.stage == MESA_SHADER_COMPUTE ||
-          info.stage == MESA_SHADER_VERTEX ||
-          info.stage == MESA_SHADER_MESH)
-         shader->msl_dropped = true;
-   }
-
+   /* Keep deserialized MSL/AIR payload intact: the shader may be inserted
+    * into an application VkPipelineCache or VkShaderEXT where a subsequent
+    * vkGetPipelineCacheData() / vkGetShaderBinaryDataEXT() must serialize it
+    * (dropping it here causes vkGetPipelineCacheData() to return VK_INCOMPLETE). */
    *shader_out = &shader->vk;
 
    return VK_SUCCESS;

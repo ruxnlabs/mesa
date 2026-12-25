@@ -1011,9 +1011,10 @@ kk_CreateAccelerationStructureKHR(VkDevice device,
       }
    }
 
-   /* Pre-register explicit TLASes in the SBT directory so command buffers
-    * recorded before the first build already carry the entry. */
-   if (role == KOSM_AS2_TOP && !kk_as_ensure_sbt_bo(dev, as, 1u)) {
+   /* Pre-register explicit TLASes and generic ASes in the SBT directory so
+    * command buffers recorded before the first build already carry the entry. */
+   if ((role == KOSM_AS2_TOP || role == KOSM_AS2_GENERIC) &&
+       !kk_as_ensure_sbt_bo(dev, as, 1u)) {
       mtl_release(as->host);
       vk_object_free(&dev->vk, allocator, as);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -1257,17 +1258,21 @@ kk_GetAccelerationStructureBuildSizesKHR(
             gflags |= KOSM_AS_GEOMETRY_TRANSFORM;
 
          const uint32_t data_bytes = (allow_data_access && prims > 0) ? 36u : 0u;
+         const bool has_transform = (gflags & KOSM_AS_GEOMETRY_TRANSFORM) != 0;
          const bool bad_stride = (tri->vertexStride < fmt->size) ||
                                  ((tri->vertexStride % fmt->comp_align) != 0) ||
                                  (tri->vertexStride > UINT32_MAX);
          /* With ALLOW_UPDATE on sub-4B-aligned formats, we always convert so
           * build and update share identical as2_shape even if addresses are
-          * 2B/1B-aligned at update time. Without ALLOW_UPDATE (or when stride
-          * is 0 in GetBuildSizes), query both native and converted forms and
-          * reserve scratch for unpacking so CmdBuild can take whichever fits. */
+          * 2B/1B-aligned at update time. Vulkan ignores vertexStride during
+          * vkGetAccelerationStructureBuildSizesKHR, so always reserve unpack
+          * scratch and query the converted RGB32_FLOAT form when it differs
+          * from the native descriptor. */
          const bool always_conv = prims > 0 && allow_update && fmt->comp_align < 4;
-         const bool maybe_conv =
-            prims > 0 && !always_conv && (bad_stride || fmt->comp_align < 4);
+         const bool diff_alt =
+            prims > 0 && !always_conv &&
+            (fmt->kosm_format != KOSM_AS_FORMAT_RGB32_FLOAT ||
+             idx_type != KOSM_AS_INDEX_NONE);
 
          struct kosm_as_geometry *g = &primary[i];
          g->type = KOSM_AS_TRIANGLES;
@@ -1286,15 +1291,20 @@ kk_GetAccelerationStructureBuildSizesKHR(
             g->stride = bad_stride ? align(fmt->size, fmt->comp_align)
                                    : (uint32_t)tri->vertexStride;
             alt[i] = *g;
-            if (maybe_conv) {
+            if (diff_alt) {
                has_alt = true;
                alt[i].vertex_format = KOSM_AS_FORMAT_RGB32_FLOAT;
                alt[i].index_type = KOSM_AS_INDEX_NONE;
                alt[i].stride = 12u;
             }
          }
-         if (prims > 0 && (allow_data_access || always_conv || maybe_conv))
-            prep_bytes += align64(36ull * prims, 16);
+         if (prims > 0) {
+            /* Reserve one 36B/prim buffer for unpack/data, plus a second when
+             * both conversion and transformed position-fetch data are needed. */
+            const uint64_t one_buf = align64(36ull * prims, 16);
+            prep_bytes += (allow_data_access && has_transform) ? 2 * one_buf
+                                                               : one_buf;
+         }
       } else if (vg->geometryType == VK_GEOMETRY_TYPE_AABBS_KHR) {
          if (common_type != UINT32_MAX && common_type != KOSM_AS_BOXES) {
             valid = false;
@@ -1302,18 +1312,16 @@ kk_GetAccelerationStructureBuildSizesKHR(
          }
          common_type = KOSM_AS_BOXES;
 
-         const VkAccelerationStructureGeometryAabbsDataKHR *aabbs =
-            &vg->geometry.aabbs;
-         const bool bad_stride = (aabbs->stride < 24) ||
-                                 ((aabbs->stride & 3) != 0) ||
-                                 (aabbs->stride > UINT32_MAX);
+         /* Always unpack non-empty AABBs into tightly packed 24B scratch
+          * (matching CmdBuild, which also applies 1-ULP conservative outward
+          * expansion for exact face/edge/corner ray watertightness). */
          struct kosm_as_geometry *g = &primary[i];
          g->type = KOSM_AS_BOXES;
          g->flags = gflags;
          g->primitives = prims;
-         g->stride = bad_stride ? 24u : (uint32_t)aabbs->stride;
+         g->stride = 24u;
          alt[i] = *g;
-         if (prims > 0 && bad_stride)
+         if (prims > 0)
             prep_bytes += align64(24ull * prims, 16);
       } else {
          valid = false;
@@ -1374,6 +1382,7 @@ struct kk_as_unpack_job {
    uint32_t format;
    uint64_t stride;
    uint32_t first_vertex;
+   uint64_t matrix_addr;
    uint32_t count;
 };
 
@@ -1702,21 +1711,17 @@ kk_CmdBuildAccelerationStructuresKHR(
             }
             common_type = KOSM_AS_BOXES;
 
-            const VkAccelerationStructureGeometryAabbsDataKHR *aabbs =
-               &vg->geometry.aabbs;
-            const uint64_t box_base =
-               aabbs->data.deviceAddress + gr->primitiveOffset;
-            const bool bad_stride = (aabbs->stride < 24) ||
-                                    ((aabbs->stride & 3) != 0) ||
-                                    (aabbs->stride > UINT32_MAX);
-            const bool convert = prims > 0 && (bad_stride || (box_base & 3u));
+            /* Always unpack non-empty AABBs to tight 24B scratch with 1-ULP
+             * conservative expansion so build/update shapes match and Metal's
+             * slab test handles rays lying on exact AABB faces/edges/corners. */
+            const bool convert = prims > 0;
             if (convert)
                plan->conv_bits[g_idx >> 5] |= 1u << (g_idx & 31u);
 
             g->type = KOSM_AS_BOXES;
             g->flags = gflags;
             g->primitives = prims;
-            g->stride = (convert || bad_stride) ? 24u : (uint32_t)aabbs->stride;
+            g->stride = 24u;
          } else {
             err = VK_ERROR_FEATURE_NOT_PRESENT;
             break;
@@ -1772,38 +1777,72 @@ kk_CmdBuildAccelerationStructuresKHR(
             uint32_t idx_bytes = 0;
             kk_as_index_type(tri->indexType, &idx_type, &idx_bytes);
 
-            uint64_t unpack_addr = 0;
-            if (convert || g->data_bytes) {
-               unpack_addr = prep_cursor;
+            const uint64_t transform_addr =
+               (g->flags & KOSM_AS_GEOMETRY_TRANSFORM)
+                  ? (tri->transformData.deviceAddress + gr->transformOffset)
+                  : 0;
+            const uint64_t src_vert_addr =
+               tri->vertexData.deviceAddress +
+               (idx_type == KOSM_AS_INDEX_NONE ? gr->primitiveOffset : 0);
+            const uint64_t idx_addr =
+               idx_type != KOSM_AS_INDEX_NONE
+                  ? tri->indexData.deviceAddress + gr->primitiveOffset
+                  : 0;
+
+            uint64_t conv_addr = 0;
+            uint64_t data_addr = 0;
+            if (convert) {
+               conv_addr = prep_cursor;
                prep_cursor += align64(36ull * prims, 16);
                struct kk_as_unpack_job job = {
                   .is_aabb = false,
-                  .dst_addr = unpack_addr,
-                  .src_addr =
-                     tri->vertexData.deviceAddress +
-                     (idx_type == KOSM_AS_INDEX_NONE ? gr->primitiveOffset : 0),
-                  .idx_addr =
-                     idx_type != KOSM_AS_INDEX_NONE
-                        ? tri->indexData.deviceAddress + gr->primitiveOffset
-                        : 0,
+                  .dst_addr = conv_addr,
+                  .src_addr = src_vert_addr,
+                  .idx_addr = idx_addr,
                   .idx_bytes = idx_bytes,
                   .format = (uint32_t)fmt->kosm_format,
                   .stride = tri->vertexStride,
                   .first_vertex = gr->firstVertex,
+                  .matrix_addr = 0,
+                  .count = prims,
+               };
+               util_dynarray_append(&plan->unpacks, job);
+               if (g->data_bytes) {
+                  if (transform_addr) {
+                     data_addr = prep_cursor;
+                     prep_cursor += align64(36ull * prims, 16);
+                     job.dst_addr = data_addr;
+                     job.matrix_addr = transform_addr;
+                     util_dynarray_append(&plan->unpacks, job);
+                  } else {
+                     data_addr = conv_addr;
+                  }
+               }
+            } else if (g->data_bytes) {
+               data_addr = prep_cursor;
+               prep_cursor += align64(36ull * prims, 16);
+               struct kk_as_unpack_job job = {
+                  .is_aabb = false,
+                  .dst_addr = data_addr,
+                  .src_addr = src_vert_addr,
+                  .idx_addr = idx_addr,
+                  .idx_bytes = idx_bytes,
+                  .format = (uint32_t)fmt->kosm_format,
+                  .stride = tri->vertexStride,
+                  .first_vertex = gr->firstVertex,
+                  .matrix_addr = transform_addr,
                   .count = prims,
                };
                util_dynarray_append(&plan->unpacks, job);
             }
 
             if (convert) {
-               g->input = kosm_u64_make(unpack_addr);
+               g->input = kosm_u64_make(conv_addr);
                g->input_bytes = kosm_u64_make(36ull * prims);
                g->indices = kosm_u64_make(0);
             } else {
                const uint64_t vert_base =
-                  tri->vertexData.deviceAddress +
-                  (idx_type == KOSM_AS_INDEX_NONE ? gr->primitiveOffset : 0) +
-                  (uint64_t)gr->firstVertex * g->stride;
+                  src_vert_addr + (uint64_t)gr->firstVertex * g->stride;
                g->input = kosm_u64_make(vert_base);
                if (idx_type == KOSM_AS_INDEX_NONE) {
                   g->input_bytes = kosm_u64_make(
@@ -1816,16 +1855,13 @@ kk_CmdBuildAccelerationStructuresKHR(
                         : 1;
                   g->input_bytes = kosm_u64_make(
                      (rem_verts - 1) * g->stride + fmt->size);
-                  g->indices = kosm_u64_make(
-                     tri->indexData.deviceAddress + gr->primitiveOffset);
+                  g->indices = kosm_u64_make(idx_addr);
                }
             }
-            if (g->flags & KOSM_AS_GEOMETRY_TRANSFORM) {
-               g->transform = kosm_u64_make(
-                  tri->transformData.deviceAddress + gr->transformOffset);
-            }
+            if (transform_addr)
+               g->transform = kosm_u64_make(transform_addr);
             if (g->data_bytes)
-               g->data = kosm_u64_make(unpack_addr);
+               g->data = kosm_u64_make(data_addr);
          } else {
             const VkAccelerationStructureGeometryAabbsDataKHR *aabbs =
                &vg->geometry.aabbs;
@@ -1887,7 +1923,8 @@ kk_CmdBuildAccelerationStructuresKHR(
                libkk_as_unpack_triangles(
                   cmd, kk_grid_1d(job->count), false, job->dst_addr,
                   job->src_addr, job->idx_addr, job->idx_bytes, job->format,
-                  job->stride, job->first_vertex, job->count);
+                  job->stride, job->first_vertex, job->matrix_addr,
+                  job->count);
             }
          }
       }
@@ -1915,6 +1952,13 @@ kk_CmdBuildAccelerationStructuresKHR(
       dst->build_flags = plan->build_flags;
       dst->update_scratch_bytes = plan->update_scratch_bytes;
       if (plan->type == KOSM_AS2_BOTTOM) {
+         if (dst->sbt_bo) {
+            kk_as_sbt_remove(dev, dst->resource);
+            mtl_release(dst->sbt_bo);
+            dst->sbt_bo = NULL;
+            dst->sbt_cap = 0;
+            dst->sbt_count = 0;
+         }
          dst->geom_count = plan->as_count;
          if (plan->build_flags & KOSM_AS2_ALLOW_UPDATE)
             kk_as_set_converted_geoms(dst, plan->conv_bits, plan->conv_words);
@@ -2008,6 +2052,13 @@ kk_CmdCopyAccelerationStructureKHR(
 
    dst->built = src->built;
    dst->role = role;
+   if (role == KOSM_AS2_BOTTOM && dst->sbt_bo) {
+      kk_as_sbt_remove(dev, dst->resource);
+      mtl_release(dst->sbt_bo);
+      dst->sbt_bo = NULL;
+      dst->sbt_cap = 0;
+      dst->sbt_count = 0;
+   }
    dst->build_flags = src->build_flags;
    dst->update_scratch_bytes = src->update_scratch_bytes;
    dst->geom_count = src->geom_count;

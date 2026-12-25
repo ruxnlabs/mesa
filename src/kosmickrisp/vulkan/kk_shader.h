@@ -212,6 +212,10 @@ kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
    }
 }
 
+#if KK_RAY_QUERY
+bool kk_nir_lower_rq_addresses(nir_shader *nir);
+#endif
+
 bool
 kk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,

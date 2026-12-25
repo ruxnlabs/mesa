@@ -503,6 +503,15 @@ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
 void kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
                     enum mtl_stages before_stages);
 
+enum mtl_stages
+kk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
+                                 bool cond_rendering_ext_enabled);
+
+void kk_dependency_info_to_mtl(const VkDependencyInfo *pDependencyInfo,
+                               enum mtl_stages *after_stages,
+                               enum mtl_stages *before_stages,
+                               bool cond_rendering_ext_enabled);
+
 /**
  * Turns a single MTLStage into an index.
  */

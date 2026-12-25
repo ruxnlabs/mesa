@@ -167,19 +167,22 @@ libkk_as_instances(global uint *out, global const uchar *input, uint pointers,
 }
 
 /* Unpack `count` triangles (from any of the 14 RT v2 vertex formats, indexed
- * or non-indexed, before geometry transform) into tightly packed float3 triples
- * (36 bytes/triangle). Used both as 4-byte-aligned RGB32_FLOAT vertex input
- * when a geometry's address/stride cannot be passed directly to Metal, and as
- * 36-byte primitive_data for VK_KHR_ray_tracing_position_fetch. */
+ * or non-indexed, with optional 3x4 row-major geometry transform matrix) into
+ * tightly packed float3 triples (36 bytes/triangle). Used both as 4-byte-aligned
+ * RGB32_FLOAT vertex input (matrix == 0) when a geometry's address/stride cannot
+ * be passed directly to Metal, and as 36-byte object-space primitive_data for
+ * VK_KHR_ray_tracing_position_fetch (with matrix applied when present). */
 KERNEL(32)
 libkk_as_unpack_triangles(global float *out, global const uchar *vertices,
                           global const uchar *indices, uint index_bytes,
                           uint format, ulong stride, uint first_vertex,
-                          uint count)
+                          ulong matrix, uint count)
 {
    uint i = cl_global_id.x;
    if (i >= count)
       return;
+   global const float *m =
+      matrix ? (global const float *)(uintptr_t)matrix : (global const float *)0;
    global float *dst = out + (ulong)9 * i;
    for (uint v = 0; v < 3; v++) {
       ulong n = (ulong)3 * i + v;
@@ -194,14 +197,48 @@ libkk_as_unpack_triangles(global float *out, global const uchar *vertices,
       global const uchar *src =
          vertices + ((ulong)idx + (ulong)first_vertex) * stride;
       float3 pos = as_unpack_vertex(src, format);
+      if (m) {
+         pos = (float3)(m[0] * pos.x + m[1] * pos.y + m[2] * pos.z + m[3],
+                        m[4] * pos.x + m[5] * pos.y + m[6] * pos.z + m[7],
+                        m[8] * pos.x + m[9] * pos.y + m[10] * pos.z + m[11]);
+      }
       dst[3 * v + 0] = pos.x;
       dst[3 * v + 1] = pos.y;
       dst[3 * v + 2] = pos.z;
    }
 }
 
+static inline float
+as_expand_min(float v)
+{
+   uint u = as_uint(v);
+   if (u == 0xff7fffffu || (u & 0x7fffffffu) == 0x7f800000u)
+      return v;
+   if ((u & 0x7fffffffu) < 0x00800000u)
+      return as_float(0x80800000u); /* -FLT_MIN */
+   if (u == 0x00800000u)
+      return 0.0f;
+   return as_float((u & 0x80000000u) ? (u + 1u) : (u - 1u));
+}
+
+static inline float
+as_expand_max(float v)
+{
+   uint u = as_uint(v);
+   if (u == 0x7f7fffffu || (u & 0x7fffffffu) == 0x7f800000u)
+      return v;
+   if ((u & 0x7fffffffu) < 0x00800000u)
+      return as_float(0x00800000u); /* +FLT_MIN */
+   if (u == 0x80800000u)
+      return 0.0f;
+   return as_float((u & 0x80000000u) ? (u - 1u) : (u + 1u));
+}
+
 /* Pack `count` AABBs (6 floats = 24 bytes each) tightly into 4-byte-aligned
- * scratch when source AABB address or stride violates Metal alignment rules. */
+ * scratch. Conservatively expand valid ordered AABBs outward by 1 normal ULP
+ * so Metal's ray-box slab intersector reports candidate hits for axis-aligned
+ * rays lying exactly on a box face, edge, or corner (where dir[i] == 0 and
+ * bound[i] == origin[i]), while leaving inactive (NaN) AABBs untouched. */
 KERNEL(32)
 libkk_as_unpack_aabbs(global float *out, global const uchar *input,
                       ulong stride, uint count)
@@ -211,8 +248,20 @@ libkk_as_unpack_aabbs(global float *out, global const uchar *input,
       return;
    global const uchar *src = input + (ulong)i * stride;
    global float *dst = out + (ulong)6 * i;
+   float b[6];
    for (uint j = 0; j < 6; j++)
-      dst[j] = as_float(as_load_u32(src + j * 4u));
+      b[j] = as_float(as_load_u32(src + j * 4u));
+   if (b[0] <= b[3] && b[1] <= b[4] && b[2] <= b[5]) {
+      dst[0] = as_expand_min(b[0]);
+      dst[1] = as_expand_min(b[1]);
+      dst[2] = as_expand_min(b[2]);
+      dst[3] = as_expand_max(b[3]);
+      dst[4] = as_expand_max(b[4]);
+      dst[5] = as_expand_max(b[5]);
+   } else {
+      for (uint j = 0; j < 6; j++)
+         dst[j] = b[j];
+   }
 }
 
 /* Finalize AS property queries: clamp compacted size to at least min_bytes (64
