@@ -663,9 +663,9 @@ makes a group smaller: the shader has its size built in.
 
 **Contents of indirect arguments** are the GPU's business, and the helper never reads them. The guest may
 write them by a dispatch before, and even while they are read: any mix of old and new words is some
-size, and no size harms the helper. But the size is not bounded either. Nothing ends a dispatch of 2^32
-groups in three dimensions soon: on an M6 one ran on for minutes after its process had ended, and ray
-queries of all other processes took many times as long. A guest that dispatches by the application's
+size, and no size harms the helper. But the size is not bounded either, and macOS does not end a dispatch
+that is far too large: on an M6 one held the GPU for more than 40 minutes after its process had ended,
+until the Mac was restarted, and ray queries of all other processes took many times as long. A guest that dispatches by the application's
 numbers (`vkCmdTraceRaysIndirectKHR`) therefore writes them by a kernel that holds them to
 `maxRayDispatchInvocationCount`, and frees the memory of the arguments only when the dispatch is done.
 
@@ -681,6 +681,11 @@ Each may stand in the encoder (`KOSM_BARRIER_ENCODER_STAGES`), at the end of the
 (`KOSM_BARRIER_STAGES`) or at the begin of the one behind (`KOSM_BARRIER_QUEUE_STAGES`). Between queues
 the order is an event's, `QUEUE_SIGNAL` and `QUEUE_WAIT`; a trace needs no `KOSM_COMMIT_AS`. After a
 build of a top structure the encoder has no pipeline (above): the guest sets it again before it traces.
+
+**One table, one queue.** An argument table is state that `S_ADDR` changes while a stream is encoded, and
+the helper encodes the queues side by side. Streams of two queues that may be encoded at once need a
+table each, whatever events order their work on the GPU: with one for both, a dispatch can run with the
+other's address, with no error.
 
 **Large kernels.** A blob has at most 256 MiB, and is checked in the helper's own copy. The copies that
 wait for the workers have 512 MiB in all, over every context; the library after that is made by the

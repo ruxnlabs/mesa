@@ -612,6 +612,18 @@ static void region_rec(struct kosm_k_region_new *r, uint32_t index, uint32_t id,
  * Playing an input
  * ------------------------------------------------------------------------ */
 
+static _Atomic uint64_t fuzz_ctx_unmaps[KOSM_MAX_CONTEXTS];
+
+static void
+unmap_cb(void *user, uint32_t ctx, uint32_t region, void *ptr, uint64_t size)
+{
+   (void)user;
+   (void)ptr;
+   (void)size;
+   if (region == 0 && ctx < KOSM_MAX_CONTEXTS)
+      atomic_fetch_add_explicit(&fuzz_ctx_unmaps[ctx], 1, memory_order_release);
+}
+
 static void
 start_helper(bool gpu)
 {
@@ -651,6 +663,7 @@ start_helper(bool gpu)
    cfg.doorbell_fd = -1;
    cfg.helper_epoch = 1;
    cfg.map = map_cb;
+   cfg.unmap = unmap_cb;
    cfg.raise_irq = irq_cb;
    cfg.log = log_cb;
    cfg.log_level = log_level;

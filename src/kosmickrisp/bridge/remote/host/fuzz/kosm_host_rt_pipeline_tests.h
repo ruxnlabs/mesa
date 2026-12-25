@@ -21,10 +21,12 @@
  * and with "save DIR" writes the inputs of regress/ made from it.
  */
 
-#define RP_FIRST  (32u << 20)          /* of the data region: for what a dispatch has */
-#define RP_COUNTS (12u << 20)          /* 64 counters, a page */
-#define RP_STATIC (13u << 20)          /* the shader binding table, boxes */
-#define RP_JUNK   (RP_STATIC + 8192u)  /* live-mutated indirect args, never aliased by 0xff poison */
+#define RP_FIRST    (32u << 20)        /* of the data region: outputs and stacks (0xff poisoned) */
+#define RP_ARGS     (20u << 20)        /* struct rp_args arena, never 0xff poisoned */
+#define RP_INDIRECT (24u << 20)        /* indirect argument arena, never 0xff poisoned */
+#define RP_COUNTS   (12u << 20)        /* 64 counters, a page */
+#define RP_STATIC   (13u << 20)        /* the shader binding table, boxes */
+#define RP_JUNK     (RP_STATIC + 8192u)/* live-mutated indirect args, never aliased by 0xff poison */
 #define RP_SCENE  110u
 #define RP_RAYS   9u                   /* eight instances, then a miss */
 #define RP_BUFFER 60u                  /* a CREATE_BUFFER buffer */
@@ -43,7 +45,7 @@ struct rp_slot {
    bool swapped;                       /* the scene: boxes first */
 };
 
-static uint32_t rp_at, rp_tag;
+static uint32_t rp_at, rp_args_at, rp_ind_at, rp_tag, rp_table = 30u;
 
 static const char *const rp_msl =
    "#include <metal_stdlib>\n#include <metal_raytracing>\n"
@@ -82,7 +84,7 @@ static const char *const rp_msl =
    "kernel void rp_prep(constant args &a [[buffer(0)]], uint3 at [[thread_position_in_grid]]) {\n"
    "  uint x = at.x + a.tag;\n"
    "  for (uint i = 0; i < 20000; i++) x = x * 1664525 + 1013904223;\n"
-   "  const uint w = a.width + (x == 0x12345678 && a.pad), h = a.height;\n"
+   "  const uint w = min(a.width, 512u) + (x == 0x12345678 && a.pad), h = min(a.height, 512u);\n"
    "  const uint v[10] = {w / 8, h / 8, 1, 0, w, h, 1, 8, 8, 1};\n"
    "  for (uint i = 0; i < 10; i++) a.indirect[i] = v[i];\n"
    "}\n"
@@ -122,15 +124,19 @@ rp_open(uint32_t serial)
    for (uint32_t i = RP_MAIN; i <= RP_COUNT; i++)
       rp_pipeline(i, i + 10, 64);
    rp_pipeline(RP_SMALL, RP_COUNT + 10, 32);
-   const struct kosm_create_argument_table tb = {
-      KOSM_HDR(KOSM_OP_CREATE_ARGUMENT_TABLE, KOSM_WORDS(tb), 0), 30, 31};
-   rput(RT_CTX, &tb, sizeof(tb));
+   const struct kosm_create_argument_table tb0 = {
+      KOSM_HDR(KOSM_OP_CREATE_ARGUMENT_TABLE, KOSM_WORDS(tb0), 0), 30, 31};
+   const struct kosm_create_argument_table tb1 = {
+      KOSM_HDR(KOSM_OP_CREATE_ARGUMENT_TABLE, KOSM_WORDS(tb1), 0), 32, 31};
+   rput(RT_CTX, &tb0, sizeof(tb0));
+   rput(RT_CTX, &tb1, sizeof(tb1));
+   rp_table = 30u;
    const struct kosm_create_buffer b = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_BUFFER, KOSM_WORDS(b), 0), .id = RP_BUFFER, .serial = 1,
       .size = {65536, 0}};
    rput(RT_CTX, &b, sizeof(b));
    rt_event_make();
-   rp_at = RP_FIRST;
+   rp_at = RP_FIRST; rp_args_at = RP_ARGS; rp_ind_at = RP_INDIRECT;
    uint32_t *sbt = (uint32_t *)(rt_ptr + RP_STATIC);
    sbt[0] = 4;                         /* records of 32 bytes: miss, triangles, boxes */
    sbt[8] = 5;
@@ -160,6 +166,26 @@ rp_room(uint32_t bytes)
    return at;
 }
 
+static uint32_t
+rp_args_room(uint32_t bytes)
+{
+   const uint32_t at = rp_args_at;
+   rp_args_at += (bytes + 255u) & ~255u;
+   if (rp_args_at > RP_INDIRECT)
+      fail("rt-pipeline: no room for args");
+   return at;
+}
+
+static uint32_t
+rp_ind_room(uint32_t bytes)
+{
+   const uint32_t at = rp_ind_at;
+   rp_ind_at += (bytes + 255u) & ~255u;
+   if (rp_ind_at > RP_FIRST)
+      fail("rt-pipeline: no room for indirect args");
+   return at;
+}
+
 /* Bottom structures 100, a triangle, and 101, a box, into the stream. */
 static void
 rp_bottoms(void)
@@ -185,11 +211,11 @@ static struct rp_slot
 rp_slot(uint32_t width, uint32_t height, bool swapped, uint64_t indirect)
 {
    const uint32_t rays = width * height;
-   struct rp_slot s = {.args = rp_room(sizeof(struct rp_args)), .width = width, .height = height,
+   struct rp_slot s = {.args = rp_args_room(sizeof(struct rp_args)), .width = width, .height = height,
                        .tag = ++rp_tag, .swapped = swapped, .out = rp_room((rays + 1) * 16)};
    const uint32_t stack = rp_room(rays * 64 + 64);
    if (!indirect) {
-      const uint32_t at = rp_room(64);
+      const uint32_t at = rp_ind_room(64);
       /* what is there before a dispatch writes it would trace nothing right */
       const uint32_t old[10] = {1, 1, 1, 0, 8, 8, 1, 8, 8, 1};
       memcpy(rt_ptr + at, old, sizeof(old));
@@ -207,9 +233,9 @@ rp_slot(uint32_t width, uint32_t height, bool swapped, uint64_t indirect)
 static void
 rp_use(uint32_t pipeline, uint64_t address)
 {
-   const struct kosm_s_table t = {KOSM_HDR(KOSM_OP_S_COMPUTE_TABLE, KOSM_WORDS(t), 0), 30};
+   const struct kosm_s_table t = {KOSM_HDR(KOSM_OP_S_COMPUTE_TABLE, KOSM_WORDS(t), 0), rp_table};
    rt_put(&t, sizeof(t));
-   const struct kosm_s_addr a = {KOSM_HDR(KOSM_OP_S_ADDR, KOSM_WORDS(a), 0), 30, kosm_u64_make(address)};
+   const struct kosm_s_addr a = {KOSM_HDR(KOSM_OP_S_ADDR, KOSM_WORDS(a), 0), rp_table, kosm_u64_make(address)};
    rt_put(&a, sizeof(a));
    rt_word(KOSM_OP_S_COMPUTE_PIPELINE, pipeline);
 }
@@ -330,13 +356,12 @@ rp_destroy_all(void)
 }
 
 /* The context's end, all of its streams encoded: closed, or another opened in
- * its place and that one closed. How long it took, in ns.
- * wait_commits[] is the number of accepted GPU commits per queue that must
- * finish before the caller reuses rt_ptr for the next context. */
+ * its place and that one closed. How long it took, in ns. */
 static uint64_t
-rp_close(uint32_t *serial, bool reopen, const uint64_t wait_commits[2])
+rp_close(uint32_t *serial, bool reopen)
 {
-   const struct kosm_ctx_header *hdr = rt_ctx->hdr;
+   const uint64_t unmaps0 =
+      atomic_load_explicit(&fuzz_ctx_unmaps[RT_CTX], memory_order_acquire);
    const uint64_t t0 = now_ns();
    if (reopen) {
       hc[RT_CTX].dirty = false;
@@ -344,17 +369,14 @@ rp_close(uint32_t *serial, bool reopen, const uint64_t wait_commits[2])
    }
    ctx_close_at(RT_CTX, *serial);
    const uint64_t took = now_ns() - t0;
-   /* the limit of a close with work that stands is 2 s: none of this does, and
-    * work that still runs must not see the next test's memory (below) */
+   /* the limit of a close with work that stands is 2 s: none of this does */
    if (took > 1500000000ull)
       fail("rt-pipeline: a close waited for more than the work there was");
-   /* When reopened, ctx_close_at only waited for the replacement context while
-    * the old context drains asynchronously. Wait for every accepted commit of
-    * the old context before reusing rt_ptr (and for closed contexts, ctx_close_at
-    * already drained them synchronously). */
-   for (uint32_t q = 0; reopen && q < 2; q++)
-      if (wait_commits[q])
-         WAIT("the commits of the context before", ld(&hdr->completed[q]) >= wait_commits[q]);
+   /* Wait until closer_main has finished draining & unmapping the old context
+    * before reusing shared rt_ptr memory for the next round. */
+   const uint64_t want = unmaps0 + (reopen ? 2ull : 1ull);
+   WAIT("reopened context drained",
+        atomic_load_explicit(&fuzz_ctx_unmaps[RT_CTX], memory_order_acquire) >= want);
    return took;
 }
 
@@ -368,7 +390,7 @@ rp_trace_test(void)
    for (uint32_t round = 0; round < 48; round++) {
       const uint32_t w = sides[round % SIDES][0], h = sides[round % SIDES][1], way = round / SIDES;
       const bool swapped = round & 1;
-      rp_at = RP_FIRST;
+      rp_at = RP_FIRST; rp_args_at = RP_ARGS; rp_ind_at = RP_INDIRECT;
       rt_begin();
       rt_compute();
       if (!round)
@@ -409,7 +431,7 @@ rp_queues_test(void)
    rp_end(0, KOSM_COMMIT_AS);
    for (uint32_t turn = 0; turn < TURNS; turn++) {
       struct rp_slot s[ROUNDS][2];
-      rp_at = RP_FIRST;
+      rp_at = RP_FIRST; rp_args_at = RP_ARGS; rp_ind_at = RP_INDIRECT;
       for (uint32_t i = 0; i < ROUNDS; i++) {
          const bool swapped = (i ^ turn) & 1;
          rt_begin();
@@ -635,7 +657,8 @@ rp_refused_test(void)
    const uint32_t ones[3] = {1, 1, 1};
    memcpy(rt_ptr + one, ones, sizeof(ones));
    const uint64_t before = atomic_load(&H->st.refusals);
-   for (uint32_t q = 0; q < 2; q++)
+   for (uint32_t q = 0; q < 2; q++) {
+      rp_table = q ? 32u : 30u;
       for (uint32_t k = 0; k < 4; k++) {
          rt_begin();
          rt_word(KOSM_OP_S_COMPUTE_BEGIN, 0);
@@ -654,6 +677,8 @@ rp_refused_test(void)
          rp_dispatch(KOSM_OP_S_DISPATCH_GROUPS, 0, 1, 1, 32, 1);
          rp_end(q, 0);
       }
+   }
+   rp_table = 30u;
    rt_wait("groups too large");
    if (ld(&rt_ctx->hdr->refusals) != 8 * EACH || atomic_load(&H->st.refusals) - before != 8 * EACH ||
        rp_counted(0) != 800) {
@@ -706,8 +731,7 @@ rp_teardown_test(void)
       }
       if (end == 3)
          usleep(round * 2000);
-      const uint64_t wait_commits[2] = {rt_commits[0], rt_commits[1]};
-      const uint64_t took = rp_close(&serial, end == 2, wait_commits);
+      const uint64_t took = rp_close(&serial, end == 2);
       slowest = took > slowest ? took : slowest;
       if (!sentinel_ok())
          fail("rt-pipeline teardown: the sentinel is lost");
@@ -858,6 +882,7 @@ rp_storm_test(uint64_t seed, double seconds)
       for (uint32_t i = 1; i <= count; i++, commits++) {
          const uint32_t queue = below(&s, 2);
          const bool build = below(&s, 2);
+         rp_table = queue ? 32u : 30u;
          rt_then(last, queue);
          last = queue;
          rt_begin();
@@ -892,10 +917,10 @@ rp_storm_test(uint64_t seed, double seconds)
             atomic_store_explicit((_Atomic uint32_t *)(rt_ptr + junk) + k, k < 3 ? below(&s, 64) : (uint32_t)rnd(&s),
                                   memory_order_relaxed);
       }
-      const uint64_t accepted[2] = {rt_commits[0], rt_commits[1]};
       const uint32_t end = below(&s, ENDS);
       ends[end]++;
       if (end == BAD) {
+         rp_table = last ? 32u : 30u;
          rt_begin();
          rt_compute();
          rp_use(RP_COUNT, rt_gpu + RP_COUNTS);
@@ -918,7 +943,7 @@ rp_storm_test(uint64_t seed, double seconds)
          if (ld(&rt_ctx->hdr->refusals) != left_out)
             fail("rt-pipeline storm: another number of dispatches left out");
       }
-      const uint64_t took = rp_close(&serial, end == REOPEN, accepted);
+      const uint64_t took = rp_close(&serial, end == REOPEN);
       slowest = took > slowest ? took : slowest;
       if (!sentinel_ok())
          fail("rt-pipeline storm: the sentinel is lost");
