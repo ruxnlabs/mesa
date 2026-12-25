@@ -943,9 +943,12 @@ as2_table(struct kh_stream *s, struct kh_as2_table **out)
          _Atomic uint64_t *e = (_Atomic uint64_t *)page->ptr + o->as2->slot * 2;
          atomic_store_explicit(&e[1], o->gpu_resource_id, memory_order_relaxed);
          atomic_store_explicit(&e[0], o->as2->token, memory_order_release);
+         if (o->as2->slot + 1 > t->slots)
+            t->slots = o->as2->slot + 1;
          t->live_no = o->as2->live_no;
       }
-      t->slots = slots;
+      if (slots > t->slots)
+         t->slots = slots;
       page->last = s->commit_no;
       *out = t;
       return KOSM_ERR_NONE;

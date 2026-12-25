@@ -5777,7 +5777,8 @@ stream_record(struct kh_stream *s, bool *end)
       uint64_t mtg = group_threads(d->mesh_tg);
       if (otg > GROUP_MOST || !mtg || mtg > GROUP_MOST)
          return KOSM_ERR_RANGE;
-      if (mesh_ready(s, otg, mtg, &draw_err))
+      if (mesh_ready(s, otg, mtg, &draw_err) &&
+          d->grid[0] && d->grid[1] && d->grid[2])
          kh_x_draw_mesh(s->enc, d->grid, d->object_tg, d->mesh_tg);
       return draw_err;
    }

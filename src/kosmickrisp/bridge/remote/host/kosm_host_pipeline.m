@@ -1580,6 +1580,12 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
                                        compilerTaskOptions:copy_options(p)
                                          completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
                                             pl->rasterizes = r.rasterization != 0;
+                                            if (os) {
+                                               pl->object_most = (uint32_t)s.maxTotalThreadsPerObjectThreadgroup;
+                                               pl->object_step = pl_arg & 2u ? (uint32_t)s.objectThreadExecutionWidth : 0;
+                                            }
+                                            pl->mesh_most = (uint32_t)s.maxTotalThreadsPerMeshThreadgroup;
+                                            pl->mesh_step = pl_arg & 4u ? (uint32_t)s.meshThreadExecutionWidth : 0;
                                             pipeline_ended(pl, s, e, "mesh", d);
                                          }];
       }
@@ -1715,6 +1721,7 @@ kosm_host_pipeline_mesh_groups(const struct kosm_host_pipeline *pl, uint64_t obj
                                uint64_t mesh_threads)
 {
    return atomic_load_explicit(&pl->state, memory_order_acquire) == PL_BUILT &&
+          (!pl->object_most || object_threads > 0) &&
           group_fits(object_threads, pl->object_most, pl->object_step) &&
           group_fits(mesh_threads, pl->mesh_most, pl->mesh_step);
 }

@@ -108,7 +108,10 @@ as2_geometry(const struct kosm_as_geometry *g)
       if (primitives) {
          /* in whole strides, which the validation layer wants */
          const uint64_t bytes = kosm_u64_get(g->input_bytes);
-         d.vertexBuffer = as2_at(g->input, (bytes + g->stride - 1) / g->stride * g->stride);
+         const uint64_t rem = g->stride ? bytes % g->stride : 0;
+         const uint64_t pad = rem ? g->stride - rem : 0;
+         const uint64_t vlen = bytes <= UINT64_MAX - pad ? bytes + pad : bytes;
+         d.vertexBuffer = as2_at(g->input, vlen);
          if (g->index_type != KOSM_AS_INDEX_NONE) {
             const bool wide = g->index_type == KOSM_AS_INDEX_UINT32;
             d.indexType = wide ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
