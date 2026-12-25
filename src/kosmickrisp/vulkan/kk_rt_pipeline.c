@@ -252,7 +252,7 @@ kk_rt_init_groups(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       switch (ginfo->type) {
       case VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR:
          if (ginfo->generalShader != VK_SHADER_UNUSED_KHR) {
-            if (ginfo->generalShader >= create_info->stageCount)
+            if (ginfo->generalShader >= pipeline->stage_count)
                return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
             dst->general_or_chit = ginfo->generalShader;
             main_id = pipeline->stages[dst->general_or_chit].shader_id;
@@ -260,13 +260,13 @@ kk_rt_init_groups(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
          break;
       case VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR:
          if (ginfo->closestHitShader != VK_SHADER_UNUSED_KHR) {
-            if (ginfo->closestHitShader >= create_info->stageCount)
+            if (ginfo->closestHitShader >= pipeline->stage_count)
                return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
             dst->general_or_chit = ginfo->closestHitShader;
             main_id = pipeline->stages[dst->general_or_chit].shader_id;
          }
          if (ginfo->anyHitShader != VK_SHADER_UNUSED_KHR) {
-            if (ginfo->anyHitShader >= create_info->stageCount)
+            if (ginfo->anyHitShader >= pipeline->stage_count)
                return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
             dst->anyhit = ginfo->anyHitShader;
             ahit_id = pipeline->stages[dst->anyhit].shader_id;
@@ -274,19 +274,19 @@ kk_rt_init_groups(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
          break;
       case VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR:
          if (ginfo->closestHitShader != VK_SHADER_UNUSED_KHR) {
-            if (ginfo->closestHitShader >= create_info->stageCount)
+            if (ginfo->closestHitShader >= pipeline->stage_count)
                return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
             dst->general_or_chit = ginfo->closestHitShader;
             main_id = pipeline->stages[dst->general_or_chit].shader_id;
          }
          if (ginfo->anyHitShader != VK_SHADER_UNUSED_KHR) {
-            if (ginfo->anyHitShader >= create_info->stageCount)
+            if (ginfo->anyHitShader >= pipeline->stage_count)
                return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
             dst->anyhit = ginfo->anyHitShader;
             ahit_id = pipeline->stages[dst->anyhit].shader_id;
          }
          if (ginfo->intersectionShader != VK_SHADER_UNUSED_KHR) {
-            if (ginfo->intersectionShader >= create_info->stageCount)
+            if (ginfo->intersectionShader >= pipeline->stage_count)
                return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
             dst->isec = ginfo->intersectionShader;
             isec_id = pipeline->stages[dst->isec].shader_id;
@@ -394,8 +394,8 @@ kk_create_rt_pipeline_one(struct kk_device *dev,
       }
    }
 
-   if (total_stages > SIZE_MAX / sizeof(*pipeline->stages) ||
-       total_groups > SIZE_MAX / sizeof(*pipeline->groups)) {
+   if ((size_t)total_stages > SIZE_MAX / sizeof(*pipeline->stages) ||
+       (size_t)total_groups > SIZE_MAX / sizeof(*pipeline->groups)) {
       kk_rt_pipeline_destroy(&dev->vk, &pipeline->vk, pAllocator);
       *out_pipeline = VK_NULL_HANDLE;
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);

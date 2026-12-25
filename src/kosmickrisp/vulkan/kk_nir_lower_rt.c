@@ -420,7 +420,9 @@ emit_sbt_lookup(nir_builder *b, unsigned region_offset, nir_def *index,
    nir_push_if(b, in_bounds);
    {
       nir_def *entry_addr = nir_iadd(b, base_addr, byte_off);
-      nir_def *hdr = nir_load_global_constant(
+      /* Read SBT entries through coherent device memory (not constant cache)
+       * since Vulkan permits GPU-written or recycled SBT buffers. */
+      nir_def *hdr = nir_load_global(
          b, load_hit_ids ? 4 : 2, 32, entry_addr, .align_mul = 16);
       nir_def *magic_ok =
          nir_ieq_imm(b, nir_channel(b, hdr, 0), KK_RT_HANDLE_MAGIC);
@@ -1265,6 +1267,10 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
    nir_variable *comm_type_var =
       nir_local_variable_create(impl, glsl_uint_type(), "rt.comm_type");
    nir_store_var(b, comm_type_var, nir_imm_int(b, 0), 0x1);
+   nir_store_var(b, v->comm_hit_kind, nir_imm_int(b, 0), 0x1);
+   nir_store_var(b, v->ahit_accept, nir_imm_false(b), 0x1);
+   nir_store_var(b, v->ahit_terminate, nir_imm_false(b), 0x1);
+   nir_store_var(b, v->isec_terminated, nir_imm_false(b), 0x1);
 
    nir_def *as_handle = nir_load_var(b, v->accel_struct);
    nir_push_if(b, nir_ine_imm(b, as_handle, 0));
@@ -1320,48 +1326,104 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                   nir_def *cand_t = nir_rq_load(
                      b, 1, 32, &rq_c->def, .committed = false,
                      .ray_query_value = nir_ray_query_value_intersection_t);
-                  nir_def *front = nir_rq_load(
-                     b, 1, 1, &rq_c->def, .committed = false,
-                     .ray_query_value = nir_ray_query_value_intersection_front_face);
                   nir_def *bary = nir_rq_load(
                      b, 2, 32, &rq_c->def, .committed = false,
                      .ray_query_value = nir_ray_query_value_intersection_barycentrics);
 
-                  nir_def *cand_attrib_addr = nir_iadd_imm(
-                     b, nir_load_var(b, v->worker_stack_base),
-                     KK_RT_WORKER_CAND_ATTRIB_OFF);
-                  nir_store_global(b, bary, cand_attrib_addr, .align_mul = 8,
-                                   .write_mask = 0x3);
+                  /* Deduplicate hardware ray-triangle intersection rounding
+                   * differences (1-4 ULPs) on shared edges/vertices of
+                   * watertight meshes: if an adjacent triangle on a shared
+                   * edge was already committed at comm_t >= cand_t within
+                   * 4 ULPs, skip re-invoking AnyHit on the edge duplicate.
+                   * Interior hits, ignoreIntersectionEXT (comm_type == 0),
+                   * opaque triangles, and AABBs are unaffected. */
+                  nir_def *cur_comm_type = nir_rq_load(
+                     b, 1, 32, &rq_c->def, .committed = true,
+                     .ray_query_value = nir_ray_query_value_intersection_type);
+                  nir_def *edge_eps = nir_imm_float(b, 1e-5f);
+                  nir_def *edge_hi = nir_imm_float(b, 1.0f - 1e-5f);
+                  nir_def *cand_u = nir_channel(b, bary, 0);
+                  nir_def *cand_v = nir_channel(b, bary, 1);
+                  nir_def *cand_on_edge = nir_ior(
+                     b,
+                     nir_ior(b, nir_fge(b, edge_eps, cand_u),
+                             nir_fge(b, edge_eps, cand_v)),
+                     nir_fge(b, nir_fadd(b, cand_u, cand_v), edge_hi));
+                  nir_def *check_dup = nir_iand(
+                     b, nir_ieq_imm(b, cur_comm_type, 1),
+                     nir_iand(b, nir_fge_imm(b, cand_t, 0.0f), cand_on_edge));
 
-                  nir_store_var(b, v->hit_tmax, cand_t, 0x1);
-                  nir_store_var(b, v->hit_kind,
-                                nir_bcsel(b, front, nir_imm_int(b, 0xFEu),
-                                          nir_imm_int(b, 0xFFu)),
-                                0x1);
-                  nir_store_var(b, v->shader_record_ptr, sbt.record_ptr, 0x1);
-                  populate_hit_state_from_rq(b, ctx, false, geom_idx);
-
-                  if (ctx->uses_pos_fetch) {
-                     for (unsigned c = 0; c < 3; c++) {
-                        nir_store_var(
-                           b, v->tri_verts[c],
-                           nir_rq_load(b, 3, 32, &rq_c->def, .committed = false,
-                                       .column = c,
-                                       .ray_query_value = nir_ray_query_value_intersection_triangle_vertex_positions),
-                           0x7);
-                     }
-                  }
-
-                  nir_store_var(b, v->ahit_accept, nir_imm_true(b), 0x1);
-                  nir_store_var(b, v->ahit_terminate, term_on_first, 0x1);
-                  emit_switch_dispatch(b, sbt.anyhit_id, &ctx->anyhit_cases,
-                                       false, v);
-
-                  nir_push_if(b, nir_load_var(b, v->ahit_accept));
+                  nir_def *dup_hit = nir_imm_false(b);
+                  nir_push_if(b, check_dup);
                   {
-                     nir_rq_confirm_intersection(b, &rq_c->def);
-                     nir_push_if(b, nir_load_var(b, v->ahit_terminate));
-                     nir_rq_terminate(b, &rq_c->def);
+                     nir_def *comm_t = nir_rq_load(
+                        b, 1, 32, &rq_c->def, .committed = true,
+                        .ray_query_value = nir_ray_query_value_intersection_t);
+                     nir_def *comm_bary = nir_rq_load(
+                        b, 2, 32, &rq_c->def, .committed = true,
+                        .ray_query_value = nir_ray_query_value_intersection_barycentrics);
+                     nir_def *comm_u = nir_channel(b, comm_bary, 0);
+                     nir_def *comm_v = nir_channel(b, comm_bary, 1);
+                     nir_def *comm_on_edge = nir_ior(
+                        b,
+                        nir_ior(b, nir_fge(b, edge_eps, comm_u),
+                                nir_fge(b, edge_eps, comm_v)),
+                        nir_fge(b, nir_fadd(b, comm_u, comm_v), edge_hi));
+                     nir_def *u_comm = nir_iand_imm(b, comm_t, 0x7fffffffu);
+                     nir_def *u_cand = nir_iand_imm(b, cand_t, 0x7fffffffu);
+                     nir_def *ulps_ok =
+                        nir_ule_imm(b, nir_isub(b, u_comm, u_cand), 4u);
+                     dup_hit = nir_iand(b, nir_fge(b, comm_t, cand_t),
+                                        nir_iand(b, ulps_ok, comm_on_edge));
+                  }
+                  nir_push_else(b, NULL);
+                  nir_pop_if(b, NULL);
+                  nir_def *skip_edge_dup =
+                     nir_if_phi(b, dup_hit, nir_imm_false(b));
+
+                  nir_push_if(b, nir_inot(b, skip_edge_dup));
+                  {
+                     nir_def *front = nir_rq_load(
+                        b, 1, 1, &rq_c->def, .committed = false,
+                        .ray_query_value = nir_ray_query_value_intersection_front_face);
+
+                     nir_def *cand_attrib_addr = nir_iadd_imm(
+                        b, nir_load_var(b, v->worker_stack_base),
+                        KK_RT_WORKER_CAND_ATTRIB_OFF);
+                     nir_store_global(b, bary, cand_attrib_addr, .align_mul = 8,
+                                      .write_mask = 0x3);
+
+                     nir_store_var(b, v->hit_tmax, cand_t, 0x1);
+                     nir_store_var(b, v->hit_kind,
+                                   nir_bcsel(b, front, nir_imm_int(b, 0xFEu),
+                                             nir_imm_int(b, 0xFFu)),
+                                   0x1);
+                     nir_store_var(b, v->shader_record_ptr, sbt.record_ptr, 0x1);
+                     populate_hit_state_from_rq(b, ctx, false, geom_idx);
+
+                     if (ctx->uses_pos_fetch) {
+                        for (unsigned c = 0; c < 3; c++) {
+                           nir_store_var(
+                              b, v->tri_verts[c],
+                              nir_rq_load(b, 3, 32, &rq_c->def, .committed = false,
+                                          .column = c,
+                                          .ray_query_value = nir_ray_query_value_intersection_triangle_vertex_positions),
+                              0x7);
+                        }
+                     }
+
+                     nir_store_var(b, v->ahit_accept, nir_imm_true(b), 0x1);
+                     nir_store_var(b, v->ahit_terminate, term_on_first, 0x1);
+                     emit_switch_dispatch(b, sbt.anyhit_id, &ctx->anyhit_cases,
+                                          false, v);
+
+                     nir_push_if(b, nir_load_var(b, v->ahit_accept));
+                     {
+                        nir_rq_confirm_intersection(b, &rq_c->def);
+                        nir_push_if(b, nir_load_var(b, v->ahit_terminate));
+                        nir_rq_terminate(b, &rq_c->def);
+                        nir_pop_if(b, NULL);
+                     }
                      nir_pop_if(b, NULL);
                   }
                   nir_pop_if(b, NULL);
@@ -1740,6 +1802,18 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       if (!st->nir || st->stage != MESA_SHADER_ANY_HIT)
          continue;
 
+      /* Deduplicate diamond library imports sharing the same shader_id. */
+      bool dup = false;
+      for (uint32_t prev = 0; prev < i; prev++) {
+         if (pipeline->stages[prev].shader_id == st->shader_id) {
+            st->stack_size = pipeline->stages[prev].stack_size;
+            dup = true;
+            break;
+         }
+      }
+      if (dup)
+         continue;
+
       nir_shader *work = nir_shader_clone(tmp_ctx, st->nir);
       uint32_t stage_tex_mask = 0;
       kk_rt_lower_stage_descriptors(dev, work, &st->robustness,
@@ -1783,6 +1857,17 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    for (uint32_t i = 0; i < pipeline->stage_count; i++) {
       struct kk_rt_stage *st = &pipeline->stages[i];
       if (!st->nir || st->stage != MESA_SHADER_INTERSECTION)
+         continue;
+
+      bool dup = false;
+      for (uint32_t prev = 0; prev < i; prev++) {
+         if (pipeline->stages[prev].shader_id == st->shader_id) {
+            st->stack_size = pipeline->stages[prev].stack_size;
+            dup = true;
+            break;
+         }
+      }
+      if (dup)
          continue;
 
       nir_shader *work = nir_shader_clone(tmp_ctx, st->nir);
@@ -1830,6 +1915,17 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       struct kk_rt_stage *st = &pipeline->stages[i];
       if (!st->nir || st->stage == MESA_SHADER_ANY_HIT ||
           st->stage == MESA_SHADER_INTERSECTION)
+         continue;
+
+      bool dup = false;
+      for (uint32_t prev = 0; prev < i; prev++) {
+         if (pipeline->stages[prev].shader_id == st->shader_id) {
+            st->stack_size = pipeline->stages[prev].stack_size;
+            dup = true;
+            break;
+         }
+      }
+      if (dup)
          continue;
 
       nir_shader *work = nir_shader_clone(tmp_ctx, st->nir);
@@ -2040,15 +2136,61 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
             nir_def *x = nir_u2u32(&ub, nir_umod(&ub, rem, w64));
             nir_store_var(&ub, v->launch_id, nir_vec3(&ub, x, y, z), 0x7);
 
-            /* Initialize RayGen root frame at stack_ptr = KK_RT_WORKER_HEADER_SIZE. */
+            /* Initialize RayGen root frame at stack_ptr = KK_RT_WORKER_HEADER_SIZE
+             * and clear per-iteration state so no dispatch_loop PHI starts undef. */
             nir_def *root_sp = nir_imm_int(&ub, KK_RT_WORKER_HEADER_SIZE);
             nir_store_global(&ub, nir_imm_ivec4(&ub, 0, 0, 0, 0),
                              frame_addr(&ub, v, root_sp, KK_RT_FRAME_RETURN_ID_OFF),
                              .align_mul = 16, .write_mask = 0xf);
 
+            nir_def *z32 = nir_imm_int(&ub, 0);
+            nir_def *z64 = nir_imm_int64(&ub, 0);
+            nir_def *zf32 = nir_imm_float(&ub, 0.0f);
+            nir_def *zvec3 = nir_imm_vec3(&ub, 0.0f, 0.0f, 0.0f);
+            nir_def *bfalse = nir_imm_false(&ub);
+
             nir_store_var(&ub, v->stack_ptr, root_sp, 0x1);
-            nir_store_var(&ub, v->recursion_depth, nir_imm_int(&ub, 0), 0x1);
+            nir_store_var(&ub, v->recursion_depth, z32, 0x1);
             nir_store_var(&ub, v->shader_record_ptr, rg_sbt.record_ptr, 0x1);
+            nir_store_var(&ub, v->payload_abs_offset, z32, 0x1);
+            nir_store_var(&ub, v->accel_struct, z64, 0x1);
+            nir_store_var(&ub, v->flags, z32, 0x1);
+            nir_store_var(&ub, v->cull_mask, z32, 0x1);
+            nir_store_var(&ub, v->sbt_offset, z32, 0x1);
+            nir_store_var(&ub, v->sbt_stride, z32, 0x1);
+            nir_store_var(&ub, v->miss_index, z32, 0x1);
+            nir_store_var(&ub, v->origin, zvec3, 0x7);
+            nir_store_var(&ub, v->tmin, zf32, 0x1);
+            nir_store_var(&ub, v->direction, zvec3, 0x7);
+            nir_store_var(&ub, v->ray_tmax, zf32, 0x1);
+            nir_store_var(&ub, v->hit_tmax, zf32, 0x1);
+            nir_store_var(&ub, v->hit_kind, z32, 0x1);
+            nir_store_var(&ub, v->comm_hit_kind, z32, 0x1);
+            nir_store_var(&ub, v->instance_id, z32, 0x1);
+            nir_store_var(&ub, v->instance_custom_index, z32, 0x1);
+            nir_store_var(&ub, v->geometry_index, z32, 0x1);
+            nir_store_var(&ub, v->primitive_index, z32, 0x1);
+            if (ctx.uses_otw) {
+               for (unsigned c = 0; c < 4; c++)
+                  nir_store_var(&ub, v->otw[c], zvec3, 0x7);
+            }
+            if (ctx.uses_wto) {
+               for (unsigned c = 0; c < 4; c++)
+                  nir_store_var(&ub, v->wto[c], zvec3, 0x7);
+            }
+            if (ctx.uses_obj_ray) {
+               nir_store_var(&ub, v->obj_origin, zvec3, 0x7);
+               nir_store_var(&ub, v->obj_direction, zvec3, 0x7);
+            }
+            if (ctx.uses_pos_fetch) {
+               for (unsigned c = 0; c < 3; c++)
+                  nir_store_var(&ub, v->tri_verts[c], zvec3, 0x7);
+            }
+            nir_store_var(&ub, v->ahit_accept, bfalse, 0x1);
+            nir_store_var(&ub, v->ahit_terminate, bfalse, 0x1);
+            nir_store_var(&ub, v->isec_terminated, bfalse, 0x1);
+            nir_store_var(&ub, v->isec_cand_opaque, bfalse, 0x1);
+            nir_store_var(&ub, v->isec_anyhit_id, z32, 0x1);
             nir_store_var(&ub, v->shader_id, rg_sbt.general_or_chit_id, 0x1);
 
             /* Switch-dispatch loop: RayGen -> Traversal/Callable -> Resume -> 0. */
