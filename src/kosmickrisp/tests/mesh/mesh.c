@@ -66,6 +66,7 @@ struct case_reqs {
    bool need_mesh_queries;
    bool want_pipeline_stats;
    bool need_draw_params;
+   bool want_16bit;
    uint32_t min_task_payload;
    uint32_t min_task_shared;
    uint32_t min_mesh_shared;
@@ -91,6 +92,7 @@ struct ctx {
    bool has_clip;
    bool has_pipeline_stats;
    bool has_count;
+   bool has_16bit;
    PFN_vkCmdDrawMeshTasksEXT cmd_draw_mesh;
    PFN_vkCmdDrawMeshTasksIndirectEXT cmd_draw_mesh_indirect;
    PFN_vkCmdDrawMeshTasksIndirectCountEXT cmd_draw_mesh_indirect_count;
@@ -124,7 +126,7 @@ has_extension(const VkExtensionProperties *exts, uint32_t n, const char *name)
 static int
 select_device(VkPhysicalDevice gpu, const struct case_reqs *r,
               uint32_t *family_out, bool *has_clip_out,
-              bool *has_stats_out, bool *has_count_out,
+              bool *has_stats_out, bool *has_count_out, bool *has_16bit_out,
               VkPhysicalDeviceProperties *props_out,
               VkPhysicalDeviceMeshShaderPropertiesEXT *mesh_props_out)
 {
@@ -252,6 +254,9 @@ select_device(VkPhysicalDevice gpu, const struct case_reqs *r,
    *has_clip_out = f2.features.shaderClipDistance == VK_TRUE;
    *has_stats_out = f2.features.pipelineStatisticsQuery == VK_TRUE;
    *has_count_out = v12.drawIndirectCount == VK_TRUE;
+   *has_16bit_out = f2.features.shaderInt16 == VK_TRUE &&
+                    v12.shaderFloat16 == VK_TRUE &&
+                    v11.storageInputOutput16 == VK_TRUE;
    *props_out = *props;
    *mesh_props_out = mp;
    return 1;
@@ -295,7 +300,7 @@ init_ctx(struct ctx *c, const char *mode, const struct case_reqs *r)
    for (uint32_t i = 0; i < count; ++i) {
       int found = select_device(devs[i], r, &c->family, &c->has_clip,
                                 &c->has_pipeline_stats, &c->has_count,
-                                &c->props, &c->mesh_props);
+                                &c->has_16bit, &c->props, &c->mesh_props);
       if (found < 0) {
          free(devs);
          return 1;
@@ -344,12 +349,14 @@ init_ctx(struct ctx *c, const char *mode, const struct case_reqs *r)
    VkPhysicalDeviceVulkan11Features v11 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
       .pNext = &mesh_feat,
+      .storageInputOutput16 = (r->want_16bit && c->has_16bit) ? VK_TRUE : VK_FALSE,
       .multiview = r->need_multiview ? VK_TRUE : VK_FALSE,
       .shaderDrawParameters = r->need_draw_params ? VK_TRUE : VK_FALSE,
    };
    VkPhysicalDeviceVulkan12Features v12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = &v11,
+      .shaderFloat16 = (r->want_16bit && c->has_16bit) ? VK_TRUE : VK_FALSE,
       .drawIndirectCount = r->need_count ? VK_TRUE : VK_FALSE,
    };
    VkPhysicalDeviceVulkan13Features v13 = {
@@ -362,6 +369,7 @@ init_ctx(struct ctx *c, const char *mode, const struct case_reqs *r)
       .multiDrawIndirect = r->need_indirect ? VK_TRUE : VK_FALSE,
       .shaderClipDistance = (r->need_clip_cull || (r->want_clip && c->has_clip)) ? VK_TRUE : VK_FALSE,
       .shaderCullDistance = r->need_clip_cull ? VK_TRUE : VK_FALSE,
+      .shaderInt16 = (r->want_16bit && c->has_16bit) ? VK_TRUE : VK_FALSE,
       .pipelineStatisticsQuery = (r->want_pipeline_stats && c->has_pipeline_stats) ? VK_TRUE : VK_FALSE,
    };
    VkDeviceCreateInfo di = {
@@ -2653,6 +2661,98 @@ out:
    return failed;
 }
 
+/* ---------- cts-layouts: 256/256 dynamic indexing, perprimitiveEXT, component gl_Position, >32 KiB spill, 16-bit IO ---------- */
+
+static int
+run_cts_subcase(struct ctx *c, VkPipelineLayout layout, const struct gpu_img *img,
+                const struct gpu_buf *readback, const char *mesh_spv,
+                const char *frag_spv, uint8_t eb, uint8_t eg, uint8_t er,
+                const char *label)
+{
+   VkPipeline pipe = VK_NULL_HANDLE;
+   VkCommandBuffer cmd = VK_NULL_HANDLE;
+   int err = 1;
+
+   if (create_mesh_pipeline(c, layout, NULL, mesh_spv, frag_spv, 0, &pipe) ||
+       alloc_cmd(c, &cmd))
+      goto out;
+
+   VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   if (check("vkBeginCommandBuffer", vkBeginCommandBuffer(cmd, &bi)))
+      goto out;
+   cmd_img_barrier(cmd, img, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+   cmd_begin_pass(cmd, img, VK_ATTACHMENT_LOAD_OP_CLEAR, 0);
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   c->cmd_draw_mesh(cmd, 1, 1, 1);
+   vkCmdEndRendering(cmd);
+   cmd_copy_readback(cmd, img, readback->buf);
+   if (check("vkEndCommandBuffer", vkEndCommandBuffer(cmd)) ||
+       submit_wait(c, cmd, TIMEOUT_DEFAULT))
+      goto out;
+
+   err = compare_centered_color((const uint8_t *)readback->map, eb, eg, er, label);
+
+out:
+   if (cmd) vkFreeCommandBuffers(c->device, c->pool, 1, &cmd);
+   if (pipe) vkDestroyPipeline(c->device, pipe, NULL);
+   return err;
+}
+
+static int
+run_cts_layouts(void)
+{
+   struct case_reqs r = {
+      .want_16bit = true,
+      .min_mesh_verts = 256,
+   };
+   struct ctx c;
+   int rc = init_ctx(&c, "cts-layouts", &r);
+   if (rc != 0)
+      return rc;
+
+   int failed = 1;
+   struct gpu_img img = {0};
+   struct gpu_buf readback = {0};
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+
+   if (create_target(&c, 1, &img) ||
+       create_buf(&c, W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, &readback) ||
+       create_layout(&c, VK_NULL_HANDLE, 0, 0, &layout))
+      goto out;
+
+   failed = 0;
+   failed |= run_cts_subcase(&c, layout, &img, &readback,
+                             "cts_perprim256.mesh.spv", "cts_perprim256.frag.spv",
+                             0, 255, 0, "cts-layouts[perprim256]");
+   failed |= run_cts_subcase(&c, layout, &img, &readback,
+                             "cts_pos_comp.mesh.spv", "triangle.frag.spv",
+                             0, 0, 255, "cts-layouts[pos-components]");
+   failed |= run_cts_subcase(&c, layout, &img, &readback,
+                             "cts_over32kb_vert.mesh.spv", "cts_over32kb_vert.frag.spv",
+                             255, 0, 0, "cts-layouts[over32kb-vert]");
+   failed |= run_cts_subcase(&c, layout, &img, &readback,
+                             "cts_over32kb_prim.mesh.spv", "cts_over32kb_prim.frag.spv",
+                             255, 255, 0, "cts-layouts[over32kb-prim]");
+   if (c.has_16bit) {
+      failed |= run_cts_subcase(&c, layout, &img, &readback,
+                                "cts_io16.mesh.spv", "cts_io16.frag.spv",
+                                0, 255, 255, "cts-layouts[io16]");
+   }
+
+out:
+   if (layout) vkDestroyPipelineLayout(c.device, layout, NULL);
+   destroy_buf(&c, &readback);
+   destroy_target(&c, &img);
+   fini_ctx(&c);
+   return failed;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2691,6 +2791,8 @@ main(int argc, char **argv)
       return run_edge_draws();
    if (!strcmp(mode, "link-errors"))
       return run_link_errors();
+   if (!strcmp(mode, "cts-layouts"))
+      return run_cts_layouts();
    fprintf(stderr, "unknown mode: %s\n", mode);
    return 2;
 }

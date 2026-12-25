@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+layout(local_size_x = 3) in;
+layout(triangles, max_vertices = 256, max_primitives = 256) out;
+layout(location = 0) out f16vec4 v_h4[];
+layout(location = 1) out i16vec2 v_i2[];
+layout(location = 2) perprimitiveEXT out uint16_t p_u1[];
+void main() {
+   SetMeshOutputsEXT(3, 1);
+   const vec2 pos[3] = vec2[3](
+      vec2(-0.75, -0.75),
+      vec2( 0.75, -0.75),
+      vec2( 0.00,  0.75)
+   );
+   uint i = gl_LocalInvocationIndex;
+   gl_MeshVerticesEXT[i].gl_Position = vec4(pos[i], 0.0, 1.0);
+   v_h4[i] = f16vec4(1.0hf, 1.0hf, 0.0hf, 1.0hf);
+   v_i2[i] = i16vec2(int16_t(-13s), int16_t(42s));
+   if (i == 0u) {
+      p_u1[0] = uint16_t(1234us);
+      gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+   }
+}

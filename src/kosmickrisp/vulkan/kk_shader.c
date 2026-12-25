@@ -36,6 +36,7 @@
 #endif
 
 #include "nir_builder.h"
+#include "nir_deref.h"
 #include "nir_lower_blend.h"
 
 #include "poly/nir/poly_nir.h"
@@ -81,6 +82,77 @@ kk_get_spirv_options(struct vk_physical_device *vk_pdev,
    };
 }
 
+static unsigned
+type_size_vec4(const struct glsl_type *type, bool bindless);
+
+static bool
+kk_lower_mesh_inner_indirect_store(nir_builder *b, nir_intrinsic_instr *intr,
+                                   UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!deref || !nir_deref_mode_is(deref, nir_var_shader_out))
+      return false;
+
+   nir_deref_path path;
+   nir_deref_path_init(&path, deref, NULL);
+   if (path.path[0]->deref_type != nir_deref_type_var ||
+       !path.path[1] || path.path[1]->deref_type != nir_deref_type_array) {
+      nir_deref_path_finish(&path);
+      return false;
+   }
+
+   unsigned split = 0;
+   for (unsigned i = 2; path.path[i]; ++i) {
+      if (path.path[i]->deref_type == nir_deref_type_array &&
+          !nir_src_is_const(path.path[i]->arr.index)) {
+         split = i;
+         break;
+      }
+   }
+   if (!split || !glsl_type_is_array(path.path[split - 1]->type)) {
+      nir_deref_path_finish(&path);
+      return false;
+   }
+   for (unsigned j = split + 1; path.path[j]; ++j) {
+      if (path.path[j]->deref_type != nir_deref_type_struct &&
+          path.path[j]->deref_type != nir_deref_type_array) {
+         nir_deref_path_finish(&path);
+         return false;
+      }
+   }
+
+   unsigned len = glsl_get_length(path.path[split - 1]->type);
+   if (!len) {
+      nir_deref_path_finish(&path);
+      return false;
+   }
+   nir_def *idx = path.path[split]->arr.index.ssa;
+   nir_def *val = intr->src[1].ssa;
+   unsigned wrmask = nir_intrinsic_write_mask(intr);
+   enum gl_access_qualifier access = nir_intrinsic_access(intr);
+
+   b->cursor = nir_before_instr(&intr->instr);
+   for (unsigned k = 0; k < len; ++k) {
+      nir_push_if(b, nir_ieq_imm(b, idx, k));
+      nir_deref_instr *cur =
+         nir_build_deref_array_imm(b, path.path[split - 1], k);
+      for (unsigned j = split + 1; path.path[j]; ++j) {
+         nir_deref_instr *d = path.path[j];
+         if (d->deref_type == nir_deref_type_struct)
+            cur = nir_build_deref_struct(b, cur, d->strct.index);
+         else
+            cur = nir_build_deref_array(b, cur, d->arr.index.ssa);
+      }
+      nir_store_deref_with_access(b, cur, val, wrmask, access);
+      nir_pop_if(b, NULL);
+   }
+   nir_instr_remove(&intr->instr);
+   nir_deref_path_finish(&path);
+   return true;
+}
+
 static void
 kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                   UNUSED const struct vk_pipeline_robustness_state *rs)
@@ -93,6 +165,45 @@ kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
     * inputs_read and system_values_read are accurately set.
     */
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+   /* Lower mesh outputs to indexed per-vertex/per-primitive intrinsics
+    * before msl_preprocess_nir so its indirect deref pass does not explode
+    * dynamic vertex/primitive output arrays into 256-leaf if-else trees. */
+   if (nir->info.stage == MESA_SHADER_MESH) {
+      NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
+      NIR_PASS(_, nir, nir_lower_returns);
+      NIR_PASS(_, nir, nir_inline_functions);
+      NIR_PASS(_, nir, nir_opt_deref);
+      nir_remove_non_entrypoints(nir);
+
+      NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+      NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
+      NIR_PASS(_, nir, nir_split_array_vars, nir_var_function_temp);
+      NIR_PASS(_, nir, nir_split_per_member_structs);
+      NIR_PASS(_, nir, nir_lower_var_copies);
+      NIR_PASS(_, nir, nir_lower_memcpy);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_deref);
+
+      if (instance->drirc.misc.position_always_invariant)
+         NIR_PASS(_, nir, nir_propagate_invariant, true);
+
+      NIR_PASS(_, nir, nir_lower_array_deref_of_vec, nir_var_shader_out, NULL,
+               nir_lower_direct_array_deref_of_vec_load |
+               nir_lower_indirect_array_deref_of_vec_load |
+               nir_lower_direct_array_deref_of_vec_store |
+               nir_lower_indirect_array_deref_of_vec_store);
+      bool lowered;
+      do {
+         lowered = false;
+         NIR_PASS(lowered, nir, nir_shader_intrinsics_pass,
+                  kk_lower_mesh_inner_indirect_store, nir_metadata_none, NULL);
+      } while (lowered);
+      NIR_PASS(_, nir, nir_lower_io, nir_var_shader_out, type_size_vec4,
+               nir_lower_io_lower_64bit_to_32);
+   }
 
    msl_preprocess_nir(nir);
 
@@ -1056,7 +1167,7 @@ enum kk_rate_probe {
 #if KK_REMOTE && KK_AIR
 /* A mesh shader can request coarse shading even if its fragment shader
  * never reads ShadingRateKHR. Check actual stores, not unused members of
- * the primitive output block. At this point IO is still deref-based. */
+ * the primitive output block. Mesh outputs may already be lowered. */
 static bool
 kk_mesh_writes_primitive_rate(nir_shader *mesh)
 {
@@ -1065,6 +1176,10 @@ kk_mesh_writes_primitive_rate(nir_shader *mesh)
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_per_primitive_output &&
+             nir_intrinsic_io_semantics(intr).location ==
+                VARYING_SLOT_PRIMITIVE_SHADING_RATE)
+            return true;
          if (intr->intrinsic != nir_intrinsic_store_deref)
             continue;
          nir_variable *var = nir_intrinsic_get_var(intr, 0);
@@ -1589,8 +1704,39 @@ lower_mesh_grid_input(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *da
 }
 
 static bool
+strip_unused_mesh_task_payload(nir_builder *b, nir_intrinsic_instr *intr,
+                               UNUSED void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_task_payload:
+   case nir_intrinsic_task_payload_atomic:
+   case nir_intrinsic_task_payload_atomic_swap:
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def,
+                      nir_undef(b, intr->def.num_components, intr->def.bit_size));
+      return true;
+   case nir_intrinsic_store_task_payload:
+      nir_instr_remove(&intr->instr);
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
 kk_build_mesh_dispatch_object(struct kk_shader *mesh, nir_shader *nir)
 {
+   /* A mesh-only pipeline has no task stage, so any declared taskPayloadEXT
+    * variable is undefined. Strip it before emitting dispatch_mesh so its
+    * payload size cannot collide with the forwarded grid payload. */
+   if (nir->info.task_payload_size) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               strip_unused_mesh_task_payload, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_task_payload,
+               NULL);
+      nir->info.task_payload_size = 0;
+   }
+
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TASK, nir->options,
                                                   "dispatch_mesh");
    b.shader->info.workgroup_size[0] = 1;
@@ -2498,13 +2644,6 @@ kk_forward_gs_primitive_id(nir_shader *gs, nir_shader *fs)
    gs->info.outputs_written |= BITFIELD64_BIT(slot);
 }
 
-static bool
-mesh_user_field(nir_variable *var)
-{
-   return var->data.location >= VARYING_SLOT_VAR0 &&
-          var->data.location <= VARYING_SLOT_VAR31;
-}
-
 static VkResult
 kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
                    struct vk_shader_compile_info *infos,
@@ -2601,7 +2740,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       if (mesh || (nir->info.stage == MESA_SHADER_FRAGMENT && i &&
                    nir_shaders[i - 1]->info.stage == MESA_SHADER_MESH)) {
          NIR_PASS(_, nir, nir_lower_array_deref_of_vec,
-                  mesh ? nir_var_shader_out : nir_var_shader_in, mesh_user_field,
+                  mesh ? nir_var_shader_out : nir_var_shader_in, NULL,
                   nir_lower_direct_array_deref_of_vec_load |
                   nir_lower_indirect_array_deref_of_vec_load |
                   nir_lower_direct_array_deref_of_vec_store |
