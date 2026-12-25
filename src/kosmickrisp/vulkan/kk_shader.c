@@ -2506,6 +2506,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
     * to create one. */
    nir_shader *nir_shaders[shader_count + 2u];
    struct kk_shader *shaders[shader_count + 2u];
+   memset(shaders, 0, sizeof(shaders));
 
    /* Lower shaders, notably lowering IO. This is a prerequisite for intershader
     * optimization. */
