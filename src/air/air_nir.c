@@ -21,6 +21,7 @@
 
 #include "nir_builder.h"
 #include "nir_control_flow.h"
+#include "nir_deref.h"
 #include "util/memstream.h"
 #include "util/u_string.h"
 
@@ -58,6 +59,7 @@ const nir_shader_compiler_options air_nir_options = {
    .lower_fisnormal = true,
    .lower_bitfield_insert = true,
    .lower_bitfield_extract = true,
+   .support_indirect_outputs = BITFIELD_BIT(MESA_SHADER_MESH),
    .lower_uadd_sat = true,
    .lower_usub_sat = true,
    .lower_iadd_sat = true,
@@ -141,7 +143,8 @@ air_gather_io(nir_shader *nir, nir_variable_mode mode,
          slot->components = MAX2(slot->components, MIN2(components, 4));
          slot->base_type = base_type_of(element);
          slot->bit_size = glsl_get_bit_size(element);
-         slot->interpolation = var->data.interpolation;
+         slot->interpolation = var->data.per_primitive ? INTERP_MODE_FLAT
+                                                       : var->data.interpolation;
          slot->centroid = var->data.centroid;
          slot->sample = var->data.sample;
          slot->name = var->name;
@@ -2386,6 +2389,93 @@ air_nir_lower_primitive_rate(nir_shader *nir, bool linked, bool marker,
    return true;
 }
 
+static bool
+lower_mesh_inner_indirect_store(nir_builder *b, nir_intrinsic_instr *intr,
+                                UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!deref || !nir_deref_mode_is(deref, nir_var_shader_out))
+      return false;
+
+   nir_deref_path path;
+   nir_deref_path_init(&path, deref, NULL);
+   if (path.path[0]->deref_type != nir_deref_type_var ||
+       !path.path[1] || path.path[1]->deref_type != nir_deref_type_array) {
+      nir_deref_path_finish(&path);
+      return false;
+   }
+
+   unsigned split = 0;
+   for (unsigned i = 2; path.path[i]; ++i) {
+      if (path.path[i]->deref_type == nir_deref_type_array &&
+          !nir_src_is_const(path.path[i]->arr.index)) {
+         split = i;
+         break;
+      }
+   }
+   if (!split || !glsl_type_is_array(path.path[split - 1]->type)) {
+      nir_deref_path_finish(&path);
+      return false;
+   }
+   for (unsigned j = split + 1; path.path[j]; ++j) {
+      if (path.path[j]->deref_type != nir_deref_type_struct &&
+          path.path[j]->deref_type != nir_deref_type_array) {
+         nir_deref_path_finish(&path);
+         return false;
+      }
+   }
+
+   unsigned len = glsl_get_length(path.path[split - 1]->type);
+   if (!len) {
+      nir_deref_path_finish(&path);
+      return false;
+   }
+   nir_def *idx = path.path[split]->arr.index.ssa;
+   nir_def *val = intr->src[1].ssa;
+   unsigned wrmask = nir_intrinsic_write_mask(intr);
+   enum gl_access_qualifier access = nir_intrinsic_access(intr);
+
+   b->cursor = nir_before_instr(&intr->instr);
+   for (unsigned k = 0; k < len; ++k) {
+      nir_push_if(b, nir_ieq_imm(b, idx, k));
+      nir_deref_instr *cur =
+         nir_build_deref_array_imm(b, path.path[split - 1], k);
+      for (unsigned j = split + 1; path.path[j]; ++j) {
+         nir_deref_instr *d = path.path[j];
+         if (d->deref_type == nir_deref_type_struct)
+            cur = nir_build_deref_struct(b, cur, d->strct.index);
+         else if (d->deref_type == nir_deref_type_array)
+            cur = nir_build_deref_array(b, cur, d->arr.index.ssa);
+         else
+            UNREACHABLE("unexpected mesh output deref");
+      }
+      nir_store_deref_with_access(b, cur, val, wrmask, access);
+      nir_pop_if(b, NULL);
+   }
+   nir_instr_remove(&intr->instr);
+   nir_deref_path_finish(&path);
+   return true;
+}
+
+static bool
+lower_per_primitive_input(nir_builder *b, nir_intrinsic_instr *intr,
+                          UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_per_primitive_input)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value = nir_load_input(
+      b, intr->def.num_components, intr->def.bit_size, intr->src[0].ssa,
+      .base = nir_intrinsic_base(intr),
+      .component = nir_intrinsic_component(intr),
+      .dest_type = nir_intrinsic_dest_type(intr),
+      .io_semantics = nir_intrinsic_io_semantics(intr));
+   nir_def_replace(&intr->def, value);
+   return true;
+}
+
 bool
 air_lower_nir(nir_shader *nir, const struct air_options *options,
               struct air_shader_info *info, char **error)
@@ -2500,7 +2590,9 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_lower_system_values);
    NIR_PASS(_, nir, lower_driver_things);
-   if (nir->info.stage == MESA_SHADER_COMPUTE) {
+   if (nir->info.stage == MESA_SHADER_COMPUTE ||
+       nir->info.stage == MESA_SHADER_TASK ||
+       nir->info.stage == MESA_SHADER_MESH) {
       /* A dispatch starts at 0: no base for a thread's or a group's place. */
       const nir_lower_compute_system_values_options options = {0};
       NIR_PASS(_, nir, nir_lower_compute_system_values, &options);
@@ -2510,16 +2602,34 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    /* A variable that is still in memory is an array indexed by something
     * that is not a constant. Those of more bytes than the caller says go to
     * the function's own memory. Each read and write of the rest becomes a
-    * choice among the elements, and then it is a value like the rest. */
+    * choice among the elements, and then it is a value like the rest.
+    * Mesh outputs are arrayed by vertex/primitive index and lowered directly
+    * to indexed per-vertex/per-primitive stores: do not explode the outer
+    * array into a 256-leaf if-else tree. */
    if (options->scratch_threshold)
       NIR_PASS(_, nir, nir_lower_vars_to_scratch, options->scratch_threshold,
                glsl_get_natural_size_align_bytes,
                glsl_get_natural_size_align_bytes);
-   NIR_PASS(_, nir, nir_split_array_vars,
-            nir_var_function_temp | nir_var_shader_in | nir_var_shader_out);
+   nir_variable_mode indirect_modes =
+      nir_var_function_temp | nir_var_shader_in |
+      (nir->info.stage == MESA_SHADER_MESH ? 0 : nir_var_shader_out);
+   if (nir->info.stage == MESA_SHADER_MESH && !io_lowered) {
+      NIR_PASS(_, nir, nir_split_per_member_structs);
+      NIR_PASS(_, nir, nir_lower_array_deref_of_vec, nir_var_shader_out, NULL,
+               nir_lower_direct_array_deref_of_vec_load |
+               nir_lower_indirect_array_deref_of_vec_load |
+               nir_lower_direct_array_deref_of_vec_store |
+               nir_lower_indirect_array_deref_of_vec_store);
+      bool lowered;
+      do {
+         lowered = false;
+         NIR_PASS(lowered, nir, nir_shader_intrinsics_pass,
+                  lower_mesh_inner_indirect_store, nir_metadata_none, NULL);
+      } while (lowered);
+   }
+   NIR_PASS(_, nir, nir_split_array_vars, indirect_modes);
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
-            nir_var_function_temp | nir_var_shader_in | nir_var_shader_out,
-            UINT32_MAX);
+            indirect_modes, UINT32_MAX);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
    const nir_lower_tex_options tex_options = {
@@ -2633,8 +2743,24 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
     * with the address as it is. */
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
+   if (!io_lowered &&
+       (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH)) {
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_task_payload, NULL);
+      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_task_payload,
+               glsl_get_natural_size_align_bytes);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_task_payload,
+               nir_address_format_32bit_offset);
+      if (nir->info.stage == MESA_SHADER_TASK) {
+         const nir_lower_task_shader_options task_options = {0};
+         NIR_PASS(_, nir, nir_lower_task_shader, task_options);
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      }
+   }
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             type_size_vec4, (nir_lower_io_options)0);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_per_primitive_input,
+               nir_metadata_control_flow, NULL);
 
    optimize(nir);
    NIR_PASS(_, nir, nir_shader_alu_pass, lower_float_class,

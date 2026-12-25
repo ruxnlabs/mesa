@@ -15,7 +15,9 @@
 #include "kosmickrisp/bridge/remote/kosm_records.h"
 
 #include "util/list.h"
+#include "util/os_misc.h"
 #include "util/simple_mtx.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_acceleration_structure.h"
@@ -106,6 +108,7 @@ struct kk_as_dev_state {
 
 struct kk_as {
    struct vk_acceleration_structure vk;
+   simple_mtx_t lock;
    struct kosm_named *host;
    uint64_t resource, token;
    bool v2;
@@ -425,6 +428,29 @@ kk_as_sbt_upsert(struct kk_device *dev, uint64_t resource_id,
       mtl_release(old_ref);
 
    bool ok = kk_as_sbt_dir_publish(st);
+   if (!ok && !old_ref) {
+      struct kk_as_bo_ref *stale = NULL;
+      pthread_mutex_lock(&st->lock);
+      if (!st->finished) {
+         uint32_t ridx =
+            sbt_lower_bound(st->entries, st->entry_count, resource_id);
+         if (ridx < st->entry_count &&
+             st->entries[ridx].resource_id == resource_id &&
+             st->entries[ridx].bo_ref == bo_ref) {
+            stale = st->entries[ridx].bo_ref;
+            if (ridx + 1 < st->entry_count) {
+               memmove(&st->entries[ridx], &st->entries[ridx + 1],
+                       (size_t)(st->entry_count - ridx - 1) *
+                          sizeof(*st->entries));
+            }
+            st->entry_count--;
+            st->generation++;
+         }
+      }
+      pthread_mutex_unlock(&st->lock);
+      if (stale)
+         mtl_release(stale);
+   }
    kk_as_dev_state_unref(st);
    return ok;
 }
@@ -462,7 +488,8 @@ kk_as_sbt_remove(struct kk_device *dev, uint64_t resource_id)
 }
 
 static bool
-kk_as_ensure_sbt_bo(struct kk_device *dev, struct kk_as *as, uint32_t min_count)
+kk_as_ensure_sbt_bo_locked(struct kk_device *dev, struct kk_as *as,
+                           uint32_t min_count)
 {
    uint32_t need = MAX2(min_count, 1u);
    if (as->sbt_bo && as->sbt_cap >= need)
@@ -490,6 +517,34 @@ kk_as_ensure_sbt_bo(struct kk_device *dev, struct kk_as *as, uint32_t min_count)
    as->sbt_bo = new_ref;
    as->sbt_cap = new_cap;
    return true;
+}
+
+static inline void
+kk_as_lock_pair(struct kk_as *a, struct kk_as *b)
+{
+   if (a == b) {
+      simple_mtx_lock(&a->lock);
+   } else if ((uintptr_t)a < (uintptr_t)b) {
+      simple_mtx_lock(&a->lock);
+      simple_mtx_lock(&b->lock);
+   } else {
+      simple_mtx_lock(&b->lock);
+      simple_mtx_lock(&a->lock);
+   }
+}
+
+static inline void
+kk_as_unlock_pair(struct kk_as *a, struct kk_as *b)
+{
+   if (a == b) {
+      simple_mtx_unlock(&a->lock);
+   } else if ((uintptr_t)a < (uintptr_t)b) {
+      simple_mtx_unlock(&b->lock);
+      simple_mtx_unlock(&a->lock);
+   } else {
+      simple_mtx_unlock(&a->lock);
+      simple_mtx_unlock(&b->lock);
+   }
 }
 
 void
@@ -613,33 +668,81 @@ kk_as_cmd_use_sbt_dir(struct kk_cmd_buffer *cmd)
  * Capability & format helpers
  * ------------------------------------------------------------------------ */
 
-static bool
-ray_query_env_enabled(void)
+enum kk_rq_env_mode {
+   KK_RQ_ENV_DEFAULT = 0,
+   KK_RQ_ENV_OFF,
+   KK_RQ_ENV_ON,
+};
+
+static enum kk_rq_env_mode
+ray_query_env_mode(void)
 {
-   const char *enable = getenv("KK_KOSM_RAY_QUERY");
-   return enable && !strcmp(enable, "1");
+   const char *env = os_get_option("KK_KOSM_RAY_QUERY");
+   if (!env || !*env)
+      return KK_RQ_ENV_DEFAULT;
+   if (!debug_parse_bool_option(env, true))
+      return KK_RQ_ENV_OFF;
+   if (debug_parse_bool_option(env, false))
+      return KK_RQ_ENV_ON;
+   return KK_RQ_ENV_DEFAULT;
+}
+
+static bool
+ray_query_default_enabled(mtl_device *device)
+{
+   return mtl_device_get_gpu_apple_family(device) >= 10 &&
+          kosm_device_has_rt_v2(device);
 }
 
 bool
 kk_has_rt_v2(mtl_device *device)
 {
-   return device && ray_query_env_enabled() && kosm_device_has_rt_v2(device);
+   if (!device)
+      return false;
+   switch (ray_query_env_mode()) {
+   case KK_RQ_ENV_OFF:
+      return false;
+   case KK_RQ_ENV_ON:
+      return kosm_device_has_rt_v2(device);
+   case KK_RQ_ENV_DEFAULT:
+      return ray_query_default_enabled(device);
+   }
+   return false;
 }
 
 bool
 kk_has_ray_query(mtl_device *device)
 {
    struct kosm_device *dev = device;
-   if (!dev || !ray_query_env_enabled())
+   if (!dev)
       return false;
-   return kosm_device_has_rt_v2(dev) ||
-          (dev->caps->features & KOSM_FEATURE_RAY_QUERY) != 0;
+   switch (ray_query_env_mode()) {
+   case KK_RQ_ENV_OFF:
+      return false;
+   case KK_RQ_ENV_ON:
+      return kosm_device_has_rt_v2(dev) ||
+             (dev->caps->features & KOSM_FEATURE_RAY_QUERY) != 0;
+   case KK_RQ_ENV_DEFAULT:
+      return ray_query_default_enabled(device);
+   }
+   return false;
 }
 
 bool
 kk_has_rt_render(mtl_device *device)
 {
-   return device && ray_query_env_enabled() && kosm_device_has_rt_render(device);
+   if (!device)
+      return false;
+   switch (ray_query_env_mode()) {
+   case KK_RQ_ENV_OFF:
+      return false;
+   case KK_RQ_ENV_ON:
+      return kosm_device_has_rt_render(device);
+   case KK_RQ_ENV_DEFAULT:
+      return ray_query_default_enabled(device) &&
+             kosm_device_has_rt_render(device);
+   }
+   return false;
 }
 
 void
@@ -858,17 +961,6 @@ kk_as_query_top_sizes(struct kk_device *dev, struct kosm_device *bridge,
    return ok;
 }
 
-static inline bool
-kk_as_geom_was_converted(const struct kk_as *as, uint32_t geom_idx)
-{
-   if (!as || !as->converted_geoms)
-      return false;
-   uint32_t w = geom_idx >> 5;
-   if (w >= as->converted_words)
-      return false;
-   return (as->converted_geoms[w] & (1u << (geom_idx & 31u))) != 0;
-}
-
 static bool
 kk_as_set_converted_geoms(struct kk_as *as, const uint32_t *bits,
                           uint32_t words)
@@ -969,6 +1061,7 @@ kk_CreateAccelerationStructureKHR(VkDevice device,
       VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR);
    if (!as)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   simple_mtx_init(&as->lock, mtx_plain);
    as->vk.buffer = buffer;
    as->vk.offset = info->offset;
    as->vk.size = info->size;
@@ -981,6 +1074,7 @@ kk_CreateAccelerationStructureKHR(VkDevice device,
                                  &as->token, &status);
       if (!as->host || !as->resource || !as->token) {
          mtl_release(as->host);
+         simple_mtx_destroy(&as->lock);
          vk_object_free(&dev->vk, allocator, as);
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
@@ -1006,18 +1100,33 @@ kk_CreateAccelerationStructureKHR(VkDevice device,
          kosm_release_value_id(bridge, slot);
       if (!as->resource || !as->token) {
          mtl_release(as->host);
+         simple_mtx_destroy(&as->lock);
          vk_object_free(&dev->vk, allocator, as);
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
    }
 
-   /* Pre-register explicit TLASes and generic ASes in the SBT directory so
-    * command buffers recorded before the first build already carry the entry. */
-   if ((role == KOSM_AS2_TOP || role == KOSM_AS2_GENERIC) &&
-       !kk_as_ensure_sbt_bo(dev, as, 1u)) {
-      mtl_release(as->host);
-      vk_object_free(&dev->vk, allocator, as);
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   /* Pre-register explicit TLASes and generic ASes in the SBT directory, sized
+    * conservatively from the AS byte budget so traces recorded before a build
+    * or copy keep a valid SBT table without reallocating it. */
+   if (role == KOSM_AS2_TOP || role == KOSM_AS2_GENERIC) {
+      const struct kosm_rt_caps *rt =
+         use_v2 ? kosm_device_rt_caps(bridge) : NULL;
+      uint64_t cap_limit =
+         role == KOSM_AS2_TOP && rt && rt->max_instances
+            ? (uint64_t)rt->max_instances
+            : 65536u;
+      uint32_t init_cap =
+         MAX2((uint32_t)MIN2(info->size / 64u, cap_limit), 256u);
+      simple_mtx_lock(&as->lock);
+      bool sbt_ok = kk_as_ensure_sbt_bo_locked(dev, as, init_cap);
+      simple_mtx_unlock(&as->lock);
+      if (!sbt_ok) {
+         mtl_release(as->host);
+         simple_mtx_destroy(&as->lock);
+         vk_object_free(&dev->vk, allocator, as);
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
    }
 
    *out = vk_acceleration_structure_to_handle(&as->vk);
@@ -1048,6 +1157,7 @@ kk_DestroyAccelerationStructureKHR(VkDevice device,
    }
    free(as->converted_geoms);
    mtl_release(as->host);
+   simple_mtx_destroy(&as->lock);
    vk_object_free(&dev->vk, allocator, as);
 }
 
@@ -1399,6 +1509,7 @@ struct kk_as_build_plan {
    /* TOP only */
    uint64_t inst_scratch_addr;
    uint64_t inst_input_addr;
+   uint64_t sbt_gpu;
    bool inst_pointers;
    /* BOTTOM only */
    struct kosm_as_geometry *geoms;
@@ -1439,19 +1550,30 @@ kk_cmd_build_as_v1(struct kk_cmd_buffer *cmd, uint32_t count,
       enum mtl_stages enabled_stages = kk_enabled_stages(dev);
       mtl_compute_encoder *enc = cs_get_compute(cmd);
       kk_as_begin_compute_barriers(cmd, enc, MTL_STAGE_DISPATCH);
+      libkk_as_write_header(
+         cmd, kk_grid_1d(1u), false, header, as->token, as->resource,
+         as->vk.size,
+         shape == KOSM_AS_INSTANCES ? KOSM_AS2_TOP : KOSM_AS2_BOTTOM,
+         KOSM_AS_HEADER_VERSION);
       if (shape == KOSM_AS_INSTANCES) {
-         if (!kk_as_ensure_sbt_bo(dev, as, n)) {
+         simple_mtx_lock(&as->lock);
+         bool sbt_ok = kk_as_ensure_sbt_bo_locked(dev, as, n);
+         uint64_t sbt_gpu = 0;
+         if (sbt_ok) {
+            kosm_cmdbuf_retain(cmd->metal.cmd_buf, as->sbt_bo);
+            sbt_gpu = as->sbt_bo->bo->gpu;
+            as->sbt_count = n;
+         }
+         simple_mtx_unlock(&as->lock);
+         if (!sbt_ok) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
             return;
          }
-         kosm_cmdbuf_retain(cmd->metal.cmd_buf, as->sbt_bo);
          const VkAccelerationStructureGeometryInstancesDataKHR *in =
             &g->geometry.instances;
          libkk_as_instances(cmd, grid, false, scratch,
                             in->data.deviceAddress + range->primitiveOffset,
-                            in->arrayOfPointers, n, header, as->token,
-                            as->sbt_bo->bo->gpu);
-         as->sbt_count = n;
+                            in->arrayOfPointers, n, 0ull, 0ull, sbt_gpu);
       } else {
          uint64_t input, stride, indices = 0, matrix = 0;
          uint32_t index_bytes = 0;
@@ -1556,8 +1678,17 @@ kk_CmdBuildAccelerationStructuresKHR(
          err = VK_ERROR_FEATURE_NOT_PRESENT;
          break;
       }
-      if ((dst->role != KOSM_AS2_GENERIC && dst->role != type) ||
-          (update && src->role != KOSM_AS2_GENERIC && src->role != type)) {
+      simple_mtx_lock(&dst->lock);
+      uint32_t dst_role = dst->role;
+      simple_mtx_unlock(&dst->lock);
+      uint32_t src_role = KOSM_AS2_GENERIC;
+      if (update) {
+         simple_mtx_lock(&src->lock);
+         src_role = src->role;
+         simple_mtx_unlock(&src->lock);
+      }
+      if ((dst_role != KOSM_AS2_GENERIC && dst_role != type) ||
+          (update && src_role != KOSM_AS2_GENERIC && src_role != type)) {
          err = VK_ERROR_FEATURE_NOT_PRESENT;
          break;
       }
@@ -1604,11 +1735,17 @@ kk_CmdBuildAccelerationStructuresKHR(
             err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
             break;
          }
-         if (!kk_as_ensure_sbt_bo(dev, dst, n)) {
+         simple_mtx_lock(&dst->lock);
+         bool sbt_ok = kk_as_ensure_sbt_bo_locked(dev, dst, n);
+         if (sbt_ok) {
+            kosm_cmdbuf_retain(cmd->metal.cmd_buf, dst->sbt_bo);
+            plan->sbt_gpu = dst->sbt_bo->bo->gpu;
+         }
+         simple_mtx_unlock(&dst->lock);
+         if (!sbt_ok) {
             err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
             break;
          }
-         kosm_cmdbuf_retain(cmd->metal.cmd_buf, dst->sbt_bo);
 
          const uint64_t metal_sc = update ? update_sc : build_sc;
          plan->as_count = n;
@@ -1638,6 +1775,29 @@ kk_CmdBuildAccelerationStructuresKHR(
             err = VK_ERROR_OUT_OF_HOST_MEMORY;
             break;
          }
+      }
+
+      uint32_t *src_conv_snap = NULL;
+      uint32_t src_conv_words = 0;
+      bool src_reuse_update = false;
+      uint64_t src_update_sc = 0;
+      if (update) {
+         simple_mtx_lock(&src->lock);
+         if (src->converted_geoms && src->converted_words) {
+            src_conv_snap =
+               malloc((size_t)src->converted_words * sizeof(uint32_t));
+            if (src_conv_snap) {
+               memcpy(src_conv_snap, src->converted_geoms,
+                      (size_t)src->converted_words * sizeof(uint32_t));
+               src_conv_words = src->converted_words;
+            }
+         }
+         if (src->built && src->role == KOSM_AS2_BOTTOM &&
+             src->geom_count == geom_count && src->build_flags == build_flags) {
+            src_reuse_update = true;
+            src_update_sc = src->update_scratch_bytes;
+         }
+         simple_mtx_unlock(&src->lock);
       }
 
       uint64_t total_prims = 0;
@@ -1685,9 +1845,12 @@ kk_CmdBuildAccelerationStructuresKHR(
                ((tri->vertexStride % fmt->comp_align) != 0) ||
                (tri->vertexStride > UINT32_MAX);
             const bool bad_addr = (vert_base & 3u) != 0;
+            const bool src_was_conv =
+               src_conv_snap && (g_idx >> 5) < src_conv_words &&
+               (src_conv_snap[g_idx >> 5] & (1u << (g_idx & 31u))) != 0;
             const bool force_conv =
                (allow_update && fmt->comp_align < 4) ||
-               (update && kk_as_geom_was_converted(src, g_idx));
+               (update && src_was_conv);
             const bool convert =
                prims > 0 && (bad_stride || bad_addr || force_conv);
             if (convert)
@@ -1727,15 +1890,15 @@ kk_CmdBuildAccelerationStructuresKHR(
             break;
          }
       }
+      free(src_conv_snap);
       if (err != VK_SUCCESS)
          break;
 
       /* Query exact Metal scratch size (reuse cached update scratch on refits). */
       uint64_t metal_sc = 0, update_sc = 0;
-      if (update && src->built && src->role == KOSM_AS2_BOTTOM &&
-          src->geom_count == geom_count && src->build_flags == build_flags) {
-         metal_sc = src->update_scratch_bytes;
-         update_sc = src->update_scratch_bytes;
+      if (src_reuse_update) {
+         metal_sc = src_update_sc;
+         update_sc = src_update_sc;
       } else {
          uint64_t as_sz = 0, build_sc = 0;
          uint32_t status = 0;
@@ -1912,7 +2075,7 @@ kk_CmdBuildAccelerationStructuresKHR(
          libkk_as_instances(cmd, kk_grid_1d(plan->as_count), false,
                             plan->inst_scratch_addr, plan->inst_input_addr,
                             plan->inst_pointers ? 1u : 0u, plan->as_count, 0ull,
-                            0ull, dst->sbt_bo->bo->gpu);
+                            0ull, plan->sbt_gpu);
       } else if (plan->type == KOSM_AS2_BOTTOM) {
          util_dynarray_foreach(&plan->unpacks, struct kk_as_unpack_job, job) {
             if (job->is_aabb) {
@@ -1947,14 +2110,15 @@ kk_CmdBuildAccelerationStructuresKHR(
                        plan->update, plan->type, plan->build_flags,
                        plan->as_count, plan->geoms, plan->inst_scratch_addr,
                        plan->metal_scratch_addr, plan->metal_scratch_bytes);
+      struct kk_as_bo_ref *drop_sbt = NULL;
+      simple_mtx_lock(&dst->lock);
       dst->built = true;
       dst->role = plan->type;
       dst->build_flags = plan->build_flags;
       dst->update_scratch_bytes = plan->update_scratch_bytes;
       if (plan->type == KOSM_AS2_BOTTOM) {
          if (dst->sbt_bo) {
-            kk_as_sbt_remove(dev, dst->resource);
-            mtl_release(dst->sbt_bo);
+            drop_sbt = dst->sbt_bo;
             dst->sbt_bo = NULL;
             dst->sbt_cap = 0;
             dst->sbt_count = 0;
@@ -1967,6 +2131,11 @@ kk_CmdBuildAccelerationStructuresKHR(
       } else {
          dst->geom_count = 0;
          dst->sbt_count = plan->as_count;
+      }
+      simple_mtx_unlock(&dst->lock);
+      if (drop_sbt) {
+         kk_as_sbt_remove(dev, dst->resource);
+         mtl_release(drop_sbt);
       }
       kk_as_build_plan_fini(plan);
    }
@@ -2007,18 +2176,43 @@ kk_CmdCopyAccelerationStructureKHR(
       return;
    }
 
+   kk_as_lock_pair(src, dst);
    const uint32_t role =
       src->role != KOSM_AS2_GENERIC ? src->role : dst->role;
-   if (role == KOSM_AS2_TOP) {
-      const uint32_t copy_elems =
-         src->sbt_count ? src->sbt_count : MAX2(src->sbt_cap, 1u);
-      if (!kk_as_ensure_sbt_bo(dev, dst, copy_elems)) {
+   struct kk_as_bo_ref *src_sbt = NULL;
+   struct kk_as_bo_ref *dst_sbt = NULL;
+   uint32_t copy_elems = 0;
+   if (role != KOSM_AS2_BOTTOM && src->sbt_bo) {
+      copy_elems = MAX2(src->sbt_cap, MAX2(src->sbt_count, 1u));
+      if (!kk_as_ensure_sbt_bo_locked(dev, dst, copy_elems)) {
+         kk_as_unlock_pair(src, dst);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
-      if (src->sbt_bo)
-         kosm_cmdbuf_retain(cmd->metal.cmd_buf, src->sbt_bo);
-      kosm_cmdbuf_retain(cmd->metal.cmd_buf, dst->sbt_bo);
+      src_sbt = mtl_retain(src->sbt_bo);
+      dst_sbt = mtl_retain(dst->sbt_bo);
+      kosm_cmdbuf_retain(cmd->metal.cmd_buf, src_sbt);
+      kosm_cmdbuf_retain(cmd->metal.cmd_buf, dst_sbt);
+   }
+   struct kk_as_bo_ref *drop_sbt = NULL;
+   dst->built = src->built;
+   dst->role = role;
+   if (role == KOSM_AS2_BOTTOM && dst->sbt_bo) {
+      drop_sbt = dst->sbt_bo;
+      dst->sbt_bo = NULL;
+      dst->sbt_cap = 0;
+      dst->sbt_count = 0;
+   }
+   dst->build_flags = src->build_flags;
+   dst->update_scratch_bytes = src->update_scratch_bytes;
+   dst->geom_count = src->geom_count;
+   dst->sbt_count = src->sbt_count;
+   kk_as_set_converted_geoms(dst, src->converted_geoms, src->converted_words);
+   kk_as_unlock_pair(src, dst);
+
+   if (drop_sbt) {
+      kk_as_sbt_remove(dev, dst->resource);
+      mtl_release(drop_sbt);
    }
 
    enum mtl_stages enabled_stages = kk_enabled_stages(dev);
@@ -2034,36 +2228,21 @@ kk_CmdCopyAccelerationStructureKHR(
                          KOSM_AS_HEADER_VERSION);
 
    enc = cs_get_compute(cmd);
-   if (role == KOSM_AS2_TOP && src->sbt_bo && dst->sbt_bo) {
-      const uint32_t copy_elems =
-         src->sbt_count ? src->sbt_count : src->sbt_cap;
-      if (copy_elems > 0) {
-         mtl_copy_from_buffer_to_buffer(
-            enc, src->sbt_bo->bo->map, 0, dst->sbt_bo->bo->map, 0,
-            (size_t)copy_elems * sizeof(uint32_t));
-      }
+   if (src_sbt && dst_sbt && copy_elems > 0) {
+      mtl_copy_from_buffer_to_buffer(
+         enc, src_sbt->bo->map, 0, dst_sbt->bo->map, 0,
+         (size_t)copy_elems * sizeof(uint32_t));
    }
+   if (src_sbt)
+      mtl_release(src_sbt);
+   if (dst_sbt)
+      mtl_release(dst_sbt);
 
    const uint32_t copy_mode =
       pInfo->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR
          ? KOSM_AS2_COMPACT
          : KOSM_AS2_CLONE;
    kosm_s_copy_as(enc, copy_mode, src->host, dst->host);
-
-   dst->built = src->built;
-   dst->role = role;
-   if (role == KOSM_AS2_BOTTOM && dst->sbt_bo) {
-      kk_as_sbt_remove(dev, dst->resource);
-      mtl_release(dst->sbt_bo);
-      dst->sbt_bo = NULL;
-      dst->sbt_cap = 0;
-      dst->sbt_count = 0;
-   }
-   dst->build_flags = src->build_flags;
-   dst->update_scratch_bytes = src->update_scratch_bytes;
-   dst->geom_count = src->geom_count;
-   dst->sbt_count = src->sbt_count;
-   kk_as_set_converted_geoms(dst, src->converted_geoms, src->converted_words);
 
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_ACCELERATION_STRUCTURE);
 }

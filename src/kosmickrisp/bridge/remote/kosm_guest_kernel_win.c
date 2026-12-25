@@ -85,6 +85,7 @@ struct kosm_win {
    D3DKMT_HANDLE adapter;
    D3DKMT_HANDLE device;
    LUID luid;
+   bool opened;
 };
 
 static int
@@ -99,12 +100,12 @@ ntstatus_to_errno(NTSTATUS st)
    case 0xC00000C0u: /* STATUS_DEVICE_DOES_NOT_EXIST */
    case 0xC000000Eu: /* STATUS_NO_SUCH_DEVICE */
    case 0xC00002B6u: /* STATUS_DEVICE_REMOVED */
+   case 0xC0000008u: /* STATUS_INVALID_HANDLE */
       return -ENODEV;
    case 0xC0000059u: /* STATUS_REVISION_MISMATCH */
       return -EPROTO;
    case 0xC000000Du: /* STATUS_INVALID_PARAMETER */
    case 0xC0000010u: /* STATUS_INVALID_DEVICE_REQUEST */
-   case 0xC0000008u: /* STATUS_INVALID_HANDLE */
       return -EINVAL;
    case 0xC0000017u: /* STATUS_NO_MEMORY */
    case 0xC000009Au: /* STATUS_INSUFFICIENT_RESOURCES */
@@ -159,36 +160,63 @@ mapping_fits(uint64_t va, uint64_t size)
    return va && va <= UINTPTR_MAX && size && size - 1 <= UINTPTR_MAX - va;
 }
 
+static bool
+layout_span_ok(uint64_t off, uint64_t len, uint64_t total)
+{
+   return off >= sizeof(struct kosm_ctx_header) && (off & 7u) == 0 && len > 0 &&
+          off <= total && len <= total - off;
+}
+
 static int
 take_layout(struct kosm_kernel *k)
 {
-   const struct kosm_ctx_header *h = k->header;
-   if (!h || h->magic != KOSM_MAGIC ||
-       (h->version >> 16) != KOSM_VERSION_MAJOR)
+   if (!k->header)
+      return -EPROTO;
+   const struct kosm_ctx_header h = *k->header;
+   if (h.magic != KOSM_MAGIC ||
+       (h.version >> 16) != KOSM_VERSION_MAJOR)
       return -EPROTO;
    const uint64_t size = k->block_size;
-   if (h->queues == 0 || h->queues > KOSM_MAX_QUEUES ||
-       (h->ring_size & (h->ring_size - 1)) || h->ring_size < 4096 ||
-       !h->compl_count || (h->compl_count & (h->compl_count - 1)) ||
-       (uint64_t)h->ring_offset + h->ring_size > size ||
-       (uint64_t)h->compl_offset + (uint64_t)h->compl_count * 32 > size ||
-       (uint64_t)h->values_offset + (uint64_t)h->values_count * 16 > size ||
-       (uint64_t)h->events_offset + (uint64_t)h->events_count * 8 > size ||
-       (uint64_t)h->regions_offset + (uint64_t)h->regions_count * 32 > size)
+   if (h.queues == 0 || h.queues > KOSM_MAX_QUEUES ||
+       (h.ring_size & (h.ring_size - 1)) || h.ring_size < 4096 ||
+       !h.compl_count || (h.compl_count & (h.compl_count - 1)) ||
+       !h.values_count || !h.events_count || h.regions_count < 2)
       return -EPROTO;
-   k->version = h->version;
-   k->ctx_index = h->ctx_index;
-   k->queues = h->queues;
-   k->ring_size = h->ring_size;
-   k->compl_count = h->compl_count;
-   k->values_count = h->values_count;
-   k->events_count = h->events_count;
-   k->regions_count = h->regions_count;
-   k->ring = k->block + h->ring_offset;
-   k->compl = (struct kosm_completion *)(k->block + h->compl_offset);
-   k->values = (struct kosm_value_slot *)(k->block + h->values_offset);
-   k->events = (uint64_t *)(k->block + h->events_offset);
-   k->regions = (struct kosm_region_slot *)(k->block + h->regions_offset);
+   const uint64_t offs[5] = {
+      h.ring_offset,
+      h.compl_offset,
+      h.values_offset,
+      h.events_offset,
+      h.regions_offset,
+   };
+   const uint64_t lens[5] = {
+      (uint64_t)h.ring_size,
+      (uint64_t)h.compl_count * 32u,
+      (uint64_t)h.values_count * 16u,
+      (uint64_t)h.events_count * 8u,
+      (uint64_t)h.regions_count * 32u,
+   };
+   for (unsigned i = 0; i < 5; i++) {
+      if (!layout_span_ok(offs[i], lens[i], size))
+         return -EPROTO;
+      for (unsigned j = i + 1; j < 5; j++) {
+         if (offs[i] < offs[j] + lens[j] && offs[j] < offs[i] + lens[i])
+            return -EPROTO;
+      }
+   }
+   k->version = h.version;
+   k->ctx_index = h.ctx_index;
+   k->queues = h.queues;
+   k->ring_size = h.ring_size;
+   k->compl_count = h.compl_count;
+   k->values_count = h.values_count;
+   k->events_count = h.events_count;
+   k->regions_count = h.regions_count;
+   k->ring = k->block + h.ring_offset;
+   k->compl = (struct kosm_completion *)(k->block + h.compl_offset);
+   k->values = (struct kosm_value_slot *)(k->block + h.values_offset);
+   k->events = (uint64_t *)(k->block + h.events_offset);
+   k->regions = (struct kosm_region_slot *)(k->block + h.regions_offset);
    return 0;
 }
 
@@ -233,12 +261,29 @@ kosm_kernel_open(struct kosm_kernel *k)
       return -ENODEV;
    }
 
-   KMT_ADAPTERINFO adapters[MOST_ADAPTERS];
    KMT_ENUMADAPTERS2 en = {
-      .NumAdapters = MOST_ADAPTERS,
-      .pAdapters = adapters,
+      .NumAdapters = 0,
+      .pAdapters = NULL,
    };
+   if (enum_fn(&en) < 0 || en.NumAdapters == 0) {
+      FreeLibrary(gdi);
+      return -ENODEV;
+   }
+   KMT_ADAPTERINFO stack_adapters[MOST_ADAPTERS];
+   KMT_ADAPTERINFO *adapters = stack_adapters;
+   if (en.NumAdapters > MOST_ADAPTERS) {
+      if (en.NumAdapters > 256)
+         en.NumAdapters = 256;
+      adapters = calloc(en.NumAdapters, sizeof(*adapters));
+      if (!adapters) {
+         FreeLibrary(gdi);
+         return -ENOMEM;
+      }
+   }
+   en.pAdapters = adapters;
    if (enum_fn(&en) < 0) {
+      if (adapters != stack_adapters)
+         free(adapters);
       FreeLibrary(gdi);
       return -ENODEV;
    }
@@ -256,6 +301,8 @@ kosm_kernel_open(struct kosm_kernel *k)
       KMT_CLOSEADAPTER cl = {.hAdapter = adapters[i].hAdapter};
       close_fn(&cl);
    }
+   if (adapters != stack_adapters)
+      free(adapters);
    if (!chosen) {
       FreeLibrary(gdi);
       return -ENODEV;
@@ -321,6 +368,7 @@ kosm_kernel_open(struct kosm_kernel *k)
    }
    if (ret)
       goto fail;
+   win->opened = true;
 
    if (o.device_size < sizeof(struct kosm_device_page) ||
        o.block_size < sizeof(struct kosm_ctx_header) ||
@@ -346,6 +394,7 @@ kosm_kernel_open(struct kosm_kernel *k)
    ret = take_layout(k);
    if (ret)
       goto fail;
+   win->opened = true;
    return 0;
 
 fail:
@@ -360,11 +409,23 @@ kosm_kernel_close(struct kosm_kernel *k)
    if (!win)
       return;
    k->win = NULL;
+   k->page = NULL;
+   k->block = NULL;
+   k->block_size = 0;
+   k->header = NULL;
+   k->doorbell = NULL;
+   k->ring = NULL;
+   k->compl = NULL;
+   k->values = NULL;
+   k->events = NULL;
+   k->regions = NULL;
 
-   struct ruxnwddm_escape_kosm_close cl;
-   memset(&cl, 0, sizeof(cl));
-   fill_header(&cl.header, RUXNWDDM_ESCAPE_KOSM_CLOSE);
-   send_escape(win->escape, win->adapter, win->device, &cl, sizeof(cl));
+   if (win->opened) {
+      struct ruxnwddm_escape_kosm_close cl;
+      memset(&cl, 0, sizeof(cl));
+      fill_header(&cl.header, RUXNWDDM_ESCAPE_KOSM_CLOSE);
+      send_escape(win->escape, win->adapter, win->device, &cl, sizeof(cl));
+   }
 
    KMT_DESTROYDEVICE dd = {.hDevice = win->device};
    KMT_CLOSEADAPTER cl_ad = {.hAdapter = win->adapter};
@@ -526,6 +587,8 @@ kosm_kernel_query_my_surfaces(struct kosm_kernel *k, void *entries_void,
       return ret;
 
    uint32_t n = q.count < max_entries ? q.count : max_entries;
+   if (n > RUXNWDDM_MY_SURFACES_MOST)
+      n = RUXNWDDM_MY_SURFACES_MOST;
    for (uint32_t i = 0; i < n; i++) {
       entries[i].surface_token = q.entries[i].surface_token;
       entries[i].width = q.entries[i].width;

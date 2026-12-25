@@ -47,6 +47,7 @@ meets their requirements.
 | queries | `VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT` (plus `TASK`/`MESH` pipeline statistics when enabled) checked inside and outside render passes via both copy and host get. |
 | edge-draws | Zero-count direct/indirect/indirect-count, `stride=0` single draws, runtime `count=0`, and padded `stride=64` multi-draw `gl_DrawID` propagation across direct and prepass paths. |
 | link-errors | Negative compile/link error cases (task without mesh, vertex+mesh, missing entrypoint, >16 KiB payload, >32 KiB shared, undeclared fragment clip read) fail cleanly followed by a valid draw. |
+| cts-layouts | `max_vertices=256, max_primitives=256` CTS patterns: dynamic indexing with `perprimitiveEXT` and unused `taskPayloadSharedEXT`, component-wise `gl_Position`, >32 KiB vertex and primitive output spills, and 16-bit vertex/primitive IO. |
 
 The CPU computes the expected colour of all 256 × 256 pixel centres
 from integer geometry coordinates. All four bytes must match. A failure

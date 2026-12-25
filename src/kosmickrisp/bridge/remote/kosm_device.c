@@ -141,6 +141,8 @@ kosm_release_value_id(struct kosm_device *dev, uint32_t id)
 bool
 kosm_device_ok(struct kosm_device *dev)
 {
+   if (LOAD_ACQ(&dev->lost) || !dev->k.header || !dev->k.page)
+      return false;
    bool ok = LOAD_ACQ(&dev->k.header->state) == KOSM_STATE_OK &&
              LOAD_ACQ(&dev->k.page->helper_state) == KOSM_HELPER_READY;
    if (!ok && !__atomic_exchange_n(&dev->lost_said, true, __ATOMIC_RELAXED)) {
@@ -160,6 +162,8 @@ kosm_publish_locked(struct kosm_device *dev)
    if (dev->unpublished == 0)
       return;
    dev->unpublished = 0;
+   if (LOAD_ACQ(&dev->lost) || !dev->k.header || !dev->k.page)
+      return;
    STORE_REL(&dev->k.header->ring_head, dev->head);
    FULL_BARRIER();
    if (LOAD_ACQ(&dev->k.page->helper_sleeping))
@@ -287,7 +291,8 @@ kosm_ring_reserve(struct kosm_device *dev, uint32_t bytes)
 {
    struct kosm_kernel *k = &dev->k;
    const uint32_t size = k->ring_size;
-   if (dev->lost || bytes > sizeof(dev->scratch))
+   if (LOAD_ACQ(&dev->lost) || !k->header || !k->ring ||
+       bytes > sizeof(dev->scratch))
       return dev->scratch;
    for (;;) {
       uint32_t at = (uint32_t)(dev->head & (size - 1));
@@ -1242,7 +1247,10 @@ device_destroy(struct kosm_object *object)
       mtl_release(dev->sparse_heap);
       kosm_publish(dev);
    }
+   pthread_mutex_lock(&dev->ring_lock);
+   STORE_REL(&dev->lost, true);
    kosm_kernel_close(&dev->k);
+   pthread_mutex_unlock(&dev->ring_lock);
    /* The rest is the process's until it ends: a feedback callback that
     * still runs must not find freed memory. */
 }

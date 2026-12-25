@@ -130,4 +130,17 @@ if prog_glslang.found() and _glslang_version.version_compare('>= 14.0')
     )
   endif
   test('air_query_stages', prog_python, args : query_args, suite : ['air'])
+
+  mesh_args = [
+    files('tests/mesh.py'), prog_glslang.full_path(), airc,
+  ]
+  if host_machine.system() == 'darwin'
+    mesh_args += executable(
+      'air_mesh_metal',
+      files('tests/mesh_metal.m'),
+      objc_args : ['-fobjc-arc'],
+      dependencies : dependency('appleframeworks', modules : ['Foundation', 'Metal']),
+    )
+  endif
+  test('air_mesh_stages', prog_python, args : mesh_args, suite : ['air'])
 endif

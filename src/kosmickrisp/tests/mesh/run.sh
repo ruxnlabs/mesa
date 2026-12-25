@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 set -eu
 
-ALL_CASES="direct indirect count count-skip task compute-barrier task-side-effects payload16k shared32k large-grid spill-mixed clip-cull multiview conditional resubmit pipeline-switch queries edge-draws link-errors"
+ALL_CASES="direct indirect count count-skip task compute-barrier task-side-effects payload16k shared32k large-grid spill-mixed clip-cull multiview conditional resubmit pipeline-switch queries edge-draws link-errors cts-layouts"
 
 if [ "$#" -eq 0 ]; then
     # shellcheck disable=SC2086
@@ -40,6 +40,8 @@ shaders_for_case() {
             echo "draw_id_direct.mesh draw_id.task draw_id.mesh triangle.frag" ;;
         link-errors)
             echo "emit.task quad.vert triangle.mesh triangle.frag payload.mesh neg_payload20k.task neg_payload20k.mesh neg_shared40k.task neg_clip_read.frag" ;;
+        cts-layouts)
+            echo "cts_perprim256.mesh cts_perprim256.frag cts_pos_comp.mesh triangle.frag cts_over32kb_vert.mesh cts_over32kb_vert.frag cts_over32kb_prim.mesh cts_over32kb_prim.frag cts_io16.mesh cts_io16.frag" ;;
         *)
             echo "unknown case: $1" >&2
             exit 2 ;;

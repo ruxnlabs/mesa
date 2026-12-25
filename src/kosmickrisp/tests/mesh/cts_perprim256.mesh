@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 3) in;
+layout(triangles, max_vertices = 256, max_primitives = 256) out;
+struct UnusedPayload { uint data[4]; };
+taskPayloadSharedEXT UnusedPayload unused_p;
+layout(location = 0) out vec4 v_col[];
+layout(location = 1) perprimitiveEXT out uvec4 p_tag[];
+void main() {
+   SetMeshOutputsEXT(3, 1);
+   const vec2 pos[3] = vec2[3](
+      vec2(-0.75, -0.75),
+      vec2( 0.75, -0.75),
+      vec2( 0.00,  0.75)
+   );
+   uint i = gl_LocalInvocationIndex;
+   gl_MeshVerticesEXT[i].gl_Position = vec4(pos[i], 0.0, 1.0);
+   v_col[i] = vec4(0.0, 1.0, 0.0, 1.0);
+   if (i == 0u) {
+      p_tag[i] = uvec4(gl_WorkGroupID.x + 17u, 29u, 43u, 59u);
+      gl_PrimitiveTriangleIndicesEXT[i] = uvec3(0, 1, 2);
+   }
+}

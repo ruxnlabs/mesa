@@ -1914,6 +1914,7 @@ create_render_pipeline(struct kh_ctx *c,
     * against the pass's at its first draw) */
    o->samples = p->raster_samples ? p->raster_samples : 1;
    memcpy(o->color_format, p->color_format, sizeof(o->color_format));
+   o->bare = zero(p->color_format, sizeof(p->color_format)) && !p->depth_format && !p->stencil_format;
    if (arg & KOSM_PL_LOGIC_ENABLE) {
       /* built with a classic descriptor (logic_formats) */
       const bool packed = p->depth_format == MTL_PIXEL_FORMAT_Z32_FLOAT &&
@@ -1956,7 +1957,8 @@ create_mesh_pipeline(struct kh_ctx *c,
                      const struct kosm_create_mesh_pipeline *p,
                      uint32_t arg, uint64_t pos)
 {
-   if (p->pad || (arg & ~(0xfu | KOSM_PL_LOGIC_ENABLE | KOSM_PL_LOGIC_MASK)))
+   if (!(c->host->dp->caps.features & KOSM_FEATURE_MESH) || p->pad ||
+       (arg & ~(0xfu | KOSM_PL_LOGIC_ENABLE | KOSM_PL_LOGIC_MASK)))
       return KOSM_ERR_OP;
    if (arg & KOSM_PL_LOGIC_ENABLE) {
       if (!(c->host->dp->caps.features & KOSM_FEATURE_LOGIC_OP))
@@ -2000,6 +2002,7 @@ create_mesh_pipeline(struct kh_ctx *c,
    o->samples = p->raster_samples ? p->raster_samples : 1;
    o->mesh = true;
    memcpy(o->color_format, p->color_format, sizeof(o->color_format));
+   o->bare = zero(p->color_format, sizeof(p->color_format)) && !p->logic_depth && !p->logic_stencil;
    if (pending && c->host->pipe_async) {
       struct kh_pipe_job *j = calloc(1, sizeof(*j));
       if (!j) {
@@ -4443,7 +4446,8 @@ skip_dispatch(struct kh_stream *s, uint64_t local)
  * Metal 4's own pipelines know nothing of depth and stencil, and a pass may
  * have either beside them; the classic ones want them alike too, but for the
  * mesh ones. Its validation layer ends the process on a mismatch. A Vulkan
- * guest cannot mean one: dynamicRenderingUnusedAttachments is not offered. */
+ * guest cannot mean one (dynamicRenderingUnusedAttachments is not offered) but
+ * for draws_nothing(). */
 static uint32_t
 pass_fits(struct kh_stream *s, const struct kh_obj *p)
 {
@@ -4468,6 +4472,17 @@ pass_fits(struct kh_stream *s, const struct kh_obj *p)
    return KOSM_ERR_NONE;
 }
 
+/* A pipeline that names no attachment at all in a pass that has colours: what a
+ * Vulkan driver is left with when rasterizerDiscardEnable is static, whose
+ * formats and samples Vulkan says to ignore, and valid there. It was asked to
+ * rasterize and its vertex function returns a position, so Metal does not
+ * build it without; Metal's validation layer refuses it in the pass. */
+static bool
+draws_nothing(const struct kh_stream *s, const struct kh_obj *p)
+{
+   return p->bare && s->rp_sig.color_mask;
+}
+
 #define DRAW_STAGES      ((uint32_t)(MTL_RENDER_STAGE_VERTEX | MTL_RENDER_STAGE_FRAGMENT))
 #define DRAW_MESH_STAGES \
    ((uint32_t)(MTL_RENDER_STAGE_OBJECT | MTL_RENDER_STAGE_MESH | MTL_RENDER_STAGE_FRAGMENT))
@@ -4481,8 +4496,11 @@ draw_ready(struct kh_stream *s, uint32_t *err)
       return false;
    if (!s->render_pipeline_set) {
       void *p = stream_pipeline_get(s, s->render_pipeline);
-      /* one that does not rasterize (discard) goes with any attachments */
-      if (p && kosm_host_pipeline_rasterizes(s->render_pipeline->pl)) {
+      /* one that does not rasterize (discard) goes with any attachments, and
+       * any samples */
+      const bool rasterizes = p && kosm_host_pipeline_rasterizes(s->render_pipeline->pl);
+      const bool nothing = rasterizes && draws_nothing(s, s->render_pipeline);
+      if (rasterizes && !nothing) {
          *err = pass_fits(s, s->render_pipeline);
          if (*err)
             return false;
@@ -4490,7 +4508,7 @@ draw_ready(struct kh_stream *s, uint32_t *err)
       /* a pipeline of another raster sample count than the pass's
        * never reaches the GPU (Metal's validation layer refuses it; the GPU
        * without it may fault) */
-      if (!p || s->render_pipeline->samples != s->rt_samples) {
+      if (!p || nothing || (rasterizes && s->render_pipeline->samples != s->rt_samples)) {
          s->skip_draws = true;
       } else {
          const struct kh_render_enc_imps *ri = s->render_imps;
@@ -4531,6 +4549,17 @@ mesh_ready(struct kh_stream *s, uint64_t object_threads, uint64_t mesh_threads, 
    atomic_fetch_add(&s->c->host->st.refusals, 1);
    s->c->hdr->refusals++;
    return false;
+}
+
+/* The threads of an object or mesh group, more than GROUP_MOST where a side
+ * alone is: the product of three words may wrap round to a small one. */
+#define GROUP_MOST 1024u
+static uint64_t
+group_threads(const uint32_t side[3])
+{
+   if (side[0] > GROUP_MOST || side[1] > GROUP_MOST || side[2] > GROUP_MOST)
+      return UINT64_MAX;
+   return (uint64_t)side[0] * side[1] * side[2];
 }
 
 /* A thread's position has 32 bits a dimension, in whole groups. */
@@ -4647,8 +4676,9 @@ stream_record(struct kh_stream *s, bool *end)
       return KOSM_ERR_NONE;
    case KOSM_OP_S_MESH_RANGE: {
       WANT(KOSM_WORDS(struct kosm_s_mesh_range));
-      if (arg || s->enc || s->mesh_left || !s->batch ||
-          !(c->host->dp->caps.features & KOSM_FEATURE_MESH_RANGE))
+      if (!(c->host->dp->caps.features & KOSM_FEATURE_MESH_RANGE))
+         return KOSM_ERR_OP;
+      if (arg || s->enc || s->mesh_left || !s->batch)
          return KOSM_ERR_STREAM;
       const struct kosm_s_mesh_range *m = (const void *)rec;
       uint64_t addr = kosm_u64_get(m->count);
@@ -4678,6 +4708,8 @@ stream_record(struct kh_stream *s, bool *end)
    }
    case KOSM_OP_S_MESH_NEXT:
       WANT(1);
+      if (!(c->host->dp->caps.features & KOSM_FEATURE_MESH_RANGE))
+         return KOSM_ERR_OP;
       if (arg || s->enc || !s->mesh_left)
          return KOSM_ERR_STREAM;
       if (--s->mesh_left) {
@@ -5737,27 +5769,28 @@ stream_record(struct kh_stream *s, bool *end)
    }
    case KOSM_OP_S_DRAW_MESH: { /* 1.10 */
       WANT(KOSM_WORDS(struct kosm_s_draw_mesh));
-      RENDER();
-      if (arg)
+      if (arg || !(c->host->dp->caps.features & KOSM_FEATURE_MESH))
          return KOSM_ERR_OP;
+      RENDER();
       const struct kosm_s_draw_mesh *d = (const void *)rec;
-      uint64_t otg = (uint64_t)d->object_tg[0] * d->object_tg[1] * d->object_tg[2];
-      uint64_t mtg = (uint64_t)d->mesh_tg[0] * d->mesh_tg[1] * d->mesh_tg[2];
-      if (otg > 1024 || !mtg || mtg > 1024)
+      uint64_t otg = group_threads(d->object_tg);
+      uint64_t mtg = group_threads(d->mesh_tg);
+      if (otg > GROUP_MOST || !mtg || mtg > GROUP_MOST)
          return KOSM_ERR_RANGE;
-      if (mesh_ready(s, otg, mtg, &draw_err))
+      if (mesh_ready(s, otg, mtg, &draw_err) &&
+          d->grid[0] && d->grid[1] && d->grid[2])
          kh_x_draw_mesh(s->enc, d->grid, d->object_tg, d->mesh_tg);
       return draw_err;
    }
    case KOSM_OP_S_DRAW_MESH_INDIRECT: { /* 1.10 */
       WANT(KOSM_WORDS(struct kosm_s_draw_mesh_indirect));
-      RENDER();
-      if (arg)
+      if (arg || !(c->host->dp->caps.features & KOSM_FEATURE_MESH))
          return KOSM_ERR_OP;
+      RENDER();
       const struct kosm_s_draw_mesh_indirect *d = (const void *)rec;
-      uint64_t otg = (uint64_t)d->object_tg[0] * d->object_tg[1] * d->object_tg[2];
-      uint64_t mtg = (uint64_t)d->mesh_tg[0] * d->mesh_tg[1] * d->mesh_tg[2];
-      if (otg > 1024 || !mtg || mtg > 1024)
+      uint64_t otg = group_threads(d->object_tg);
+      uint64_t mtg = group_threads(d->mesh_tg);
+      if (otg > GROUP_MOST || !mtg || mtg > GROUP_MOST)
          return KOSM_ERR_RANGE;
       uint64_t ind = kosm_u64_get(d->indirect);
       uint32_t err = addr_check(s, ind, 12);

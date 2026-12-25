@@ -12,7 +12,7 @@
  *            when, with clones and compactions made before the build ran
  *   queues   KOSM_COMMIT_AS encoded in ring order over three queues, and
  *            refusals and closes while commits wait for their turn
- *   off      without KK_KOSM_RAY_QUERY there is none of it
+ *   off      with KK_KOSM_RAY_QUERY=0 there is none of it, nor of version 1
  *   first, corrupt, storm, chaos   kosm_host_rt_hostile_tests.h
  *   churn    [SEED [SECONDS]] builds, updates, copies and destroys at random
  *            on two queues, ordered by an event, under a budget that runs
@@ -2084,9 +2084,12 @@ rt_v2_churn(uint64_t seed, double seconds)
           (unsigned long long)counted);
 }
 
+/* Nothing of either version is offered, and every record of both refused. */
 static void
 rt_v2_off(void)
 {
+   if (H->dp->caps.features & KOSM_FEATURE_RAY_QUERY)
+      fail("rt-v2 off: version 1 is offered");
    const uint8_t *line = (const uint8_t *)H->dp + KOSM_RT_CAPS_OFFSET;
    for (uint32_t i = 0; i < sizeof(struct kosm_rt_caps); i++)
       if (line[i] || H->dp->caps.features2)
@@ -2095,22 +2098,37 @@ rt_v2_off(void)
                                {KOSM_OP_CREATE_AS2, KOSM_WORDS(struct kosm_create_as2)},
                                {KOSM_OP_S_BUILD_AS2, KOSM_WORDS(struct kosm_s_build_as2)},
                                {KOSM_OP_S_COPY_AS, KOSM_WORDS(struct kosm_s_copy_as)},
-                               {KOSM_OP_S_WRITE_AS_SIZE, KOSM_WORDS(struct kosm_s_write_as_size)}};
-   for (uint32_t i = 0; i < 6; i++) {
+                               {KOSM_OP_S_WRITE_AS_SIZE, KOSM_WORDS(struct kosm_s_write_as_size)},
+                               {KOSM_OP_QUERY_AS_SIZES, KOSM_WORDS(struct kosm_query_geometry_sizes)},
+                               {KOSM_OP_CREATE_AS, KOSM_WORDS(struct kosm_create_as_storage)},
+                               {KOSM_OP_S_BIND_AS, KOSM_WORDS(struct kosm_s_bind_as)},
+                               {KOSM_OP_S_BUILD_AS, KOSM_WORDS(struct kosm_s_build_geometry)}};
+   enum { WORDS = sizeof(words) / sizeof(words[0]) };
+   for (uint32_t i = 0; i <= WORDS; i++) {
       rt_open(i + 1);
-      uint32_t rec[16] = {i < 5 ? KOSM_HDR(words[i][0], words[i][1], 0) : 0};
-      if (i < 2) {
-         rput(RT_CTX, rec, words[i][1] * 4u);
+      const uint8_t op = i < WORDS ? words[i][0] : KOSM_OP_COMMIT;
+      const uint32_t bytes = i < WORDS ? words[i][1] * 4u : 0;
+      const uint32_t rec[16] = {KOSM_HDR(op, bytes / 4, 0)};
+      if (op == KOSM_OP_QUERY_AS_SIZES2 || op == KOSM_OP_CREATE_AS2 || op == KOSM_OP_QUERY_AS_SIZES ||
+          op == KOSM_OP_CREATE_AS) {
+         rput(RT_CTX, rec, bytes);
       } else {
          rt_begin();
+         if (op == KOSM_OP_S_BUILD_AS) /* between encoders */
+            rt_put(rec, bytes);
          rt_word(KOSM_OP_S_COMPUTE_BEGIN, 0);
-         if (i < 5)
-            rt_put(rec, words[i][1] * 4u);
+         if (op != KOSM_OP_S_BUILD_AS)
+            rt_put(rec, bytes);
          rt_word(KOSM_OP_S_END_ENCODER, 0);
-         rt_commit_as(0, i < 5 ? 0 : KOSM_COMMIT_AS);
+         rt_commit_as(0, i < WORDS ? 0 : KOSM_COMMIT_AS);
       }
-      if (rt_error_wait() != KOSM_ERR_OP)
+      if (rt_error_wait() != KOSM_ERR_OP || rt_ctx->hdr->error_op != op) {
+         fprintf(stderr, "rt-v2 off: op 0x%x: error %u of op 0x%x\n", op, rt_ctx->hdr->error,
+                 rt_ctx->hdr->error_op);
          fail("rt-v2 off: a record was taken");
+      }
+      if (atomic_load(&rt_ctx->as2) || rt_ctx->as_bytes)
+         fail("rt-v2 off: the context has a part of it");
       ctx_close_at(RT_CTX, i + 1);
    }
    if (!sentinel_ok())
@@ -2120,31 +2138,40 @@ rt_v2_off(void)
 
 #include "kosm_host_rt_hostile_tests.h"
 
+/* Each test in a process of its own, all at once: test NAME for each name. */
+static void
+children_run(const char *test, const char *const *names, uint32_t count)
+{
+   pid_t pid[16];
+   const char *bad = NULL;
+   if (count > sizeof(pid) / sizeof(pid[0]))
+      fail("too many children");
+   fflush(stdout);
+   for (uint32_t i = 0; i < count; i++)
+      if (!(pid[i] = fork())) {
+         execl(self, self, test, names[i], (char *)NULL);
+         _exit(127);
+      }
+   for (uint32_t i = 0; i < count; i++) {
+      int st = 0;
+      if (pid[i] < 0 || waitpid(pid[i], &st, 0) != pid[i] || !WIFEXITED(st) || WEXITSTATUS(st)) {
+         fprintf(stderr, "%s %s failed\n", test, names[i]);
+         bad = names[i];
+      }
+   }
+   if (bad)
+      fail(bad);
+}
+
 static int
 test_rt_v2(int argc, char **argv)
 {
    static const char *const names[] = {"gpu", "barrier", "refused", "budget", "off", "churn", "children", "queues",
                                        "first", "corrupt", "storm", "chaos"};
    enum { N = sizeof(names) / sizeof(names[0]) };
-   setenv("KK_KOSM_RAY_QUERY", "1", 1);
+   rt_environment(true);
    if (!argc) {
-      pid_t pid[N];
-      const char *bad = NULL;
-      fflush(stdout);
-      for (unsigned i = 0; i < N; i++)
-         if (!(pid[i] = fork())) {
-            execl(self, self, "rt-v2", names[i], (char *)NULL);
-            _exit(127);
-         }
-      for (unsigned i = 0; i < N; i++) {
-         int st = 0;
-         if (pid[i] < 0 || waitpid(pid[i], &st, 0) != pid[i] || !WIFEXITED(st) || WEXITSTATUS(st)) {
-            fprintf(stderr, "rt-v2 %s failed\n", names[i]);
-            bad = names[i];
-         }
-      }
-      if (bad)
-         fail(bad);
+      children_run("rt-v2", names, N);
       puts("PASS rt-v2");
       return 0;
    }
@@ -2157,7 +2184,7 @@ test_rt_v2(int argc, char **argv)
    if (!strcmp(argv[0], "children")) /* it holds more than one commit on the GPU */
       setenv("GUESTHOUSE_KOSM_AHEAD", "128", 1);
    if (!strcmp(argv[0], "off"))
-      unsetenv("KK_KOSM_RAY_QUERY");
+      setenv("KK_KOSM_RAY_QUERY", "0", 1);
    start_helper(strcmp(argv[0], "refused") && strcmp(argv[0], "budget") && strcmp(argv[0], "off") &&
                 strcmp(argv[0], "chaos"));
    if (!strcmp(argv[0], "gpu"))

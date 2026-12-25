@@ -3045,8 +3045,10 @@ emit_mesh_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    unsigned mask = nir_intrinsic_write_mask(intr);
    unsigned component = nir_intrinsic_component(intr);
    struct air_value *value = get_src(ctx, intr->src[0]);
+   unsigned bits = intr->src[0].ssa->bit_size;
    if (!nir_src_is_const(intr->src[2]) || nir_src_as_uint(intr->src[2]) ||
-       intr->src[0].ssa->bit_size != 32) {
+       (bits != 32 &&
+        !(bits == 16 && loc >= VARYING_SLOT_VAR0 && loc <= VARYING_SLOT_VAR31))) {
       fail(ctx, "unsupported mesh output offset or width");
       return;
    }
@@ -3098,7 +3100,8 @@ emit_mesh_output(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       const struct air_io_slot *slot = &ctx->outputs[loc];
       assert(slot->used);
       bool primitive = intr->intrinsic == nir_intrinsic_store_per_primitive_output;
-      struct air_type *type = type_for(ctx, slot->base_type, 32, slot->components);
+      struct air_type *type =
+         type_for(ctx, slot->base_type, slot->bit_size, slot->components);
       char suffix[16], name[64];
       type_suffix(suffix, sizeof(suffix), type);
       snprintf(name, sizeof(name), "air.set_%s_data_mesh.%s",
@@ -4387,14 +4390,23 @@ user_name(char *out, size_t size, unsigned location)
    return true;
 }
 
+static unsigned
+mesh_field_align(unsigned bit_size, unsigned components)
+{
+   unsigned elem = bit_size / 8;
+   return components >= 3 ? 4 * elem : components * elem;
+}
+
 /* Mesh outputs have already been lowered to indexed stores. AIR numbers
  * vertex and primitive fields independently, starting at zero in each
- * record. Only the user name carries the Vulkan location. */
+ * record. Only the user name carries the Vulkan location. Emit fields in
+ * descending alignment order to avoid internal struct padding and make
+ * mesh record size deterministic. */
 static void
 add_mesh_fields(struct air_ctx *ctx, struct md_list *vertices,
                 struct md_list *primitives)
 {
-   bool per_primitive[MAX_VARYING] = {false};
+   bool per_primitive[32] = {false};
    unsigned builtins = vertices->count;
    nir_foreach_block(block, nir_shader_get_entrypoint(ctx->nir)) {
       nir_foreach_instr(instr, block) {
@@ -4413,7 +4425,8 @@ add_mesh_fields(struct air_ctx *ctx, struct md_list *vertices,
          nir_alu_type base =
             nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
          unsigned n = intr->num_components;
-         if (!n || n > 4 || intr->src[0].ssa->bit_size != 32 ||
+         unsigned bits = intr->src[0].ssa->bit_size;
+         if (!n || n > 4 || (bits != 32 && bits != 16) ||
              nir_intrinsic_component(intr) ||
              nir_intrinsic_write_mask(intr) != BITFIELD_MASK(n) ||
              (base != nir_type_float && base != nir_type_int && base != nir_type_uint)) {
@@ -4423,17 +4436,28 @@ add_mesh_fields(struct air_ctx *ctx, struct md_list *vertices,
          struct air_io_slot *slot = &ctx->outputs[loc];
          if (slot->used) {
             if (slot->components != n || slot->base_type != base ||
-                per_primitive[varying] != primitive) {
+                slot->bit_size != bits || per_primitive[varying] != primitive) {
                fail(ctx, "inconsistent mesh field at location %u", varying);
                return;
             }
             continue;
          }
          *slot = (struct air_io_slot){
-            .used = true, .base_type = base, .components = n, .bit_size = 32
+            .used = true, .base_type = base, .components = n, .bit_size = bits
          };
          per_primitive[varying] = primitive;
+      }
+   }
 
+   for (unsigned align = 16; align >= 2; align >>= 1) {
+      for (unsigned varying = 0; varying < 32; ++varying) {
+         unsigned loc = VARYING_SLOT_VAR0 + varying;
+         const struct air_io_slot *slot = &ctx->outputs[loc];
+         if (!slot->used ||
+             mesh_field_align(slot->bit_size, slot->components) != align)
+            continue;
+
+         bool primitive = per_primitive[varying];
          struct md_list *fields = primitive ? primitives : vertices;
          /* Built-ins have their own setters and consume no user indices. */
          unsigned index = primitive ? primitives->count : vertices->count - builtins;
@@ -4441,7 +4465,8 @@ add_mesh_fields(struct air_ctx *ctx, struct md_list *vertices,
          struct md_list field = {0};
          char user[32], type[16], name[16];
          user_name(user, sizeof(user), loc);
-         air_type_name(type, sizeof(type), base, 32, n);
+         air_type_name(type, sizeof(type), slot->base_type, slot->bit_size,
+                       slot->components);
          snprintf(name, sizeof(name), "field%u", index);
          md_add_string(ctx, &field, primitive ? "air.mesh_primitive_data"
                                               : "air.mesh_vertex_data");

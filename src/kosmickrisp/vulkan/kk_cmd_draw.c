@@ -693,9 +693,14 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          .baseArrayLayer = 0,
          .layerCount = render->view_mask ? 1 : render->layer_count,
       };
-
+      /* Render-pass LOAD_OP_CLEAR is unconditional even inside
+       * VK_EXT_conditional_rendering, whereas explicit vkCmdClearAttachments
+       * is predicated. */
+      struct kk_conditional_rendering_state saved_cond = cmd->state.cond_render;
+      cmd->state.cond_render.enabled = false;
       kk_CmdClearAttachments(kk_cmd_buffer_to_handle(cmd), clear_count,
                              clear_att, 1, &clear_rect);
+      cmd->state.cond_render = saved_cond;
    }
 }
 

@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 3) in;
+layout(triangles, max_vertices = 256, max_primitives = 256) out;
+layout(location = 0) perprimitiveEXT out vec4 p0[];
+layout(location = 1) perprimitiveEXT out vec4 p1[];
+layout(location = 2) perprimitiveEXT out vec4 p2[];
+layout(location = 3) perprimitiveEXT out vec4 p3[];
+layout(location = 4) perprimitiveEXT out vec4 p4[];
+layout(location = 5) perprimitiveEXT out vec4 p5[];
+layout(location = 6) perprimitiveEXT out vec4 p6[];
+layout(location = 7) perprimitiveEXT out vec4 p7[];
+void main() {
+   SetMeshOutputsEXT(3, 1);
+   const vec2 pos[3] = vec2[3](
+      vec2(-0.75, -0.75),
+      vec2( 0.75, -0.75),
+      vec2( 0.00,  0.75)
+   );
+   uint i = gl_LocalInvocationIndex;
+   gl_MeshVerticesEXT[i].gl_Position = vec4(pos[i], 0.0, 1.0);
+   if (i == 0u) {
+      p0[0] = vec4(2.0, 3.0, 5.0, 7.0);
+      p1[0] = vec4(11.0, 13.0, 17.0, 19.0);
+      p2[0] = vec4(23.0, 29.0, 31.0, 37.0);
+      p3[0] = vec4(41.0, 43.0, 47.0, 53.0);
+      p4[0] = vec4(59.0, 61.0, 67.0, 71.0);
+      p5[0] = vec4(73.0, 79.0, 83.0, 89.0);
+      p6[0] = vec4(97.0, 101.0, 103.0, 107.0);
+      p7[0] = vec4(109.0, 113.0, 127.0, 131.0);
+      gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+   }
+}

@@ -13,6 +13,10 @@
  *                                                     what a scene keeps, several queues, instances
  *                                                     of nonsense, contexts ended in the middle of it
  *                                                     (all without an argument)
+ *        kosm_host_fuzz policy [rules|default|opt-in|no-rt|no-mesh|old-rt|old|old-off]
+ *                                                     what is offered unasked, KK_KOSM_RAY_QUERY=0
+ *                                                     and KK_KOSM_MESH=0, and older guests
+ *                                                     (all without an argument)
  *        kosm_host_fuzz coalesce                      multi-commit coalescing and flush boundaries
  *        kosm_host_fuzz multi [look|refuse|cost [MAX] [LIVE] [PASSES]]
  *                                                     multi draws against single ones, refusals
@@ -327,6 +331,22 @@ kput_raw(const void *rec, uint32_t len)
                          memory_order_release);
    kosm_host_kick(H);
    WAIT("kernel ring drained", ld(&kb->kring_tail) == khead);
+}
+
+/* Ray tracing as a helper has it without a word: from Apple10 on. An older GPU
+ * is asked for it, that its tests run there too. always: whatever the
+ * environment says. */
+static void
+rt_environment(bool always)
+{
+   if (always)
+      unsetenv("KK_KOSM_RAY_QUERY");
+   id dev = (id)mtl_device_create();
+   if (!dev)
+      fail("no Metal device");
+   if (!((BOOL (*)(id, SEL, long))objc_msgSend)(dev, sel_registerName("supportsFamily:"), 1010))
+      setenv("KK_KOSM_RAY_QUERY", "1", 0);
+   mtl_release(dev);
 }
 
 static struct kh_ctx *
@@ -1041,7 +1061,7 @@ cmd_run(int argc, char **argv)
       gpu = true;
       i++;
    }
-   setenv("KK_KOSM_RAY_QUERY", "1", 0);
+   rt_environment(false);
    start_helper(gpu);
    int bad = 0;
    for (; i < argc; i++) {
@@ -1226,7 +1246,7 @@ cmd_child(int argc, char **argv)
    uint32_t nseeds;
    load_seeds(argc - 3, argv + 3, &seeds, &nseeds);
    progress_fd = 3;
-   setenv("KK_KOSM_RAY_QUERY", "1", 0);
+   rt_environment(false);
    start_helper(false);
    for (uint64_t i = from; i < from + count; i++) {
       struct input in;
@@ -1624,7 +1644,7 @@ test_rt_caps(void)
 static int
 test_ray_query(void)
 {
-   setenv("KK_KOSM_RAY_QUERY", "1", 1);
+   rt_environment(true);
    start_helper(true);
    struct kh_ctx *c = H->ctx[SENT];
    if (!(H->dp->caps.features & KOSM_FEATURE_RAY_QUERY))
@@ -2710,6 +2730,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 #include "kosm_host_parts_tests.h"
 #include "kosm_host_alloc_tests.h"
 #include "kosm_host_rt_tests.h"
+#include "kosm_host_policy_tests.h"
 
 /* How many commits go in one submit follows the commits in flight
  * (kh_adaptive_coalesce_target): on an idle queue the first goes alone, and
@@ -3706,6 +3727,8 @@ main(int argc, char **argv)
       return test_ray_query();
    if (!strcmp(argv[1], "rt-v2"))
       return test_rt_v2(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "policy"))
+      return test_policy(argc - 2, argv + 2);
    if (!strcmp(argv[1], "coalesce"))
       return test_coalesce();
    if (!strcmp(argv[1], "multi"))

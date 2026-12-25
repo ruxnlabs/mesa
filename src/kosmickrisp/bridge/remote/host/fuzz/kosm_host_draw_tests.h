@@ -56,12 +56,28 @@ static const struct dr_case dr_cases[] = {
    {"logic mesh, the same", DR_TAKEN, DR_LOGIC_MESH, {BG}, Z32, 0, {BG}, Z32},
    {"logic mesh, depth beside", DR_TAKEN, DR_LOGIC_MESH, {BG}, 0, 0, {BG}, Z32},
    {"logic mesh, a multiple of the width", DR_TAKEN, DR_LOGIC_MESH, {BG}, 0, 0, {BG}, .width_bits = 4, .group = 32},
-   {"mesh, no multiple of the width", DR_TAKEN, DR_MESH, {BG}, 0, 0, {BG}, .width_bits = 4},
+   {"mesh, a multiple of the width", DR_TAKEN, DR_MESH, {BG}, 0, 0, {BG}, .width_bits = 4, .group = 32},
    /* rasterizer discard: Metal asks for nothing, nor does Vulkan */
    {"discard, another colour", DR_TAKEN, DR_VOID, {SR}, 0, 0, {BG}},
    {"discard, a colour not there", DR_TAKEN, DR_VOID, {BG, BG}, 0, 0, {BG}},
    {"discard, a colour not named", DR_TAKEN, DR_VOID, {0}, 0, 0, {BG}},
    {"mesh discard, another colour", DR_TAKEN, DR_MESH_DARK, {SR}, 0, 0, {BG}},
+   {"discard, one sample in a pass of four", DR_TAKEN, DR_VOID, {0}, 0, 0, {BG}, 0, 0, 1, 4},
+   {"discard, four samples in a pass of one", DR_TAKEN, DR_VOID, {BG}, 0, 0, {BG}, 0, 0, 4, 1},
+   {"mesh discard, one sample in a pass of four", DR_TAKEN, DR_MESH_DARK, {0}, 0, 0, {BG}, 0, 0, 1, 4},
+   {"depth alone", DR_TAKEN, DR_VERTEX, {0}, Z32, 0, {0}, Z32},
+   {"stencil alone", DR_TAKEN, DR_VERTEX, {0}, 0, S8, {0}, 0, S8},
+   {"nothing named, only depth there", DR_TAKEN, DR_VERTEX, {0}, 0, 0, {0}, ZS, ZS},
+
+   /* a static rasterizerDiscardEnable with a position: a Vulkan driver has no
+    * formats and no samples for it, and the draw is valid */
+   {"nothing named", DR_SKIPPED, DR_VERTEX, {0}, 0, 0, {BG}, .file = "35-draw-nothing-named"},
+   {"nothing named, depth there too", DR_SKIPPED, DR_VERTEX, {0}, 0, 0, {BG}, ZS, ZS},
+   {"nothing named, four samples there", DR_SKIPPED, DR_VERTEX, {0}, 0, 0, {BG}, 0, 0, 1, 4},
+   {"nothing named, colour 6 there", DR_SKIPPED, DR_VERTEX, {0}, 0, 0, {0, 0, 0, 0, 0, 0, HF}},
+   {"mesh, nothing named", DR_SKIPPED, DR_MESH, {0}, 0, 0, {BG}},
+   {"logic mesh, nothing named", DR_SKIPPED, DR_LOGIC_MESH, {0}, 0, 0, {BG}},
+   {"nothing named, after one that fits", DR_SKIPPED, DR_VERTEX, {0}, 0, 0, {BG}, 0, 0, 0, 0, 0, DR_SWITCH},
 
    /* as ever: left out, and the context goes on */
    {"four samples in a pass of one", DR_SKIPPED, DR_VERTEX, {BG}, 0, 0, {BG}, 0, 0, 4, 1},
@@ -69,11 +85,14 @@ static const struct dr_case dr_cases[] = {
    {"logic mesh, no multiple of the width", DR_SKIPPED, DR_LOGIC_MESH, {BG}, 0, 0, {BG}, .width_bits = 4,
     .file = "28-logic-mesh-group-left-out"},
    {"logic mesh, more threads than it takes", DR_SKIPPED, DR_LOGIC_MESH, {BG}, 0, 0, {BG}, .group = 128},
+   {"mesh, no multiple of the width", DR_SKIPPED, DR_MESH, {BG}, 0, 0, {BG}, .width_bits = 4},
+   {"mesh, more threads than it takes", DR_SKIPPED, DR_MESH, {BG}, 0, 0, {BG}, .group = 128},
    {"mesh, four samples in a pass of one", DR_SKIPPED, DR_MESH, {BG}, 0, 0, {BG}, 0, 0, 4, 1},
 
    {"sRGB for linear", DR_REFUSED, DR_VERTEX, {SR}, 0, 0, {BG}},
    {"linear for sRGB", DR_REFUSED, DR_VERTEX, {BG}, 0, 0, {SR}},
    {"samples and format", DR_REFUSED, DR_VERTEX, {SR}, 0, 0, {BG}, 0, 0, 4, 1},
+   {"only depth named, a colour there", DR_REFUSED, DR_VERTEX, {0}, Z32, 0, {BG}, Z32},
    {"a colour, and only depth there", DR_REFUSED, DR_VERTEX, {BG}, 0, 0, {0}, Z32},
    {"two colours the wrong way round", DR_REFUSED, DR_VERTEX, {BG, SR}, 0, 0, {SR, BG}},
    {"another after one that fits", DR_REFUSED, DR_VERTEX, {SR}, 0, 0, {BG}, 0, 0, 0, 0, 0, DR_SWITCH},
@@ -81,6 +100,10 @@ static const struct dr_case dr_cases[] = {
    {"mesh, sRGB for linear", DR_REFUSED, DR_MESH, {SR}, 0, 0, {BG}},
    {"mesh, a colour not there", DR_REFUSED, DR_MESH, {BG, BG}, 0, 0, {BG}},
    {"mesh, a colour not named", DR_REFUSED, DR_MESH, {0, BG}, 0, 0, {BG, BG}},
+   {"mesh, a group wrapped round to one thread", DR_REFUSED, DR_MESH, {BG}, 0, 0, {BG}, .group = UINT32_MAX,
+    .file = "36-mesh-group-wrapped-refused"},
+   {"mesh, an object group wrapped round", DR_REFUSED, DR_MESH, {BG}, 0, 0, {BG}, .group = UINT32_MAX,
+    .op = KOSM_OP_S_DRAW_MESH_INDIRECT},
    {"logic, sRGB for linear", DR_REFUSED, DR_LOGIC, {SR}, 0, 0, {BG}},
    {"logic, depth not there", DR_REFUSED, DR_LOGIC, {BG}, Z32, 0, {BG}},
    {"logic, depth not named", DR_REFUSED, DR_LOGIC, {BG}, 0, 0, {BG}, Z32},
@@ -102,6 +125,10 @@ static const struct dr_case dr_cases[] = {
    {"an indirect mesh draw", DR_REFUSED, DR_MESH, {SR}, 0, 0, {BG}, 0, 0, 0, 0,
     KOSM_OP_S_DRAW_MESH_INDIRECT},
 };
+
+/* The sides of a group whose threads are 1 in 64 bits, and 2^65 + 1. */
+#define DR_WRAPPED UINT32_MAX
+#define WRAPPED {7623851, 1229673, 3935371}
 
 static const char *const dr_msl =
    "#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; };\n"
@@ -198,14 +225,20 @@ dr_draw(struct sb *b, uint32_t op, uint32_t group)
       sb_word(b, op, 0);
       break;
    case KOSM_OP_S_DRAW_MESH: {
-      const struct kosm_s_draw_mesh r = {KOSM_HDR(op, KOSM_WORDS(r), 0), {1, 1, 1}, {0, 0, 0},
-                                         {group ? group : 3, 1, 1}};
+      struct kosm_s_draw_mesh r = {KOSM_HDR(op, KOSM_WORDS(r), 0), {1, 1, 1}, {0, 0, 0},
+                                   {group ? group : 3, 1, 1}};
+      if (group == DR_WRAPPED)
+         memcpy(r.mesh_tg, (const uint32_t[3])WRAPPED, sizeof(r.mesh_tg));
       SB_PUT(b, r);
       break;
    }
    case KOSM_OP_S_DRAW_MESH_INDIRECT: {
-      const struct kosm_s_draw_mesh_indirect r = {KOSM_HDR(op, KOSM_WORDS(r), 0), at, {0, 0, 0},
-                                                  {group ? group : 3, 1, 1}};
+      struct kosm_s_draw_mesh_indirect r = {KOSM_HDR(op, KOSM_WORDS(r), 0), at, {0, 0, 0},
+                                            {group ? group : 3, 1, 1}};
+      if (group == DR_WRAPPED) {
+         memcpy(r.object_tg, (const uint32_t[3])WRAPPED, sizeof(r.object_tg));
+         r.mesh_tg[0] = 3;
+      }
       SB_PUT(b, r);
       break;
    }

@@ -143,7 +143,15 @@ as ordinary pipelines and omits them from the Metal 4 pipeline archive.
 
 ### Bounded mesh draws
 
-The optional `KOSM_FEATURE_MESH_RANGE` (bit 19) accompanies mesh support.
+The helper offers `KOSM_FEATURE_MESH` (bit 14) and `KOSM_FEATURE_MESH_RANGE`
+(bit 19) together, on every GPU, unless it starts with `KK_KOSM_MESH=0`.
+That kill switch leaves both bits out. Without its bit each mesh record is
+`KOSM_ERR_OP`, in a render encoder or not: `CREATE_MESH_PIPELINE`,
+`S_DRAW_MESH` and `S_DRAW_MESH_INDIRECT` go by the first, `S_MESH_RANGE` and
+`S_MESH_NEXT` by the second. No side of an object or mesh threadgroup may be
+above 1,024, nor may their product (`KOSM_ERR_RANGE`).
+
+The optional `KOSM_FEATURE_MESH_RANGE` accompanies mesh support.
 The guest uses it for task batches whose worst-case expansion exceeds
 4,096 passes. Hosts without the bit continue to accept ordinary mesh draws.
 
@@ -216,10 +224,23 @@ guest without the bit goes on with one record a draw.
 
 ### Inline ray queries
 
-A ray-tracing Metal device offers `KOSM_FEATURE_RAY_QUERY` (bit 18) when
-the helper starts with `KK_KOSM_RAY_QUERY=1`. The Linux ICD also requires
-the process opt-in. The feature bit negotiates these records independently
-of the minor version.
+`KK_KOSM_RAY_QUERY` in the helper's environment decides on all of ray
+tracing: this version, the second one below and `KOSM_FEATURE2_RT_RENDER`.
+
+| `KK_KOSM_RAY_QUERY` | Apple10 and later | before Apple10 |
+|---|---|---|
+| unset, empty or anything else | on | off |
+| `1` | on | on |
+| `0` | off | off |
+
+On always means where Metal's `supportsRaytracing` says so too. Then the
+helper offers `KOSM_FEATURE_RAY_QUERY` (bit 18). Off, it sets none of the
+three bits, leaves `kosm_rt_caps` zero, builds nothing at its start and
+answers every record of both versions, and `KOSM_COMMIT_AS`, with
+`KOSM_ERR_OP`. The variable of the same name in a guest process is another
+one, which the driver there reads. The feature bit negotiates these records
+independently of the minor version, and a guest that knows neither version,
+or the first alone, goes on as before beside the second.
 
 - `QUERY_AS_SIZES` (0x0c) takes shape in arg and a count up to 65535.
   The low 32 bits of the value give AS bytes and the high 32 bits give
@@ -256,9 +277,9 @@ Earlier submissions finish before their old child set is released.
 What Vulkan's `VK_KHR_acceleration_structure` asks beyond the inline ray queries above: several
 geometries, every vertex format, 64-bit sizes, updates, copies, compaction, any queue, and top
 structures built without the CPU looking at their instances. **State: the layouts are final;
-the helper sets `KOSM_FEATURE2_RT_V2` and `KOSM_FEATURE2_RT_RENDER` under `KK_KOSM_RAY_QUERY=1`,
-and has all of what follows, the ring order of `KOSM_COMMIT_AS` over all queues and the child bitmaps
-among it.** The version number does not change; the bits alone say what there is.
+the helper sets `KOSM_FEATURE2_RT_V2` and `KOSM_FEATURE2_RT_RENDER` by default from Apple10 on (the
+table above), and has all of what follows, the ring order of `KOSM_COMMIT_AS` over all queues and the
+child bitmaps among it.** The version number does not change; the bits alone say what there is.
 
 **Bits.** `caps.features` has four bits left (28 to 31), kept for what a guest kernel must know.
 The caps word at offset 180 was `pad0` and 0 from every helper so far; it is now
@@ -269,11 +290,13 @@ word, when `features2` is full, is a caps block like the one below, not a change
   filled `struct kosm_rt_caps` (128 bytes at `KOSM_RT_CAPS_OFFSET`, 1408, in the device page, on a
   line behind `kosm_device_page`; written before `magic`). Without the bit nobody reads that line.
   It holds the helper's limits, a mask of the vertex formats it takes, and the memory budget. A
-  helper sets the bit all or not at all: nothing below is optional. Like v1 it needs
-  `KK_KOSM_RAY_QUERY=1` in the helper until the CTS has run on it.
+  helper sets the bit all or not at all: nothing below is optional. It goes by the same switch as v1,
+  but for one case: a helper that cannot build the empty structure at its start, or whose GPU has not
+  done so after 5 seconds, says so in its log and offers v1 without this bit and `kosm_rt_caps`.
 - `KOSM_FEATURE2_RT_RENDER` (bit 1): Metal's `supportsRaytracingFromRender`. The guest offers ray
   queries in vertex, fragment, task and mesh stages only with it; without it only in compute. It
-  holds for v1's structures too.
+  holds for v1's structures too: it is there with `KOSM_FEATURE_RAY_QUERY`, with or without
+  `KOSM_FEATURE2_RT_V2`.
 
 v1 stays as it is. The two versions do not mix: v1's records name structures of `CREATE_AS`, v2's
 those of `CREATE_AS2`, anything else is `KOSM_ERR_ID`, and neither's tokens are good in the other's
@@ -826,7 +849,11 @@ whose pipeline was built for other attachments than the pass has is `KOSM_ERR_ST
 it reaches Metal: each of the eight colour slots wants the very format the pass has there (sRGB and
 not are two), and none where the pass has none. Depth and stencil are held against it only for a
 `CREATE_RENDER_PIPELINE` with a logic operation, whose Metal descriptor names them; elsewhere a pass
-may have either. A pipeline that does not rasterize goes with any attachments. A mesh
+may have either. A pipeline that does not rasterize goes with any attachments and any sample count.
+One that was to rasterize and names no attachment at all, neither colour nor depth nor stencil, is
+skipped and counted in a pass that has colours: a static `rasterizerDiscardEnable` leaves a Vulkan
+driver without formats, and that draw is valid. A guest that needs what its vertex function writes
+to memory sends a function that returns nothing for it, which does not rasterize. A mesh
 draw whose groups a logic pipeline does not take (more threads than its functions allow, or no multiple
 of the execution width where `CREATE_MESH_PIPELINE` promised one) is skipped and counted. A binding
 that was never set or lies past the table's `max_buffers`, one set to address 0, and a stage without a table lead to memory of the context's
