@@ -13,6 +13,7 @@
  *   queues   KOSM_COMMIT_AS encoded in ring order over three queues, and
  *            refusals and closes while commits wait for their turn
  *   off      without KK_KOSM_RAY_QUERY there is none of it
+ *   first, corrupt, storm, chaos   kosm_host_rt_hostile_tests.h
  *   churn    [SEED [SECONDS]] builds, updates, copies and destroys at random
  *            on two queues, ordered by an event, under a budget that runs
  *            out, against a model of every hit and of every byte held
@@ -985,6 +986,14 @@ rt_case(uint32_t i, const char **name, uint32_t *got)
    BOTTOM(KOSM_ERR_RANGE, b->scratch.lo += 128)
    BOTTOM(KOSM_ERR_REGION, b->scratch = far)
    BOTTOM(KOSM_ERR_REGION, b->scratch_bytes = kosm_u64_make(RT_BYTES))
+   BOTTOM(KOSM_ERR_REGION, b->scratch = kosm_u64_make(UINT64_MAX - 255))
+   BOTTOM(KOSM_ERR_REGION, b->scratch_bytes = kosm_u64_make(UINT64_MAX))
+   BOTTOM(KOSM_ERR_REGION, b->geometries.offset = UINT32_MAX - 3)
+   BOTTOM(KOSM_ERR_RANGE, b->scratch = kosm_u64_make(rt_gpu + RT_VERTICES)) /* over its vertices */
+   GEOMETRY(KOSM_ERR_RANGE, g->index_type = KOSM_AS_INDEX_UINT32, g->indices = b->scratch)
+   GEOMETRY(KOSM_ERR_RANGE, g->flags |= KOSM_AS_GEOMETRY_TRANSFORM, g->transform = b->scratch)
+   GEOMETRY(KOSM_ERR_RANGE, g->data_bytes = 4, g->data_stride = 4, g->data = b->scratch)
+   GEOMETRY(0, g->data_bytes = 4, g->data_stride = 4, g->data = kosm_u64_make(kosm_u64_get(b->scratch) - 4))
    BOTTOM(0, UPDATE(*b, 100), b->dst = 100)
    BOTTOM(0, UPDATE(*b, 100))
    BOTTOM(KOSM_ERR_ID, UPDATE(*b, 0))
@@ -1097,6 +1106,9 @@ rt_case(uint32_t i, const char **name, uint32_t *got)
    COPY(KOSM_ERR_ID, c.dst = 104)
    COPY(KOSM_ERR_ID, c.dst = 102)
    COPY(KOSM_ERR_RANGE, c.dst = 100)
+   COPY(KOSM_ERR_RANGE, HDR(c, KOSM_AS2_COMPACT), c.dst = 100)
+   COPY(KOSM_ERR_ID, c.src = UINT32_MAX)
+   COPY(KOSM_ERR_ID, c.dst = KOSM_ID_MAX)
    COPY(KOSM_ERR_RANGE, c.dst = 103)
    COPY(0, HDR(c, KOSM_AS2_COMPACT))
    COPY(KOSM_ERR_RANGE, HDR(c, KOSM_AS2_COMPACT), c.dst = 103) /* its size is not known */
@@ -1117,6 +1129,8 @@ rt_case(uint32_t i, const char **name, uint32_t *got)
    SIZE(KOSM_ERR_ID, w.id = 105)
    SIZE(KOSM_ERR_RANGE, w.dst.lo += 4)
    SIZE(KOSM_ERR_REGION, w.dst = far)
+   SIZE(KOSM_ERR_REGION, w.dst = kosm_u64_make(0))
+   SIZE(KOSM_ERR_REGION, w.dst = kosm_u64_make(UINT64_MAX - 7))
    /* queries */
    QUERY(0, q.count = 1)
    QUERY(0, q.count = 0)
@@ -2104,10 +2118,13 @@ rt_v2_off(void)
    puts("PASS rt-v2 off");
 }
 
+#include "kosm_host_rt_hostile_tests.h"
+
 static int
 test_rt_v2(int argc, char **argv)
 {
-   static const char *const names[] = {"gpu", "barrier", "refused", "budget", "off", "churn", "children", "queues"};
+   static const char *const names[] = {"gpu", "barrier", "refused", "budget", "off", "churn", "children", "queues",
+                                       "first", "corrupt", "storm", "chaos"};
    enum { N = sizeof(names) / sizeof(names[0]) };
    setenv("KK_KOSM_RAY_QUERY", "1", 1);
    if (!argc) {
@@ -2132,15 +2149,17 @@ test_rt_v2(int argc, char **argv)
       return 0;
    }
    setenv("GUESTHOUSE_KOSM_IMP_CACHE", "1", 1); /* barriers_watch */
-   if (!strcmp(argv[0], "budget") || !strcmp(argv[0], "children") || !strcmp(argv[0], "churn"))
+   if (!strcmp(argv[0], "budget") || !strcmp(argv[0], "children") || !strcmp(argv[0], "churn") ||
+       !strcmp(argv[0], "storm") || !strcmp(argv[0], "chaos"))
       setenv("GUESTHOUSE_KOSM_AS_BUDGET_MB", "1", 1); /* 64: the least there is */
-   if (!strcmp(argv[0], "queues"))
+   if (!strcmp(argv[0], "queues") || !strcmp(argv[0], "storm") || !strcmp(argv[0], "chaos"))
       setenv("GUESTHOUSE_KOSM_COALESCE", "4", 1);
    if (!strcmp(argv[0], "children")) /* it holds more than one commit on the GPU */
       setenv("GUESTHOUSE_KOSM_AHEAD", "128", 1);
    if (!strcmp(argv[0], "off"))
       unsetenv("KK_KOSM_RAY_QUERY");
-   start_helper(strcmp(argv[0], "refused") && strcmp(argv[0], "budget") && strcmp(argv[0], "off"));
+   start_helper(strcmp(argv[0], "refused") && strcmp(argv[0], "budget") && strcmp(argv[0], "off") &&
+                strcmp(argv[0], "chaos"));
    if (!strcmp(argv[0], "gpu"))
       rt_v2_gpu();
    else if (!strcmp(argv[0], "barrier"))
@@ -2157,8 +2176,15 @@ test_rt_v2(int argc, char **argv)
       rt_v2_children();
    else if (!strcmp(argv[0], "queues"))
       rt_v2_queues();
+   else if (!strcmp(argv[0], "first"))
+      rt_v2_first();
+   else if (!strcmp(argv[0], "corrupt"))
+      rt_v2_corrupt();
+   else if (!strcmp(argv[0], "storm") || !strcmp(argv[0], "chaos"))
+      rt_v2_storm(argc > 1 ? strtoull(argv[1], NULL, 0) : 1, argc > 2 ? atof(argv[2]) : 4,
+                  !strcmp(argv[0], "chaos"));
    else
-      fail("rt-v2 gpu|barrier|refused|budget|children|queues|off|churn");
+      fail("rt-v2 gpu|barrier|refused|budget|children|queues|off|churn|first|corrupt|storm|chaos");
    kosm_host_stop(H);
    return 0;
 }

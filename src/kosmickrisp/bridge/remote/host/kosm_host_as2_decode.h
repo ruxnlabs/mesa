@@ -519,6 +519,36 @@ as2_geometries_ranges(struct kh_stream *s, const struct kosm_as_geometry *geomet
    return KOSM_ERR_NONE;
 }
 
+static bool
+as2_meet(uint64_t a, uint64_t a_bytes, uint64_t b, uint64_t b_bytes)
+{
+   return a_bytes && b_bytes && (a < b ? b - a < a_bytes : a - b < b_bytes);
+}
+
+/* Whether what a build needs of its scratch lies over what it reads of its
+ * geometries, all of them checked: Metal would build of what it just wrote
+ * there. (Instances are read before, by the check, into memory of ours.) */
+static bool
+as2_scratch_meets(const struct kosm_as_geometry *geometries, uint32_t count, uint64_t scratch,
+                  uint64_t bytes)
+{
+   for (uint32_t i = 0; bytes && i < count; i++) {
+      const struct kosm_as_geometry *g = &geometries[i];
+      const uint64_t n = g->primitives;
+      if (n && (as2_meet(scratch, bytes, kosm_u64_get(g->input),
+                         g->type == KOSM_AS_BOXES ? (n - 1) * g->stride + 24
+                                                  : kosm_u64_get(g->input_bytes)) ||
+                as2_meet(scratch, bytes, kosm_u64_get(g->indices),
+                         !g->index_type ? 0 : 3 * n * (g->index_type == KOSM_AS_INDEX_UINT32 ? 4 : 2)) ||
+                as2_meet(scratch, bytes, kosm_u64_get(g->transform),
+                         g->flags & KOSM_AS_GEOMETRY_TRANSFORM ? 48 : 0) ||
+                as2_meet(scratch, bytes, kosm_u64_get(g->data),
+                         g->data_bytes ? (n - 1) * g->data_stride + g->data_bytes : 0)))
+         return true;
+   }
+   return false;
+}
+
 static struct kh_as2_shape
 as2_shape(uint32_t flags, uint32_t count, const struct kosm_as_geometry *geometries)
 {
@@ -865,6 +895,11 @@ as2_table(struct kh_stream *s, struct kh_as2_table **out)
    uint32_t err = KOSM_ERR_NONE;
    for (;;) {
       pthread_mutex_lock(&a->lock);
+      /* As as2_commit() has it, unless this is the commit during which the
+       * first CREATE_AS2 was read: then there was nothing to mark when it
+       * began. Unmarked, a DESTROY would end the table under the commit's
+       * records, which count the members of the one set they name. */
+      a->q[s->q->index].encoding = true;
       uint32_t slots = t->slots;
       struct kh_obj *from = NULL;      /* the first that is not in it */
       for (struct kh_obj *o = a->live_last; o && o->as2->live_no > t->live_no; o = o->as2->live_prev) {
@@ -1037,7 +1072,6 @@ as2_build(struct kh_stream *s, const struct kosm_s_build_as2 *r, uint32_t arg)
    void *pool = kh_x_pool_push();
    const struct kh_as2_shape shape = as2_shape(r->flags, r->count, g);
    void *d = kh_x_as2_descriptor(r->type, r->flags, r->count, g, 0);
-   free(g);
    uint64_t sizes[3];
    struct kh_grave *grave = NULL;
    struct kh_as2_taken *taken = NULL;
@@ -1047,9 +1081,13 @@ as2_build(struct kh_stream *s, const struct kosm_s_build_as2 *r, uint32_t arg)
        scratch_bytes < sizes[update ? 2 : 1]) {
       snprintf(s->why, sizeof(s->why), "scratch of %llu bytes", (unsigned long long)scratch_bytes);
       err = KOSM_ERR_RANGE;
+   } else if (g && as2_scratch_meets(g, r->count, scratch, sizes[update ? 2 : 1])) {
+      snprintf(s->why, sizeof(s->why), "scratch over a geometry's input");
+      err = KOSM_ERR_RANGE;
    } else if (!(grave = as2_grave_new()) || (top && r->count && !(taken = as2_taken_new()))) {
       err = KOSM_ERR_NO_MEMORY;
    }
+   free(g);
    struct kh_as2_table *t = NULL;
    if (!err && !kh_x_as2_attach(a, s->q))
       err = KOSM_ERR_NO_MEMORY;

@@ -575,7 +575,7 @@ Each context may hold `kosm_rt_caps.budget_bytes` of structures: half of Metal's
 | `KOSM_ERR_OP` | the bit is not set; a pad, unknown flag, unknown `arg`, or a field its type or mode does not use is not 0; wrong length |
 | `KOSM_ERR_ID` | no such structure, one of v1, an empty one, the wrong role; an update's, copy's or size's `src` never built |
 | `KOSM_ERR_REGION` | the array or a range is not whole in the context's memory |
-| `KOSM_ERR_RANGE` | a limit, format, type, stride, alignment or size above; value slots equal or past the table |
+| `KOSM_ERR_RANGE` | a limit, format, type, stride, alignment or size above; what the build needs of its scratch over an input of its geometries; value slots equal or past the table |
 | `KOSM_ERR_STREAM` | no compute encoder, or a `COMMIT` without `KOSM_COMMIT_AS` |
 | `KOSM_ERR_LIMIT` | 2^20 geometries in a commit |
 

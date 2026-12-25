@@ -6,10 +6,12 @@
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
  *        kosm_host_fuzz irq-armed                     control-plane IRQ coalescing and Dekker race
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
- *        kosm_host_fuzz rt-v2 [gpu|barrier|refused|budget|children|queues|off|churn [SEED [SECONDS]]]
+ *        kosm_host_fuzz rt-v2 [gpu|barrier|refused|budget|children|queues|off|first|corrupt|
+ *                              churn [SEED [SECONDS]]|storm [SEED [SECONDS]]|chaos [SEED [SECONDS]]]
  *                                                     RT v2: structures built and traced, stages of
  *                                                     barriers, what is refused, the memory budget,
- *                                                     what a scene keeps, several queues
+ *                                                     what a scene keeps, several queues, instances
+ *                                                     of nonsense, contexts ended in the middle of it
  *                                                     (all without an argument)
  *        kosm_host_fuzz coalesce                      multi-commit coalescing and flush boundaries
  *        kosm_host_fuzz multi [look|refuse|cost [MAX] [LIVE] [PASSES]]
