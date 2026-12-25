@@ -3193,12 +3193,18 @@ run_lines(void)
       struct line_push pc = { .ends = { -1, 0, 1, 0 }, .tint = { 0, 1, 1, 1 } };
       if (lines[i].after_vertex) {
          /* The viewport stays set, so only the change of shader can undo
-          * what the driver did to it for the first line. */
+          * what the driver did to it for the first line. Keep the vertex
+          * line inside the viewport so the -1/256 px line_bias does not
+          * spill into pixel x-1 under the full-target scissor. */
+         pc.ends[0] = -0.5f;
+         pc.ends[2] = 0.5f;
          pc.ends[1] = pc.ends[3] = 1.0f / (float)lines[i].h - 1.0f;
          vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vert);
          vkCmdPushConstants(cmd, layout, stages, 0, sizeof(pc), &pc);
          vkCmdDraw(cmd, 2, 1, 0, 0);
          vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh);
+         pc.ends[0] = -1.0f;
+         pc.ends[2] = 1.0f;
          pc.ends[1] = pc.ends[3] = 0.0f;
          memset(want + lines[i].y * W + lines[i].x, 2, (size_t)lines[i].w);
       }

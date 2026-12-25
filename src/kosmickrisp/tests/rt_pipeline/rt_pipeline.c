@@ -2864,7 +2864,8 @@ case_shaders_from_lib(const struct ctx *c)
             res[2].custom_index == 22u && res[2].geom_index == 0u,
          "shaders-from-lib ray 2 bad: hit=%u inst=%u custom=%u geom=%u",
          res[2].hit, res[2].instance_id, res[2].custom_index, res[2].geom_index);
-   CHECK(res[3].hit == 2u, "shaders-from-lib ray 3 expected miss, got %u",
+   CHECK(res[3].hit == 0xDEAD0002u,
+         "shaders-from-lib ray 3 expected miss (0xDEAD0002), got %#x",
          res[3].hit);
 
    vkDestroyDescriptorPool(c->dev, dpool, NULL);
@@ -3366,7 +3367,8 @@ case_as_serialize(const struct ctx *c)
    CHECK(res[2].hit == 1u && res[2].custom_index == 22u,
          "deserialized ray 2 failed: hit=%u custom=%u",
          res[2].hit, res[2].custom_index);
-   CHECK(res[3].hit == 2u, "deserialized ray 3 expected miss, got %u",
+   CHECK(res[3].hit == 0xDEAD0002u,
+         "deserialized ray 3 expected miss (0xDEAD0002), got %#x",
          res[3].hit);
 
    /* Build a brand-new TLAS directly over the deserialized BLASes A2 & B2 and
@@ -3412,7 +3414,8 @@ case_as_serialize(const struct ctx *c)
    CHECK(res[2].hit == 1u && res[2].custom_index == 22u,
          "deserialized BLAS ray 2 failed: hit=%u custom=%u",
          res[2].hit, res[2].custom_index);
-   CHECK(res[3].hit == 2u, "deserialized BLAS ray 3 expected miss, got %u",
+   CHECK(res[3].hit == 0xDEAD0002u,
+         "deserialized BLAS ray 3 expected miss (0xDEAD0002), got %#x",
          res[3].hit);
 
    as_destroy(c, &tlas_deser_blas);

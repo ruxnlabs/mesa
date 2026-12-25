@@ -1060,8 +1060,7 @@ lower_stage_helper_fn(nir_function_impl *impl, struct lower_fn_ctx *lctx)
             nir_store_global(&b, intr->src[0].ssa, addr,
                              .align_mul = align_mul,
                              .align_offset = nir_intrinsic_align_offset(intr) % align_mul,
-                             .write_mask = nir_intrinsic_write_mask(intr),
-                             .access = nir_intrinsic_access(intr));
+                             .write_mask = nir_intrinsic_write_mask(intr));
             break;
          }
          case nir_intrinsic_load_shared: {
