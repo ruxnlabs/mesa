@@ -2805,7 +2805,12 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
                         bool gs_restart)
 {
    struct kk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
    gfx->per_draw_data.draw_id = draw_id;
+   /* Read by a GS, and by a mesh shader where the mode is dynamic */
+   gfx->per_draw_data.provoking_last =
+      dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
 
    /* Prepare emulation data for tessellation and GS. */
    bool tess = upload_mask & BITFIELD_BIT(MESA_SHADER_TESS_EVAL);
@@ -2830,10 +2835,6 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
       gfx->per_draw_data.geometry_params =
          kk_upload_geometry_params(cmd, draw, gs_restart);
 
-      const struct vk_dynamic_graphics_state *dyn =
-         &cmd->vk.dynamic_graphics_state;
-      gfx->per_draw_data.provoking_last =
-         dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
       gfx->per_draw_data.rasterization_stream = dyn->rs.rasterization_stream;
       gfx->per_draw_data.stat_sink = gfx->xfb.sink;
    }

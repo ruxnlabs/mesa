@@ -245,6 +245,23 @@ kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                nir_metadata_control_flow, NULL);
 }
 
+enum kk_provoking {
+   KK_PROVOKING_FIRST,
+   KK_PROVOKING_LAST,
+   KK_PROVOKING_DYNAMIC,
+};
+
+static enum kk_provoking
+kk_provoking_vertex(const struct vk_graphics_pipeline_state *state)
+{
+   if (!state || !state->rs ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX))
+      return KK_PROVOKING_DYNAMIC;
+   return state->rs->provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+             ? KK_PROVOKING_LAST
+             : KK_PROVOKING_FIRST;
+}
+
 static bool
 has_static_depth_stencil_state(const struct vk_graphics_pipeline_state *state)
 {
@@ -446,6 +463,11 @@ kk_hash_graphics_state(struct vk_physical_device *device,
       KK_HASH(c, state->mv != NULL);
       if (state->mv)
          KK_HASH(c, state->mv->view_mask);
+
+      /* A mesh shader writes its indices in the provoking vertex's order
+       * (kk_lower_mesh_provoking). The other stages leave it to the draw. */
+      if (stages & VK_SHADER_STAGE_MESH_BIT_EXT)
+         KK_HASH(c, (uint32_t)kk_provoking_vertex(state));
    }
 
    KK_HASH(c, (uint32_t)kk_make_feature_key(enabled_features, pdev));
@@ -1553,6 +1575,94 @@ gather_shader_info(struct kk_shader *shader, nir_shader *nir,
       shader->info.cs.local_size.y = nir->info.workgroup_size[1];
       shader->info.cs.local_size.z = nir->info.workgroup_size[2];
    }
+}
+
+/* Metal takes flat inputs from a primitive's first vertex. For Vulkan's last
+ * one, write the indices with that vertex in front: (0, 1, 2) becomes
+ * (2, 0, 1), which keeps the winding, and (0, 1) becomes (1, 0). */
+static void
+store_mesh_indices(nir_builder *b, nir_intrinsic_instr *intr, bool last)
+{
+   const unsigned n =
+      mesa_vertices_per_prim(b->shader->info.mesh.primitive_type);
+   const unsigned first = nir_intrinsic_component(intr);
+
+   /* Invocations may write a primitive's corners apart from each other, so
+    * each is stored alone. */
+   u_foreach_bit(i, nir_intrinsic_write_mask(intr)) {
+      const unsigned corner = first + i;
+      nir_store_per_primitive_output(
+         b, nir_channel(b, intr->src[0].ssa, i), intr->src[1].ssa,
+         intr->src[2].ssa, .base = nir_intrinsic_base(intr),
+         .component = last ? (corner + 1) % n : corner,
+         .src_type = nir_intrinsic_src_type(intr),
+         .io_semantics = nir_intrinsic_io_semantics(intr));
+   }
+}
+
+static bool
+lower_mesh_provoking(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_per_primitive_output ||
+       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_PRIMITIVE_INDICES)
+      return false;
+
+   /* Whether the draw wants the last vertex, or NULL if it always does */
+   nir_def *last = data;
+   const unsigned n =
+      mesa_vertices_per_prim(b->shader->info.mesh.primitive_type);
+   nir_def *value = intr->src[0].ssa;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   if (nir_intrinsic_component(intr) == 0 && value->num_components == n &&
+       nir_intrinsic_write_mask(intr) == BITFIELD_MASK(n)) {
+      nir_def *corners[3];
+      for (unsigned i = 0; i < n; ++i)
+         corners[(i + 1) % n] = nir_channel(b, value, i);
+      nir_def *rotated = nir_vec(b, corners, n);
+      nir_src_rewrite(&intr->src[0],
+                      last ? nir_bcsel(b, last, rotated, value) : rotated);
+      return true;
+   }
+
+   if (last) {
+      nir_push_if(b, last);
+      store_mesh_indices(b, intr, true);
+      nir_push_else(b, NULL);
+      store_mesh_indices(b, intr, false);
+      nir_pop_if(b, NULL);
+   } else {
+      store_mesh_indices(b, intr, true);
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* Run before the mesh linking passes: what they keep of a primitive's
+ * vertices has to be in the order the rasterizer sees. */
+static void
+kk_lower_mesh_provoking(nir_shader *mesh, nir_shader *fs,
+                        const struct vk_graphics_pipeline_state *state)
+{
+   const enum kk_provoking provoking = kk_provoking_vertex(state);
+   if (provoking == KK_PROVOKING_FIRST ||
+       mesh->info.mesh.primitive_type == MESA_PRIM_POINTS ||
+       !fs_uses_flat_varying(fs))
+      return;
+
+   nir_def *last = NULL;
+   if (provoking == KK_PROVOKING_DYNAMIC) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(mesh);
+      nir_builder b = nir_builder_at(nir_before_impl(impl));
+      nir_def *draw = nir_load_per_draw_ptr_kk(&b, 1, 64);
+      nir_def *addr = nir_iadd_imm(
+         &b, draw, offsetof(struct kk_per_draw_data, provoking_last));
+      last = nir_ine_imm(
+         &b, nir_load_global_constant(&b, 1, 32, addr, .align_mul = 4), 0);
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   NIR_PASS(_, mesh, nir_shader_intrinsics_pass, lower_mesh_provoking,
+            nir_metadata_none, last);
 }
 
 static void
@@ -2863,6 +2973,8 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
                    task_inv > pdev->vk.properties.maxTaskWorkGroupInvocations ||
                    task->info.shared_size > 32768u ||
                    task->info.task_payload_size > pdev->vk.properties.maxTaskPayloadSize));
+      if (!bad_mesh)
+         kk_lower_mesh_provoking(mesh, fs, state);
       if (bad_mesh || !kk_nir_link_mesh_distances(mesh, fs)) {
          for (unsigned i = 0; i < total_shaders; ++i)
             ralloc_free(nir_shaders[i]);
