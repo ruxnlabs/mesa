@@ -337,7 +337,7 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
 {
    enum mtl_stages result = 0;
    u_foreach_bit64(i, (uint64_t)stages) {
-      VkPipelineStageFlagBits2 stage = (VkPipelineStageFlagBits2)(1ul << i);
+      VkPipelineStageFlagBits2 stage = (VkPipelineStageFlagBits2)(1ull << i);
       if (stage == VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT ||
           stage == VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT ||
           stage == VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT ||
@@ -369,20 +369,31 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
          /* TODO: Implement vkCmdUpdateBuffer & vkCmdFillBuffer as copies
           *       to get rid of DISPATCH. See above. */
          result |= MTL_STAGE_BLIT | MTL_STAGE_FRAGMENT | MTL_STAGE_DISPATCH;
-      } else if (stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) {
+      } else if (stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT ||
+                 stage == VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT) {
          result |= MTL_STAGE_DISPATCH;
       } else if (stage == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) {
-         result |= MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX;
+         /* Object/Mesh bits are masked out by kk_enabled_stages() when mesh
+          * shaders are not enabled. */
+         result |= MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX |
+                   MTL_STAGE_OBJECTS | MTL_STAGE_MESH;
       } else if (stage == VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT) {
          result |= MTL_STAGE_DISPATCH;
       } else if (stage == VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT) {
          result |= MTL_STAGE_MESH;
       } else if (stage == VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT) {
-         result |= MTL_STAGE_OBJECTS;
+         /* Task shaders may execute natively in the object stage or as a
+          * compute prepass (32 KiB shared memory, payload atomics, large grids,
+          * or mesh output spill). Inside render passes, DISPATCH is masked out
+          * by MTL_STAGES_ALL_RENDER_ENCODER. */
+         result |= MTL_STAGE_OBJECTS | MTL_STAGE_DISPATCH;
       } else if (stage ==
-                    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR ||
-                 stage ==
-                    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR) {
+                 VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR) {
+         /* AS builds prepare geometry/instance descriptors in a compute pass
+          * before the hardware build stage. */
+         result |= MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_DISPATCH;
+      } else if (stage ==
+                 VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR) {
          result |= MTL_STAGE_ACCELERATION_STRUCTURE;
       } else if (stage ==
                     VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT ||
@@ -396,9 +407,9 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
          result |= is_src ? 0u : MTL_STAGE_ALL;
       } else if (stage == VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) {
          result |= is_src ? MTL_STAGE_ALL : 0u;
-      } else if (stage == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) {
+      } else if (stage == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) {
          result |= MTL_STAGE_ALL;
-      } else if (stage == VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) {
+      } else if (stage == VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) {
          result |= MTL_STAGES_ALL_RENDER_ENCODER;
          if (cond_rendering_ext_enabled)
             result |= MTL_STAGE_DISPATCH;

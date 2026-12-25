@@ -203,9 +203,26 @@ kk_CmdBuildAccelerationStructuresKHR(
       uint64_t header = vk_acceleration_structure_get_va(&as->vk);
       uint64_t scratch = info->scratchData.deviceAddress;
       struct kk_grid grid = kk_grid_1d(MAX2(n, 1u));
+      struct kk_device *dev = kk_cmd_buffer_device(cmd);
+      enum mtl_stages enabled_stages = kk_enabled_stages(dev);
       mtl_compute_encoder *enc = cs_get_compute(cmd);
+      enum mtl_stages chained_as =
+         cmd->barrier.chained_stages[mtl_stage_to_index(
+            MTL_STAGE_ACCELERATION_STRUCTURE)] &
+         enabled_stages;
+      if (chained_as) {
+         mtl_barrier_after_queue_stages(enc, chained_as, MTL_STAGE_DISPATCH,
+                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         enum mtl_stages used_stages = mtl_compute_used_stages(enc);
+         if (chained_as & used_stages)
+            mtl_barrier_after_encoder_stages(enc, chained_as & used_stages,
+                                             MTL_STAGE_DISPATCH,
+                                             MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      }
       const enum mtl_stages compute =
-          MTL_STAGE_DISPATCH | MTL_STAGE_BLIT | MTL_STAGE_ACCELERATION_STRUCTURE;
+          (MTL_STAGE_DISPATCH | MTL_STAGE_BLIT |
+           MTL_STAGE_ACCELERATION_STRUCTURE) &
+          enabled_stages;
       mtl_barrier_after_encoder_stages(enc, compute, MTL_STAGE_DISPATCH,
                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       if (shape == KOSM_AS_INSTANCES) {
@@ -238,9 +255,17 @@ kk_CmdBuildAccelerationStructuresKHR(
                            stride, range->firstVertex, matrix, shape == KOSM_AS_BOXES,
                            n, header, as->token);
       }
+      if (cmd->metal.compute) {
+         mtl_barrier_after_stages(
+            cmd->metal.compute, MTL_STAGE_DISPATCH,
+            (MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_DISPATCH) &
+               enabled_stages,
+            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      }
       cs_end(cmd);
       kosm_build_geometry(cmd->metal.cmd_buf, as->host, shape, n,
                           (g->flags & VK_GEOMETRY_OPAQUE_BIT_KHR) != 0, scratch,
                           scratch + input_bytes(n, shape));
+      kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_ACCELERATION_STRUCTURE);
    }
 }

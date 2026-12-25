@@ -760,8 +760,21 @@ kk_device_make_resources_resident(struct kk_device *dev)
 enum mtl_stages
 kk_enabled_stages(struct kk_device *dev)
 {
-   /* Check whether ray tracing, mesh shaders or sparse are enabled when we support those. */
-   return MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_DISPATCH | MTL_STAGE_BLIT;
+   enum mtl_stages stages =
+      MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_DISPATCH |
+      MTL_STAGE_BLIT;
+
+   /* Mesh-only pipelines synthesize a trivial object shader, so OBJECTS must
+    * be enabled whenever mesh shaders are enabled. */
+   if (dev->vk.enabled_features.meshShader ||
+       dev->vk.enabled_features.taskShader)
+      stages |= MTL_STAGE_OBJECTS | MTL_STAGE_MESH;
+
+   if (dev->vk.enabled_features.accelerationStructure ||
+       dev->vk.enabled_features.rayQuery)
+      stages |= MTL_STAGE_ACCELERATION_STRUCTURE;
+
+   return stages;
 }
 
 /* VK_EXT_debug_utils */
