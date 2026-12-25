@@ -256,6 +256,20 @@ gather_fields(nir_shader *s, struct flat_field *fields, bool *split_pos)
    return true;
 }
 
+static bool
+drop_unwritten_fs_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (!nir_is_input_load(intr))
+      return false;
+   const struct flat_field *f = get_field(intr, data);
+   if (!f || f->written)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def,
+                   nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
+   return true;
+}
+
 /* Link the live interval at component zero. This also handles partial
  * stores when every writer defines every component the fragment reads.
  * Never widen a masked store over another writer's live components. */
@@ -590,10 +604,20 @@ kk_nir_pack_mesh_outputs(nir_shader *task, nir_shader *mesh, nir_shader *fs,
    bool split_pos = false;
    if (!gather_fields(mesh, fields, &split_pos) || !gather_fields(fs, fields, NULL))
       return UINT32_MAX;
+   bool changed = nir_function_intrinsics_pass(
+      nir_shader_get_entrypoint(fs), drop_unwritten_fs_inputs,
+      nir_metadata_control_flow, fields);
+   if (changed) {
+      NIR_PASS(_, fs, nir_opt_dce);
+      nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
+   }
    if (nir_function_intrinsics_pass(nir_shader_get_entrypoint(mesh), normalize_field,
                                     nir_metadata_control_flow, fields)) {
       nir_function_intrinsics_pass(nir_shader_get_entrypoint(fs), normalize_field,
                                    nir_metadata_control_flow, fields);
+      changed = true;
+   }
+   if (changed) {
       memset(fields, 0, sizeof(fields));
       split_pos = false;
       if (!gather_fields(mesh, fields, &split_pos) || !gather_fields(fs, fields, NULL))

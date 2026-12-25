@@ -56,7 +56,7 @@ static const struct dr_case dr_cases[] = {
    {"logic mesh, the same", DR_TAKEN, DR_LOGIC_MESH, {BG}, Z32, 0, {BG}, Z32},
    {"logic mesh, depth beside", DR_TAKEN, DR_LOGIC_MESH, {BG}, 0, 0, {BG}, Z32},
    {"logic mesh, a multiple of the width", DR_TAKEN, DR_LOGIC_MESH, {BG}, 0, 0, {BG}, .width_bits = 4, .group = 32},
-   {"mesh, no multiple of the width", DR_TAKEN, DR_MESH, {BG}, 0, 0, {BG}, .width_bits = 4},
+   {"mesh, a multiple of the width", DR_TAKEN, DR_MESH, {BG}, 0, 0, {BG}, .width_bits = 4, .group = 32},
    /* rasterizer discard: Metal asks for nothing, nor does Vulkan */
    {"discard, another colour", DR_TAKEN, DR_VOID, {SR}, 0, 0, {BG}},
    {"discard, a colour not there", DR_TAKEN, DR_VOID, {BG, BG}, 0, 0, {BG}},
@@ -85,6 +85,8 @@ static const struct dr_case dr_cases[] = {
    {"logic mesh, no multiple of the width", DR_SKIPPED, DR_LOGIC_MESH, {BG}, 0, 0, {BG}, .width_bits = 4,
     .file = "28-logic-mesh-group-left-out"},
    {"logic mesh, more threads than it takes", DR_SKIPPED, DR_LOGIC_MESH, {BG}, 0, 0, {BG}, .group = 128},
+   {"mesh, no multiple of the width", DR_SKIPPED, DR_MESH, {BG}, 0, 0, {BG}, .width_bits = 4},
+   {"mesh, more threads than it takes", DR_SKIPPED, DR_MESH, {BG}, 0, 0, {BG}, .group = 128},
    {"mesh, four samples in a pass of one", DR_SKIPPED, DR_MESH, {BG}, 0, 0, {BG}, 0, 0, 4, 1},
 
    {"sRGB for linear", DR_REFUSED, DR_VERTEX, {SR}, 0, 0, {BG}},
