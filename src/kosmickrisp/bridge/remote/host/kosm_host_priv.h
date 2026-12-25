@@ -628,6 +628,7 @@ struct kh_ctx {
    pthread_mutex_t compile_lock;      /* async library/function/pipeline waiters */
    pthread_cond_t compile_cond;
    _Atomic uint32_t pending_compiles; /* in-flight async compile jobs for this ctx */
+   _Atomic uint32_t large_groups;     /* dispatches skipped for their group's size */
    struct kh_pipe_job *pipe_jobs_head, *pipe_jobs_tail; /* under compl_lock, ordered by ring_pos */
    pthread_mutex_t buf_lock;          /* live KH_BUFFER gpu ranges (addr_check) */
    struct kh_buf_range *bufs;
@@ -824,6 +825,13 @@ void kh_ctx_compile_wake(struct kh_ctx *c);
 uint64_t kh_pipe_job_pos(const struct kh_pipe_job *j);
 bool kh_obj_wait_slow(struct kh_ctx *c, struct kh_obj *o);
 extern uint32_t kh_pipe_async_test_hold_ms;
+/* The bytes of libraries that wait for the pipeline workers, each a copy of up
+ * to 256 MiB: at most this many over all contexts, and always one library. A
+ * guest writes the few words of a CREATE_LIBRARY far faster than Metal takes
+ * what they name. */
+#define KH_PIPE_BLOBS_MOST (512ull << 20)
+/* How many bytes that is now, and the libraries the workers made (fuzz harness). */
+uint64_t kh_pipe_blob_bytes(struct kosm_host *h, uint64_t *jobs);
 
 static inline bool
 kh_obj_wait(struct kh_ctx *c, struct kh_obj *o)

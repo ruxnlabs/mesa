@@ -9,7 +9,7 @@ helper (`libkosm_host`, built from `bridge/remote/host/` and this tree's own `br
 them on Metal 4. Apple's ParavirtualizedGraphics stays for the display of a guest that still uses it;
 since 1.9 a guest whose kernel sends its surfaces itself needs none of it (sections 7 and 10).
 
-Version 1.9 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
+Version 1.12 (`KOSM_VERSION` in `kosm_protocol.h`). That header holds the shared constants, pages and
 kernel-ring records, and includes `kosm_records.h` (context-ring and stream records) outside kernel
 builds; this file holds the rules.
 A change to a final record layout is a major version step; a new record, or a planned record made
@@ -450,8 +450,9 @@ of a top structure the encoder has the guest's argument table again and no pipel
   feedback. Any build, update or copy into the structure forgets the word. This is
   `VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR`; the value is one for `CREATE_AS2.size`.
 
-Vulkan's serialize and deserialize copies, builds on the host, indirect builds, motion and ray tracing
-pipelines are not in this version (`arg` 2 and 3 of `S_COPY_AS` stay refused). `pad` of
+Vulkan's serialize and deserialize copies, builds on the host, indirect builds and motion are not in this
+version (`arg` 2 and 3 of `S_COPY_AS` stay refused); ray tracing pipelines need no record of their own
+(below). `pad` of
 `kosm_s_build_as2` and of `kosm_as_geometry` is where the later ones find room.
 
 **Barriers.** The guest orders its builds with `S_BARRIER` and fences, by the stage
@@ -626,6 +627,68 @@ On an M6 with macOS 27.3, 2026-12-25, with programs of their own under the valid
   below the format's size or off its component's, vertices not 4-byte aligned, storage below the size.
 - Metal does **not** object to a clone into storage that is too small, to a refit of a structure built
   without `UsageRefit`, or to fast build and fast intersection together. Those checks are the helper's.
+
+### Ray tracing pipelines
+
+`VK_KHR_ray_tracing_pipeline` needs no record, bit or version of its own: a helper of 1.12 with
+`KOSM_FEATURE2_RT_V2` has all of it. The guest makes one compute kernel of a pipeline's shaders, a loop
+around a switch with ray queries, and dispatches that. What it relies on:
+
+**Memory.** Every region, every `CREATE_BUFFER` buffer that is not placed in a heap, every heap and every
+structure of the context is resident on all of its queues from the `COMMIT` that follows it in the ring
+until the commits before its `DESTROY` or free are done. So the shader binding table, the stack and the
+structures need only their addresses and resource IDs in memory, and no record that names them; a
+bottom structure lives as long as a scene that took it (above). Addresses in memory are not checked
+(section 14, 1).
+
+**Sizes of a dispatch.** Checked before Metal has any of it:
+
+| Record | Refused | Left out, and counted in `refusals` | Nothing to do |
+|---|---|---|---|
+| `S_DISPATCH`, `S_DISPATCH_GROUPS` | `KOSM_ERR_RANGE`: a group of 0 threads or more than 1,024; more than 2^32 - 1 threads in a dimension, in whole groups | a group of more threads than the pipeline's `maxTotalThreadsPerThreadgroup`; a pipeline Metal refused | a 0 in the grid |
+| `S_DISPATCH_INDIRECT` | the same of the group; `KOSM_ERR_RANGE`: `indirect` not 4-byte aligned; `KOSM_ERR_REGION`: its **12** bytes not whole in one region or buffer of the context | the same | a 0 in memory |
+| `S_DISPATCH_THREADS_INDIRECT` | the same of `indirect`, with **24** bytes | a pipeline Metal refused | a 0 in memory, or a group in memory of 0 threads or more than the pipeline takes |
+
+The 24 bytes are Metal's `MTLDispatchThreadsIndirectArguments`: the grid in threads, then the threads of a
+group. Before 2026-12-25 the helper checked the first 12 alone, and the GPU could read past the region.
+A dispatch without a pipeline is `KOSM_ERR_STREAM`. `refusals` in the context's header counts each
+dispatch left out, as it does draws; until then only the helper's own statistics had the dispatches.
+
+**`maxTotalThreadsPerThreadgroup`** is of the pipeline, not of the device: a large kernel may take fewer
+than 1,024. The guest cannot ask for it, but it can say what it needs: `max_threads` of
+`CREATE_COMPUTE_PIPELINE` goes into Metal's descriptor, and on an M6 the pipeline then has that very
+number (1 to 400 matrices held at once; 32, 512, 1,024 asked for). So the guest names the threads of its
+largest group there, and keeps the group small (32 or 64) for a kernel of many shaders. The helper never
+makes a group smaller: the shader has its size built in.
+
+**Contents of indirect arguments** are the GPU's business, and the helper never reads them. The guest may
+write them by a dispatch before, and even while they are read: any mix of old and new words is some
+size, and no size harms the helper. But the size is not bounded either. Nothing ends a dispatch of 2^32
+groups in three dimensions soon: on an M6 one ran on for minutes after its process had ended, and ray
+queries of all other processes took many times as long. A guest that dispatches by the application's
+numbers (`vkCmdTraceRaysIndirectKHR`) therefore writes them by a kernel that holds them to
+`maxRayDispatchInvocationCount`, and frees the memory of the arguments only when the dispatch is done.
+
+**Order.** `S_BARRIER` and fences, with these stages:
+
+| Before | After | Stages |
+|---|---|---|
+| build, update or copy of a structure | trace | `ACCELERATION_STRUCTURE` before `DISPATCH`; the helper adds what its own part of a build ran in |
+| dispatch that writes a size, a table or a stack | trace that reads it | `DISPATCH` before `DISPATCH`: Metal reads indirect arguments in the stage of their dispatch |
+| trace | build into the same memory | `DISPATCH` before `ACCELERATION_STRUCTURE` |
+
+Each may stand in the encoder (`KOSM_BARRIER_ENCODER_STAGES`), at the end of the one before
+(`KOSM_BARRIER_STAGES`) or at the begin of the one behind (`KOSM_BARRIER_QUEUE_STAGES`). Between queues
+the order is an event's, `QUEUE_SIGNAL` and `QUEUE_WAIT`; a trace needs no `KOSM_COMMIT_AS`. After a
+build of a top structure the encoder has no pipeline (above): the guest sets it again before it traces.
+
+**Large kernels.** A blob has at most 256 MiB, and is checked in the helper's own copy. The copies that
+wait for the workers have 512 MiB in all, over every context; the library after that is made by the
+ring thread itself, which holds the ring back meanwhile and is no error. The cache of libraries keeps no
+more than 256 of them, nor more than 512 MiB of blobs. A pipeline may be destroyed while it builds or runs,
+and a close does not sit through a pipeline's build.
+
+`kosm_host_fuzz rt-pipeline` runs all of this against Metal.
 
 ### Sparse buffers
 
