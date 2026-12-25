@@ -1948,6 +1948,14 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       uint32_t *resume_ids = NULL;
       if (num_resumes > 0) {
          resume_ids = ralloc_array(tmp_ctx, uint32_t, num_resumes);
+         if (!resume_ids) {
+            util_dynarray_fini(&ctx.main_cases);
+            util_dynarray_fini(&ctx.anyhit_cases);
+            util_dynarray_fini(&ctx.isec_cases);
+            ralloc_free(tmp_ctx);
+            ralloc_free(ctx.uber);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
          for (uint32_t r = 0; r < num_resumes; r++) {
             resume_ids[r] = p_atomic_inc_return(&dev->rt.next_shader_id);
             max_stage_stack = MAX2(max_stage_stack,
