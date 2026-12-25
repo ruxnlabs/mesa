@@ -93,6 +93,8 @@ enum kosm_type {
    KOSM_T_SYNC,
    KOSM_T_COUNTER_HEAP,
    KOSM_T_ACCELERATION_STRUCTURE,
+   KOSM_T_AS_GEO_REGION,
+   KOSM_T_AS_EXTERNAL,
 };
 
 #define KOSM_OBJ_POOLED    (1u << 31)
@@ -465,6 +467,11 @@ struct kosm_cmdbuf {
    uint32_t multi_slots;        /* S_MULTI_PREPARE slots used in this render encoder */
    uint32_t multi_waiting;      /* summed max_count across prepared slots in this render encoder */
    bool mesh_body;              /* between S_MESH_RANGE and S_MESH_NEXT */
+   bool has_as;                 /* stream carries RT v2 AS records (KOSM_COMMIT_AS) */
+   struct util_dynarray data_chunks; /* struct kosm_chunk: AS2 geometry arrays */
+   struct kosm_chunk geo_cur;
+   uint32_t geo_used;
+   bool geo_has_cur;
 };
 
 struct kosm_hoist {
@@ -617,6 +624,21 @@ struct kosm_region *kosm_region_new(struct kosm_device *dev, uint64_t size,
                                   uint32_t flags);
 void kosm_region_free(struct kosm_device *dev, struct kosm_region *region);
 uint64_t kosm_value_wait(struct kosm_device *dev, uint32_t id, uint32_t serial);
+uint64_t kosm_value_wait_status(struct kosm_device *dev, uint32_t id,
+                                uint32_t serial, uint32_t *status_out);
+void kosm_release_value_id(struct kosm_device *dev, uint32_t id);
+const struct kosm_rt_caps *kosm_device_rt_caps(struct kosm_device *dev);
+bool kosm_device_has_rt_v2(struct kosm_device *dev);
+bool kosm_device_has_rt_render(struct kosm_device *dev);
+void kosm_device_wait_idle(struct kosm_device *dev);
+bool kosm_query_as_sizes2(struct kosm_device *dev, uint32_t type,
+                          uint32_t flags, uint32_t count,
+                          const struct kosm_as_geometry *geoms,
+                          uint64_t *as_size_out, uint64_t *build_scratch_out,
+                          uint64_t *update_scratch_out, uint32_t *status_out);
+struct kosm_named *kosm_create_as2(struct kosm_device *dev, uint32_t type,
+                                   uint64_t size, uint64_t *resource_id_out,
+                                   uint64_t *token_out, uint32_t *status_out);
 bool kosm_blob_prepare(struct kosm_device *dev, const void *data, size_t size,
                        struct kosm_ref *ref, struct kosm_region **region_out);
 void kosm_blob_written(struct kosm_device *dev, struct kosm_region *region,
@@ -626,6 +648,16 @@ void kosm_blob_written(struct kosm_device *dev, struct kosm_region *region,
 void kosm_build_geometry(mtl_command_buffer *cmd, struct kosm_named *as,
                          uint32_t shape, uint32_t count, bool opaque,
                          uint64_t input, uint64_t scratch);
+void kosm_s_build_as2(mtl_compute_encoder *encoder, struct kosm_named *dst,
+                      struct kosm_named *src, bool update, uint32_t type,
+                      uint32_t flags, uint32_t count,
+                      const struct kosm_as_geometry *geoms, uint64_t instances,
+                      uint64_t scratch, uint64_t scratch_bytes);
+void kosm_s_copy_as(mtl_compute_encoder *encoder, uint32_t mode,
+                    struct kosm_named *src, struct kosm_named *dst);
+void kosm_s_write_as_size(mtl_compute_encoder *encoder, struct kosm_named *as,
+                          uint64_t dst_addr);
+void kosm_cmdbuf_retain(mtl_command_buffer *cmd, void *obj);
 bool kosm_chunk_get(struct kosm_device *dev, struct kosm_chunk *chunk);
 void kosm_chunks_reclaim_locked(struct kosm_device *dev);
 
