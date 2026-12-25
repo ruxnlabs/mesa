@@ -3359,8 +3359,20 @@ kk_try_kosm_multi_indirect(struct kk_cmd_buffer *cmd,
                                  index_range.addr, index_range.range,
                                  data->indirect_command.addr, count_addr,
                                  data->indirect_command.stride,
-                                 data->draw_count))
-      return false;
+                                 data->draw_count)) {
+      if (!kosm_multi_draw_needs_split(enc, data->draw_count))
+         return false;
+      cs_suspend_render(cmd);
+      kk_flush_gfx_state(cmd);
+      enc = cs_get_render(cmd);
+      if (!enc ||
+          !kosm_multi_draw_indirect(enc, prim, data->indexed, idx_type,
+                                    index_range.addr, index_range.range,
+                                    data->indirect_command.addr, count_addr,
+                                    data->indirect_command.stride,
+                                    data->draw_count))
+         return false;
+   }
 
    if (cmd->state.shaders[MESA_SHADER_FRAGMENT])
       kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
