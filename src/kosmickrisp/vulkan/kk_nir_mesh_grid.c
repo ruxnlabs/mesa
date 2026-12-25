@@ -7,7 +7,7 @@
 /* Distinguish the Metal grid limit from the Vulkan minimum. Also handle
  * task-payload atomics, which have no object-data equivalents in Metal. */
 bool
-kk_nir_needs_mesh_grid(nir_shader *task)
+kk_nir_needs_mesh_grid(nir_shader *task, bool check_grid)
 {
    bool candidate = false;
    nir_foreach_block(block, nir_shader_get_entrypoint(task)) {
@@ -21,7 +21,8 @@ kk_nir_needs_mesh_grid(nir_shader *task)
                intr->intrinsic == nir_intrinsic_store_task_payload) &&
               (nir_intrinsic_access(intr) & ACCESS_ATOMIC)))
             return true;
-         if (intr->intrinsic == nir_intrinsic_launch_mesh_workgroups) {
+         if (check_grid &&
+             intr->intrinsic == nir_intrinsic_launch_mesh_workgroups) {
             /* With each axis <=65535, the only oversized legal grid has
              * three power-of-two dimensions. Exclude ordinary small grids. */
             unsigned fixed = 1, unknown = 0;
@@ -176,7 +177,7 @@ lower_launch(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                                          nir_channel(b, grid, 2), side),
                              nir_imm_int(b, pair->offset), .align_mul = 16);
       nir_pop_if(b, NULL);
-      nir_intrinsic_set_range(intr, pair->offset + 16);
+      nir_intrinsic_set_range(intr, MAX2(nir_intrinsic_range(intr), pair->offset + 16));
    }
    nir_src_rewrite(&intr->src[0], tile);
    return true;

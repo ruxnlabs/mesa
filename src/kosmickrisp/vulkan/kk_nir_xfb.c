@@ -481,33 +481,60 @@ build_mesh_batches(nir_builder *b)
    nir_def *dst = load_arg(b, offsetof(struct kk_mesh_batches_args, dst), 64, NULL);
    nir_def *cap = load_arg(b, offsetof(struct kk_mesh_batches_args, capacity), 32, NULL);
    nir_def *grid = nir_load_global(b, 3, 32, src, .align_mul = 4);
-   nir_def *n = nir_imul(b, nir_channel(b, grid, 0), nir_channel(b, grid, 1));
-   n = nir_imul(b, n, nir_channel(b, grid, 2));
+   nir_def *n64 = nir_imul(b, nir_u2u64(b, nir_channel(b, grid, 0)),
+                           nir_u2u64(b, nir_channel(b, grid, 1)));
+   n64 = nir_imul(b, n64, nir_u2u64(b, nir_channel(b, grid, 2)));
+   nir_def *n = nir_u2u32(b, nir_umin(b, n64, nir_imm_int64(b, 1ull << 22)));
    nir_def *streamed = load_arg(b, offsetof(struct kk_mesh_batches_args, streamed), 32, NULL);
-   nir_def *start = nir_imul(b, id, cap);
+   nir_def *one = nir_imm_int(b, 1);
+
    nir_push_if(b, nir_ine_imm(b, streamed, 0));
    /* Reuse one indirect command pair. The first dispatch publishes the
     * count and resets the cursor even on a replay of this command buffer. */
    nir_def *out = load_arg(b, offsetof(struct kk_mesh_batches_args, batch_start), 64, NULL);
+   nir_def *tile_out = load_arg(b, offsetof(struct kk_mesh_batches_args, tile_base), 64, NULL);
+   nir_def *tiles = load_arg(b, offsetof(struct kk_mesh_batches_args, tiles), 32, NULL);
+   nir_def *tile_groups = load_arg(b, offsetof(struct kk_mesh_batches_args, tile_groups), 32, NULL);
    nir_def *cursor = nir_iadd_imm(b, dst, 36);
    nir_push_if(b, nir_ieq_imm(b, out, 0));
-   nir_def *count = nir_udiv(b, nir_iadd(b, n, nir_iadd_imm(b, cap, -1)), cap);
+   nir_def *batches = nir_udiv(b, nir_iadd(b, n, nir_iadd_imm(b, cap, -1)), cap);
+   nir_def *iters64 = nir_imul(b, nir_u2u64(b, batches), nir_u2u64(b, tiles));
+   nir_def *count = nir_u2u32(b, nir_umin(b, iters64, nir_imm_int64(b, 1ull << 22)));
    nir_store_global(b, count, nir_iadd_imm(b, dst, 32), .align_mul = 4);
    nir_store_global(b, nir_imm_int(b, 0), cursor, .align_mul = 4);
    nir_push_else(b, NULL);
    nir_def *index = nir_load_global(b, 1, 32, cursor, .align_mul = 4);
+   nir_push_if(b, nir_ine_imm(b, tile_out, 0));
+   /* Streamed (batch, tile) iteration: capacity == 1. Execute the task
+    * prepass only on tile 0 of active batches so side effects run once. */
+   nir_store_global(b, nir_iadd_imm(b, index, 1), cursor, .align_mul = 4);
+   nir_def *batch = nir_udiv(b, index, tiles);
+   nir_def *tile = nir_umod(b, index, tiles);
+   nir_def *active = nir_ult(b, batch, n);
+   nir_def *run_task = nir_b2i32(b, nir_iand(b, active, nir_ieq_imm(b, tile, 0)));
+   nir_def *run_mesh = nir_b2i32(b, active);
+   nir_store_global(b, batch, out, .align_mul = 4);
+   nir_store_global(b, nir_imul(b, tile, tile_groups), tile_out, .align_mul = 4);
+   nir_store_global(b, nir_vec3(b, run_task, one, one), dst, .align_mul = 16);
+   nir_store_global(b, nir_vec3(b, run_mesh, one, one),
+                    nir_iadd_imm(b, dst, 16), .align_mul = 16);
+   nir_push_else(b, NULL);
    nir_store_global(b, index, out, .align_mul = 4);
    nir_store_global(b, nir_iadd(b, index, cap), cursor, .align_mul = 4);
-   nir_pop_if(b, NULL);
-   nir_def *next = nir_if_phi(b, start, index);
-   nir_pop_if(b, NULL);
-   start = nir_if_phi(b, next, start);
-   n = nir_umin(b, cap, nir_usub_sat(b, n, start));
-   dst = nir_iadd(b, dst, nir_u2u64(b, nir_imul_imm(b, id, 32)));
-   nir_def *one = nir_imm_int(b, 1);
-   nir_store_global(b, nir_vec3(b, n, one, one), dst, .align_mul = 16);
-   nir_store_global(b, nir_vec3(b, nir_ishl_imm(b, n, 1), one, one),
+   nir_def *ms = nir_umin(b, cap, nir_usub_sat(b, n, index));
+   nir_store_global(b, nir_vec3(b, ms, one, one), dst, .align_mul = 16);
+   nir_store_global(b, nir_vec3(b, nir_ishl_imm(b, ms, 1), one, one),
                     nir_iadd_imm(b, dst, 16), .align_mul = 16);
+   nir_pop_if(b, NULL);
+   nir_pop_if(b, NULL);
+   nir_push_else(b, NULL);
+   nir_def *start = nir_imul(b, id, cap);
+   nir_def *mn = nir_umin(b, cap, nir_usub_sat(b, n, start));
+   nir_def *out_dst = nir_iadd(b, dst, nir_u2u64(b, nir_imul_imm(b, id, 32)));
+   nir_store_global(b, nir_vec3(b, mn, one, one), out_dst, .align_mul = 16);
+   nir_store_global(b, nir_vec3(b, nir_ishl_imm(b, mn, 1), one, one),
+                    nir_iadd_imm(b, out_dst, 16), .align_mul = 16);
+   nir_pop_if(b, NULL);
 }
 
 /* One thread for each entry: *dst = max(*src - sub, 0) / div. */

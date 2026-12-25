@@ -3993,50 +3993,122 @@ kk_CmdDrawIndirectByteCount2EXT(
 }
 
 #if KK_REMOTE
+static bool
+kk_cmd_ensure_mesh_replay_event(struct kk_cmd_buffer *cmd)
+{
+   if (!cmd->simultaneous_use || cmd->mesh_replay_event)
+      return true;
+   cmd->mesh_replay_event =
+      mtl_new_shared_event(kk_cmd_buffer_device(cmd)->mtl_handle);
+   if (!cmd->mesh_replay_event) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+   return true;
+}
+
+static void
+kk_mesh_flush_chained_to_compute(struct kk_cmd_buffer *cmd)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+   enum mtl_stages chained =
+      (cmd->barrier.chained_stages[mtl_stage_to_index(MTL_STAGE_OBJECTS)] |
+       cmd->barrier.chained_stages[mtl_stage_to_index(MTL_STAGE_MESH)]) &
+      enabled_stages;
+   if (!chained)
+      return;
+
+   mtl_compute_encoder *enc = cs_get_compute(cmd);
+   mtl_barrier_after_queue_stages(enc, chained, MTL_STAGE_DISPATCH,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   enum mtl_stages used_stages = mtl_compute_used_stages(enc);
+   if (chained & used_stages) {
+      mtl_barrier_after_encoder_stages(enc, chained & used_stages,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
+}
+
+static void
+kk_mesh_clear_stage_chains(struct kk_cmd_buffer *cmd)
+{
+   if (cmd->state.shaders[MESA_SHADER_FRAGMENT])
+      kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_MESH);
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_OBJECTS);
+}
+
 /* Keep a fixed scratch ceiling even for a full 16 KiB payload and a
- * device-generated draw count. Each encoder boundary orders the previous
- * mesh readers before reuse by the next batch of compute writers. */
+ * device-generated draw count. Explicit stage barriers order compute
+ * producers before render readers and render readers before subsequent
+ * batch/tile/draw scratch reuse. */
 static void
 kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
                      const uint32_t grid[3], uint64_t address, uint64_t stride,
                      uint32_t count)
 {
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   const uint64_t max_buf_size =
+      kk_device_physical(dev)->vk.properties.maxBufferSize;
+   const enum mtl_stages enabled_stages = kk_enabled_stages(dev);
    const unsigned bytes = mesh->info.mesh_record_bytes;
    const uint32_t *local = mesh->info.task_local_size;
    const struct mtl_size tg = {local[0], local[1], local[2]};
    const uint32_t one[] = {1, 1, 1};
-   uint32_t total = grid ? grid[0] * grid[1] * grid[2] : (1u << 22);
-   uint32_t capacity = bytes ? MIN2(total, KK_MESH_BATCH_BYTES / bytes) : total;
+   const uint64_t total64 =
+      grid ? (uint64_t)grid[0] * grid[1] * grid[2] : (1ull << 22);
+   if (!total64)
+      return;
+   if (total64 > (1ull << 22)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   const uint32_t total = (uint32_t)total64;
+   const uint32_t batch_cap = (uint32_t)MIN2(KK_MESH_BATCH_BYTES, max_buf_size);
+   uint32_t capacity = bytes ? MIN2(total, batch_cap / bytes) : total;
    const unsigned group_bytes = mesh->info.mesh_spill_bytes;
    const unsigned bound = mesh->info.mesh_groups_per_task;
    const unsigned tile_groups = kk_mesh_tile_groups(bound, group_bytes);
    const unsigned tiles = tile_groups ? DIV_ROUND_UP(bound, tile_groups) : 1;
    const unsigned spill = (tile_groups ? tile_groups : bound) * group_bytes;
+   const bool paired = bytes && tiles == 1;
    if (tile_groups)
       capacity = 1;
    else if (spill)
-      capacity = MIN2(capacity, KK_MESH_BATCH_BYTES / spill);
-   if (!capacity)
+      capacity = MIN2(capacity, batch_cap / spill);
+   /* Keep flattened object launches within Metal's 16-bit X dimension. */
+   capacity = MIN2(capacity, paired ? (65535u / 2u) : 65535u);
+   if (!capacity) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
+   }
    uint32_t batches = DIV_ROUND_UP(total, capacity);
-   const bool stream = (uint64_t)batches * tiles > 4096;
-   if (stream && !kosm_device_supports_mesh_range(kk_cmd_buffer_device(cmd)->mtl_handle)) {
+   const bool stream =
+      (uint64_t)batches * tiles > 4096 ||
+      (batches > 1 && (uint64_t)count * batches * tiles > 4096);
+   if (stream && !kosm_device_supports_mesh_range(dev->mtl_handle)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
+   /* Stream both batches and tiles in a single body when unrolling tiles
+    * would bloat the stream. Keep small tile counts unrolled so batch counts
+    * up to 2^22 still fit inside S_MESH_RANGE's 2^22 iteration limit. */
+   const bool stream_tiles =
+      stream && tiles > 64 && (!grid || (uint64_t)total * tiles <= (1ull << 22));
+   const uint32_t body_tiles = stream_tiles ? 1u : tiles;
+
    struct kk_graphics_state *gfx = &cmd->state.gfx;
    if (spill) {
-      /* Every batch ends the previous render encoder. A stage barrier
-       * inside that encoder would leave tile-local fragment reads pending. */
-      if ((uint64_t)capacity * spill >
-          kk_device_physical(kk_cmd_buffer_device(cmd))->vk.properties.maxBufferSize) {
+      const uint64_t spill_needed = (uint64_t)capacity * spill;
+      if (spill_needed > max_buf_size) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
-      if (capacity * spill > gfx->mesh_spill_capacity) {
-         uint32_t size = capacity * spill;
+      if (spill_needed > gfx->mesh_spill_capacity) {
+         uint32_t size = (uint32_t)spill_needed;
          if (size <= (64u << 20))
-            size = util_next_power_of_two(size);
+            size = (uint32_t)MIN2((uint64_t)util_next_power_of_two(size), max_buf_size);
          struct kk_ptr p = kk_pool_alloc_gpu(cmd, size, 16);
          if (!p.gpu)
             return;
@@ -4044,15 +4116,27 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
          gfx->mesh_spill_capacity = size;
       }
       gfx->per_draw_data.mesh_spill = gfx->mesh_spill_buffer;
-      gfx->per_draw_data.mesh_spill_size = capacity * spill;
+      gfx->per_draw_data.mesh_spill_size = (uint32_t)spill_needed;
+   } else {
+      gfx->per_draw_data.mesh_spill = 0u;
+      gfx->per_draw_data.mesh_spill_size = 0u;
    }
-   if (capacity * bytes > gfx->mesh_record_capacity) {
-      uint32_t size = util_next_power_of_two(capacity * bytes);
-      struct kk_ptr records = kk_pool_alloc_gpu(cmd, size, 16);
-      if (!records.gpu)
+   if (bytes) {
+      const uint64_t rec_needed = (uint64_t)capacity * bytes;
+      if (rec_needed > max_buf_size) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
-      gfx->mesh_record_buffer = records.gpu;
-      gfx->mesh_record_capacity = size;
+      }
+      if (rec_needed > gfx->mesh_record_capacity) {
+         uint32_t size = (uint32_t)rec_needed;
+         if (size <= (64u << 20))
+            size = (uint32_t)MIN2((uint64_t)util_next_power_of_two(size), max_buf_size);
+         struct kk_ptr records = kk_pool_alloc_gpu(cmd, size, 16);
+         if (!records.gpu)
+            return;
+         gfx->mesh_record_buffer = records.gpu;
+         gfx->mesh_record_capacity = size;
+      }
    }
    struct kk_ptr commands = {0};
    if (grid) {
@@ -4073,25 +4157,46 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
    if (desc->push_dirty)
       kk_cmd_buffer_flush_push_descriptors(cmd, desc);
    if (desc->root_dirty ||
-       (!desc->root.addr && (kk_cmd_buffer_device(cmd)->atomic_locks ||
-          kk_cmd_buffer_device(cmd)->vk.physical->supported_features.pipelineStatisticsQuery)))
+       (!desc->root.addr && (dev->atomic_locks ||
+          dev->vk.physical->supported_features.pipelineStatisticsQuery)))
       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (desc->root.addr)
       kk_cmd_bind_root_to_argument_table(cmd, desc->root.addr);
 
+   kk_mesh_flush_chained_to_compute(cmd);
+
+   const enum mtl_stages render_stages =
+      (MTL_STAGE_OBJECTS | MTL_STAGE_MESH | MTL_STAGE_FRAGMENT) & enabled_stages;
+   const enum mtl_stages reuse_before =
+      (MTL_STAGE_DISPATCH | MTL_STAGE_OBJECTS | MTL_STAGE_MESH |
+       MTL_STAGE_FRAGMENT) & enabled_stages;
+
    for (uint32_t i = 0; i < count; ++i) {
       uint64_t src = address + (uint64_t)i * stride;
       struct kk_mesh_batches_args args = {
-         .src = src, .dst = commands.gpu, .capacity = capacity, .streamed = stream,
+         .src = src,
+         .dst = commands.gpu,
+         .capacity = capacity,
+         .streamed = stream,
+         .tiles = stream_tiles ? tiles : 1u,
+         .tile_groups = tile_groups,
       };
       if (!grid) {
          if (stream) {
             /* Consume attachment clears exactly once, outside the range. */
-            cs_get_render(cmd);
+            if (i == 0 && gfx->need_to_start_render_pass)
+               cs_get_render(cmd);
             batches = 1;
          }
          kk_dispatch_xfb_kernel(cmd, KK_KERNEL_MESH_BATCHES, batches, &args, sizeof(args));
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
          if (stream) {
+            if (cmd->metal.compute) {
+               mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                        enabled_stages,
+                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+            }
             cs_end(cmd);
             kosm_mesh_range(cmd->metal.cmd_buf, commands.gpu + 32);
          }
@@ -4102,8 +4207,7 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
          uint64_t indirect = commands.gpu + j * 32;
          /* A task that produces more than one tile keeps its record alive
           * across renders. Only the first tile executes application task code. */
-         const bool paired = bytes && tiles == 1;
-         for (uint32_t t = 0; t < tiles; ++t) {
+         for (uint32_t t = 0; t < body_tiles; ++t) {
             cs_suspend_render(cmd);
             gfx->per_draw_data.mesh_records = gfx->mesh_record_buffer;
             gfx->per_draw_data.mesh_grid_addr = src;
@@ -4115,6 +4219,9 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
                return;
             if (stream && !t) {
                args.batch_start = params + offsetof(struct kk_per_draw_data, mesh_batch_start);
+               args.tile_base = stream_tiles
+                  ? params + offsetof(struct kk_per_draw_data, mesh_tile_base)
+                  : 0u;
                kk_dispatch_xfb_kernel(cmd, KK_KERNEL_MESH_BATCHES, 1, &args, sizeof(args));
             }
             if (bytes && !t) {
@@ -4124,6 +4231,15 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
                   mtl_dispatch_threads(enc, (struct mtl_size){groups * tg.x, tg.y, tg.z}, tg);
                else
                   mtl_dispatch_threadgroups_with_indirect_buffer(enc, indirect, tg);
+               kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
+            }
+            if (cmd->metal.compute) {
+               /* Make batch indirect commands, per-draw batch/tile state, task
+                * records, and task SSBO/atomic writes visible to object/mesh
+                * and subsequent stages. */
+               mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                        enabled_stages,
+                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
             }
 
             kk_flush_gfx_state(cmd);
@@ -4136,8 +4252,13 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
                kosm_draw_mesh(render, (uint32_t[]){paired ? 2 * groups : groups, 1, 1}, one,
                               mesh->info.mesh_local_size);
             else
-               kosm_draw_mesh_indirect(render, indirect + (paired ? 16 : 0), one,
-                                       mesh->info.mesh_local_size);
+               kosm_draw_mesh_indirect(render,
+                                       indirect + ((paired || stream_tiles) ? 16 : 0),
+                                       one, mesh->info.mesh_local_size);
+            /* Order object/mesh/fragment readers of mesh_records and mesh_spill
+             * before the next tile, batch, streamed replay, or draw reuses them. */
+            mtl_barrier_after_stages(render, render_stages, reuse_before,
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
          }
       }
       if (stream) {
@@ -4146,15 +4267,18 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
          kosm_mesh_next(cmd->metal.cmd_buf);
       }
    }
+
+   kk_mesh_clear_stage_chains(cmd);
 }
 
 static void
 kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t address,
                   uint64_t stride, uint32_t count)
 {
-   if (!count)
+   if (!count || !cmd->state.shaders[MESA_SHADER_MESH])
       return;
-   struct kk_physical_device *pdev = kk_device_physical(kk_cmd_buffer_device(cmd));
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   struct kk_physical_device *pdev = kk_device_physical(dev);
    const struct kk_conditional_rendering_state *cond = &cmd->state.cond_render;
    if ((!grid || cond->enabled) && pdev->info.gpu_apple_family < 9) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -4164,10 +4288,13 @@ kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t ad
       /* Apply the predicate on the GPU before splitting a grid or
        * launching any task side effects. Keep the original draw IDs. */
       const unsigned size = sizeof(VkDrawMeshTasksIndirectCommandEXT);
-      if (count > UINT32_MAX / size || (!grid && stride / 4 > UINT32_MAX)) {
+      if (count > UINT32_MAX / size ||
+          (!grid && (stride / 4 > UINT32_MAX || (count > 1 && (stride & 3u))))) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
+      if (!kk_cmd_ensure_mesh_replay_event(cmd))
+         return;
       if (grid) {
          address = kk_pool_upload(cmd, grid, size, 4).gpu;
          if (!address)
@@ -4178,12 +4305,21 @@ kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t ad
       struct kk_ptr patched = kk_pool_alloc(cmd, count * size, 4);
       if (!patched.gpu)
          return;
+      kk_mesh_flush_chained_to_compute(cmd);
       if (cond->inverted) {
          libkk_predicate_indirect_eq_zero(cmd, kk_grid_1d(count), true, patched.gpu,
                                           address, cond->address, size / 4, stride / 4);
       } else {
          libkk_predicate_indirect_neq_zero(cmd, kk_grid_1d(count), true, patched.gpu,
                                            address, cond->address, size / 4, stride / 4);
+      }
+      if (cmd->metal.compute) {
+         mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                          MTL_STAGE_DISPATCH,
+                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                  kk_enabled_stages(dev),
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       }
       address = patched.gpu;
       stride = size;
@@ -4194,15 +4330,12 @@ kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t ad
    const struct kk_shader_info *mesh = &cmd->state.shaders[MESA_SHADER_MESH]->info;
    const uint32_t *mesh_tg = mesh->mesh_local_size;
    /* Replays of the same remote stream use the same scratch addresses.
-    * Order only streams with writable private records on the single queue. */
-   if ((mesh->mesh_record_bytes || mesh->mesh_spill_bytes) &&
-       cmd->simultaneous_use && !cmd->mesh_replay_event) {
-      cmd->mesh_replay_event = mtl_new_shared_event(kk_cmd_buffer_device(cmd)->mtl_handle);
-      if (!cmd->mesh_replay_event) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-   }
+    * Order streams with writable private records or patched indirect commands
+    * on the single queue. */
+   if ((mesh->mesh_record_bytes || mesh->mesh_spill_bytes ||
+        (!grid && mesh->pair_mesh_grid)) &&
+       !kk_cmd_ensure_mesh_replay_event(cmd))
+      return;
    if (mesh->mesh_record_bytes || mesh->mesh_spill_bytes) {
       kk_draw_mesh_records(cmd, cmd->state.shaders[MESA_SHADER_MESH],
                            grid, address, stride, count);
@@ -4211,7 +4344,11 @@ kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t ad
    uint32_t paired[3];
    if (mesh->pair_mesh_grid) {
       if (grid) {
-         paired[0] = 2 * grid[0];
+         if (grid[0] > UINT32_MAX / 2u) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+         }
+         paired[0] = 2u * grid[0];
          paired[1] = grid[1];
          paired[2] = grid[2];
          grid = paired;
@@ -4224,10 +4361,16 @@ kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t ad
          struct kk_ptr tmp = kk_pool_alloc(cmd, count * size, 4);
          if (unlikely(!tmp.gpu))
             return;
+         kk_mesh_flush_chained_to_compute(cmd);
          const struct kk_pair_mesh_args args = {
             .src = address, .dst = tmp.gpu, .stride = stride,
          };
          kk_dispatch_xfb_kernel(cmd, KK_KERNEL_PAIR_MESH_GRID, count, &args, sizeof(args));
+         if (cmd->metal.compute) {
+            mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                     kk_enabled_stages(dev),
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         }
          address = tmp.gpu;
          stride = size;
       }
@@ -4247,6 +4390,7 @@ kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t ad
       else
          kosm_draw_mesh_indirect(enc, address + (uint64_t)i * stride, object_tg, mesh_tg);
    }
+   kk_mesh_clear_stage_chains(cmd);
 }
 
 static void
@@ -4282,6 +4426,12 @@ kk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
                                 const VkDrawIndirect2InfoKHR *info)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   if (!info->drawCount)
+      return;
+   if (info->drawCount > 1 && (info->addressRange.stride & 3u)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
    kk_draw_mesh(cmd, NULL, info->addressRange.address, info->addressRange.stride,
                 info->drawCount);
 }
@@ -4293,18 +4443,36 @@ kk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    if (!info->maxDrawCount)
       return;
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   struct kk_physical_device *pdev = kk_device_physical(dev);
+   if (pdev->info.gpu_apple_family < 9) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
    const unsigned size = sizeof(VkDrawMeshTasksIndirectCommandEXT);
-   if (info->maxDrawCount > UINT32_MAX / size) {
+   if (info->maxDrawCount > UINT32_MAX / size ||
+       info->addressRange.stride / 4 > UINT32_MAX ||
+       (info->maxDrawCount > 1 && (info->addressRange.stride & 3u))) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
    }
+   if (!kk_cmd_ensure_mesh_replay_event(cmd))
+      return;
    struct kk_ptr patched = kk_pool_alloc(cmd, info->maxDrawCount * size, 4);
    if (!patched.gpu)
       return;
    libkk_predicate_indirect_gt_draw_id(cmd, kk_grid_1d(info->maxDrawCount), true,
                                        patched.gpu, info->addressRange.address,
                                        info->countAddressRange.address, size / 4,
-                                       info->addressRange.stride / 4);
+                                       (uint32_t)(info->addressRange.stride / 4));
+   if (cmd->metal.compute) {
+      mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                               kk_enabled_stages(dev),
+                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
    kk_draw_mesh(cmd, NULL, patched.gpu, size, info->maxDrawCount);
 }
 #endif

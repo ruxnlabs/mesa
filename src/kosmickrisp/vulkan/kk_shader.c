@@ -1465,8 +1465,8 @@ kk_nir_lower_vertex_id_zero_base(struct nir_shader *nir)
    return progress;
 }
 
-/* Consumes nir */
-static void
+/* Consumes nir. Returns true on success. */
+static bool
 kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
                const struct vk_graphics_pipeline_state *state,
                struct msl_compile_data *data, const bool apply_wa19)
@@ -1484,13 +1484,14 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
    /* A guest has no Metal compiler: src/air writes the library. */
    const uint32_t mesh_groups =
       MIN2(pdev->vk.properties.maxMeshWorkGroupTotalCount, (1u << 22) - 1);
-   if (!kk_compile_air(nir, data, mesh_groups)) {
+   bool ok = kk_compile_air(nir, data, mesh_groups);
+   if (!ok) {
       data->code = NULL;
       data->code_size = 0;
-      data->entrypoint_name = ralloc_strdup(NULL, "main_entrypoint");
+      data->entrypoint_name = NULL;
    }
    ralloc_free(nir);
-   return;
+   return ok;
 #endif
 
    msl_optimize_nir(nir);
@@ -1530,6 +1531,12 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
    }
 
    data->code = nir_to_msl(nir, &translate_options);
+   if (data->code == NULL) {
+      data->code_size = 0;
+      data->entrypoint_name = NULL;
+      ralloc_free(nir);
+      return false;
+   }
    const char *entrypoint_name = nir_shader_get_entrypoint(nir)->function->name;
 
    /* We need to steal so it doesn't get destroyed with the nir. Needs to happen
@@ -1542,6 +1549,7 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
       mesa_logi("%s\n", data->code);
 
    ralloc_free(nir);
+   return true;
 }
 
 #if KK_REMOTE && KK_AIR
@@ -1729,19 +1737,22 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
 
          NIR_PASS(_, capture, nir_lower_global_vars_to_local);
          kk_nir_gs_rast_to_capture(capture, &shader->info.gs);
-         kk_compile_msl(pdev, capture, state,
-                        &shader->gs_xfb[KK_XFB_PASS_CAPTURE], apply_wa19);
+         if (!kk_compile_msl(pdev, capture, state,
+                             &shader->gs_xfb[KK_XFB_PASS_CAPTURE], apply_wa19))
+            result = vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
 
          kk_nir_optimize_pre_gs(pre_gs);
-         kk_compile_msl(pdev, pre_gs, state,
-                        &shader->gs_xfb[KK_XFB_PASS_PRE_GS], false);
+         if (!kk_compile_msl(pdev, pre_gs, state,
+                             &shader->gs_xfb[KK_XFB_PASS_PRE_GS], false))
+            result = vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
 
          if (count) {
             count->info.stage = MESA_SHADER_COMPUTE;
             memset(&count->info.cs, 0, sizeof(count->info.cs));
             count->xfb_info = NULL;
-            kk_compile_msl(pdev, count, state,
-                           &shader->gs_xfb[KK_XFB_PASS_COUNT], apply_wa19);
+            if (!kk_compile_msl(pdev, count, state,
+                                &shader->gs_xfb[KK_XFB_PASS_COUNT], apply_wa19))
+               result = vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
          }
          count = pre_gs = NULL;
 
@@ -1775,7 +1786,8 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
       nir->info.stage = MESA_SHADER_COMPUTE;
       memset(&nir->info.cs, 0, sizeof(nir->info.cs));
       nir->xfb_info = NULL;
-      kk_compile_msl(pdev, nir, state, &shader->gs_main, apply_wa19);
+      if (!kk_compile_msl(pdev, nir, state, &shader->gs_main, apply_wa19))
+         result = vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
 
       /* From here on, nir is the rasterization VS of the GS */
       nir = rast;
@@ -1794,7 +1806,9 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
    /* KK_WORKAROUND_19 Only the stage that feeds geometry will be dispatched
     * through the buggy Metal entry point. */
    apply_wa19 &= next_stage == MESA_SHADER_GEOMETRY;
-   kk_compile_msl(pdev, nir, state, &shader->msl_data[stage], apply_wa19);
+   if (!kk_compile_msl(pdev, nir, state, &shader->msl_data[stage], apply_wa19) &&
+       result == VK_SUCCESS)
+      result = vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
 
    if (result != VK_SUCCESS) {
       kk_shader_destroy(&dev->vk, shader, pAllocator);
@@ -1926,12 +1940,19 @@ kk_compile_compute_pipeline(struct kk_device *device,
                             uint32_t local_size_threads,
                             mtl_compute_pipeline_state **pipe)
 {
+   if (data->entrypoint_name == NULL)
+      return VK_ERROR_INVALID_SHADER_NV;
+
    mtl_library *library = kk_new_library(device, data);
    if (library == NULL)
       return VK_ERROR_INVALID_SHADER_NV;
 
    mtl_function_descriptor *function =
       mtl_new_library_function_descriptor(library, data->entrypoint_name);
+   if (function == NULL) {
+      mtl_release(library);
+      return VK_ERROR_INVALID_SHADER_NV;
+   }
 #if KK_METAL
    mtl_compute_pipeline_state *pipeline =
       device->mtl_archive
@@ -2201,9 +2222,14 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
     * previous stage. This means that any shader before that needs to be a
     * compute pipeline to be launched before the render pipeline. */
    uint32_t stages_bits = vs->info.vs.additional_stages_bits;
-   pipe->gfx.pre_render_count = vs_stage == MESA_SHADER_MESH ? 0 :
-                                util_bitcount(stages_bits) - 1u;
-   for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i) {
+   uint32_t pre_count =
+      (vs_stage == MESA_SHADER_MESH || !stages_bits)
+         ? 0u
+         : (uint32_t)util_bitcount(stages_bits) - 1u;
+   if (pre_count > ARRAY_SIZE(pipe->gfx.pre_render))
+      return VK_ERROR_INVALID_SHADER_NV;
+   pipe->gfx.pre_render_count = 0u;
+   for (uint32_t i = 0u; i < pre_count; ++i) {
       uint32_t local_thread_size = vs_stage == MESA_SHADER_TESS_CTRL
                                       ? vs->info.vs.tess_local_thread_size
                                       : KK_POLY_WG_SIZE;
@@ -2213,16 +2239,18 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
 
       if (result != VK_SUCCESS)
          return VK_ERROR_INVALID_SHADER_NV;
+      pipe->gfx.pre_render_count = i + 1u;
       vs_stage = u_bit_scan(&stages_bits);
    }
 
    if (vs_stage == MESA_SHADER_MESH && vs->info.mesh_record_bytes) {
       const uint32_t *local = vs->info.task_local_size;
       const struct msl_compile_data *pre = &vs->msl_data[MESA_SHADER_COMPUTE];
-      if (!pre->code)
+      const uint64_t threads = (uint64_t)local[0] * local[1] * local[2];
+      if (!pre->code || !threads || threads > UINT32_MAX)
          return VK_ERROR_INVALID_SHADER_NV;
-      result = kk_compile_compute_pipeline(device, pre, local[0] * local[1] * local[2],
-                                            &pipe->gfx.pre_render[0]);
+      result = kk_compile_compute_pipeline(device, pre, (uint32_t)threads,
+                                           &pipe->gfx.pre_render[0]);
       if (result != VK_SUCCESS)
          return result;
       pipe->gfx.pre_render_count = 1;
@@ -2232,11 +2260,14 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
     * pairs with the FS. */
    if (vs->info.vs.additional_stages_bits &
        BITFIELD_BIT(MESA_SHADER_GEOMETRY)) {
+      if (pipe->gfx.pre_render_count >= ARRAY_SIZE(pipe->gfx.pre_render))
+         return VK_ERROR_INVALID_SHADER_NV;
       result = kk_compile_compute_pipeline(
          device, &vs->gs_main, KK_POLY_WG_SIZE,
-         &pipe->gfx.pre_render[pipe->gfx.pre_render_count++]);
+         &pipe->gfx.pre_render[pipe->gfx.pre_render_count]);
       if (result != VK_SUCCESS)
          return VK_ERROR_INVALID_SHADER_NV;
+      pipe->gfx.pre_render_count++;
 
       /* poly's pre-GS kernel is one thread */
       for (uint32_t pass = 0u; pass < KK_XFB_PASS_NUM; ++pass) {
@@ -2252,6 +2283,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
    }
 
    const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
+   if (vs_data->entrypoint_name == NULL)
+      return VK_ERROR_INVALID_SHADER_NV;
    mtl_library *vertex_library = kk_new_library(device, vs_data);
    if (vertex_library == NULL)
       return VK_ERROR_INVALID_SHADER_NV;
@@ -2259,8 +2292,16 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
    mtl_function_descriptor *vertex_function =
       mtl_new_library_function_descriptor(vertex_library,
                                           vs_data->entrypoint_name);
+   if (vertex_function == NULL) {
+      result = VK_ERROR_INVALID_SHADER_NV;
+      goto destroy_vertex;
+   }
 
    const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+   if (fs_data->entrypoint_name == NULL) {
+      result = VK_ERROR_INVALID_SHADER_NV;
+      goto destroy_vertex;
+   }
    mtl_library *fragment_library = kk_new_library(device, fs_data);
    if (fragment_library == NULL) {
       result = VK_ERROR_INVALID_SHADER_NV;
@@ -2269,9 +2310,17 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
    mtl_function_descriptor *fragment_function =
       mtl_new_library_function_descriptor(fragment_library,
                                           fs_data->entrypoint_name);
+   if (fragment_function == NULL) {
+      result = VK_ERROR_INVALID_SHADER_NV;
+      goto destroy_fragment;
+   }
 
    mtl_render_pipeline_descriptor *pipeline_descriptor =
       mtl_new_render_pipeline_descriptor();
+   if (pipeline_descriptor == NULL) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto destroy_fragment;
+   }
    if (vs_stage != MESA_SHADER_MESH)
       mtl_render_pipeline_descriptor_set_vertex_shader(pipeline_descriptor,
                                                        vertex_function);
@@ -2325,11 +2374,12 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
          pipeline_descriptor, vs->info.vs.sample_count);
    }
 
-#if KK_REMOTE
    if (vs_stage == MESA_SHADER_MESH) {
+#if KK_REMOTE
       mtl_function_descriptor *object = NULL;
       const struct msl_compile_data *task = &vs->msl_data[MESA_SHADER_TASK];
-      mtl_library *object_library = kk_new_library(device, task);
+      mtl_library *object_library =
+         task->entrypoint_name ? kk_new_library(device, task) : NULL;
       if (object_library)
          object = mtl_new_library_function_descriptor(object_library, task->entrypoint_name);
       if (object) {
@@ -2340,8 +2390,10 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
       }
       if (object_library)
          mtl_release(object_library);
-   } else
+#else
+      result = VK_ERROR_FEATURE_NOT_PRESENT;
 #endif
+   } else {
 #if KK_METAL
       pipe->gfx.render =
          device->mtl_archive
@@ -2353,14 +2405,18 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
       pipe->gfx.render = mtl_new_render_pipeline(device->mtl_compiler_handle,
                                                  pipeline_descriptor);
 #endif
-   if (pipe->gfx.render == NULL)
+   }
+   if (pipe->gfx.render == NULL && result == VK_SUCCESS)
       result = VK_ERROR_INVALID_SHADER_NV;
 
    mtl_release(pipeline_descriptor);
-   mtl_release(fragment_function);
+destroy_fragment:
+   if (fragment_function)
+      mtl_release(fragment_function);
    mtl_release(fragment_library);
 destroy_vertex:
-   mtl_release(vertex_function);
+   if (vertex_function)
+      mtl_release(vertex_function);
    mtl_release(vertex_library);
 
    return result;
@@ -2583,19 +2639,53 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
 
    uint32_t mesh_spill_bytes = 0;
    uint32_t mesh_groups_per_task = 1;
+   bool has_task = false, has_mesh = false, has_vertex = false;
+   for (uint32_t i = 0; i < total_shaders; ++i) {
+      has_task |= nir_shaders[i]->info.stage == MESA_SHADER_TASK;
+      has_mesh |= nir_shaders[i]->info.stage == MESA_SHADER_MESH;
+      has_vertex |= nir_shaders[i]->info.stage == MESA_SHADER_VERTEX;
+   }
+   if ((has_task && !has_mesh) || (has_mesh && has_vertex)) {
+      for (unsigned i = 0; i < total_shaders; ++i)
+         ralloc_free(nir_shaders[i]);
+      memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+      return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+   }
    if (total_shaders >= 2 &&
        nir_shaders[total_shaders - 2]->info.stage == MESA_SHADER_MESH &&
        nir_shaders[total_shaders - 1]->info.stage == MESA_SHADER_FRAGMENT) {
       nir_shader *mesh = nir_shaders[total_shaders - 2];
       nir_shader *fs = nir_shaders[total_shaders - 1];
-      if (!kk_nir_link_mesh_distances(mesh, fs)) {
+      nir_shader *task =
+         (total_shaders == 3 && nir_shaders[0]->info.stage == MESA_SHADER_TASK)
+            ? nir_shaders[0]
+            : NULL;
+      uint64_t mesh_inv = (uint64_t)mesh->info.workgroup_size[0] *
+                          mesh->info.workgroup_size[1] *
+                          mesh->info.workgroup_size[2];
+      uint64_t task_inv = task ? (uint64_t)task->info.workgroup_size[0] *
+                                    task->info.workgroup_size[1] *
+                                    task->info.workgroup_size[2]
+                               : 1u;
+      bool bad_mesh =
+         !dev->vk.enabled_features.meshShader ||
+         (task && !dev->vk.enabled_features.taskShader) ||
+         !mesh_inv || mesh_inv > pdev->vk.properties.maxMeshWorkGroupInvocations ||
+         mesh->info.shared_size > 32768u ||
+         mesh->info.task_payload_size > pdev->vk.properties.maxTaskPayloadSize ||
+         mesh->info.mesh.max_vertices_out > pdev->vk.properties.maxMeshOutputVertices ||
+         mesh->info.mesh.max_primitives_out > pdev->vk.properties.maxMeshOutputPrimitives ||
+         (task && (!task_inv ||
+                   task_inv > pdev->vk.properties.maxTaskWorkGroupInvocations ||
+                   task->info.shared_size > 32768u ||
+                   task->info.task_payload_size > pdev->vk.properties.maxTaskPayloadSize));
+      if (bad_mesh || !kk_nir_link_mesh_distances(mesh, fs)) {
          for (unsigned i = 0; i < total_shaders; ++i)
             ralloc_free(nir_shaders[i]);
          memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
          return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
       }
-      nir_shader *task = total_shaders == 3 ? nir_shaders[0] : NULL;
-      uint32_t views = state->mv ? state->mv->view_mask : 0;
+      uint32_t views = (state && state->mv) ? state->mv->view_mask : 0;
       if (task)
          kk_nir_mesh_multiview(task, views);
       kk_nir_mesh_multiview(mesh, views);
@@ -2604,7 +2694,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
          for (unsigned i = 0; i < total_shaders; ++i)
             ralloc_free(nir_shaders[i]);
          memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
-         return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+         return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
       }
    }
 
@@ -2613,11 +2703,11 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
    unsigned record_bytes = 0;
 #if KK_REMOTE && KK_AIR
    if (total_shaders >= 2 && nir_shaders[0]->info.stage == MESA_SHADER_TASK &&
-       nir_shaders[1]->info.stage == MESA_SHADER_MESH &&
-       pdev->vk.properties.maxMeshWorkGroupTotalCount >= (1u << 22) - 1) {
+       nir_shaders[1]->info.stage == MESA_SHADER_MESH) {
       nir_shader *task = nir_shaders[0], *mesh = nir_shaders[1];
       bool full_shared = task->info.shared_size > KK_TASK_SHARED_NATIVE;
-      if (full_shared || mesh_spill_bytes || kk_nir_needs_mesh_grid(task)) {
+      bool large_grid = pdev->vk.properties.maxMeshWorkGroupTotalCount >= (1u << 22) - 1;
+      if (full_shared || mesh_spill_bytes || kk_nir_needs_mesh_grid(task, large_grid)) {
          pair_mesh_grid = !full_shared && !mesh_spill_bytes &&
                           kk_nir_pair_mesh_grid(task, mesh);
          if (!pair_mesh_grid) {
@@ -2681,6 +2771,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
 
       nir_shader *gs = kk_nir_passthrough_gs(last, prim, &kk_nir_options);
       if (gs == NULL) {
+         ralloc_free(task_prepass);
          for (uint32_t i = 0u; i < total_shaders; ++i)
             ralloc_free(nir_shaders[i]);
          memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
@@ -2753,19 +2844,29 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
    } else {
       struct kk_shader *owner = shaders[0];
       if (owner->info.stage == MESA_SHADER_TASK)
-         owner = shaders[1];
-      if (task_prepass) {
-         /* The mesh pipeline owns the extra library, including cache
-          * serialization and destruction like its task and fragment stages. */
-         owner->info.mesh_record_bytes = record_bytes;
-         for (unsigned j = 0; j < 3; j++)
-            owner->info.task_local_size[j] = task_prepass->info.workgroup_size[j];
-         owner->info.vs.additional_stages_bits |= BITFIELD_BIT(MESA_SHADER_COMPUTE);
-         kk_compile_msl(pdev, task_prepass, NULL, &owner->msl_data[MESA_SHADER_COMPUTE], false);
+         owner = total_shaders >= 2 ? shaders[1] : NULL;
+      if (!owner || (owner->info.stage != MESA_SHADER_VERTEX &&
+                     owner->info.stage != MESA_SHADER_MESH)) {
+         ralloc_free(task_prepass);
+         result = vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+      } else {
+         if (task_prepass) {
+            /* The mesh pipeline owns the extra library, including cache
+             * serialization and destruction like its task and fragment stages. */
+            owner->info.mesh_record_bytes = record_bytes;
+            for (unsigned j = 0; j < 3; j++)
+               owner->info.task_local_size[j] = task_prepass->info.workgroup_size[j];
+            owner->info.vs.additional_stages_bits |= BITFIELD_BIT(MESA_SHADER_COMPUTE);
+            if (!kk_compile_msl(pdev, task_prepass, NULL,
+                                &owner->msl_data[MESA_SHADER_COMPUTE], false))
+               result = vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+         }
+         if (result == VK_SUCCESS) {
+            gather_graphics_pipeline_create_info(state, shaders, total_shaders, owner);
+            owner->info.vs.passthrough_gs = xfb_stage != UINT32_MAX;
+            result = kk_compile_graphics_pipeline(dev, owner);
+         }
       }
-      gather_graphics_pipeline_create_info(state, shaders, total_shaders, owner);
-      owner->info.vs.passthrough_gs = xfb_stage != UINT32_MAX;
-      result = kk_compile_graphics_pipeline(dev, owner);
 
       /* Free the generated fragment shader and GS */
       for (uint32_t i = shader_count; i < total_shaders; ++i)
@@ -2994,11 +3095,11 @@ kk_device_xfb_kernel(struct kk_device *dev, enum kk_xfb_kernel kernel)
    simple_mtx_lock(&dev->xfb_kernels.lock);
    if (!dev->xfb_kernels.tried[kernel]) {
       struct msl_compile_data data = {0};
-      kk_compile_msl(pdev, kk_nir_xfb_kernel(kernel, &kk_nir_options), NULL,
-                     &data, false);
-      if (kk_compile_compute_pipeline(dev, &data, 1u,
+      if (!kk_compile_msl(pdev, kk_nir_xfb_kernel(kernel, &kk_nir_options),
+                          NULL, &data, false) ||
+          kk_compile_compute_pipeline(dev, &data, 1u,
                                       &dev->xfb_kernels.pipeline[kernel]) !=
-          VK_SUCCESS)
+             VK_SUCCESS)
          dev->xfb_kernels.pipeline[kernel] = NULL;
       ralloc_free((void *)data.entrypoint_name);
       ralloc_free((void *)data.code);
@@ -3056,7 +3157,8 @@ kk_cmd_bind_shaders(struct vk_command_buffer *cmd_buffer, uint32_t stage_count,
       container_of(cmd_buffer, struct kk_cmd_buffer, vk);
 
    for (uint32_t i = 0; i < stage_count; i++) {
-      struct kk_shader *shader = container_of(shaders[i], struct kk_shader, vk);
+      struct kk_shader *shader =
+         shaders[i] ? container_of(shaders[i], struct kk_shader, vk) : NULL;
 
       if (stages[i] == MESA_SHADER_COMPUTE || stages[i] == MESA_SHADER_KERNEL)
          kk_cmd_bind_compute_shader(cmd, shader);

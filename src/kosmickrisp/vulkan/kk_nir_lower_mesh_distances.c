@@ -9,6 +9,7 @@
 struct mesh_distances {
    uint64_t available;
    unsigned slots[2][8];
+   unsigned clip_planes, cull_planes;
    unsigned count, indices, flags, signs, stride;
    bool explicit_cull, failed;
 };
@@ -34,7 +35,7 @@ link_distance(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct mesh_distances *d = data;
    bool input = b->shader->info.stage == MESA_SHADER_FRAGMENT;
-   unsigned planes = b->shader->info.cull_distance_array_size;
+   unsigned planes = d->cull_planes;
    if (!input && planes &&
        intr->intrinsic == nir_intrinsic_set_vertex_and_primitive_count) {
       b->cursor = nir_before_instr(&intr->instr);
@@ -80,8 +81,8 @@ link_distance(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    unsigned base = cull ? VARYING_SLOT_CULL_DIST0 : VARYING_SLOT_CLIP_DIST0;
    unsigned plane = (loc - base) * 4 + component;
    nir_src *offset = nir_get_io_offset_src(intr);
-   if (!nir_src_is_const(*offset) || nir_src_as_uint(*offset) ||
-       plane >= (cull ? planes : b->shader->info.clip_distance_array_size) ||
+   if (!offset || !nir_src_is_const(*offset) || nir_src_as_uint(*offset) ||
+       plane >= (cull ? d->cull_planes : d->clip_planes) ||
        plane >= 8) {
       d->failed = true;
       return false;
@@ -146,8 +147,9 @@ finish_culling(nir_shader *mesh, const struct mesh_distances *d)
 
    b.cursor = nir_after_impl(impl);
    sync_shared(&b);
-   nir_def *count = nir_load_shared(&b, 1, 32, zero, .base = d->count);
-   unsigned planes = mesh->info.cull_distance_array_size;
+   nir_def *count = nir_umin(&b, nir_load_shared(&b, 1, 32, zero, .base = d->count),
+                             nir_imm_int(&b, mesh->info.mesh.max_primitives_out));
+   unsigned planes = d->cull_planes;
    unsigned threads = nir_static_workgroup_size(mesh);
    nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "primitive");
    nir_store_var(&b, idx, tid, 1);
@@ -160,10 +162,12 @@ finish_culling(nir_shader *mesh, const struct mesh_distances *d)
                                                .align_mul = 1), 0);
 
    nir_def *vertex[3];
+   unsigned max_vert = mesh->info.mesh.max_vertices_out - 1;
    for (unsigned i = 0; i < d->stride; ++i) {
       nir_def *v = nir_load_shared(&b, 1, 8, nir_imul_imm(&b, prim, d->stride),
                                    .base = d->indices + i, .align_mul = 1);
-      vertex[i] = nir_imul_imm(&b, nir_u2u32(&b, v), planes);
+      v = nir_umin(&b, nir_u2u32(&b, v), nir_imm_int(&b, max_vert));
+      vertex[i] = nir_imul_imm(&b, v, planes);
    }
    for (unsigned p = 0; p < planes; ++p) {
       nir_def *all_negative = nir_imm_true(&b);
@@ -188,26 +192,35 @@ finish_culling(nir_shader *mesh, const struct mesh_distances *d)
 bool
 kk_nir_link_mesh_distances(nir_shader *mesh, nir_shader *fs)
 {
+   unsigned clip_planes = mesh->info.clip_distance_array_size;
    unsigned planes = mesh->info.cull_distance_array_size;
-   if (!planes && !mesh->info.clip_distance_array_size)
+   if (!planes && !clip_planes &&
+       !fs->info.clip_distance_array_size &&
+       !fs->info.cull_distance_array_size)
       return true;
+   if (clip_planes > 8 || planes > 8 || clip_planes + planes > 8)
+      return false;
    struct mesh_distances d = {
       .available = BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) &
                    ~(mesh->info.outputs_written | fs->info.inputs_read),
+      .clip_planes = clip_planes,
+      .cull_planes = planes,
    };
+   unsigned bytes = mesh->info.shared_size;
    if (planes) {
       unsigned prims = mesh->info.mesh.max_primitives_out;
+      unsigned verts = mesh->info.mesh.max_vertices_out;
       d.stride = mesa_vertices_per_prim(mesh->info.mesh.primitive_type);
-      if (!d.stride || d.stride > 3 || mesh->info.mesh.max_vertices_out > 256)
+      if (!d.stride || d.stride > 3 || !prims || prims > 256 ||
+          !verts || verts > 256 || mesh->info.shared_size > 32768)
          return false;
       d.count = align(mesh->info.shared_size, 4);
       d.indices = d.count + 4;
       d.flags = d.indices + d.stride * prims;
       d.signs = d.flags + prims;
-      unsigned bytes = d.signs + planes * mesh->info.mesh.max_vertices_out;
+      bytes = d.signs + planes * verts;
       if (bytes > 32768)
          return false;
-      mesh->info.shared_size = bytes;
    }
    prepare_distances(fs, nir_var_shader_in);
    prepare_distances(mesh, nir_var_shader_out);
@@ -215,7 +228,9 @@ kk_nir_link_mesh_distances(nir_shader *mesh, nir_shader *fs)
    nir_shader_intrinsics_pass(mesh, link_distance, nir_metadata_none, &d);
    if (d.failed)
       return false;
-   if (planes)
+   if (planes) {
+      mesh->info.shared_size = bytes;
       finish_culling(mesh, &d);
+   }
    return true;
 }
