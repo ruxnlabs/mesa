@@ -15,7 +15,9 @@
 #include "kosmickrisp/bridge/remote/kosm_records.h"
 
 #include "util/list.h"
+#include "util/os_misc.h"
 #include "util/simple_mtx.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_acceleration_structure.h"
@@ -613,33 +615,81 @@ kk_as_cmd_use_sbt_dir(struct kk_cmd_buffer *cmd)
  * Capability & format helpers
  * ------------------------------------------------------------------------ */
 
-static bool
-ray_query_env_enabled(void)
+enum kk_rq_env_mode {
+   KK_RQ_ENV_DEFAULT = 0,
+   KK_RQ_ENV_OFF,
+   KK_RQ_ENV_ON,
+};
+
+static enum kk_rq_env_mode
+ray_query_env_mode(void)
 {
-   const char *enable = getenv("KK_KOSM_RAY_QUERY");
-   return enable && !strcmp(enable, "1");
+   const char *env = os_get_option("KK_KOSM_RAY_QUERY");
+   if (!env || !*env)
+      return KK_RQ_ENV_DEFAULT;
+   if (!debug_parse_bool_option(env, true))
+      return KK_RQ_ENV_OFF;
+   if (debug_parse_bool_option(env, false))
+      return KK_RQ_ENV_ON;
+   return KK_RQ_ENV_DEFAULT;
+}
+
+static bool
+ray_query_default_enabled(mtl_device *device)
+{
+   return mtl_device_get_gpu_apple_family(device) >= 10 &&
+          kosm_device_has_rt_v2(device);
 }
 
 bool
 kk_has_rt_v2(mtl_device *device)
 {
-   return device && ray_query_env_enabled() && kosm_device_has_rt_v2(device);
+   if (!device)
+      return false;
+   switch (ray_query_env_mode()) {
+   case KK_RQ_ENV_OFF:
+      return false;
+   case KK_RQ_ENV_ON:
+      return kosm_device_has_rt_v2(device);
+   case KK_RQ_ENV_DEFAULT:
+      return ray_query_default_enabled(device);
+   }
+   return false;
 }
 
 bool
 kk_has_ray_query(mtl_device *device)
 {
    struct kosm_device *dev = device;
-   if (!dev || !ray_query_env_enabled())
+   if (!dev)
       return false;
-   return kosm_device_has_rt_v2(dev) ||
-          (dev->caps->features & KOSM_FEATURE_RAY_QUERY) != 0;
+   switch (ray_query_env_mode()) {
+   case KK_RQ_ENV_OFF:
+      return false;
+   case KK_RQ_ENV_ON:
+      return kosm_device_has_rt_v2(dev) ||
+             (dev->caps->features & KOSM_FEATURE_RAY_QUERY) != 0;
+   case KK_RQ_ENV_DEFAULT:
+      return ray_query_default_enabled(device);
+   }
+   return false;
 }
 
 bool
 kk_has_rt_render(mtl_device *device)
 {
-   return device && ray_query_env_enabled() && kosm_device_has_rt_render(device);
+   if (!device)
+      return false;
+   switch (ray_query_env_mode()) {
+   case KK_RQ_ENV_OFF:
+      return false;
+   case KK_RQ_ENV_ON:
+      return kosm_device_has_rt_render(device);
+   case KK_RQ_ENV_DEFAULT:
+      return ray_query_default_enabled(device) &&
+             kosm_device_has_rt_render(device);
+   }
+   return false;
 }
 
 void

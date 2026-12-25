@@ -192,8 +192,10 @@ kk_get_device_extensions(const struct kk_instance *instance,
       /* Seen with Kosmodrom only. */
       .EXT_transform_feedback = KK_REMOTE || KK_METAL,
 #if KK_REMOTE
-      .EXT_mesh_shader = debug_get_bool_option("KK_KOSM_MESH", false) &&
-                         kosm_device_supports_mesh(pdev->mtl_dev_handle),
+      .EXT_mesh_shader =
+         debug_get_bool_option("KK_KOSM_MESH",
+                               pdev->info.gpu_apple_family >= 10) &&
+         kosm_device_supports_mesh(pdev->mtl_dev_handle),
 #endif
       .EXT_tooling_info = true,
       /* Nor one of several planes. Kosmodrom makes each plane a texture

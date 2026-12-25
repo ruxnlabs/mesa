@@ -2045,7 +2045,7 @@ test_render_stages(void)
       vkDestroyPipelineLayout(c.dev, pl, NULL);
       vkDestroyDescriptorSetLayout(c.dev, dsl, NULL);
    } else {
-      printf("  render-stages: mesh shader not enabled (set KK_KOSM_MESH=1)\n");
+      printf("  render-stages: mesh shader not enabled (requires Apple10+ or KK_KOSM_MESH=1)\n");
    }
 
    vkDestroyDescriptorPool(c.dev, dpool, NULL);

@@ -3,9 +3,14 @@
 From this directory on Linux run
 
 ```sh
-KK_KOSM_RAY_QUERY=1 KK_KOSM_MESH=1 ./run.sh
-KK_KOSM_RAY_QUERY=1 ./run.sh compute position-fetch
+./run.sh
+./run.sh compute position-fetch
 ```
+
+On Apple10+ hosts that advertise RT v2 and mesh shading, both extensions are
+enabled by default (`KK_KOSM_RAY_QUERY=0` / `KK_KOSM_MESH=0` disable them).
+On older Apple families or legacy RT v1 hosts, opt in with
+`KK_KOSM_RAY_QUERY=1` and `KK_KOSM_MESH=1`.
 
 Requires a C11 compiler, Vulkan 1.3/1.4 headers and loader, and either
 `glslangValidator` or `glslc` with `GL_EXT_ray_query`,
