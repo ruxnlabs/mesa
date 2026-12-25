@@ -147,6 +147,11 @@ air_gather_io(nir_shader *nir, nir_variable_mode mode,
                                                        : var->data.interpolation;
          slot->centroid = var->data.centroid;
          slot->sample = var->data.sample;
+         slot->per_primitive |=
+            var->data.per_primitive ||
+            (mode == nir_var_shader_in &&
+             nir->info.stage == MESA_SHADER_FRAGMENT && location < 64 &&
+             (nir->info.per_primitive_inputs & BITFIELD64_BIT(location)));
          slot->name = var->name;
       }
    }

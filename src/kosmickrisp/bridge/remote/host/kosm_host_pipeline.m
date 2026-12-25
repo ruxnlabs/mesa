@@ -1591,8 +1591,14 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
          d.alphaToCoverageState = (pl_arg & 8u) ? MTL4AlphaToCoverageStateEnabled
                                                 : MTL4AlphaToCoverageStateDisabled;
          fill_color_attachments(d.colorAttachments, r.color_format, r.blend, pl_arg);
+         /* Bypass MTL4 binary archives for mesh pipelines: Metal's archive
+          * lookup hits a process-poisoning AGXMetal ICE (code 3) when an
+          * archived mesh pipeline and a newly compiled mesh pipeline share a
+          * fragment shader with opposite per-primitive / per-vertex input
+          * rates on the same user() name. Skipping archives protects against
+          * both stale on-disk archives and hostile guests. */
          [p->compiler newRenderPipelineStateWithDescriptor:d
-                                       compilerTaskOptions:copy_options(p)
+                                       compilerTaskOptions:nil
                                          completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
                                             pl->rasterizes = r.rasterization != 0;
                                             if (os) {
@@ -1601,7 +1607,7 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
                                             }
                                             pl->mesh_most = (uint32_t)s.maxTotalThreadsPerMeshThreadgroup;
                                             pl->mesh_step = pl_arg & 4u ? (uint32_t)s.meshThreadExecutionWidth : 0;
-                                            pipeline_ended(pl, s, e, "mesh", d);
+                                            pipeline_ended(pl, s, e, "mesh", nil);
                                          }];
       }
    };

@@ -20,6 +20,7 @@ struct air_io_slot {
    uint8_t interpolation;
    bool centroid;
    bool sample;
+   bool per_primitive;
    const char *name;
 };
 
