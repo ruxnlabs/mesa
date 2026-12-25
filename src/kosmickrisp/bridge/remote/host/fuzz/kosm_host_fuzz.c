@@ -13,6 +13,13 @@
  *                                                     what a scene keeps, several queues, instances
  *                                                     of nonsense, contexts ended in the middle of it
  *                                                     (all without an argument)
+ *        kosm_host_fuzz rt-pipeline [trace|queues|indirect|refused|teardown|blobs|
+ *                                    storm [SEED [SECONDS]]|save DIR]
+ *                                                     what a ray tracing pipeline made one kernel asks
+ *                                                     for: traces behind builds, by sizes the GPU wrote,
+ *                                                     on two queues, bad sizes, what is destroyed under
+ *                                                     them, large libraries (all but the last without an
+ *                                                     argument); with DIR its inputs of regress/
  *        kosm_host_fuzz policy [rules|default|opt-in|no-rt|no-mesh|old-rt|old|old-off]
  *                                                     what is offered unasked, KK_KOSM_RAY_QUERY=0
  *                                                     and KK_KOSM_MESH=0, and older guests
@@ -2730,6 +2737,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 #include "kosm_host_parts_tests.h"
 #include "kosm_host_alloc_tests.h"
 #include "kosm_host_rt_tests.h"
+#include "kosm_host_rt_pipeline_tests.h"
 #include "kosm_host_policy_tests.h"
 
 /* How many commits go in one submit follows the commits in flight
@@ -3727,6 +3735,8 @@ main(int argc, char **argv)
       return test_ray_query();
    if (!strcmp(argv[1], "rt-v2"))
       return test_rt_v2(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "rt-pipeline"))
+      return test_rt_pipeline(argc - 2, argv + 2);
    if (!strcmp(argv[1], "policy"))
       return test_policy(argc - 2, argv + 2);
    if (!strcmp(argv[1], "coalesce"))

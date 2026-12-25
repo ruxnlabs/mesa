@@ -536,15 +536,15 @@ seed_made(uint32_t i)
    return i == 0 ? seed_mesh() : i == 1 ? seed_v1() : seed_rt(i);
 }
 
-/* A record of the mesh or acceleration structure kind, near one that would be
- * taken; its words. */
+/* A record of the mesh, acceleration structure or dispatch kind, near one that
+ * would be taken; its words. */
 static uint32_t
 made_record(uint64_t *s, uint32_t w[32])
 {
    const uint32_t id = SA_FIRST + below(s, SA_COUNT);
    memset(w, 0, 32 * 4);
 #define MADE(...) do { memcpy(w, &(__VA_ARGS__), sizeof(__VA_ARGS__)); return sizeof(__VA_ARGS__) / 4; } while (0)
-   switch (below(s, 11)) {
+   switch (below(s, 14)) {
    case 0:
    case 1: {
       const bool top = id >= SA_TOP;
@@ -593,6 +593,28 @@ made_record(uint64_t *s, uint32_t w[32])
    case 9: {
       const struct kosm_s_mesh_range r = {KOSM_HDR(KOSM_OP_S_MESH_RANGE, KOSM_WORDS(r), 0),
                                           mark_address(SB_DATA, SD_ARGUMENTS + 4 * below(s, 4))};
+      MADE(r);
+   }
+   case 10: {
+      /* here and there past 2^32 threads, or more than a group has */
+      const uint32_t most = below(s, 8) ? 65 : UINT32_MAX;
+      const struct kosm_s_dispatch r = {
+         KOSM_HDR(below(s, 2) ? KOSM_OP_S_DISPATCH : KOSM_OP_S_DISPATCH_GROUPS, KOSM_WORDS(r), 0),
+         {below(s, most), below(s, most), below(s, 3)},
+         {(uint16_t)(1 + below(s, 40)), (uint16_t)(1 + below(s, 33)), (uint16_t)!!below(s, 16)}, 0};
+      MADE(r);
+   }
+   case 11: case 12: {
+      /* in the middle of the data, or about its end */
+      const uint32_t at = below(s, 2) ? SD_ARGUMENTS + 4 * below(s, 8) : SB_BYTES - below(s, 32);
+      if (below(s, 2)) {
+         const struct kosm_s_indirect r = {
+            KOSM_HDR(KOSM_OP_S_DISPATCH_THREADS_INDIRECT, KOSM_WORDS(r), 0), mark_address(SB_DATA, at)};
+         MADE(r);
+      }
+      const struct kosm_s_dispatch_indirect r = {
+         .hdr = KOSM_HDR(KOSM_OP_S_DISPATCH_INDIRECT, KOSM_WORDS(r), 0), .indirect = mark_address(SB_DATA, at),
+         .local = {(uint16_t)(1 + below(s, 40)), (uint16_t)(1 + below(s, 33)), 1}};
       MADE(r);
    }
    default:
