@@ -986,7 +986,7 @@ kk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
 }
 
 static void
-kk_flush_vp_state(struct kk_cmd_buffer *cmd, double line_bias)
+kk_flush_vp_state(struct kk_cmd_buffer *cmd, double bias_x, double bias_y)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
@@ -1031,8 +1031,8 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd, double line_bias)
    for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
       const VkViewport *vp = &dyn->vp.viewports[i];
 
-      viewports[i].originX = vp->x - line_bias;
-      viewports[i].originY = vp->y + vp->height;
+      viewports[i].originX = vp->x + bias_x;
+      viewports[i].originY = vp->y + vp->height + bias_y;
       viewports[i].width = vp->width;
       viewports[i].height = -vp->height;
 
@@ -1804,7 +1804,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
         IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
         IS_DIRTY(RS_LINE_MODE) || IS_DIRTY(MS_RASTERIZATION_SAMPLES) ||
         IS_DIRTY(MS_SAMPLE_LOCATIONS_ENABLE))) {
-      double line_bias = 0.0;
+      double bias_x = 0.0, bias_y = 0.0;
 #if KK_REMOTE
       /* At diamond boundaries Metal can give the shared pixel to the
        * wrong segment. Approximate Vulkan's (-epsilon, -epsilon^2) endpoint
@@ -1813,17 +1813,25 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
        *
        * It also takes the last pixel from a line drawn to the right that
        * ends on that pixel's edge, as one across the framebuffer does.
-       * Default lines need not follow the diamond rule, so a mesh shader's
-       * stay as Metal draws them. */
+       * With no bias Metal takes it from a line drawn down instead. Any
+       * shift of the origin costs one of the four directions its last
+       * pixel. Default lines need not follow the diamond rule, so a mesh
+       * shader's move down, which leaves that to lines drawn up. */
       if (gfx->render.samples == 1 && dyn->ms.rasterization_samples == 1 &&
           !dyn->ms.sample_locations_enable &&
-          (dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM ||
-           (dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_DEFAULT &&
-            !cmd->state.shaders[MESA_SHADER_MESH])) &&
-          u_reduced_prim(kk_rast_prim(cmd)) == MESA_PRIM_LINES)
-         line_bias = 1.0 / (1u << pdev->vk.properties.subPixelPrecisionBits);
+          (dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_DEFAULT ||
+           dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM) &&
+          u_reduced_prim(kk_rast_prim(cmd)) == MESA_PRIM_LINES) {
+         const double subpixel =
+            1.0 / (1u << pdev->vk.properties.subPixelPrecisionBits);
+         if (dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_DEFAULT &&
+             cmd->state.shaders[MESA_SHADER_MESH])
+            bias_y = subpixel;
+         else
+            bias_x = -subpixel;
+      }
 #endif
-      kk_flush_vp_state(cmd, line_bias);
+      kk_flush_vp_state(cmd, bias_x, bias_y);
    }
 
    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {

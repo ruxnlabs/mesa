@@ -22,7 +22,9 @@
 #include "nir_builder.h"
 #include "nir_control_flow.h"
 #include "nir_deref.h"
+#include "compiler/spirv/spirv.h"
 #include "util/memstream.h"
+#include "util/u_dynarray.h"
 #include "util/u_string.h"
 
 const nir_shader_compiler_options air_nir_options = {
@@ -168,6 +170,8 @@ struct lower_state {
    bool wants_sizes;
    nir_variable *query_flags;
    nir_variable *query_scenes;
+   nir_variable *query_skip_boxes;
+   struct util_dynarray skip_proceeds;
    uint32_t query_sbt_offset;
 };
 
@@ -2073,7 +2077,14 @@ query_sbt_index(nir_builder *b, struct lower_state *state, nir_def *scene,
 
 /* Flatten each deref from the innermost subscript outwards. A traversal
  * object stays opaque to NIR, while the auxiliary values are ordinary
- * locals, so splitting and promoting constant elements works as usual. */
+ * locals, so splitting and promoting constant elements works as usual.
+ *
+ * SkipAABBs never reaches Metal: on Apple10, culling bounding boxes while
+ * the rays of a SIMD group differ in their forced opacity damages the
+ * candidates of the whole group (intersection type 3, another primitive's
+ * ID, distance and barycentrics). Metal hands every box to the shader as a
+ * candidate and never commits one itself, so passing over them in proceed
+ * is the same as culling them. */
 static bool
 number_query(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -2102,6 +2113,22 @@ number_query(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          nir_store_array_var(b, state->query_flags, index, intr->src[2].ssa, 1);
       if (state->query_scenes)
          nir_store_array_var(b, state->query_scenes, index, intr->src[1].ssa, 1);
+      if (state->query_skip_boxes) {
+         nir_def *ray_flags = intr->src[2].ssa;
+         nir_store_array_var(b, state->query_skip_boxes, index,
+            nir_iand_imm(b, ray_flags, SpvRayFlagsSkipAABBsKHRMask), 1);
+         nir_src_rewrite(&intr->src[2],
+            nir_iand_imm(b, ray_flags, ~SpvRayFlagsSkipAABBsKHRMask));
+      }
+   } else if (intr->intrinsic == nir_intrinsic_rq_proceed &&
+              state->query_skip_boxes) {
+      nir_intrinsic_instr **slot =
+         util_dynarray_grow(&state->skip_proceeds, nir_intrinsic_instr *, 1);
+      if (!slot) {
+         fail(state, "out of memory");
+         return false;
+      }
+      *slot = intr;
    } else if (intr->intrinsic == nir_intrinsic_rq_load) {
       switch (nir_intrinsic_ray_query_value(intr)) {
       case nir_ray_query_value_flags:
@@ -2562,12 +2589,15 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
    }
    if (info->num_ray_queries) {
       nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-      bool flags = false;
+      bool flags = false, skip_boxes = false;
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_rq_initialize)
+               skip_boxes |= !nir_src_is_const(intr->src[2]) ||
+                  (nir_src_as_uint(intr->src[2]) & SpvRayFlagsSkipAABBsKHRMask);
             if (intr->intrinsic != nir_intrinsic_rq_load)
                continue;
             nir_ray_query_value value = nir_intrinsic_ray_query_value(intr);
@@ -2579,13 +2609,42 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
       if (flags)
          state.query_flags = nir_local_variable_create(impl,
             glsl_array_type(glsl_uint_type(), info->num_ray_queries, 0), "ray_flags");
+      if (skip_boxes)
+         state.query_skip_boxes = nir_local_variable_create(impl,
+            glsl_array_type(glsl_uint_type(), info->num_ray_queries, 0), "ray_skip_boxes");
       if (info->uses_query_sbt) {
          state.query_sbt_offset = options->query_sbt_offset;
          state.query_scenes = nir_local_variable_create(impl,
             glsl_array_type(glsl_uint64_t_type(), info->num_ray_queries, 0), "ray_scenes");
       }
+      util_dynarray_init(&state.skip_proceeds, NULL);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, number_query,
                nir_metadata_none, &state);
+      if (!state.error && state.skip_proceeds.size > 0) {
+         nir_builder b = nir_builder_create(impl);
+         util_dynarray_foreach(&state.skip_proceeds, nir_intrinsic_instr *, p) {
+            nir_intrinsic_instr *intr = *p;
+            b.cursor = nir_before_instr(&intr->instr);
+            nir_def *index = intr->src[0].ssa;
+            nir_def *skip = nir_ine_imm(&b,
+               nir_load_array_var(&b, state.query_skip_boxes, index), 0);
+            nir_variable *more =
+               nir_local_variable_create(impl, glsl_bool_type(), "ray_more");
+            nir_loop *loop = nir_push_loop(&b);
+            nir_def *proceed = nir_rq_proceed(&b, 1, index);
+            nir_store_var(&b, more, proceed, 1);
+            nir_break_if(&b, nir_inot(&b, proceed));
+            nir_break_if(&b, nir_inot(&b, skip));
+            nir_def *type = nir_rq_load(&b, 1, 32, index,
+               .ray_query_value = nir_ray_query_value_intersection_type,
+               .committed = false);
+            nir_break_if(&b, nir_ine_imm(&b, type, 1));
+            nir_pop_loop(&b, loop);
+            nir_def_replace(&intr->def, nir_load_var(&b, more));
+         }
+         nir_progress(true, impl, nir_metadata_none);
+      }
+      util_dynarray_fini(&state.skip_proceeds);
       if (state.error) {
          *error = state.error;
          return false;

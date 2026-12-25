@@ -3145,15 +3145,17 @@ run_lines(void)
       int x, y, w, h;
       bool reverse;
       bool after_vertex; /* a vertex shader's line first, in the top row */
+      bool vertical;     /* downward vertical line (x=0, y=-1..1), like max_lines */
    } lines[] = {
-      { "one pixel at 0,0", 0, 0, 1, 1, false, false },
-      { "8 x 5", 16, 16, 8, 5, false, false },
-      { "8 x 5 reversed", 32, 16, 8, 5, true, false },
-      { "8 x 5 after a vertex shader's", 48, 16, 8, 5, false, true },
-      { "full width", 0, 40, W, 5, false, false },
-      { "full width reversed", 0, 56, W, 5, true, false },
-      { "one pixel in the last corner", W - 1, H - 1, 1, 1, false, false },
-      { "between two rows", 16, 80, 8, 8, false, false },
+      { "one pixel at 0,0", 0, 0, 1, 1, false, false, false },
+      { "8 x 5", 16, 16, 8, 5, false, false, false },
+      { "8 x 5 reversed", 32, 16, 8, 5, true, false, false },
+      { "8 x 5 after a vertex shader's", 48, 16, 8, 5, false, true, false },
+      { "full width", 0, 40, W, 5, false, false, false },
+      { "full width reversed", 0, 56, W, 5, true, false, false },
+      { "one pixel in the last corner", W - 1, H - 1, 1, 1, false, false, false },
+      { "between two rows", 16, 80, 8, 8, false, false, false },
+      { "vertical 1 x 16 downward", 128, 100, 1, 16, false, false, true },
    };
    enum { LINES = sizeof(lines) / sizeof(lines[0]) };
 
@@ -3208,7 +3210,12 @@ run_lines(void)
          pc.ends[1] = pc.ends[3] = 0.0f;
          memset(want + lines[i].y * W + lines[i].x, 2, (size_t)lines[i].w);
       }
-      if (lines[i].reverse) {
+      if (lines[i].vertical) {
+         pc.ends[0] = 0.0f;
+         pc.ends[1] = -1.0f;
+         pc.ends[2] = 0.0f;
+         pc.ends[3] = 1.0f;
+      } else if (lines[i].reverse) {
          pc.ends[0] = 1.0f;
          pc.ends[2] = -1.0f;
       }
@@ -3225,6 +3232,15 @@ run_lines(void)
    const uint8_t *px = readback.map;
    int errors = 0;
    for (int i = 0; i < LINES; ++i) {
+      if (lines[i].vertical) {
+         int col = lines[i].x + lines[i].w / 2;
+         for (int r = 0; r < lines[i].h; ++r)
+            want[(lines[i].y + r) * W + col] = 1;
+         unsigned missing = count_rect(px, col, lines[i].y, 1, lines[i].h, cyan, lines[i].name);
+         printf("lines[%s]: %u of %d pixels missing\n", lines[i].name, missing, lines[i].h);
+         errors |= missing != 0;
+         continue;
+      }
       int row = lines[i].y + lines[i].h / 2;
       /* Either row will do between two, but only one, and the whole of it */
       if (!(lines[i].h & 1) && !memcmp(px + 4 * ((row - 1) * W + lines[i].x), cyan, 4))
