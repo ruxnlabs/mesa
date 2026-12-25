@@ -1444,6 +1444,11 @@ create_sampler(struct kh_ctx *c, const struct kosm_create_sampler *s)
        !isfinite(s->lod_min) || !(s->lod_max >= s->lod_min) ||
        !(s->lod_bias >= -16.0f && s->lod_bias <= 16.0f))
       return KOSM_ERR_RANGE;
+   /* coordinates in texels: no mipmaps, no anisotropy, and addresses that
+    * clamp (0 edge, 4 zero, 5 border) */
+   for (uint32_t i = 0; !s->normalized && i < 3; i++)
+      if (s->mip_filter || s->max_anisotropy > 1 || (s->address[i] >= 1 && s->address[i] <= 3))
+         return KOSM_ERR_RANGE;
    struct kh_obj *o;
    uint32_t err = new_obj(c, s->id, KH_SAMPLER, &o);
    if (err)
@@ -5148,6 +5153,11 @@ stream_record(struct kh_stream *s, bool *end)
       uint64_t row_min = bcb ? (uint64_t)((size_x + bw - 1) / bw) * bcb
                        : f && f->bytes ? (uint64_t)size_x * f->bytes : 1;
       uint64_t rows = (size_y + bh - 1) / bh;
+      /* Whole texels or blocks a row; the depth or the stencil of a texture
+       * that has them (arg, MTLBlitOption), never both */
+      const uint32_t unit = bcb ? bcb : f && f->bytes ? f->bytes : arg & 2 ? 1 : 4;
+      if (cp->stride % unit || arg == 3 || (arg && (!f || f->cls < KH_FMT_DEPTH)))
+         return KOSM_ERR_RANGE;
       /* image_2d_bytes is 0 for a single 2D image, as Metal wants it
        * (KosmicKrisp writes 0 when the image's depth is 1) */
       uint64_t one = (uint64_t)cp->stride * (rows - 1) + row_min;
