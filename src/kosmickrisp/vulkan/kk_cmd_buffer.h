@@ -75,8 +75,14 @@ struct kk_root_descriptor_table {
 
    /* Device-wide locks for compute buffer atomics, when enabled. */
    uint64_t atomic_locks;
+   /* Device-wide sorted instance SBT offset directory for inline ray queries. */
+   uint64_t query_sbt;
    uint64_t statistics[KK_STAT_COUNT];
 };
+
+#define KK_QUERY_SBT_OFFSET offsetof(struct kk_root_descriptor_table, query_sbt)
+static_assert(KK_QUERY_SBT_OFFSET != 0 && (KK_QUERY_SBT_OFFSET % 8) == 0,
+              "query_sbt offset must be nonzero and 8-byte aligned");
 
 struct kk_descriptor_state {
    bool root_dirty;
@@ -497,6 +503,15 @@ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
 void kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
                     enum mtl_stages before_stages);
 
+enum mtl_stages
+kk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
+                                 bool cond_rendering_ext_enabled);
+
+void kk_dependency_info_to_mtl(const VkDependencyInfo *pDependencyInfo,
+                               enum mtl_stages *after_stages,
+                               enum mtl_stages *before_stages,
+                               bool cond_rendering_ext_enabled);
+
 /**
  * Turns a single MTLStage into an index.
  */
@@ -571,6 +586,9 @@ struct kk_ptr kk_pool_alloc_gpu(struct kk_cmd_buffer *cmd, uint32_t size,
 
 struct kk_ptr kk_pool_upload(struct kk_cmd_buffer *cmd, const void *data,
                              uint32_t size, uint32_t alignment);
+
+bool kk_root_needs_upload(struct kk_cmd_buffer *cmd,
+                          const struct kk_descriptor_state *desc);
 
 uint64_t kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
                                    VkPipelineBindPoint bind_point);

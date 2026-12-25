@@ -39,22 +39,28 @@
 #include <process.h>
 #endif
 
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
 /* Where the profile's lines go: a program with windows has no stderr on
  * Windows, so KK_KOSM_PASS_FILE names a file to append them to. */
+static FILE *profile_file;
+
+static void
+kk_profile_open(void)
+{
+   const char *path = getenv("KK_KOSM_PASS_FILE");
+   profile_file = path && path[0] ? fopen(path, "a") : NULL;
+   if (!profile_file)
+      profile_file = stderr;
+}
+
 static FILE *
 kk_profile_out(void)
 {
-   static FILE *out;
-   if (!out) {
-      const char *path = getenv("KK_KOSM_PASS_FILE");
-      out = path && path[0] ? fopen(path, "a") : NULL;
-      if (!out)
-         out = stderr;
-   }
-   return out;
+   static once_flag once = ONCE_FLAG_INIT;
+   call_once(&once, kk_profile_open);
+   return profile_file;
 }
 
-#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
 #include "util/u_debug.h"
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_pass_buffers, "KK_KOSM_PASS_BUFFERS", false)
 
@@ -441,8 +447,8 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       return VK_ERROR_DEVICE_LOST;
 
    VkResult result = VK_SUCCESS;
-   bool had_timeline_wait = false;
-   bool emitted_commit = false;
+   UNUSED bool had_timeline_wait = false;
+   UNUSED bool emitted_commit = false;
 #if KK_REMOTE
    kosm_queue_submit_begin(queue->mtl_handle);
 #endif
@@ -679,7 +685,7 @@ out:
    return result;
 }
 
-VkResult
+static VkResult
 kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
               const VkDeviceQueueCreateInfo *pCreateInfo,
               uint32_t index_in_family)
@@ -709,8 +715,14 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
    VkResult result;
 
    result = vk_queue_init(&queue->vk, &dev->vk, pCreateInfo, index_in_family);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      /* vk_queue_init links the queue before creating the submit thread
+       * and its synchronization primitives. It only unwinds the latter. */
+      list_del(&queue->vk.link);
+      simple_mtx_destroy(&queue->vk.lock);
+      vk_object_base_finish(&queue->vk.base);
       return result;
+   }
 
    const VkCommandPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -762,7 +774,7 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
    return VK_SUCCESS;
 }
 
-void
+static void
 kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
 {
    /* There may be in-flight command buffers, wait for them to finish. */
@@ -789,4 +801,37 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
       pass_profile_emit(queue, true);
    pass_buffers_finish(queue);
 #endif
+}
+
+VkResult
+kk_device_init_queues(struct kk_device *dev, const VkDeviceCreateInfo *info)
+{
+   for (uint32_t i = 0; i < info->queueCreateInfoCount; i++) {
+      const VkDeviceQueueCreateInfo *family = &info->pQueueCreateInfos[i];
+      for (uint32_t j = 0; j < family->queueCount; j++) {
+         struct kk_queue *queue = vk_zalloc(&dev->vk.alloc, sizeof(*queue), 8,
+                                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+         if (!queue)
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+         VkResult result = kk_queue_init(dev, queue, family, j);
+         if (result != VK_SUCCESS) {
+            vk_free(&dev->vk.alloc, queue);
+            return result;
+         }
+      }
+   }
+   return VK_SUCCESS;
+}
+
+void
+kk_device_finish_queues(struct kk_device *dev)
+{
+   /* vk_queue_init links each queue, including on partial device creation.
+    * kk_queue_init unwinds the failed queue itself. */
+   vk_foreach_queue_safe(vk, &dev->vk) {
+      struct kk_queue *queue = container_of(vk, struct kk_queue, vk);
+      kk_queue_finish(dev, queue);
+      vk_free(&dev->vk.alloc, queue);
+   }
 }

@@ -795,7 +795,7 @@ zink_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
             zink_update_depth_state(ctx);
       }
 
-      if (!screen->optimal_keys)
+      if (zink_use_full_gs_keys(screen))
          zink_update_gs_key_rectangular_line(ctx);
    }
 }

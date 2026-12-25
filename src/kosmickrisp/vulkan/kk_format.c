@@ -7,8 +7,12 @@
 
 #include "kk_format.h"
 
-#if KK_AIR && KK_REMOTE && !defined(_WIN32)
+#if KK_AIR && KK_REMOTE
 #include "kk_air.h"
+#endif
+
+#if KK_RAY_QUERY
+#include "kk_acceleration.h"
 #endif
 
 #include "kk_buffer_view.h"
@@ -409,7 +413,7 @@ static const struct kk_va_format kk_vf_formats[] = {
 const struct kk_va_format *
 kk_get_va_format(enum pipe_format format)
 {
-#if KK_AIR && KK_REMOTE && !defined(_WIN32)
+#if KK_AIR && KK_REMOTE
    if ((format == PIPE_FORMAT_R64_UINT || format == PIPE_FORMAT_R64_SINT) &&
        kk_air_r64_images()) {
       /* Two physical words. AIR performs the atomic operation under a
@@ -467,9 +471,15 @@ kk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
    optimal2 =
       kk_get_image_format_features(pdevice, format, VK_IMAGE_TILING_OPTIMAL, 0);
    buffer2 = kk_get_buffer_format_features(pdevice, format);
+#if KK_RAY_QUERY
+   if (pdevice->vk.supported_extensions.KHR_acceleration_structure &&
+       kk_as_vertex_format_supported(pdevice->mtl_dev_handle, format))
+      buffer2 |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
+#else
    if (pdevice->vk.supported_extensions.KHR_acceleration_structure &&
        format == VK_FORMAT_R32G32B32_SFLOAT)
       buffer2 |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
+#endif
 
    pFormatProperties->formatProperties = (VkFormatProperties){
       .linearTilingFeatures = vk_format_features2_to_features(linear2),

@@ -22,6 +22,8 @@ kpub(const void *rec, uint32_t len)
                          memory_order_release);
 }
 
+static uint32_t open_queues = 2;
+
 static void
 ctx_open_rec(struct kosm_k_ctx_open *o, uint32_t index, uint64_t gpa, uint32_t serial)
 {
@@ -33,7 +35,7 @@ ctx_open_rec(struct kosm_k_ctx_open *o, uint32_t index, uint64_t gpa, uint32_t s
    o->size = 1u << 20;
    o->pid = 1000 + index;
    o->open_serial = serial;
-   o->queues = 2;
+   o->queues = open_queues;
    o->ring_offset = 64u << 10;
    o->ring_size = 64u << 10;
    o->compl_offset = 128u << 10;

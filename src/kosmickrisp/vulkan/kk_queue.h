@@ -52,10 +52,8 @@ kk_queue_device(struct kk_queue *queue)
    return (struct kk_device *)queue->vk.base.device;
 }
 
-VkResult kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
-                       const VkDeviceQueueCreateInfo *pCreateInfo,
-                       uint32_t index_in_family);
-
-void kk_queue_finish(struct kk_device *dev, struct kk_queue *queue);
+VkResult kk_device_init_queues(struct kk_device *dev,
+                               const VkDeviceCreateInfo *info);
+void kk_device_finish_queues(struct kk_device *dev);
 
 #endif

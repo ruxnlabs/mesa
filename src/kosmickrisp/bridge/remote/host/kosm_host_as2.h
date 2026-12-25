@@ -19,7 +19,8 @@ static NSString *const as2_source = @
 "struct check { uint count, slots; uint2 empty; };\n"
 "kernel void as2_check(constant check &c [[buffer(0)]], device const volatile uint *in [[buffer(1)]],\n"
 "                      device uint *out [[buffer(2)]], device const volatile uint *table [[buffer(3)]],\n"
-"                      device atomic_uint *bad [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n"
+"                      device atomic_uint *bad [[buffer(4)]], device atomic_uint *taken [[buffer(5)]],\n"
+"                      uint i [[thread_position_in_grid]]) {\n"
 "  uint w[18];\n"
 "  for (uint k = 0; k < 18; k++) w[k] = in[ulong(i) * 18 + k];\n"
 "  const uint2 token = uint2(w[16], w[17]);\n"
@@ -32,6 +33,7 @@ static NSString *const as2_source = @
 "  if ((w[12] & 12u) == 12u) id = 0;\n"
 "  if (any(id != 0)) {\n"
 "    w[12] &= 15u; w[13] &= 255u;\n"
+"    atomic_fetch_or_explicit(&taken[slot >> 5], 1u << (slot & 31u), memory_order_relaxed);\n"
 "  } else {\n"
 "    if (any(token != 0xffffffffu)) atomic_fetch_add_explicit(bad, 1u, memory_order_relaxed);\n"
 "    for (uint k = 0; k < 14; k++) w[k] = 0;\n"
@@ -357,7 +359,7 @@ kh_x_as2_attach(struct kh_as2_ctx *a, struct kh_queue *q)
       return true;
    id<MTLDevice> dev = q->ctx->host->device;
    MTL4ArgumentTableDescriptor *d = [[MTL4ArgumentTableDescriptor new] autorelease];
-   d.maxBufferBindCount = 5;
+   d.maxBufferBindCount = 6;
    if (!aq->arguments)
       aq->arguments = [dev newArgumentTableWithDescriptor:d error:NULL];
    if (!aq->no_arguments)
@@ -471,7 +473,8 @@ kh_x_as2_page_free(struct kh_as2_ctx *a, struct kh_as2_page *page)
 
 void
 kh_x_as2_check(struct kh_as2_queue *aq, void *encoder, const struct kh_as2_cell *cell, uint32_t count,
-               uint64_t instances, uint64_t out, uint64_t table, bool again, void *guest_arguments)
+               uint64_t instances, uint64_t out, uint64_t table, uint64_t taken, bool again,
+               void *guest_arguments)
 {
    id<MTL4ComputeCommandEncoder> enc = encoder;
    id<MTL4ArgumentTable> t = aq->arguments;
@@ -489,6 +492,7 @@ kh_x_as2_check(struct kh_as2_queue *aq, void *encoder, const struct kh_as2_cell 
    [t setAddress:out atIndex:2];
    [t setAddress:table atIndex:3];
    [t setAddress:check + offsetof(struct kh_as2_check, bad) atIndex:4];
+   [t setAddress:taken atIndex:5];
    [enc setArgumentTable:t];
    [enc setComputePipelineState:as2_check_kernel];
    [enc dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];

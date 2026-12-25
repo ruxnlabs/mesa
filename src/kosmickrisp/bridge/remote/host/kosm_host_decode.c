@@ -15,6 +15,7 @@
  * pads and undefined arg bits (1.2). Any failure refuses the context.
  */
 #include "kosm_host_priv.h"
+#include "../../mtl_format.h"
 #include "kosm_host_pipeline.h"
 #include "kosm_host_surface.h"
 #include "kosm_host_vdec.h"
@@ -408,6 +409,7 @@ kh_range_unref(void *range)
 static void as2_free(struct kh_obj *o);
 static void as2_destroy(struct kh_ctx *c, struct kh_obj *o);
 static void as2_grave_release(struct kh_ctx *c, struct kh_as2_grave *g, bool closing);
+static void as2_taken_end(struct kh_ctx *c);
 static void as2_ctx_end(struct kh_ctx *c);
 static uint32_t as2_query(struct kh_ctx *c, const struct kosm_query_as_sizes2 *r, uint32_t arg);
 static uint32_t as2_create(struct kh_ctx *c, const struct kosm_create_as2 *r, uint32_t arg);
@@ -1303,6 +1305,12 @@ view_check(struct kh_ctx *c, const struct kh_obj *p, const struct kosm_create_vi
              v->pixel_format, p->format);
       return KOSM_ERR_RANGE;
    }
+   if (kh_linear_format(v->pixel_format) != kh_linear_format(p->format) &&
+       !kh_x_is_format_view(p->mtl)) {
+      kh_why(c, "a view of format %u of a texture of format %u made without PixelFormatView",
+             v->pixel_format, p->format);
+      return KOSM_ERR_RANGE;
+   }
    const uint32_t vt = view_mtl_type(v->view_type, v->samples);
    uint32_t slices;
    if (p->type == MTL_TEXTURE_TYPE_3D &&
@@ -1905,6 +1913,15 @@ create_render_pipeline(struct kh_ctx *c,
    /* the raster sample count the pipeline is built with (checked
     * against the pass's at its first draw) */
    o->samples = p->raster_samples ? p->raster_samples : 1;
+   memcpy(o->color_format, p->color_format, sizeof(o->color_format));
+   if (arg & KOSM_PL_LOGIC_ENABLE) {
+      /* built with a classic descriptor (logic_formats) */
+      const bool packed = p->depth_format == MTL_PIXEL_FORMAT_Z32_FLOAT &&
+                          p->stencil_format == MTL_PIXEL_FORMAT_S8_UINT;
+      o->ds_fixed = true;
+      o->depth_format = packed ? MTL_PIXEL_FORMAT_Z32_FLOAT_S8X24_UINT : p->depth_format;
+      o->stencil_format = packed ? MTL_PIXEL_FORMAT_Z32_FLOAT_S8X24_UINT : p->stencil_format;
+   }
    if (pending && c->host->pipe_async) {
       struct kh_pipe_job *j = calloc(1, sizeof(*j));
       if (!j) {
@@ -1982,6 +1999,7 @@ create_mesh_pipeline(struct kh_ctx *c,
    struct kosm_create_mesh_pipeline rec = *p;
    o->samples = p->raster_samples ? p->raster_samples : 1;
    o->mesh = true;
+   memcpy(o->color_format, p->color_format, sizeof(o->color_format));
    if (pending && c->host->pipe_async) {
       struct kh_pipe_job *j = calloc(1, sizeof(*j));
       if (!j) {
@@ -2123,15 +2141,20 @@ create_argument_table(struct kh_ctx *c,
 {
    if (a->max_buffers == 0 || a->max_buffers > 31 || arg > 128)
       return KOSM_ERR_RANGE;
+   if (!kh_ensure_nothing(c))
+      return KOSM_ERR_NO_MEMORY;
    struct kh_obj *o;
    uint32_t err = new_obj(c, a->id, KH_ARG_TABLE, &o);
    if (err)
       return err;
+   /* All the buffers a function may name, whatever the guest asked for: Metal
+    * takes no table that has fewer than its function names, and more cost
+    * nothing (40.8 ns a draw with a new address, with 3 as with 31, M6). */
    if (arg) {
-      o->mtl = kh_x_arg_table(c->host->device, a->max_buffers, arg);
+      o->mtl = kh_x_arg_table(c->host->device, 31, arg);
    } else {
       mtl_argument_table_descriptor *d = mtl_new_argument_table_descriptor();
-      mtl_set_max_buffer_binding_count(d, a->max_buffers);
+      mtl_set_max_buffer_binding_count(d, 31);
       o->mtl = mtl_new_argument_table(c->host->device, d);
       mtl_release(d);
    }
@@ -2141,6 +2164,7 @@ create_argument_table(struct kh_ctx *c,
       free(o);
       return KOSM_ERR_NO_MEMORY;
    }
+   kh_x_table_empty(o->mtl, 31, arg, c->nothing_gpu);
    o->arg_imps = kh_imp_arg_table(o->mtl);
    return publish(c, o);
 }
@@ -2545,6 +2569,10 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
       mtl_residency_set_commit(c->residency);
       c->residency_dirty = false;
    }
+   /* its turn, in ring order. The queues' own numbers go up with it: what is
+    * staged is of this queue, or was handed over above */
+   if (flags & KOSM_COMMIT_AS)
+      w->as_seq = ++c->as_seq;
    const uint32_t max_c = kh_queue_coalesce_target(&c->q[queue], NULL);
    if (!sparse && max_c > 1) {
       if (c->staged_head &&
@@ -2924,6 +2952,7 @@ struct kh_stream {
    bool raster_set;
    uint32_t compute_max_threads;      /* the set pipeline's */
    void *compute_table;               /* the compute encoder's, NULL: none yet */
+   uint32_t render_tables;            /* the render encoder's stages that have one */
    bool said_threads;
    struct kh_table_state *cur_table;
    struct kh_table_state tables[MAX_TABLES];
@@ -3277,6 +3306,8 @@ static inline void
 imp_set_address(const struct kh_stream *s, const struct kh_obj *t,
                 uint64_t addr, uint32_t binding)
 {
+   if (__builtin_expect(!addr, 0))
+      addr = s->c->nothing_gpu;        /* Metal takes no 0 */
    const struct kh_arg_table_imps *ai = s->use_imp ? t->arg_imps : NULL;
    if (__builtin_expect(ai && ai->set_address, 1))
       ai->set_address(t->mtl, ai->sel_set_address, addr, binding);
@@ -3623,6 +3654,7 @@ end_encoder(struct kh_stream *s)
    s->render_pipeline_set = s->compute_pipeline_set = false;
    s->raster_set = false;
    s->compute_table = NULL;
+   s->render_tables = 0;
 }
 
 static bool
@@ -4405,13 +4437,56 @@ skip_dispatch(struct kh_stream *s, uint64_t local)
    return KOSM_ERR_NONE;
 }
 
+/* The pass's attachments against the formats the pipeline was built for, as
+ * Metal holds them against each other when the pipeline is set: a colour of the
+ * very format in every slot that has one, sRGB or not, and none in the others.
+ * Metal 4's own pipelines know nothing of depth and stencil, and a pass may
+ * have either beside them; the classic ones want them alike too, but for the
+ * mesh ones. Its validation layer ends the process on a mismatch. A Vulkan
+ * guest cannot mean one: dynamicRenderingUnusedAttachments is not offered. */
+static uint32_t
+pass_fits(struct kh_stream *s, const struct kh_obj *p)
+{
+   const struct kh_rp_sig *sig = &s->rp_sig;
+   for (uint32_t i = 0; i < KOSM_MAX_COLOR; i++) {
+      const uint32_t has = (sig->color_mask >> i) & 1 ? sig->color[i].format : 0;
+      if (has != p->color_format[i]) {
+         snprintf(s->why, sizeof(s->why), "pipeline %u: colour %u of format %u, the pass has %u",
+                  p->id, i, p->color_format[i], has);
+         return KOSM_ERR_STREAM;
+      }
+   }
+   if (p->ds_fixed) {
+      const uint32_t depth = sig->has_depth ? sig->depth.format : 0;
+      const uint32_t stencil = sig->has_stencil ? sig->stencil.format : 0;
+      if (depth != p->depth_format || stencil != p->stencil_format) {
+         snprintf(s->why, sizeof(s->why), "pipeline %u: depth %u, stencil %u, the pass has %u, %u",
+                  p->id, p->depth_format, p->stencil_format, depth, stencil);
+         return KOSM_ERR_STREAM;
+      }
+   }
+   return KOSM_ERR_NONE;
+}
+
+#define DRAW_STAGES      ((uint32_t)(MTL_RENDER_STAGE_VERTEX | MTL_RENDER_STAGE_FRAGMENT))
+#define DRAW_MESH_STAGES \
+   ((uint32_t)(MTL_RENDER_STAGE_OBJECT | MTL_RENDER_STAGE_MESH | MTL_RENDER_STAGE_FRAGMENT))
+
+/* Whether the draw is to be made; one that is not is counted, unless *err
+ * says that it refuses the context. */
 static bool
-draw_ready(struct kh_stream *s)
+draw_ready(struct kh_stream *s, uint32_t *err)
 {
    if (s->enc_kind != 1 || !s->render_pipeline)
       return false;
    if (!s->render_pipeline_set) {
       void *p = stream_pipeline_get(s, s->render_pipeline);
+      /* one that does not rasterize (discard) goes with any attachments */
+      if (p && kosm_host_pipeline_rasterizes(s->render_pipeline->pl)) {
+         *err = pass_fits(s, s->render_pipeline);
+         if (*err)
+            return false;
+      }
       /* a pipeline of another raster sample count than the pass's
        * never reaches the GPU (Metal's validation layer refuses it; the GPU
        * without it may fault) */
@@ -4435,6 +4510,37 @@ draw_ready(struct kh_stream *s)
       atomic_fetch_add(&s->c->host->st.refusals, 1);
       s->c->hdr->refusals++;
       return false;
+   }
+   const uint32_t stages = mesh ? DRAW_MESH_STAGES : DRAW_STAGES;
+   if (__builtin_expect(stages & ~s->render_tables, 0)) {
+      mtl_render_set_argument_table(s->enc, s->c->no_table, stages & ~s->render_tables);
+      s->render_tables |= stages;
+   }
+   return true;
+}
+
+/* A mesh draw with groups its pipeline does not take is left out like a
+ * dispatch (skip_dispatch). */
+static bool
+mesh_ready(struct kh_stream *s, uint64_t object_threads, uint64_t mesh_threads, uint32_t *err)
+{
+   if (!draw_ready(s, err))
+      return false;
+   if (kosm_host_pipeline_mesh_groups(s->render_pipeline->pl, object_threads, mesh_threads))
+      return true;
+   atomic_fetch_add(&s->c->host->st.refusals, 1);
+   s->c->hdr->refusals++;
+   return false;
+}
+
+/* A thread's position has 32 bits a dimension, in whole groups. */
+static bool
+grid_fits(const struct kosm_s_dispatch *d, bool groups)
+{
+   for (uint32_t i = 0; i < 3; i++) {
+      const uint64_t n = groups ? d->grid[i] : ((uint64_t)d->grid[i] + d->local[i] - 1) / d->local[i];
+      if (n * d->local[i] > UINT32_MAX)
+         return false;
    }
    return true;
 }
@@ -4469,6 +4575,10 @@ compute_ready(struct kh_stream *s, uint64_t local, uint32_t *err_out)
       *err_out = skip_dispatch(s, local);
       return false;
    }
+   if (__builtin_expect(!s->compute_table, 0)) {
+      s->compute_table = s->c->no_table;
+      mtl_compute_set_argument_table(s->enc, s->compute_table);
+   }
    return true;
 }
 
@@ -4494,6 +4604,7 @@ stream_record(struct kh_stream *s, bool *end)
    uint32_t op = kosm_hdr_op(rec[0]), arg = kosm_hdr_arg(rec[0]);
    uint32_t words = s->words;
    struct kh_ctx *c = s->c;
+   uint32_t draw_err = KOSM_ERR_NONE;
 
    /* a held barrier stays held only while the encoder's next record ends it */
    if (s->held_after && op != KOSM_OP_S_END_ENCODER)
@@ -4796,6 +4907,7 @@ stream_record(struct kh_stream *s, bool *end)
             ri->set_arg_table(s->enc, ri->sel_set_arg_table, o->mtl, arg);
          else
             mtl_render_set_argument_table(s->enc, o->mtl, arg);
+         s->render_tables |= arg;
       } else {
          COMPUTE();
          if (arg)
@@ -5040,7 +5152,7 @@ stream_record(struct kh_stream *s, bool *end)
       if (arg > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP)
          return arg & ~7u ? KOSM_ERR_OP : KOSM_ERR_RANGE;
       const struct kosm_s_draw *d = (const void *)rec;
-      if (draw_ready(s)) {
+      if (draw_ready(s, &draw_err) && d->instance_count) { /* Metal takes no draw of none */
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->draw_primitives, 1))
             ri->draw_primitives(s->enc, ri->sel_draw_primitives, arg,
@@ -5050,7 +5162,7 @@ stream_record(struct kh_stream *s, bool *end)
             mtl_draw_primitives(s->enc, arg, d->vertex_start, d->vertex_count,
                                 d->instance_count, d->base_instance);
       }
-      return KOSM_ERR_NONE;
+      return draw_err;
    }
    case KOSM_OP_S_DRAW_SHORT: {
       WANT(KOSM_WORDS(struct kosm_s_draw_short));
@@ -5058,7 +5170,7 @@ stream_record(struct kh_stream *s, bool *end)
       if (arg > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP)
          return arg & ~7u ? KOSM_ERR_OP : KOSM_ERR_RANGE;
       const struct kosm_s_draw_short *d = (const void *)rec;
-      if (draw_ready(s)) {
+      if (draw_ready(s, &draw_err)) {
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->draw_primitives, 1))
             ri->draw_primitives(s->enc, ri->sel_draw_primitives, arg,
@@ -5066,7 +5178,7 @@ stream_record(struct kh_stream *s, bool *end)
          else
             mtl_draw_primitives(s->enc, arg, d->vertex_start, d->vertex_count, 1, 0);
       }
-      return KOSM_ERR_NONE;
+      return draw_err;
    }
    case KOSM_OP_S_INDEX_BASE: {
       WANT(KOSM_WORDS(struct kosm_s_index_base));
@@ -5084,7 +5196,7 @@ stream_record(struct kh_stream *s, bool *end)
       if ((arg & 7) > MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP || (arg >> 4))
          return KOSM_ERR_RANGE;
       const struct kosm_s_draw_indexed *d = (const void *)rec;
-      if (draw_ready(s)) {
+      if (draw_ready(s, &draw_err) && d->instance_count) {
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->draw_indexed, 1))
             ri->draw_indexed(s->enc, ri->sel_draw_indexed, arg & 7,
@@ -5101,7 +5213,7 @@ stream_record(struct kh_stream *s, bool *end)
                                         d->instance_count, d->base_vertex,
                                         d->base_instance);
       }
-      return KOSM_ERR_NONE;
+      return draw_err;
    }
    case KOSM_OP_S_DRAW_INDEXED_SHORT: {
       WANT(KOSM_WORDS(struct kosm_s_draw_indexed_short));
@@ -5113,7 +5225,7 @@ stream_record(struct kh_stream *s, bool *end)
       const struct kosm_s_draw_indexed_short *d = (const void *)rec;
       if (d->first_byte > s->index_len[slot])
          return KOSM_ERR_RANGE;
-      if (draw_ready(s)) {
+      if (draw_ready(s, &draw_err)) {
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->draw_indexed, 1))
             ri->draw_indexed(s->enc, ri->sel_draw_indexed, arg & 7,
@@ -5128,7 +5240,7 @@ stream_record(struct kh_stream *s, bool *end)
                                         s->index_len[slot] - d->first_byte, 1,
                                         d->base_vertex, 0);
       }
-      return KOSM_ERR_NONE;
+      return draw_err;
    }
    case KOSM_OP_S_DISPATCH: {
       WANT(KOSM_WORDS(struct kosm_s_dispatch));
@@ -5137,11 +5249,13 @@ stream_record(struct kh_stream *s, bool *end)
       if (arg || d->pad)
          return KOSM_ERR_OP;
       uint64_t local = (uint64_t)d->local[0] * d->local[1] * d->local[2];
-      if (!local || local > 1024)
+      if (!local || local > 1024 || !grid_fits(d, false))
          return KOSM_ERR_RANGE;
       uint32_t err;
       if (!compute_ready(s, local, &err))
          return err;
+      if (!d->grid[0] || !d->grid[1] || !d->grid[2])
+         return KOSM_ERR_NONE;         /* nothing to do, and Metal takes none of it */
       const struct mtl_size grid = {d->grid[0], d->grid[1], d->grid[2]};
       const struct mtl_size lsz = {d->local[0], d->local[1], d->local[2]};
       const struct kh_compute_enc_imps *ci = s->compute_imps;
@@ -5227,10 +5341,10 @@ stream_record(struct kh_stream *s, bool *end)
       uint64_t row_min = bcb ? (uint64_t)((size_x + bw - 1) / bw) * bcb
                        : f && f->bytes ? (uint64_t)size_x * f->bytes : 1;
       uint64_t rows = (size_y + bh - 1) / bh;
-      /* Whole texels or blocks a row; the depth or the stencil of a texture
+      /* Whole texels or blocks a row, and from one on; the depth or the stencil of a texture
        * that has them (arg, MTLBlitOption), never both */
       const uint32_t unit = bcb ? bcb : f && f->bytes ? f->bytes : arg & 2 ? 1 : 4;
-      if (cp->stride % unit || arg == 3 || (arg && (!f || f->cls < KH_FMT_DEPTH)))
+      if (cp->stride % unit || cp->buffer.offset % unit || arg == 3 || (arg && (!f || f->cls < KH_FMT_DEPTH)))
          return KOSM_ERR_RANGE;
       /* image_2d_bytes is 0 for a single 2D image, as Metal wants it
        * (KosmicKrisp writes 0 when the image's depth is 1) */
@@ -5285,14 +5399,14 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t err = addr_check(s, ind, 16);
       if (err)
          return err;
-      if (draw_ready(s)) {
+      if (draw_ready(s, &draw_err)) {
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->draw_indirect, 1))
             ri->draw_indirect(s->enc, ri->sel_draw_indirect, arg, ind);
          else
             mtl_draw_primitives_indirect(s->enc, arg, ind);
       }
-      return KOSM_ERR_NONE;
+      return draw_err;
    }
    case KOSM_OP_S_DRAW_INDEXED_INDIRECT: { /* 1.3 */
       WANT(KOSM_WORDS(struct kosm_s_draw_indexed_indirect));
@@ -5304,7 +5418,7 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t err = addr_check(s, ind, 20);
       if (err)
          return err;
-      if (draw_ready(s)) {
+      if (draw_ready(s, &draw_err)) {
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->draw_indexed_indirect, 1))
             ri->draw_indexed_indirect(s->enc, ri->sel_draw_indexed_indirect,
@@ -5316,7 +5430,7 @@ stream_record(struct kh_stream *s, bool *end)
                                                  kosm_u64_get(d->index_address),
                                                  kosm_u64_get(d->index_length), ind);
       }
-      return KOSM_ERR_NONE;
+      return draw_err;
    }
    case KOSM_OP_S_DISPATCH_INDIRECT:          /* 1.3 */
    case KOSM_OP_S_DISPATCH_THREADS_INDIRECT: { /* 1.3 */
@@ -5338,29 +5452,9 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t err = addr_check(s, ind, 12);
       if (err)
          return err;
-      if (!s->compute_pipeline)
-         return KOSM_ERR_STREAM;
+      if (!compute_ready(s, groups ? (uint64_t)d->local[0] * d->local[1] * d->local[2] : 0, &err))
+         return err;
       const struct kh_compute_enc_imps *ci = s->compute_imps;
-      if (!s->compute_pipeline_set) {
-         void *p = stream_pipeline_get(s, s->compute_pipeline);
-         if (p) {
-            if (__builtin_expect(ci && ci->set_pipeline, 1))
-               ci->set_pipeline(s->enc, ci->sel_set_pipeline, p);
-            else
-               mtl_compute_set_pipeline_state(s->enc, p);
-         }
-         s->compute_pipeline_set = true;
-         s->skip_draws = !p;
-         s->compute_max_threads =
-            p ? kosm_host_pipeline_max_threads(s->compute_pipeline->pl) : 0;
-      }
-      if (s->skip_draws) {
-         atomic_fetch_add(&c->host->st.refusals, 1);
-         return KOSM_ERR_NONE;
-      }
-      if (groups && (uint64_t)d->local[0] * d->local[1] * d->local[2] >
-                       s->compute_max_threads)
-         return skip_dispatch(s, (uint64_t)d->local[0] * d->local[1] * d->local[2]);
       if (groups) {
          const struct mtl_size lsz = {d->local[0], d->local[1], d->local[2]};
          if (__builtin_expect(ci && ci->dispatch_groups_indirect, 1))
@@ -5522,9 +5616,9 @@ stream_record(struct kh_stream *s, bool *end)
    case KOSM_OP_S_THREADGROUP_MEMORY: { /* 1.4 */
       WANT(KOSM_WORDS(struct kosm_s_tg_mem));
       COMPUTE();
-      if (arg >= 32)
-         return KOSM_ERR_RANGE;
       const struct kosm_s_tg_mem *tm = (const void *)rec;
+      if (arg >= 31 || (tm->length & 15) || tm->length > c->host->dp->caps.max_threadgroup_memory)
+         return KOSM_ERR_RANGE;
       mtl_set_threadgroup_memory_length(s->enc, tm->length, arg);
       return KOSM_ERR_NONE;
    }
@@ -5611,11 +5705,13 @@ stream_record(struct kh_stream *s, bool *end)
       if (arg || d->pad)
          return KOSM_ERR_OP;
       uint64_t local = (uint64_t)d->local[0] * d->local[1] * d->local[2];
-      if (!local || local > 1024)
+      if (!local || local > 1024 || !grid_fits(d, true))
          return KOSM_ERR_RANGE;
       uint32_t err;
       if (!compute_ready(s, local, &err))
          return err;
+      if (!d->grid[0] || !d->grid[1] || !d->grid[2])
+         return KOSM_ERR_NONE;         /* nothing to do, and Metal takes none of it */
       const struct kh_compute_enc_imps *ci = s->compute_imps;
       if (__builtin_expect(ci && ci->dispatch_groups, 1))
          ci->dispatch_groups(s->enc, ci->sel_dispatch_groups,
@@ -5649,9 +5745,9 @@ stream_record(struct kh_stream *s, bool *end)
       uint64_t mtg = (uint64_t)d->mesh_tg[0] * d->mesh_tg[1] * d->mesh_tg[2];
       if (otg > 1024 || !mtg || mtg > 1024)
          return KOSM_ERR_RANGE;
-      if (draw_ready(s))
+      if (mesh_ready(s, otg, mtg, &draw_err))
          kh_x_draw_mesh(s->enc, d->grid, d->object_tg, d->mesh_tg);
-      return KOSM_ERR_NONE;
+      return draw_err;
    }
    case KOSM_OP_S_DRAW_MESH_INDIRECT: { /* 1.10 */
       WANT(KOSM_WORDS(struct kosm_s_draw_mesh_indirect));
@@ -5667,9 +5763,9 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t err = addr_check(s, ind, 12);
       if (err)
          return err;
-      if (draw_ready(s))
+      if (mesh_ready(s, otg, mtg, &draw_err))
          kh_x_draw_mesh_indirect(s->enc, ind, d->object_tg, d->mesh_tg);
-      return KOSM_ERR_NONE;
+      return draw_err;
    }
    case KOSM_OP_S_MULTI_PREPARE: {
       WANT(KOSM_WORDS(struct kosm_s_multi_prepare));
@@ -5714,7 +5810,9 @@ stream_record(struct kh_stream *s, bool *end)
       if (!s->render_pipeline || !s->render_pipeline->multi_draw)
          return KOSM_ERR_STREAM;
       bool drawn = false;
-      const bool draw = draw_ready(s);
+      const bool draw = draw_ready(s, &draw_err);
+      if (draw_err)
+         return draw_err;
       /* the GPU faults on a pipeline built without */
       const bool whole = draw && kosm_host_pipeline_multi(s->render_pipeline->pl);
       const uint32_t err =
@@ -6334,6 +6432,13 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       kh_mark_encoded(c, q, w->ring_end);
       return;
    }
+   if (w->as_seq && !kh_as_turn(q, w->as_seq)) {
+      if (q->coalesce.commit_count > 0)
+         kh_coalesce_skip_all(q);
+      kh_commit_skipped(q, w);
+      kh_mark_encoded(c, q, w->ring_end);
+      return;
+   }
 
    if (q->multi)
       kh_multi_idle(q, w->commit_no);
@@ -6400,8 +6505,10 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       commit_records += s.records;
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
-   if (batch.as)
+   if (batch.as) {
       as2_commit(q, false);
+      kh_as_turn_over(c, w->as_seq);   /* whether it is submitted, waits or is refused now */
+   }
    atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
                              memory_order_relaxed);
    q->coalesce.encoding = false;
@@ -6489,6 +6596,10 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       kh_commit_skipped(q, w);
       return;
    }
+   if (w->as_seq && !kh_as_turn(q, w->as_seq)) {
+      kh_commit_skipped(q, w);
+      return;
+   }
    if (w->flags & KOSM_COMMIT_SPARSE_BUFFER) {
       /* Linux submits sparse updates and blits on the same Vulkan queue.
        * Record these mappings here, in encode order, not while the ring
@@ -6561,8 +6672,10 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          mtl_end_command_buffer(s.cmd);
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
-   if (batch.as)
+   if (batch.as) {
       as2_commit(q, false);
+      kh_as_turn_over(c, w->as_seq);   /* whether it is submitted, waits or is refused now */
+   }
    atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
                              memory_order_relaxed);
    if (err) {
@@ -6625,6 +6738,7 @@ void
 kh_ctx_release_all(struct kh_ctx *c)
 {
    kh_vk_ctx_destroy(c);
+   as2_taken_end(c);
    for (uint32_t p = 0; p < KH_PAGES; p++) {
       if (!c->pages[p])
          continue;

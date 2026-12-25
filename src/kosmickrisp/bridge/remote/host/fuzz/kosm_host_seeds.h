@@ -205,6 +205,9 @@ sb_texture(struct sb *b, uint32_t id, uint32_t format, uint32_t samples, uint32_
 #define SD_SCRATCH   (1u << 20)
 #define SD_ROOM      262144u           /* scratch of one build */
 
+/* A kernel's position has three components, as KosmicKrisp's have: Metal's
+ * validation layer ends the process on a dispatch of more dimensions than it
+ * has, which the helper cannot know of a function. */
 static const char *const seed_msl =
    "#include <metal_stdlib>\nusing namespace metal;\n"
    "struct P { float x[4]; };\nstruct V { float4 p [[position]]; };\n"
@@ -216,13 +219,13 @@ static const char *const seed_msl =
    "   m.set_primitive_count(1); if (i < 3) { m.set_vertex(i, V{float4(i & 1, i >> 1, 0, 1)}); m.set_index(i, i); } }\n"
    "vertex V vs(uint i [[vertex_id]]) { return V{float4(i & 1, i >> 1, 0, 1)}; }\n"
    "fragment float4 fs() { return 1; }\n"
-   "kernel void cs(device uint *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = i; }\n";
+   "kernel void cs(device uint *o [[buffer(0)]], uint3 i [[thread_position_in_grid]]) { o[i.x] = i.x; }\n";
 
 static void
-sb_functions(struct sb *b, uint32_t library, const char *const *names, uint32_t first)
+sb_functions_of(struct sb *b, const char *msl, uint32_t library, const char *const *names, uint32_t first)
 {
-   const uint32_t bytes = (uint32_t)strlen(seed_msl);
-   sb_event(b, KOSM_DUMP_B, SB_STREAMS, b->blob, seed_msl, bytes);
+   const uint32_t bytes = (uint32_t)strlen(msl);
+   sb_event(b, KOSM_DUMP_B, SB_STREAMS, b->blob, msl, bytes);
    const struct kosm_create_library l = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_LIBRARY, KOSM_WORDS(l), KOSM_LIBRARY_MSL), .id = library,
       .blob = {SB_STREAMS, b->blob}, .size = bytes};
@@ -239,6 +242,12 @@ sb_functions(struct sb *b, uint32_t library, const char *const *names, uint32_t 
       memcpy(f + 1, names[i], n);
       sb_event(b, KOSM_DUMP_R, 0, 0, rec, words * 4);
    }
+}
+
+static void
+sb_functions(struct sb *b, uint32_t library, const char *const *names, uint32_t first)
+{
+   sb_functions_of(b, seed_msl, library, names, first);
 }
 
 static void

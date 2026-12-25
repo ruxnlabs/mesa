@@ -49,6 +49,7 @@ check_compute(id<MTLDevice> device, id<MTLLibrary> lib, id<MTLLibrary> other, bo
    struct kosm_host_pipeline *a = compute(p, lib, @"copy1", 1, 64);
    struct kosm_host_pipeline *b = compute(p, lib, @"copy1", 3, 64);
    assert((a == b) == reuse);
+   assert(kosm_host_pipeline_get(a)); /* built below: it counts */
    kosm_host_pipeline_release(a);
    assert(kosm_host_pipeline_get(b) && kosm_host_pipeline_max_threads(b));
    kosm_host_pipeline_release(b);
@@ -100,6 +101,7 @@ check(id<MTLDevice> device, id<MTLLibrary> lib, id<MTLLibrary> other, bool reuse
    r.fragment += 3;
    struct kosm_host_pipeline *b = render(p, r, lib, @"fs");
    assert((a == b) == reuse);
+   assert(kosm_host_pipeline_get(a)); /* built below: it counts */
    kosm_host_pipeline_release(a);
    assert(kosm_host_pipeline_get(b));
    kosm_host_pipeline_release(b);

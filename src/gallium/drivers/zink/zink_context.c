@@ -896,6 +896,19 @@ update_nonseamless_shader_key(struct zink_context *ctx, mesa_shader_stage pstage
       if (ctx->compute_pipeline_state.key.base.nonseamless_cube_mask != new_mask)
          ctx->compute_dirty = true;
       ctx->compute_pipeline_state.key.base.nonseamless_cube_mask = new_mask;
+   } else if (zink_screen(ctx->base.screen)->optimal_keys_with_emulation) {
+      struct zink_gfx_pipeline_state *state = &ctx->gfx_pipeline_state;
+      if (state->shader_keys_optimal.nonseamless_cube_mask[pstage] == new_mask)
+         return;
+      state->shader_keys_optimal.nonseamless_cube_mask[pstage] = new_mask;
+      if (new_mask)
+         state->shader_keys_optimal.nonseamless_stages |= BITFIELD_BIT(pstage);
+      else
+         state->shader_keys_optimal.nonseamless_stages &= ~BITFIELD_BIT(pstage);
+      if (pstage < MESA_SHADER_COMPUTE)
+         state->shader_keys.key[pstage].base.nonseamless_cube_mask = new_mask;
+      zink_update_dirty_gfx_stages(ctx, BITFIELD_BIT(pstage));
+      zink_gfx_mesh_pipeline_state_dirty(ctx);
    } else {
       if (zink_get_shader_key_base(ctx, pstage)->nonseamless_cube_mask != new_mask)
          zink_set_shader_key_base(ctx, pstage)->nonseamless_cube_mask = new_mask;
@@ -946,15 +959,12 @@ zink_bind_sampler_states_nonseamless(struct pipe_context *pctx,
    for (unsigned i = 0; i < num_samplers; ++i) {
       struct zink_sampler_state *state = samplers[i];
       const uint32_t bit = BITFIELD_BIT(start_slot + i);
-      if (!state)
-         continue;
-      if (state->emulate_nonseamless)
+      if (state && state->emulate_nonseamless)
          ctx->di.emulate_nonseamless[shader] |= bit;
-      if (state->emulate_nonseamless != (old_mask & bit) && (ctx->di.cubes[shader] & bit)) {
+      if ((ctx->di.emulate_nonseamless[shader] ^ old_mask) & ctx->di.cubes[shader] & bit) {
          enum pipe_format format;
          struct zink_surface *surface = get_imageview_for_binding(ctx, shader, ZINK_DESCRIPTOR_TYPE_SAMPLER_VIEW, start_slot + i, &format);
-         if (surface && ctx->di.images[shader][start_slot + i].imageView != surface->image_view) {
-            ctx->di.images[shader][start_slot + i].imageView = surface->image_view;
+         if (surface && ctx->di.textures[shader][start_slot + i].imageView != surface->image_view) {
             update_descriptor_state_sampler(ctx, shader, start_slot + i, ctx->di.descriptor_res[ZINK_DESCRIPTOR_TYPE_SAMPLER_VIEW][shader][start_slot + i]);
             ctx->invalidate_descriptor_state(ctx, shader, ZINK_DESCRIPTOR_TYPE_SAMPLER_VIEW, start_slot + i, 1);
          }
@@ -2538,9 +2548,7 @@ zink_set_sampler_views(struct pipe_context *pctx,
 {
    struct zink_context *ctx = zink_context(pctx);
    bool general_layout = zink_screen(ctx->base.screen)->driver_workarounds.general_layout;
-   const uint32_t mask = BITFIELD_RANGE(start_slot, num_views);
    uint32_t shadow_mask = ctx->di.zs_swizzle[shader_type].mask;
-   ctx->di.cubes[shader_type] &= ~mask;
 
    bool update = false;
    bool shadow_update = false;
@@ -2554,6 +2562,7 @@ zink_set_sampler_views(struct pipe_context *pctx,
             continue;
          }
 
+         ctx->di.cubes[shader_type] &= ~BITFIELD_BIT(start_slot + i);
          struct zink_resource *res = b ? zink_resource(b->base.texture) : NULL;
          if (b && b->base.texture) {
             if (!a || zink_resource(a->base.texture) != res || a->import2d != b->import2d) {
@@ -2641,6 +2650,7 @@ zink_set_sampler_views(struct pipe_context *pctx,
    }
    for (unsigned i = 0; i < unbind_num_trailing_slots; ++i) {
       unsigned slot = start_slot + num_views + i;
+      ctx->di.cubes[shader_type] &= ~BITFIELD_BIT(slot);
       update |= !!ctx->sampler_views[shader_type][slot];
       unbind_samplerview(ctx, shader_type, slot);
       pipe_sampler_view_reference(&ctx->sampler_views[shader_type][slot], NULL);
@@ -6424,7 +6434,7 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    zink_set_last_vertex_key(ctx)->last_vertex_stage = true;
    ctx->gfx_pipeline_state.shader_keys.last_vertex.key.vs_base.last_vertex_stage = true;
    zink_set_tcs_key_patches(ctx, 1);
-   if (!screen->optimal_keys) {
+   if (zink_use_full_gs_keys(screen)) {
       ctx->gfx_pipeline_state.shader_keys.key[MESA_SHADER_VERTEX].size = sizeof(struct zink_vs_key_base);
       ctx->gfx_pipeline_state.shader_keys.key[MESA_SHADER_TESS_EVAL].size = sizeof(struct zink_vs_key_base);
       ctx->gfx_pipeline_state.shader_keys.key[MESA_SHADER_TESS_CTRL].size = sizeof(struct zink_tcs_key);

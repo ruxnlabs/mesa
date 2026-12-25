@@ -1,0 +1,124 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct RayIn {
+   vec4 origin_tmin;
+   vec4 dir_tmax;
+   uint flags;
+   uint cull_mask;
+   uint mode;
+   uint skip_geom;
+};
+
+struct HitOut {
+   uint hit_type;
+   float t;
+   uint custom_index;
+   uint instance_id;
+   uint sbt_offset;
+   uint geom_index;
+   uint prim_index;
+   uint front_face;
+   vec2 bary;
+   uint candidate_count;
+   uint ray_flags;
+   vec4 obj_origin_tmin;
+   vec4 obj_dir_aabb_opaque;
+   vec4 otw_col3_wto_col3x;
+   vec4 wto_col3yz_world_ox_oy;
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1) readonly buffer RayBuf { RayIn rays[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { HitOut results[]; };
+
+layout(push_constant) uniform Push {
+   uint ray_count;
+} pc;
+
+void main() {
+   uint idx = gl_GlobalInvocationID.x;
+   if (idx >= pc.ray_count)
+      return;
+
+   RayIn r = rays[idx];
+   rayQueryEXT rq;
+   rayQueryInitializeEXT(rq, tlas, r.flags, r.cull_mask,
+                         r.origin_tmin.xyz, r.origin_tmin.w,
+                         r.dir_tmax.xyz, r.dir_tmax.w);
+
+   uint cand_count = 0u;
+   uint last_aabb_opaque = 0u;
+
+   while (rayQueryProceedEXT(rq)) {
+      cand_count++;
+      uint ctype = rayQueryGetIntersectionTypeEXT(rq, false);
+      if (ctype == gl_RayQueryCandidateIntersectionTriangleEXT) {
+         if (r.mode == 0u) {
+            rayQueryConfirmIntersectionEXT(rq);
+         } else if (r.mode == 1u) {
+            uint g = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+            if (g != r.skip_geom)
+               rayQueryConfirmIntersectionEXT(rq);
+         } else if (r.mode == 3u) {
+            rayQueryConfirmIntersectionEXT(rq);
+            rayQueryTerminateEXT(rq);
+         }
+      } else if (ctype == gl_RayQueryCandidateIntersectionAABBEXT) {
+         last_aabb_opaque = rayQueryGetIntersectionCandidateAABBOpaqueEXT(rq) ? 1u : 0u;
+         if (r.mode == 2u || r.mode == 0u) {
+            /* Generate a deterministic hit inside the ray's [tmin, tmax] range. */
+            float gen_t = clamp(3.5, r.origin_tmin.w + 0.01, r.dir_tmax.w - 0.01);
+            rayQueryGenerateIntersectionEXT(rq, gen_t);
+         } else if (r.mode == 4u) {
+            /* Exact tmin hit (used for zero-length tmin == tmax == 0 inside AABB). */
+            rayQueryGenerateIntersectionEXT(rq, r.origin_tmin.w);
+         }
+      }
+   }
+
+   HitOut o;
+   uint htype = rayQueryGetIntersectionTypeEXT(rq, true);
+   o.hit_type = htype;
+   o.candidate_count = cand_count;
+   o.ray_flags = rayQueryGetRayFlagsEXT(rq);
+
+   if (htype != gl_RayQueryCommittedIntersectionNoneEXT) {
+      o.t = rayQueryGetIntersectionTEXT(rq, true);
+      o.custom_index = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+      o.instance_id = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+      o.sbt_offset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+      o.geom_index = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+      o.prim_index = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+      o.front_face = rayQueryGetIntersectionFrontFaceEXT(rq, true) ? 1u : 0u;
+      o.bary = (htype == gl_RayQueryCommittedIntersectionTriangleEXT)
+                  ? rayQueryGetIntersectionBarycentricsEXT(rq, true)
+                  : vec2(0.0);
+      vec3 obj_orig = rayQueryGetIntersectionObjectRayOriginEXT(rq, true);
+      vec3 obj_dir = rayQueryGetIntersectionObjectRayDirectionEXT(rq, true);
+      o.obj_origin_tmin = vec4(obj_orig, rayQueryGetRayTMinEXT(rq));
+      o.obj_dir_aabb_opaque = vec4(obj_dir, float(last_aabb_opaque));
+      mat4x3 otw = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+      mat4x3 wto = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
+      vec3 w_orig = rayQueryGetWorldRayOriginEXT(rq);
+      o.otw_col3_wto_col3x = vec4(otw[3], wto[3].x);
+      o.wto_col3yz_world_ox_oy = vec4(wto[3].y, wto[3].z, w_orig.x, w_orig.y);
+   } else {
+      o.t = -1.0;
+      o.custom_index = 0u;
+      o.instance_id = 0u;
+      o.sbt_offset = 0u;
+      o.geom_index = 0u;
+      o.prim_index = 0u;
+      o.front_face = 0u;
+      o.bary = vec2(0.0);
+      o.obj_origin_tmin = vec4(0.0, 0.0, 0.0, rayQueryGetRayTMinEXT(rq));
+      o.obj_dir_aabb_opaque = vec4(0.0, 0.0, 0.0, float(last_aabb_opaque));
+      vec3 w_orig = rayQueryGetWorldRayOriginEXT(rq);
+      o.otw_col3_wto_col3x = vec4(0.0);
+      o.wto_col3yz_world_ox_oy = vec4(0.0, 0.0, w_orig.x, w_orig.y);
+   }
+   results[idx] = o;
+}

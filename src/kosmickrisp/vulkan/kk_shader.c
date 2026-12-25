@@ -7,6 +7,9 @@
 
 #include "kk_shader.h"
 
+#if KK_RAY_QUERY
+#include "kk_acceleration.h"
+#endif
 #include "kk_cmd_buffer.h"
 #include "kk_debug.h"
 #if KK_AIR
@@ -1252,6 +1255,12 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
    if (features & KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED)
       NIR_PASS(_, nir, kk_nir_lower_image_view_min_lod);
 
+#if KK_RAY_QUERY
+   /* Must run once before kk_nir_lower_descriptors so descriptor-backed
+    * acceleration structures are still identifiable as load_vulkan_descriptor. */
+   NIR_PASS(_, nir, kk_nir_lower_rq_addresses);
+#endif
+
    /* Descriptor lowering needs to happen after lowering blend since we will
     * generate a nir_intrinsic_load_blend_const_color_rgba which gets lowered by
     * the lower descriptor pass
@@ -1484,7 +1493,15 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
    /* A guest has no Metal compiler: src/air writes the library. */
    const uint32_t mesh_groups =
       MIN2(pdev->vk.properties.maxMeshWorkGroupTotalCount, (1u << 22) - 1);
-   bool ok = kk_compile_air(nir, data, mesh_groups);
+#if KK_RAY_QUERY
+   const bool ray_query =
+      kk_has_ray_query(pdev->mtl_dev_handle) &&
+      (nir->info.stage == MESA_SHADER_COMPUTE ||
+       kk_has_rt_render(pdev->mtl_dev_handle));
+#else
+   const bool ray_query = false;
+#endif
+   bool ok = kk_compile_air(nir, data, mesh_groups, ray_query);
    if (!ok) {
       data->code = NULL;
       data->code_size = 0;
@@ -1588,7 +1605,7 @@ kk_build_mesh_dispatch_object(struct kk_shader *mesh, nir_shader *nir)
    }
    nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1),
                               .range = b.shader->info.task_payload_size);
-   bool ok = kk_compile_air(b.shader, &mesh->msl_data[MESA_SHADER_TASK], 1);
+   bool ok = kk_compile_air(b.shader, &mesh->msl_data[MESA_SHADER_TASK], 1, false);
    ralloc_free(b.shader);
    if (ok)
       mesh->info.vs.additional_stages_bits |= BITFIELD_BIT(MESA_SHADER_TASK);
@@ -2505,7 +2522,9 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
    /* Vulkan doesn't enforce a fragment shader to build pipelines. We may need
     * to create one. */
    nir_shader *nir_shaders[shader_count + 2u];
+   memset(nir_shaders, 0, sizeof(nir_shaders));
    struct kk_shader *shaders[shader_count + 2u];
+   memset(shaders, 0, sizeof(shaders));
 
    /* Lower shaders, notably lowering IO. This is a prerequisite for intershader
     * optimization. */
@@ -3067,17 +3086,10 @@ kk_deserialize_shader_now(struct vk_device *vk_dev, struct blob_reader *blob,
    if (result != VK_SUCCESS)
       goto fail;
 
-   /* All Metal PSOs are built and the shader is already persisted in
-    * disk_cache; release MSL source buffers immediately unless binary
-    * round-trip validation is enabled. */
-   if (!vk_validate_shader_binaries()) {
-      kk_shader_free_msl(shader);
-      if (info.stage == MESA_SHADER_COMPUTE ||
-          info.stage == MESA_SHADER_VERTEX ||
-          info.stage == MESA_SHADER_MESH)
-         shader->msl_dropped = true;
-   }
-
+   /* Keep deserialized MSL/AIR payload intact: the shader may be inserted
+    * into an application VkPipelineCache or VkShaderEXT where a subsequent
+    * vkGetPipelineCacheData() / vkGetShaderBinaryDataEXT() must serialize it
+    * (dropping it here causes vkGetPipelineCacheData() to return VK_INCOMPLETE). */
    *shader_out = &shader->vk;
 
    return VK_SUCCESS;

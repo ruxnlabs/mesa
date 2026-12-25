@@ -1,0 +1,96 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct RayIn {
+   vec4 origin_tmin;
+   vec4 dir_tmax;
+   uint flags;
+   uint cull_mask;
+   uint mode;
+   uint pad;
+};
+
+struct PosHitOut {
+   uint hit_type;
+   float t;
+   uint custom_index;
+   uint instance_id;
+   uint sbt_offset;
+   uint geom_index;
+   uint prim_index;
+   uint saw_candidate;
+   vec4 v0;
+   vec4 v1;
+   vec4 v2;
+   vec4 cand_v0;
+   vec4 cand_v1;
+   vec4 cand_v2;
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1) readonly buffer RayBuf { RayIn rays[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { PosHitOut results[]; };
+
+layout(push_constant) uniform Push {
+   uint ray_count;
+} pc;
+
+void main() {
+   uint idx = gl_GlobalInvocationID.x;
+   if (idx >= pc.ray_count)
+      return;
+
+   RayIn r = rays[idx];
+   rayQueryEXT rq;
+   rayQueryInitializeEXT(rq, tlas, r.flags, r.cull_mask,
+                         r.origin_tmin.xyz, r.origin_tmin.w,
+                         r.dir_tmax.xyz, r.dir_tmax.w);
+
+   uint saw_cand = 0u;
+   vec3 cv[3] = vec3[3](vec3(0.0), vec3(0.0), vec3(0.0));
+
+   while (rayQueryProceedEXT(rq)) {
+      if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+          gl_RayQueryCandidateIntersectionTriangleEXT) {
+         rayQueryGetIntersectionTriangleVertexPositionsEXT(rq, false, cv);
+         saw_cand = 1u;
+         rayQueryConfirmIntersectionEXT(rq);
+      }
+   }
+
+   PosHitOut o;
+   uint htype = rayQueryGetIntersectionTypeEXT(rq, true);
+   o.hit_type = htype;
+   o.saw_candidate = saw_cand;
+   o.cand_v0 = vec4(cv[0], 0.0);
+   o.cand_v1 = vec4(cv[1], 0.0);
+   o.cand_v2 = vec4(cv[2], 0.0);
+
+   if (htype == gl_RayQueryCommittedIntersectionTriangleEXT) {
+      vec3 pos[3];
+      rayQueryGetIntersectionTriangleVertexPositionsEXT(rq, true, pos);
+      o.t = rayQueryGetIntersectionTEXT(rq, true);
+      o.custom_index = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+      o.instance_id = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+      o.sbt_offset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+      o.geom_index = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+      o.prim_index = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+      o.v0 = vec4(pos[0], 0.0);
+      o.v1 = vec4(pos[1], 0.0);
+      o.v2 = vec4(pos[2], 0.0);
+   } else {
+      o.t = -1.0;
+      o.custom_index = 0u;
+      o.instance_id = 0u;
+      o.sbt_offset = 0u;
+      o.geom_index = 0u;
+      o.prim_index = 0u;
+      o.v0 = vec4(0.0);
+      o.v1 = vec4(0.0);
+      o.v2 = vec4(0.0);
+   }
+   results[idx] = o;
+}

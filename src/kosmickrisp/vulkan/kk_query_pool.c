@@ -46,6 +46,8 @@ kk_reports_per_query(struct kk_query_pool *pool)
    case VK_QUERY_TYPE_OCCLUSION:
    case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
       return 1;
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
       return util_bitcount(pool->vk.pipeline_statistics);
@@ -325,6 +327,10 @@ kk_query_stages(struct kk_device *dev, struct kk_query_pool *pool)
 
    if (pool->vk.query_type == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT)
       stages |= MTL_STAGE_MESH;
+
+   if (pool->vk.query_type ==
+       VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
+      stages |= MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_BLIT;
 
    if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
       VkQueryPipelineStatisticFlags stats = pool->vk.pipeline_statistics;

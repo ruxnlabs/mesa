@@ -256,9 +256,9 @@ Earlier submissions finish before their old child set is released.
 What Vulkan's `VK_KHR_acceleration_structure` asks beyond the inline ray queries above: several
 geometries, every vertex format, 64-bit sizes, updates, copies, compaction, any queue, and top
 structures built without the CPU looking at their instances. **State: the layouts are final;
-the helper sets `KOSM_FEATURE2_RT_V2` and `KOSM_FEATURE2_RT_RENDER` under `KK_KOSM_RAY_QUERY=1`
-(cross-queue ring-order serialization and child-bitmap narrowing remain pending).** The version number
-does not change; the bits alone say what there is.
+the helper sets `KOSM_FEATURE2_RT_V2` and `KOSM_FEATURE2_RT_RENDER` under `KK_KOSM_RAY_QUERY=1`,
+and has all of what follows, the ring order of `KOSM_COMMIT_AS` over all queues and the child bitmaps
+among it.** The version number does not change; the bits alone say what there is.
 
 **Bits.** `caps.features` has four bits left (28 to 31), kept for what a guest kernel must know.
 The caps word at offset 180 was `pad0` and 0 from every helper so far; it is now
@@ -469,14 +469,20 @@ instances adds one to the context's `refusals` and is logged with a limit on the
 the context, as v1 does: nobody knows at the time of the record. The number of instances never changes,
 so neither does the size.
 
+The helper keeps such a table for each queue that builds, all from the one list of live structures: a
+queue's next build adds those that have come to live, and a table that has a withdrawn one is given up
+for a new one, at once or at the end of the commit being encoded. So an entry is written once in the life
+of its table, and a table given up lies untouched until the builds that read it are done.
+
 **When an entry is live.** Four steps, each in this order:
 
 1. *Published* when an encode thread encodes the first build of, or copy into, a structure as a bottom
    one, unless its `DESTROY` has been read: resource ID first, then token (release). Before that the entry has token 0, so a structure never
    built is unknown. `CREATE_AS2` only reserves the slot.
-2. *Withdrawn* when the ring thread reads `DESTROY`: token 0, nothing else touched. No build encoded later
-   can take it. One in flight may or may not, and both are right, because of
-3. *Released* when the storage goes (next paragraph): the resource ID becomes the empty structure's.
+2. *Withdrawn* when the ring thread reads `DESTROY`: off the list, and the tables that have it are given
+   up. No build of a later commit can take it. One in flight may still, which is right, because of
+3. *Released* when the storage goes (next paragraph): by then every table with the entry has been given
+   up, so no table has the resource ID.
 4. *Free again* only when every commit handed over before step 3 has completed, by the rule for graves
    (section 3). So no kernel ever pairs a new token with an old resource ID, though GPU and CPU touch the
    table at once and no lock spans them.
@@ -493,7 +499,10 @@ so neither does the size.
 The third takes over from the second with no gap. When Metal's feedback for the build's commit comes, the
 helper reads the child bitmap **before** it counts the commit as completed, and takes a reference on each
 structure whose bit is set. Bits are looked up in the slots as they were pinned; one that names none is
-ignored. The set is an object of its own, shared by a structure and its clones (which may be encoded
+ignored. When the commit ended with an error, nobody knows what the GPU got to write: the set is then the
+whole table's. A bitmap is as long as the table has slots, and each build has its own, up to 1 MiB of them
+in a commit; the builds after that share one, and each keeps what any of them took.
+The set is an object of its own, shared by a structure and its clones (which may be encoded
 before the set is filled), and dropped when the last of them is rebuilt or destroyed, by the grave rule.
 So a guest may destroy a child while its parent's build or a trace is in flight: both end with the
 storage they began with, and traces of the parent in *later* commits do too. A structure is traced by
@@ -517,7 +526,8 @@ right:
 
 - **Helper:** commits with `KOSM_COMMIT_AS` are numbered in ring order, over all queues of the context. An
   encode thread begins one only when all with lower numbers have been *encoded* or given up. That is a wait
-  for another thread's encoding, never for the GPU. Commits without the flag do not take part, traces
+  for another thread's encoding, never for the GPU, and before it sleeps the thread submits what its queue
+  has encoded, on which another queue's commits may wait. Commits without the flag do not take part, traces
   among them.
 - **Guest:** when it writes a `COMMIT` with the flag, nothing before it on its queue depends on a signal that
   is not in the ring yet, neither itself nor through the queue that signals. The plain way to keep this is to
@@ -548,8 +558,9 @@ Each context may hold `kosm_rt_caps.budget_bytes` of structures: half of Metal's
   for its own commits in flight and tries once more, then returns `VK_ERROR_OUT_OF_DEVICE_MEMORY`. The
   same holds at `max_structures`.
 - **Close:** the storage goes with the context's other objects once its commits are done, and the account
-  with the context. A feedback that comes after the ring thread let go of the context fills and drops child
-  sets, which are the helper's memory, and writes nothing into the block (`gone`).
+  with the context. A feedback that comes after the ring thread let go of the context still fills child
+  sets, which are the helper's memory; once the block may go (`gone`) it touches nothing but the count of
+  commits, and what builds it had yet to look at goes with the rest of the close.
 - **`kh_no_gpu`** (the fuzz harness: encoded, never submitted): sizes, storage, budget, lookups and
   every check are as ever, since they need a device but no GPU work. No kernel runs, so child sets stay
   empty, compacted sizes stay unknown (a `COMPACT` into less than `src`'s size is refused) and graves are
@@ -564,7 +575,7 @@ Each context may hold `kosm_rt_caps.budget_bytes` of structures: half of Metal's
 | `KOSM_ERR_OP` | the bit is not set; a pad, unknown flag, unknown `arg`, or a field its type or mode does not use is not 0; wrong length |
 | `KOSM_ERR_ID` | no such structure, one of v1, an empty one, the wrong role; an update's, copy's or size's `src` never built |
 | `KOSM_ERR_REGION` | the array or a range is not whole in the context's memory |
-| `KOSM_ERR_RANGE` | a limit, format, type, stride, alignment or size above; value slots equal or past the table |
+| `KOSM_ERR_RANGE` | a limit, format, type, stride, alignment or size above; what the build needs of its scratch over an input of its geometries; value slots equal or past the table |
 | `KOSM_ERR_STREAM` | no compute encoder, or a `COMMIT` without `KOSM_COMMIT_AS` |
 | `KOSM_ERR_LIMIT` | 2^20 geometries in a commit |
 
@@ -810,7 +821,21 @@ answered. A long commit is submitted in parts while it is encoded (`GUESTHOUSE_K
 encoders each, 32 by default, 0 for whole commits): one refused on the way has run up to its last
 submitted part, and completes, with an error, only when those parts have. A pass's raster
 sample count is its attachments'; a draw whose pipeline's sample count differs is skipped (a pass
-count of 1 under 4-sample pipelines restarted the Mac's GPU in the CTS's renderpass group). Every
+count of 1 under 4-sample pipelines restarted the Mac's GPU in the CTS's renderpass group). A draw
+whose pipeline was built for other attachments than the pass has is `KOSM_ERR_STREAM`, before any of
+it reaches Metal: each of the eight colour slots wants the very format the pass has there (sRGB and
+not are two), and none where the pass has none. Depth and stencil are held against it only for a
+`CREATE_RENDER_PIPELINE` with a logic operation, whose Metal descriptor names them; elsewhere a pass
+may have either. A pipeline that does not rasterize goes with any attachments. A mesh
+draw whose groups a logic pipeline does not take (more threads than its functions allow, or no multiple
+of the execution width where `CREATE_MESH_PIPELINE` promised one) is skipped and counted. A binding
+that was never set or lies past the table's `max_buffers`, one set to address 0, and a stage without a table lead to memory of the context's
+own, zero until the guest writes there: Metal takes none of these. Nor does it take a draw of no
+instance or a dispatch with a 0 in its grid, which do nothing here. `S_THREADGROUP_MEMORY` is
+`KOSM_ERR_RANGE` past index 30, over `caps.max_threadgroup_memory` and for no multiple of 16 bytes; so is
+a dispatch of more than 2^32 - 1 threads in a dimension, counted in whole groups, and a copy between a
+buffer and a texture whose buffer offset is no multiple of a texel's or block's bytes. A `CREATE_VIEW` in another format than the texture's,
+sRGB or not aside, fails alone when the texture's usage lacks 0x10 (`PixelFormatView`). Every
 pass with a visibility region accumulates (`visibilityResultType`): under Metal 4's default reset
 about 16,383 results of a command buffer's passes in a row are kept and later ones read 0; the guest
 zeroes queries when it resets them. Metal writes a visibility result only below 256 KiB from the start

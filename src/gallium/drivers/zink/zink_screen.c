@@ -1269,7 +1269,7 @@ zink_init_screen_caps(struct zink_screen *screen)
    if (zink_driverid(screen) != VK_DRIVER_ID_MESA_LLVMPIPE)
       caps->signed_vertex_buffer_offset = screen->info.have_KHR_device_address_commands;
 
-   /* not about to deal with mesh + non-optimal */
+   /* Mesh programs require compact shader keys. */
    caps->mesh_shader = screen->info.have_EXT_mesh_shader && screen->optimal_keys;
 
    caps->mesh.max_task_work_group_total_count = screen->info.mesh_props.maxTaskWorkGroupTotalCount;
@@ -3564,17 +3564,31 @@ check_hic_shader_read(struct zink_screen *screen)
 static void
 init_optimal_keys(struct zink_screen *screen)
 {
-   screen->optimal_keys = !screen->need_decompose_attrs &&
-                          screen->info.have_EXT_non_seamless_cube_map &&
-                          screen->info.have_EXT_provoking_vertex &&
-                          !screen->driconf.inline_uniforms &&
-                          /* Bypassing missing native line stippling support for Turnip as it shows no regressions */
+   const bool common = !screen->need_decompose_attrs &&
+                       screen->info.have_EXT_provoking_vertex &&
+                       !screen->driconf.inline_uniforms &&
+                       !screen->driver_workarounds.no_linesmooth &&
+                       !screen->driver_compiler_workarounds.lower_robustImageAccess2 &&
+                       !screen->driconf.emulate_point_smooth &&
+                       !screen->driver_compiler_workarounds.needs_zs_shader_swizzle;
+   screen->optimal_keys = common && screen->info.have_EXT_non_seamless_cube_map &&
+                          /* Turnip has shown no regressions without native stippling. */
                           (!screen->driver_workarounds.no_linestipple || zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP) &&
-                          !screen->driver_workarounds.no_linesmooth &&
-                          screen->info.maint5_props.polygonModePointSize &&
-                          !screen->driver_compiler_workarounds.lower_robustImageAccess2 &&
-                          !screen->driconf.emulate_point_smooth &&
-                          !screen->driver_compiler_workarounds.needs_zs_shader_swizzle;
+                          screen->info.maint5_props.polygonModePointSize;
+
+   /* KosmicKrisp can use the compact path for mesh and ordinary draws.
+    * Keep full keys for geometry programs (polygon points and stipple)
+    * and key cube lowering separately for every sampling stage. */
+   screen->optimal_keys_with_emulation =
+      common && !screen->optimal_keys &&
+      zink_driverid(screen) == VK_DRIVER_ID_MESA_KOSMICKRISP &&
+      screen->info.have_EXT_mesh_shader && screen->info.mesh_feats.meshShader &&
+      screen->info.mesh_feats.taskShader &&
+      /* The smaller KosmicKrisp profile falls short of GL_EXT_mesh_shader. */
+      screen->info.mesh_props.maxTaskWorkGroupTotalCount >= (1u << 22) &&
+      screen->info.have_EXT_extended_dynamic_state3 &&
+      screen->info.feats.features.geometryShader && screen->info.feats.features.sampleRateShading;
+   screen->optimal_keys |= screen->optimal_keys_with_emulation;
    if (!screen->optimal_keys && zink_debug & ZINK_DEBUG_OPTIMAL_KEYS && !(zink_debug & ZINK_DEBUG_QUIET)) {
       fprintf(stderr, "The following criteria are preventing optimal_keys enablement:\n");
       if (screen->need_decompose_attrs)
@@ -3605,10 +3619,11 @@ init_optimal_keys(struct zink_screen *screen)
    }
    if (zink_debug & ZINK_DEBUG_OPTIMAL_KEYS)
       screen->optimal_keys = true;
-   if (!screen->optimal_keys)
+   /* Separable programs and library keys don't carry the sampler masks. */
+   if (!screen->optimal_keys || screen->optimal_keys_with_emulation)
       screen->info.have_EXT_graphics_pipeline_library = false;
 
-   if (!screen->optimal_keys ||
+   if (!screen->optimal_keys || screen->optimal_keys_with_emulation ||
       /* EXT_shader_object needs either dynamic feedback loop or per-app enablement */
        (!screen->driconf.zink_shader_object_enable && !screen->info.have_EXT_attachment_feedback_loop_dynamic_state))
       screen->info.have_EXT_shader_object = false;

@@ -1,0 +1,49 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas_desc;
+layout(set = 0, binding = 1) readonly buffer AddrBuf {
+   uint64_t addrs[3]; /* [0]=tlas_a, [1]=tlas_b, [2]=0 (null) */
+};
+layout(set = 0, binding = 2) writeonly buffer OutBuf {
+   uvec4 res[5]; /* 0:bda_a, 1:bda_b, 2:bda_null, 3:branch_desc, 4:branch_bda */
+};
+
+layout(push_constant) uniform Push {
+   uint choose_desc;
+} pc;
+
+#define TRACE_ONE(out_slot, as_handle, origin) do { \
+   rayQueryEXT rq; \
+   rayQueryInitializeEXT(rq, (as_handle), gl_RayFlagsOpaqueEXT, 0xffu, \
+                         (origin), 0.01, vec3(0.0, 0.0, -1.0), 20.0); \
+   while (rayQueryProceedEXT(rq)) {} \
+   uint htype = rayQueryGetIntersectionTypeEXT(rq, true); \
+   if (htype == gl_RayQueryCommittedIntersectionTriangleEXT) { \
+      res[(out_slot)] = uvec4( \
+         1u, \
+         rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true), \
+         rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true), \
+         rayQueryGetIntersectionInstanceIdEXT(rq, true) \
+      ); \
+   } else { \
+      res[(out_slot)] = uvec4(0u); \
+   } \
+} while (false)
+
+void main() {
+   TRACE_ONE(0, accelerationStructureEXT(addrs[0]), vec3(-6.0, 0.0, 5.0));
+   TRACE_ONE(1, accelerationStructureEXT(addrs[1]), vec3(4.0, 0.0, 5.0));
+   TRACE_ONE(2, accelerationStructureEXT(addrs[2]), vec3(0.0, 0.0, 5.0));
+
+   if (pc.choose_desc != 0u) {
+      TRACE_ONE(3, tlas_desc, vec3(-6.0, 0.0, 5.0));
+      TRACE_ONE(4, accelerationStructureEXT(addrs[1]), vec3(4.0, 0.0, 5.0));
+   } else {
+      TRACE_ONE(3, accelerationStructureEXT(addrs[1]), vec3(-6.0, 0.0, 5.0));
+      TRACE_ONE(4, tlas_desc, vec3(4.0, 0.0, 5.0));
+   }
+}

@@ -243,7 +243,8 @@ update_gfx_pipeline(struct zink_context *ctx, struct zink_batch_state *bs, enum 
          zink_gfx_program_queue_draw_variant(ctx, ctx->curr_program);
    }
    bool shaders_changed = ctx->gfx_dirty || ctx->dirty_gfx_stages;
-   if (screen->optimal_keys && !ctx->is_generated_gs_bound)
+   if (screen->optimal_keys && !ctx->is_generated_gs_bound &&
+       !(screen->optimal_keys_with_emulation && ctx->gfx_stages[MESA_SHADER_GEOMETRY]))
       zink_gfx_program_update_optimal(ctx);
    else
       zink_gfx_program_update(ctx);
@@ -1004,7 +1005,7 @@ zink_draw_atoms(struct zink_context *ctx,
                zink_mark_atom_dirty(ctx, ZINK_ATOM_PIPELINE);
             ctx->gfx_pipeline_state.gfx_prim_mode = mode;
             /* with optimal keys, only these can need a generated geometry shader or have one to unbind */
-            if (!screen->optimal_keys || ctx->is_generated_gs_bound || mode == MESA_PRIM_QUADS ||
+            if (zink_use_full_gs_keys(screen) || ctx->is_generated_gs_bound || mode == MESA_PRIM_QUADS ||
                 zink_get_gs_key(ctx)->lower_gl_point ||
                 (ctx->gfx_stages[MESA_SHADER_VERTEX] && ctx->gfx_stages[MESA_SHADER_VERTEX]->has_edgeflags))
                zink_set_primitive_emulation_keys(ctx);
@@ -1048,7 +1049,7 @@ zink_draw_atoms(struct zink_context *ctx,
                   zink_mark_atom_dirty(ctx, ZINK_ATOM_BINDLESS);
             }
             zink_set_atom_dirty(ctx, ZINK_ATOM_PUSH_CONSTANTS,
-                                ctx->shader_reads_basevertex || !screen->optimal_keys ||
+                                ctx->shader_reads_basevertex || zink_use_full_gs_keys(screen) ||
                                 (ctx->curr_program->shaders[MESA_SHADER_TESS_CTRL] &&
                                  ctx->curr_program->shaders[MESA_SHADER_TESS_CTRL]->non_fs.is_generated));
             break;
@@ -1089,7 +1090,7 @@ zink_draw_atoms(struct zink_context *ctx,
                                  &ctx->tess_levels[0]);
             }
 
-            if (!screen->optimal_keys) {
+            if (zink_use_full_gs_keys(screen)) {
                if (zink_get_fs_key(ctx)->lower_line_stipple ||
                    zink_get_gs_key(ctx)->lower_gl_point ||
                    zink_get_fs_key(ctx)->lower_line_smooth) {
@@ -1428,7 +1429,7 @@ template <bool BATCH_CHANGED>
 static bool
 update_mesh_pipeline(struct zink_context *ctx, struct zink_batch_state *bs, bool *pipeline_changed_out)
 {
-   VkPipeline prev_pipeline = ctx->gfx_pipeline_state.pipeline;
+   VkPipeline prev_pipeline = ctx->gfx_pipeline_state.mesh_pipeline;
    const struct zink_screen *screen = zink_screen(ctx->base.screen);
    if (BATCH_CHANGED && ctx->mesh_program) {
       if (zink_gfx_program_needs_replacement(ctx->mesh_program))
@@ -1534,7 +1535,7 @@ zink_draw_mesh_tasks(struct pipe_context *pctx, const struct pipe_grid_info *inf
       zink_update_descriptor_refs(ctx, false);
 
    bool pipeline_changed = false;
-   if (need_rp_update || ctx->mesh_dirty || ctx->dirty_mesh_stages || BATCH_CHANGED) {
+   if (need_rp_update || ctx->mesh_dirty || ctx->dirty_mesh_stages || ctx->gfx_pipeline_state.mesh_dirty || BATCH_CHANGED) {
       if (!update_mesh_pipeline<BATCH_CHANGED>(ctx, bs, &pipeline_changed))
          return;
    }

@@ -36,9 +36,7 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
    kk_pvg_flush_descriptor_uses(desc, encoder, 0u, mask);
 #endif
    /* A shader using only physical addresses may have no descriptors. */
-   if (desc->root_dirty ||
-       (!desc->root.addr && (kk_cmd_buffer_device(cmd)->atomic_locks ||
-          kk_cmd_buffer_device(cmd)->vk.physical->supported_features.pipelineStatisticsQuery)))
+   if (kk_root_needs_upload(cmd, desc))
       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
 
    if (desc->root.addr)

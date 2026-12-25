@@ -15,6 +15,9 @@
 #include "kk_air.h"
 #include "kosmickrisp/bridge/remote/kosm_sparse.h"
 #endif
+#if KK_RAY_QUERY
+#include "kosmickrisp/bridge/remote/kosm_records.h"
+#endif
 
 #include "kosmickrisp/compiler/nir_to_msl.h"
 
@@ -1212,6 +1215,125 @@ lower_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intr, void *_data)
       return false;
    }
 }
+
+#if KK_RAY_QUERY
+enum as_src_kind {
+   AS_SRC_UNKNOWN = 0,
+   AS_SRC_DESCRIPTOR = 1,
+   AS_SRC_ADDRESS = 2,
+   AS_SRC_MIXED = 3,
+};
+
+static enum as_src_kind
+classify_as_def(nir_def *def, unsigned depth)
+{
+   if (depth > 16)
+      return AS_SRC_ADDRESS;
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_vulkan_descriptor &&
+          nir_intrinsic_desc_type(intr) ==
+             nir_descriptor_type_acceleration_structure)
+         return AS_SRC_DESCRIPTOR;
+      return AS_SRC_ADDRESS;
+   }
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_mov)
+         return classify_as_def(alu->src[0].src.ssa, depth + 1);
+      if (alu->op == nir_op_bcsel) {
+         return classify_as_def(alu->src[1].src.ssa, depth + 1) |
+                classify_as_def(alu->src[2].src.ssa, depth + 1);
+      }
+      return AS_SRC_ADDRESS;
+   }
+   if (instr->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      enum as_src_kind kind = AS_SRC_UNKNOWN;
+      nir_foreach_phi_src(src, phi) {
+         if (src->src.ssa == def)
+            continue;
+         kind |= classify_as_def(src->src.ssa, depth + 1);
+         if (kind == AS_SRC_MIXED)
+            break;
+      }
+      return kind ? kind : AS_SRC_ADDRESS;
+   }
+   return AS_SRC_ADDRESS;
+}
+
+static nir_def *
+load_as_resource_id_from_va(nir_builder *b, nir_def *va)
+{
+   /* OpConvertUToAccelerationStructureKHR supplies the AS VkDeviceAddress;
+    * kosm_as_header holds the 64-bit MTLResourceID at offset 8. Guard null. */
+   nir_push_if(b, nir_ine_imm(b, va, 0));
+   nir_def *addr =
+      nir_iadd_imm(b, va, offsetof(struct kosm_as_header, resource_id));
+   nir_def *id = nir_load_global(b, 1, 64, addr, .align_mul = 8);
+   nir_push_else(b, NULL);
+   nir_def *zero = nir_imm_int64(b, 0);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, id, zero);
+}
+
+static nir_def *
+resolve_as_src(nir_builder *b, nir_def *def, unsigned depth)
+{
+   enum as_src_kind kind = classify_as_def(def, 0);
+   if (kind == AS_SRC_DESCRIPTOR)
+      return def;
+   if (kind == AS_SRC_ADDRESS || depth > 16)
+      return load_as_resource_id_from_va(b, def);
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_mov) {
+         nir_def *s = nir_channel(b, alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+         return resolve_as_src(b, s, depth + 1);
+      }
+      if (alu->op == nir_op_bcsel) {
+         nir_def *cond = nir_channel(b, alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+         nir_def *t = nir_channel(b, alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+         nir_def *f = nir_channel(b, alu->src[2].src.ssa, alu->src[2].swizzle[0]);
+         nir_push_if(b, cond);
+         nir_def *rt = resolve_as_src(b, t, depth + 1);
+         nir_push_else(b, NULL);
+         nir_def *rf = resolve_as_src(b, f, depth + 1);
+         nir_pop_if(b, NULL);
+         return nir_if_phi(b, rt, rf);
+      }
+   }
+   return load_as_resource_id_from_va(b, def);
+}
+
+static bool
+lower_rq_initialize_as(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
+{
+   (void)_data;
+   if (intrin->intrinsic != nir_intrinsic_rq_initialize)
+      return false;
+
+   nir_def *as = intrin->src[1].ssa;
+   if (classify_as_def(as, 0) == AS_SRC_DESCRIPTOR)
+      return false;
+
+   b->cursor = nir_before_instr(&intrin->instr);
+   nir_def *resolved = resolve_as_src(b, as, 0);
+   nir_src_rewrite(&intrin->src[1], resolved);
+   return true;
+}
+
+bool
+kk_nir_lower_rq_addresses(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, lower_rq_initialize_as,
+                                     nir_metadata_none, NULL);
+}
+#endif
 
 bool
 kk_nir_lower_descriptors(nir_shader *nir,

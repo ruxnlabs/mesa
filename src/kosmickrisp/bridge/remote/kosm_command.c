@@ -175,6 +175,29 @@ retained_ht_reset(struct kosm_cmdbuf *cb)
 /* The stream's chunks go back once the helper read past the last commit
  * that named them, or at once if none did. */
 static void
+data_chunks_drop(struct kosm_cmdbuf *cb)
+{
+   struct kosm_device *dev = cb->dev;
+   unsigned n = util_dynarray_num_elements(&cb->data_chunks, struct kosm_chunk);
+   if (n) {
+      pthread_mutex_lock(&dev->mem_lock);
+      util_dynarray_foreach(&cb->data_chunks, struct kosm_chunk, c) {
+         if (cb->committed) {
+            struct kosm_returning r = {.pos = cb->last_commit_pos, .chunk = *c};
+            util_dynarray_append(&dev->returning_chunks, r);
+            STORE_REL(&dev->reclaim_pending, true);
+         } else {
+            chunk_put_locked(dev, *c);
+         }
+      }
+      pthread_mutex_unlock(&dev->mem_lock);
+      util_dynarray_clear(&cb->data_chunks);
+   }
+   cb->geo_has_cur = false;
+   cb->geo_used = 0;
+}
+
+static void
 stream_drop(struct kosm_cmdbuf *cb)
 {
    struct kosm_device *dev = cb->dev;
@@ -193,6 +216,7 @@ stream_drop(struct kosm_cmdbuf *cb)
       pthread_mutex_unlock(&dev->mem_lock);
       util_dynarray_clear(&cb->chunks);
    }
+   data_chunks_drop(cb);
    util_dynarray_foreach(&cb->tables, struct kosm_table *, t) {
       if ((*t)->cb == cb) {
          (*t)->cb = NULL;
@@ -207,6 +231,7 @@ stream_drop(struct kosm_cmdbuf *cb)
    }
    retained_ht_reset(cb);
    cb->committed = false;
+   cb->has_as = false;
    cb->at = cb->end = NULL;
 }
 
@@ -320,6 +345,7 @@ cmdbuf_destroy(struct kosm_object *object)
    struct kosm_cmdbuf *cb = (struct kosm_cmdbuf *)object;
    stream_drop(cb);
    util_dynarray_fini(&cb->chunks);
+   util_dynarray_fini(&cb->data_chunks);
    util_dynarray_fini(&cb->tables);
    util_dynarray_fini(&cb->stamps);
    util_dynarray_fini(&cb->hoists);
@@ -334,6 +360,7 @@ mtl_new_command_buffer(mtl_device *device)
       return NULL;
    cb->dev = device;
    util_dynarray_init(&cb->chunks, NULL);
+   util_dynarray_init(&cb->data_chunks, NULL);
    util_dynarray_init(&cb->tables, NULL);
    util_dynarray_init(&cb->stamps, NULL);
    util_dynarray_init(&cb->hoists, NULL);
@@ -389,6 +416,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
       pthread_mutex_unlock(&dev->mem_lock);
       util_dynarray_clear(&cb->chunks);
    }
+   data_chunks_drop(cb);
    cb->committed = false;
 
    struct kosm_rec *rec = NULL;
@@ -442,6 +470,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cb->multi_waiting = 0;
    cb->pipeline_multi_draw = false;
    cb->mesh_body = false;
+   cb->has_as = false;
 
    if (!keep_first) {
       if (!kosm_chunk_get(dev, &cb->cur)) {
@@ -1104,6 +1133,169 @@ kosm_build_geometry(mtl_command_buffer *cmd, struct kosm_named *as,
       as->h.id, count, opaque, kosm_u64_make(input), kosm_u64_make(scratch),
    };
    rec_retain_obj(cb, as);
+}
+
+struct kosm_as_geo_region {
+   struct kosm_object base;
+   struct kosm_device *dev;
+   struct kosm_region *region;
+};
+
+static void
+as_geo_region_destroy(struct kosm_object *object)
+{
+   struct kosm_as_geo_region *g = (struct kosm_as_geo_region *)object;
+   if (g->region) {
+      pthread_mutex_lock(&g->dev->mem_lock);
+      kosm_region_free(g->dev, g->region);
+      pthread_mutex_unlock(&g->dev->mem_lock);
+   }
+}
+
+static bool
+s_place_geometries(struct kosm_cmdbuf *cb, const struct kosm_as_geometry *geoms,
+                   uint32_t count, struct kosm_ref *ref_out)
+{
+   if (!count) {
+      *ref_out = (struct kosm_ref){0, 0};
+      return true;
+   }
+   if (!geoms)
+      return false;
+   const uint64_t bytes = (uint64_t)count * sizeof(*geoms);
+   if (bytes <= KOSM_CHUNK_BYTES) {
+      if (!cb->geo_has_cur || cb->geo_used + bytes > KOSM_CHUNK_BYTES) {
+         struct kosm_chunk chunk;
+         if (!kosm_chunk_get(cb->dev, &chunk))
+            return false;
+         util_dynarray_append(&cb->data_chunks, chunk);
+         cb->geo_cur = chunk;
+         cb->geo_used = 0;
+         cb->geo_has_cur = true;
+      }
+      const uint32_t off = cb->geo_cur.offset + cb->geo_used;
+      memcpy(cb->geo_cur.region->base.cpu + off, geoms, bytes);
+      cb->geo_used += (uint32_t)bytes;
+      *ref_out = (struct kosm_ref){cb->geo_cur.region->base.id, off};
+      return true;
+   }
+
+   pthread_mutex_lock(&cb->dev->mem_lock);
+   struct kosm_region *region = kosm_region_new(cb->dev, bytes, 0);
+   pthread_mutex_unlock(&cb->dev->mem_lock);
+   if (!region)
+      return false;
+   struct kosm_as_geo_region *g =
+      kosm_object_new(sizeof(*g), KOSM_T_AS_GEO_REGION, as_geo_region_destroy);
+   if (!g) {
+      pthread_mutex_lock(&cb->dev->mem_lock);
+      kosm_region_free(cb->dev, region);
+      pthread_mutex_unlock(&cb->dev->mem_lock);
+      return false;
+   }
+   g->dev = cb->dev;
+   g->region = region;
+   memcpy(region->cpu, geoms, bytes);
+   rec_retain_obj(cb, g);
+   mtl_release(g);
+   *ref_out = (struct kosm_ref){region->id, 0};
+   return true;
+}
+
+void
+kosm_s_build_as2(mtl_compute_encoder *encoder, struct kosm_named *dst,
+                 struct kosm_named *src, bool update, uint32_t type,
+                 uint32_t flags, uint32_t count,
+                 const struct kosm_as_geometry *geoms, uint64_t instances,
+                 uint64_t scratch, uint64_t scratch_bytes)
+{
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   if (!dst || (update && !src)) {
+      cb->failed = true;
+      return;
+   }
+   struct kosm_ref geo_ref = {0, 0};
+   if (type == KOSM_AS2_BOTTOM && count > 0) {
+      if (!s_place_geometries(cb, geoms, count, &geo_ref)) {
+         cb->failed = true;
+         return;
+      }
+   }
+   struct kosm_s_build_as2 *r = (void *)s_reserve(cb, sizeof(*r));
+   *r = (struct kosm_s_build_as2){
+      .hdr = KOSM_HDR(KOSM_OP_S_BUILD_AS2, KOSM_WORDS(struct kosm_s_build_as2),
+                      update ? KOSM_AS2_UPDATE : KOSM_AS2_BUILD),
+      .dst = dst->h.id,
+      .src = update ? src->h.id : 0,
+      .type = type,
+      .flags = flags,
+      .count = count,
+      .geometries = geo_ref,
+      .instances = kosm_u64_make(type == KOSM_AS2_TOP && count ? instances : 0),
+      .scratch = kosm_u64_make(scratch_bytes ? scratch : 0),
+      .scratch_bytes = kosm_u64_make(scratch_bytes),
+      .pad = kosm_u64_make(0),
+   };
+   rec_retain_obj(cb, dst);
+   if (update && src != dst)
+      rec_retain_obj(cb, src);
+   cb->has_as = true;
+   cb->compute_used_stages |= MTL_STAGE_ACCELERATION_STRUCTURE;
+   if (type == KOSM_AS2_TOP) {
+      /* PROTOCOL.md: host resets compute pipeline after a top build. */
+      cb->pipeline = 0;
+      cb->compute_used_stages |= MTL_STAGE_DISPATCH;
+   }
+}
+
+void
+kosm_s_copy_as(mtl_compute_encoder *encoder, uint32_t mode,
+               struct kosm_named *src, struct kosm_named *dst)
+{
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   if (!src || !dst) {
+      cb->failed = true;
+      return;
+   }
+   struct kosm_s_copy_as *r = (void *)s_reserve(cb, sizeof(*r));
+   *r = (struct kosm_s_copy_as){
+      .hdr = KOSM_HDR(KOSM_OP_S_COPY_AS, KOSM_WORDS(struct kosm_s_copy_as),
+                      mode),
+      .src = src->h.id,
+      .dst = dst->h.id,
+   };
+   rec_retain_obj(cb, src);
+   rec_retain_obj(cb, dst);
+   cb->has_as = true;
+   cb->compute_used_stages |= MTL_STAGE_ACCELERATION_STRUCTURE;
+}
+
+void
+kosm_s_write_as_size(mtl_compute_encoder *encoder, struct kosm_named *as,
+                     uint64_t dst_addr)
+{
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   if (!as) {
+      cb->failed = true;
+      return;
+   }
+   struct kosm_s_write_as_size *r = (void *)s_reserve(cb, sizeof(*r));
+   *r = (struct kosm_s_write_as_size){
+      .hdr = KOSM_HDR(KOSM_OP_S_WRITE_AS_SIZE,
+                      KOSM_WORDS(struct kosm_s_write_as_size), 0),
+      .id = as->h.id,
+      .dst = kosm_u64_make(dst_addr),
+   };
+   rec_retain_obj(cb, as);
+   cb->has_as = true;
+   cb->compute_used_stages |= MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_BLIT;
+}
+
+void
+kosm_cmdbuf_retain(mtl_command_buffer *cmd, void *obj)
+{
+   if (cmd && obj)
+      rec_retain_obj((struct kosm_cmdbuf *)cmd, obj);
 }
 
 static struct kosm_ref
@@ -2257,8 +2449,11 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       uint32_t words[4 + 2 * 16];
       struct kosm_commit *c = (void *)words;
       struct kosm_ref *refs = (void *)(c + 1);
+      bool has_as = false;
       for (uint32_t i = 0; i < n; i++) {
          refs[i] = cbs[i]->first;
+         if (!cbs[i]->failed && cbs[i]->has_as)
+            has_as = true;
          if (cbs[i]->rec) {
             pthread_mutex_lock(&dev->life_lock);
             cbs[i]->rec->in_flight++;
@@ -2300,9 +2495,11 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          }
       }
       p->commit_no = ++q->commit_no;
+      const uint32_t commit_flags =
+         (p->feedback ? KOSM_COMMIT_FEEDBACK : 0) |
+         (has_as ? KOSM_COMMIT_AS : 0);
       c->hdr = KOSM_HDR(KOSM_OP_COMMIT, 4 + 2 * n,
-                       q->index | (n - 1) << 4 |
-                          (p->feedback ? KOSM_COMMIT_FEEDBACK : 0) << 8);
+                       q->index | (n - 1) << 4 | commit_flags << 8);
       c->pad = 0;
       c->commit_no = kosm_u64_make(p->commit_no);
       pthread_mutex_lock(&dev->queue_lock);

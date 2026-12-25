@@ -1000,17 +1000,18 @@ struct zink_gfx_pipeline_state {
    uint32_t vertex_buffers_enabled_mask;
    uint32_t vertex_strides[PIPE_MAX_ATTRIBS];
    struct zink_vertex_elements_hw_state *element_state;
-   struct zink_zs_swizzle_key *shadow;
+   const struct zink_shader_module *shadow;
    enum mesa_prim shader_rast_prim, rast_prim; /* reduced type or max for unknown */
-   union {
-      struct {
-         struct zink_shader_key key[5];
-         struct zink_shader_key last_vertex;
-      } shader_keys;
-      struct {
-         union zink_shader_key_optimal key;
-      } shader_keys_optimal;
-   };
+   struct {
+      struct zink_shader_key key[5];
+      struct zink_shader_key last_vertex;
+   } shader_keys;
+   /* Keep the compact key live across draws which need GS emulation. */
+   struct {
+      union zink_shader_key_optimal key;
+      uint32_t nonseamless_cube_mask[MESA_SHADER_MESH_STAGES];
+      uint32_t nonseamless_stages;
+   } shader_keys_optimal;
    struct zink_blend_state *blend_state;
    VkFormat rendering_formats[PIPE_MAX_COLOR_BUFS];
    VkPipelineRenderingCreateInfo rendering_info;
@@ -1073,7 +1074,10 @@ enum zink_gfx_push_constant_member {
  */
 struct zink_shader_module {
    struct zink_shader_object obj;
-   uint32_t hash;
+   union {
+      uint32_t hash;
+      uint32_t nonseamless_cube_mask; /* compact keys */
+   };
    bool shobj;
    bool default_variant;
    bool has_nonseamless;
@@ -1204,7 +1208,10 @@ struct zink_gfx_program {
    /* full */
    VkShaderEXT objects[MESA_SHADER_MESH_STAGES];
    struct zink_shobj *shobj_refs[MESA_SHADER_MESH_STAGES]; //keep borrowed precompiled objects alive
-   uint32_t module_hash[MESA_SHADER_MESH_STAGES];
+   union {
+      uint32_t module_hash[MESA_SHADER_MESH_STAGES];
+      uint32_t nonseamless_cube_mask[MESA_SHADER_MESH_STAGES]; /* compact keys */
+   };
    struct blob blobs[MESA_SHADER_MESH_STAGES];
    struct util_dynarray shader_cache[MESA_SHADER_MESH_STAGES][2][2]; //normal, nonseamless cubes, inline uniforms
    unsigned inlined_variant_count[MESA_SHADER_MESH_STAGES];
@@ -1645,6 +1652,7 @@ struct zink_screen {
    struct ntv_info ntv_info;
 
    bool optimal_keys;
+   bool optimal_keys_with_emulation;
    bool have_full_ds3;
    bool have_X8_D24_UNORM_PACK32;
    bool have_D24_UNORM_S8_UINT;

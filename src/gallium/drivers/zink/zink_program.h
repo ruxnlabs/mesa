@@ -265,10 +265,16 @@ zink_get_fs_base_key(const struct zink_context *ctx)
           &ctx->gfx_pipeline_state.shader_keys.key[MESA_SHADER_FRAGMENT].key.fs.base;
 }
 
+static inline bool
+zink_use_full_gs_keys(const struct zink_screen *screen)
+{
+   return !screen->optimal_keys || screen->optimal_keys_with_emulation;
+}
+
 static inline struct zink_fs_key *
 zink_set_fs_key(struct zink_context *ctx)
 {
-   assert(!zink_screen(ctx->base.screen)->optimal_keys);
+   assert(zink_use_full_gs_keys(zink_screen(ctx->base.screen)));
    zink_update_dirty_gfx_stages(ctx, BITFIELD_BIT(MESA_SHADER_FRAGMENT));
    return &ctx->gfx_pipeline_state.shader_keys.key[MESA_SHADER_FRAGMENT].key.fs;
 }
@@ -276,7 +282,7 @@ zink_set_fs_key(struct zink_context *ctx)
 static inline const struct zink_fs_key *
 zink_get_fs_key(const struct zink_context *ctx)
 {
-   assert(!zink_screen(ctx->base.screen)->optimal_keys);
+   assert(zink_use_full_gs_keys(zink_screen(ctx->base.screen)));
    return &ctx->gfx_pipeline_state.shader_keys.key[MESA_SHADER_FRAGMENT].key.fs;
 }
 
@@ -284,7 +290,7 @@ static inline struct zink_gs_key *
 zink_set_gs_key(struct zink_context *ctx)
 {
    zink_update_dirty_gfx_stages(ctx, BITFIELD_BIT(MESA_SHADER_GEOMETRY));
-   assert(!zink_screen(ctx->base.screen)->optimal_keys);
+   assert(zink_use_full_gs_keys(zink_screen(ctx->base.screen)));
    return &ctx->gfx_pipeline_state.shader_keys.key[MESA_SHADER_GEOMETRY].key.gs;
 }
 

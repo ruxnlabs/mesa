@@ -3,26 +3,729 @@
  * SPDX-License-Identifier: MIT
  */
 #include "kk_acceleration.h"
+
+#include "kk_bo.h"
 #include "kk_cmd_buffer.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
-#include "vk_acceleration_structure.h"
+#include "kk_query_pool.h"
+
+#include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/remote/kosm_guest.h"
 #include "kosmickrisp/bridge/remote/kosm_records.h"
+
+#include "util/list.h"
+#include "util/simple_mtx.h"
+#include "util/u_dynarray.h"
+#include "util/u_math.h"
+#include "vk_acceleration_structure.h"
+#include "vk_physical_device.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------------
+ * Device-wide SBT instance offset directory & TOP size query cache
+ *
+ * Stored internally keyed by `struct kk_device *` so no fields are needed
+ * in `kk_device.h`. Every published directory snapshot and per-TLAS offsets
+ * buffer is wrapped in a `kosm_object` retained on command buffer recordings
+ * until all commits referencing them complete.
+ * ------------------------------------------------------------------------ */
+
+struct kk_as_sbt_dir_hdr {
+   uint32_t count;
+   uint32_t reserved;
+};
+
+struct kk_as_sbt_dir_entry {
+   uint64_t resource_id;
+   uint64_t offsets_address;
+};
+
+static_assert(sizeof(struct kk_as_sbt_dir_hdr) == 8, "SBT dir header layout");
+static_assert(sizeof(struct kk_as_sbt_dir_entry) == 16, "SBT dir entry layout");
+
+struct kk_as_dev_state;
+
+struct kk_as_bo_ref {
+   struct kosm_object base;
+   struct kk_as_dev_state *state;
+   struct kk_bo *bo;
+   struct list_head link;
+};
+
+struct kk_as_sbt_dir {
+   struct kosm_object base;
+   struct kk_as_dev_state *state;
+   struct kk_bo *bo;
+   struct kk_as_bo_ref **refs;
+   uint32_t ref_count;
+   struct list_head link;
+};
+
+struct kk_as_sbt_entry_rec {
+   uint64_t resource_id;
+   struct kk_as_bo_ref *bo_ref;
+};
+
+#define KK_AS_TOP_CACHE_SIZE 16u
+
+struct kk_as_top_cache_entry {
+   bool valid;
+   uint32_t flags;
+   uint32_t count;
+   uint64_t as_size;
+   uint64_t build_scratch;
+   uint64_t update_scratch;
+};
+
+struct kk_as_dev_state {
+   struct kk_device *dev;
+   struct kk_as_dev_state *next;
+   int refs;
+
+   pthread_mutex_t lock;
+   bool finished;
+   uint64_t generation;
+
+   struct kk_as_sbt_entry_rec *entries;
+   uint32_t entry_count;
+   uint32_t entry_cap;
+
+   struct kk_as_sbt_dir *current;
+   uint64_t current_gpu;
+
+   struct list_head active_bo_refs;
+   struct list_head active_dirs;
+   struct util_dynarray dead_bos; /* struct kk_bo * */
+
+   struct kk_as_top_cache_entry top_cache[KK_AS_TOP_CACHE_SIZE];
+   uint32_t top_cache_next;
+};
 
 struct kk_as {
    struct vk_acceleration_structure vk;
    struct kosm_named *host;
    uint64_t resource, token;
+   bool v2;
+   bool built;
+   uint32_t role; /* KOSM_AS2_GENERIC / BOTTOM / TOP */
+   uint32_t build_flags;
+   uint64_t update_scratch_bytes;
+   uint32_t geom_count;
+   uint32_t *converted_geoms;
+   uint32_t converted_words;
+   struct kk_as_bo_ref *sbt_bo;
+   uint32_t sbt_cap;
+   uint32_t sbt_count;
 };
+
+static simple_mtx_t kk_as_table_lock = SIMPLE_MTX_INITIALIZER;
+static struct kk_as_dev_state *kk_as_states;
+
+static void
+kk_as_dev_state_ref(struct kk_as_dev_state *st)
+{
+   __atomic_add_fetch(&st->refs, 1, __ATOMIC_RELAXED);
+}
+
+static void
+kk_as_dev_state_unref(struct kk_as_dev_state *st)
+{
+   if (__atomic_sub_fetch(&st->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+      util_dynarray_fini(&st->dead_bos);
+      free(st->entries);
+      pthread_mutex_destroy(&st->lock);
+      free(st);
+   }
+}
+
+static void
+kk_as_bo_ref_destroy(struct kosm_object *object)
+{
+   struct kk_as_bo_ref *ref = (struct kk_as_bo_ref *)object;
+   struct kk_as_dev_state *st = ref->state;
+   pthread_mutex_lock(&st->lock);
+   if (ref->bo) {
+      list_del(&ref->link);
+      util_dynarray_append(&st->dead_bos, ref->bo);
+      ref->bo = NULL;
+   }
+   pthread_mutex_unlock(&st->lock);
+   kk_as_dev_state_unref(st);
+}
+
+static void
+kk_as_sbt_dir_destroy(struct kosm_object *object)
+{
+   struct kk_as_sbt_dir *dir = (struct kk_as_sbt_dir *)object;
+   struct kk_as_dev_state *st = dir->state;
+   for (uint32_t i = 0; i < dir->ref_count; i++)
+      mtl_release(dir->refs[i]);
+   free(dir->refs);
+   pthread_mutex_lock(&st->lock);
+   if (dir->bo) {
+      list_del(&dir->link);
+      util_dynarray_append(&st->dead_bos, dir->bo);
+      dir->bo = NULL;
+   }
+   pthread_mutex_unlock(&st->lock);
+   kk_as_dev_state_unref(st);
+}
+
+static void
+kk_as_drain_dead_bos(struct kk_as_dev_state *st)
+{
+   struct util_dynarray batch = UTIL_DYNARRAY_INIT;
+   pthread_mutex_lock(&st->lock);
+   if (!st->finished && util_dynarray_num_elements(&st->dead_bos, struct kk_bo *)) {
+      batch = st->dead_bos;
+      st->dead_bos = UTIL_DYNARRAY_INIT;
+   }
+   pthread_mutex_unlock(&st->lock);
+
+   util_dynarray_foreach(&batch, struct kk_bo *, bo)
+      kk_destroy_bo(st->dev, *bo);
+   util_dynarray_fini(&batch);
+}
+
+static struct kk_as_bo_ref *
+kk_as_bo_ref_new(struct kk_as_dev_state *st, uint64_t bytes, uint64_t align_B)
+{
+   struct kk_bo *bo = NULL;
+   if (kk_alloc_bo(st->dev, &st->dev->vk.base, bytes, align_B, &bo) != VK_SUCCESS)
+      return NULL;
+   memset(bo->cpu, 0, bytes);
+
+   struct kk_as_bo_ref *ref =
+      kosm_object_new(sizeof(*ref), KOSM_T_AS_EXTERNAL, kk_as_bo_ref_destroy);
+   if (!ref) {
+      kk_destroy_bo(st->dev, bo);
+      return NULL;
+   }
+   kk_as_dev_state_ref(st);
+   ref->state = st;
+   ref->bo = bo;
+   pthread_mutex_lock(&st->lock);
+   if (st->finished) {
+      ref->bo = NULL;
+      pthread_mutex_unlock(&st->lock);
+      kk_destroy_bo(st->dev, bo);
+      mtl_release(ref);
+      return NULL;
+   }
+   list_addtail(&ref->link, &st->active_bo_refs);
+   pthread_mutex_unlock(&st->lock);
+   return ref;
+}
+
+static bool
+kk_as_sbt_dir_publish(struct kk_as_dev_state *st)
+{
+   kk_as_drain_dead_bos(st);
+
+   for (;;) {
+      pthread_mutex_lock(&st->lock);
+      if (st->finished) {
+         pthread_mutex_unlock(&st->lock);
+         return false;
+      }
+      const uint64_t gen = st->generation;
+      const uint32_t count = st->entry_count;
+      struct kk_as_sbt_entry_rec *snap = NULL;
+      if (count) {
+         snap = malloc((size_t)count * sizeof(*snap));
+         if (!snap) {
+            pthread_mutex_unlock(&st->lock);
+            return false;
+         }
+         for (uint32_t i = 0; i < count; i++) {
+            snap[i].resource_id = st->entries[i].resource_id;
+            snap[i].bo_ref = mtl_retain(st->entries[i].bo_ref);
+         }
+      }
+      pthread_mutex_unlock(&st->lock);
+
+      const uint64_t bytes = sizeof(struct kk_as_sbt_dir_hdr) +
+                             (uint64_t)count * sizeof(struct kk_as_sbt_dir_entry);
+      struct kk_bo *bo = NULL;
+      if (kk_alloc_bo(st->dev, &st->dev->vk.base, bytes, 8, &bo) != VK_SUCCESS) {
+         for (uint32_t i = 0; i < count; i++)
+            mtl_release(snap[i].bo_ref);
+         free(snap);
+         return false;
+      }
+
+      struct kk_as_sbt_dir_hdr *hdr = bo->cpu;
+      hdr->count = count;
+      hdr->reserved = 0;
+      struct kk_as_sbt_dir_entry *out = (struct kk_as_sbt_dir_entry *)(hdr + 1);
+      struct kk_as_bo_ref **refs =
+         count ? malloc((size_t)count * sizeof(*refs)) : NULL;
+      if (count && !refs) {
+         kk_destroy_bo(st->dev, bo);
+         for (uint32_t i = 0; i < count; i++)
+            mtl_release(snap[i].bo_ref);
+         free(snap);
+         return false;
+      }
+      for (uint32_t i = 0; i < count; i++) {
+         out[i].resource_id = snap[i].resource_id;
+         out[i].offsets_address = snap[i].bo_ref->bo->gpu;
+         refs[i] = snap[i].bo_ref;
+      }
+      free(snap);
+
+      struct kk_as_sbt_dir *dir =
+         kosm_object_new(sizeof(*dir), KOSM_T_AS_EXTERNAL, kk_as_sbt_dir_destroy);
+      if (!dir) {
+         for (uint32_t i = 0; i < count; i++)
+            mtl_release(refs[i]);
+         free(refs);
+         kk_destroy_bo(st->dev, bo);
+         return false;
+      }
+      kk_as_dev_state_ref(st);
+      dir->state = st;
+      dir->bo = bo;
+      dir->refs = refs;
+      dir->ref_count = count;
+
+      pthread_mutex_lock(&st->lock);
+      if (st->finished) {
+         dir->bo = NULL;
+         pthread_mutex_unlock(&st->lock);
+         kk_destroy_bo(st->dev, bo);
+         mtl_release(dir);
+         return false;
+      }
+      if (st->generation != gen) {
+         list_addtail(&dir->link, &st->active_dirs);
+         pthread_mutex_unlock(&st->lock);
+         mtl_release(dir);
+         continue;
+      }
+      list_addtail(&dir->link, &st->active_dirs);
+      struct kk_as_sbt_dir *old = st->current;
+      st->current = dir;
+      __atomic_store_n(&st->current_gpu, dir->bo->gpu, __ATOMIC_RELEASE);
+      pthread_mutex_unlock(&st->lock);
+
+      if (old)
+         mtl_release(old);
+      return true;
+   }
+}
+
+static struct kk_as_dev_state *
+kk_as_get_dev_state(struct kk_device *dev, bool create)
+{
+   if (!dev)
+      return NULL;
+
+   simple_mtx_lock(&kk_as_table_lock);
+   struct kk_as_dev_state *st = kk_as_states;
+   while (st && st->dev != dev)
+      st = st->next;
+   if (st) {
+      kk_as_dev_state_ref(st);
+      simple_mtx_unlock(&kk_as_table_lock);
+      if (create && !__atomic_load_n(&st->current_gpu, __ATOMIC_ACQUIRE))
+         kk_as_sbt_dir_publish(st);
+      return st;
+   }
+   if (!create) {
+      simple_mtx_unlock(&kk_as_table_lock);
+      return NULL;
+   }
+
+   st = calloc(1, sizeof(*st));
+   if (!st) {
+      simple_mtx_unlock(&kk_as_table_lock);
+      return NULL;
+   }
+   st->dev = dev;
+   st->refs = 2; /* 1 for table, 1 for caller */
+   pthread_mutex_init(&st->lock, NULL);
+   list_inithead(&st->active_bo_refs);
+   list_inithead(&st->active_dirs);
+   util_dynarray_init(&st->dead_bos, NULL);
+   st->next = kk_as_states;
+   kk_as_states = st;
+   simple_mtx_unlock(&kk_as_table_lock);
+
+   /* Publish the initial empty directory so root.query_sbt is always valid. */
+   if (!kk_as_sbt_dir_publish(st)) {
+      kk_as_dev_state_unref(st);
+      return NULL;
+   }
+   return st;
+}
+
+static uint32_t
+sbt_lower_bound(const struct kk_as_sbt_entry_rec *entries, uint32_t count,
+                uint64_t resource_id)
+{
+   uint32_t lo = 0, hi = count;
+   while (lo < hi) {
+      uint32_t mid = lo + (hi - lo) / 2;
+      if (entries[mid].resource_id < resource_id)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   return lo;
+}
+
+static bool
+kk_as_sbt_upsert(struct kk_device *dev, uint64_t resource_id,
+                 struct kk_as_bo_ref *bo_ref)
+{
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, true);
+   if (!st)
+      return false;
+
+   struct kk_as_bo_ref *old_ref = NULL;
+   pthread_mutex_lock(&st->lock);
+   if (st->finished) {
+      pthread_mutex_unlock(&st->lock);
+      kk_as_dev_state_unref(st);
+      return false;
+   }
+   uint32_t idx = sbt_lower_bound(st->entries, st->entry_count, resource_id);
+   if (idx < st->entry_count && st->entries[idx].resource_id == resource_id) {
+      old_ref = st->entries[idx].bo_ref;
+      st->entries[idx].bo_ref = mtl_retain(bo_ref);
+   } else {
+      if (st->entry_count == st->entry_cap) {
+         uint32_t new_cap = MAX2(st->entry_cap * 2u, 16u);
+         struct kk_as_sbt_entry_rec *n =
+            realloc(st->entries, (size_t)new_cap * sizeof(*n));
+         if (!n) {
+            pthread_mutex_unlock(&st->lock);
+            kk_as_dev_state_unref(st);
+            return false;
+         }
+         st->entries = n;
+         st->entry_cap = new_cap;
+      }
+      if (idx < st->entry_count) {
+         memmove(&st->entries[idx + 1], &st->entries[idx],
+                 (size_t)(st->entry_count - idx) * sizeof(*st->entries));
+      }
+      st->entries[idx].resource_id = resource_id;
+      st->entries[idx].bo_ref = mtl_retain(bo_ref);
+      st->entry_count++;
+   }
+   st->generation++;
+   pthread_mutex_unlock(&st->lock);
+
+   if (old_ref)
+      mtl_release(old_ref);
+
+   bool ok = kk_as_sbt_dir_publish(st);
+   kk_as_dev_state_unref(st);
+   return ok;
+}
+
+static void
+kk_as_sbt_remove(struct kk_device *dev, uint64_t resource_id)
+{
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, false);
+   if (!st)
+      return;
+
+   struct kk_as_bo_ref *old_ref = NULL;
+   bool removed = false;
+   pthread_mutex_lock(&st->lock);
+   if (!st->finished) {
+      uint32_t idx = sbt_lower_bound(st->entries, st->entry_count, resource_id);
+      if (idx < st->entry_count && st->entries[idx].resource_id == resource_id) {
+         old_ref = st->entries[idx].bo_ref;
+         if (idx + 1 < st->entry_count) {
+            memmove(&st->entries[idx], &st->entries[idx + 1],
+                    (size_t)(st->entry_count - idx - 1) * sizeof(*st->entries));
+         }
+         st->entry_count--;
+         st->generation++;
+         removed = true;
+      }
+   }
+   pthread_mutex_unlock(&st->lock);
+
+   if (old_ref)
+      mtl_release(old_ref);
+   if (removed)
+      kk_as_sbt_dir_publish(st);
+   kk_as_dev_state_unref(st);
+}
+
+static bool
+kk_as_ensure_sbt_bo(struct kk_device *dev, struct kk_as *as, uint32_t min_count)
+{
+   uint32_t need = MAX2(min_count, 1u);
+   if (as->sbt_bo && as->sbt_cap >= need)
+      return true;
+
+   uint32_t new_cap = MAX2(util_next_power_of_two(need), 256u);
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, true);
+   if (!st)
+      return false;
+
+   kk_as_drain_dead_bos(st);
+   struct kk_as_bo_ref *new_ref =
+      kk_as_bo_ref_new(st, (uint64_t)new_cap * sizeof(uint32_t), 4);
+   kk_as_dev_state_unref(st);
+   if (!new_ref)
+      return false;
+
+   if (!kk_as_sbt_upsert(dev, as->resource, new_ref)) {
+      mtl_release(new_ref);
+      return false;
+   }
+
+   if (as->sbt_bo)
+      mtl_release(as->sbt_bo);
+   as->sbt_bo = new_ref;
+   as->sbt_cap = new_cap;
+   return true;
+}
+
+void
+kk_as_device_finish(struct kk_device *dev)
+{
+   if (!dev)
+      return;
+
+   simple_mtx_lock(&kk_as_table_lock);
+   struct kk_as_dev_state **pp = &kk_as_states;
+   struct kk_as_dev_state *st = NULL;
+   while (*pp) {
+      if ((*pp)->dev == dev) {
+         st = *pp;
+         *pp = st->next;
+         st->next = NULL;
+         break;
+      }
+      pp = &(*pp)->next;
+   }
+   simple_mtx_unlock(&kk_as_table_lock);
+
+   if (!st)
+      return;
+
+   if (dev->mtl_handle)
+      kosm_device_poll(dev->mtl_handle);
+
+   /* Drop current directory and live entries outside st->lock so their
+    * destroy callbacks can queue dead BOs cleanly. */
+   pthread_mutex_lock(&st->lock);
+   struct kk_as_sbt_dir *cur = st->current;
+   st->current = NULL;
+   __atomic_store_n(&st->current_gpu, 0, __ATOMIC_RELEASE);
+   struct kk_as_sbt_entry_rec *entries = st->entries;
+   uint32_t count = st->entry_count;
+   st->entries = NULL;
+   st->entry_count = 0;
+   st->entry_cap = 0;
+   pthread_mutex_unlock(&st->lock);
+
+   if (cur)
+      mtl_release(cur);
+   for (uint32_t i = 0; i < count; i++)
+      mtl_release(entries[i].bo_ref);
+   free(entries);
+
+   /* Harvest every dead BO and any BO still pinned by leaked objects before
+    * kk_device is torn down. */
+   struct util_dynarray to_free = UTIL_DYNARRAY_INIT;
+   pthread_mutex_lock(&st->lock);
+   st->finished = true;
+   to_free = st->dead_bos;
+   st->dead_bos = UTIL_DYNARRAY_INIT;
+   list_for_each_entry_safe(struct kk_as_sbt_dir, dir, &st->active_dirs, link) {
+      if (dir->bo) {
+         util_dynarray_append(&to_free, dir->bo);
+         dir->bo = NULL;
+      }
+      list_del(&dir->link);
+   }
+   list_for_each_entry_safe(struct kk_as_bo_ref, ref, &st->active_bo_refs,
+                            link) {
+      if (ref->bo) {
+         util_dynarray_append(&to_free, ref->bo);
+         ref->bo = NULL;
+      }
+      list_del(&ref->link);
+   }
+   pthread_mutex_unlock(&st->lock);
+
+   util_dynarray_foreach(&to_free, struct kk_bo *, bo)
+      kk_destroy_bo(dev, *bo);
+   util_dynarray_fini(&to_free);
+
+   kk_as_dev_state_unref(st);
+}
+
+uint64_t
+kk_as_query_sbt_addr(struct kk_device *dev)
+{
+   if (!dev || !(dev->vk.enabled_features.rayQuery ||
+                 dev->vk.enabled_features.accelerationStructure))
+      return 0;
+
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, true);
+   if (!st)
+      return 0;
+   uint64_t gpu = __atomic_load_n(&st->current_gpu, __ATOMIC_ACQUIRE);
+   kk_as_dev_state_unref(st);
+   return gpu;
+}
+
+uint64_t
+kk_as_cmd_use_sbt_dir(struct kk_cmd_buffer *cmd)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   if (!dev || !(dev->vk.enabled_features.rayQuery ||
+                 dev->vk.enabled_features.accelerationStructure))
+      return 0;
+
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, true);
+   if (!st)
+      return 0;
+
+   pthread_mutex_lock(&st->lock);
+   struct kk_as_sbt_dir *dir = st->current ? mtl_retain(st->current) : NULL;
+   uint64_t gpu = (dir && dir->bo) ? dir->bo->gpu : 0;
+   pthread_mutex_unlock(&st->lock);
+
+   if (dir) {
+      if (cmd->metal.cmd_buf)
+         kosm_cmdbuf_retain(cmd->metal.cmd_buf, dir);
+      mtl_release(dir);
+   }
+   kk_as_dev_state_unref(st);
+   return gpu;
+}
+
+/* ------------------------------------------------------------------------
+ * Capability & format helpers
+ * ------------------------------------------------------------------------ */
+
+static bool
+ray_query_env_enabled(void)
+{
+   const char *enable = getenv("KK_KOSM_RAY_QUERY");
+   return enable && !strcmp(enable, "1");
+}
+
+bool
+kk_has_rt_v2(mtl_device *device)
+{
+   return device && ray_query_env_enabled() && kosm_device_has_rt_v2(device);
+}
 
 bool
 kk_has_ray_query(mtl_device *device)
 {
    struct kosm_device *dev = device;
-   const char *enable = getenv("KK_KOSM_RAY_QUERY");
-   return enable && !strcmp(enable, "1") &&
-          (dev->caps->features & KOSM_FEATURE_RAY_QUERY);
+   if (!dev || !ray_query_env_enabled())
+      return false;
+   return kosm_device_has_rt_v2(dev) ||
+          (dev->caps->features & KOSM_FEATURE_RAY_QUERY) != 0;
+}
+
+bool
+kk_has_rt_render(mtl_device *device)
+{
+   return device && ray_query_env_enabled() && kosm_device_has_rt_render(device);
+}
+
+void
+kk_as_get_properties(mtl_device *device, struct vk_properties *properties)
+{
+   const struct kosm_rt_caps *rt =
+      kk_has_rt_v2(device) ? kosm_device_rt_caps(device) : NULL;
+   if (rt) {
+      /* Vulkan requires >= 2^24-1 geometries/instances and >= 2^29-1
+       * primitives; queries exceeding rt_caps answer with sizes exceeding
+       * device memory (PROTOCOL.md). */
+      properties->maxGeometryCount =
+         MAX2((uint64_t)rt->max_geometries, (1ull << 24) - 1);
+      properties->maxInstanceCount =
+         MAX2((uint64_t)rt->max_instances, (1ull << 24) - 1);
+      properties->maxPrimitiveCount =
+         MAX2((uint64_t)rt->max_primitives, (1ull << 29) - 1);
+      properties->maxPerStageDescriptorAccelerationStructures =
+         KK_MAX_DESCRIPTORS;
+      properties->maxPerStageDescriptorUpdateAfterBindAccelerationStructures =
+         KK_MAX_DESCRIPTORS;
+      properties->maxDescriptorSetAccelerationStructures = KK_MAX_DESCRIPTORS;
+      properties->maxDescriptorSetUpdateAfterBindAccelerationStructures =
+         KK_MAX_DESCRIPTORS;
+      properties->minAccelerationStructureScratchOffsetAlignment =
+         rt->scratch_align ? rt->scratch_align : KOSM_AS2_SCRATCH_ALIGN;
+   } else {
+      properties->maxGeometryCount = 1;
+      properties->maxInstanceCount = KOSM_AS_MAX_COUNT;
+      properties->maxPrimitiveCount = KOSM_AS_MAX_COUNT;
+      properties->maxPerStageDescriptorAccelerationStructures = 16;
+      properties->maxPerStageDescriptorUpdateAfterBindAccelerationStructures = 16;
+      properties->maxDescriptorSetAccelerationStructures = 16;
+      properties->maxDescriptorSetUpdateAfterBindAccelerationStructures = 16;
+      properties->minAccelerationStructureScratchOffsetAlignment = 256;
+   }
+}
+
+struct kk_as_format_info {
+   VkFormat vk_format;
+   enum kosm_as_format kosm_format;
+   uint32_t size;
+   uint32_t comp_align;
+};
+
+static const struct kk_as_format_info kk_as_formats[] = {
+   { VK_FORMAT_R8G8_UNORM,               KOSM_AS_FORMAT_RG8_UNORM,      2, 1 },
+   { VK_FORMAT_R8G8B8A8_UNORM,           KOSM_AS_FORMAT_RGBA8_UNORM,    4, 1 },
+   { VK_FORMAT_R8G8_SNORM,               KOSM_AS_FORMAT_RG8_SNORM,      2, 1 },
+   { VK_FORMAT_R8G8B8A8_SNORM,           KOSM_AS_FORMAT_RGBA8_SNORM,    4, 1 },
+   { VK_FORMAT_R16G16_UNORM,             KOSM_AS_FORMAT_RG16_UNORM,     4, 2 },
+   { VK_FORMAT_R16G16B16A16_UNORM,       KOSM_AS_FORMAT_RGBA16_UNORM,   8, 2 },
+   { VK_FORMAT_R16G16_SNORM,             KOSM_AS_FORMAT_RG16_SNORM,     4, 2 },
+   { VK_FORMAT_R16G16B16A16_SNORM,       KOSM_AS_FORMAT_RGBA16_SNORM,   8, 2 },
+   { VK_FORMAT_R16G16_SFLOAT,            KOSM_AS_FORMAT_RG16_FLOAT,     4, 2 },
+   { VK_FORMAT_R16G16B16A16_SFLOAT,      KOSM_AS_FORMAT_RGBA16_FLOAT,   8, 2 },
+   { VK_FORMAT_R32G32_SFLOAT,            KOSM_AS_FORMAT_RG32_FLOAT,     8, 4 },
+   { VK_FORMAT_R32G32B32_SFLOAT,         KOSM_AS_FORMAT_RGB32_FLOAT,   12, 4 },
+   { VK_FORMAT_R32G32B32A32_SFLOAT,      KOSM_AS_FORMAT_RGBA32_FLOAT,  16, 4 },
+   { VK_FORMAT_A2B10G10R10_UNORM_PACK32, KOSM_AS_FORMAT_RGB10A2_UNORM,  4, 4 },
+};
+
+static const struct kk_as_format_info *
+kk_as_find_format(VkFormat format, uint64_t vertex_formats_mask)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(kk_as_formats); i++) {
+      if (kk_as_formats[i].vk_format == format) {
+         const uint32_t bit = (uint32_t)kk_as_formats[i].kosm_format;
+         if (bit < 64u && ((vertex_formats_mask >> bit) & 1ull))
+            return &kk_as_formats[i];
+         return NULL;
+      }
+   }
+   return NULL;
+}
+
+bool
+kk_as_vertex_format_supported(mtl_device *device, VkFormat format)
+{
+   if (!kk_has_ray_query(device))
+      return false;
+   if (kk_has_rt_v2(device)) {
+      const struct kosm_rt_caps *rt = kosm_device_rt_caps(device);
+      return rt && kk_as_find_format(format, rt->vertex_formats) != NULL;
+   }
+   return format == VK_FORMAT_R32G32B32_SFLOAT;
 }
 
 static struct kk_as *
@@ -37,13 +740,190 @@ kk_as_resource_id(VkAccelerationStructureKHR handle)
    return handle ? get_as(handle)->resource : 0;
 }
 
-static void
-release_value_slot(struct kosm_device *dev, uint32_t slot)
+/* ------------------------------------------------------------------------
+ * RT v2 translation helpers
+ * ------------------------------------------------------------------------ */
+
+static inline const VkAccelerationStructureGeometryKHR *
+kk_as_get_geom(const VkAccelerationStructureBuildGeometryInfoKHR *info,
+               uint32_t i)
 {
-   pthread_mutex_lock(&dev->id_lock);
-   util_dynarray_append(&dev->free_value_ids, slot);
-   pthread_mutex_unlock(&dev->id_lock);
+   return info->pGeometries ? &info->pGeometries[i] : info->ppGeometries[i];
 }
+
+static uint32_t
+kk_as_build_flags(VkBuildAccelerationStructureFlagsKHR vk_flags)
+{
+   uint32_t flags = 0;
+   if (vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
+      flags |= KOSM_AS2_ALLOW_UPDATE;
+   if (vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR)
+      flags |= KOSM_AS2_ALLOW_COMPACTION;
+   if (vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR)
+      flags |= KOSM_AS2_PREFER_FAST_TRACE;
+   else if (vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR)
+      flags |= KOSM_AS2_PREFER_FAST_BUILD;
+   if (vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_LOW_MEMORY_BIT_KHR)
+      flags |= KOSM_AS2_LOW_MEMORY;
+   return flags;
+}
+
+static uint32_t
+kk_as_geom_flags(VkGeometryFlagsKHR vk_flags)
+{
+   uint32_t flags = 0;
+   if (vk_flags & VK_GEOMETRY_OPAQUE_BIT_KHR)
+      flags |= KOSM_AS_GEOMETRY_OPAQUE;
+   if (vk_flags & VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR)
+      flags |= KOSM_AS_GEOMETRY_NO_DUPLICATE;
+   return flags;
+}
+
+static bool
+kk_as_index_type(VkIndexType vk_index, uint16_t *out, uint32_t *bytes_out)
+{
+   switch (vk_index) {
+   case VK_INDEX_TYPE_NONE_KHR:
+      *out = KOSM_AS_INDEX_NONE;
+      *bytes_out = 0;
+      return true;
+   case VK_INDEX_TYPE_UINT16:
+      *out = KOSM_AS_INDEX_UINT16;
+      *bytes_out = 2;
+      return true;
+   case VK_INDEX_TYPE_UINT32:
+      *out = KOSM_AS_INDEX_UINT32;
+      *bytes_out = 4;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static uint64_t
+kk_as_over_limit_size(const struct kosm_rt_caps *rt)
+{
+   uint64_t base = MAX2(rt->max_as_bytes, rt->budget_bytes);
+   if (base > UINT64_MAX - (1ull << 30))
+      return UINT64_MAX;
+   return align64(base + (1ull << 30), 256);
+}
+
+static bool
+kk_as_query_top_sizes(struct kk_device *dev, struct kosm_device *bridge,
+                      uint32_t flags, uint32_t count, uint64_t *as_size_out,
+                      uint64_t *build_scratch_out, uint64_t *update_scratch_out)
+{
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, true);
+   if (st) {
+      pthread_mutex_lock(&st->lock);
+      for (unsigned i = 0; i < KK_AS_TOP_CACHE_SIZE; i++) {
+         const struct kk_as_top_cache_entry *e = &st->top_cache[i];
+         if (e->valid && e->flags == flags && e->count == count) {
+            *as_size_out = e->as_size;
+            *build_scratch_out = e->build_scratch;
+            *update_scratch_out = e->update_scratch;
+            pthread_mutex_unlock(&st->lock);
+            kk_as_dev_state_unref(st);
+            return true;
+         }
+      }
+      pthread_mutex_unlock(&st->lock);
+   }
+
+   uint32_t status = 0;
+   uint64_t as_sz = 0, build_sc = 0, update_sc = 0;
+   bool ok = kosm_query_as_sizes2(bridge, KOSM_AS2_TOP, flags, count, NULL,
+                                  &as_sz, &build_sc, &update_sc, &status);
+   if (ok) {
+      *as_size_out = as_sz;
+      *build_scratch_out = build_sc;
+      *update_scratch_out = update_sc;
+      if (st) {
+         pthread_mutex_lock(&st->lock);
+         uint32_t slot = st->top_cache_next++ % KK_AS_TOP_CACHE_SIZE;
+         st->top_cache[slot] = (struct kk_as_top_cache_entry){
+            .valid = true,
+            .flags = flags,
+            .count = count,
+            .as_size = as_sz,
+            .build_scratch = build_sc,
+            .update_scratch = update_sc,
+         };
+         pthread_mutex_unlock(&st->lock);
+      }
+   }
+   if (st)
+      kk_as_dev_state_unref(st);
+   return ok;
+}
+
+static inline bool
+kk_as_geom_was_converted(const struct kk_as *as, uint32_t geom_idx)
+{
+   if (!as || !as->converted_geoms)
+      return false;
+   uint32_t w = geom_idx >> 5;
+   if (w >= as->converted_words)
+      return false;
+   return (as->converted_geoms[w] & (1u << (geom_idx & 31u))) != 0;
+}
+
+static bool
+kk_as_set_converted_geoms(struct kk_as *as, const uint32_t *bits,
+                          uint32_t words)
+{
+   free(as->converted_geoms);
+   as->converted_geoms = NULL;
+   as->converted_words = 0;
+   if (!bits || !words)
+      return true;
+   as->converted_geoms = malloc((size_t)words * sizeof(uint32_t));
+   if (!as->converted_geoms)
+      return false;
+   memcpy(as->converted_geoms, bits, (size_t)words * sizeof(uint32_t));
+   as->converted_words = words;
+   return true;
+}
+
+static void
+kk_as_begin_compute_barriers(struct kk_cmd_buffer *cmd,
+                             mtl_compute_encoder *enc,
+                             enum mtl_stages before_stages)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+   before_stages &= enabled_stages;
+
+   enum mtl_stages chained_as =
+      cmd->barrier.chained_stages[mtl_stage_to_index(
+         MTL_STAGE_ACCELERATION_STRUCTURE)] &
+      enabled_stages;
+   if (chained_as) {
+      mtl_barrier_after_queue_stages(enc, chained_as, before_stages,
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      enum mtl_stages used_stages = mtl_compute_used_stages(enc);
+      if (chained_as & used_stages) {
+         mtl_barrier_after_encoder_stages(enc, chained_as & used_stages,
+                                          before_stages,
+                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      }
+   }
+
+   enum mtl_stages used = mtl_compute_used_stages(enc);
+   enum mtl_stages prior =
+      used & (MTL_STAGE_DISPATCH | MTL_STAGE_BLIT |
+              MTL_STAGE_ACCELERATION_STRUCTURE) &
+      enabled_stages;
+   if (prior) {
+      mtl_barrier_after_encoder_stages(enc, prior, before_stages,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
+}
+
+/* ------------------------------------------------------------------------
+ * Create / Destroy / DeviceAddress
+ * ------------------------------------------------------------------------ */
 
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_CreateAccelerationStructureKHR(VkDevice device,
@@ -56,70 +936,133 @@ kk_CreateAccelerationStructureKHR(VkDevice device,
    if (!dev->vk.enabled_features.accelerationStructure || info->deviceAddress ||
        info->createFlags)
       return VK_ERROR_FEATURE_NOT_PRESENT;
-   if (info->size > UINT32_MAX || !info->size)
+   if (!info->size)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   struct kk_as *as = vk_object_zalloc(&dev->vk, allocator, sizeof(*as),
-                                       VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR);
+
+   struct kosm_device *bridge = dev->mtl_handle;
+   const bool use_v2 = kk_has_rt_v2(bridge);
+   uint32_t role = KOSM_AS2_GENERIC;
+   switch (info->type) {
+   case VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR:
+      role = KOSM_AS2_BOTTOM;
+      break;
+   case VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR:
+      role = KOSM_AS2_TOP;
+      break;
+   case VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR:
+      role = KOSM_AS2_GENERIC;
+      break;
+   default:
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   if (use_v2) {
+      const struct kosm_rt_caps *rt = kosm_device_rt_caps(bridge);
+      if (!rt || info->size > rt->max_as_bytes)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   } else if (info->size > UINT32_MAX) {
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   struct kk_as *as = vk_object_zalloc(
+      &dev->vk, allocator, sizeof(*as),
+      VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR);
    if (!as)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    as->vk.buffer = buffer;
    as->vk.offset = info->offset;
    as->vk.size = info->size;
-   struct kosm_device *bridge = dev->mtl_handle;
-   uint32_t slot = kosm_new_id(bridge, true);
-   uint32_t as_id = slot ? kosm_new_id(bridge, true) : 0;
-   as->host = as_id ? kosm_as_new(bridge, as_id) : NULL;
-   if (!as->host && as_id)
-      release_value_slot(bridge, as_id);
-   if (as->host) {
-      struct kosm_create_as_storage r = {
-         .hdr = KOSM_HDR(KOSM_OP_CREATE_AS, KOSM_WORDS(r), 0),
-         .id = as->host->h.id,
-         .serial = kosm_next_serial(bridge),
-         .bytes = info->size,
-         .token_slot = slot,
-      };
-      kosm_ring_write(bridge, &r, sizeof(r), true);
-      as->resource = kosm_value_wait(bridge, r.id, r.serial);
-      as->token = kosm_value_wait(bridge, slot, r.serial);
+   as->v2 = use_v2;
+   as->role = role;
+
+   if (use_v2) {
+      uint32_t status = 0;
+      as->host = kosm_create_as2(bridge, role, info->size, &as->resource,
+                                 &as->token, &status);
+      if (!as->host || !as->resource || !as->token) {
+         mtl_release(as->host);
+         vk_object_free(&dev->vk, allocator, as);
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
+   } else {
+      uint32_t slot = kosm_new_id(bridge, true);
+      uint32_t as_id = slot ? kosm_new_id(bridge, true) : 0;
+      as->host = as_id ? kosm_as_new(bridge, as_id) : NULL;
+      if (!as->host && as_id)
+         kosm_release_value_id(bridge, as_id);
+      if (as->host) {
+         struct kosm_create_as_storage r = {
+            .hdr = KOSM_HDR(KOSM_OP_CREATE_AS, KOSM_WORDS(r), 0),
+            .id = as->host->h.id,
+            .serial = kosm_next_serial(bridge),
+            .bytes = (uint32_t)info->size,
+            .token_slot = slot,
+         };
+         kosm_ring_write(bridge, &r, sizeof(r), true);
+         as->resource = kosm_value_wait(bridge, r.id, r.serial);
+         as->token = kosm_value_wait(bridge, slot, r.serial);
+      }
+      if (slot)
+         kosm_release_value_id(bridge, slot);
+      if (!as->resource || !as->token) {
+         mtl_release(as->host);
+         vk_object_free(&dev->vk, allocator, as);
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
    }
-   if (slot)
-      release_value_slot(bridge, slot);
-   if (!as->resource || !as->token) {
+
+   /* Pre-register explicit TLASes and generic ASes in the SBT directory so
+    * command buffers recorded before the first build already carry the entry. */
+   if ((role == KOSM_AS2_TOP || role == KOSM_AS2_GENERIC) &&
+       !kk_as_ensure_sbt_bo(dev, as, 1u)) {
       mtl_release(as->host);
       vk_object_free(&dev->vk, allocator, as);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
+
    *out = vk_acceleration_structure_to_handle(&as->vk);
    return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkDeviceAddress VKAPI_CALL
 kk_GetAccelerationStructureDeviceAddressKHR(
-    VkDevice device, const VkAccelerationStructureDeviceAddressInfoKHR *info)
+   VkDevice device, const VkAccelerationStructureDeviceAddressInfoKHR *info)
 {
-   return vk_acceleration_structure_get_va(&get_as(info->accelerationStructure)->vk);
+   return vk_acceleration_structure_get_va(
+      &get_as(info->accelerationStructure)->vk);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-kk_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR handle,
+kk_DestroyAccelerationStructureKHR(VkDevice device,
+                                   VkAccelerationStructureKHR handle,
                                    const VkAllocationCallbacks *allocator)
 {
    VK_FROM_HANDLE(kk_device, dev, device);
    if (!handle)
       return;
    struct kk_as *as = get_as(handle);
+   if (as->sbt_bo) {
+      kk_as_sbt_remove(dev, as->resource);
+      mtl_release(as->sbt_bo);
+      as->sbt_bo = NULL;
+   }
+   free(as->converted_geoms);
    mtl_release(as->host);
    vk_object_free(&dev->vk, allocator, as);
 }
 
+/* ------------------------------------------------------------------------
+ * Legacy RT v1 helpers (fallback when KOSM_FEATURE2_RT_V2 is absent)
+ * ------------------------------------------------------------------------ */
+
 static const VkAccelerationStructureGeometryKHR *
-geometry(const VkAccelerationStructureBuildGeometryInfoKHR *info, uint32_t *shape)
+v1_geometry(const VkAccelerationStructureBuildGeometryInfoKHR *info,
+            uint32_t *shape)
 {
    if (info->geometryCount != 1)
       return NULL;
    const VkAccelerationStructureGeometryKHR *g =
-       info->pGeometries ? info->pGeometries : info->ppGeometries[0];
+      info->pGeometries ? info->pGeometries : info->ppGeometries[0];
    switch (g->geometryType) {
    case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
       if (g->geometry.triangles.vertexFormat != VK_FORMAT_R32G32B32_SFLOAT ||
@@ -142,57 +1085,347 @@ geometry(const VkAccelerationStructureBuildGeometryInfoKHR *info, uint32_t *shap
 }
 
 static uint32_t
-input_bytes(uint32_t count, uint32_t shape)
+v1_input_bytes(uint32_t count, uint32_t shape)
 {
    return align(MAX2(1u, count) * kosm_as_stride(shape), 256);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-kk_GetAccelerationStructureBuildSizesKHR(
-    VkDevice device, VkAccelerationStructureBuildTypeKHR type,
-    const VkAccelerationStructureBuildGeometryInfoKHR *info, const uint32_t *counts,
-    VkAccelerationStructureBuildSizesInfoKHR *sizes)
+/* ------------------------------------------------------------------------
+ * vkGetAccelerationStructureBuildSizesKHR
+ * ------------------------------------------------------------------------ */
+
+static void
+set_over_limit_sizes(VkAccelerationStructureBuildSizesInfoKHR *sizes,
+                     const struct kosm_rt_caps *rt, bool allow_update)
 {
-   VK_FROM_HANDLE(kk_device, dev, device);
-   struct kosm_device *bridge = dev->mtl_handle;
-   uint32_t shape;
-   sizes->accelerationStructureSize = sizes->buildScratchSize =
-       sizes->updateScratchSize = 0;
-   if (!dev->vk.enabled_features.accelerationStructure ||
-       type == VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_KHR ||
-       !geometry(info, &shape) || counts[0] > KOSM_AS_MAX_COUNT)
-      return;
-   uint32_t slot = kosm_new_id(bridge, true);
-   if (!slot)
-      return;
-   struct kosm_query_geometry_sizes r = {
-       KOSM_HDR(KOSM_OP_QUERY_AS_SIZES, KOSM_WORDS(struct kosm_query_geometry_sizes),
-                shape),
-       slot,
-       kosm_next_serial(bridge),
-       counts[0],
-   };
-   kosm_ring_write(bridge, &r, sizeof(r), true);
-   uint64_t answer = kosm_value_wait(bridge, slot, r.serial);
-   release_value_slot(bridge, slot);
-   if (answer) {
-      sizes->accelerationStructureSize = (uint32_t)answer;
-      sizes->buildScratchSize = input_bytes(counts[0], shape) + (answer >> 32);
-   }
+   const uint64_t huge = kk_as_over_limit_size(rt);
+   sizes->accelerationStructureSize = huge;
+   sizes->buildScratchSize = huge;
+   sizes->updateScratchSize = allow_update ? huge : 0;
 }
 
 VKAPI_ATTR void VKAPI_CALL
-kk_CmdBuildAccelerationStructuresKHR(
-    VkCommandBuffer commandBuffer, uint32_t count,
-    const VkAccelerationStructureBuildGeometryInfoKHR *infos,
-    const VkAccelerationStructureBuildRangeInfoKHR *const *ranges)
+kk_GetAccelerationStructureBuildSizesKHR(
+   VkDevice device, VkAccelerationStructureBuildTypeKHR type,
+   const VkAccelerationStructureBuildGeometryInfoKHR *info,
+   const uint32_t *counts, VkAccelerationStructureBuildSizesInfoKHR *sizes)
 {
-   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(kk_device, dev, device);
+   struct kosm_device *bridge = dev->mtl_handle;
+   sizes->accelerationStructureSize = 0;
+   sizes->buildScratchSize = 0;
+   sizes->updateScratchSize = 0;
+
+   if (!dev->vk.enabled_features.accelerationStructure ||
+       type == VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_KHR)
+      return;
+
+   if (!kk_has_rt_v2(bridge)) {
+      uint32_t shape;
+      if (!v1_geometry(info, &shape) || counts[0] > KOSM_AS_MAX_COUNT)
+         return;
+      uint32_t slot = kosm_new_id(bridge, true);
+      if (!slot)
+         return;
+      struct kosm_query_geometry_sizes r = {
+         KOSM_HDR(KOSM_OP_QUERY_AS_SIZES,
+                  KOSM_WORDS(struct kosm_query_geometry_sizes), shape),
+         slot,
+         kosm_next_serial(bridge),
+         counts[0],
+      };
+      kosm_ring_write(bridge, &r, sizeof(r), true);
+      uint64_t answer = kosm_value_wait(bridge, slot, r.serial);
+      kosm_release_value_id(bridge, slot);
+      if (answer) {
+         sizes->accelerationStructureSize = (uint32_t)answer;
+         sizes->buildScratchSize = v1_input_bytes(counts[0], shape) + (answer >> 32);
+      }
+      return;
+   }
+
+   const struct kosm_rt_caps *rt = kosm_device_rt_caps(bridge);
+   const uint32_t build_flags = kk_as_build_flags(info->flags);
+   const bool allow_update = (build_flags & KOSM_AS2_ALLOW_UPDATE) != 0;
+   const bool allow_data_access =
+      (info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR) != 0;
+   const uint32_t scratch_align =
+      rt->scratch_align ? rt->scratch_align : KOSM_AS2_SCRATCH_ALIGN;
+
+   if (info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) {
+      if (info->geometryCount > 1) {
+         set_over_limit_sizes(sizes, rt, allow_update);
+         return;
+      }
+      uint32_t inst_count = 0;
+      if (info->geometryCount == 1) {
+         const VkAccelerationStructureGeometryKHR *vg = kk_as_get_geom(info, 0);
+         if (vg->geometryType != VK_GEOMETRY_TYPE_INSTANCES_KHR) {
+            set_over_limit_sizes(sizes, rt, allow_update);
+            return;
+         }
+         inst_count = counts ? counts[0] : 0;
+      }
+      if (inst_count > rt->max_instances) {
+         set_over_limit_sizes(sizes, rt, allow_update);
+         return;
+      }
+
+      uint64_t as_sz = 0, build_sc = 0, update_sc = 0;
+      if (!kk_as_query_top_sizes(dev, bridge, build_flags, inst_count, &as_sz,
+                                 &build_sc, &update_sc)) {
+         set_over_limit_sizes(sizes, rt, allow_update);
+         return;
+      }
+      const uint64_t prep_bytes =
+         inst_count
+            ? align64((uint64_t)inst_count * sizeof(struct kosm_as_instance), 16)
+            : 0;
+      sizes->accelerationStructureSize =
+         MAX2(as_sz, (uint64_t)sizeof(struct kosm_as_header));
+      sizes->buildScratchSize =
+         MAX2(align64(build_sc, 16) + prep_bytes, (uint64_t)scratch_align);
+      sizes->updateScratchSize =
+         allow_update
+            ? MAX2(align64(update_sc, 16) + prep_bytes, (uint64_t)scratch_align)
+            : 0;
+      return;
+   }
+
+   if (info->type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR) {
+      set_over_limit_sizes(sizes, rt, allow_update);
+      return;
+   }
+
+   const uint32_t geom_count = info->geometryCount;
+   if (geom_count > rt->max_geometries) {
+      set_over_limit_sizes(sizes, rt, allow_update);
+      return;
+   }
+
+   struct kosm_as_geometry stack_primary[32];
+   struct kosm_as_geometry stack_alt[32];
+   struct kosm_as_geometry *primary = stack_primary;
+   struct kosm_as_geometry *alt = stack_alt;
+   if (geom_count > ARRAY_SIZE(stack_primary)) {
+      primary = calloc(geom_count, sizeof(*primary));
+      alt = calloc(geom_count, sizeof(*alt));
+      if (!primary || !alt) {
+         free(primary);
+         free(alt);
+         set_over_limit_sizes(sizes, rt, allow_update);
+         return;
+      }
+   } else if (geom_count > 0) {
+      memset(primary, 0, geom_count * sizeof(*primary));
+      memset(alt, 0, geom_count * sizeof(*alt));
+   }
+
+   uint64_t total_prims = 0;
+   uint64_t prep_bytes = 0;
+   bool has_alt = false;
+   bool valid = true;
+   uint32_t common_type = UINT32_MAX;
+
+   for (uint32_t i = 0; i < geom_count; i++) {
+      const VkAccelerationStructureGeometryKHR *vg = kk_as_get_geom(info, i);
+      const uint32_t prims = counts ? counts[i] : 0;
+      total_prims += prims;
+      if (total_prims > rt->max_primitives) {
+         valid = false;
+         break;
+      }
+
+      uint32_t gflags = kk_as_geom_flags(vg->flags);
+      if (vg->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+         if (common_type != UINT32_MAX && common_type != KOSM_AS_TRIANGLES) {
+            valid = false;
+            break;
+         }
+         common_type = KOSM_AS_TRIANGLES;
+
+         const VkAccelerationStructureGeometryTrianglesDataKHR *tri =
+            &vg->geometry.triangles;
+         const struct kk_as_format_info *fmt =
+            kk_as_find_format(tri->vertexFormat, rt->vertex_formats);
+         uint16_t idx_type = 0;
+         uint32_t idx_bytes = 0;
+         if (!fmt || !kk_as_index_type(tri->indexType, &idx_type, &idx_bytes)) {
+            valid = false;
+            break;
+         }
+         if (tri->transformData.deviceAddress != 0)
+            gflags |= KOSM_AS_GEOMETRY_TRANSFORM;
+
+         const uint32_t data_bytes = (allow_data_access && prims > 0) ? 36u : 0u;
+         const bool has_transform = (gflags & KOSM_AS_GEOMETRY_TRANSFORM) != 0;
+         const bool bad_stride = (tri->vertexStride < fmt->size) ||
+                                 ((tri->vertexStride % fmt->comp_align) != 0) ||
+                                 (tri->vertexStride > UINT32_MAX);
+         /* With ALLOW_UPDATE on sub-4B-aligned formats, we always convert so
+          * build and update share identical as2_shape even if addresses are
+          * 2B/1B-aligned at update time. Vulkan ignores vertexStride during
+          * vkGetAccelerationStructureBuildSizesKHR, so always reserve unpack
+          * scratch and query the converted RGB32_FLOAT form when it differs
+          * from the native descriptor. */
+         const bool always_conv = prims > 0 && allow_update && fmt->comp_align < 4;
+         const bool diff_alt =
+            prims > 0 && !always_conv &&
+            (fmt->kosm_format != KOSM_AS_FORMAT_RGB32_FLOAT ||
+             idx_type != KOSM_AS_INDEX_NONE);
+
+         struct kosm_as_geometry *g = &primary[i];
+         g->type = KOSM_AS_TRIANGLES;
+         g->flags = gflags;
+         g->primitives = prims;
+         g->data_bytes = data_bytes;
+         g->data_stride = data_bytes;
+         if (always_conv) {
+            g->vertex_format = KOSM_AS_FORMAT_RGB32_FLOAT;
+            g->index_type = KOSM_AS_INDEX_NONE;
+            g->stride = 12u;
+            alt[i] = *g;
+         } else {
+            g->vertex_format = (uint16_t)fmt->kosm_format;
+            g->index_type = idx_type;
+            g->stride = bad_stride ? align(fmt->size, fmt->comp_align)
+                                   : (uint32_t)tri->vertexStride;
+            alt[i] = *g;
+            if (diff_alt) {
+               has_alt = true;
+               alt[i].vertex_format = KOSM_AS_FORMAT_RGB32_FLOAT;
+               alt[i].index_type = KOSM_AS_INDEX_NONE;
+               alt[i].stride = 12u;
+            }
+         }
+         if (prims > 0) {
+            /* Reserve one 36B/prim buffer for unpack/data, plus a second when
+             * both conversion and transformed position-fetch data are needed. */
+            const uint64_t one_buf = align64(36ull * prims, 16);
+            prep_bytes += (allow_data_access && has_transform) ? 2 * one_buf
+                                                               : one_buf;
+         }
+      } else if (vg->geometryType == VK_GEOMETRY_TYPE_AABBS_KHR) {
+         if (common_type != UINT32_MAX && common_type != KOSM_AS_BOXES) {
+            valid = false;
+            break;
+         }
+         common_type = KOSM_AS_BOXES;
+
+         /* Always unpack non-empty AABBs into tightly packed 24B scratch
+          * (matching CmdBuild, which also applies 1-ULP conservative outward
+          * expansion for exact face/edge/corner ray watertightness). */
+         struct kosm_as_geometry *g = &primary[i];
+         g->type = KOSM_AS_BOXES;
+         g->flags = gflags;
+         g->primitives = prims;
+         g->stride = 24u;
+         alt[i] = *g;
+         if (prims > 0)
+            prep_bytes += align64(24ull * prims, 16);
+      } else {
+         valid = false;
+         break;
+      }
+   }
+
+   uint64_t as_sz = 0, build_sc = 0, update_sc = 0;
+   uint32_t status = 0;
+   if (valid) {
+      valid = kosm_query_as_sizes2(bridge, KOSM_AS2_BOTTOM, build_flags,
+                                   geom_count, geom_count ? primary : NULL,
+                                   &as_sz, &build_sc, &update_sc, &status);
+   }
+   if (valid && has_alt) {
+      uint64_t as_sz2 = 0, build_sc2 = 0, update_sc2 = 0;
+      uint32_t status2 = 0;
+      valid = kosm_query_as_sizes2(bridge, KOSM_AS2_BOTTOM, build_flags,
+                                   geom_count, alt, &as_sz2, &build_sc2,
+                                   &update_sc2, &status2);
+      if (valid) {
+         as_sz = MAX2(as_sz, as_sz2);
+         build_sc = MAX2(build_sc, build_sc2);
+         update_sc = MAX2(update_sc, update_sc2);
+      }
+   }
+
+   if (primary != stack_primary) {
+      free(primary);
+      free(alt);
+   }
+
+   if (!valid) {
+      set_over_limit_sizes(sizes, rt, allow_update);
+      return;
+   }
+
+   sizes->accelerationStructureSize =
+      MAX2(as_sz, (uint64_t)sizeof(struct kosm_as_header));
+   sizes->buildScratchSize =
+      MAX2(align64(build_sc, 16) + prep_bytes, (uint64_t)scratch_align);
+   sizes->updateScratchSize =
+      allow_update
+         ? MAX2(align64(update_sc, 16) + prep_bytes, (uint64_t)scratch_align)
+         : 0;
+}
+
+/* ------------------------------------------------------------------------
+ * vkCmdBuildAccelerationStructuresKHR
+ * ------------------------------------------------------------------------ */
+
+struct kk_as_unpack_job {
+   bool is_aabb;
+   uint64_t dst_addr;
+   uint64_t src_addr;
+   uint64_t idx_addr;
+   uint32_t idx_bytes;
+   uint32_t format;
+   uint64_t stride;
+   uint32_t first_vertex;
+   uint64_t matrix_addr;
+   uint32_t count;
+};
+
+struct kk_as_build_plan {
+   struct kk_as *dst;
+   struct kk_as *src;
+   bool update;
+   uint32_t type;
+   uint32_t build_flags;
+   uint32_t as_count; /* geom_count for BOTTOM, instance_count for TOP */
+   uint64_t metal_scratch_addr;
+   uint64_t metal_scratch_bytes;
+   uint64_t update_scratch_bytes;
+   /* TOP only */
+   uint64_t inst_scratch_addr;
+   uint64_t inst_input_addr;
+   bool inst_pointers;
+   /* BOTTOM only */
+   struct kosm_as_geometry *geoms;
+   uint32_t *conv_bits;
+   uint32_t conv_words;
+   struct util_dynarray unpacks; /* struct kk_as_unpack_job */
+};
+
+static void
+kk_as_build_plan_fini(struct kk_as_build_plan *plan)
+{
+   free(plan->geoms);
+   free(plan->conv_bits);
+   util_dynarray_fini(&plan->unpacks);
+}
+
+static void
+kk_cmd_build_as_v1(struct kk_cmd_buffer *cmd, uint32_t count,
+                   const VkAccelerationStructureBuildGeometryInfoKHR *infos,
+                   const VkAccelerationStructureBuildRangeInfoKHR *const *ranges)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
    for (uint32_t i = 0; i < count; i++) {
       const VkAccelerationStructureBuildGeometryInfoKHR *info = &infos[i];
       const VkAccelerationStructureBuildRangeInfoKHR *range = ranges[i];
       uint32_t shape;
-      const VkAccelerationStructureGeometryKHR *g = geometry(info, &shape);
+      const VkAccelerationStructureGeometryKHR *g = v1_geometry(info, &shape);
       if (!g || !range || range->primitiveCount > KOSM_AS_MAX_COUNT ||
           info->mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -203,34 +1436,22 @@ kk_CmdBuildAccelerationStructuresKHR(
       uint64_t header = vk_acceleration_structure_get_va(&as->vk);
       uint64_t scratch = info->scratchData.deviceAddress;
       struct kk_grid grid = kk_grid_1d(MAX2(n, 1u));
-      struct kk_device *dev = kk_cmd_buffer_device(cmd);
       enum mtl_stages enabled_stages = kk_enabled_stages(dev);
       mtl_compute_encoder *enc = cs_get_compute(cmd);
-      enum mtl_stages chained_as =
-         cmd->barrier.chained_stages[mtl_stage_to_index(
-            MTL_STAGE_ACCELERATION_STRUCTURE)] &
-         enabled_stages;
-      if (chained_as) {
-         mtl_barrier_after_queue_stages(enc, chained_as, MTL_STAGE_DISPATCH,
-                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
-         enum mtl_stages used_stages = mtl_compute_used_stages(enc);
-         if (chained_as & used_stages)
-            mtl_barrier_after_encoder_stages(enc, chained_as & used_stages,
-                                             MTL_STAGE_DISPATCH,
-                                             MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
-      }
-      const enum mtl_stages compute =
-          (MTL_STAGE_DISPATCH | MTL_STAGE_BLIT |
-           MTL_STAGE_ACCELERATION_STRUCTURE) &
-          enabled_stages;
-      mtl_barrier_after_encoder_stages(enc, compute, MTL_STAGE_DISPATCH,
-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      kk_as_begin_compute_barriers(cmd, enc, MTL_STAGE_DISPATCH);
       if (shape == KOSM_AS_INSTANCES) {
+         if (!kk_as_ensure_sbt_bo(dev, as, n)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
+         kosm_cmdbuf_retain(cmd->metal.cmd_buf, as->sbt_bo);
          const VkAccelerationStructureGeometryInstancesDataKHR *in =
-             &g->geometry.instances;
+            &g->geometry.instances;
          libkk_as_instances(cmd, grid, false, scratch,
                             in->data.deviceAddress + range->primitiveOffset,
-                            in->arrayOfPointers, n, header, as->token);
+                            in->arrayOfPointers, n, header, as->token,
+                            as->sbt_bo->bo->gpu);
+         as->sbt_count = n;
       } else {
          uint64_t input, stride, indices = 0, matrix = 0;
          uint32_t index_bytes = 0;
@@ -239,7 +1460,7 @@ kk_CmdBuildAccelerationStructuresKHR(
             stride = g->geometry.aabbs.stride;
          } else {
             const VkAccelerationStructureGeometryTrianglesDataKHR *t =
-                &g->geometry.triangles;
+               &g->geometry.triangles;
             input = t->vertexData.deviceAddress;
             stride = t->vertexStride;
             if (t->indexType == VK_INDEX_TYPE_NONE_KHR)
@@ -251,9 +1472,9 @@ kk_CmdBuildAccelerationStructuresKHR(
             if (t->transformData.deviceAddress)
                matrix = t->transformData.deviceAddress + range->transformOffset;
          }
-         libkk_as_geometry(cmd, grid, false, scratch, input, indices, index_bytes,
-                           stride, range->firstVertex, matrix, shape == KOSM_AS_BOXES,
-                           n, header, as->token);
+         libkk_as_geometry(cmd, grid, false, scratch, input, indices,
+                           index_bytes, stride, range->firstVertex, matrix,
+                           shape == KOSM_AS_BOXES, n, header, as->token);
       }
       if (cmd->metal.compute) {
          mtl_barrier_after_stages(
@@ -265,7 +1486,689 @@ kk_CmdBuildAccelerationStructuresKHR(
       cs_end(cmd);
       kosm_build_geometry(cmd->metal.cmd_buf, as->host, shape, n,
                           (g->flags & VK_GEOMETRY_OPAQUE_BIT_KHR) != 0, scratch,
-                          scratch + input_bytes(n, shape));
+                          scratch + v1_input_bytes(n, shape));
       kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_ACCELERATION_STRUCTURE);
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdBuildAccelerationStructuresKHR(
+   VkCommandBuffer commandBuffer, uint32_t count,
+   const VkAccelerationStructureBuildGeometryInfoKHR *infos,
+   const VkAccelerationStructureBuildRangeInfoKHR *const *ranges)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   struct kosm_device *bridge = dev->mtl_handle;
+
+   if (!count)
+      return;
+
+   if (!kk_has_rt_v2(bridge)) {
+      kk_cmd_build_as_v1(cmd, count, infos, ranges);
+      return;
+   }
+
+   const struct kosm_rt_caps *rt = kosm_device_rt_caps(bridge);
+   struct kk_as_build_plan stack_plans[8];
+   struct kk_as_build_plan *plans = stack_plans;
+   if (count > ARRAY_SIZE(stack_plans)) {
+      plans = calloc(count, sizeof(*plans));
+      if (!plans) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+   } else {
+      memset(plans, 0, count * sizeof(*plans));
+   }
+
+   VkResult err = VK_SUCCESS;
+   uint32_t built_plans = 0;
+
+   for (uint32_t i = 0; i < count; i++) {
+      const VkAccelerationStructureBuildGeometryInfoKHR *info = &infos[i];
+      const VkAccelerationStructureBuildRangeInfoKHR *range = ranges[i];
+      struct kk_as_build_plan *plan = &plans[i];
+      util_dynarray_init(&plan->unpacks, NULL);
+      built_plans = i + 1;
+
+      if (info->mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR &&
+          info->mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) {
+         err = VK_ERROR_FEATURE_NOT_PRESENT;
+         break;
+      }
+      const bool update =
+         info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+      struct kk_as *dst = get_as(info->dstAccelerationStructure);
+      struct kk_as *src =
+         update ? get_as(info->srcAccelerationStructure) : NULL;
+      if (!dst || !dst->v2 || (update && (!src || !src->v2))) {
+         err = VK_ERROR_FEATURE_NOT_PRESENT;
+         break;
+      }
+
+      uint32_t type = 0;
+      if (info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+         type = KOSM_AS2_TOP;
+      else if (info->type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+         type = KOSM_AS2_BOTTOM;
+      else {
+         err = VK_ERROR_FEATURE_NOT_PRESENT;
+         break;
+      }
+      if ((dst->role != KOSM_AS2_GENERIC && dst->role != type) ||
+          (update && src->role != KOSM_AS2_GENERIC && src->role != type)) {
+         err = VK_ERROR_FEATURE_NOT_PRESENT;
+         break;
+      }
+
+      const uint32_t build_flags = kk_as_build_flags(info->flags);
+      const bool allow_update = (build_flags & KOSM_AS2_ALLOW_UPDATE) != 0;
+      const bool allow_data_access =
+         (info->flags &
+          VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR) != 0;
+
+      plan->dst = dst;
+      plan->src = src;
+      plan->update = update;
+      plan->type = type;
+      plan->build_flags = build_flags;
+
+      if (type == KOSM_AS2_TOP) {
+         if (info->geometryCount > 1) {
+            err = VK_ERROR_FEATURE_NOT_PRESENT;
+            break;
+         }
+         uint32_t n = 0;
+         if (info->geometryCount == 1) {
+            const VkAccelerationStructureGeometryKHR *vg =
+               kk_as_get_geom(info, 0);
+            if (!range || vg->geometryType != VK_GEOMETRY_TYPE_INSTANCES_KHR) {
+               err = VK_ERROR_FEATURE_NOT_PRESENT;
+               break;
+            }
+            n = range[0].primitiveCount;
+            plan->inst_input_addr =
+               vg->geometry.instances.data.deviceAddress +
+               range[0].primitiveOffset;
+            plan->inst_pointers = vg->geometry.instances.arrayOfPointers != 0;
+         }
+         if (n > rt->max_instances) {
+            err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            break;
+         }
+
+         uint64_t as_sz = 0, build_sc = 0, update_sc = 0;
+         if (!kk_as_query_top_sizes(dev, bridge, build_flags, n, &as_sz,
+                                    &build_sc, &update_sc)) {
+            err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            break;
+         }
+         if (!kk_as_ensure_sbt_bo(dev, dst, n)) {
+            err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            break;
+         }
+         kosm_cmdbuf_retain(cmd->metal.cmd_buf, dst->sbt_bo);
+
+         const uint64_t metal_sc = update ? update_sc : build_sc;
+         plan->as_count = n;
+         plan->metal_scratch_addr =
+            metal_sc ? info->scratchData.deviceAddress : 0;
+         plan->metal_scratch_bytes = metal_sc;
+         plan->update_scratch_bytes = update_sc;
+         const uint64_t prep_cursor =
+            metal_sc ? align64(info->scratchData.deviceAddress + metal_sc, 16)
+                     : info->scratchData.deviceAddress;
+         plan->inst_scratch_addr = n ? prep_cursor : 0;
+         continue;
+      }
+
+      /* BOTTOM build/update */
+      const uint32_t geom_count = info->geometryCount;
+      if (geom_count > rt->max_geometries || (geom_count > 0 && !range)) {
+         err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         break;
+      }
+      plan->as_count = geom_count;
+      if (geom_count > 0) {
+         plan->geoms = calloc(geom_count, sizeof(*plan->geoms));
+         plan->conv_words = (geom_count + 31u) / 32u;
+         plan->conv_bits = calloc(plan->conv_words, sizeof(uint32_t));
+         if (!plan->geoms || !plan->conv_bits) {
+            err = VK_ERROR_OUT_OF_HOST_MEMORY;
+            break;
+         }
+      }
+
+      uint64_t total_prims = 0;
+      uint32_t common_type = UINT32_MAX;
+      for (uint32_t g_idx = 0; g_idx < geom_count; g_idx++) {
+         const VkAccelerationStructureGeometryKHR *vg =
+            kk_as_get_geom(info, g_idx);
+         const VkAccelerationStructureBuildRangeInfoKHR *gr = &range[g_idx];
+         const uint32_t prims = gr->primitiveCount;
+         total_prims += prims;
+         if (total_prims > rt->max_primitives) {
+            err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            break;
+         }
+         uint32_t gflags = kk_as_geom_flags(vg->flags);
+         struct kosm_as_geometry *g = &plan->geoms[g_idx];
+
+         if (vg->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+            if (common_type != UINT32_MAX && common_type != KOSM_AS_TRIANGLES) {
+               err = VK_ERROR_FEATURE_NOT_PRESENT;
+               break;
+            }
+            common_type = KOSM_AS_TRIANGLES;
+
+            const VkAccelerationStructureGeometryTrianglesDataKHR *tri =
+               &vg->geometry.triangles;
+            const struct kk_as_format_info *fmt =
+               kk_as_find_format(tri->vertexFormat, rt->vertex_formats);
+            uint16_t idx_type = 0;
+            uint32_t idx_bytes = 0;
+            if (!fmt ||
+                !kk_as_index_type(tri->indexType, &idx_type, &idx_bytes)) {
+               err = VK_ERROR_FEATURE_NOT_PRESENT;
+               break;
+            }
+            if (tri->transformData.deviceAddress != 0)
+               gflags |= KOSM_AS_GEOMETRY_TRANSFORM;
+
+            const uint64_t vert_base =
+               tri->vertexData.deviceAddress +
+               (idx_type == KOSM_AS_INDEX_NONE ? gr->primitiveOffset : 0) +
+               (uint64_t)gr->firstVertex * tri->vertexStride;
+            const bool bad_stride =
+               (tri->vertexStride < fmt->size) ||
+               ((tri->vertexStride % fmt->comp_align) != 0) ||
+               (tri->vertexStride > UINT32_MAX);
+            const bool bad_addr = (vert_base & 3u) != 0;
+            const bool force_conv =
+               (allow_update && fmt->comp_align < 4) ||
+               (update && kk_as_geom_was_converted(src, g_idx));
+            const bool convert =
+               prims > 0 && (bad_stride || bad_addr || force_conv);
+            if (convert)
+               plan->conv_bits[g_idx >> 5] |= 1u << (g_idx & 31u);
+
+            g->type = KOSM_AS_TRIANGLES;
+            g->flags = gflags;
+            g->primitives = prims;
+            g->vertex_format =
+               convert ? KOSM_AS_FORMAT_RGB32_FLOAT : (uint16_t)fmt->kosm_format;
+            g->index_type = convert ? KOSM_AS_INDEX_NONE : idx_type;
+            g->stride = convert ? 12u
+                                : (bad_stride ? align(fmt->size, fmt->comp_align)
+                                              : (uint32_t)tri->vertexStride);
+            g->data_bytes = (allow_data_access && prims > 0) ? 36u : 0u;
+            g->data_stride = g->data_bytes;
+         } else if (vg->geometryType == VK_GEOMETRY_TYPE_AABBS_KHR) {
+            if (common_type != UINT32_MAX && common_type != KOSM_AS_BOXES) {
+               err = VK_ERROR_FEATURE_NOT_PRESENT;
+               break;
+            }
+            common_type = KOSM_AS_BOXES;
+
+            /* Always unpack non-empty AABBs to tight 24B scratch with 1-ULP
+             * conservative expansion so build/update shapes match and Metal's
+             * slab test handles rays lying on exact AABB faces/edges/corners. */
+            const bool convert = prims > 0;
+            if (convert)
+               plan->conv_bits[g_idx >> 5] |= 1u << (g_idx & 31u);
+
+            g->type = KOSM_AS_BOXES;
+            g->flags = gflags;
+            g->primitives = prims;
+            g->stride = 24u;
+         } else {
+            err = VK_ERROR_FEATURE_NOT_PRESENT;
+            break;
+         }
+      }
+      if (err != VK_SUCCESS)
+         break;
+
+      /* Query exact Metal scratch size (reuse cached update scratch on refits). */
+      uint64_t metal_sc = 0, update_sc = 0;
+      if (update && src->built && src->role == KOSM_AS2_BOTTOM &&
+          src->geom_count == geom_count && src->build_flags == build_flags) {
+         metal_sc = src->update_scratch_bytes;
+         update_sc = src->update_scratch_bytes;
+      } else {
+         uint64_t as_sz = 0, build_sc = 0;
+         uint32_t status = 0;
+         if (!kosm_query_as_sizes2(bridge, KOSM_AS2_BOTTOM, build_flags,
+                                   geom_count, geom_count ? plan->geoms : NULL,
+                                   &as_sz, &build_sc, &update_sc, &status)) {
+            err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            break;
+         }
+         metal_sc = update ? update_sc : build_sc;
+      }
+
+      plan->metal_scratch_addr = metal_sc ? info->scratchData.deviceAddress : 0;
+      plan->metal_scratch_bytes = metal_sc;
+      plan->update_scratch_bytes = update_sc;
+
+      uint64_t prep_cursor =
+         metal_sc ? align64(info->scratchData.deviceAddress + metal_sc, 16)
+                  : info->scratchData.deviceAddress;
+
+      /* Second pass: assign GPU addresses and schedule Phase 1 unpack jobs. */
+      for (uint32_t g_idx = 0; g_idx < geom_count; g_idx++) {
+         struct kosm_as_geometry *g = &plan->geoms[g_idx];
+         const uint32_t prims = g->primitives;
+         if (!prims)
+            continue;
+         const VkAccelerationStructureGeometryKHR *vg =
+            kk_as_get_geom(info, g_idx);
+         const VkAccelerationStructureBuildRangeInfoKHR *gr = &range[g_idx];
+         const bool convert =
+            (plan->conv_bits[g_idx >> 5] & (1u << (g_idx & 31u))) != 0;
+
+         if (g->type == KOSM_AS_TRIANGLES) {
+            const VkAccelerationStructureGeometryTrianglesDataKHR *tri =
+               &vg->geometry.triangles;
+            const struct kk_as_format_info *fmt =
+               kk_as_find_format(tri->vertexFormat, rt->vertex_formats);
+            uint16_t idx_type = 0;
+            uint32_t idx_bytes = 0;
+            kk_as_index_type(tri->indexType, &idx_type, &idx_bytes);
+
+            const uint64_t transform_addr =
+               (g->flags & KOSM_AS_GEOMETRY_TRANSFORM)
+                  ? (tri->transformData.deviceAddress + gr->transformOffset)
+                  : 0;
+            const uint64_t src_vert_addr =
+               tri->vertexData.deviceAddress +
+               (idx_type == KOSM_AS_INDEX_NONE ? gr->primitiveOffset : 0);
+            const uint64_t idx_addr =
+               idx_type != KOSM_AS_INDEX_NONE
+                  ? tri->indexData.deviceAddress + gr->primitiveOffset
+                  : 0;
+
+            uint64_t conv_addr = 0;
+            uint64_t data_addr = 0;
+            if (convert) {
+               conv_addr = prep_cursor;
+               prep_cursor += align64(36ull * prims, 16);
+               struct kk_as_unpack_job job = {
+                  .is_aabb = false,
+                  .dst_addr = conv_addr,
+                  .src_addr = src_vert_addr,
+                  .idx_addr = idx_addr,
+                  .idx_bytes = idx_bytes,
+                  .format = (uint32_t)fmt->kosm_format,
+                  .stride = tri->vertexStride,
+                  .first_vertex = gr->firstVertex,
+                  .matrix_addr = 0,
+                  .count = prims,
+               };
+               util_dynarray_append(&plan->unpacks, job);
+               if (g->data_bytes) {
+                  if (transform_addr) {
+                     data_addr = prep_cursor;
+                     prep_cursor += align64(36ull * prims, 16);
+                     job.dst_addr = data_addr;
+                     job.matrix_addr = transform_addr;
+                     util_dynarray_append(&plan->unpacks, job);
+                  } else {
+                     data_addr = conv_addr;
+                  }
+               }
+            } else if (g->data_bytes) {
+               data_addr = prep_cursor;
+               prep_cursor += align64(36ull * prims, 16);
+               struct kk_as_unpack_job job = {
+                  .is_aabb = false,
+                  .dst_addr = data_addr,
+                  .src_addr = src_vert_addr,
+                  .idx_addr = idx_addr,
+                  .idx_bytes = idx_bytes,
+                  .format = (uint32_t)fmt->kosm_format,
+                  .stride = tri->vertexStride,
+                  .first_vertex = gr->firstVertex,
+                  .matrix_addr = transform_addr,
+                  .count = prims,
+               };
+               util_dynarray_append(&plan->unpacks, job);
+            }
+
+            if (convert) {
+               g->input = kosm_u64_make(conv_addr);
+               g->input_bytes = kosm_u64_make(36ull * prims);
+               g->indices = kosm_u64_make(0);
+            } else {
+               const uint64_t vert_base =
+                  src_vert_addr + (uint64_t)gr->firstVertex * g->stride;
+               g->input = kosm_u64_make(vert_base);
+               if (idx_type == KOSM_AS_INDEX_NONE) {
+                  g->input_bytes = kosm_u64_make(
+                     (3ull * prims - 1) * g->stride + fmt->size);
+                  g->indices = kosm_u64_make(0);
+               } else {
+                  const uint64_t rem_verts =
+                     tri->maxVertex >= gr->firstVertex
+                        ? (uint64_t)(tri->maxVertex - gr->firstVertex) + 1
+                        : 1;
+                  g->input_bytes = kosm_u64_make(
+                     (rem_verts - 1) * g->stride + fmt->size);
+                  g->indices = kosm_u64_make(idx_addr);
+               }
+            }
+            if (transform_addr)
+               g->transform = kosm_u64_make(transform_addr);
+            if (g->data_bytes)
+               g->data = kosm_u64_make(data_addr);
+         } else {
+            const VkAccelerationStructureGeometryAabbsDataKHR *aabbs =
+               &vg->geometry.aabbs;
+            const uint64_t box_base =
+               aabbs->data.deviceAddress + gr->primitiveOffset;
+            if (convert) {
+               const uint64_t unpack_addr = prep_cursor;
+               prep_cursor += align64(24ull * prims, 16);
+               struct kk_as_unpack_job job = {
+                  .is_aabb = true,
+                  .dst_addr = unpack_addr,
+                  .src_addr = box_base,
+                  .stride = aabbs->stride,
+                  .count = prims,
+               };
+               util_dynarray_append(&plan->unpacks, job);
+               g->input = kosm_u64_make(unpack_addr);
+            } else {
+               g->input = kosm_u64_make(box_base);
+            }
+         }
+      }
+   }
+
+   if (err != VK_SUCCESS) {
+      for (uint32_t i = 0; i < built_plans; i++)
+         kk_as_build_plan_fini(&plans[i]);
+      if (plans != stack_plans)
+         free(plans);
+      vk_command_buffer_set_error(&cmd->vk, err);
+      return;
+   }
+
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+   mtl_compute_encoder *enc = cs_get_compute(cmd);
+   kk_as_begin_compute_barriers(cmd, enc, MTL_STAGE_DISPATCH);
+
+   /* Phase 1: write 64-byte kosm_as_headers, prepare TLAS instances + SBT
+    * offsets, and unpack converted geometries / position-fetch primitive_data. */
+   for (uint32_t i = 0; i < count; i++) {
+      struct kk_as_build_plan *plan = &plans[i];
+      struct kk_as *dst = plan->dst;
+      const uint64_t header_va = vk_acceleration_structure_get_va(&dst->vk);
+      libkk_as_write_header(cmd, kk_grid_1d(1u), false, header_va, dst->token,
+                            dst->resource, dst->vk.size, plan->type,
+                            KOSM_AS_HEADER_VERSION);
+      if (plan->type == KOSM_AS2_TOP && plan->as_count > 0) {
+         libkk_as_instances(cmd, kk_grid_1d(plan->as_count), false,
+                            plan->inst_scratch_addr, plan->inst_input_addr,
+                            plan->inst_pointers ? 1u : 0u, plan->as_count, 0ull,
+                            0ull, dst->sbt_bo->bo->gpu);
+      } else if (plan->type == KOSM_AS2_BOTTOM) {
+         util_dynarray_foreach(&plan->unpacks, struct kk_as_unpack_job, job) {
+            if (job->is_aabb) {
+               libkk_as_unpack_aabbs(cmd, kk_grid_1d(job->count), false,
+                                     job->dst_addr, job->src_addr, job->stride,
+                                     job->count);
+            } else {
+               libkk_as_unpack_triangles(
+                  cmd, kk_grid_1d(job->count), false, job->dst_addr,
+                  job->src_addr, job->idx_addr, job->idx_bytes, job->format,
+                  job->stride, job->first_vertex, job->matrix_addr,
+                  job->count);
+            }
+         }
+      }
+   }
+
+   /* Order Phase 1 prep dispatches before Phase 2 AS builds (including the
+    * host's TOP instance-resolution kernel in MTL_STAGE_DISPATCH). */
+   enc = cs_get_compute(cmd);
+   mtl_barrier_after_encoder_stages(
+      enc, MTL_STAGE_DISPATCH,
+      (MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_DISPATCH) & enabled_stages,
+      MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+   /* Phase 2: record all S_BUILD_AS2 operations into the same compute encoder
+    * so independent builds execute side-by-side. */
+   for (uint32_t i = 0; i < count; i++) {
+      struct kk_as_build_plan *plan = &plans[i];
+      struct kk_as *dst = plan->dst;
+      kosm_s_build_as2(enc, dst->host, plan->update ? plan->src->host : NULL,
+                       plan->update, plan->type, plan->build_flags,
+                       plan->as_count, plan->geoms, plan->inst_scratch_addr,
+                       plan->metal_scratch_addr, plan->metal_scratch_bytes);
+      dst->built = true;
+      dst->role = plan->type;
+      dst->build_flags = plan->build_flags;
+      dst->update_scratch_bytes = plan->update_scratch_bytes;
+      if (plan->type == KOSM_AS2_BOTTOM) {
+         if (dst->sbt_bo) {
+            kk_as_sbt_remove(dev, dst->resource);
+            mtl_release(dst->sbt_bo);
+            dst->sbt_bo = NULL;
+            dst->sbt_cap = 0;
+            dst->sbt_count = 0;
+         }
+         dst->geom_count = plan->as_count;
+         if (plan->build_flags & KOSM_AS2_ALLOW_UPDATE)
+            kk_as_set_converted_geoms(dst, plan->conv_bits, plan->conv_words);
+         else
+            kk_as_set_converted_geoms(dst, NULL, 0);
+      } else {
+         dst->geom_count = 0;
+         dst->sbt_count = plan->as_count;
+      }
+      kk_as_build_plan_fini(plan);
+   }
+
+   if (plans != stack_plans)
+      free(plans);
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_ACCELERATION_STRUCTURE);
+}
+
+/* ------------------------------------------------------------------------
+ * Copy, compaction & properties queries
+ * ------------------------------------------------------------------------ */
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdCopyAccelerationStructureKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyAccelerationStructureInfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   struct kosm_device *bridge = dev->mtl_handle;
+
+   if (!kk_has_rt_v2(bridge)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   if (pInfo->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR &&
+       pInfo->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   struct kk_as *src = get_as(pInfo->src);
+   struct kk_as *dst = get_as(pInfo->dst);
+   if (!src || !dst || src == dst || !src->v2 || !dst->v2) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   const uint32_t role =
+      src->role != KOSM_AS2_GENERIC ? src->role : dst->role;
+   if (role == KOSM_AS2_TOP) {
+      const uint32_t copy_elems =
+         src->sbt_count ? src->sbt_count : MAX2(src->sbt_cap, 1u);
+      if (!kk_as_ensure_sbt_bo(dev, dst, copy_elems)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      if (src->sbt_bo)
+         kosm_cmdbuf_retain(cmd->metal.cmd_buf, src->sbt_bo);
+      kosm_cmdbuf_retain(cmd->metal.cmd_buf, dst->sbt_bo);
+   }
+
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+   mtl_compute_encoder *enc = cs_get_compute(cmd);
+   kk_as_begin_compute_barriers(
+      cmd, enc,
+      (MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_DISPATCH | MTL_STAGE_BLIT) &
+         enabled_stages);
+
+   const uint64_t dst_va = vk_acceleration_structure_get_va(&dst->vk);
+   libkk_as_write_header(cmd, kk_grid_1d(1u), false, dst_va, dst->token,
+                         dst->resource, dst->vk.size, role,
+                         KOSM_AS_HEADER_VERSION);
+
+   enc = cs_get_compute(cmd);
+   if (role == KOSM_AS2_TOP && src->sbt_bo && dst->sbt_bo) {
+      const uint32_t copy_elems =
+         src->sbt_count ? src->sbt_count : src->sbt_cap;
+      if (copy_elems > 0) {
+         mtl_copy_from_buffer_to_buffer(
+            enc, src->sbt_bo->bo->map, 0, dst->sbt_bo->bo->map, 0,
+            (size_t)copy_elems * sizeof(uint32_t));
+      }
+   }
+
+   const uint32_t copy_mode =
+      pInfo->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR
+         ? KOSM_AS2_COMPACT
+         : KOSM_AS2_CLONE;
+   kosm_s_copy_as(enc, copy_mode, src->host, dst->host);
+
+   dst->built = src->built;
+   dst->role = role;
+   if (role == KOSM_AS2_BOTTOM && dst->sbt_bo) {
+      kk_as_sbt_remove(dev, dst->resource);
+      mtl_release(dst->sbt_bo);
+      dst->sbt_bo = NULL;
+      dst->sbt_cap = 0;
+      dst->sbt_count = 0;
+   }
+   dst->build_flags = src->build_flags;
+   dst->update_scratch_bytes = src->update_scratch_bytes;
+   dst->geom_count = src->geom_count;
+   dst->sbt_count = src->sbt_count;
+   kk_as_set_converted_geoms(dst, src->converted_geoms, src->converted_words);
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_ACCELERATION_STRUCTURE);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdCopyAccelerationStructureToMemoryKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   (void)pInfo;
+   /* Serialization is not part of Kosmodrom RT v2 (PROTOCOL.md). */
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdCopyMemoryToAccelerationStructureKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyMemoryToAccelerationStructureInfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   (void)pInfo;
+   /* Deserialization is not part of Kosmodrom RT v2 (PROTOCOL.md). */
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_GetDeviceAccelerationStructureCompatibilityKHR(
+   VkDevice device, const VkAccelerationStructureVersionInfoKHR *pVersionInfo,
+   VkAccelerationStructureCompatibilityKHR *pCompatibility)
+{
+   (void)device;
+   (void)pVersionInfo;
+   /* Serialization/deserialization are not supported in RT v2. */
+   *pCompatibility = VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdWriteAccelerationStructuresPropertiesKHR(
+   VkCommandBuffer commandBuffer, uint32_t accelerationStructureCount,
+   const VkAccelerationStructureKHR *pAccelerationStructures,
+   VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   struct kosm_device *bridge = dev->mtl_handle;
+
+   if (!accelerationStructureCount)
+      return;
+
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+   mtl_compute_encoder *enc = cs_get_compute(cmd);
+   kk_as_begin_compute_barriers(
+      cmd, enc,
+      (MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_BLIT | MTL_STAGE_DISPATCH) &
+         enabled_stages);
+
+   const uint64_t reports_base = pool->bo->gpu + pool->query_start;
+   const uint64_t avail_base = pool->bo->gpu;
+
+   if (queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR) {
+      if (!kk_has_rt_v2(bridge)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      for (uint32_t i = 0; i < accelerationStructureCount; i++) {
+         struct kk_as *as = get_as(pAccelerationStructures[i]);
+         if (!as || !as->v2) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+         }
+         const uint64_t report_addr =
+            reports_base + (uint64_t)(firstQuery + i) * pool->query_stride;
+         kosm_s_write_as_size(enc, as->host, report_addr);
+      }
+
+      /* Order S_WRITE_AS_SIZE (AS + BLIT copy) before the finalize dispatch
+       * that enforces the 64-byte header floor and marks queries available. */
+      mtl_barrier_after_encoder_stages(
+         enc, (MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_BLIT) & enabled_stages,
+         MTL_STAGE_DISPATCH, MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+      libkk_as_finish_query(cmd, kk_grid_1d(accelerationStructureCount), false,
+                            reports_base, avail_base, firstQuery,
+                            accelerationStructureCount,
+                            sizeof(struct kosm_as_header), 0u);
+   } else if (queryType ==
+              VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR) {
+      /* Serialization is not supported in RT v2; complete the query with 0. */
+      libkk_as_finish_query(cmd, kk_grid_1d(accelerationStructureCount), false,
+                            reports_base, avail_base, firstQuery,
+                            accelerationStructureCount, 0ull, 1u);
+   } else {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   enc = cs_get_compute(cmd);
+   mtl_barrier_after_encoder_stages(
+      enc, MTL_STAGE_DISPATCH,
+      (MTL_STAGE_DISPATCH | MTL_STAGE_BLIT) & enabled_stages,
+      MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH, enabled_stages,
+                            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_ACCELERATION_STRUCTURE);
 }

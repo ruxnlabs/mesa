@@ -115,6 +115,15 @@ uint32_t kosm_host_pipeline_max_threads(const struct kosm_host_pipeline *pl);
  * asked for with KOSM_PL_MULTI_DRAW and taken by Metal. */
 bool kosm_host_pipeline_multi(const struct kosm_host_pipeline *pl);
 
+/* Whether a built render pipeline rasterizes: not every one that was asked to
+ * does (build_render), and one that does not has no use for attachments. */
+bool kosm_host_pipeline_rasterizes(const struct kosm_host_pipeline *pl);
+
+/* Whether a mesh pipeline takes groups of so many threads. Metal holds them
+ * against the pipeline for classic descriptors (logic operations) alone. */
+bool kosm_host_pipeline_mesh_groups(const struct kosm_host_pipeline *pl, uint64_t object_threads,
+                                    uint64_t mesh_threads);
+
 /* MTLRenderPassAttachmentDescriptor.depthPlane (resolve: resolveDepthPlane),
  * which the bridge's .m files do not set; here because the helper's other
  * Objective-C file is built without ARC. */

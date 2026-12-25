@@ -1,0 +1,69 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 6, max_primitives = 2) out;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+
+struct Payload {
+   uint hit;
+   uint custom_index;
+   uint sbt_offset;
+   uint pad;
+};
+
+taskPayloadSharedEXT Payload payload;
+
+layout(location = 0) flat out vec4 out_color[];
+
+void main() {
+   /* Mesh shader traces a second ray at x=+2.0 (hits right instance). */
+   rayQueryEXT rq;
+   rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, 0xffu,
+                         vec3(2.0, 0.0, 5.0), 0.01,
+                         vec3(0.0, 0.0, -1.0), 20.0);
+   while (rayQueryProceedEXT(rq)) {}
+
+   uint m_hit = 0u;
+   uint m_cid = 0u;
+   uint m_sbt = 0u;
+   if (rayQueryGetIntersectionTypeEXT(rq, true) ==
+       gl_RayQueryCommittedIntersectionTriangleEXT) {
+      vec3 vpos[3];
+      rayQueryGetIntersectionTriangleVertexPositionsEXT(rq, true, vpos);
+      m_hit = (vpos[0].x < -0.5) ? 1u : 2u;
+      m_cid = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+      m_sbt = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+   }
+
+   SetMeshOutputsEXT(6u, 2u);
+   /* Triangle 0 (left half): encodes task shader ray query result. */
+   gl_MeshVerticesEXT[0].gl_Position = vec4(-1.0, -1.0, 0.0, 1.0);
+   gl_MeshVerticesEXT[1].gl_Position = vec4( 0.0, -1.0, 0.0, 1.0);
+   gl_MeshVerticesEXT[2].gl_Position = vec4(-1.0,  1.0, 0.0, 1.0);
+   vec4 t_col = vec4(float(payload.custom_index & 0xffu) / 255.0,
+                     float(payload.sbt_offset & 0xffu) / 255.0,
+                     float(payload.hit) / 255.0 * 200.0,
+                     1.0);
+   out_color[0] = t_col;
+   out_color[1] = t_col;
+   out_color[2] = t_col;
+
+   /* Triangle 1 (right half): encodes mesh shader ray query result. */
+   gl_MeshVerticesEXT[3].gl_Position = vec4( 0.0, -1.0, 0.0, 1.0);
+   gl_MeshVerticesEXT[4].gl_Position = vec4( 1.0, -1.0, 0.0, 1.0);
+   gl_MeshVerticesEXT[5].gl_Position = vec4( 1.0,  1.0, 0.0, 1.0);
+   vec4 m_col = vec4(float(m_cid & 0xffu) / 255.0,
+                     float(m_sbt & 0xffu) / 255.0,
+                     float(m_hit) / 255.0 * 100.0,
+                     1.0);
+   out_color[3] = m_col;
+   out_color[4] = m_col;
+   out_color[5] = m_col;
+
+   gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0u, 1u, 2u);
+   gl_PrimitiveTriangleIndicesEXT[1] = uvec3(3u, 4u, 5u);
+}

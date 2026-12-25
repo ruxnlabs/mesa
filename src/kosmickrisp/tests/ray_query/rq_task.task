@@ -1,0 +1,38 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+
+struct Payload {
+   uint hit;
+   uint custom_index;
+   uint sbt_offset;
+   uint pad;
+};
+
+taskPayloadSharedEXT Payload payload;
+
+void main() {
+   /* Task shader traces a ray at x=-2.0 (hits left instance). */
+   rayQueryEXT rq;
+   rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, 0xffu,
+                         vec3(-2.0, 0.0, 5.0), 0.01,
+                         vec3(0.0, 0.0, -1.0), 20.0);
+   while (rayQueryProceedEXT(rq)) {}
+
+   if (rayQueryGetIntersectionTypeEXT(rq, true) ==
+       gl_RayQueryCommittedIntersectionTriangleEXT) {
+      payload.hit = 1u;
+      payload.custom_index = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+      payload.sbt_offset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+   } else {
+      payload.hit = 0u;
+      payload.custom_index = 0u;
+      payload.sbt_offset = 0u;
+   }
+   payload.pad = 0u;
+   EmitMeshTasksEXT(1u, 1u, 1u);
+}

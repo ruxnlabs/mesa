@@ -4,7 +4,19 @@
 #include "kosmickrisp/bridge/mtl_types.h"
 #include "vulkan/vulkan.h"
 #include <stdbool.h>
+#include <stdint.h>
+
+struct kk_cmd_buffer;
+struct kk_device;
+struct vk_properties;
 
 bool kk_has_ray_query(mtl_device *device);
+bool kk_has_rt_v2(mtl_device *device);
+bool kk_has_rt_render(mtl_device *device);
+void kk_as_get_properties(mtl_device *device, struct vk_properties *properties);
+bool kk_as_vertex_format_supported(mtl_device *device, VkFormat format);
+void kk_as_device_finish(struct kk_device *dev);
 uint64_t kk_as_resource_id(VkAccelerationStructureKHR handle);
+uint64_t kk_as_query_sbt_addr(struct kk_device *dev);
+uint64_t kk_as_cmd_use_sbt_dir(struct kk_cmd_buffer *cmd);
 #endif

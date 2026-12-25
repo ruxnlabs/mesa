@@ -163,6 +163,9 @@ op_name(uint32_t op)
    N(S_DRAW); N(S_DRAW_SHORT); N(S_DRAW_INDEXED); N(S_DRAW_INDEXED_SHORT);
    N(S_INDEX_BASE); N(S_COMPUTE_PIPELINE); N(S_DISPATCH); N(S_COPY_BUFFER);
    N(S_COPY_BUFFER_TEXTURE); N(S_COPY_TEXTURE_BUFFER);
+   N(QUERY_AS_SIZES); N(CREATE_AS); N(S_BUILD_AS); N(S_BIND_AS);
+   N(QUERY_AS_SIZES2); N(CREATE_AS2); N(S_BUILD_AS2); N(S_COPY_AS);
+   N(S_WRITE_AS_SIZE);
 #undef N
    default: return "?";
    }
@@ -787,7 +790,8 @@ lb_ring_record(struct kosm_loopback *lb, const uint32_t *r, uint32_t words,
                      flags = arg >> 8;
       CHECK(words == 4 + 2 * count, KOSM_ERR_OP, "length");
       CHECK(queue < k->queues, KOSM_ERR_RANGE, "queue");
-      CHECK(!(flags & ~KOSM_COMMIT_FEEDBACK), KOSM_ERR_OP, "flags");
+      CHECK(!(flags & ~(KOSM_COMMIT_FEEDBACK | KOSM_COMMIT_AS)), KOSM_ERR_OP,
+            "flags");
       const struct kosm_commit *c = (const void *)r;
       CHECK(c->pad == 0, KOSM_ERR_OP, "pad");
       uint64_t no = kosm_u64_get(c->commit_no);
@@ -1244,6 +1248,10 @@ kosm_kernel_open(struct kosm_kernel *k)
    }
    if (ret)
       goto fail;
+   if (o.device_size < sizeof(struct kosm_device_page)) {
+      ret = -EPROTO;
+      goto fail;
+   }
    void *dp = mmap(NULL, o.device_size, PROT_READ, MAP_SHARED, k->fd,
                    o.device_offset);
    void *block = mmap(NULL, o.block_size, PROT_READ | PROT_WRITE, MAP_SHARED,
@@ -1263,6 +1271,11 @@ kosm_kernel_open(struct kosm_kernel *k)
    k->doorbell = bell;
    if (LOAD_ACQ(&k->page->magic) != KOSM_MAGIC ||
        (k->page->version >> 16) != KOSM_VERSION_MAJOR) {
+      ret = -EPROTO;
+      goto fail;
+   }
+   if ((k->page->caps.features2 & KOSM_FEATURE2_RT_V2) &&
+       o.device_size < KOSM_RT_CAPS_OFFSET + sizeof(struct kosm_rt_caps)) {
       ret = -EPROTO;
       goto fail;
    }

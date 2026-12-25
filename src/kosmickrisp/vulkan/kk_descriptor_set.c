@@ -77,7 +77,10 @@ write_accels(struct kk_descriptor_set *set, const VkWriteDescriptorSet *write)
    const VkWriteDescriptorSetAccelerationStructureKHR *as =
       vk_find_struct_const(write->pNext, WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
    for (uint32_t j = 0; j < write->descriptorCount; j++) {
-      uint64_t id = kk_as_resource_id(as->pAccelerationStructures[j]);
+      uint64_t id = (as && as->pAccelerationStructures &&
+                     j < as->accelerationStructureCount)
+                       ? kk_as_resource_id(as->pAccelerationStructures[j])
+                       : 0;
       write_desc(set, write->dstBinding, write->dstArrayElement + j, &id, sizeof(id));
    }
 }

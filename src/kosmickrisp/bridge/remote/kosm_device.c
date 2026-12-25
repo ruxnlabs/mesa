@@ -123,6 +123,19 @@ kosm_next_serial(struct kosm_device *dev)
    return __atomic_add_fetch(&dev->serial, 1, __ATOMIC_RELAXED);
 }
 
+void
+kosm_release_value_id(struct kosm_device *dev, uint32_t id)
+{
+   if (!id)
+      return;
+   pthread_mutex_lock(&dev->id_lock);
+   if (id < dev->k.values_count)
+      util_dynarray_append(&dev->free_value_ids, id);
+   else
+      util_dynarray_append(&dev->free_ids, id);
+   pthread_mutex_unlock(&dev->id_lock);
+}
+
 /* --- the context ring ---------------------------------------------------- */
 
 bool
@@ -813,26 +826,289 @@ kosm_region_gpu(struct kosm_device *dev, struct kosm_region *r)
    }
 }
 
-/* W2: an object's value (resource id), once the helper made it. */
+/* W2: an object's value (resource id or query result), returning status
+ * without logging so RT v2 callers can handle non-fatal statuses and valid 0
+ * values (such as update_scratch == 0). */
 uint64_t
-kosm_value_wait(struct kosm_device *dev, uint32_t id, uint32_t serial)
+kosm_value_wait_status(struct kosm_device *dev, uint32_t id, uint32_t serial,
+                       uint32_t *status_out)
 {
+   if (status_out)
+      *status_out = KOSM_ERR_ID;
    if (!id || id >= dev->k.values_count)
       return 0;
    struct kosm_value_slot *slot = &dev->k.values[id];
    for (;;) {
       uint64_t seq = LOAD_ACQ(&dev->k.header->values_seq);
       if (LOAD_ACQ(&slot->serial) == serial) {
-         if (slot->status) {
-            fprintf(stderr, "kosm: object %u refused by the helper: %u\n", id,
-                    slot->status);
+         const uint32_t status = slot->status;
+         if (status_out)
+            *status_out = status;
+         if (status)
             return 0;
-         }
          return slot->value;
       }
-      if (kosm_wait(dev, KOSM_WAIT_VALUE, 0, seq, 1000000000ll) == -EIO)
+      if (kosm_wait(dev, KOSM_WAIT_VALUE, 0, seq, 1000000000ll) == -EIO) {
+         if (status_out)
+            *status_out = KOSM_ERR_METAL;
          return 0;
+      }
    }
+}
+
+/* W2: an object's value (resource id), once the helper made it. */
+uint64_t
+kosm_value_wait(struct kosm_device *dev, uint32_t id, uint32_t serial)
+{
+   uint32_t status = 0;
+   uint64_t value = kosm_value_wait_status(dev, id, serial, &status);
+   if (status && kosm_device_ok(dev))
+      fprintf(stderr, "kosm: object %u refused by the helper: %u\n", id, status);
+   return value;
+}
+
+const struct kosm_rt_caps *
+kosm_device_rt_caps(struct kosm_device *dev)
+{
+   if (!dev || !(dev->caps->features2 & KOSM_FEATURE2_RT_V2))
+      return NULL;
+   const struct kosm_rt_caps *rt =
+      (const struct kosm_rt_caps *)((const uint8_t *)dev->k.page +
+                                    KOSM_RT_CAPS_OFFSET);
+   if (rt->bytes < offsetof(struct kosm_rt_caps, pad))
+      return NULL;
+   return rt;
+}
+
+bool
+kosm_device_has_rt_v2(struct kosm_device *dev)
+{
+   return kosm_device_rt_caps(dev) != NULL;
+}
+
+bool
+kosm_device_has_rt_render(struct kosm_device *dev)
+{
+   return dev && (dev->caps->features2 & KOSM_FEATURE2_RT_RENDER) != 0 &&
+          (kosm_device_has_rt_v2(dev) ||
+           (dev->caps->features & KOSM_FEATURE_RAY_QUERY) != 0);
+}
+
+void
+kosm_device_wait_idle(struct kosm_device *dev)
+{
+   if (!dev || !kosm_device_ok(dev))
+      return;
+
+   pthread_mutex_lock(&dev->ring_lock);
+   kosm_flush_destroys_locked(dev);
+   kosm_publish_locked(dev);
+   pthread_mutex_unlock(&dev->ring_lock);
+
+   uint64_t target[KOSM_MAX_QUEUES];
+   pthread_mutex_lock(&dev->queue_lock);
+   memcpy(target, dev->last_commit_no, sizeof(target));
+   pthread_mutex_unlock(&dev->queue_lock);
+
+   for (uint32_t qi = 0; qi < KOSM_MAX_QUEUES; qi++) {
+      if (!target[qi])
+         continue;
+      if (kosm_wait(dev, KOSM_WAIT_QUEUE, qi, target[qi], 10000000000ll) ==
+          -EIO)
+         return;
+   }
+
+   /* Poll completions so closed recordings drop their retained host objects
+    * into dev->destroys before we flush and retry an allocation. */
+   for (unsigned tries = 0; tries < 50; tries++) {
+      kosm_device_poll(dev);
+      if (!kosm_device_ok(dev))
+         return;
+      bool need_compl = false;
+      uint64_t tail = 0;
+      pthread_mutex_lock(&dev->queue_lock);
+      tail = dev->compl_tail;
+      for (uint32_t qi = 0; qi < KOSM_MAX_QUEUES && !need_compl; qi++) {
+         struct kosm_queue *q = dev->queues[qi];
+         if (!q || !target[qi])
+            continue;
+         unsigned n =
+            util_dynarray_num_elements(&q->pending, struct kosm_pending *);
+         if (q->pending_head < n) {
+            struct kosm_pending *p = *util_dynarray_element(
+               &q->pending, struct kosm_pending *, q->pending_head);
+            if (p->commit_no <= target[qi])
+               need_compl = true;
+         }
+      }
+      pthread_mutex_unlock(&dev->queue_lock);
+      if (!need_compl)
+         break;
+      if (kosm_wait(dev, KOSM_WAIT_COMPL, 0, tail, 20000000ll) == -EIO)
+         return;
+   }
+
+   pthread_mutex_lock(&dev->ring_lock);
+   kosm_flush_destroys_locked(dev);
+   kosm_publish_locked(dev);
+   const uint64_t pos = dev->head;
+   pthread_mutex_unlock(&dev->ring_lock);
+
+   kosm_wait(dev, KOSM_WAIT_CONSUMED, 0, pos, 5000000000ll);
+}
+
+bool
+kosm_query_as_sizes2(struct kosm_device *dev, uint32_t type, uint32_t flags,
+                     uint32_t count, const struct kosm_as_geometry *geoms,
+                     uint64_t *as_size_out, uint64_t *build_scratch_out,
+                     uint64_t *update_scratch_out, uint32_t *status_out)
+{
+   if (status_out)
+      *status_out = KOSM_ERR_OP;
+   if (!dev || !kosm_device_has_rt_v2(dev))
+      return false;
+
+   struct kosm_ref geo_ref = {0, 0};
+   struct kosm_region *blob_reg = NULL;
+   if (type == KOSM_AS2_BOTTOM && count > 0) {
+      if (!geoms || !kosm_blob_prepare(dev, geoms,
+                                       (size_t)count * sizeof(*geoms),
+                                       &geo_ref, &blob_reg)) {
+         if (status_out)
+            *status_out = KOSM_ERR_NO_MEMORY;
+         return false;
+      }
+   }
+
+   uint32_t slot[3] = {
+      kosm_new_id(dev, true),
+      kosm_new_id(dev, true),
+      kosm_new_id(dev, true),
+   };
+   if (!slot[0] || !slot[1] || !slot[2]) {
+      for (unsigned i = 0; i < 3; i++)
+         kosm_release_value_id(dev, slot[i]);
+      if (blob_reg)
+         kosm_blob_written(dev, blob_reg, 0);
+      if (status_out)
+         *status_out = KOSM_ERR_NO_MEMORY;
+      return false;
+   }
+
+   const uint32_t serial = kosm_next_serial(dev);
+   struct kosm_query_as_sizes2 rec = {
+      .hdr = KOSM_HDR(KOSM_OP_QUERY_AS_SIZES2,
+                      KOSM_WORDS(struct kosm_query_as_sizes2), 0),
+      .serial = serial,
+      .slot = { slot[0], slot[1], slot[2] },
+      .type = type,
+      .flags = flags,
+      .count = count,
+      .geometries = geo_ref,
+   };
+   const uint64_t end = kosm_ring_write(dev, &rec, sizeof(rec), true);
+   if (blob_reg)
+      kosm_blob_written(dev, blob_reg, end);
+
+   uint32_t st[3] = {0, 0, 0};
+   const uint64_t v0 = kosm_value_wait_status(dev, slot[0], serial, &st[0]);
+   const uint64_t v1 = kosm_value_wait_status(dev, slot[1], serial, &st[1]);
+   const uint64_t v2 = kosm_value_wait_status(dev, slot[2], serial, &st[2]);
+   for (unsigned i = 0; i < 3; i++)
+      kosm_release_value_id(dev, slot[i]);
+
+   const uint32_t err = st[0] ? st[0] : (st[1] ? st[1] : st[2]);
+   if (status_out)
+      *status_out = err;
+   if (err)
+      return false;
+   if (as_size_out)
+      *as_size_out = v0;
+   if (build_scratch_out)
+      *build_scratch_out = v1;
+   if (update_scratch_out)
+      *update_scratch_out = v2;
+   return true;
+}
+
+struct kosm_named *
+kosm_create_as2(struct kosm_device *dev, uint32_t type, uint64_t size,
+                uint64_t *resource_id_out, uint64_t *token_out,
+                uint32_t *status_out)
+{
+   if (status_out)
+      *status_out = KOSM_ERR_OP;
+   if (!dev || !kosm_device_has_rt_v2(dev))
+      return NULL;
+
+   for (unsigned attempt = 0; attempt < 2; attempt++) {
+      uint32_t id = kosm_new_id(dev, true);
+      uint32_t token_slot = kosm_new_id(dev, true);
+      if (!id || !token_slot) {
+         kosm_release_value_id(dev, id);
+         kosm_release_value_id(dev, token_slot);
+         if (status_out)
+            *status_out = KOSM_ERR_NO_MEMORY;
+         return NULL;
+      }
+
+      const uint32_t serial = kosm_next_serial(dev);
+      struct kosm_create_as2 rec = {
+         .hdr = KOSM_HDR(KOSM_OP_CREATE_AS2,
+                         KOSM_WORDS(struct kosm_create_as2), 0),
+         .id = id,
+         .serial = serial,
+         .token_slot = token_slot,
+         .size = kosm_u64_make(size),
+         .type = type,
+         .pad = 0,
+      };
+      kosm_ring_write(dev, &rec, sizeof(rec), true);
+
+      uint32_t st_id = 0, st_tok = 0;
+      const uint64_t res_id =
+         kosm_value_wait_status(dev, id, serial, &st_id);
+      const uint64_t token =
+         kosm_value_wait_status(dev, token_slot, serial, &st_tok);
+      kosm_release_value_id(dev, token_slot);
+
+      const uint32_t err = st_id ? st_id : st_tok;
+      if (status_out)
+         *status_out = err;
+      if (!err) {
+         struct kosm_named *as = kosm_as_new(dev, id);
+         if (!as) {
+            struct kosm_hobj h = { .id = id };
+            kosm_hobj_release(dev, &h);
+            if (status_out)
+               *status_out = KOSM_ERR_NO_MEMORY;
+            return NULL;
+         }
+         if (resource_id_out)
+            *resource_id_out = res_id;
+         if (token_out)
+            *token_out = token;
+         return as;
+      }
+
+      /* PROTOCOL.md: a failed CREATE_AS2 still occupies `id` on the host with
+       * an empty object that must be freed via DESTROY before retrying. */
+      if (kosm_device_ok(dev)) {
+         struct kosm_hobj h = { .id = id };
+         kosm_hobj_release(dev, &h);
+      } else {
+         kosm_release_value_id(dev, id);
+         return NULL;
+      }
+
+      if (attempt == 0 &&
+          (err == KOSM_ERR_LIMIT || err == KOSM_ERR_NO_MEMORY)) {
+         kosm_device_wait_idle(dev);
+         continue;
+      }
+      return NULL;
+   }
+   return NULL;
 }
 
 /* Bytes a record names by kosm_ref (library code): allocated and copied

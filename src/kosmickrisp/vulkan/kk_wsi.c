@@ -110,26 +110,36 @@ kk_encode_drawable_present(VkCommandBuffer vk_cmd, void *drawable)
    cmd->drawable = drawable;
 }
 
+static struct kk_queue *
+kk_wsi_queue(struct kk_device *dev)
+{
+   /* The application may request only the transfer family, or list it
+    * before the graphics family. */
+   struct kk_queue *first = NULL;
+   vk_foreach_queue(vk, &dev->vk) {
+      struct kk_queue *queue = container_of(vk, struct kk_queue, vk);
+      if (vk->queue_family_index == 0)
+         return queue;
+      if (!first)
+         first = queue;
+   }
+   return first;
+}
+
 static void *
 kk_get_mtl4_command_queue(VkDevice device)
 {
    VK_FROM_HANDLE(kk_device, dev, device);
-   if (dev->has_queue) {
-      return dev->queue.mtl_handle;
-   }
-
-   return NULL;
+   struct kk_queue *queue = kk_wsi_queue(dev);
+   return queue ? queue->mtl_handle : NULL;
 }
 
 static struct vk_queue *
 kk_get_blit_queue(VkDevice device)
 {
-   /* We only have one queue, so just return that one. */
    VK_FROM_HANDLE(kk_device, dev, device);
-   if (!dev->has_queue)
-      return NULL;
-
-   return &dev->queue.vk;
+   struct kk_queue *queue = kk_wsi_queue(dev);
+   return queue ? &queue->vk : NULL;
 }
 
 #if KK_PVG
@@ -492,7 +502,7 @@ kk_record_overlay(struct kk_image *image, const struct kosm_overlay_picture *pic
       const VkCommandPoolCreateInfo pool = {
          .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
          .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-         .queueFamilyIndex = dev->queue.vk.queue_family_index,
+         .queueFamilyIndex = kk_wsi_queue(dev)->vk.queue_family_index,
       };
       if (kk_CreateCommandPool(device, &pool, NULL, &image->overlay_pool) != VK_SUCCESS)
          return VK_NULL_HANDLE;
@@ -569,8 +579,12 @@ kk_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
 #if KK_REMOTE && DETECT_OS_LINUX
    if (unlikely(kosm_overlay_active(kk_monitor_feed))) {
       VK_FROM_HANDLE(vk_queue, q, queue);
-      result = wsi_common_queue_present_with_overlay(q->base.device->physical->wsi_device,
-                                                     q, pPresentInfo, kk_monitor_overlay);
+      /* The overlay command buffer is cached per image and submitted on
+       * the presenting queue. Never reuse it across queue families. */
+      struct kk_device *dev = container_of(q->base.device, struct kk_device, vk);
+      result = wsi_common_queue_present_with_overlay(
+         q->base.device->physical->wsi_device, q, pPresentInfo,
+         q == &kk_wsi_queue(dev)->vk ? kk_monitor_overlay : NULL);
    } else
 #endif
       result = wsi_QueuePresentKHR(queue, pPresentInfo);

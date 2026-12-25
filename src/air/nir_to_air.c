@@ -2942,11 +2942,22 @@ emit_query(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       struct air_value *flags = to_int(ctx, get_src(ctx, intr->src[2]));
       struct air_value *scene = air_build_cast(&ctx->b, AIR_OP_INTTOPTR,
          get_src(ctx, intr->src[1]), scene_type(ctx));
+      struct air_value *tmin = to_float(ctx, get_src(ctx, intr->src[5]));
+      struct air_value *tmax = to_float(ctx, get_src(ctx, intr->src[7]));
+      /* Metal skips AABB candidates when min_distance == max_distance == 0,
+       * whereas Vulkan uses an inclusive [tMin, tMax] interval. Use FLT_MIN
+       * (smallest positive normal float32) when both endpoints are zero. */
+      struct air_value *zero = const_f32(ctx, 0.0);
+      struct air_value *both_zero = build_binop(
+         ctx, AIR_OP_AND, air_build_fcmp(&ctx->b, AIR_FCMP_OEQ, tmin, zero),
+         air_build_fcmp(&ctx->b, AIR_FCMP_OEQ, tmax, zero));
+      tmax = air_build_select(&ctx->b, both_zero,
+                              const_f32(ctx, 1.1754943508222875e-38), tmax);
       struct air_value *args[] = {
          q, to_float(ctx, get_src(ctx, intr->src[4])),
          to_float(ctx, get_src(ctx, intr->src[6])),
-         to_float(ctx, get_src(ctx, intr->src[5])),
-         to_float(ctx, get_src(ctx, intr->src[7])), scene,
+         tmin,
+         tmax, scene,
          build_binop(ctx, AIR_OP_AND, to_int(ctx, get_src(ctx, intr->src[3])), const_i32(ctx, 255)),
          const_i32(ctx, 0), /* clockwise front face */
          /* Metal front/back = 1/2, Vulkan back/front = bits 4/5. */

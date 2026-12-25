@@ -121,6 +121,14 @@ mesh_coordinates(nir_builder *b, nir_def *index, nir_def *grid)
    return nir_vec3(b, nir_umod(b, index, nx), nir_umod(b, row, ny), nir_udiv(b, row, ny));
 }
 
+static nir_def *
+draw_field(nir_builder *b, unsigned offset, unsigned bits)
+{
+   nir_def *base = nir_load_per_draw_ptr_kk(b, 1, 64);
+   return nir_load_global(b, 1, bits, nir_iadd_imm(b, base, offset),
+                          .align_mul = bits / 8);
+}
+
 static bool
 lower_grid_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -132,7 +140,24 @@ lower_grid_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    b->cursor = nir_after_instr(&intr->instr);
    nir_def *result;
    if (b->shader->info.stage == MESA_SHADER_TASK) {
-      result = nir_ushr(b, &intr->def, nir_imm_ivec3(b, 1, 0, 0));
+      nir_def *halved = nir_ushr(b, &intr->def, nir_imm_ivec3(b, 1, 0, 0));
+      if (intr->intrinsic == nir_intrinsic_load_workgroup_id) {
+         /* Direct paired draws with grid[0] > 32767 tile X in chunks of 32767
+          * object pairs; mesh_batch_start carries the X base (0 when untiled). */
+         nir_def *x_base =
+            draw_field(b, offsetof(struct kk_per_draw_data, mesh_batch_start), 32);
+         result = nir_vec3(b, nir_iadd(b, nir_channel(b, halved, 0), x_base),
+                           nir_channel(b, halved, 1), nir_channel(b, halved, 2));
+      } else {
+         /* mesh_tile_base carries the full logical X count when tiled, or 0
+          * when untiled (including indirect paired draws). */
+         nir_def *full_x =
+            draw_field(b, offsetof(struct kk_per_draw_data, mesh_tile_base), 32);
+         nir_def *nx = nir_bcsel(b, nir_ine_imm(b, full_x, 0), full_x,
+                                 nir_channel(b, halved, 0));
+         result = nir_vec3(b, nx, nir_channel(b, halved, 1),
+                           nir_channel(b, halved, 2));
+      }
    } else {
       pair->forward_grid = true;
       nir_def *header = nir_load_task_payload(b, 4, 32, nir_imm_int(b, pair->offset),
@@ -227,14 +252,6 @@ struct task_record {
    nir_def *original_grid;
    nir_def *address;
 };
-
-static nir_def *
-draw_field(nir_builder *b, unsigned offset, unsigned bits)
-{
-   nir_def *base = nir_load_per_draw_ptr_kk(b, 1, 64);
-   return nir_load_global(b, 1, bits, nir_iadd_imm(b, base, offset),
-                          .align_mul = bits / 8);
-}
 
 /* Only query consumers need a coherent 64-bit result. The command that
  * signals availability runs after both halves have been updated, so one
@@ -392,6 +409,8 @@ kk_nir_mesh_prepass(nir_shader *task, nir_shader *mesh, unsigned *record_bytes,
    task->info.stage = MESA_SHADER_COMPUTE;
    task->info.next_stage = MESA_SHADER_NONE;
    task->info.task_payload_size = 0;
+   nir_foreach_variable_with_modes_safe(var, task, nir_var_mem_task_payload)
+      exec_node_remove(&var->node);
    NIR_PASS(_, task, nir_opt_dce);
 
    /* Read application payloads from the record before inserting loads of

@@ -152,6 +152,13 @@ send_escape(PFN_ESCAPE fn, D3DKMT_HANDLE adapter, D3DKMT_HANDLE device,
    return 0;
 }
 
+/* The escape ABI carries 64-bit addresses even for a WoW64 caller. */
+static bool
+mapping_fits(uint64_t va, uint64_t size)
+{
+   return va && va <= UINTPTR_MAX && size && size - 1 <= UINTPTR_MAX - va;
+}
+
 static int
 take_layout(struct kosm_kernel *k)
 {
@@ -162,7 +169,7 @@ take_layout(struct kosm_kernel *k)
    const uint64_t size = k->block_size;
    if (h->queues == 0 || h->queues > KOSM_MAX_QUEUES ||
        (h->ring_size & (h->ring_size - 1)) || h->ring_size < 4096 ||
-       (h->compl_count & (h->compl_count - 1)) ||
+       !h->compl_count || (h->compl_count & (h->compl_count - 1)) ||
        (uint64_t)h->ring_offset + h->ring_size > size ||
        (uint64_t)h->compl_offset + (uint64_t)h->compl_count * 32 > size ||
        (uint64_t)h->values_offset + (uint64_t)h->values_count * 16 > size ||
@@ -280,6 +287,7 @@ kosm_kernel_open(struct kosm_kernel *k)
    win->adapter = chosen;
    win->device = cd.hDevice;
    win->luid = luid;
+   k->win = win;
 
    const char *qs = getenv("KOSM_QUEUES");
 #if defined(_WIN32) && !defined(_WIN64)
@@ -314,15 +322,24 @@ kosm_kernel_open(struct kosm_kernel *k)
    if (ret)
       goto fail;
 
-   k->win = win;
+   if (o.device_size < sizeof(struct kosm_device_page) ||
+       o.block_size < sizeof(struct kosm_ctx_header) ||
+       !mapping_fits(o.device_va, o.device_size) ||
+       !mapping_fits(o.block_va, o.block_size) ||
+       (o.doorbell_va && !mapping_fits(o.doorbell_va, sizeof(uint32_t)))) {
+      ret = -EPROTO;
+      goto fail;
+   }
    k->pool_bytes = pool_bytes;
    k->page = (const struct kosm_device_page *)(uintptr_t)o.device_va;
    k->block = (uint8_t *)(uintptr_t)o.block_va;
    k->block_size = o.block_size;
    k->header = (struct kosm_ctx_header *)k->block;
    k->doorbell = (volatile uint32_t *)(uintptr_t)o.doorbell_va;
-   if (!k->page || !k->block || LOAD_ACQ(&k->page->magic) != KOSM_MAGIC ||
-       (k->page->version >> 16) != KOSM_VERSION_MAJOR) {
+   if (LOAD_ACQ(&k->page->magic) != KOSM_MAGIC ||
+       (k->page->version >> 16) != KOSM_VERSION_MAJOR ||
+       ((k->page->caps.features2 & KOSM_FEATURE2_RT_V2) &&
+        o.device_size < KOSM_RT_CAPS_OFFSET + sizeof(struct kosm_rt_caps))) {
       ret = -EPROTO;
       goto fail;
    }
@@ -364,6 +381,8 @@ kosm_kernel_region(struct kosm_kernel *k, uint64_t size, uint32_t flags,
    struct kosm_win *win = k->win;
    if (!win)
       return -ENODEV;
+   if (!size || size > UINT32_MAX - (KOSM_HOST_PAGE - 1))
+      return -EINVAL;
    size = (size + KOSM_HOST_PAGE - 1) & ~(uint64_t)(KOSM_HOST_PAGE - 1);
 
    struct ruxnwddm_escape_kosm_region r;
@@ -375,7 +394,7 @@ kosm_kernel_region(struct kosm_kernel *k, uint64_t size, uint32_t flags,
    int ret = send_escape(win->escape, win->adapter, win->device, &r, sizeof(r));
    if (ret)
       return ret;
-   if (!r.user_va) {
+   if (!mapping_fits(r.user_va, size)) {
       kosm_kernel_region_free(k, r.region, r.serial, NULL, size);
       return -ENOMEM;
    }

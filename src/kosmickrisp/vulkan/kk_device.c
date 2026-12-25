@@ -7,6 +7,9 @@
 
 #include "kk_device.h"
 
+#if KK_RAY_QUERY
+#include "kk_acceleration.h"
+#endif
 #if KK_AIR
 #include "kk_air.h"
 #endif
@@ -525,13 +528,9 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
 #endif
    kk_device_init_buffer_pages(dev);
 
-   if (pCreateInfo->queueCreateInfoCount > 0) {
-      result =
-         kk_queue_init(dev, &dev->queue, &pCreateInfo->pQueueCreateInfos[0], 0);
-      if (result != VK_SUCCESS)
-         goto fail_vab_memory;
-      dev->has_queue = true;
-   }
+   result = kk_device_init_queues(dev, pCreateInfo);
+   if (result != VK_SUCCESS)
+      goto fail_queue;
 
    /* The cache of a pipeline made with none, the driver's own (meta's)
     * among them: it holds no shader by itself, but through it they reach
@@ -602,11 +601,7 @@ fail_meta:
 fail_mem_cache:
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
 fail_queue:
-   if (dev->has_queue) {
-      kk_queue_finish(dev, &dev->queue);
-      dev->has_queue = false;
-   }
-fail_vab_memory:
+   kk_device_finish_queues(dev);
    kk_device_finish_buffer_pages(dev);
 #if !KK_REMOTE
    mtl_release(dev->residency_set.handle);
@@ -662,10 +657,11 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (dev->heap)
       kk_destroy_bo(dev, dev->heap);
 
-   if (dev->has_queue) {
-      kk_queue_finish(dev, &dev->queue);
-      dev->has_queue = false;
-   }
+   kk_device_finish_queues(dev);
+
+#if KK_RAY_QUERY
+   kk_as_device_finish(dev);
+#endif
 
    kk_device_finish_buffer_pages(dev);
 

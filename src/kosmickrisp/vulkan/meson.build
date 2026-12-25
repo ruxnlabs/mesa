@@ -16,7 +16,12 @@ kk_c_args += ['-DKK_METAL=@0@'.format(kk_metal ? 1 : 0)]
 # What else only that bridge has: the display through its card node, and
 # memory that goes out as a dma-buf.
 kk_c_args += ['-DKK_PVG=@0@'.format(kk_air ? 1 : 0)]
-kk_ray_query = kk_remote and host_machine.system() == 'linux' and not with_kosmickrisp_kept_spirv
+# Windows consumes the Darwin stubs build of libkk.spv, including the AS
+# kernels. Older Linux SPIR-V caches may lack these entry points.
+kk_ray_query = kk_remote and (
+  host_machine.system() == 'windows' or
+  (host_machine.system() == 'linux' and not with_kosmickrisp_kept_spirv)
+)
 kk_c_args += ['-DKK_RAY_QUERY=@0@'.format(kk_ray_query ? 1 : 0)]
 
 # The generated trampolines dereference kk_cmd_buffer. They must use the

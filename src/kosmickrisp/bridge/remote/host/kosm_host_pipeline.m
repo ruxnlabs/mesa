@@ -181,6 +181,9 @@ struct kosm_host_pipeline {
    uint64_t start_ns;             /* when it was handed over */
    uint32_t max_threads;          /* compute: maxTotalThreadsPerThreadgroup */
    bool multi;                    /* built for indirect command buffers */
+   bool rasterizes;               /* render: built with rasterization */
+   /* classic mesh: threads a group at most, and a multiple of this; 0: any */
+   uint32_t object_most, object_step, mesh_most, mesh_step;
 };
 
 static uint64_t
@@ -1389,6 +1392,7 @@ build_render(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl,
                                          return;
                                       }
                                       pl->multi = multi;
+                                      pl->rasterizes = d.rasterizationEnabled;
                                       pipeline_ended(pl, s, e, "render", d);
                                    }];
 }
@@ -1410,6 +1414,7 @@ build_logic_render(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl,
                return;
             }
             pl->multi = multi;
+            pl->rasterizes = d.rasterizationEnabled;
             pipeline_ended(pl, s, e, "logic render", nil);
          }];
 }
@@ -1547,6 +1552,13 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
             [p->device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone
                   completionHandler:^(id<MTLRenderPipelineState> s, MTLRenderPipelineReflection *ref,
                                       NSError *e) {
+                     pl->rasterizes = r.rasterization != 0;
+                     if (os) {
+                        pl->object_most = (uint32_t)s.maxTotalThreadsPerObjectThreadgroup;
+                        pl->object_step = pl_arg & 2u ? (uint32_t)s.objectThreadExecutionWidth : 0;
+                     }
+                     pl->mesh_most = (uint32_t)s.maxTotalThreadsPerMeshThreadgroup;
+                     pl->mesh_step = pl_arg & 4u ? (uint32_t)s.meshThreadExecutionWidth : 0;
                      pipeline_ended(pl, s, e, "logic mesh", nil);
                   }];
             return;
@@ -1567,6 +1579,7 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
          [p->compiler newRenderPipelineStateWithDescriptor:d
                                        compilerTaskOptions:copy_options(p)
                                          completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
+                                            pl->rasterizes = r.rasterization != 0;
                                             pipeline_ended(pl, s, e, "mesh", d);
                                          }];
       }
@@ -1683,6 +1696,27 @@ bool
 kosm_host_pipeline_multi(const struct kosm_host_pipeline *pl)
 {
    return atomic_load_explicit(&pl->state, memory_order_acquire) == PL_BUILT && pl->multi;
+}
+
+bool
+kosm_host_pipeline_rasterizes(const struct kosm_host_pipeline *pl)
+{
+   return atomic_load_explicit(&pl->state, memory_order_acquire) == PL_BUILT && pl->rasterizes;
+}
+
+static bool
+group_fits(uint64_t threads, uint32_t most, uint32_t step)
+{
+   return (!most || threads <= most) && (!step || threads % step == 0);
+}
+
+bool
+kosm_host_pipeline_mesh_groups(const struct kosm_host_pipeline *pl, uint64_t object_threads,
+                               uint64_t mesh_threads)
+{
+   return atomic_load_explicit(&pl->state, memory_order_acquire) == PL_BUILT &&
+          group_fits(object_threads, pl->object_most, pl->object_step) &&
+          group_fits(mesh_threads, pl->mesh_most, pl->mesh_step);
 }
 
 void
