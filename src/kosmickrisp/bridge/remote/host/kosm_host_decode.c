@@ -2814,6 +2814,13 @@ struct kh_table_state {
  * the up to 2^22 a count may ask for: each repeats the same checks. */
 #define KH_NO_GPU_REPLAYS 64u
 
+/* On the GPU a range's replays wait for the work so far whenever this many
+ * encoders were begun or bytes of records read since the last time. Metal keeps
+ * what is encoded until the GPU has run it, about 20 KiB an encoder: a count
+ * of 2^22 over a body of one empty encoder would take 80 GiB. */
+#define KH_REPLAY_ENCODERS 1024u
+#define KH_REPLAY_BYTES    (1u << 20)
+
 struct kh_rp_att_sig {
    void *mtl;
    uint32_t tex_id;
@@ -2854,7 +2861,9 @@ struct kh_stream {
    uint32_t chunks;
    struct kh_region *mesh_region;
    uint64_t mesh_pos, mesh_bytes;
+   uint64_t mesh_waited;              /* mesh_bytes when the GPU was last waited for */
    uint32_t mesh_left;
+   uint32_t mesh_encoders;            /* begun since then */
    uint32_t rec[256];                 /* the copy of the current record */
    uint32_t words;
    char why[96];                      /* the check that failed, if it says */
@@ -4288,6 +4297,7 @@ render_begin(struct kh_stream *s)
          atomic_fetch_add_explicit(&s->c->render_passes_made, 1, memory_order_relaxed);
          if (s->batch)
             s->batch->encoders++;
+         s->mesh_encoders++;
          s->rp_deferred = false;
          s->rp_mergeable = !any_resolve && !any_bad_store;
          s->rp_state_dirty = 0;
@@ -4471,8 +4481,10 @@ stream_record(struct kh_stream *s, bool *end)
        * No guest-provided jump target and no wait per repeated batch.
        * Without a GPU (the fuzz harness) nothing may be submitted: the
        * count is the word the input left there. */
-      if (!kh_no_gpu && !kh_x_submit_prefix(s->q, s->batch))
+      if (!kh_no_gpu && !kh_x_submit_prefix(s->q, s->batch, false))
          return KOSM_ERR_STREAM;
+      s->mesh_encoders = 0;
+      s->mesh_waited = s->mesh_bytes;
       uint32_t n;
       memcpy(&n, r->ptr + (addr - r->gpu), sizeof(n));
       if (n > (1u << 22))
@@ -4491,6 +4503,19 @@ stream_record(struct kh_stream *s, bool *end)
       if (--s->mesh_left) {
          s->r = s->mesh_region;
          s->pos = s->mesh_pos;
+         if (!kh_no_gpu && (s->mesh_encoders >= KH_REPLAY_ENCODERS ||
+                            s->mesh_bytes - s->mesh_waited >= KH_REPLAY_BYTES)) {
+            /* a close need not sit through the rest */
+            if (atomic_load_explicit(&c->refused, memory_order_acquire))
+               return KOSM_ERR_STREAM;
+            void *pool = kh_x_pool_push();
+            const bool ok = kh_x_submit_prefix(s->q, s->batch, true);
+            kh_x_pool_drain(&pool);
+            if (!ok)
+               return KOSM_ERR_STREAM;
+            s->mesh_encoders = 0;
+            s->mesh_waited = s->mesh_bytes;
+         }
       }
       return KOSM_ERR_NONE;
    case KOSM_OP_S_JUMP: {
@@ -4513,6 +4538,7 @@ stream_record(struct kh_stream *s, bool *end)
       s->enc_kind = 2;
       if (s->batch)
          s->batch->encoders++;
+      s->mesh_encoders++;
       s->compute_imps = s->use_imp ? kh_imp_compute_enc(s->enc) : NULL;
       pend_take(s, 2);
       return KOSM_ERR_NONE;

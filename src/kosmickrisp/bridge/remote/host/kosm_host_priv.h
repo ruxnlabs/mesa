@@ -811,7 +811,9 @@ void kh_x_fill_mode(void *encoder, uint32_t mode);
 
 uint64_t kh_x_geometry_sizes(void *device, uint32_t shape, uint32_t count);
 uint64_t kh_x_as_id(void *as);
-bool kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch);
+/* Submits the commit's work so far and waits for it. reset: all of it was
+ * encoded with batch->allocator or completed before, whose memory is used again. */
+bool kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch, bool reset);
 /* Waits for the submitted parts of the commit being encoded; false when the
  * context was refused meanwhile. */
 bool kh_parts_wait(struct kh_queue *q);

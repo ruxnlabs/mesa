@@ -20,6 +20,7 @@
  *        kosm_host_fuzz imp-cache                     cached ObjC IMP dispatch, proxy guard, toggle
  *        kosm_host_fuzz attachments [DIR]             render pass attachments Metal does not take;
  *                                                     with DIR the inputs of regress/ made from them
+ *        kosm_host_fuzz mesh-range [COUNT]            a body replayed so often, and the memory it takes
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz pipeline-formats              colour formats of pipelines against Metal's word
  *        kosm_host_fuzz pipe-async                    async library/function/pipeline pool stress
@@ -1624,6 +1625,7 @@ test_ray_query(void)
 
 #include "kosm_host_close_tests.h"
 #include "kosm_host_attachment_tests.h"
+#include "kosm_host_mesh_tests.h"
 
 /* map-life free|close|stop, one per process. Observe the usual mapping
  * callback without delaying it. At piece 2 the first remap has finished,
@@ -3559,6 +3561,8 @@ main(int argc, char **argv)
       return test_imp_cache();
    if (!strcmp(argv[1], "queue-wait-ctx"))
       return test_queue_wait_ctx();
+   if (!strcmp(argv[1], "mesh-range"))
+      return test_mesh_range(argc > 2 ? (uint32_t)atoi(argv[2]) : 100000);
    if (!strcmp(argv[1], "attachments"))
       return test_attachments(argc > 2 ? argv[2] : NULL);
    if (!strcmp(argv[1], "pipeline-quit"))

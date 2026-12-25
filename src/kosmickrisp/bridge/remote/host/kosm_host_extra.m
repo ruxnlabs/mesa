@@ -958,7 +958,7 @@ drain_guest_waits(struct kh_queue *q)
 }
 
 bool
-kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch)
+kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch, bool reset)
 {
    /* Previously coalesced commits on this queue must submit before this
     * commit's synchronous prefix runs on q->mtl_queue. */
@@ -991,9 +991,12 @@ kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch)
    [queue commit:(id<MTL4CommandBuffer> *)batch->cmds count:batch->count options:opts];
    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
    dispatch_release(done);
+   if (reset && ok)
+      [(id<MTL4CommandAllocator>)batch->allocator reset];
    [cb beginCommandBufferWithAllocator:batch->allocator];
    batch->cmds[0] = cb;
    batch->count = 1;
+   batch->encoders = 0;
    return ok;
 }
 
@@ -1064,7 +1067,7 @@ kh_x_snapshot_instances(struct kh_queue *q, struct kh_batch *batch, void *instan
       [enc copyFromBuffer:instance_buffer sourceOffset:offset
                  toBuffer:copy destinationOffset:0 size:bytes];
       [enc endEncoding];
-      if (!kh_x_submit_prefix(q, batch))
+      if (!kh_x_submit_prefix(q, batch, false))
          return KOSM_ERR_STREAM;
       uint32_t err = resolve_instances(q->ctx, copy.contents, count, children);
       if (!err)
@@ -1112,7 +1115,7 @@ kh_x_build_geometry(struct kh_queue *q, struct kh_batch *batch, struct kh_obj *a
          descriptor:as_descriptor(shape, count, opaque, input)
          scratchBuffer:(MTL4BufferRange){scratch, scratch_bytes}];
       [enc endEncoding];
-      if (!kh_x_submit_prefix(q, batch))
+      if (!kh_x_submit_prefix(q, batch, false))
          return KOSM_ERR_STREAM;
       return KOSM_ERR_NONE;
    }
