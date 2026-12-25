@@ -77,6 +77,7 @@ struct case_reqs {
    uint32_t min_mesh_wg_x;
    uint32_t min_mesh_wg_total;
    uint32_t min_mesh_verts;
+   bool need_provoking_last;
 };
 
 struct ctx {
@@ -93,6 +94,8 @@ struct ctx {
    bool has_pipeline_stats;
    bool has_count;
    bool has_16bit;
+   bool has_dynamic_provoking;
+   PFN_vkCmdSetProvokingVertexModeEXT cmd_set_provoking;
    PFN_vkCmdDrawMeshTasksEXT cmd_draw_mesh;
    PFN_vkCmdDrawMeshTasksIndirectEXT cmd_draw_mesh_indirect;
    PFN_vkCmdDrawMeshTasksIndirectCountEXT cmd_draw_mesh_indirect_count;
@@ -127,15 +130,20 @@ static int
 select_device(VkPhysicalDevice gpu, const struct case_reqs *r,
               uint32_t *family_out, bool *has_clip_out,
               bool *has_stats_out, bool *has_count_out, bool *has_16bit_out,
+              bool *has_dynamic_provoking_out,
               VkPhysicalDeviceProperties *props_out,
               VkPhysicalDeviceMeshShaderPropertiesEXT *mesh_props_out)
 {
    VkPhysicalDeviceMeshShaderPropertiesEXT mp = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT,
    };
+   VkPhysicalDeviceProvokingVertexPropertiesEXT pvp = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT,
+      .pNext = &mp,
+   };
    VkPhysicalDeviceVulkan11Properties p11 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES,
-      .pNext = &mp,
+      .pNext = &pvp,
    };
    VkPhysicalDeviceProperties2 p2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -161,10 +169,13 @@ select_device(VkPhysicalDevice gpu, const struct case_reqs *r,
    VkResult res = vkEnumerateDeviceExtensionProperties(gpu, NULL, &n, exts);
    int has_mesh_ext = (res == VK_SUCCESS) && has_extension(exts, n, VK_EXT_MESH_SHADER_EXTENSION_NAME);
    int has_cond_ext = (res == VK_SUCCESS) && has_extension(exts, n, VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
+   int has_pv_ext = (res == VK_SUCCESS) && has_extension(exts, n, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+   int has_eds3_ext = (res == VK_SUCCESS) && has_extension(exts, n, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
    free(exts);
    if (check("enumerate extensions", res))
       return -1;
-   if (!has_mesh_ext || (r->need_conditional && !has_cond_ext))
+   if (!has_mesh_ext || (r->need_conditional && !has_cond_ext) ||
+       (r->need_provoking_last && !has_pv_ext))
       return 0;
 
    VkPhysicalDeviceConditionalRenderingFeaturesEXT cond_feat = {
@@ -174,6 +185,20 @@ select_device(VkPhysicalDevice gpu, const struct case_reqs *r,
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
       .pNext = has_cond_ext ? &cond_feat : NULL,
    };
+   VkPhysicalDeviceProvokingVertexFeaturesEXT pv_feat = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+   };
+   if (has_pv_ext) {
+      pv_feat.pNext = mesh_feat.pNext;
+      mesh_feat.pNext = &pv_feat;
+   }
+   VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_feat = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
+   };
+   if (has_eds3_ext) {
+      eds3_feat.pNext = mesh_feat.pNext;
+      mesh_feat.pNext = &eds3_feat;
+   }
    VkPhysicalDeviceVulkan11Features v11 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
       .pNext = &mesh_feat,
@@ -210,6 +235,9 @@ select_device(VkPhysicalDevice gpu, const struct case_reqs *r,
    if (r->need_conditional && !cond_feat.conditionalRendering)
       return 0;
    if (r->need_mesh_queries && !mesh_feat.meshShaderQueries)
+      return 0;
+   if (r->need_provoking_last &&
+       (!pv_feat.provokingVertexLast || !pvp.provokingVertexModePerPipeline))
       return 0;
    if (r->need_draw_params && !v11.shaderDrawParameters)
       return 0;
@@ -257,6 +285,8 @@ select_device(VkPhysicalDevice gpu, const struct case_reqs *r,
    *has_16bit_out = f2.features.shaderInt16 == VK_TRUE &&
                     v12.shaderFloat16 == VK_TRUE &&
                     v11.storageInputOutput16 == VK_TRUE;
+   *has_dynamic_provoking_out = has_pv_ext && pv_feat.provokingVertexLast == VK_TRUE &&
+                                eds3_feat.extendedDynamicState3ProvokingVertexMode == VK_TRUE;
    *props_out = *props;
    *mesh_props_out = mp;
    return 1;
@@ -300,7 +330,8 @@ init_ctx(struct ctx *c, const char *mode, const struct case_reqs *r)
    for (uint32_t i = 0; i < count; ++i) {
       int found = select_device(devs[i], r, &c->family, &c->has_clip,
                                 &c->has_pipeline_stats, &c->has_count,
-                                &c->has_16bit, &c->props, &c->mesh_props);
+                                &c->has_16bit, &c->has_dynamic_provoking,
+                                &c->props, &c->mesh_props);
       if (found < 0) {
          free(devs);
          return 1;
@@ -328,11 +359,16 @@ init_ctx(struct ctx *c, const char *mode, const struct case_reqs *r)
       .pQueuePriorities = &priority,
    };
 
-   const char *exts[2];
+   const char *exts[4];
    uint32_t ext_count = 0;
    exts[ext_count++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
    if (r->need_conditional)
       exts[ext_count++] = VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME;
+   const bool dynamic_provoking = r->need_provoking_last && c->has_dynamic_provoking;
+   if (r->need_provoking_last)
+      exts[ext_count++] = VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME;
+   if (dynamic_provoking)
+      exts[ext_count++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
 
    VkPhysicalDeviceConditionalRenderingFeaturesEXT cond_feat = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
@@ -346,6 +382,20 @@ init_ctx(struct ctx *c, const char *mode, const struct case_reqs *r)
       .multiviewMeshShader = r->need_multiview ? VK_TRUE : VK_FALSE,
       .meshShaderQueries = r->need_mesh_queries ? VK_TRUE : VK_FALSE,
    };
+   VkPhysicalDeviceProvokingVertexFeaturesEXT pv_feat = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+      .pNext = mesh_feat.pNext,
+      .provokingVertexLast = VK_TRUE,
+   };
+   if (r->need_provoking_last)
+      mesh_feat.pNext = &pv_feat;
+   VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_feat = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
+      .pNext = mesh_feat.pNext,
+      .extendedDynamicState3ProvokingVertexMode = VK_TRUE,
+   };
+   if (dynamic_provoking)
+      mesh_feat.pNext = &eds3_feat;
    VkPhysicalDeviceVulkan11Features v11 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
       .pNext = &mesh_feat,
@@ -398,6 +448,14 @@ init_ctx(struct ctx *c, const char *mode, const struct case_reqs *r)
          c->device, "vkCmdEndConditionalRenderingEXT");
       if (!c->cmd_begin_cond || !c->cmd_end_cond) {
          fprintf(stderr, "missing conditional rendering entry points\n");
+         return 1;
+      }
+   }
+   if (dynamic_provoking) {
+      c->cmd_set_provoking = (PFN_vkCmdSetProvokingVertexModeEXT)vkGetDeviceProcAddr(
+         c->device, "vkCmdSetProvokingVertexModeEXT");
+      if (!c->cmd_set_provoking) {
+         fprintf(stderr, "missing vkCmdSetProvokingVertexModeEXT\n");
          return 1;
       }
    }
@@ -625,11 +683,26 @@ create_layout(const struct ctx *c, VkDescriptorSetLayout dsl,
    return check("vkCreatePipelineLayout", vkCreatePipelineLayout(c->device, &li, NULL, out));
 }
 
+enum provoking {
+   PROVOKING_DEFAULT,
+   PROVOKING_FIRST,
+   PROVOKING_LAST,
+   PROVOKING_DYNAMIC,
+};
+
+struct raster_state {
+   enum provoking provoking;
+   VkCullModeFlags cull;
+   bool dynamic_viewport;
+   bool vertex_lines; /* mesh_spv is a vertex shader that draws a line list */
+};
+
 static VkResult
-create_mesh_pipeline_raw(const struct ctx *c, VkPipelineLayout layout,
-                         const char *task_spv, const char *mesh_spv,
-                         const char *frag_spv, uint32_t view_mask,
-                         const char *mesh_entry, VkPipeline *out)
+create_pipeline_state(const struct ctx *c, VkPipelineLayout layout,
+                      const char *task_spv, const char *mesh_spv,
+                      const char *frag_spv, uint32_t view_mask,
+                      const char *mesh_entry, const struct raster_state *state,
+                      VkPipeline *out)
 {
    *out = VK_NULL_HANDLE;
    VkShaderModule tm = task_spv ? load_module(c->device, task_spv) : VK_NULL_HANDLE;
@@ -655,7 +728,7 @@ create_mesh_pipeline_raw(const struct ctx *c, VkPipelineLayout layout,
    if (mm) {
       stages[sc++] = (VkPipelineShaderStageCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage = VK_SHADER_STAGE_MESH_BIT_EXT,
+         .stage = state->vertex_lines ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_MESH_BIT_EXT,
          .module = mm,
          .pName = mesh_entry ? mesh_entry : "main",
       };
@@ -678,10 +751,17 @@ create_mesh_pipeline_raw(const struct ctx *c, VkPipelineLayout layout,
       .scissorCount = 1,
       .pScissors = &scis,
    };
+   VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
+      .provokingVertexMode = state->provoking == PROVOKING_LAST
+                                ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+                                : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
+   };
    VkPipelineRasterizationStateCreateInfo rs = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .pNext = state->provoking != PROVOKING_DEFAULT ? &pv : NULL,
       .polygonMode = VK_POLYGON_MODE_FILL,
-      .cullMode = VK_CULL_MODE_NONE,
+      .cullMode = state->cull,
       .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
       .lineWidth = 1.0f,
    };
@@ -702,15 +782,34 @@ create_mesh_pipeline_raw(const struct ctx *c, VkPipelineLayout layout,
       .colorAttachmentCount = 1,
       .pColorAttachmentFormats = &fmt,
    };
+   VkDynamicState dynamic[2];
+   VkPipelineDynamicStateCreateInfo dyn = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .pDynamicStates = dynamic,
+   };
+   if (state->dynamic_viewport)
+      dynamic[dyn.dynamicStateCount++] = VK_DYNAMIC_STATE_VIEWPORT;
+   if (state->provoking == PROVOKING_DYNAMIC)
+      dynamic[dyn.dynamicStateCount++] = VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT;
+   VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+   };
    VkGraphicsPipelineCreateInfo pi = {
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = &ri,
       .stageCount = sc,
       .pStages = stages,
+      .pVertexInputState = state->vertex_lines ? &vi : NULL,
+      .pInputAssemblyState = state->vertex_lines ? &ia : NULL,
       .pViewportState = &vps,
       .pRasterizationState = &rs,
       .pMultisampleState = &ms,
       .pColorBlendState = &cb,
+      .pDynamicState = dyn.dynamicStateCount ? &dyn : NULL,
       .layout = layout,
    };
    VkResult res = vkCreateGraphicsPipelines(c->device, VK_NULL_HANDLE, 1, &pi, NULL, out);
@@ -718,6 +817,17 @@ create_mesh_pipeline_raw(const struct ctx *c, VkPipelineLayout layout,
    if (mm) vkDestroyShaderModule(c->device, mm, NULL);
    if (fm) vkDestroyShaderModule(c->device, fm, NULL);
    return res;
+}
+
+static VkResult
+create_mesh_pipeline_raw(const struct ctx *c, VkPipelineLayout layout,
+                         const char *task_spv, const char *mesh_spv,
+                         const char *frag_spv, uint32_t view_mask,
+                         const char *mesh_entry, VkPipeline *out)
+{
+   const struct raster_state state = { .cull = VK_CULL_MODE_NONE };
+   return create_pipeline_state(c, layout, task_spv, mesh_spv, frag_spv,
+                                view_mask, mesh_entry, &state, out);
 }
 
 static int
@@ -2753,6 +2863,390 @@ out:
    return failed;
 }
 
+/* ---------- global-invocation-id: gl_GlobalInvocationID in task and mesh ---------- */
+
+static void
+begin_target_pass(VkCommandBuffer cmd, const struct gpu_img *img)
+{
+   cmd_img_barrier(cmd, img, VK_PIPELINE_STAGE_2_COPY_BIT, 0,
+                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+   cmd_begin_pass(cmd, img, VK_ATTACHMENT_LOAD_OP_CLEAR, 0);
+}
+
+/* Counts the pixels of a rectangle that differ from expected and reports the
+ * first one. */
+static unsigned
+count_rect(const uint8_t *pixels, int x0, int y0, int w, int h,
+           const uint8_t expected[4], const char *label)
+{
+   unsigned errors = 0;
+   for (int y = y0; y < y0 + h; ++y) {
+      for (int x = x0; x < x0 + w; ++x) {
+         const uint8_t *actual = pixels + 4 * (y * W + x);
+         if (!memcmp(expected, actual, 4))
+            continue;
+         if (++errors == 1)
+            fprintf(stderr, "%s: first diff at %d,%d: BGRA %u,%u,%u,%u, expected %u,%u,%u,%u\n",
+                    label, x, y, actual[0], actual[1], actual[2], actual[3],
+                    expected[0], expected[1], expected[2], expected[3]);
+      }
+   }
+   return errors;
+}
+
+static int
+run_global_invocation_id(void)
+{
+   struct case_reqs r = { .need_task = true };
+   struct ctx c;
+   int rc = init_ctx(&c, "global-invocation-id", &r);
+   if (rc != 0)
+      return rc;
+
+   /* All draw the same 32 x 16 cells, by different ways to split the grid */
+   static const struct {
+      const char *name, *task, *mesh;
+      uint32_t grid[3];
+   } cases[] = {
+      { "mesh only", NULL, "global_id.mesh.spv", { 8, 4, 2 } },
+      { "task", "global_id.task.spv", "global_id_task.mesh.spv", { 2, 4, 1 } },
+      { "paired grid", "global_id_pair.task.spv", "global_id_task.mesh.spv", { 2, 4, 1 } },
+      { "task records", "global_id_record.task.spv", "global_id_task.mesh.spv", { 2, 4, 1 } },
+   };
+   const uint32_t mesh_grid[4] = { 4, 2, 1, 0 };
+
+   int failed = 1;
+   struct gpu_img img = {0};
+   struct gpu_buf readback = {0};
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   VkPipeline pipe = VK_NULL_HANDLE;
+   VkCommandBuffer cmd = VK_NULL_HANDLE;
+
+   if (create_target(&c, 1, &img) ||
+       create_buf(&c, W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, &readback) ||
+       create_layout(&c, VK_NULL_HANDLE, sizeof(mesh_grid), VK_SHADER_STAGE_TASK_BIT_EXT, &layout) ||
+       alloc_cmd(&c, &cmd))
+      goto out;
+
+   int errors = 0;
+   for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      if (create_mesh_pipeline(&c, layout, cases[i].task, cases[i].mesh,
+                               "flat.frag.spv", 0, &pipe))
+         goto out;
+      VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+      if (check("vkBeginCommandBuffer", vkBeginCommandBuffer(cmd, &bi)))
+         goto out;
+      begin_target_pass(cmd, &img);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_TASK_BIT_EXT, 0, sizeof(mesh_grid), mesh_grid);
+      c.cmd_draw_mesh(cmd, cases[i].grid[0], cases[i].grid[1], cases[i].grid[2]);
+      vkCmdEndRendering(cmd);
+      cmd_copy_readback(cmd, &img, readback.buf);
+      if (check("vkEndCommandBuffer", vkEndCommandBuffer(cmd)) ||
+          submit_wait(&c, cmd, TIMEOUT_DEFAULT))
+         goto out;
+
+      unsigned bad = 0;
+      for (int row = 0; row < 16; ++row) {
+         for (int col = 0; col < 32; ++col) {
+            /* A cell that is missing or drawn elsewhere has another colour;
+             * blue is off where the ID disagrees with its definition. */
+            const uint8_t expected[4] = { 255, (uint8_t)(row * 16), (uint8_t)(col * 8), 255 };
+            bad += count_rect(readback.map, col * 8, row * 16, 8, 16, expected, cases[i].name) != 0;
+         }
+      }
+      printf("global-invocation-id[%s]: %u of 512 cells differ\n", cases[i].name, bad);
+      errors |= bad != 0;
+      vkDestroyPipeline(c.device, pipe, NULL);
+      pipe = VK_NULL_HANDLE;
+   }
+   failed = errors;
+
+out:
+   if (pipe) vkDestroyPipeline(c.device, pipe, NULL);
+   if (layout) vkDestroyPipelineLayout(c.device, layout, NULL);
+   destroy_buf(&c, &readback);
+   destroy_target(&c, &img);
+   fini_ctx(&c);
+   return failed;
+}
+
+/* ---------- provoking-last: first and last vertex modes, switched in one pass ---------- */
+
+enum { CELL = 32, PROVOKING_COLUMNS = 5 };
+
+static int
+run_provoking_last(void)
+{
+   struct case_reqs r = {
+      .need_provoking_last = true,
+      .need_clip_cull = true,
+      .min_mesh_out_components = 128,
+      .min_frag_in_components = 124,
+   };
+   struct ctx c;
+   int rc = init_ctx(&c, "provoking-last", &r);
+   if (rc != 0)
+      return rc;
+
+   enum coverage { FULL, LEFT_HALF, ROW_16 };
+   static const struct {
+      const char *name, *mesh, *frag;
+      enum coverage coverage;
+   } rows[] = {
+      { "triangle", "provoking_tri.mesh.spv", "flat.frag.spv", FULL },
+      { "triangle, split indices", "provoking_tri_split.mesh.spv", "flat.frag.spv", FULL },
+      { "clip and cull distance", "provoking_clip.mesh.spv", "flat.frag.spv", LEFT_HALF },
+      { "interpolated spill", "provoking_spill.mesh.spv", "provoking_spill.frag.spv", FULL },
+      { "flat spill", "provoking_spill_flat.mesh.spv", "provoking_spill_flat.frag.spv", FULL },
+      { "line", "provoking_line.mesh.spv", "flat.frag.spv", ROW_16 },
+      { "line, split indices", "provoking_line_split.mesh.spv", "flat.frag.spv", ROW_16 },
+   };
+   /* Pipelines alternate within the pass; the dynamic one is bound once and
+    * draws in both modes. */
+   static const struct {
+      const char *name;
+      enum provoking state;
+      bool last;
+   } columns[PROVOKING_COLUMNS] = {
+      { "static first", PROVOKING_FIRST, false },
+      { "static last", PROVOKING_LAST, true },
+      { "dynamic first", PROVOKING_DYNAMIC, false },
+      { "dynamic last", PROVOKING_DYNAMIC, true },
+      { "static first again", PROVOKING_FIRST, false },
+   };
+   enum { ROWS = sizeof(rows) / sizeof(rows[0]) };
+
+   int failed = 1;
+   struct gpu_img img = {0};
+   struct gpu_buf readback = {0};
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   VkPipeline pipes[ROWS][PROVOKING_DYNAMIC + 1] = {{0}};
+   VkCommandBuffer cmd = VK_NULL_HANDLE;
+
+   if (create_target(&c, 1, &img) ||
+       create_buf(&c, W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, &readback) ||
+       create_layout(&c, VK_NULL_HANDLE, 0, 0, &layout) ||
+       alloc_cmd(&c, &cmd))
+      goto out;
+   if (!c.has_dynamic_provoking)
+      puts("provoking-last: no dynamic provoking vertex mode, static only");
+   for (int i = 0; i < ROWS; ++i) {
+      for (int p = PROVOKING_FIRST; p <= PROVOKING_DYNAMIC; ++p) {
+         if (p == PROVOKING_DYNAMIC && !c.has_dynamic_provoking)
+            continue;
+         /* The triangles face front, so a turned winding would cull them. */
+         const struct raster_state state = {
+            .provoking = (enum provoking)p,
+            .cull = VK_CULL_MODE_BACK_BIT,
+            .dynamic_viewport = true,
+         };
+         if (check(rows[i].name, create_pipeline_state(&c, layout, NULL, rows[i].mesh, rows[i].frag,
+                                                       0, NULL, &state, &pipes[i][p])))
+            goto out;
+      }
+   }
+
+   VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   if (check("vkBeginCommandBuffer", vkBeginCommandBuffer(cmd, &bi)))
+      goto out;
+   begin_target_pass(cmd, &img);
+   for (int i = 0; i < ROWS; ++i) {
+      VkPipeline bound = VK_NULL_HANDLE;
+      for (int k = 0; k < PROVOKING_COLUMNS; ++k) {
+         VkPipeline pipe = pipes[i][columns[k].state];
+         if (!pipe)
+            continue;
+         if (pipe != bound)
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+         bound = pipe;
+         if (columns[k].state == PROVOKING_DYNAMIC)
+            c.cmd_set_provoking(cmd, columns[k].last ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+                                                     : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
+         VkViewport vp = { (float)(k * CELL), (float)(i * CELL), CELL, CELL, 0, 1 };
+         vkCmdSetViewport(cmd, 0, 1, &vp);
+         c.cmd_draw_mesh(cmd, 1, 1, 1);
+      }
+   }
+   vkCmdEndRendering(cmd);
+   cmd_copy_readback(cmd, &img, readback.buf);
+   if (check("vkEndCommandBuffer", vkEndCommandBuffer(cmd)) ||
+       submit_wait(&c, cmd, TIMEOUT_DEFAULT))
+      goto out;
+
+   static const uint8_t black[4] = { 0, 0, 0, 255 };
+   static const uint8_t first[4] = { 0, 255, 255, 255 }; /* yellow */
+   static const uint8_t last[4] = { 255, 0, 255, 255 };  /* magenta */
+   int errors = 0;
+   for (int i = 0; i < ROWS; ++i) {
+      for (int k = 0; k < PROVOKING_COLUMNS; ++k) {
+         if (!pipes[i][columns[k].state])
+            continue;
+         const uint8_t *want = columns[k].last ? last : first;
+         const int x = k * CELL, y = i * CELL;
+         char label[80];
+         snprintf(label, sizeof(label), "provoking-last[%s, %s]", rows[i].name, columns[k].name);
+         unsigned bad;
+         if (rows[i].coverage == LEFT_HALF) {
+            bad = count_rect(readback.map, x, y, CELL / 2, CELL, want, label) +
+                  count_rect(readback.map, x + CELL / 2, y, CELL / 2, CELL, black, label);
+         } else if (rows[i].coverage == ROW_16) {
+            bad = count_rect(readback.map, x, y, CELL, 16, black, label) +
+                  count_rect(readback.map, x, y + 16, CELL, 1, want, label) +
+                  count_rect(readback.map, x, y + 17, CELL, CELL - 17, black, label);
+         } else {
+            bad = count_rect(readback.map, x, y, CELL, CELL, want, label);
+         }
+         if (bad)
+            printf("%s: %u of %d pixels differ\n", label, bad, CELL * CELL);
+         errors |= bad != 0;
+      }
+   }
+   printf("provoking-last: %s\n", errors ? "wrong pixels" : "all cells match");
+   failed = errors;
+
+out:
+   for (int i = 0; i < ROWS; ++i)
+      for (int p = 0; p <= PROVOKING_DYNAMIC; ++p)
+         if (pipes[i][p]) vkDestroyPipeline(c.device, pipes[i][p], NULL);
+   if (layout) vkDestroyPipelineLayout(c.device, layout, NULL);
+   destroy_buf(&c, &readback);
+   destroy_target(&c, &img);
+   fini_ctx(&c);
+   return failed;
+}
+
+/* ---------- lines: which pixels a mesh shader's lines cover ---------- */
+
+struct line_push {
+   float ends[4];
+   float tint[4];
+};
+
+static int
+run_lines(void)
+{
+   struct case_reqs r = {0};
+   struct ctx c;
+   int rc = init_ctx(&c, "lines", &r);
+   if (rc != 0)
+      return rc;
+
+   /* Each viewport's line runs from edge to edge. The heights are odd, so
+    * that the line lies on the centres of the middle row, except for the
+    * last, which lies on the edge between two rows. */
+   static const struct {
+      const char *name;
+      int x, y, w, h;
+      bool reverse;
+      bool after_vertex; /* a vertex shader's line first, in the top row */
+   } lines[] = {
+      { "one pixel at 0,0", 0, 0, 1, 1, false, false },
+      { "8 x 5", 16, 16, 8, 5, false, false },
+      { "8 x 5 reversed", 32, 16, 8, 5, true, false },
+      { "8 x 5 after a vertex shader's", 48, 16, 8, 5, false, true },
+      { "full width", 0, 40, W, 5, false, false },
+      { "full width reversed", 0, 56, W, 5, true, false },
+      { "one pixel in the last corner", W - 1, H - 1, 1, 1, false, false },
+      { "between two rows", 16, 80, 8, 8, false, false },
+   };
+   enum { LINES = sizeof(lines) / sizeof(lines[0]) };
+
+   int failed = 1;
+   struct gpu_img img = {0};
+   struct gpu_buf readback = {0};
+   uint8_t *want = calloc(W * H, 1); /* 0: clear, 1: line, 2: either */
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   VkPipeline mesh = VK_NULL_HANDLE, vert = VK_NULL_HANDLE;
+   VkCommandBuffer cmd = VK_NULL_HANDLE;
+   const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_MESH_BIT_EXT;
+   const struct raster_state mesh_state = { .dynamic_viewport = true };
+   const struct raster_state vert_state = { .dynamic_viewport = true, .vertex_lines = true };
+
+   if (!want || create_target(&c, 1, &img) ||
+       create_buf(&c, W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, &readback) ||
+       create_layout(&c, VK_NULL_HANDLE, sizeof(struct line_push), stages, &layout) ||
+       check("mesh line pipeline", create_pipeline_state(&c, layout, NULL, "line.mesh.spv", "flat.frag.spv",
+                                                         0, NULL, &mesh_state, &mesh)) ||
+       check("vertex line pipeline", create_pipeline_state(&c, layout, NULL, "line.vert.spv", "flat.frag.spv",
+                                                           0, NULL, &vert_state, &vert)) ||
+       alloc_cmd(&c, &cmd))
+      goto out;
+
+   VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   if (check("vkBeginCommandBuffer", vkBeginCommandBuffer(cmd, &bi)))
+      goto out;
+   begin_target_pass(cmd, &img);
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh);
+   for (int i = 0; i < LINES; ++i) {
+      VkViewport vp = { (float)lines[i].x, (float)lines[i].y,
+                        (float)lines[i].w, (float)lines[i].h, 0, 1 };
+      vkCmdSetViewport(cmd, 0, 1, &vp);
+      struct line_push pc = { .ends = { -1, 0, 1, 0 }, .tint = { 0, 1, 1, 1 } };
+      if (lines[i].after_vertex) {
+         /* The viewport stays set, so only the change of shader can undo
+          * what the driver did to it for the first line. */
+         pc.ends[1] = pc.ends[3] = 1.0f / (float)lines[i].h - 1.0f;
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vert);
+         vkCmdPushConstants(cmd, layout, stages, 0, sizeof(pc), &pc);
+         vkCmdDraw(cmd, 2, 1, 0, 0);
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh);
+         pc.ends[1] = pc.ends[3] = 0.0f;
+         memset(want + lines[i].y * W + lines[i].x, 2, (size_t)lines[i].w);
+      }
+      if (lines[i].reverse) {
+         pc.ends[0] = 1.0f;
+         pc.ends[2] = -1.0f;
+      }
+      vkCmdPushConstants(cmd, layout, stages, 0, sizeof(pc), &pc);
+      c.cmd_draw_mesh(cmd, 1, 1, 1);
+   }
+   vkCmdEndRendering(cmd);
+   cmd_copy_readback(cmd, &img, readback.buf);
+   if (check("vkEndCommandBuffer", vkEndCommandBuffer(cmd)) ||
+       submit_wait(&c, cmd, TIMEOUT_DEFAULT))
+      goto out;
+
+   static const uint8_t black[4] = { 0, 0, 0, 255 }, cyan[4] = { 255, 255, 0, 255 };
+   const uint8_t *px = readback.map;
+   int errors = 0;
+   for (int i = 0; i < LINES; ++i) {
+      int row = lines[i].y + lines[i].h / 2;
+      /* Either row will do between two, but only one, and the whole of it */
+      if (!(lines[i].h & 1) && !memcmp(px + 4 * ((row - 1) * W + lines[i].x), cyan, 4))
+         row--;
+      memset(want + row * W + lines[i].x, 1, (size_t)lines[i].w);
+      unsigned missing = count_rect(px, lines[i].x, row, lines[i].w, 1, cyan, lines[i].name);
+      printf("lines[%s]: %u of %d pixels missing\n", lines[i].name, missing, lines[i].w);
+      errors |= missing != 0;
+   }
+   unsigned stray = 0;
+   for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x)
+         if (!want[y * W + x])
+            stray += count_rect(px, x, y, 1, 1, black, "lines[outside]");
+   printf("lines: %u stray pixels\n", stray);
+   failed = errors || stray;
+
+out:
+   if (vert) vkDestroyPipeline(c.device, vert, NULL);
+   if (mesh) vkDestroyPipeline(c.device, mesh, NULL);
+   if (layout) vkDestroyPipelineLayout(c.device, layout, NULL);
+   free(want);
+   destroy_buf(&c, &readback);
+   destroy_target(&c, &img);
+   fini_ctx(&c);
+   return failed;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2793,6 +3287,12 @@ main(int argc, char **argv)
       return run_link_errors();
    if (!strcmp(mode, "cts-layouts"))
       return run_cts_layouts();
+   if (!strcmp(mode, "global-invocation-id"))
+      return run_global_invocation_id();
+   if (!strcmp(mode, "provoking-last"))
+      return run_provoking_last();
+   if (!strcmp(mode, "lines"))
+      return run_lines();
    fprintf(stderr, "unknown mode: %s\n", mode);
    return 2;
 }

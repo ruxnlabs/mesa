@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+// As provoking_line.mesh, each index written by another invocation
+layout(local_size_x = 2) in;
+layout(max_vertices = 2, max_primitives = 1) out;
+layout(lines) out;
+layout(location = 0) flat out vec4 color[];
+
+const vec4 colors[2] = vec4[](vec4(1, 1, 0, 1), vec4(1, 0, 1, 1));
+
+void main()
+{
+    SetMeshOutputsEXT(2, 1);
+    uint i = gl_LocalInvocationIndex;
+    gl_MeshVerticesEXT[i].gl_Position = vec4(i == 0u ? -1.0 : 1.0, 1.0 / 32.0, 0.0, 1.0);
+    color[i] = colors[i];
+    gl_PrimitiveLineIndicesEXT[0][i] = i;
+}

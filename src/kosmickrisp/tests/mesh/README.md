@@ -22,7 +22,7 @@ optional features or higher device limits (`taskShader`,
 `multiDrawIndirect`, `drawIndirectCount`, `shaderClipDistance`,
 `shaderCullDistance`, `multiview` + `multiviewMeshShader`,
 `VK_EXT_conditional_rendering`, `meshShaderQueries`,
-`shaderDrawParameters`, `16 KiB` task payload, `32 KiB`/`28 KiB` shared
+`shaderDrawParameters`, `provokingVertexLast`, `16 KiB` task payload, `32 KiB`/`28 KiB` shared
 memory, `128` output components) print `SKIP` and exit 77 when no device
 meets their requirements.
 
@@ -48,6 +48,9 @@ meets their requirements.
 | edge-draws | Zero-count direct/indirect/indirect-count, `stride=0` single draws, runtime `count=0`, and padded `stride=64` multi-draw `gl_DrawID` propagation across direct and prepass paths. |
 | link-errors | Negative compile/link error cases (task without mesh, vertex+mesh, missing entrypoint, >16 KiB payload, >32 KiB shared, undeclared fragment clip read) fail cleanly followed by a valid draw. |
 | cts-layouts | `max_vertices=256, max_primitives=256` CTS patterns: dynamic indexing with `perprimitiveEXT` and unused `taskPayloadSharedEXT`, component-wise `gl_Position`, >32 KiB vertex and primitive output spills, and 16-bit vertex/primitive IO. |
+| global-invocation-id | `gl_GlobalInvocationID` places and colours 32 x 16 cells over 64 mesh workgroups, without a task shader and with one whose grid is fixed, split in pairs or replayed from records; the task shader's own ID is checked too. |
+| provoking-last | Triangles and lines take flat inputs from the first or last vertex, by static pipelines that alternate in one pass and by one dynamic pipeline. Covers indices written by separate invocations, back-face culling, clip and cull distances, and both output spills. |
+| lines | Lines from edge to edge cover every pixel of their row and no other: a 1 x 1 viewport at pixel 0,0, 8 x 5, full width, both directions, after a vertex shader's line, and on the edge between two rows. |
 
 The CPU computes the expected colour of all 256 × 256 pixel centres
 from integer geometry coordinates. All four bytes must match. A failure

@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+// The grid is unknown until the draw, so the driver may split it in pairs
+layout(local_size_x = 2) in;
+
+struct Payload {
+    uvec3 id[2];
+    uint count;
+};
+taskPayloadSharedEXT Payload payload;
+
+layout(push_constant) uniform Push {
+    uvec4 grid;
+};
+
+void main()
+{
+    payload.id[gl_LocalInvocationIndex] = gl_GlobalInvocationID;
+    if (gl_LocalInvocationIndex == 0u)
+        payload.count = 2u;
+    EmitMeshTasksEXT(grid.x, grid.y, grid.z);
+}
