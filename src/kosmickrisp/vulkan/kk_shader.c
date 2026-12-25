@@ -7,6 +7,9 @@
 
 #include "kk_shader.h"
 
+#if KK_RAY_QUERY
+#include "kk_acceleration.h"
+#endif
 #include "kk_cmd_buffer.h"
 #include "kk_debug.h"
 #if KK_AIR
@@ -1484,7 +1487,15 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
    /* A guest has no Metal compiler: src/air writes the library. */
    const uint32_t mesh_groups =
       MIN2(pdev->vk.properties.maxMeshWorkGroupTotalCount, (1u << 22) - 1);
-   bool ok = kk_compile_air(nir, data, mesh_groups);
+#if KK_RAY_QUERY
+   const bool ray_query =
+      kk_has_ray_query(pdev->mtl_dev_handle) &&
+      (nir->info.stage == MESA_SHADER_COMPUTE ||
+       kk_has_rt_render(pdev->mtl_dev_handle));
+#else
+   const bool ray_query = false;
+#endif
+   bool ok = kk_compile_air(nir, data, mesh_groups, ray_query);
    if (!ok) {
       data->code = NULL;
       data->code_size = 0;
@@ -1588,7 +1599,7 @@ kk_build_mesh_dispatch_object(struct kk_shader *mesh, nir_shader *nir)
    }
    nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1),
                               .range = b.shader->info.task_payload_size);
-   bool ok = kk_compile_air(b.shader, &mesh->msl_data[MESA_SHADER_TASK], 1);
+   bool ok = kk_compile_air(b.shader, &mesh->msl_data[MESA_SHADER_TASK], 1, false);
    ralloc_free(b.shader);
    if (ok)
       mesh->info.vs.additional_stages_bits |= BITFIELD_BIT(MESA_SHADER_TASK);

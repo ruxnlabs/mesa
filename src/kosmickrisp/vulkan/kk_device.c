@@ -7,6 +7,9 @@
 
 #include "kk_device.h"
 
+#if KK_RAY_QUERY
+#include "kk_acceleration.h"
+#endif
 #if KK_AIR
 #include "kk_air.h"
 #endif
@@ -655,6 +658,10 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       kk_destroy_bo(dev, dev->heap);
 
    kk_device_finish_queues(dev);
+
+#if KK_RAY_QUERY
+   kk_as_device_finish(dev);
+#endif
 
    kk_device_finish_buffer_pages(dev);
 

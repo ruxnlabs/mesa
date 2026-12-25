@@ -429,12 +429,13 @@ add_buffer(struct air_shader_info *info, unsigned slot, unsigned size,
 
 bool
 kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
-               uint32_t max_mesh_workgroups)
+               uint32_t max_mesh_workgroups, bool ray_query)
 {
    struct kk_air_state state = {0};
    struct air_shader_info *info = calloc(1, sizeof(*info));
    struct air_options options = {.function = "main_entrypoint",
-                                 .max_mesh_workgroups = max_mesh_workgroups};
+                                 .max_mesh_workgroups = max_mesh_workgroups,
+                                 .ray_query = ray_query};
    if (kk_air_atomic64_lock_bytes())
       options.atomic64_locks_offset =
          offsetof(struct kk_root_descriptor_table, atomic_locks);
@@ -442,8 +443,6 @@ kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
 #ifdef KK_QUERY_SBT_OFFSET
    options.query_sbt_offset = KK_QUERY_SBT_OFFSET;
 #endif
-   const char *rq = getenv("KK_KOSM_RAY_QUERY");
-   options.ray_query = rq && !strcmp(rq, "1");
    char *error = NULL;
    void *bitcode = NULL;
    size_t bitcode_size = 0;

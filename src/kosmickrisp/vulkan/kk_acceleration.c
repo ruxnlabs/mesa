@@ -18,7 +18,7 @@
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_acceleration_structure.h"
-#include "vk_properties.h"
+#include "vk_physical_device.h"
 
 #include <pthread.h>
 #include <stdlib.h>

@@ -8,6 +8,7 @@
 #include "kk_physical_device.h"
 #if KK_RAY_QUERY
 #include "kk_acceleration.h"
+#include "kk_cmd_buffer.h"
 #endif
 
 #if KK_AIR
@@ -92,6 +93,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
 {
 #if KK_RAY_QUERY
    const bool ray_query = kk_has_ray_query(pdev->mtl_dev_handle);
+   const bool rt_v2 = kk_has_rt_v2(pdev->mtl_dev_handle);
 #endif
    *ext = (struct vk_device_extension_table){
       /* Vulkan 1.1 */
@@ -227,6 +229,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
 #if KK_RAY_QUERY
       .KHR_acceleration_structure = ray_query,
       .KHR_ray_query = ray_query,
+      .KHR_ray_tracing_position_fetch = rt_v2,
 #endif
       .KHR_maintenance7 = true,
       .KHR_maintenance8 = true,
@@ -345,6 +348,8 @@ kk_get_device_features(
       /* Vulkan 1.0 */
       .accelerationStructure = supported_extensions->KHR_acceleration_structure,
       .rayQuery = supported_extensions->KHR_ray_query,
+      .rayTracingPositionFetch =
+         supported_extensions->KHR_ray_tracing_position_fetch,
       .alphaToOne = true,
       .depthBiasClamp = true,
       .depthBounds = KK_PVG_DEPTH_BOUNDS &&
@@ -1154,6 +1159,10 @@ kk_get_device_properties(
    STATIC_ASSERT(sizeof(instance->driver_build_sha) >= VK_UUID_SIZE);
    memcpy(properties->driverUUID, instance->driver_build_sha, VK_UUID_SIZE);
 
+#if KK_RAY_QUERY
+   kk_as_get_properties(pdev->mtl_dev_handle, properties);
+#endif
+
    snprintf(properties->driverName, VK_MAX_DRIVER_NAME_SIZE, "KosmicKrisp");
    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
@@ -1209,7 +1218,13 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
          (KK_REMOTE && KK_EXPERIMENTAL(PRECISE_BILINEAR) ? BITFIELD64_BIT(1) : 0) |
          (kk_pipeline_statistics(&pdev->info) ? BITFIELD64_BIT(2) : 0),
 #if KK_RAY_QUERY
-      pdev->vk.supported_extensions.KHR_ray_query,
+      (pdev->vk.supported_extensions.KHR_ray_query ? BITFIELD64_BIT(0) : 0) |
+         (kk_has_rt_v2(pdev->mtl_dev_handle) ? BITFIELD64_BIT(1) : 0) |
+         (kk_has_rt_render(pdev->mtl_dev_handle) ? BITFIELD64_BIT(2) : 0) |
+         (pdev->vk.supported_extensions.KHR_ray_tracing_position_fetch
+             ? BITFIELD64_BIT(3)
+             : 0) |
+         ((uint64_t)KK_QUERY_SBT_OFFSET << 16),
 #endif
    };
    _mesa_blake3_update(&blake3_ctx, compiler_flags, sizeof(compiler_flags));
