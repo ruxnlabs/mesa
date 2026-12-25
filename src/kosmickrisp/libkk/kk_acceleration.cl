@@ -122,11 +122,12 @@ libkk_as_write_header(global uint *header, ulong token, ulong resource_id,
 /* Convert at execution time. Vulkan permits the previous dispatch to produce
  * both the instances and their BLAS addresses. The first word at every AS
  * device address is its helper-issued token, published by its build. Also
- * populates the per-TLAS instance SBT offset table when sbt_offsets != 0. */
+ * populates the per-TLAS instance SBT offset table when sbt_offsets != 0 and
+ * records each instance's 64-bit BLAS device address when blas_addrs != 0. */
 KERNEL(32)
 libkk_as_instances(global uint *out, global const uchar *input, uint pointers,
                    uint count, global ulong *header, ulong token,
-                   global uint *sbt_offsets)
+                   global uint *sbt_offsets, global ulong *blas_addrs)
 {
    uint i = cl_global_id.x;
    if (i == 0 && header)
@@ -144,6 +145,8 @@ libkk_as_instances(global uint *out, global const uchar *input, uint pointers,
       out[17] = 0xffffffffu;
       if (sbt_offsets)
          sbt_offsets[i] = 0u;
+      if (blas_addrs)
+         blas_addrs[i] = 0ul;
       return;
    }
    for (uint c = 0; c < 4; c++)
@@ -164,6 +167,8 @@ libkk_as_instances(global uint *out, global const uchar *input, uint pointers,
    out[17] = (uint)(child_token >> 32);
    if (sbt_offsets)
       sbt_offsets[i] = (child && (options & 12u) != 12u) ? fn_off : 0u;
+   if (blas_addrs)
+      blas_addrs[i] = child;
 }
 
 /* Unpack `count` triangles (from any of the 14 RT v2 vertex formats, indexed
@@ -283,6 +288,72 @@ libkk_as_finish_query(global ulong *reports, global uint *avail,
    }
    if (avail)
       avail[q] = 1u;
+}
+
+/* Write per-query 64-bit AS property sizes (e.g. serialization sizes) and mark
+ * each query available. */
+KERNEL(32)
+libkk_as_write_query_sizes(global ulong *reports, global uint *avail,
+                           global const ulong *sizes, uint first_query,
+                           uint count)
+{
+   uint i = cl_global_id.x;
+   if (i >= count)
+      return;
+   uint q = first_query + i;
+   if (reports)
+      reports[q] = sizes[i];
+   if (avail)
+      avail[q] = 1u;
+}
+
+/* Write the 56-byte Vulkan AS serialization header, `handles` 64-bit BLAS
+ * addresses starting at byte offset 56, optional 8-byte alignment pad, and
+ * the 64-byte Kosmodrom internal payload at the 16-byte-aligned offset. */
+KERNEL(32)
+libkk_as_serialize(global ulong *dst, global const ulong *blas_addrs,
+                   ulong uuid0, ulong uuid1, ulong uuid2, ulong uuid3,
+                   ulong serialized_size, ulong deserialized_size,
+                   ulong snapshot_id, ulong checksum,
+                   uint role, uint handles, uint magic, uint version)
+{
+   uint i = cl_global_id.x;
+   if (i == 0) {
+      dst[0] = uuid0;
+      dst[1] = uuid1;
+      dst[2] = uuid2;
+      dst[3] = uuid3;
+      dst[4] = serialized_size;
+      dst[5] = deserialized_size;
+      dst[6] = (ulong)handles;
+
+      ulong end_handles = 7ul + (ulong)handles;
+      ulong payload_idx = (end_handles + 1ul) & ~1ul;
+      if (payload_idx != end_handles)
+         dst[end_handles] = 0ul;
+
+      dst[payload_idx + 0ul] = (ulong)magic | ((ulong)version << 32);
+      dst[payload_idx + 1ul] = snapshot_id;
+      dst[payload_idx + 2ul] = deserialized_size;
+      dst[payload_idx + 3ul] = (ulong)role | ((ulong)handles << 32);
+      dst[payload_idx + 4ul] = checksum;
+      dst[payload_idx + 5ul] = 0ul;
+      dst[payload_idx + 6ul] = 0ul;
+      dst[payload_idx + 7ul] = 0ul;
+   }
+   if (i < handles)
+      dst[7ul + (ulong)i] = blas_addrs ? blas_addrs[i] : 0ul;
+}
+
+/* Copy `count` 64-bit words from src to dst (used during TLAS deserialization
+ * to capture any host-patched BLAS handles from the serialization header). */
+KERNEL(32)
+libkk_as_copy_u64(global ulong *dst, global const ulong *src, uint count)
+{
+   uint i = cl_global_id.x;
+   if (i >= count)
+      return;
+   dst[i] = src[i];
 }
 
 /* Legacy RT v1 single-geometry conversion kernel (fallback without RT v2). */

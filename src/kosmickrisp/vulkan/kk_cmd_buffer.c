@@ -311,6 +311,9 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
 
    kk_cmd_release_resources(dev, cmd, true);
    util_dynarray_fini(&cmd->large_bos);
+#if KK_RAY_QUERY
+   util_dynarray_fini(&cmd->as_serial_pending);
+#endif
    util_dynarray_fini(&cmd->post_render_writes);
    util_dynarray_fini(&cmd->ts_resolves);
    util_dynarray_fini(&cmd->ts_stage_map);
@@ -364,6 +367,9 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    }
 
    cmd->large_bos = UTIL_DYNARRAY_INIT;
+#if KK_RAY_QUERY
+   cmd->as_serial_pending = UTIL_DYNARRAY_INIT;
+#endif
 
    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
    cmd->vk.dynamic_graphics_state.ms.sample_locations =
@@ -388,6 +394,9 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd, bool release_resources)
    /* Discard pending timestamp resolves before closing an unsubmitted/reset
     * recording: the referenced VkQueryPool may already have been destroyed. */
    util_dynarray_clear(&cmd->ts_resolves);
+#if KK_RAY_QUERY
+   util_dynarray_clear(&cmd->as_serial_pending);
+#endif
 
    /* Ensure closed command buffer so we can start it again */
    end_recording(cmd);

@@ -355,6 +355,15 @@ struct kk_ts_stage_entry {
    uint32_t index;
 };
 
+#if KK_RAY_QUERY
+/* Same-command-buffer AS serialization record so Serialize -> Barrier ->
+ * Deserialize works before GPU execution populates guest memory. */
+struct kk_as_serial_pending {
+   uint64_t dst_va;
+   uint64_t snapshot_id;
+};
+#endif
+
 struct kk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -396,6 +405,12 @@ struct kk_cmd_buffer {
 
    /* Owned large BOs */
    struct util_dynarray large_bos;
+
+#if KK_RAY_QUERY
+   /* Pending AS serializations recorded in this command buffer
+    * (struct kk_as_serial_pending). */
+   struct util_dynarray as_serial_pending;
+#endif
 
    /* Retained push descriptor buffers across soft resets (0=gfx, 1=cs, 2=rt). */
 #define KK_PUSH_CACHE_MAX 4u
