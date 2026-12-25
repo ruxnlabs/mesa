@@ -256,9 +256,9 @@ Earlier submissions finish before their old child set is released.
 What Vulkan's `VK_KHR_acceleration_structure` asks beyond the inline ray queries above: several
 geometries, every vertex format, 64-bit sizes, updates, copies, compaction, any queue, and top
 structures built without the CPU looking at their instances. **State: the layouts are final;
-the helper sets `KOSM_FEATURE2_RT_V2` and `KOSM_FEATURE2_RT_RENDER` under `KK_KOSM_RAY_QUERY=1`
-(cross-queue ring-order serialization and child-bitmap narrowing remain pending).** The version number
-does not change; the bits alone say what there is.
+the helper sets `KOSM_FEATURE2_RT_V2` and `KOSM_FEATURE2_RT_RENDER` under `KK_KOSM_RAY_QUERY=1`,
+and has all of what follows, the ring order of `KOSM_COMMIT_AS` over all queues and the child bitmaps
+among it.** The version number does not change; the bits alone say what there is.
 
 **Bits.** `caps.features` has four bits left (28 to 31), kept for what a guest kernel must know.
 The caps word at offset 180 was `pad0` and 0 from every helper so far; it is now
@@ -469,14 +469,20 @@ instances adds one to the context's `refusals` and is logged with a limit on the
 the context, as v1 does: nobody knows at the time of the record. The number of instances never changes,
 so neither does the size.
 
+The helper keeps such a table for each queue that builds, all from the one list of live structures: a
+queue's next build adds those that have come to live, and a table that has a withdrawn one is given up
+for a new one, at once or at the end of the commit being encoded. So an entry is written once in the life
+of its table, and a table given up lies untouched until the builds that read it are done.
+
 **When an entry is live.** Four steps, each in this order:
 
 1. *Published* when an encode thread encodes the first build of, or copy into, a structure as a bottom
    one, unless its `DESTROY` has been read: resource ID first, then token (release). Before that the entry has token 0, so a structure never
    built is unknown. `CREATE_AS2` only reserves the slot.
-2. *Withdrawn* when the ring thread reads `DESTROY`: token 0, nothing else touched. No build encoded later
-   can take it. One in flight may or may not, and both are right, because of
-3. *Released* when the storage goes (next paragraph): the resource ID becomes the empty structure's.
+2. *Withdrawn* when the ring thread reads `DESTROY`: off the list, and the tables that have it are given
+   up. No build of a later commit can take it. One in flight may still, which is right, because of
+3. *Released* when the storage goes (next paragraph): by then every table with the entry has been given
+   up, so no table has the resource ID.
 4. *Free again* only when every commit handed over before step 3 has completed, by the rule for graves
    (section 3). So no kernel ever pairs a new token with an old resource ID, though GPU and CPU touch the
    table at once and no lock spans them.
@@ -493,7 +499,10 @@ so neither does the size.
 The third takes over from the second with no gap. When Metal's feedback for the build's commit comes, the
 helper reads the child bitmap **before** it counts the commit as completed, and takes a reference on each
 structure whose bit is set. Bits are looked up in the slots as they were pinned; one that names none is
-ignored. The set is an object of its own, shared by a structure and its clones (which may be encoded
+ignored. When the commit ended with an error, nobody knows what the GPU got to write: the set is then the
+whole table's. A bitmap is as long as the table has slots, and each build has its own, up to 1 MiB of them
+in a commit; the builds after that share one, and each keeps what any of them took.
+The set is an object of its own, shared by a structure and its clones (which may be encoded
 before the set is filled), and dropped when the last of them is rebuilt or destroyed, by the grave rule.
 So a guest may destroy a child while its parent's build or a trace is in flight: both end with the
 storage they began with, and traces of the parent in *later* commits do too. A structure is traced by
@@ -517,7 +526,8 @@ right:
 
 - **Helper:** commits with `KOSM_COMMIT_AS` are numbered in ring order, over all queues of the context. An
   encode thread begins one only when all with lower numbers have been *encoded* or given up. That is a wait
-  for another thread's encoding, never for the GPU. Commits without the flag do not take part, traces
+  for another thread's encoding, never for the GPU, and before it sleeps the thread submits what its queue
+  has encoded, on which another queue's commits may wait. Commits without the flag do not take part, traces
   among them.
 - **Guest:** when it writes a `COMMIT` with the flag, nothing before it on its queue depends on a signal that
   is not in the ring yet, neither itself nor through the queue that signals. The plain way to keep this is to
@@ -548,8 +558,9 @@ Each context may hold `kosm_rt_caps.budget_bytes` of structures: half of Metal's
   for its own commits in flight and tries once more, then returns `VK_ERROR_OUT_OF_DEVICE_MEMORY`. The
   same holds at `max_structures`.
 - **Close:** the storage goes with the context's other objects once its commits are done, and the account
-  with the context. A feedback that comes after the ring thread let go of the context fills and drops child
-  sets, which are the helper's memory, and writes nothing into the block (`gone`).
+  with the context. A feedback that comes after the ring thread let go of the context still fills child
+  sets, which are the helper's memory; once the block may go (`gone`) it touches nothing but the count of
+  commits, and what builds it had yet to look at goes with the rest of the close.
 - **`kh_no_gpu`** (the fuzz harness: encoded, never submitted): sizes, storage, budget, lookups and
   every check are as ever, since they need a device but no GPU work. No kernel runs, so child sets stay
   empty, compacted sizes stay unknown (a `COMPACT` into less than `src`'s size is refused) and graves are

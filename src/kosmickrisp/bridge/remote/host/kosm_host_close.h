@@ -48,6 +48,7 @@ ctx_detach(struct kosm_host *h, struct kh_ctx *c)
       if (c->q[i].done_waiting)
          pthread_cond_signal(&c->q[i].done_cond);
    pthread_mutex_unlock(&c->compl_lock);
+   kh_as_turn_wake(c);
    kh_ctx_compile_wake(c);
    for (uint32_t i = 0; i < c->queues; i++) {
       struct kh_queue *q = &c->q[i];
@@ -166,6 +167,7 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
       pthread_cond_signal(&q->cond);
       pthread_mutex_unlock(&q->lock);
    }
+   kh_as_turn_wake(c);
    for (uint32_t i = 0; i < c->queues; i++) {
       struct kh_queue *q = &c->q[i];
       if (q->thread_started)
@@ -260,6 +262,8 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
       pthread_mutex_destroy(&c->compile_lock);
    }
    pthread_mutex_destroy(&c->buf_lock);
+   pthread_cond_destroy(&c->as_cond); /* the encode threads are joined */
+   pthread_mutex_destroy(&c->as_lock);
    free(c->regions);
    c->regions = NULL;
    if (c->block_pieces)

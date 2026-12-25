@@ -104,14 +104,35 @@ struct kh_as2_shape {
    uint8_t geometries[32];
 };
 
-/* The bottom structures a top structure may have as instances, a reference to
- * each. It belongs to the table its build was checked against and holds
- * every structure that was ever in it, so it has all the build took, and may
- * have more. Shared by the structures built with that table and their clones. */
+/* Bottom structures, a reference to each. Either a table's: every structure
+ * that was ever in it, only added to. Or a top structure's children, shared
+ * with its clones: empty until the build's commit completes, then those the
+ * build took (struct kh_as2_taken). */
 struct kh_as2_set {
    _Atomic uint32_t refs;
    uint32_t count, room;              /* as2->lock */
-   struct kh_obj **objects;
+   struct kh_as2_member {
+      struct kh_obj *obj;
+      uint32_t slot;                  /* its entry in the table */
+   } *members;
+   struct kh_as2_set *all;            /* children: when the GPU's word is not to be had, the table's */
+};
+
+/* A build of a top structure whose commit has not completed: which of the
+ * table's structures it took is known to the GPU's bitmap alone. The commit's
+ * completion makes children of it before the commit counts as completed, so
+ * that no moment is between the pin of the commit in flight and the child's.
+ * No references: the build's grave has the table's set, the structure (or
+ * the grave of what it was) the children, and both graves wait for this
+ * commit. A close that waits no longer drops these first. */
+struct kh_as2_taken {
+   struct kh_as2_taken *next;
+   uint64_t commit_no;
+   struct kh_as2_set *children;
+   struct kh_as2_set *table;
+   uint32_t count;                    /* of the table's members, those there were at the build */
+   uint32_t slots;                    /* bits */
+   _Atomic uint32_t *bits;            /* by slot; the helper's memory, but a guest's shader may write it */
 };
 
 struct kh_as2 {
@@ -137,6 +158,7 @@ struct kh_as2_page {
    uint64_t gpu, size;
    uint64_t last;                     /* the last commit that used it */
    _Atomic bool table;                /* the queue's present table lies in it */
+   bool bits;                         /* child bitmaps of commit last: for nothing else in it */
 };
 
 /* A table as the check kernel reads it: {token, resource ID} by slot, 0 where
@@ -151,11 +173,25 @@ struct kh_as2_table {
    bool stale;                        /* has one withdrawn since */
 };
 
+/* Bytes of child bitmaps in one commit, before its further builds share one:
+ * what a completion reads has a bound, however many builds a guest writes. */
+#define KH_AS2_BITS_MOST (1ull << 20)
+
+/* Where the child bitmaps of the commit being encoded go (encode thread). */
+struct kh_as2_bits {
+   uint64_t commit_no;                /* 0: none yet */
+   struct kh_as2_page *page;          /* of that commit, so it is there */
+   uint64_t used;                     /* bytes of the page */
+   uint64_t total;                    /* of the commit's */
+   struct kh_as2_taken *shared;       /* with the one at used: of all builds from now on, or NULL */
+};
+
 struct kh_as2_queue {
    bool attached;                     /* as2->residency is on the Metal queue */
    bool encoding;                     /* a commit with KOSM_COMMIT_AS (as2->lock) */
    struct kh_as2_table table;         /* as2->lock */
    struct kh_as2_page *pages;         /* encode thread */
+   struct kh_as2_bits bits;
    uint64_t bytes;                    /* of them */
    uint64_t used;                     /* the last commit that took one */
    void *arguments, *no_arguments;    /* id<MTL4ArgumentTable> */
@@ -175,10 +211,11 @@ struct kh_as2_ctx {
    struct kh_as2_queue q[KOSM_MAX_QUEUES];
 };
 
-/* What a build or copy put in the place of, and the cell of a build's check:
- * let go of like an object the guest destroyed. */
+/* What a build or copy put in the place of, the cell of a build's check and
+ * the set of the table it was checked against: let go of like an object the
+ * guest destroyed. */
 struct kh_as2_grave {
-   struct kh_as2_set *set;
+   struct kh_as2_set *set, *table;
    struct kh_as2_cell size, check;
 };
 
@@ -283,6 +320,7 @@ struct kh_work {
    uint32_t flags;
    uint32_t gate_slot;
    uint64_t commit_no;
+   uint64_t as_seq;                   /* KOSM_COMMIT_AS: its number in ring order over all queues; or 0 */
    uint64_t ring_end;                 /* ring position after the record */
    uint64_t value;
    uint64_t t_handed;                 /* mach time the ring thread handed it */
@@ -328,6 +366,7 @@ enum kh_flush_reason {
    KH_FLUSH_DISABLED,
    KH_FLUSH_ADAPTIVE_IDLE,
    KH_FLUSH_PART,
+   KH_FLUSH_AS_TURN,
    KH_FLUSH_COUNT,
 };
 
@@ -463,6 +502,7 @@ struct kh_queue {
    uint64_t done_start[KH_WINDOW], done_end[KH_WINDOW];
    struct kh_late_done *late, *late_tail; /* skipped commits past the window, in order */
    struct kh_feedback fb[KH_WINDOW];  /* fixed per-in-flight feedback slots (commit_no % KH_WINDOW) */
+   struct kh_as2_taken *taken, **taken_tail; /* RT v2 builds of commits not completed (ctx->compl_lock) */
 };
 
 /* A commit given up more than KH_WINDOW past the queue's last completed one. */
@@ -511,6 +551,14 @@ struct kh_ctx {
    uint64_t range_buffer_bytes_made;
    uint64_t as_bytes;                 /* ring thread, then closer: of structures not released */
    _Atomic(struct kh_as2_ctx *) as2;
+   /* Commits with KOSM_COMMIT_AS are encoded in ring order, over all queues:
+    * the helper's account of the structures moves on as they are encoded.
+    * An encode thread waits for its turn, never for the GPU, and gives it back
+    * once the commit is encoded or given up (kh_as_turn, kh_as_turn_over). */
+   uint64_t as_seq;                   /* ring thread: the last number given */
+   pthread_mutex_t as_lock;           /* a leaf */
+   pthread_cond_t as_cond;
+   uint64_t as_encoded;               /* as_lock: all up to it are encoded or given up */
    _Atomic uint64_t commits_made;
    _Atomic uint64_t render_passes_made;
    _Atomic uint64_t encode_ns_total;
@@ -719,6 +767,13 @@ void kh_commit_passed(struct kh_queue *q, uint64_t commit_no);
 void kh_commit_skipped(struct kh_queue *q, const struct kh_work *w);
 void kh_mark_encoded(struct kh_ctx *c, struct kh_queue *q, uint64_t ring_end);
 void kh_values_bumped(struct kh_ctx *c);
+/* the turn of a commit with KOSM_COMMIT_AS; false when the context is refused
+ * or closes. Submits what the queue has coalesced before it sleeps. */
+bool kh_as_turn(struct kh_queue *q, uint64_t as_seq);
+/* it is encoded, or never will be: once more does no harm, 0 is nothing */
+void kh_as_turn_over(struct kh_ctx *c, uint64_t as_seq);
+/* after refused or stop: who waits for a turn looks again */
+void kh_as_turn_wake(struct kh_ctx *c);
 uint64_t kh_now_ns(void);
 void kh_raise_irq(struct kosm_host *h);
 void kh_maybe_irq_index(struct kosm_host *h, uint32_t index, uint32_t bits);
@@ -988,15 +1043,20 @@ void *kh_x_as2_cell_ptr(const struct kh_as2_cell *cell);
 /* takes the lock itself */
 struct kh_as2_page *kh_x_as2_page_new(struct kh_as2_ctx *a, struct kh_queue *q, uint64_t bytes);
 void kh_x_as2_page_free(struct kh_as2_ctx *a, struct kh_as2_page *page);
-/* Reads each of count instances once, writes them checked to out. again: the
- * GPU may still use out. */
+/* Reads each of count instances once, writes them checked to out and sets the
+ * bits of the slots it took. again: the GPU may still use out. */
 void kh_x_as2_check(struct kh_as2_queue *aq, void *encoder, const struct kh_as2_cell *cell,
-                    uint32_t count, uint64_t instances, uint64_t out, uint64_t table, bool again,
-                    void *guest_arguments);
+                    uint32_t count, uint64_t instances, uint64_t out, uint64_t table, uint64_t taken,
+                    bool again, void *guest_arguments);
 void kh_x_as2_size(void *encoder, void *as, const struct kh_as2_cell *cell, void *dst,
                    uint64_t dst_offset);
 /* kosm_host_as2_decode.h: a page of the queue's may go when unused for long */
 void kh_as2_idle(struct kh_queue *q, uint64_t commit_no);
+/* The completion of commits first_no.. (compl_lock held): their builds, and
+ * once out of the lock and before the commits count as completed, what the
+ * GPU says those took. failed: it may not have got to say it. */
+struct kh_as2_taken *kh_as2_taken_out(struct kh_queue *q, uint64_t first_no, uint32_t count);
+void kh_as2_children(struct kh_ctx *c, struct kh_as2_taken *list, bool failed);
 
 /* Protocol 1.10 Metal helpers */
 void *kh_x_new_counter_heap(void *device, uint32_t count);

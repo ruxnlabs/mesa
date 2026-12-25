@@ -408,6 +408,7 @@ kh_range_unref(void *range)
 static void as2_free(struct kh_obj *o);
 static void as2_destroy(struct kh_ctx *c, struct kh_obj *o);
 static void as2_grave_release(struct kh_ctx *c, struct kh_as2_grave *g, bool closing);
+static void as2_taken_end(struct kh_ctx *c);
 static void as2_ctx_end(struct kh_ctx *c);
 static uint32_t as2_query(struct kh_ctx *c, const struct kosm_query_as_sizes2 *r, uint32_t arg);
 static uint32_t as2_create(struct kh_ctx *c, const struct kosm_create_as2 *r, uint32_t arg);
@@ -2545,6 +2546,10 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
       mtl_residency_set_commit(c->residency);
       c->residency_dirty = false;
    }
+   /* its turn, in ring order. The queues' own numbers go up with it: what is
+    * staged is of this queue, or was handed over above */
+   if (flags & KOSM_COMMIT_AS)
+      w->as_seq = ++c->as_seq;
    const uint32_t max_c = kh_queue_coalesce_target(&c->q[queue], NULL);
    if (!sparse && max_c > 1) {
       if (c->staged_head &&
@@ -6334,6 +6339,13 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       kh_mark_encoded(c, q, w->ring_end);
       return;
    }
+   if (w->as_seq && !kh_as_turn(q, w->as_seq)) {
+      if (q->coalesce.commit_count > 0)
+         kh_coalesce_skip_all(q);
+      kh_commit_skipped(q, w);
+      kh_mark_encoded(c, q, w->ring_end);
+      return;
+   }
 
    if (q->multi)
       kh_multi_idle(q, w->commit_no);
@@ -6400,8 +6412,10 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       commit_records += s.records;
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
-   if (batch.as)
+   if (batch.as) {
       as2_commit(q, false);
+      kh_as_turn_over(c, w->as_seq);   /* whether it is submitted, waits or is refused now */
+   }
    atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
                              memory_order_relaxed);
    q->coalesce.encoding = false;
@@ -6489,6 +6503,10 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       kh_commit_skipped(q, w);
       return;
    }
+   if (w->as_seq && !kh_as_turn(q, w->as_seq)) {
+      kh_commit_skipped(q, w);
+      return;
+   }
    if (w->flags & KOSM_COMMIT_SPARSE_BUFFER) {
       /* Linux submits sparse updates and blits on the same Vulkan queue.
        * Record these mappings here, in encode order, not while the ring
@@ -6561,8 +6579,10 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          mtl_end_command_buffer(s.cmd);
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
-   if (batch.as)
+   if (batch.as) {
       as2_commit(q, false);
+      kh_as_turn_over(c, w->as_seq);   /* whether it is submitted, waits or is refused now */
+   }
    atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
                              memory_order_relaxed);
    if (err) {
@@ -6625,6 +6645,7 @@ void
 kh_ctx_release_all(struct kh_ctx *c)
 {
    kh_vk_ctx_destroy(c);
+   as2_taken_end(c);
    for (uint32_t p = 0; p < KH_PAGES; p++) {
       if (!c->pages[p])
          continue;

@@ -403,6 +403,7 @@ kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
    bool was = atomic_exchange(&c->refused, true);
    if (was)
       return;
+   kh_as_turn_wake(c);
    pthread_mutex_lock(&c->compl_lock);
    if (atomic_load_explicit(&c->gone, memory_order_relaxed)) {
       pthread_mutex_unlock(&c->compl_lock);
@@ -583,6 +584,19 @@ kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
     * for callbacks to reach 0 before it frees c */
    atomic_fetch_add_explicit(&c->callbacks, 1, memory_order_relaxed);
    pthread_mutex_lock(&c->compl_lock);
+   if (__builtin_expect(q->taken != NULL, 0) &&
+       !atomic_load_explicit(&c->gone, memory_order_relaxed)) {
+      /* before these commits count as completed: until then their graves
+       * hold all that the builds could take, from then on the children do.
+       * Once gone, the records are the closer's, and callbacks holds it up
+       * for one that got them before. */
+      struct kh_as2_taken *taken = kh_as2_taken_out(q, first_no, count);
+      if (taken) {
+         pthread_mutex_unlock(&c->compl_lock);
+         kh_as2_children(c, taken, error && !kh_no_gpu);
+         pthread_mutex_lock(&c->compl_lock);
+      }
+   }
    const bool gone = atomic_load_explicit(&c->gone, memory_order_relaxed);
    for (uint32_t m = 0; m < count; m++) {
       const uint64_t commit_no = first_no + m;
@@ -690,6 +704,60 @@ kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
    kh_commit_complete(c, queue, commit_no, flags, error, start, end, 0, 0);
 }
 
+/* ------------------------------------------------------------------------
+ * Turns: commits with KOSM_COMMIT_AS encoded in ring order over all queues
+ *
+ * A queue has its own in order, and nothing is skipped but in a refused or
+ * closing context, where nobody waits any more. So one number says it all.
+ * Who waits is not in the way of those before it: they may wait for their
+ * queue's earlier commits, and those, by the guest's rule (PROTOCOL.md, "Any
+ * queue"), only for what is before them in the ring. Of this queue that is
+ * what it has encoded, so nothing of it may stay behind in the coalesced
+ * batch while its thread sleeps here.
+ * ------------------------------------------------------------------------ */
+bool
+kh_as_turn(struct kh_queue *q, uint64_t as_seq)
+{
+   struct kh_ctx *c = q->ctx;
+   bool ok;
+   pthread_mutex_lock(&c->as_lock);
+   for (;;) {
+      ok = !atomic_load(&c->refused) && !atomic_load(&q->stop);
+      if (!ok || c->as_encoded + 1 >= as_seq)
+         break;
+      if (q->coalesce.commit_count > 0) {
+         pthread_mutex_unlock(&c->as_lock);
+         kh_coalesce_flush(q, KH_FLUSH_AS_TURN);
+         pthread_mutex_lock(&c->as_lock);
+         continue;
+      }
+      pthread_cond_wait(&c->as_cond, &c->as_lock);
+   }
+   pthread_mutex_unlock(&c->as_lock);
+   return ok;
+}
+
+void
+kh_as_turn_over(struct kh_ctx *c, uint64_t as_seq)
+{
+   if (!as_seq)
+      return;
+   pthread_mutex_lock(&c->as_lock);
+   if (as_seq > c->as_encoded) {
+      c->as_encoded = as_seq;
+      pthread_cond_broadcast(&c->as_cond);
+   }
+   pthread_mutex_unlock(&c->as_lock);
+}
+
+void
+kh_as_turn_wake(struct kh_ctx *c)
+{
+   pthread_mutex_lock(&c->as_lock);
+   pthread_cond_broadcast(&c->as_cond);
+   pthread_mutex_unlock(&c->as_lock);
+}
+
 /* Nothing more of the commit will reach Metal: the display and other queues
  * that wait for it go on. */
 void
@@ -719,6 +787,7 @@ kh_commit_passed(struct kh_queue *q, uint64_t commit_no)
 void
 kh_commit_skipped(struct kh_queue *q, const struct kh_work *w)
 {
+   kh_as_turn_over(q->ctx, w->as_seq);
    kh_commit_passed(q, w->commit_no);
    kh_commit_done(q->ctx, q->index, w->commit_no, w->flags,
                   MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED, 0, 0);
@@ -1036,6 +1105,8 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
    pthread_mutex_init(&c->buf_lock, NULL);
    pthread_mutex_init(&c->compile_lock, NULL);
    pthread_cond_init(&c->compile_cond, NULL);
+   pthread_mutex_init(&c->as_lock, NULL);
+   pthread_cond_init(&c->as_cond, NULL);
    if (pieces) {
       char why[160] = "";
       c->block = kh_pieces_map(h, index, 0, kosm_u64_get(o->gpa), o->pad,
@@ -1057,6 +1128,8 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
          h->cfg.unmap(h->cfg.user, index, 0, c->block, o->size);
       pthread_cond_destroy(&c->compile_cond);
       pthread_mutex_destroy(&c->compile_lock);
+      pthread_cond_destroy(&c->as_cond);
+      pthread_mutex_destroy(&c->as_lock);
       pthread_mutex_destroy(&c->buf_lock);
       pthread_mutex_destroy(&c->compl_lock);
       free(c->regions);
@@ -2267,7 +2340,7 @@ kosm_host_stop(struct kosm_host *h)
           "commit_coalesce: commits=%llu submits=%llu avg=%.2f max_batch=%llu max_cmds=%llu "
           "adaptive(idle=%llu batches=%llu max=%llu) "
           "flushes(empty=%llu max_c=%llu max_cb=%llu max_rec=%llu event=%llu sparse=%llu "
-          "show=%llu ahead=%llu prefix=%llu compile=%llu err=%llu dis=%llu idle=%llu part=%llu) parts=%llu",
+          "show=%llu ahead=%llu prefix=%llu compile=%llu err=%llu dis=%llu idle=%llu part=%llu as_turn=%llu) parts=%llu",
           (unsigned long long)cc, (unsigned long long)cs,
           cs ? (double)cc / (double)cs : 0.0,
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_max_batch, memory_order_relaxed),
@@ -2289,6 +2362,7 @@ kosm_host_stop(struct kosm_host *h)
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_DISABLED], memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_ADAPTIVE_IDLE], memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_PART], memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&h->st.coalesce_flush[KH_FLUSH_AS_TURN], memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&h->st.parts, memory_order_relaxed));
    kh_log(h, KOSM_HOST_LOG_INFO,
           "rp_merge: enabled=%d rp_total=%llu rp_merged=%llu",

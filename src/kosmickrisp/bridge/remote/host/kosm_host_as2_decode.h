@@ -9,14 +9,16 @@
  *
  * Instances are read by the GPU alone, in the encoder of the build. A kernel
  * holds each token against the queue's table (struct kh_as2_table), which the
- * CPU wrote from the context's live structures under as2->lock, and the
- * build's structure keeps the set that belongs to that table. So the CPU
- * knows, when it encodes, everything the build can take, and nobody
- * waits or reads back: the set may hold structures the build did not
- * take, until the top structure is built again or destroyed.
+ * CPU wrote from the context's live structures under as2->lock, and sets the
+ * bit of each slot it takes. So the CPU knows, when it encodes, everything the
+ * build can take, and keeps all of it while the build is in flight; the
+ * commit's completion reads the bits and makes children of those the build
+ * did take (kh_as2_children), and nobody waits.
  *
  * Locks: as2->lock, then compl_lock. No wait for the GPU under either, and no
- * kh_obj_release() under as2->lock, which takes it.
+ * kh_obj_release() under as2->lock, which takes it. Metal's feedback thread
+ * takes references, and never drops one: a structure ends on the ring thread
+ * or the closer.
  */
 
 #include <CommonCrypto/CommonDigest.h>
@@ -25,6 +27,7 @@
  * its encode thread waits for its earlier commits to give some back. */
 #define AS2_WAITING  (256ull << 20)
 #define AS2_IDLE     1024u             /* commits after which unused pages go */
+#define AS2_BITS     (KOSM_AS2_STRUCTURES_MOST / 8) /* a child bitmap, at most */
 #define AS2_INSTANCE sizeof(struct kosm_as_instance)
 #define AS2_FLAGS    (KOSM_AS2_ALLOW_UPDATE | KOSM_AS2_ALLOW_COMPACTION |                          \
                       KOSM_AS2_PREFER_FAST_TRACE | KOSM_AS2_PREFER_FAST_BUILD | KOSM_AS2_LOW_MEMORY)
@@ -54,8 +57,9 @@ as2_set_unref(struct kh_as2_set *set)
    if (!set || atomic_fetch_sub_explicit(&set->refs, 1, memory_order_acq_rel) != 1)
       return;
    for (uint32_t i = 0; i < set->count; i++)
-      kh_obj_release(set->objects[i]);
-   free(set->objects);
+      kh_obj_release(set->members[i].obj);
+   as2_set_unref(set->all);            /* a table's: it has none itself */
+   free(set->members);
    free(set);
 }
 
@@ -64,15 +68,103 @@ as2_set_add(struct kh_as2_set *set, struct kh_obj *o)
 {
    if (set->count == set->room) {
       const uint32_t room = set->room ? set->room * 2 : 16;
-      struct kh_obj **m = realloc(set->objects, room * sizeof(*m));
+      struct kh_as2_member *m = realloc(set->members, room * sizeof(*m));
       if (!m)
          return false;
-      set->objects = m;
+      set->members = m;
       set->room = room;
    }
    atomic_fetch_add_explicit(&o->as2->refs, 1, memory_order_relaxed);
-   set->objects[set->count++] = o;
+   set->members[set->count++] = (struct kh_as2_member){o, o->as2->slot};
    return true;
+}
+
+/* A build's record and its children, of whom there are none yet. */
+static struct kh_as2_taken *
+as2_taken_new(void)
+{
+   struct kh_as2_taken *n = calloc(1, sizeof(*n));
+   struct kh_as2_set *set = n ? calloc(1, sizeof(*set)) : NULL;
+   if (!set) {
+      free(n);
+      return NULL;
+   }
+   atomic_init(&set->refs, 1);
+   n->children = set;
+   return n;
+}
+
+/* One no structure has. */
+static void
+as2_taken_drop(struct kh_as2_taken *n)
+{
+   if (n)
+      free(n->children);
+   free(n);
+}
+
+struct kh_as2_taken *
+kh_as2_taken_out(struct kh_queue *q, uint64_t first_no, uint32_t count)
+{
+   struct kh_as2_taken *out = NULL, **end = &out, **p = &q->taken;
+   while (*p) {
+      struct kh_as2_taken *n = *p;
+      if (n->commit_no - first_no >= count) {
+         p = &n->next;
+         continue;
+      }
+      *p = n->next;
+      n->next = NULL;
+      *end = n;
+      end = &n->next;
+   }
+   q->taken_tail = p;
+   return out;
+}
+
+void
+kh_as2_children(struct kh_ctx *c, struct kh_as2_taken *list, bool failed)
+{
+   struct kh_as2_ctx *a = as2_ctx(c);
+   pthread_mutex_lock(&a->lock);
+   for (const struct kh_as2_taken *n = list; n; n = n->next) {
+      /* Looked up by the table's members, not by the bits: a bit that is none
+       * of theirs, which only a guest's shader could have set, is not seen. */
+      bool all = failed;
+      for (uint32_t i = 0; !all && i < n->count; i++) {
+         const struct kh_as2_member *m = &n->table->members[i];
+         if (m->slot < n->slots &&
+             (atomic_load_explicit(&n->bits[m->slot / 32], memory_order_relaxed) >> (m->slot % 32) & 1))
+            all = !as2_set_add(n->children, m->obj);
+      }
+      if (all && !n->children->all)
+         n->children->all = as2_set_ref(n->table);
+   }
+   pthread_mutex_unlock(&a->lock);
+   while (list) {
+      struct kh_as2_taken *n = list;
+      list = n->next;
+      free(n);
+   }
+}
+
+/* The closer, before it releases what the records point to. */
+static void
+as2_taken_end(struct kh_ctx *c)
+{
+   for (uint32_t i = 0; i < c->queues; i++) {
+      struct kh_queue *q = &c->q[i];
+      pthread_mutex_lock(&c->compl_lock);
+      struct kh_as2_taken *list = q->taken;
+      q->taken = NULL;
+      q->taken_tail = &q->taken;
+      pthread_mutex_unlock(&c->compl_lock);
+      while (list) {
+         struct kh_as2_taken *n = list;
+         list = n->next;
+         free(n);
+      }
+   }
 }
 
 /* A grave for what a build displaces, made before anything is encoded. */
@@ -101,7 +193,7 @@ as2_grave_drop(struct kh_grave *g)
 static void
 as2_bury(struct kh_ctx *c, struct kh_grave *g)
 {
-   if (g->as2->set || g->as2->size.page || g->as2->check.page)
+   if (g->as2->set || g->as2->table || g->as2->size.page || g->as2->check.page)
       bury_grave(c, g);
    else
       as2_grave_drop(g);
@@ -133,6 +225,7 @@ as2_grave_release(struct kh_ctx *c, struct kh_as2_grave *g, bool closing)
                 "structure (%u such builds)", c->index, bad, a->bad_builds);
    }
    as2_set_unref(g->set);
+   as2_set_unref(g->table);
    free(g);
 }
 
@@ -661,7 +754,7 @@ as2_page(struct kh_stream *s, uint64_t bytes, bool *again, uint32_t *err)
             if (p->size >= bytes && p->size / 8 <= size && (!best || p->size < best->size))
                best = p;
          } else if (p->last == s->commit_no) {
-            if (!mine || p->size > mine->size)
+            if (!p->bits && (!mine || p->size > mine->size))
                mine = p;
          } else if (!first || p->last < first->last) {
             first = p;
@@ -669,6 +762,7 @@ as2_page(struct kh_stream *s, uint64_t bytes, bool *again, uint32_t *err)
       }
       if (best) {
          best->last = s->commit_no;
+         best->bits = false;
          return best;
       }
       if (aq->bytes + size > AS2_WAITING)
@@ -701,6 +795,63 @@ as2_page(struct kh_stream *s, uint64_t bytes, bool *again, uint32_t *err)
       aq->bytes += size;
       return p;
    }
+}
+
+/* Room for one more child bitmap, whatever the table. */
+static uint32_t
+as2_bits_room(struct kh_stream *s)
+{
+   struct kh_as2_bits *b = &as2_ctx(s->c)->q[s->q->index].bits;
+   if (b->commit_no != s->commit_no)
+      *b = (struct kh_as2_bits){.commit_no = s->commit_no};
+   if (b->page && b->page->size - b->used >= AS2_BITS)
+      return KOSM_ERR_NONE;
+   uint32_t err = KOSM_ERR_NONE;
+   struct kh_as2_page *p = as2_page(s, AS2_BITS, NULL, &err);
+   if (!p)
+      return err;
+   p->bits = true;
+   b->page = p;
+   b->used = 0;
+   return KOSM_ERR_NONE;
+}
+
+/* The record of a build against t, its bitmap in the room there is, for the
+ * commit's completion: n, or the one the commit's builds share by now.
+ * Its children are the caller's to give to the structure. as2->lock held. */
+static struct kh_as2_taken *
+as2_taken_in(struct kh_stream *s, const struct kh_as2_table *t, struct kh_as2_taken *n, uint64_t *bits)
+{
+   struct kh_queue *q = s->q;
+   struct kh_as2_bits *b = &as2_ctx(s->c)->q[q->index].bits;
+   if (b->shared) {
+      as2_taken_drop(n);
+      n = b->shared;
+      as2_set_ref(n->children);
+   } else {
+      const bool shared = b->total >= KH_AS2_BITS_MOST;
+      const uint32_t bytes = shared ? AS2_BITS : ((t->slots + 31) / 32 * 4 + 15) & ~15u;
+      n->bits = (_Atomic uint32_t *)(b->page->ptr + b->used);
+      memset((void *)n->bits, 0, bytes);
+      n->commit_no = s->commit_no;
+      n->table = t->set;
+      if (shared)
+         b->shared = n;                /* and stays the last in its page */
+      else
+         b->used += bytes;
+      b->total += bytes;
+      pthread_mutex_lock(&s->c->compl_lock);
+      if (!q->taken_tail)
+         q->taken_tail = &q->taken;
+      *q->taken_tail = n;
+      q->taken_tail = &n->next;
+      pthread_mutex_unlock(&s->c->compl_lock);
+   }
+   /* a commit has one table, which may have grown */
+   n->count = t->set->count;
+   n->slots = t->slots;
+   *bits = b->page->gpu + (uint64_t)((uint8_t *)n->bits - b->page->ptr);
+   return n;
 }
 
 /* The queue's table with every live structure in it, as2->lock held when it
@@ -792,15 +943,17 @@ as2_get(struct kh_ctx *c, uint32_t id)
    return o && o->as2 ? o : NULL;     /* not an empty one */
 }
 
-/* New contents for o, encoded: set is a reference to keep, check a build's
- * cell. What was there goes when no commit uses it. as2->lock held. */
+/* New contents for o, encoded: children is a reference to keep, g has what the
+ * build itself needs until it is done. What was there goes with that when no
+ * commit uses it. as2->lock held. */
 static void
 as2_becomes(struct kh_ctx *c, struct kh_obj *o, uint32_t role, const struct kh_as2_shape *shape,
-            struct kh_as2_set *set, struct kh_as2_cell check, struct kh_grave *g)
+            struct kh_as2_set *children, struct kh_grave *g)
 {
    struct kh_as2 *as = o->as2;
-   *g->as2 = (struct kh_as2_grave){.set = as->children, .size = as->size, .check = check};
-   as->children = set;
+   g->as2->set = as->children;
+   g->as2->size = as->size;
+   as->children = children;
    as->size.page = NULL;
    as->shape = *shape;
    as->role = role;
@@ -887,15 +1040,14 @@ as2_build(struct kh_stream *s, const struct kosm_s_build_as2 *r, uint32_t arg)
    free(g);
    uint64_t sizes[3];
    struct kh_grave *grave = NULL;
-   struct kh_as2_cell check = {0};
-   struct kh_as2_set *set = NULL;
+   struct kh_as2_taken *taken = NULL;
    struct kh_as2_page *out = NULL;
    bool again = false;
    if (!kh_x_as2_sizes(h->device, d, sizes) || sizes[0] > h->rt.max_as_bytes ||
        scratch_bytes < sizes[update ? 2 : 1]) {
       snprintf(s->why, sizeof(s->why), "scratch of %llu bytes", (unsigned long long)scratch_bytes);
       err = KOSM_ERR_RANGE;
-   } else if (!(grave = as2_grave_new())) {
+   } else if (!(grave = as2_grave_new()) || (top && r->count && !(taken = as2_taken_new()))) {
       err = KOSM_ERR_NO_MEMORY;
    }
    struct kh_as2_table *t = NULL;
@@ -903,41 +1055,49 @@ as2_build(struct kh_stream *s, const struct kosm_s_build_as2 *r, uint32_t arg)
       err = KOSM_ERR_NO_MEMORY;
    if (!err && top) {
       out = as2_page(s, AS2_INSTANCE * (r->count ? r->count : 1), &again, &err);
-      if (out)
+      if (out && taken)
+         err = as2_bits_room(s);
+      if (!err)
          err = as2_table(s, &t);
       if (!err)
          d = kh_x_as2_descriptor(r->type, r->flags, r->count, NULL, out->gpu);
    }
    if (err) {
       as2_grave_drop(grave);
+      as2_taken_drop(taken);
       kh_x_pool_drain(&pool);
       return err;
    }
    if (!t)
       pthread_mutex_lock(&a->lock);
    err = as2_build_check(s, dst, src, r->type, &shape, sizes[0]);
-   if (!err && top && !kh_x_as2_cell_new(h, a, &check))
+   struct kh_as2_cell *check = &grave->as2->check;
+   if (!err && top && !kh_x_as2_cell_new(h, a, check))
       err = KOSM_ERR_NO_MEMORY;
    if (err) {
       pthread_mutex_unlock(&a->lock);
       as2_grave_drop(grave);
+      as2_taken_drop(taken);
       kh_x_pool_drain(&pool);
       return err;
    }
    if (top) {
       struct kh_as2_queue *aq = &a->q[s->q->index];
       const uint64_t empty = kh_x_as_id(a->empty);
-      *(struct kh_as2_check *)kh_x_as2_cell_ptr(&check) = (struct kh_as2_check){
+      *(struct kh_as2_check *)kh_x_as2_cell_ptr(check) = (struct kh_as2_check){
          .count = r->count, .slots = t->slots, .empty = {(uint32_t)empty, (uint32_t)(empty >> 32)}};
-      if (r->count)
-         kh_x_as2_check(aq, s->enc, &check, r->count, instances, out->gpu, t->page->gpu, again,
+      if (r->count) {
+         uint64_t bits;
+         taken = as2_taken_in(s, t, taken, &bits);
+         grave->as2->table = as2_set_ref(t->set);
+         kh_x_as2_check(aq, s->enc, check, r->count, instances, out->gpu, t->page->gpu, bits, again,
                         s->compute_table);
+      }
       s->compute_pipeline = NULL; /* whatever the count */
       s->compute_pipeline_set = false;
-      set = as2_set_ref(t->set);
    }
    kh_x_as2_build(s->enc, d, dst->mtl, src ? src->mtl : NULL, scratch_bytes ? scratch : 0, scratch_bytes);
-   as2_becomes(c, dst, r->type, &shape, set, check, grave);
+   as2_becomes(c, dst, r->type, &shape, taken ? taken->children : NULL, grave);
    pthread_mutex_unlock(&a->lock);
    kh_x_pool_drain(&pool);
    return KOSM_ERR_NONE;
@@ -992,8 +1152,8 @@ as2_copy(struct kh_stream *s, const struct kosm_s_copy_as *r, uint32_t arg)
    }
    if (!err) {
       kh_x_as2_copy(s->enc, src->mtl, dst->mtl, compact);
-      as2_becomes(c, dst, src->as2->role, &src->as2->shape, as2_set_ref(src->as2->children),
-                  (struct kh_as2_cell){0}, grave);
+      /* children that a build in flight has yet to take, too: it is one set */
+      as2_becomes(c, dst, src->as2->role, &src->as2->shape, as2_set_ref(src->as2->children), grave);
    }
    pthread_mutex_unlock(&a->lock);
    if (err)
