@@ -73,6 +73,7 @@ find_type(struct air_module *m, enum air_type_kind kind, uint32_t n,
           type->packed != packed || type->vararg != vararg)
          continue;
       if ((kind == AIR_TYPE_STRUCT || kind == AIR_TYPE_FUNCTION) && n &&
+          members &&
           memcmp(type->members, members, n * sizeof(members[0])))
          continue;
       return type;
@@ -84,7 +85,7 @@ find_type(struct air_module *m, enum air_type_kind kind, uint32_t n,
    type->element = element;
    type->packed = packed;
    type->vararg = vararg;
-   if ((kind == AIR_TYPE_STRUCT || kind == AIR_TYPE_FUNCTION) && n) {
+   if ((kind == AIR_TYPE_STRUCT || kind == AIR_TYPE_FUNCTION) && n && members) {
       type->members = ralloc_array(m, struct air_type *, n);
       memcpy(type->members, members, n * sizeof(members[0]));
    }
