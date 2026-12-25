@@ -116,6 +116,29 @@ air_query_test = executable(
 )
 test('air_query', air_query_test, suite : ['air'])
 
+air_rt_pipeline_test = executable(
+  'air_rt_pipeline_test',
+  files('tests/rt_pipeline_test.c'),
+  include_directories : [inc_include, inc_src],
+  dependencies : [idep_air],
+)
+test('air_rt_pipeline', air_rt_pipeline_test, suite : ['air'])
+
+if host_machine.system() == 'darwin'
+  air_rt_pipeline_metal = executable(
+    'air_rt_pipeline_metal',
+    files('tests/rt_pipeline_metal.m'),
+    objc_args : ['-fobjc-arc'],
+    dependencies : dependency('appleframeworks', modules : ['Foundation', 'Metal']),
+  )
+  test(
+    'air_rt_pipeline_metal',
+    prog_python,
+    args : [files('tests/rt_pipeline.py'), air_rt_pipeline_test, air_rt_pipeline_metal],
+    suite : ['air'],
+  )
+endif
+
 # The NIR test above works without glslang or an Apple SDK.
 if prog_glslang.found() and _glslang_version.version_compare('>= 14.0')
   query_args = [

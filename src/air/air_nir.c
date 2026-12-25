@@ -2034,6 +2034,7 @@ query_sbt_index(nir_builder *b, struct lower_state *state, nir_def *scene,
    nir_variable *hi = nir_local_variable_create(b->impl, glsl_uint_type(), "hi");
    nir_variable *result = nir_local_variable_create(b->impl, glsl_uint_type(), "offset");
    nir_store_var(b, result, nir_imm_int(b, 0), 1);
+   nir_if *has_table = nir_push_if(b, nir_ine_imm(b, table, 0));
    nir_store_var(b, lo, nir_imm_int(b, 0), 1);
    nir_store_var(b, hi, nir_load_global_constant(b, 1, 32, table, .align_mul = 8), 1);
 
@@ -2050,15 +2051,18 @@ query_sbt_index(nir_builder *b, struct lower_state *state, nir_def *scene,
    nir_if *hit = nir_push_if(b, nir_ieq(b, key, scene));
    nir_def *offsets = nir_load_global_constant(b, 1, 64, nir_iadd_imm(b, at, 8),
                                              .align_mul = 8);
+   nir_if *has_offsets = nir_push_if(b, nir_ine_imm(b, offsets, 0));
    nir_def *addr = nir_iadd(b, offsets, nir_u2u64(b, nir_ishl_imm(b, instance, 2)));
    nir_def *offset = nir_load_global_constant(b, 1, 32, addr, .align_mul = 4);
    nir_store_var(b, result, nir_iand_imm(b, offset, 0xffffff), 1);
+   nir_pop_if(b, has_offsets);
    nir_jump(b, nir_jump_break);
    nir_pop_if(b, hit);
    nir_def *less = nir_ult(b, key, scene);
    nir_store_var(b, lo, nir_bcsel(b, less, nir_iadd_imm(b, mid, 1), left), 1);
    nir_store_var(b, hi, nir_bcsel(b, less, right, mid), 1);
    nir_pop_loop(b, loop);
+   nir_pop_if(b, has_table);
    return nir_load_var(b, result);
 }
 
