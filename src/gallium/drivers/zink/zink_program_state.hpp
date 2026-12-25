@@ -47,6 +47,9 @@ hash_gfx_pipeline_state(const void *key, struct zink_screen *screen)
    uint32_t hash = _mesa_hash_data(key, screen->have_full_ds3 ?
                                         offsetof(struct zink_gfx_pipeline_state, sample_mask) :
                                         offsetof(struct zink_gfx_pipeline_state, hash));
+   if (unlikely(state->shader_keys_optimal.nonseamless_stages))
+      hash = XXH32(state->shader_keys_optimal.nonseamless_cube_mask,
+                   sizeof(state->shader_keys_optimal.nonseamless_cube_mask), hash);
    if (DYNAMIC_STATE < ZINK_DYNAMIC_STATE2)
       hash = XXH32(&state->dyn_state3, sizeof(state->dyn_state3), hash);
    if (DYNAMIC_STATE < ZINK_DYNAMIC_STATE3)
@@ -173,6 +176,7 @@ zink_get_gfx_pipeline(struct zink_context *ctx,
 
       if (prog->last_finalized_hash[idx] == state->mesh_final_hash &&
          !prog->inline_variants && likely(prog->last_pipeline[idx]) &&
+         !screen->optimal_keys_with_emulation &&
          /* this data is too big to compare in the fast-path */
          likely(!prog->shaders[MESA_SHADER_FRAGMENT]->fs.legacy_shadow_mask)) {
          if (unlikely(prog->last_pipeline[idx]->compile_pending))
@@ -217,6 +221,7 @@ zink_get_gfx_pipeline(struct zink_context *ctx,
       if (DYNAMIC_STATE == ZINK_DYNAMIC_VERTEX_INPUT || DYNAMIC_STATE == ZINK_DYNAMIC_VERTEX_INPUT2) {
          if (prog->last_finalized_hash[idx] == state->final_hash &&
             !prog->inline_variants && likely(prog->last_pipeline[idx]) &&
+            !screen->optimal_keys_with_emulation &&
             /* this data is too big to compare in the fast-path */
             likely(!prog->shaders[MESA_SHADER_FRAGMENT]->fs.legacy_shadow_mask)) {
             if (unlikely(prog->last_pipeline[idx]->compile_pending))
@@ -370,7 +375,15 @@ equals_gfx_pipeline_state(const void *a, const void *b)
    }
    /* optimal keys are the fastest path: only a single uint32_t comparison for all shader module variants */
    if (STAGE_MASK & STAGE_MASK_OPTIMAL) {
-      if (sa->optimal_key != sb->optimal_key)
+      if (STAGE_MASK & BITFIELD_BIT(MESA_SHADER_MESH)) {
+         if (sa->mesh_optimal_key != sb->mesh_optimal_key)
+            return false;
+      } else if (sa->optimal_key != sb->optimal_key) {
+         return false;
+      }
+      if (unlikely(sa->shader_keys_optimal.nonseamless_stages || sb->shader_keys_optimal.nonseamless_stages) &&
+          memcmp(sa->shader_keys_optimal.nonseamless_cube_mask, sb->shader_keys_optimal.nonseamless_cube_mask,
+                 sizeof(sa->shader_keys_optimal.nonseamless_cube_mask)))
          return false;
       if (STAGE_MASK & STAGE_MASK_OPTIMAL_SHADOW) {
          if (sa->shadow != sb->shadow)
@@ -455,35 +468,38 @@ equals_gfx_pipeline_state_func
 zink_get_gfx_pipeline_eq_func(struct zink_screen *screen, struct zink_gfx_program *prog)
 {
    if (prog->shaders[MESA_SHADER_MESH])
-      return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_VERTEX_INPUT_PCP>(prog, screen->optimal_keys);
+      return get_optimal_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_VERTEX_INPUT_PCP,
+                                                    BITFIELD_BIT(MESA_SHADER_MESH) | BITFIELD_BIT(MESA_SHADER_FRAGMENT)>(
+         true, prog->shaders[MESA_SHADER_FRAGMENT]->fs.legacy_shadow_mask > 0);
+   const bool optimal = prog->optimal_keys || prog->is_separable;
    if (screen->info.have_EXT_extended_dynamic_state) {
       if (screen->info.have_EXT_extended_dynamic_state2) {
          if (screen->info.have_EXT_extended_dynamic_state3) {
             if (screen->info.have_EXT_vertex_input_dynamic_state) {
                if (screen->info.dynamic_state2_feats.extendedDynamicState2PatchControlPoints)
-                  return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_VERTEX_INPUT_PCP>(prog, screen->optimal_keys);
+                  return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_VERTEX_INPUT_PCP>(prog, optimal);
                else
-                  return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_VERTEX_INPUT>(prog, screen->optimal_keys);
+                  return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_VERTEX_INPUT>(prog, optimal);
             } else {
                if (screen->info.dynamic_state2_feats.extendedDynamicState2PatchControlPoints)
-                  return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_STATE3_PCP>(prog, screen->optimal_keys);
+                  return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_STATE3_PCP>(prog, optimal);
                else
-                  return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_STATE3>(prog, screen->optimal_keys);
+                  return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_STATE3>(prog, optimal);
             }
          }
          if (screen->info.have_EXT_vertex_input_dynamic_state) {
             if (screen->info.dynamic_state2_feats.extendedDynamicState2PatchControlPoints)
-               return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_VERTEX_INPUT2_PCP>(prog, screen->optimal_keys);
+               return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_VERTEX_INPUT2_PCP>(prog, optimal);
             else
-               return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_VERTEX_INPUT2>(prog, screen->optimal_keys);
+               return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_VERTEX_INPUT2>(prog, optimal);
          } else {
             if (screen->info.dynamic_state2_feats.extendedDynamicState2PatchControlPoints)
-               return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_STATE2_PCP>(prog, screen->optimal_keys);
+               return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_STATE2_PCP>(prog, optimal);
             else
-               return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_STATE2>(prog, screen->optimal_keys);
+               return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_STATE2>(prog, optimal);
          }
       }
-      return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_STATE>(prog, screen->optimal_keys);
+      return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_DYNAMIC_STATE>(prog, optimal);
    }
-   return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_NO_DYNAMIC_STATE>(prog, screen->optimal_keys);
+   return get_gfx_pipeline_stage_eq_func<ZINK_PIPELINE_NO_DYNAMIC_STATE>(prog, optimal);
 }

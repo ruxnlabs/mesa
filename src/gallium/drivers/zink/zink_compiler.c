@@ -4200,7 +4200,7 @@ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shad
 
       /* TODO: use a separate mem ctx here for ralloc */
 
-      if (!screen->optimal_keys) {
+      if (!screen->optimal_keys || screen->optimal_keys_with_emulation) {
          switch (zs->info.stage) {
          case MESA_SHADER_VERTEX: {
             uint32_t decomposed_attrs = 0, decomposed_attrs_without_w = 0;
