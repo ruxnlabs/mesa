@@ -409,6 +409,8 @@ kk_nir_mesh_prepass(nir_shader *task, nir_shader *mesh, unsigned *record_bytes,
    task->info.stage = MESA_SHADER_COMPUTE;
    task->info.next_stage = MESA_SHADER_NONE;
    task->info.task_payload_size = 0;
+   nir_foreach_variable_with_modes_safe(var, task, nir_var_mem_task_payload)
+      exec_node_remove(&var->node);
    NIR_PASS(_, task, nir_opt_dce);
 
    /* Read application payloads from the record before inserting loads of

@@ -2516,6 +2516,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
    /* Vulkan doesn't enforce a fragment shader to build pipelines. We may need
     * to create one. */
    nir_shader *nir_shaders[shader_count + 2u];
+   memset(nir_shaders, 0, sizeof(nir_shaders));
    struct kk_shader *shaders[shader_count + 2u];
    memset(shaders, 0, sizeof(shaders));
 
