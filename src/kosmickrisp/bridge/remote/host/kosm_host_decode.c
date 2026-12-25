@@ -2396,7 +2396,7 @@ create_counter_heap(struct kh_ctx *c, const struct kosm_create_counter_heap *p,
 {
    if (arg || p->pad)
       return KOSM_ERR_OP;
-   if (p->count == 0 || p->count > 65536u)
+   if (p->count == 0 || p->count > 4096u) /* Metal makes none larger */
       return KOSM_ERR_RANGE;
    struct kh_obj *o;
    uint32_t err = new_obj(c, p->id, KH_COUNTER_HEAP, &o);
