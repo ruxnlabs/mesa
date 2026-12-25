@@ -246,6 +246,7 @@ struct kh_obj {
    bool multi_draw;                   /* a pipeline S_MULTI_DRAW may use, whole or one by one */
    bool mesh;                         /* a pipeline of CREATE_MESH_PIPELINE */
    /* a render pipeline's attachment formats, which a pass must have (pass_fits) */
+   bool bare;                         /* a render pipeline that names no attachment */
    bool ds_fixed;                     /* depth and stencil too: Metal's classic vertex pipelines */
    uint16_t color_format[KOSM_MAX_COLOR];
    uint16_t depth_format, stencil_format;

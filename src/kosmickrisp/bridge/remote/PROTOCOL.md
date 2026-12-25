@@ -826,7 +826,11 @@ whose pipeline was built for other attachments than the pass has is `KOSM_ERR_ST
 it reaches Metal: each of the eight colour slots wants the very format the pass has there (sRGB and
 not are two), and none where the pass has none. Depth and stencil are held against it only for a
 `CREATE_RENDER_PIPELINE` with a logic operation, whose Metal descriptor names them; elsewhere a pass
-may have either. A pipeline that does not rasterize goes with any attachments. A mesh
+may have either. A pipeline that does not rasterize goes with any attachments and any sample count.
+One that was to rasterize and names no attachment at all, neither colour nor depth nor stencil, is
+skipped and counted in a pass that has colours: a static `rasterizerDiscardEnable` leaves a Vulkan
+driver without formats, and that draw is valid. A guest that needs what its vertex function writes
+to memory sends a function that returns nothing for it, which does not rasterize. A mesh
 draw whose groups a logic pipeline does not take (more threads than its functions allow, or no multiple
 of the execution width where `CREATE_MESH_PIPELINE` promised one) is skipped and counted. A binding
 that was never set or lies past the table's `max_buffers`, one set to address 0, and a stage without a table lead to memory of the context's
