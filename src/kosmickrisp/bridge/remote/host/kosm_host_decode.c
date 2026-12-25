@@ -3938,13 +3938,21 @@ att_store_ok(enum kh_att_kind kind, uint32_t store, bool resolve)
    }
 }
 
+/* Whether Metal takes the texture's type as a render attachment or resolve target. */
+static bool
+att_type_ok(const struct kh_obj *t)
+{
+   return t->type != MTL_TEXTURE_TYPE_1D &&
+          t->type != MTL_TEXTURE_TYPE_1D_ARRAY &&
+          t->type != MTL_TEXTURE_TYPE_TEXTURE_BUFFER;
+}
+
 /* Whether Metal draws into the texture as this kind of attachment. */
 static bool
 att_format_ok(enum kh_att_kind kind, const struct kh_obj *t)
 {
    const struct kh_format *f = kh_format(t->format);
-   if (!f || !t->target || t->type == MTL_TEXTURE_TYPE_1D ||
-       t->type == MTL_TEXTURE_TYPE_1D_ARRAY || t->type == MTL_TEXTURE_TYPE_TEXTURE_BUFFER)
+   if (!f || !t->target || !att_type_ok(t))
       return false;
    switch (kind) {
    case KH_ATT_COLOR:
@@ -3995,9 +4003,10 @@ att_check(struct kh_stream *s, const struct kosm_attachment *a, enum kh_att_kind
       if (a->resolve_filter > (kind == KH_ATT_DEPTH ? 2u : kind == KH_ATT_STENCIL ? 1u : 0u))
          return KOSM_ERR_RANGE;
       /* a resolve: multisampled into one sample, the same format, the
-       * render area and layers inside the resolve level; none of integers */
+       * render area and layers inside the resolve level; none of integers.
+       * Resolve destinations do not require MTLTextureUsageRenderTarget. */
       if (t->samples < 2 || rt->samples != 1 || ms_type(rt->type) ||
-          rt->format != t->format || !att_format_ok(kind, rt) ||
+          rt->format != t->format || !att_type_ok(rt) ||
           (kind == KH_ATT_COLOR && kh_format(t->format)->cls != KH_FMT_FLOAT) ||
           att_fits(rt, a->resolve_level, a->resolve_slice, b))
          return KOSM_ERR_RANGE;

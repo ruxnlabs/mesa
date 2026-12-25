@@ -20,8 +20,9 @@ struct at_one {
 #define AT_TWO_DS       4u             /* the stencil in a texture of its own */
 #define AT_LAYERS       8u             /* from slice 2 on four layers of four */
 #define AT_NO_USAGE     16u            /* textures without RenderTarget usage */
-#define AT_FILTER       32u            /* resolve filter 2 */
-#define AT_FENCE        64u            /* fences with other encoders' stages */
+#define AT_FILTER           32u        /* resolve filter 2 */
+#define AT_FENCE            64u        /* fences with other encoders' stages */
+#define AT_NO_RESOLVE_USAGE 128u       /* resolve texture without RenderTarget usage */
 
 struct at_case {
    const char *name;
@@ -41,6 +42,7 @@ static const struct at_case at_cases[] = {
    {"colour, no store", false, {BG, 1, 0}},
    {"colour unknown, then store", false, {BG, 1, 4, 0, 2}},
    {"colour resolved", false, {BG, 4, 2, 1}},
+   {"colour resolved into non-render-target", false, {BG, 4, 2, 1}, {0}, {0}, AT_NO_RESOLVE_USAGE},
    {"colour kept and resolved", false, {BG, 4, 3, 1}},
    {"colour unknown, resolved late", false, {BG, 4, 4, 1, 4}},
    {"colour unknown to the end", false, {BG, 4, 4, 1}},
@@ -89,10 +91,11 @@ at_input(const struct at_case *k)
    struct sb *b = sb_new();
    const struct at_one *one[3] = {&k->color, &k->depth, &k->stencil};
    const uint32_t usage = k->how & AT_NO_USAGE ? 1 : 5, layers = k->how & AT_LAYERS ? 4 : 1;
+   const uint32_t resolve_usage = k->how & AT_NO_RESOLVE_USAGE ? 1 : usage;
    for (uint32_t i = 0; i < 3; i++)
       if (one[i]->format) {
          sb_texture(b, 10 + i, one[i]->format, one[i]->samples, layers, usage);
-         sb_texture(b, 20 + i, one[i]->resolve == 2 ? 81 : one[i]->format, 1, layers, usage);
+         sb_texture(b, 20 + i, one[i]->resolve == 2 ? 81 : one[i]->format, 1, layers, resolve_usage);
       }
    const struct kosm_create_sync fence = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(fence), KOSM_SYNC_FENCE), .id = 30};
