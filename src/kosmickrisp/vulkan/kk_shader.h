@@ -282,4 +282,19 @@ VkResult kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
 void kk_cmd_bind_compute_shader(struct kk_cmd_buffer *cmd,
                                 struct kk_shader *shader);
 
+#if KK_RAY_QUERY && KK_AIR
+struct spirv_to_nir_options
+kk_rt_spirv_options(const struct vk_pipeline_robustness_state *rs);
+
+void kk_rt_lower_stage_descriptors(
+   struct kk_device *dev, nir_shader *nir,
+   const struct vk_pipeline_robustness_state *rs, uint32_t set_layout_count,
+   struct vk_descriptor_set_layout *const *set_layouts,
+   uint32_t *used_tex_sets_mask_out);
+
+VkResult kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir,
+                                    bool ray_query,
+                                    mtl_compute_pipeline_state **pipe_out);
+#endif
+
 #endif /* KK_SHADER_H */

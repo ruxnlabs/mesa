@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 set -eu
 
-ALL_CASES="direct indirect count count-skip task compute-barrier task-side-effects payload16k shared32k large-grid spill-mixed clip-cull multiview conditional resubmit pipeline-switch queries edge-draws link-errors cts-layouts"
+ALL_CASES="direct indirect count count-skip task compute-barrier task-side-effects payload16k shared32k large-grid spill-mixed clip-cull multiview conditional resubmit pipeline-switch queries edge-draws link-errors cts-layouts global-invocation-id provoking-last lines"
 
 if [ "$#" -eq 0 ]; then
     # shellcheck disable=SC2086
@@ -42,6 +42,12 @@ shaders_for_case() {
             echo "emit.task quad.vert triangle.mesh triangle.frag payload.mesh neg_payload20k.task neg_payload20k.mesh neg_shared40k.task neg_clip_read.frag" ;;
         cts-layouts)
             echo "cts_perprim256.mesh cts_perprim256.frag cts_pos_comp.mesh triangle.frag cts_over32kb_vert.mesh cts_over32kb_vert.frag cts_over32kb_prim.mesh cts_over32kb_prim.frag cts_io16.mesh cts_io16.frag" ;;
+        global-invocation-id)
+            echo "global_id.mesh global_id.task global_id_pair.task global_id_record.task global_id_task.mesh flat.frag" ;;
+        provoking-last)
+            echo "provoking_tri.mesh provoking_tri_split.mesh provoking_clip.mesh provoking_spill.mesh provoking_spill.frag provoking_spill_flat.mesh provoking_spill_flat.frag provoking_line.mesh provoking_line_split.mesh flat.frag" ;;
+        lines)
+            echo "line.mesh line.vert flat.frag" ;;
         *)
             echo "unknown case: $1" >&2
             exit 2 ;;

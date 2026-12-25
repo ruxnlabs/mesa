@@ -1707,18 +1707,25 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
       return KOSM_ERR_RANGE;
    }
    struct kosm_create_library rec = *l;
-   if (c->host->pipe_async) {
+   struct kh_pipe_async *pa = c->host->pipe_async;
+   if (pa) {
       /* Fast hit stays synchronous on the ring thread. */
       o->mtl = kosm_host_library_lookup(c->host->pipelines, &rec, copy);
       if (o->mtl) {
          free(copy);
          return publish(c, o);
       }
-      struct kh_pipe_job *j = calloc(1, sizeof(*j));
+      /* Too much waits for the workers already: this one here, which holds the
+       * ring back until they have caught up a little. */
+      const bool taken = pipe_blob_take(pa, l->size);
+      struct kh_pipe_job *j = taken ? calloc(1, sizeof(*j)) : NULL;
+      if (taken && !j)
+         pipe_blob_give(pa, l->size);
       if (j) {
          atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
          err = publish(c, o);
          if (err) {
+            pipe_blob_give(pa, l->size);
             free(j);
             free(copy);
             return err;
@@ -2903,6 +2910,7 @@ struct kh_rp_att_sig {
    uint8_t init_store;
    uint8_t eff_store;
    bool resolve;
+   void *resolve_mtl;
 };
 
 /* what an attachment is, as S_STORE_ACTION's arg names it */
@@ -2956,7 +2964,6 @@ struct kh_stream {
    uint32_t compute_max_threads;      /* the set pipeline's */
    void *compute_table;               /* the compute encoder's, NULL: none yet */
    uint32_t render_tables;            /* the render encoder's stages that have one */
-   bool said_threads;
    struct kh_table_state *cur_table;
    struct kh_table_state tables[MAX_TABLES];
    uint32_t tables_used;
@@ -3932,13 +3939,21 @@ att_store_ok(enum kh_att_kind kind, uint32_t store, bool resolve)
    }
 }
 
+/* Whether Metal takes the texture's type as a render attachment or resolve target. */
+static bool
+att_type_ok(const struct kh_obj *t)
+{
+   return t->type != MTL_TEXTURE_TYPE_1D &&
+          t->type != MTL_TEXTURE_TYPE_1D_ARRAY &&
+          t->type != MTL_TEXTURE_TYPE_TEXTURE_BUFFER;
+}
+
 /* Whether Metal draws into the texture as this kind of attachment. */
 static bool
 att_format_ok(enum kh_att_kind kind, const struct kh_obj *t)
 {
    const struct kh_format *f = kh_format(t->format);
-   if (!f || !t->target || t->type == MTL_TEXTURE_TYPE_1D ||
-       t->type == MTL_TEXTURE_TYPE_1D_ARRAY || t->type == MTL_TEXTURE_TYPE_TEXTURE_BUFFER)
+   if (!f || !t->target || !att_type_ok(t))
       return false;
    switch (kind) {
    case KH_ATT_COLOR:
@@ -3989,9 +4004,10 @@ att_check(struct kh_stream *s, const struct kosm_attachment *a, enum kh_att_kind
       if (a->resolve_filter > (kind == KH_ATT_DEPTH ? 2u : kind == KH_ATT_STENCIL ? 1u : 0u))
          return KOSM_ERR_RANGE;
       /* a resolve: multisampled into one sample, the same format, the
-       * render area and layers inside the resolve level; none of integers */
+       * render area and layers inside the resolve level; none of integers.
+       * Resolve destinations do not require MTLTextureUsageRenderTarget. */
       if (t->samples < 2 || rt->samples != 1 || ms_type(rt->type) ||
-          rt->format != t->format || !att_format_ok(kind, rt) ||
+          rt->format != t->format || !att_type_ok(rt) ||
           (kind == KH_ATT_COLOR && kh_format(t->format)->cls != KH_FMT_FLOAT) ||
           att_fits(rt, a->resolve_level, a->resolve_slice, b))
          return KOSM_ERR_RANGE;
@@ -4062,6 +4078,7 @@ att_validate_sig(struct kh_stream *s, const struct kosm_attachment *a,
       .init_store = (uint8_t)store,
       .eff_store = (uint8_t)store,
       .resolve = rt != NULL,
+      .resolve_mtl = rt ? rt->mtl : NULL,
    };
    *load_out = (a->actions >> KOSM_ATT_LOAD_SHIFT) & 3;
    *resolve_out = rt != NULL;
@@ -4097,8 +4114,7 @@ pass_check(struct kh_stream *s, const struct kh_rp_sig *sig,
          return KOSM_ERR_RANGE;
       }
       if (sig->depth.resolve && sig->stencil.resolve &&
-          (kh_obj_get(s->c, depth->resolve_texture, KH_TEXTURE)->mtl !=
-              kh_obj_get(s->c, stencil->resolve_texture, KH_TEXTURE)->mtl ||
+          (sig->depth.resolve_mtl != sig->stencil.resolve_mtl ||
            depth->resolve_level != stencil->resolve_level ||
            depth->resolve_slice != stencil->resolve_slice)) {
          snprintf(s->why, sizeof(s->why), "depth and stencil resolved into two places");
@@ -4334,8 +4350,7 @@ render_begin(struct kh_stream *s)
       touched_color |= 1u << i;
       err = att_setup(s, ad, a, KH_ATT_COLOR, b, &samples);
       if (!err && (a->actions & KOSM_ATT_CLEAR)) {
-         struct kh_obj *t = kh_obj_get(s->c, a->texture, KH_TEXTURE);
-         const struct kh_format *f = kh_format(t->format);
+         const struct kh_format *f = kh_format(next_sig.color[i].format);
          struct mtl_clear_color cc;
          for (int k = 0; k < 4; k++) {
             uint32_t w = clear[k];
@@ -4424,19 +4439,27 @@ render_begin(struct kh_stream *s)
    return err;
 }
 
+/* A draw or dispatch left out: the helper's count, and the one the guest sees,
+ * which the encode threads of all the context's queues write. */
+static void
+count_skipped(struct kh_stream *s)
+{
+   atomic_fetch_add(&s->c->host->st.refusals, 1);
+   atomic_fetch_add((_Atomic uint64_t *)&s->c->hdr->refusals, 1);
+}
+
 /* A dispatch whose group is larger than its pipeline's
- * maxTotalThreadsPerThreadgroup: counted as a refusal (a non-fatal
- * skip), said once a stream. */
+ * maxTotalThreadsPerThreadgroup: counted as a refusal (a non-fatal skip),
+ * and said the 1st, 2nd, 4th, 8th ... time in the context. */
 static uint32_t
 skip_dispatch(struct kh_stream *s, uint64_t local)
 {
-   atomic_fetch_add(&s->c->host->st.refusals, 1);
-   if (!s->said_threads) {
-      s->said_threads = true;
+   count_skipped(s);
+   const uint32_t n = atomic_fetch_add_explicit(&s->c->large_groups, 1, memory_order_relaxed) + 1;
+   if (!(n & (n - 1)))
       kh_log(s->c->host, KOSM_HOST_LOG_WARN,
-             "ctx %u: dispatch of %llu threads a group skipped: the pipeline takes %u",
-             s->c->index, (unsigned long long)local, s->compute_max_threads);
-   }
+             "ctx %u: dispatch of %llu threads a group skipped: the pipeline takes %u (%u such dispatches)",
+             s->c->index, (unsigned long long)local, s->compute_max_threads, n);
    return KOSM_ERR_NONE;
 }
 
@@ -4525,8 +4548,7 @@ draw_ready(struct kh_stream *s, uint32_t *err)
    const uint32_t op = kosm_hdr_op(s->rec[0]);
    const bool mesh = op == KOSM_OP_S_DRAW_MESH || op == KOSM_OP_S_DRAW_MESH_INDIRECT;
    if (s->skip_draws || s->render_pipeline->mesh != mesh) {
-      atomic_fetch_add(&s->c->host->st.refusals, 1);
-      s->c->hdr->refusals++;
+      count_skipped(s);
       return false;
    }
    const uint32_t stages = mesh ? DRAW_MESH_STAGES : DRAW_STAGES;
@@ -4546,8 +4568,7 @@ mesh_ready(struct kh_stream *s, uint64_t object_threads, uint64_t mesh_threads, 
       return false;
    if (kosm_host_pipeline_mesh_groups(s->render_pipeline->pl, object_threads, mesh_threads))
       return true;
-   atomic_fetch_add(&s->c->host->st.refusals, 1);
-   s->c->hdr->refusals++;
+   count_skipped(s);
    return false;
 }
 
@@ -4597,7 +4618,7 @@ compute_ready(struct kh_stream *s, uint64_t local, uint32_t *err_out)
          p ? kosm_host_pipeline_max_threads(s->compute_pipeline->pl) : 0;
    }
    if (s->skip_draws) {
-      atomic_fetch_add(&s->c->host->st.refusals, 1);
+      count_skipped(s);
       return false;
    }
    if (local && local > s->compute_max_threads) {
@@ -5481,7 +5502,9 @@ stream_record(struct kh_stream *s, bool *end)
             return KOSM_ERR_RANGE;
       }
       uint64_t ind = kosm_u64_get(d->indirect);
-      uint32_t err = addr_check(s, ind, 12);
+      /* Groups: a grid. Threads: a grid and the group's size, which only the
+       * GPU sees; it runs nothing for a size of 0 or above the pipeline's. */
+      uint32_t err = addr_check(s, ind, groups ? 12 : 24);
       if (err)
          return err;
       if (!compute_ready(s, groups ? (uint64_t)d->local[0] * d->local[1] * d->local[2] : 0, &err))

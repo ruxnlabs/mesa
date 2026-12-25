@@ -1,0 +1,26 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+
+struct ProcPayload {
+   uint hit;
+   uint primId;
+   uint hitKind;
+   uint mode;
+   float hitT;
+   float pad0;
+   float pad1;
+   float pad2;
+   vec4 attr;
+};
+
+layout(location = 0) rayPayloadInEXT ProcPayload payload;
+hitAttributeEXT vec4 hitAttr;
+
+void main()
+{
+   /* In mode 1, ignore the front face (kind 0x42) so Intersection falls
+    * through to report the back face (kind 0x43). */
+   if (payload.mode == 1u && gl_HitKindEXT == 0x42u) {
+      ignoreIntersectionEXT;
+   }
+}

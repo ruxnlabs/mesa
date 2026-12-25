@@ -176,6 +176,64 @@ def main(glslang, airc, metal=None):
                 if rc != 0:
                     print(f"FAIL: {name} (rc={rc})", file=sys.stderr)
                     return rc
+        if metal:
+            # Verify per-primitive and per-vertex flat outputs at the same
+            # location compile to distinct user() names and never collide in
+            # Metal 4 archive lookup (regression test for LAB-194).
+            m_prim, _ = compile_stage(glslang, airc, tmp, "arch_prim", "mesh", """#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+layout(max_vertices = 3, max_primitives = 1) out;
+layout(triangles) out;
+layout(location = 0) perprimitiveEXT out vec4 p_col[];
+void main() {
+    SetMeshOutputsEXT(3, 1);
+    gl_MeshVerticesEXT[0].gl_Position = vec4(-1.0, -1.0, 0.0, 1.0);
+    gl_MeshVerticesEXT[1].gl_Position = vec4( 1.0, -1.0, 0.0, 1.0);
+    gl_MeshVerticesEXT[2].gl_Position = vec4( 0.0,  1.0, 0.0, 1.0);
+    p_col[0] = vec4(0.25, 0.5, 0.75, 1.0);
+    gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+}
+""")
+            f_prim, _ = compile_stage(glslang, airc, tmp, "arch_prim", "frag", """#version 460
+#extension GL_EXT_mesh_shader : require
+layout(location = 0) perprimitiveEXT flat in vec4 in_col;
+layout(location = 0) out vec4 fragColor;
+void main() { fragColor = in_col; }
+""")
+            m_vert, _ = compile_stage(glslang, airc, tmp, "arch_vert", "mesh", """#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+layout(max_vertices = 3, max_primitives = 1) out;
+layout(triangles) out;
+layout(location = 0) flat out vec4 v_col[];
+void main() {
+    SetMeshOutputsEXT(3, 1);
+    gl_MeshVerticesEXT[0].gl_Position = vec4(-1.0, -1.0, 0.0, 1.0);
+    gl_MeshVerticesEXT[1].gl_Position = vec4( 1.0, -1.0, 0.0, 1.0);
+    gl_MeshVerticesEXT[2].gl_Position = vec4( 0.0,  1.0, 0.0, 1.0);
+    vec4 c = vec4(0.25, 0.5, 0.75, 1.0);
+    v_col[0] = c;
+    v_col[1] = c;
+    v_col[2] = c;
+    gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+}
+""")
+            f_vert, _ = compile_stage(glslang, airc, tmp, "arch_vert", "frag", """#version 460
+layout(location = 0) flat in vec4 in_col;
+layout(location = 0) out vec4 fragColor;
+void main() { fragColor = in_col; }
+""")
+            assert Path(f_prim).read_bytes() != Path(f_vert).read_bytes(), (
+                "per-primitive and per-vertex flat fragment metallibs must not collide"
+            )
+            rc = subprocess.run(
+                [metal, "--archive-pair", str(m_prim), str(f_prim),
+                 str(m_vert), str(f_vert)]
+            ).returncode
+            if rc != 0:
+                print(f"FAIL: archive_pair (rc={rc})", file=sys.stderr)
+                return rc
     return 0
 
 

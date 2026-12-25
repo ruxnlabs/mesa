@@ -1,0 +1,31 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+
+struct CallData {
+   uint value;
+   uint tag;
+   uint extra;
+   uint depth;
+};
+
+layout(set = 0, binding = 0, std430) writeonly buffer OutBuf {
+   uvec4 results[];
+} outBuf;
+
+layout(location = 0) callableDataEXT CallData cd;
+
+void main()
+{
+   uint idx = gl_LaunchIDEXT.x;
+   cd.value = idx + 1u;
+   cd.tag = 0u;
+   cd.extra = 0u;
+   cd.depth = 0u;
+
+   /* Callable 0 adds inline SBT record constant. */
+   executeCallableEXT(0u, 0);
+   /* Callable 1 multiplies by inline SBT record factor and invokes callable 0 nested. */
+   executeCallableEXT(1u, 0);
+
+   outBuf.results[idx] = uvec4(cd.value, cd.tag, cd.extra, cd.depth);
+}

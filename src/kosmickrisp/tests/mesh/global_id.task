@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+// A task's own gl_GlobalInvocationID, with a grid known at compile time
+layout(local_size_x = 2) in;
+
+struct Payload {
+    uvec3 id[2];
+    uint count;
+};
+taskPayloadSharedEXT Payload payload;
+
+void main()
+{
+    payload.id[gl_LocalInvocationIndex] = gl_GlobalInvocationID;
+    if (gl_LocalInvocationIndex == 0u)
+        payload.count = 2u;
+    EmitMeshTasksEXT(4, 2, 1);
+}

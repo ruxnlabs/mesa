@@ -20,8 +20,11 @@ struct at_one {
 #define AT_TWO_DS       4u             /* the stencil in a texture of its own */
 #define AT_LAYERS       8u             /* from slice 2 on four layers of four */
 #define AT_NO_USAGE     16u            /* textures without RenderTarget usage */
-#define AT_FILTER       32u            /* resolve filter 2 */
-#define AT_FENCE        64u            /* fences with other encoders' stages */
+#define AT_FILTER           32u        /* resolve filter 2 */
+#define AT_FENCE            64u        /* fences with other encoders' stages */
+#define AT_NO_RESOLVE_USAGE 128u       /* resolve texture without RenderTarget usage */
+#define AT_TWO_DS_RESOLVE   256u       /* depth and stencil resolved into two textures */
+#define AT_DESTROY_RACE     512u       /* destroy attachments right after COMMIT */
 
 struct at_case {
    const char *name;
@@ -41,6 +44,7 @@ static const struct at_case at_cases[] = {
    {"colour, no store", false, {BG, 1, 0}},
    {"colour unknown, then store", false, {BG, 1, 4, 0, 2}},
    {"colour resolved", false, {BG, 4, 2, 1}},
+   {"colour resolved into non-render-target", false, {BG, 4, 2, 1}, {0}, {0}, AT_NO_RESOLVE_USAGE},
    {"colour kept and resolved", false, {BG, 4, 3, 1}},
    {"colour unknown, resolved late", false, {BG, 4, 4, 1, 4}},
    {"colour unknown to the end", false, {BG, 4, 4, 1}},
@@ -72,6 +76,7 @@ static const struct at_case at_cases[] = {
    {"no render target", true, {BG, 1, 1}, {0}, {0}, AT_NO_USAGE},
    {"one texture as two colours", true, {BG, 1, 1}, {0}, {0}, AT_TWICE},
    {"two textures of depth and stencil", true, {0}, {ZS, 1, 1}, {ZS, 1, 1}, AT_TWO_DS},
+   {"depth and stencil resolved into two places", true, {0}, {ZS, 4, 2, 1}, {ZS, 4, 2, 1}, AT_TWO_DS_RESOLVE},
    {"layers past the slices", true, {BG, 1, 1}, {0}, {0}, AT_LAYERS},
    {"late colour custom depth store", true, {BG, 1, 4, 0, 6}, {0}, {0}, 0, "18-late-store-5-refused"},
    {"late colour resolve without a texture", true, {BG, 4, 4, 0, 3}},
@@ -89,10 +94,11 @@ at_input(const struct at_case *k)
    struct sb *b = sb_new();
    const struct at_one *one[3] = {&k->color, &k->depth, &k->stencil};
    const uint32_t usage = k->how & AT_NO_USAGE ? 1 : 5, layers = k->how & AT_LAYERS ? 4 : 1;
+   const uint32_t resolve_usage = k->how & AT_NO_RESOLVE_USAGE ? 1 : usage;
    for (uint32_t i = 0; i < 3; i++)
       if (one[i]->format) {
          sb_texture(b, 10 + i, one[i]->format, one[i]->samples, layers, usage);
-         sb_texture(b, 20 + i, one[i]->resolve == 2 ? 81 : one[i]->format, 1, layers, usage);
+         sb_texture(b, 20 + i, one[i]->resolve == 2 ? 81 : one[i]->format, 1, layers, resolve_usage);
       }
    const struct kosm_create_sync fence = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(fence), KOSM_SYNC_FENCE), .id = 30};
@@ -108,10 +114,13 @@ at_input(const struct at_case *k)
          continue;
       /* a depth and stencil texture is both attachments */
       const uint32_t t = i == 2 && k->depth.format == ZS && !(k->how & AT_TWO_DS) ? 1 : i;
+      const uint32_t rt =
+         i == 2 && k->depth.format == ZS && !(k->how & (AT_TWO_DS | AT_TWO_DS_RESOLVE)) ? 1 : i;
       const struct kosm_attachment a = {
-         .texture = 10 + t, .resolve_texture = one[i]->resolve ? 20 + t : 0,
+         .texture = 10 + t, .resolve_texture = one[i]->resolve ? 20 + rt : 0,
          .slice = k->how & AT_LAYERS ? 2 : 0,
-         .actions = (uint8_t)(1u << KOSM_ATT_LOAD_SHIFT | one[i]->store << KOSM_ATT_STORE_SHIFT |
+         .actions = (uint8_t)((k->how & AT_DESTROY_RACE ? 2u : 1u) << KOSM_ATT_LOAD_SHIFT |
+                              one[i]->store << KOSM_ATT_STORE_SHIFT |
                               (one[i]->resolve ? KOSM_ATT_RESOLVE : 0)),
          .resolve_filter = k->how & AT_FILTER ? 2 : 0,
       };
@@ -122,9 +131,17 @@ at_input(const struct at_case *k)
          mask |= 2;
       }
    }
-   const uint32_t bytes = sizeof(r.b) + n * sizeof(r.a[0]);
+   const uint32_t clear_words =
+      k->how & AT_DESTROY_RACE
+         ? (one[0]->format ? 4u : 0u) + (one[1]->format ? 1u : 0u) + (one[2]->format ? 1u : 0u)
+         : 0u;
+   const uint32_t bytes = sizeof(r.b) + n * sizeof(r.a[0]) + clear_words * 4u;
    r.b.hdr = KOSM_HDR(KOSM_OP_S_RENDER_BEGIN, bytes / 4, mask);
-   sb_put(b, &r, bytes);
+   sb_put(b, &r, sizeof(r.b) + n * sizeof(r.a[0]));
+   if (clear_words) {
+      uint32_t zeros[6] = {0};
+      sb_put(b, zeros, clear_words * 4u);
+   }
    struct kosm_s_fence f = {.fence = 30, .stages = MTL_STAGE_DISPATCH};
    if (k->how & AT_FENCE) {
       f.hdr = KOSM_HDR(KOSM_OP_S_FENCE_WAIT, KOSM_WORDS(f), 0);
@@ -139,6 +156,17 @@ at_input(const struct at_case *k)
       sb_word(b, KOSM_OP_S_STORE_ACTION, KOSM_STORE_ARG(0, 5, 1));
    sb_word(b, KOSM_OP_S_END_ENCODER, 0);
    sb_commit(b, 0, 0);
+   if (k->how & AT_DESTROY_RACE) {
+      uint32_t d[7] = {0};
+      uint32_t cnt = 1;
+      for (uint32_t i = 0; i < 3; i++)
+         if (one[i]->format) {
+            d[cnt++] = 10 + i;
+            d[cnt++] = 20 + i;
+         }
+      d[0] = KOSM_HDR(KOSM_OP_DESTROY, cnt, cnt - 1);
+      sb_event(b, KOSM_DUMP_R, 0, 0, d, cnt * 4u);
+   }
    return b;
 }
 #undef Z32
@@ -171,6 +199,24 @@ test_attachments(const char *dir)
          }
       }
       sb_free(b);
+   }
+   if (!dir) {
+      /* Concurrent DESTROY of colour/depth-stencil resolve textures immediately
+       * after COMMIT must not race with render_begin() / pass_check(). */
+      static const struct at_case race_case = {
+         "depth and stencil resolved then destroyed", false,
+         {80, 4, 2, 1}, {260, 4, 2, 1}, {260, 4, 2, 1}, AT_DESTROY_RACE, NULL,
+      };
+      struct sb *rb = at_input(&race_case);
+      for (uint32_t r = 0; r < 64; r++) {
+         const struct outcome o = play(&rb->in, 0, rb->in.n);
+         if (!o.sentinel) {
+            fprintf(stderr, "attachments: %s (round %u): helper lost\n", race_case.name, r);
+            bad++;
+            break;
+         }
+      }
+      sb_free(rb);
    }
    kosm_host_stop(H);
    if (bad)

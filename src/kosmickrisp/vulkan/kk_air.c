@@ -38,6 +38,7 @@ struct kk_air_state {
    bool centroid[VARYING_SLOT_MAX];
    bool sample[VARYING_SLOT_MAX];
    bool interpolated[VARYING_SLOT_MAX];
+   bool per_primitive[VARYING_SLOT_MAX];
    /* Read at an offset or at a sample by its number somewhere: every read
     * of the location is left a load_interpolated_input, which src/air
     * writes as a call on Metal's interpolant<T, P>. */
@@ -200,11 +201,23 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_load_per_primitive_input: {
       if (b->shader->info.stage != MESA_SHADER_FRAGMENT)
          return false;
-      /* Metal passes a primitive attribute directly as a flat fragment input. */
+      nir_io_semantics io = nir_intrinsic_io_semantics(intr);
+      unsigned first = 0, slots = MAX2(io.num_slots, 1);
+      if (nir_src_is_const(intr->src[0])) {
+         first = nir_src_as_uint(intr->src[0]);
+         slots = first + 1;
+      }
+      for (unsigned s = first; s < slots; s++) {
+         if (io.location + s < VARYING_SLOT_MAX)
+            state->per_primitive[io.location + s] = true;
+      }
+      /* Metal passes a primitive attribute directly as a flat fragment input,
+       * using a distinct user(prim_locnN) name so per-primitive and per-vertex
+       * fragment shaders never alias in Metal's pipeline compiler/archive. */
       nir_def *value = nir_load_input(
          b, intr->def.num_components, intr->def.bit_size, intr->src[0].ssa,
          .base = nir_intrinsic_base(intr), .component = nir_intrinsic_component(intr),
-         .dest_type = nir_intrinsic_dest_type(intr), .io_semantics = nir_intrinsic_io_semantics(intr));
+         .dest_type = nir_intrinsic_dest_type(intr), .io_semantics = io);
       nir_def_replace(&intr->def, value);
       return true;
    }
@@ -385,6 +398,7 @@ add_io_variables(nir_shader *nir, struct kk_air_state *state)
                                       : INTERP_MODE_FLAT;
          var->data.centroid = state->centroid[location];
          var->data.sample = state->sample[location];
+         var->data.per_primitive = state->per_primitive[location];
       }
    }
    if (out[VARYING_SLOT_CLIP_DIST1].components &&

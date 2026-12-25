@@ -2908,9 +2908,9 @@ test_copy_compact(void)
          "cmdCopyQueryPoolResults mismatch: (%" PRIu64 ",%" PRIu64
          ") (%" PRIu64 ",%" PRIu64 ")",
          copied[0], copied[1], copied[2], copied[3]);
-   CHECK(serial_res[0] == 0 && serial_res[1] == 1,
-         "serialization query expected (0, avail=1), got (%" PRIu64 ", %" PRIu64
-         ")",
+   CHECK(serial_res[0] >= 128 && serial_res[1] == 1,
+         "serialization query expected (>=128, avail=1), got (%" PRIu64
+         ", %" PRIu64 ")",
          serial_res[0], serial_res[1]);
 
    /* CLONE BLAS (into GENERIC type) + COMPACT BLAS (at exact compact_sz[0]) */

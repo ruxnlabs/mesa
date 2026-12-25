@@ -67,6 +67,7 @@
 #define KOSM_PIPELINE_GENERATIONS 128
 #define KOSM_PIPELINE_STORE_MB    512
 #define KOSM_PIPELINE_LIB_CACHE_MAX 256u
+#define KOSM_PIPELINE_LIB_CACHE_BYTES (512ull << 20) /* and no more than this of blobs */
 #define KOSM_PIPELINE_ARCHIVE_QUEUE_MAX 128u
 #define KOSM_PIPELINE_STORE_VERSION "1"
 #define KOSM_PIPELINE_EXT         "mtl4archive"
@@ -145,6 +146,8 @@ struct kosm_host_pipelines {
    os_unfair_lock lib_lock;
    NSMutableDictionary<NSData *, id<MTLLibrary>> *libraries;
    NSMutableOrderedSet<NSData *> *libraries_lru;
+   NSMutableDictionary<NSData *, NSNumber *> *library_sizes; /* the blobs' bytes */
+   uint64_t library_bytes;       /* their sum */
    NSUInteger lib_cache_max;
    os_unfair_lock recent_lock;
    struct recent_render *recent;
@@ -543,6 +546,8 @@ purge_libraries(struct kosm_host_pipelines *p)
       if (p->libraries.count > 0) {
          [p->libraries removeAllObjects];
          [p->libraries_lru removeAllObjects];
+         [p->library_sizes removeAllObjects];
+         p->library_bytes = 0;
       }
       os_unfair_lock_unlock(&p->lib_lock);
    }
@@ -800,6 +805,7 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       p->recent_lock = OS_UNFAIR_LOCK_INIT;
       p->libraries = [NSMutableDictionary dictionary];
       p->libraries_lru = [NSMutableOrderedSet orderedSet];
+      p->library_sizes = [NSMutableDictionary dictionary];
       p->lib_cache_max = KOSM_PIPELINE_LIB_CACHE_MAX;
       const char *lib_max = getenv("GUESTHOUSE_KOSM_LIB_CACHE_MAX");
       if (lib_max && *lib_max) {
@@ -996,8 +1002,13 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
       } else if (p->lib_cache_max > 0) {
          p->libraries[k] = lib;
          [p->libraries_lru addObject:k];
-         while (p->libraries_lru.count > p->lib_cache_max) {
+         p->library_sizes[k] = @(rec->size);
+         p->library_bytes += rec->size;
+         while (p->libraries_lru.count > p->lib_cache_max ||
+                p->library_bytes > KOSM_PIPELINE_LIB_CACHE_BYTES) {
             NSData *evict = [p->libraries_lru objectAtIndex:0];
+            p->library_bytes -= p->library_sizes[evict].unsignedLongLongValue;
+            [p->library_sizes removeObjectForKey:evict];
             [p->libraries removeObjectForKey:evict];
             [p->libraries_lru removeObjectAtIndex:0];
          }
@@ -1167,8 +1178,12 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
       atomic_store_explicit(&pl->state, PL_BUILT, memory_order_release);
    } else {
       atomic_fetch_add(&p->st.refused, 1);
-      fprintf(stderr, "kosm: %s pipeline refused: %s\n", what,
-              err ? err.localizedDescription.UTF8String : "no function");
+      if (err)
+         fprintf(stderr, "kosm: %s pipeline refused: %s (%s:%ld)\n", what,
+                 err.localizedDescription.UTF8String, err.domain.UTF8String,
+                 (long)err.code);
+      else
+         fprintf(stderr, "kosm: %s pipeline refused: no function\n", what);
       atomic_store_explicit(&pl->state, PL_REFUSED, memory_order_release);
    }
    atomic_fetch_add(&p->generation, 1);
@@ -1576,8 +1591,14 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
          d.alphaToCoverageState = (pl_arg & 8u) ? MTL4AlphaToCoverageStateEnabled
                                                 : MTL4AlphaToCoverageStateDisabled;
          fill_color_attachments(d.colorAttachments, r.color_format, r.blend, pl_arg);
+         /* Bypass MTL4 binary archives for mesh pipelines: Metal's archive
+          * lookup hits a process-poisoning AGXMetal ICE (code 3) when an
+          * archived mesh pipeline and a newly compiled mesh pipeline share a
+          * fragment shader with opposite per-primitive / per-vertex input
+          * rates on the same user() name. Skipping archives protects against
+          * both stale on-disk archives and hostile guests. */
          [p->compiler newRenderPipelineStateWithDescriptor:d
-                                       compilerTaskOptions:copy_options(p)
+                                       compilerTaskOptions:nil
                                          completionHandler:^(id<MTLRenderPipelineState> s, NSError *e) {
                                             pl->rasterizes = r.rasterization != 0;
                                             if (os) {
@@ -1586,7 +1607,7 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
                                             }
                                             pl->mesh_most = (uint32_t)s.maxTotalThreadsPerMeshThreadgroup;
                                             pl->mesh_step = pl_arg & 4u ? (uint32_t)s.meshThreadExecutionWidth : 0;
-                                            pipeline_ended(pl, s, e, "mesh", d);
+                                            pipeline_ended(pl, s, e, "mesh", nil);
                                          }];
       }
    };

@@ -484,6 +484,18 @@ as2_range(struct kh_stream *s, uint64_t addr, uint64_t bytes, uint32_t align, vo
    return err;
 }
 
+/* Byte span validated against guest memory and scratch overlap for a checked
+ * geometry with primitives > 0. Covers everything Metal is told to read. */
+static uint64_t
+as2_input_span(const struct kosm_as_geometry *g)
+{
+   if (g->type == KOSM_AS_BOXES)
+      return kh_as2_box_bytes(g);
+   const uint64_t passed = kh_as2_vertex_bytes(g);
+   const uint64_t claimed = kosm_u64_get(g->input_bytes);
+   return claimed > passed ? claimed : passed;
+}
+
 /* Where the addresses of checked geometries lead. No product here passes 64
  * bits: counts are below 2^28 and strides below 2^32. */
 static uint32_t
@@ -495,9 +507,7 @@ as2_geometries_ranges(struct kh_stream *s, const struct kosm_as_geometry *geomet
       if (!n)
          continue;
       const char *what = "input";
-      uint32_t err = as2_range(s, kosm_u64_get(g->input),
-                               g->type == KOSM_AS_BOXES ? (n - 1) * g->stride + 24
-                                                        : kosm_u64_get(g->input_bytes), 4, NULL);
+      uint32_t err = as2_range(s, kosm_u64_get(g->input), as2_input_span(g), 4, NULL);
       if (!err && g->index_type) {
          const uint32_t size = g->index_type == KOSM_AS_INDEX_UINT32 ? 4 : 2;
          what = "indices";
@@ -509,7 +519,7 @@ as2_geometries_ranges(struct kh_stream *s, const struct kosm_as_geometry *geomet
       }
       if (!err && g->data_bytes) {
          what = "data";
-         err = as2_range(s, kosm_u64_get(g->data), (n - 1) * g->data_stride + g->data_bytes, 4, NULL);
+         err = as2_range(s, kosm_u64_get(g->data), kh_as2_data_bytes(g), 4, NULL);
       }
       if (err) {
          snprintf(s->why, sizeof(s->why), "geometry %u: %s", i, what);
@@ -535,15 +545,12 @@ as2_scratch_meets(const struct kosm_as_geometry *geometries, uint32_t count, uin
    for (uint32_t i = 0; bytes && i < count; i++) {
       const struct kosm_as_geometry *g = &geometries[i];
       const uint64_t n = g->primitives;
-      if (n && (as2_meet(scratch, bytes, kosm_u64_get(g->input),
-                         g->type == KOSM_AS_BOXES ? (n - 1) * g->stride + 24
-                                                  : kosm_u64_get(g->input_bytes)) ||
+      if (n && (as2_meet(scratch, bytes, kosm_u64_get(g->input), as2_input_span(g)) ||
                 as2_meet(scratch, bytes, kosm_u64_get(g->indices),
                          !g->index_type ? 0 : 3 * n * (g->index_type == KOSM_AS_INDEX_UINT32 ? 4 : 2)) ||
                 as2_meet(scratch, bytes, kosm_u64_get(g->transform),
                          g->flags & KOSM_AS_GEOMETRY_TRANSFORM ? 48 : 0) ||
-                as2_meet(scratch, bytes, kosm_u64_get(g->data),
-                         g->data_bytes ? (n - 1) * g->data_stride + g->data_bytes : 0)))
+                as2_meet(scratch, bytes, kosm_u64_get(g->data), kh_as2_data_bytes(g))))
          return true;
    }
    return false;

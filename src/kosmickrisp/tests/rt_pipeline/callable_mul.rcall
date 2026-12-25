@@ -1,0 +1,36 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+
+struct CallData {
+   uint value;
+   uint tag;
+   uint extra;
+   uint depth;
+};
+
+layout(shaderRecordEXT) buffer ShaderRecord {
+   uint factor;
+   uint recTag;
+} sbtRec;
+
+layout(location = 0) callableDataInEXT CallData cd;
+layout(location = 1) callableDataEXT CallData nested;
+
+void main()
+{
+   uint fBefore = sbtRec.factor;
+   uint tBefore = sbtRec.recTag;
+   cd.value *= fBefore;
+
+   /* Nested callable to exercise callable stack save/restore + shaderRecordEXT spill. */
+   nested.value = 5u;
+   nested.tag = 0u;
+   nested.extra = 0u;
+   nested.depth = 0u;
+   executeCallableEXT(0u, 1);
+
+   /* Read sbtRec again AFTER nested call to verify parent record ptr survived. */
+   cd.tag |= sbtRec.recTag | (tBefore << 16u);
+   cd.extra = nested.value;
+   cd.depth += nested.depth + 1u;
+}

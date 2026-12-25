@@ -1034,6 +1034,29 @@ kosm_multi_draw_indirect(mtl_render_encoder *encoder,
    return true;
 }
 
+bool
+kosm_multi_draw_needs_split(mtl_render_encoder *encoder, uint32_t max_count)
+{
+   struct kosm_encoder *e = encoder;
+   struct kosm_cmdbuf *cb = e->cb;
+   if (!e->render || cb->encoder != e || !cb->hoist_jump || cb->failed ||
+       !cb->pipeline || !cb->pipeline_multi_draw ||
+       !kosm_device_supports_multi_draw(cb->dev))
+      return false;
+   if (!max_count || max_count > KOSM_MULTI_COMMIT_MOST)
+      return false;
+   const uint32_t chunks =
+      (max_count + KOSM_MULTI_COUNT_MOST - 1u) / KOSM_MULTI_COUNT_MOST;
+   if (chunks > KOSM_MULTI_SLOTS || chunks > 4096u)
+      return false;
+   const uint32_t hoists =
+      util_dynarray_num_elements(&cb->hoists, struct kosm_hoist);
+   return (cb->multi_slots > 0 || cb->multi_waiting > 0 || hoists > 0) &&
+          (chunks > KOSM_MULTI_SLOTS - cb->multi_slots ||
+           max_count > KOSM_MULTI_COMMIT_MOST - cb->multi_waiting ||
+           hoists + chunks > 4096u);
+}
+
 void
 mtl_end_encoding(void *encoder)
 {

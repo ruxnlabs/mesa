@@ -939,6 +939,17 @@ rt_case(uint32_t i, const char **name, uint32_t *got)
    GEOMETRY(KOSM_ERR_RANGE, g->input.lo += 2)
    GEOMETRY(KOSM_ERR_REGION, g->input = kosm_u64_make(0))
    GEOMETRY(KOSM_ERR_REGION, g->input = kosm_u64_make(rt_gpu + RT_BYTES - 32))
+   GEOMETRY(KOSM_ERR_REGION, g->stride = 32, g->input = kosm_u64_make(rt_gpu + RT_BYTES - 76),
+            g->input_bytes = kosm_u64_make(76)) /* non-indexed: Metal needs 3 * stride = 96 */
+   GEOMETRY(0, g->index_type = KOSM_AS_INDEX_UINT16, g->indices = kosm_u64_make(rt_gpu + 1026),
+            g->stride = 0xfffffffcu, g->input = kosm_u64_make(rt_gpu + RT_BYTES - 12),
+            g->input_bytes = kosm_u64_make(12)) /* indexed: exact input_bytes, no stride inflation */
+   GEOMETRY(KOSM_ERR_REGION, *g = (struct kosm_as_geometry){
+               .type = KOSM_AS_BOXES, .primitives = 1, .stride = 0xfffffffcu,
+               .input = kosm_u64_make(rt_gpu + RT_BYTES - 24)})
+   GEOMETRY(KOSM_ERR_REGION, *g = (struct kosm_as_geometry){
+               .type = KOSM_AS_BOXES, .primitives = 1, .stride = 4096,
+               .input = kosm_u64_make(rt_gpu + RT_BYTES - 24)})
    GEOMETRY(KOSM_ERR_REGION, g->input_bytes = kosm_u64_make(UINT64_MAX))
    GEOMETRY(KOSM_ERR_REGION, g->input = kosm_u64_make(UINT64_MAX - 35))
    GEOMETRY(KOSM_ERR_OP, g->indices = kosm_u64_make(rt_gpu + RT_VERTICES))
@@ -960,6 +971,11 @@ rt_case(uint32_t i, const char **name, uint32_t *got)
    GEOMETRY(KOSM_ERR_RANGE, g->data_bytes = 8, g->data_stride = 4, g->data = kosm_u64_make(rt_gpu))
    GEOMETRY(KOSM_ERR_RANGE, g->data_bytes = 4100, g->data_stride = 4100, g->data = kosm_u64_make(rt_gpu))
    GEOMETRY(KOSM_ERR_REGION, g->data_bytes = 4, g->data_stride = 4, g->data = far)
+   GEOMETRY(0, g->data_bytes = 12, g->data_stride = 0xfffffffcu,
+            g->data = kosm_u64_make(rt_gpu + RT_BYTES - 12))
+   GEOMETRY(KOSM_ERR_REGION, g->primitives = 2, g->input_bytes = kosm_u64_make(72),
+            g->data_bytes = 12, g->data_stride = 0xfffffffcu,
+            g->data = kosm_u64_make(rt_gpu + RT_BYTES - 12))
    /* builds */
    BOTTOM(0, b->dst = 101)
    BOTTOM(0, b->dst = 100)

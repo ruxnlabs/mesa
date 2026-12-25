@@ -1,0 +1,51 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_EXT_ray_flags_primitive_culling : require
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+layout(set = 0, binding = 1, std430) buffer OutBuf {
+   uint baseRayFlags;
+   uint stageMode;
+   uint pad0;
+   uint pad1;
+   uint results[];
+} outBuf;
+
+layout(location = 0) rayPayloadEXT uint dummy;
+
+void main()
+{
+   uint x = gl_LaunchIDEXT.x;
+   uint y = gl_LaunchIDEXT.y;
+   uint n = x + gl_LaunchSizeEXT.x * y;
+   uint f = 0u;
+   if ((outBuf.baseRayFlags & 256u) != 0u)
+      f |= gl_RayFlagsSkipTrianglesEXT;
+   if ((outBuf.baseRayFlags & 512u) != 0u)
+      f |= gl_RayFlagsSkipAABBEXT;
+
+   if ((n & 1u) != 0u)
+      f |= gl_RayFlagsOpaqueEXT;
+   else if ((n & 2u) != 0u)
+      f |= gl_RayFlagsNoOpaqueEXT;
+   else if ((n & 64u) != 0u)
+      f |= gl_RayFlagsCullOpaqueEXT;
+   else if ((n & 128u) != 0u)
+      f |= gl_RayFlagsCullNoOpaqueEXT;
+
+   if ((n & 16u) != 0u)
+      f |= gl_RayFlagsCullBackFacingTrianglesEXT;
+   else if ((n & 32u) != 0u)
+      f |= gl_RayFlagsCullFrontFacingTrianglesEXT;
+
+   if ((n & 4u) != 0u)
+      f |= gl_RayFlagsTerminateOnFirstHitEXT;
+   if ((n & 8u) != 0u)
+      f |= gl_RayFlagsSkipClosestHitShaderEXT;
+
+   vec3 origin = vec3((float(x) + 0.5) / float(gl_LaunchSizeEXT.x),
+                      (float(y) + 0.5) / float(gl_LaunchSizeEXT.y), 0.0);
+   vec3 dir = vec3(0.0, 0.0, -1.0);
+   dummy = 0u;
+   traceRayEXT(topLevelAS, f, 0xFFu, 0u, 0u, 0u, origin, 0.0, dir, 9.0, 0);
+}

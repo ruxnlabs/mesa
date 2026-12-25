@@ -1,0 +1,189 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef KK_RT_PIPELINE_H
+#define KK_RT_PIPELINE_H 1
+
+#include "kk_private.h"
+
+#include "kosmickrisp/bridge/mtl_types.h"
+
+#include "vk_pipeline.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+
+struct kk_cmd_buffer;
+struct kk_device;
+struct nir_shader;
+struct vk_pipeline_layout;
+
+#define KK_RT_HANDLE_SIZE               32u
+#define KK_RT_HANDLE_ALIGN              32u
+#define KK_RT_HANDLE_BASE_ALIGN         64u
+#define KK_RT_MAX_SHADER_GROUP_STRIDE   4096u
+#define KK_RT_MAX_RECURSION_DEPTH       4u
+#define KK_RT_MAX_HIT_ATTRIB_SIZE       32u
+#define KK_RT_HANDLE_MAGIC              0x4b4b5254u /* "KKRT" */
+
+#define KK_RT_LOCAL_SIZE                64u
+#define KK_RT_MAX_WORKERS               65536u
+#define KK_RT_MAX_SCRATCH_BYTES         (32u << 20)
+
+/* Per-worker header at offset 0 of each worker's stack slice:
+ *   [0..31]  candidate hit attributes (written by Intersection, read by AnyHit)
+ *   [32..63] committed procedural hit attributes (copied to CHIT frame on hit)
+ */
+#define KK_RT_WORKER_CAND_ATTRIB_OFF    0u
+#define KK_RT_WORKER_COMM_ATTRIB_OFF    32u
+#define KK_RT_WORKER_HEADER_SIZE        64u
+
+/* Per-frame header at offset 0 of each recursive shader's stack frame:
+ *   [0..31]  stage hit attributes (populated for ClosestHit)
+ *   [32..35] return_shader_id
+ *   [36..39] caller_stack_ptr
+ *   [40..43] payload_abs_offset
+ *   [44..47] caller_recursion_depth
+ */
+#define KK_RT_FRAME_HIT_ATTRIB_OFF      0u
+#define KK_RT_FRAME_RETURN_ID_OFF       32u
+#define KK_RT_FRAME_CALLER_SP_OFF       36u
+#define KK_RT_FRAME_PAYLOAD_OFF         40u
+#define KK_RT_FRAME_CALLER_DEPTH_OFF    44u
+#define KK_RT_FRAME_HEADER_SIZE         48u
+
+/* Reserved shader IDs in the Uber-Compute switch-dispatch loop.
+ * Dynamic stage & resume shader IDs start at KK_RT_SHADER_ID_FIRST. */
+#define KK_RT_SHADER_ID_NONE            0u
+#define KK_RT_SHADER_ID_TRAVERSAL       1u
+#define KK_RT_SHADER_ID_FIRST           2u
+
+/* Fixed-width 32-byte shader group handle, identical across Linux/Windows
+ * (LP64/LLP64/i686) and GPU. Contains no raw pointers. */
+struct kk_rt_group_handle {
+   uint32_t magic;
+   uint32_t general_or_chit_id;
+   uint32_t anyhit_id;
+   uint32_t isec_id;
+   uint32_t group_type;
+   uint32_t pipeline_cookie;
+   uint32_t pad[2];
+};
+static_assert(sizeof(struct kk_rt_group_handle) == KK_RT_HANDLE_SIZE,
+              "kk_rt_group_handle must be 32 bytes");
+
+struct kk_rt_sbt_region {
+   uint64_t addr;
+   uint64_t stride;
+   uint64_t size;
+   uint64_t pad;
+};
+static_assert(sizeof(struct kk_rt_sbt_region) == 32,
+              "kk_rt_sbt_region must be 32 bytes");
+
+struct kk_rt_dispatch_params {
+   struct kk_rt_sbt_region raygen;    /* 0 */
+   struct kk_rt_sbt_region miss;      /* 32 */
+   struct kk_rt_sbt_region hit;       /* 64 */
+   struct kk_rt_sbt_region callable;  /* 96 */
+
+   uint64_t stack_base;               /* 128 */
+   uint32_t stack_stride;             /* 136 */
+   uint32_t max_workers;              /* 140 */
+
+   uint32_t launch_width;             /* 144 */
+   uint32_t launch_height;            /* 148 */
+   uint32_t launch_depth;             /* 152 */
+   uint32_t max_recursion_depth;      /* 156 */
+
+   uint64_t indirect_dims_addr;       /* 160 */
+   uint64_t pad;                      /* 168 */
+};
+static_assert(sizeof(struct kk_rt_dispatch_params) == 176,
+              "kk_rt_dispatch_params must be 176 bytes");
+
+struct kk_rt_indirect_prep_args {
+   uint64_t indirect_dims_addr;
+   uint64_t dispatch_out_addr;
+   uint64_t cond_addr;
+   uint32_t max_groups;
+   uint32_t local_size;
+   uint32_t cond_enabled;
+   uint32_t cond_inverted;
+};
+static_assert(sizeof(struct kk_rt_indirect_prep_args) == 40,
+              "kk_rt_indirect_prep_args layout");
+
+struct kk_rt_stage {
+   struct nir_shader *nir;
+   mesa_shader_stage stage;
+   uint32_t shader_id;
+   uint32_t stack_size;
+   struct vk_pipeline_robustness_state robustness;
+};
+
+struct kk_rt_group {
+   VkRayTracingShaderGroupTypeKHR type;
+   uint32_t general_or_chit;
+   uint32_t anyhit;
+   uint32_t isec;
+   struct kk_rt_group_handle handle;
+};
+
+struct kk_rt_pipeline {
+   struct vk_pipeline vk;
+
+   bool is_library;
+   bool dynamic_stack_size;
+   uint32_t pipeline_cookie;
+   uint32_t max_recursion_depth;
+   uint32_t default_stack_size;
+   uint32_t min_stack_size;
+   uint32_t used_tex_sets_mask;
+
+   uint32_t stage_count;
+   struct kk_rt_stage *stages;
+
+   uint32_t group_count;
+   struct kk_rt_group *groups;
+
+   mtl_compute_pipeline_state *uber_pso;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(kk_rt_pipeline, vk.base, VkPipeline,
+                               VK_OBJECT_TYPE_PIPELINE)
+
+#if KK_RAY_QUERY && KK_AIR
+void kk_rt_device_init(struct kk_device *dev);
+void kk_rt_device_finish(struct kk_device *dev);
+
+/* Internal NIR lowering helpers (kk_nir_lower_rt.c) */
+void kk_rt_preprocess_stage(struct kk_device *dev, struct nir_shader *nir,
+                            const struct vk_pipeline_robustness_state *rs,
+                            uint32_t *est_stack_size_out);
+
+uint32_t kk_rt_measure_recursive_stage_stack(const struct nir_shader *nir);
+
+VkResult kk_rt_build_uber_shader(struct kk_device *dev,
+                                 struct kk_rt_pipeline *pipeline,
+                                 const struct vk_pipeline_layout *layout,
+                                 VkPipelineCreateFlags2KHR create_flags,
+                                 struct nir_shader **uber_out);
+
+struct nir_shader *kk_rt_build_indirect_prep_nir(void);
+#else
+static inline void
+kk_rt_device_init(struct kk_device *dev)
+{
+   (void)dev;
+}
+static inline void
+kk_rt_device_finish(struct kk_device *dev)
+{
+   (void)dev;
+}
+#endif
+
+#endif /* KK_RT_PIPELINE_H */

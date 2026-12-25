@@ -628,6 +628,7 @@ struct kh_ctx {
    pthread_mutex_t compile_lock;      /* async library/function/pipeline waiters */
    pthread_cond_t compile_cond;
    _Atomic uint32_t pending_compiles; /* in-flight async compile jobs for this ctx */
+   _Atomic uint32_t large_groups;     /* dispatches skipped for their group's size */
    struct kh_pipe_job *pipe_jobs_head, *pipe_jobs_tail; /* under compl_lock, ordered by ring_pos */
    pthread_mutex_t buf_lock;          /* live KH_BUFFER gpu ranges (addr_check) */
    struct kh_buf_range *bufs;
@@ -824,6 +825,13 @@ void kh_ctx_compile_wake(struct kh_ctx *c);
 uint64_t kh_pipe_job_pos(const struct kh_pipe_job *j);
 bool kh_obj_wait_slow(struct kh_ctx *c, struct kh_obj *o);
 extern uint32_t kh_pipe_async_test_hold_ms;
+/* The bytes of libraries that wait for the pipeline workers, each a copy of up
+ * to 256 MiB: at most this many over all contexts, and always one library. A
+ * guest writes the few words of a CREATE_LIBRARY far faster than Metal takes
+ * what they name. */
+#define KH_PIPE_BLOBS_MOST (512ull << 20)
+/* How many bytes that is now, and the libraries the workers made (fuzz harness). */
+uint64_t kh_pipe_blob_bytes(struct kosm_host *h, uint64_t *jobs);
 
 static inline bool
 kh_obj_wait(struct kh_ctx *c, struct kh_obj *o)
@@ -1074,6 +1082,30 @@ bool kh_x_rt_offered(void *device);
 void kh_x_bind_as(void *table, void *scene, uint32_t binding);
 
 /* RT v2, kosm_host_as2.h. The records' values are checked before. */
+/* Exact byte spans handed to Metal for a checked geometry with primitives > 0.
+ * Counts are below 2^28 and strides below 2^32, so no product passes 64 bits. */
+static inline uint64_t
+kh_as2_box_bytes(const struct kosm_as_geometry *g)
+{
+   return (uint64_t)g->primitives * g->stride;
+}
+
+static inline uint64_t
+kh_as2_vertex_bytes(const struct kosm_as_geometry *g)
+{
+   if (g->index_type == KOSM_AS_INDEX_NONE)
+      return 3ull * g->primitives * g->stride;
+   return kosm_u64_get(g->input_bytes);
+}
+
+static inline uint64_t
+kh_as2_data_bytes(const struct kosm_as_geometry *g)
+{
+   return g->primitives && g->data_bytes
+             ? (uint64_t)(g->primitives - 1) * g->data_stride + g->data_bytes
+             : 0;
+}
+
 /* Fills h->rt and h->as2_empty, or leaves both when Metal has no ray tracing or
  * the helper is not to offer it. */
 void kh_x_as2_start(struct kosm_host *h);

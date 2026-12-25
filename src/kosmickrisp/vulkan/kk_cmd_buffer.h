@@ -27,6 +27,7 @@
 #include <stdio.h>
 
 struct kk_query_pool;
+struct kk_rt_pipeline;
 #if KK_SPARSE_R64
 struct kk_cmd_buffer;
 void kk_clear_sparse_r64(struct kk_cmd_buffer *cmd, const struct kk_image *image,
@@ -58,6 +59,8 @@ struct kk_root_descriptor_table {
       } draw;
       struct {
          uint32_t base_group[3];
+         uint32_t pad;
+         uint64_t rt_params;
       } cs;
    };
 
@@ -83,6 +86,8 @@ struct kk_root_descriptor_table {
 #define KK_QUERY_SBT_OFFSET offsetof(struct kk_root_descriptor_table, query_sbt)
 static_assert(KK_QUERY_SBT_OFFSET != 0 && (KK_QUERY_SBT_OFFSET % 8) == 0,
               "query_sbt offset must be nonzero and 8-byte aligned");
+static_assert((offsetof(struct kk_root_descriptor_table, cs.rt_params) % 8) == 0,
+              "rt_params offset must be 8-byte aligned");
 
 struct kk_descriptor_state {
    bool root_dirty;
@@ -310,6 +315,15 @@ struct kk_compute_state {
    struct kk_descriptor_state descriptors;
 };
 
+struct kk_rt_state {
+   struct kk_descriptor_state descriptors;
+   struct kk_rt_pipeline *pipeline;
+   uint32_t stack_size;
+   bool stack_size_set;
+   uint64_t scratch_gpu;
+   uint32_t scratch_capacity;
+};
+
 struct kk_conditional_rendering_state {
    uint64_t address;
    bool inverted;
@@ -341,6 +355,15 @@ struct kk_ts_stage_entry {
    uint32_t index;
 };
 
+#if KK_RAY_QUERY
+/* Same-command-buffer AS serialization record so Serialize -> Barrier ->
+ * Deserialize works before GPU execution populates guest memory. */
+struct kk_as_serial_pending {
+   uint64_t dst_va;
+   uint64_t snapshot_id;
+};
+#endif
+
 struct kk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -364,6 +387,7 @@ struct kk_cmd_buffer {
    struct {
       struct kk_graphics_state gfx;
       struct kk_compute_state cs;
+      struct kk_rt_state rt;
       struct kk_conditional_rendering_state cond_render;
       struct kk_shader *shaders[MESA_SHADER_MESH_STAGES];
       /* Address of the binding 0 for when compute dispatches modify it.
@@ -382,15 +406,22 @@ struct kk_cmd_buffer {
    /* Owned large BOs */
    struct util_dynarray large_bos;
 
-   /* Retained push descriptor buffers across soft resets (0=gfx, 1=cs). */
+#if KK_RAY_QUERY
+   /* Pending AS serializations recorded in this command buffer
+    * (struct kk_as_serial_pending). */
+   struct util_dynarray as_serial_pending;
+#endif
+
+   /* Retained push descriptor buffers across soft resets (0=gfx, 1=cs, 2=rt). */
 #define KK_PUSH_CACHE_MAX 4u
-   struct kk_push_descriptor_set *push_cache[2][KK_MAX_SETS];
-   uint32_t push_cache_mask[2];
+   struct kk_push_descriptor_set *push_cache[3][KK_MAX_SETS];
+   uint32_t push_cache_mask[3];
 #if KK_REMOTE
    mtl_render_pass_descriptor *cached_rpd;
 #endif
    bool gfx_used;
    bool cs_used;
+   bool rt_used;
 
    /* Does the command buffer use the geometry heap? */
    bool uses_heap;
@@ -463,6 +494,9 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
    case VK_PIPELINE_BIND_POINT_COMPUTE:
       cmd->cs_used = true;
       return &cmd->state.cs.descriptors;
+   case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR:
+      cmd->rt_used = true;
+      return &cmd->state.rt.descriptors;
    default:
       UNREACHABLE("Unhandled bind point");
    }

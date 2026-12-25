@@ -986,7 +986,7 @@ kk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
 }
 
 static void
-kk_flush_vp_state(struct kk_cmd_buffer *cmd, double line_bias)
+kk_flush_vp_state(struct kk_cmd_buffer *cmd, double bias_x, double bias_y)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
@@ -1031,8 +1031,8 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd, double line_bias)
    for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
       const VkViewport *vp = &dyn->vp.viewports[i];
 
-      viewports[i].originX = vp->x - line_bias;
-      viewports[i].originY = vp->y + vp->height;
+      viewports[i].originX = vp->x + bias_x;
+      viewports[i].originY = vp->y + vp->height + bias_y;
       viewports[i].width = vp->width;
       viewports[i].height = -vp->height;
 
@@ -1804,20 +1804,34 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
         IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
         IS_DIRTY(RS_LINE_MODE) || IS_DIRTY(MS_RASTERIZATION_SAMPLES) ||
         IS_DIRTY(MS_SAMPLE_LOCATIONS_ENABLE))) {
-      double line_bias = 0.0;
+      double bias_x = 0.0, bias_y = 0.0;
 #if KK_REMOTE
       /* At diamond boundaries Metal can give the shared pixel to the
        * wrong segment. Approximate Vulkan's (-epsilon, -epsilon^2) endpoint
        * perturbation on the subpixel grid. The Y term rounds to zero.
-       * Moving the origin applies the same tie-break to both endpoints. */
+       * Moving the origin applies the same tie-break to both endpoints.
+       *
+       * It also takes the last pixel from a line drawn to the right that
+       * ends on that pixel's edge, as one across the framebuffer does.
+       * With no bias Metal takes it from a line drawn down instead. Any
+       * shift of the origin costs one of the four directions its last
+       * pixel. Default lines need not follow the diamond rule, so a mesh
+       * shader's move down, which leaves that to lines drawn up. */
       if (gfx->render.samples == 1 && dyn->ms.rasterization_samples == 1 &&
           !dyn->ms.sample_locations_enable &&
           (dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_DEFAULT ||
            dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM) &&
-          u_reduced_prim(kk_rast_prim(cmd)) == MESA_PRIM_LINES)
-         line_bias = 1.0 / (1u << pdev->vk.properties.subPixelPrecisionBits);
+          u_reduced_prim(kk_rast_prim(cmd)) == MESA_PRIM_LINES) {
+         const double subpixel =
+            1.0 / (1u << pdev->vk.properties.subPixelPrecisionBits);
+         if (dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_DEFAULT &&
+             cmd->state.shaders[MESA_SHADER_MESH])
+            bias_y = subpixel;
+         else
+            bias_x = -subpixel;
+      }
 #endif
-      kk_flush_vp_state(cmd, line_bias);
+      kk_flush_vp_state(cmd, bias_x, bias_y);
    }
 
    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
@@ -2805,7 +2819,12 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
                         bool gs_restart)
 {
    struct kk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
    gfx->per_draw_data.draw_id = draw_id;
+   /* Read by a GS, and by a mesh shader where the mode is dynamic */
+   gfx->per_draw_data.provoking_last =
+      dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
 
    /* Prepare emulation data for tessellation and GS. */
    bool tess = upload_mask & BITFIELD_BIT(MESA_SHADER_TESS_EVAL);
@@ -2830,10 +2849,6 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
       gfx->per_draw_data.geometry_params =
          kk_upload_geometry_params(cmd, draw, gs_restart);
 
-      const struct vk_dynamic_graphics_state *dyn =
-         &cmd->vk.dynamic_graphics_state;
-      gfx->per_draw_data.provoking_last =
-         dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
       gfx->per_draw_data.rasterization_stream = dyn->rs.rasterization_stream;
       gfx->per_draw_data.stat_sink = gfx->xfb.sink;
    }
@@ -3344,8 +3359,20 @@ kk_try_kosm_multi_indirect(struct kk_cmd_buffer *cmd,
                                  index_range.addr, index_range.range,
                                  data->indirect_command.addr, count_addr,
                                  data->indirect_command.stride,
-                                 data->draw_count))
-      return false;
+                                 data->draw_count)) {
+      if (!kosm_multi_draw_needs_split(enc, data->draw_count))
+         return false;
+      cs_suspend_render(cmd);
+      kk_flush_gfx_state(cmd);
+      enc = cs_get_render(cmd);
+      if (!enc ||
+          !kosm_multi_draw_indirect(enc, prim, data->indexed, idx_type,
+                                    index_range.addr, index_range.range,
+                                    data->indirect_command.addr, count_addr,
+                                    data->indirect_command.stride,
+                                    data->draw_count))
+         return false;
+   }
 
    if (cmd->state.shaders[MESA_SHADER_FRAGMENT])
       kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);

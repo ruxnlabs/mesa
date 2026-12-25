@@ -151,6 +151,8 @@ bool kosm_multi_draw_indirect(mtl_render_encoder *encoder,
                               uint64_t index_addr, uint64_t index_bytes,
                               uint64_t args_addr, uint64_t count_addr,
                               uint32_t stride, uint32_t max_count);
+bool kosm_multi_draw_needs_split(mtl_render_encoder *encoder,
+                                 uint32_t max_count);
 void kosm_mesh_range(mtl_command_buffer *cmd, uint64_t count);
 void kosm_mesh_next(mtl_command_buffer *cmd);
 void kosm_draw_mesh(mtl_render_encoder *encoder, const uint32_t grid[3],

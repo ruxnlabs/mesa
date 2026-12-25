@@ -101,7 +101,7 @@ kk_push_cache_release(struct kk_cmd_buffer *cmd, bool release_resources)
    struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
    const bool keep = !release_resources && kk_cmd_reset_pool_enabled();
 
-   for (unsigned bp = 0; bp < 2; bp++) {
+   for (unsigned bp = 0; bp < 3; bp++) {
       uint32_t mask = cmd->push_cache_mask[bp];
       if (!mask)
          continue;
@@ -134,6 +134,7 @@ kk_push_cache_release(struct kk_cmd_buffer *cmd, bool release_resources)
 
    cmd->state.gfx.descriptors.push_dirty = 0u;
    cmd->state.cs.descriptors.push_dirty = 0u;
+   cmd->state.rt.descriptors.push_dirty = 0u;
 }
 
 static bool
@@ -310,6 +311,9 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
 
    kk_cmd_release_resources(dev, cmd, true);
    util_dynarray_fini(&cmd->large_bos);
+#if KK_RAY_QUERY
+   util_dynarray_fini(&cmd->as_serial_pending);
+#endif
    util_dynarray_fini(&cmd->post_render_writes);
    util_dynarray_fini(&cmd->ts_resolves);
    util_dynarray_fini(&cmd->ts_stage_map);
@@ -363,6 +367,9 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    }
 
    cmd->large_bos = UTIL_DYNARRAY_INIT;
+#if KK_RAY_QUERY
+   cmd->as_serial_pending = UTIL_DYNARRAY_INIT;
+#endif
 
    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
    cmd->vk.dynamic_graphics_state.ms.sample_locations =
@@ -387,6 +394,9 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd, bool release_resources)
    /* Discard pending timestamp resolves before closing an unsubmitted/reset
     * recording: the referenced VkQueryPool may already have been destroyed. */
    util_dynarray_clear(&cmd->ts_resolves);
+#if KK_RAY_QUERY
+   util_dynarray_clear(&cmd->as_serial_pending);
+#endif
 
    /* Ensure closed command buffer so we can start it again */
    end_recording(cmd);
@@ -399,6 +409,8 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd, bool release_resources)
              offsetof(struct kk_graphics_state, _dynamic_vi));
       if (cmd->cs_used)
          memset(&cmd->state.cs, 0, sizeof(cmd->state.cs));
+      if (cmd->rt_used)
+         memset(&cmd->state.rt, 0, sizeof(cmd->state.rt));
       memset(&cmd->state.cond_render, 0, sizeof(cmd->state.cond_render));
       memset(cmd->state.shaders, 0, sizeof(cmd->state.shaders));
       cmd->state.root_addr = 0u;
@@ -408,6 +420,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd, bool release_resources)
    }
    cmd->gfx_used = false;
    cmd->cs_used = false;
+   cmd->rt_used = false;
    cmd->uses_heap = false;
    cmd->in_meta = false;
 
@@ -1208,6 +1221,13 @@ kk_CmdBindDescriptorSets2KHR(
       kk_bind_descriptor_sets(&cmd->state.cs.descriptors,
                               pBindDescriptorSetsInfo);
    }
+
+   if (pBindDescriptorSetsInfo->stageFlags &
+       vk_shader_stages_from_bind_point(VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR)) {
+      cmd->rt_used = true;
+      kk_bind_descriptor_sets(&cmd->state.rt.descriptors,
+                              pBindDescriptorSetsInfo);
+   }
 }
 
 static struct kk_push_descriptor_set *
@@ -1217,11 +1237,17 @@ kk_cmd_push_descriptors(struct kk_cmd_buffer *cmd,
                         uint32_t set)
 {
    assert(set < KK_MAX_SETS);
-   const unsigned bp = (desc == &cmd->state.cs.descriptors) ? 1u : 0u;
-   if (bp)
+   unsigned bp;
+   if (desc == &cmd->state.cs.descriptors) {
+      bp = 1u;
       cmd->cs_used = true;
-   else
+   } else if (desc == &cmd->state.rt.descriptors) {
+      bp = 2u;
+      cmd->rt_used = true;
+   } else {
+      bp = 0u;
       cmd->gfx_used = true;
+   }
 
    if (unlikely(desc->push[set] == NULL)) {
       if (cmd->push_cache[bp][set] != NULL) {
@@ -1293,6 +1319,12 @@ kk_CmdPushDescriptorSet2KHR(
       kk_push_descriptor_set(cmd, &cmd->state.cs.descriptors,
                              pPushDescriptorSetInfo);
    }
+
+   if (pPushDescriptorSetInfo->stageFlags &
+       vk_shader_stages_from_bind_point(VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR)) {
+      kk_push_descriptor_set(cmd, &cmd->state.rt.descriptors,
+                             pPushDescriptorSetInfo);
+   }
 }
 
 static void
@@ -1318,6 +1350,12 @@ kk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
       cmd->cs_used = true;
       kk_push_constants(cmd, &cmd->state.cs.descriptors, pPushConstantsInfo);
+   }
+
+   if (pPushConstantsInfo->stageFlags &
+       vk_shader_stages_from_bind_point(VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR)) {
+      cmd->rt_used = true;
+      kk_push_constants(cmd, &cmd->state.rt.descriptors, pPushConstantsInfo);
    }
 }
 

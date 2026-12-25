@@ -1,0 +1,24 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+layout(set = 0, binding = 1, std430) writeonly buffer OutBuf {
+   uvec4 results[];
+} outBuf;
+
+layout(location = 0) rayPayloadEXT uint payload;
+
+void main()
+{
+   uvec3 id = gl_LaunchIDEXT;
+   uvec3 sz = gl_LaunchSizeEXT;
+   uint flatIdx = (id.z * sz.y + id.y) * sz.x + id.x;
+
+   payload = 0u;
+   /* Even x hits triangle at z=2, odd x misses. */
+   vec3 origin = ((id.x & 1u) == 0u) ? vec3(0.5, 0.5, 0.0) : vec3(50.0, 50.0, 0.0);
+   traceRayEXT(topLevelAS, gl_RayFlagsOpaqueEXT, 0xFFu, 0u, 0u, 0u,
+               origin, 0.001, vec3(0.0, 0.0, 1.0), 100.0, 0);
+
+   outBuf.results[flatIdx] = uvec4(id.x, id.y, id.z, (sz.x << 16u) | (sz.y << 8u) | payload);
+}

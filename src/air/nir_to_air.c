@@ -4371,10 +4371,11 @@ add_fetch_inputs(struct air_ctx *ctx)
  * primitive's cull values the fragment shader demotes by) by the names
  * nir_to_msl gives them. false for a slot that is no user's. */
 static bool
-user_name(char *out, size_t size, unsigned location)
+user_name(char *out, size_t size, unsigned location, bool per_primitive)
 {
    if (location >= VARYING_SLOT_VAR0)
-      snprintf(out, size, "user(locn%u)", location - VARYING_SLOT_VAR0);
+      snprintf(out, size, per_primitive ? "user(prim_locn%u)" : "user(locn%u)",
+               location - VARYING_SLOT_VAR0);
    else if (location == VARYING_SLOT_CULL_DIST0 ||
             location == VARYING_SLOT_CULL_DIST1)
       snprintf(out, size, "user(cull_%u)", location - VARYING_SLOT_CULL_DIST0);
@@ -4464,7 +4465,7 @@ add_mesh_fields(struct air_ctx *ctx, struct md_list *vertices,
          ctx->mesh_field[varying] = index;
          struct md_list field = {0};
          char user[32], type[16], name[16];
-         user_name(user, sizeof(user), loc);
+         user_name(user, sizeof(user), loc, primitive);
          air_type_name(type, sizeof(type), slot->base_type, slot->bit_size,
                        slot->components);
          snprintf(name, sizeof(name), "field%u", index);
@@ -4625,7 +4626,7 @@ add_stage_inputs(struct air_ctx *ctx)
          md_add_string(ctx, &md, "air.viewport_array_index");
          snprintf(type_name, sizeof(type_name), "uint");
       } else {
-         if (!user_name(user, sizeof(user), location)) {
+         if (!user_name(user, sizeof(user), location, slot->per_primitive)) {
             fail(ctx, "the fragment input %s",
                  gl_varying_slot_name_for_stage(location,
                                                 MESA_SHADER_FRAGMENT));
@@ -5083,7 +5084,7 @@ add_results(struct air_ctx *ctx)
          } else if (location == VARYING_SLOT_CLIP_DIST1) {
             /* The rest of the clip distances' array. */
             continue;
-         } else if (user_name(user, sizeof(user), location)) {
+         } else if (user_name(user, sizeof(user), location, false)) {
             md_add_string(ctx, &md, "air.vertex_output");
             md_add_string(ctx, &md, user);
          } else {

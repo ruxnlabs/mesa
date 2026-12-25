@@ -1,0 +1,44 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+
+struct RecPayload {
+   uint depth;
+   uint mode;
+   uint primBefore;
+   uint primAfter;
+   uint recBefore;
+   uint recAfter;
+   uint childHit;
+   uint childPrim;
+   vec4 origBefore;
+   vec4 origAfter;
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+layout(set = 0, binding = 1, std430) writeonly buffer OutBuf {
+   RecPayload results[];
+} outBuf;
+
+layout(location = 0) rayPayloadEXT RecPayload payload;
+
+void main()
+{
+   uint idx = gl_LaunchIDEXT.x;
+   payload.depth = 0u;
+   payload.mode = idx; /* 0 = secondary hit, 1 = secondary miss */
+   payload.primBefore = 0xFFFFFFFFu;
+   payload.primAfter = 0xFFFFFFFFu;
+   payload.recBefore = 0u;
+   payload.recAfter = 0u;
+   payload.childHit = 0u;
+   payload.childPrim = 0xFFFFFFFFu;
+   payload.origBefore = vec4(0.0);
+   payload.origAfter = vec4(0.0);
+
+   vec3 origin = vec3(0.5 + float(idx) * 0.25, 0.5, 0.0);
+   vec3 dir = vec3(0.0, 0.0, 1.0);
+   traceRayEXT(topLevelAS, gl_RayFlagsOpaqueEXT, 0xFFu, 0u, 0u, 0u,
+               origin, 0.001, dir, 100.0, 0);
+
+   outBuf.results[idx] = payload;
+}

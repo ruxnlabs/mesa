@@ -132,6 +132,18 @@ struct kk_device {
       bool tried[KK_XFB_KERNEL_NUM];
    } xfb_kernels;
 
+#if KK_RAY_QUERY && KK_AIR
+   /* Lazy-compiled 1-thread prep kernel for vkCmdTraceRaysIndirectKHR and
+    * per-device monotonic IDs for RT pipeline stages & cookies. */
+   struct {
+      simple_mtx_t lock;
+      mtl_compute_pipeline_state *indirect_prep;
+      bool indirect_prep_tried;
+      uint32_t next_shader_id;
+      uint32_t next_pipeline_cookie;
+   } rt;
+#endif
+
 #if KK_PVG && defined(_WIN32)
    void *d3d11_device;
    simple_mtx_t d3d11_lock;

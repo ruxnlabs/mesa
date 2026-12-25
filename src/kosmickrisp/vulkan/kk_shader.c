@@ -75,6 +75,7 @@ kk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .environment = NIR_SPIRV_VULKAN,
       .ssbo_addr_format = kk_buffer_addr_format(rs->storage_buffers),
       .phys_ssbo_addr_format = nir_address_format_64bit_global,
+      .constant_addr_format = nir_address_format_64bit_global,
       .ubo_addr_format = kk_buffer_addr_format(rs->uniform_buffers),
       .shared_addr_format = nir_address_format_32bit_offset,
       .min_ssbo_alignment = KK_MIN_SSBO_ALIGNMENT,
@@ -153,6 +154,27 @@ kk_lower_mesh_inner_indirect_store(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* Metal counts a mesh thread's position in the grid from the object that
+ * launched it, and the driver launches one object per mesh workgroup, or
+ * splits and pairs a grid. Vulkan's ID follows from the workgroup's, which
+ * the grid passes rewrite to the application's. So this has to run before
+ * any of them. */
+static bool
+kk_lower_mesh_global_id(nir_builder *b, nir_intrinsic_instr *intr,
+                        UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_global_invocation_id)
+      return false;
+
+   const uint16_t *size = b->shader->info.workgroup_size;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *first = nir_imul(b, nir_load_workgroup_id(b),
+                             nir_imm_ivec3(b, size[0], size[1], size[2]));
+   nir_def *id = nir_iadd(b, first, nir_load_local_invocation_id(b));
+   nir_def_replace(&intr->def, nir_u2uN(b, id, intr->def.bit_size));
+   return true;
+}
+
 static void
 kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                   UNUSED const struct vk_pipeline_robustness_state *rs)
@@ -217,6 +239,27 @@ kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
       .has_base_workgroup_id = nir->info.stage == MESA_SHADER_COMPUTE,
    };
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
+
+   if (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, kk_lower_mesh_global_id,
+               nir_metadata_control_flow, NULL);
+}
+
+enum kk_provoking {
+   KK_PROVOKING_FIRST,
+   KK_PROVOKING_LAST,
+   KK_PROVOKING_DYNAMIC,
+};
+
+static enum kk_provoking
+kk_provoking_vertex(const struct vk_graphics_pipeline_state *state)
+{
+   if (!state || !state->rs ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX))
+      return KK_PROVOKING_DYNAMIC;
+   return state->rs->provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+             ? KK_PROVOKING_LAST
+             : KK_PROVOKING_FIRST;
 }
 
 static bool
@@ -420,6 +463,11 @@ kk_hash_graphics_state(struct vk_physical_device *device,
       KK_HASH(c, state->mv != NULL);
       if (state->mv)
          KK_HASH(c, state->mv->view_mask);
+
+      /* A mesh shader writes its indices in the provoking vertex's order
+       * (kk_lower_mesh_provoking). The other stages leave it to the draw. */
+      if (stages & VK_SHADER_STAGE_MESH_BIT_EXT)
+         KK_HASH(c, (uint32_t)kk_provoking_vertex(state));
    }
 
    KK_HASH(c, (uint32_t)kk_make_feature_key(enabled_features, pdev));
@@ -1527,6 +1575,94 @@ gather_shader_info(struct kk_shader *shader, nir_shader *nir,
       shader->info.cs.local_size.y = nir->info.workgroup_size[1];
       shader->info.cs.local_size.z = nir->info.workgroup_size[2];
    }
+}
+
+/* Metal takes flat inputs from a primitive's first vertex. For Vulkan's last
+ * one, write the indices with that vertex in front: (0, 1, 2) becomes
+ * (2, 0, 1), which keeps the winding, and (0, 1) becomes (1, 0). */
+static void
+store_mesh_indices(nir_builder *b, nir_intrinsic_instr *intr, bool last)
+{
+   const unsigned n =
+      mesa_vertices_per_prim(b->shader->info.mesh.primitive_type);
+   const unsigned first = nir_intrinsic_component(intr);
+
+   /* Invocations may write a primitive's corners apart from each other, so
+    * each is stored alone. */
+   u_foreach_bit(i, nir_intrinsic_write_mask(intr)) {
+      const unsigned corner = first + i;
+      nir_store_per_primitive_output(
+         b, nir_channel(b, intr->src[0].ssa, i), intr->src[1].ssa,
+         intr->src[2].ssa, .base = nir_intrinsic_base(intr),
+         .component = last ? (corner + 1) % n : corner,
+         .src_type = nir_intrinsic_src_type(intr),
+         .io_semantics = nir_intrinsic_io_semantics(intr));
+   }
+}
+
+static bool
+lower_mesh_provoking(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_per_primitive_output ||
+       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_PRIMITIVE_INDICES)
+      return false;
+
+   /* Whether the draw wants the last vertex, or NULL if it always does */
+   nir_def *last = data;
+   const unsigned n =
+      mesa_vertices_per_prim(b->shader->info.mesh.primitive_type);
+   nir_def *value = intr->src[0].ssa;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   if (nir_intrinsic_component(intr) == 0 && value->num_components == n &&
+       nir_intrinsic_write_mask(intr) == BITFIELD_MASK(n)) {
+      nir_def *corners[3];
+      for (unsigned i = 0; i < n; ++i)
+         corners[(i + 1) % n] = nir_channel(b, value, i);
+      nir_def *rotated = nir_vec(b, corners, n);
+      nir_src_rewrite(&intr->src[0],
+                      last ? nir_bcsel(b, last, rotated, value) : rotated);
+      return true;
+   }
+
+   if (last) {
+      nir_push_if(b, last);
+      store_mesh_indices(b, intr, true);
+      nir_push_else(b, NULL);
+      store_mesh_indices(b, intr, false);
+      nir_pop_if(b, NULL);
+   } else {
+      store_mesh_indices(b, intr, true);
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* Run before the mesh linking passes: what they keep of a primitive's
+ * vertices has to be in the order the rasterizer sees. */
+static void
+kk_lower_mesh_provoking(nir_shader *mesh, nir_shader *fs,
+                        const struct vk_graphics_pipeline_state *state)
+{
+   const enum kk_provoking provoking = kk_provoking_vertex(state);
+   if (provoking == KK_PROVOKING_FIRST ||
+       mesh->info.mesh.primitive_type == MESA_PRIM_POINTS ||
+       !fs_uses_flat_varying(fs))
+      return;
+
+   nir_def *last = NULL;
+   if (provoking == KK_PROVOKING_DYNAMIC) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(mesh);
+      nir_builder b = nir_builder_at(nir_before_impl(impl));
+      nir_def *draw = nir_load_per_draw_ptr_kk(&b, 1, 64);
+      nir_def *addr = nir_iadd_imm(
+         &b, draw, offsetof(struct kk_per_draw_data, provoking_last));
+      last = nir_ine_imm(
+         &b, nir_load_global_constant(&b, 1, 32, addr, .align_mul = 4), 0);
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   NIR_PASS(_, mesh, nir_shader_intrinsics_pass, lower_mesh_provoking,
+            nir_metadata_none, last);
 }
 
 static void
@@ -2837,6 +2973,8 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
                    task_inv > pdev->vk.properties.maxTaskWorkGroupInvocations ||
                    task->info.shared_size > 32768u ||
                    task->info.task_payload_size > pdev->vk.properties.maxTaskPayloadSize));
+      if (!bad_mesh)
+         kk_lower_mesh_provoking(mesh, fs, state);
       if (bad_mesh || !kk_nir_link_mesh_distances(mesh, fs)) {
          for (unsigned i = 0; i < total_shaders; ++i)
             ralloc_free(nir_shaders[i]);
@@ -3260,6 +3398,94 @@ kk_device_xfb_kernel(struct kk_device *dev, enum kk_xfb_kernel kernel)
    simple_mtx_unlock(&dev->xfb_kernels.lock);
    return pipeline;
 }
+
+#if KK_RAY_QUERY && KK_AIR
+struct spirv_to_nir_options
+kk_rt_spirv_options(const struct vk_pipeline_robustness_state *rs)
+{
+   return kk_get_spirv_options(NULL, MESA_SHADER_COMPUTE, rs);
+}
+
+void
+kk_rt_lower_stage_descriptors(
+   struct kk_device *dev, nir_shader *nir,
+   const struct vk_pipeline_robustness_state *rs, uint32_t set_layout_count,
+   struct vk_descriptor_set_layout *const *set_layouts,
+   uint32_t *used_tex_sets_mask_out)
+{
+   struct kk_physical_device *pdev = kk_device_physical(dev);
+   if (KK_DEBUG(FORCE_ROBUSTNESS))
+      rs = &rs_all_supported;
+
+   enum kk_feature_key features =
+      kk_make_feature_key(&dev->vk.enabled_features, pdev);
+
+   const struct lower_ycbcr_state ycbcr_state = {
+      .set_layout_count = set_layout_count,
+      .set_layouts = set_layouts,
+   };
+   NIR_PASS(_, nir, nir_vk_lower_ycbcr_tex, lookup_ycbcr_conversion,
+            &ycbcr_state);
+
+   NIR_PASS(_, nir, msl_lower_textures, pdev->info.gpu_apple_family < 10);
+
+   if (features & KK_FEAT_CUSTOM_BORDER)
+      NIR_PASS(_, nir, kk_nir_lower_custom_border);
+
+   if (features & KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED)
+      NIR_PASS(_, nir, kk_nir_lower_image_view_min_lod);
+
+   NIR_PASS(_, nir, kk_nir_lower_descriptors, rs, set_layout_count,
+            set_layouts, features & KK_FEAT_2D_VIEW_OF_3D,
+            used_tex_sets_mask_out);
+
+   if (rs->images ==
+          VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2 &&
+       !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(16)))
+      NIR_PASS(_, nir, msl_lower_robustness2_images);
+
+   if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(18)))
+      NIR_PASS(_, nir, kk_nir_add_device_barrier_workaround);
+
+   NIR_PASS(_, nir, kk_nir_lower_textures);
+
+   if (features & KK_FEAT_NULL_DESCRIPTOR)
+      NIR_PASS(_, nir, kk_nir_lower_null_images);
+
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+}
+
+VkResult
+kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir,
+                           bool ray_query,
+                           mtl_compute_pipeline_state **pipe_out)
+{
+   assert(nir->info.stage == MESA_SHADER_COMPUTE);
+   const uint32_t local_size_threads =
+      MAX2(1u, nir->info.workgroup_size[0]) *
+      MAX2(1u, nir->info.workgroup_size[1]) *
+      MAX2(1u, nir->info.workgroup_size[2]);
+
+   NIR_PASS(_, nir, kk_nir_lower_poly);
+   if (KK_DEBUG(NIR)) {
+      fprintf(stderr, "kk: RT NIR handed to AIR:\n");
+      nir_print_shader(nir, stderr);
+   }
+
+   struct msl_compile_data data = {0};
+   bool ok = kk_compile_air(nir, &data, 0u, ray_query);
+   ralloc_free(nir);
+   if (!ok) {
+      kk_msl_free(&data);
+      return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+   }
+
+   VkResult result = kk_compile_compute_pipeline(dev, &data, local_size_threads,
+                                                 pipe_out);
+   kk_msl_free(&data);
+   return result;
+}
+#endif
 
 void
 kk_cmd_bind_compute_shader(struct kk_cmd_buffer *cmd, struct kk_shader *shader)

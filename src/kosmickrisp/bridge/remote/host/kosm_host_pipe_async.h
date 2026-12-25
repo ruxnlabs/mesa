@@ -76,7 +76,31 @@ struct kh_pipe_lane {
 struct kh_pipe_async {
    struct kh_pipe_lane lanes[KH_PIPE_LANES];
    _Atomic uint64_t lib_jobs, fn_jobs, pso_jobs;
+   _Atomic uint64_t lib_bytes;        /* of the copies LIB jobs hold */
 };
+
+static bool
+pipe_blob_take(struct kh_pipe_async *pa, uint64_t bytes)
+{
+   const uint64_t before = atomic_fetch_add(&pa->lib_bytes, bytes);
+   if (!before || before + bytes <= KH_PIPE_BLOBS_MOST)
+      return true;
+   atomic_fetch_sub(&pa->lib_bytes, bytes);
+   return false;
+}
+
+static void
+pipe_blob_give(struct kh_pipe_async *pa, uint64_t bytes)
+{
+   atomic_fetch_sub(&pa->lib_bytes, bytes);
+}
+
+uint64_t
+kh_pipe_blob_bytes(struct kosm_host *h, uint64_t *jobs)
+{
+   *jobs = atomic_load(&h->pipe_async->lib_jobs);
+   return atomic_load(&h->pipe_async->lib_bytes);
+}
 
 /* Set only by the fuzz harness to hold async library compiles deterministically. */
 uint32_t kh_pipe_async_test_hold_ms;
@@ -310,6 +334,7 @@ pipe_run_job(struct kosm_host *h, struct kh_pipe_job *j)
    switch (j->kind) {
    case KH_PIPE_JOB_LIBRARY:
       free(j->u.lib.copy);
+      pipe_blob_give(h->pipe_async, j->u.lib.rec.size);
       break;
    case KH_PIPE_JOB_FUNCTION:
       kh_obj_release(j->u.fn.lib);
