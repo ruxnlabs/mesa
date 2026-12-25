@@ -1585,11 +1585,14 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
       settings->disabled_workarounds |= BITFIELD64_BIT(18);
       settings->disabled_workarounds |= BITFIELD64_BIT(20);
    }
-   /* M5 only workarounds */
+   /* Keep the compiler loop guard for M5 and later (reconvergence). */
    if (pdev->info.gpu_apple_family >= 10) {
       settings->disabled_workarounds &= ~BITFIELD64_BIT(2);
    }
-   if (pdev->info.gpu_apple_family < 10) {
+   /* Only M5 clamps out-of-range texture read LODs. On M6 (Apple11,
+    * macOS 27.3.1), compute and fragment reads returned zero for 2D,
+    * 2D array, 3D and cube textures with constant and variable LODs. */
+   if (pdev->info.gpu_apple_family != 10) {
       settings->disabled_workarounds |= BITFIELD64_BIT(16);
    }
    /* M3+ only workarounds */
