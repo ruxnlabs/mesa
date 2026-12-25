@@ -1,0 +1,13 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+
+layout(set = 0, binding = 2, std430) buffer CountBuf {
+   uint counts[];
+} countBuf;
+
+layout(location = 0) rayPayloadInEXT uint dummy;
+
+void main()
+{
+   atomicAdd(countBuf.counts[gl_LaunchIDEXT.x], 10000u);
+}

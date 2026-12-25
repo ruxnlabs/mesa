@@ -1,21 +1,21 @@
 #!/bin/sh
-# Usage: ./run.sh [--check-default-off] [case ...]
+# Usage: ./run.sh [--check-kill-switch] [case ...]
 # SPDX-License-Identifier: MIT
 set -eu
 
-ALL_CASES="raygen-miss triangle-hit sbt-records anyhit procedural-aabb callable recursion indirect"
+ALL_CASES="raygen-miss triangle-hit sbt-records anyhit procedural-aabb callable recursion indirect shaders-from-lib as-serialize watertightness incoming-flags"
 
-check_default_off=0
+check_kill_switch=0
 cases=""
 for arg do
-    if [ "$arg" = "--check-default-off" ]; then
-        check_default_off=1
+    if [ "$arg" = "--check-kill-switch" ]; then
+        check_kill_switch=1
     else
         cases="$cases $arg"
     fi
 done
 
-if [ -z "$cases" ] && [ "$check_default_off" -eq 0 ]; then
+if [ -z "$cases" ] && [ "$check_kill_switch" -eq 0 ]; then
     cases="$ALL_CASES"
 fi
 
@@ -37,6 +37,14 @@ shaders_for_case() {
             echo "recursion.rgen recursion.rmiss recursion.rchit" ;;
         indirect)
             echo "indirect.rgen indirect.rmiss indirect.rchit" ;;
+        shaders-from-lib)
+            echo "tri_hit.rgen tri_hit.rmiss tri_hit.rchit" ;;
+        as-serialize)
+            echo "tri_hit.rgen tri_hit.rmiss tri_hit.rchit" ;;
+        watertightness)
+            echo "watertight.rgen watertight.rmiss watertight.rchit watertight.rahit" ;;
+        incoming-flags)
+            echo "inc_flags.rgen inc_flags.rmiss inc_flags.rchit inc_flags.rahit" ;;
         *)
             echo "unknown case: $1" >&2
             exit 2 ;;
@@ -101,26 +109,28 @@ passed=0
 skipped=0
 failed=0
 
-if [ "$check_default_off" -eq 1 ]; then
+if [ "$check_kill_switch" -eq 1 ]; then
     set +e
-    KK_KOSM_RT_PIPELINE=0 ./rt_pipeline --check-default-off
-    rc=$?
+    KK_KOSM_RT_PIPELINE=0 ./rt_pipeline --check-kill-switch
+    rc_off=$?
+    env -u KK_KOSM_RT_PIPELINE ./rt_pipeline --check-default-on
+    rc_on=$?
     set -e
-    if [ "$rc" -eq 0 ]; then
-        echo "PASS: default-off"
+    if [ "$rc_off" -eq 0 ] && [ "$rc_on" -eq 0 ]; then
+        echo "PASS: kill-switch"
         passed=$((passed + 1))
-    elif [ "$rc" -eq 77 ]; then
-        echo "SKIP: default-off"
+    elif [ "$rc_off" -eq 77 ] || [ "$rc_on" -eq 77 ]; then
+        echo "SKIP: kill-switch"
         skipped=$((skipped + 1))
     else
-        echo "FAIL: default-off (rc=$rc)" >&2
+        echo "FAIL: kill-switch (rc_off=$rc_off rc_on=$rc_on)" >&2
         failed=$((failed + 1))
     fi
 fi
 
 for mode in $cases; do
     set +e
-    KK_KOSM_RT_PIPELINE="${KK_KOSM_RT_PIPELINE:-1}" ./rt_pipeline "$mode"
+    ./rt_pipeline "$mode"
     rc=$?
     set -e
     if [ "$rc" -eq 0 ]; then

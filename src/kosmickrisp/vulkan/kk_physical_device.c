@@ -95,7 +95,7 @@ kk_rt_pipeline_enabled(const struct kk_physical_device *pdev)
 #if KK_RAY_QUERY && KK_AIR
    return pdev->info.gpu_apple_family >= 10 &&
           kk_has_rt_v2(pdev->mtl_dev_handle) &&
-          debug_get_bool_option("KK_KOSM_RT_PIPELINE", false);
+          debug_get_bool_option("KK_KOSM_RT_PIPELINE", true);
 #else
    return false;
 #endif
