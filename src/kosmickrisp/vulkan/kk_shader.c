@@ -75,6 +75,7 @@ kk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .environment = NIR_SPIRV_VULKAN,
       .ssbo_addr_format = kk_buffer_addr_format(rs->storage_buffers),
       .phys_ssbo_addr_format = nir_address_format_64bit_global,
+      .constant_addr_format = nir_address_format_64bit_global,
       .ubo_addr_format = kk_buffer_addr_format(rs->uniform_buffers),
       .shared_addr_format = nir_address_format_32bit_offset,
       .min_ssbo_alignment = KK_MIN_SSBO_ALIGNMENT,
@@ -3260,6 +3261,94 @@ kk_device_xfb_kernel(struct kk_device *dev, enum kk_xfb_kernel kernel)
    simple_mtx_unlock(&dev->xfb_kernels.lock);
    return pipeline;
 }
+
+#if KK_RAY_QUERY && KK_AIR
+struct spirv_to_nir_options
+kk_rt_spirv_options(const struct vk_pipeline_robustness_state *rs)
+{
+   return kk_get_spirv_options(NULL, MESA_SHADER_COMPUTE, rs);
+}
+
+void
+kk_rt_lower_stage_descriptors(
+   struct kk_device *dev, nir_shader *nir,
+   const struct vk_pipeline_robustness_state *rs, uint32_t set_layout_count,
+   struct vk_descriptor_set_layout *const *set_layouts,
+   uint32_t *used_tex_sets_mask_out)
+{
+   struct kk_physical_device *pdev = kk_device_physical(dev);
+   if (KK_DEBUG(FORCE_ROBUSTNESS))
+      rs = &rs_all_supported;
+
+   enum kk_feature_key features =
+      kk_make_feature_key(&dev->vk.enabled_features, pdev);
+
+   const struct lower_ycbcr_state ycbcr_state = {
+      .set_layout_count = set_layout_count,
+      .set_layouts = set_layouts,
+   };
+   NIR_PASS(_, nir, nir_vk_lower_ycbcr_tex, lookup_ycbcr_conversion,
+            &ycbcr_state);
+
+   NIR_PASS(_, nir, msl_lower_textures, pdev->info.gpu_apple_family < 10);
+
+   if (features & KK_FEAT_CUSTOM_BORDER)
+      NIR_PASS(_, nir, kk_nir_lower_custom_border);
+
+   if (features & KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED)
+      NIR_PASS(_, nir, kk_nir_lower_image_view_min_lod);
+
+   NIR_PASS(_, nir, kk_nir_lower_descriptors, rs, set_layout_count,
+            set_layouts, features & KK_FEAT_2D_VIEW_OF_3D,
+            used_tex_sets_mask_out);
+
+   if (rs->images ==
+          VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2 &&
+       !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(16)))
+      NIR_PASS(_, nir, msl_lower_robustness2_images);
+
+   if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(18)))
+      NIR_PASS(_, nir, kk_nir_add_device_barrier_workaround);
+
+   NIR_PASS(_, nir, kk_nir_lower_textures);
+
+   if (features & KK_FEAT_NULL_DESCRIPTOR)
+      NIR_PASS(_, nir, kk_nir_lower_null_images);
+
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+}
+
+VkResult
+kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir,
+                           bool ray_query,
+                           mtl_compute_pipeline_state **pipe_out)
+{
+   assert(nir->info.stage == MESA_SHADER_COMPUTE);
+   const uint32_t local_size_threads =
+      MAX2(1u, nir->info.workgroup_size[0]) *
+      MAX2(1u, nir->info.workgroup_size[1]) *
+      MAX2(1u, nir->info.workgroup_size[2]);
+
+   NIR_PASS(_, nir, kk_nir_lower_poly);
+   if (KK_DEBUG(NIR)) {
+      fprintf(stderr, "kk: RT NIR handed to AIR:\n");
+      nir_print_shader(nir, stderr);
+   }
+
+   struct msl_compile_data data = {0};
+   bool ok = kk_compile_air(nir, &data, 0u, ray_query);
+   ralloc_free(nir);
+   if (!ok) {
+      kk_msl_free(&data);
+      return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+   }
+
+   VkResult result = kk_compile_compute_pipeline(dev, &data, local_size_threads,
+                                                 pipe_out);
+   kk_msl_free(&data);
+   return result;
+}
+#endif
 
 void
 kk_cmd_bind_compute_shader(struct kk_cmd_buffer *cmd, struct kk_shader *shader)

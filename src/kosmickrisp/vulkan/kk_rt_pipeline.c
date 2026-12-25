@@ -1,0 +1,833 @@
+/*
+ * Copyright 2026 Guesthouse contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "kk_rt_pipeline.h"
+
+#include "kk_bo.h"
+#include "kk_cmd_buffer.h"
+#include "kk_device.h"
+#include "kk_entrypoints.h"
+#include "kk_physical_device.h"
+#include "kk_shader.h"
+
+#include "kosmickrisp/bridge/mtl_bridge.h"
+#include "kosmickrisp/compiler/nir_to_msl.h"
+
+#include "compiler/nir/nir.h"
+#include "util/u_atomic.h"
+#include "util/u_math.h"
+
+#include "vk_alloc.h"
+#include "vk_pipeline.h"
+#include "vk_pipeline_layout.h"
+
+#include <string.h>
+
+void
+kk_rt_device_init(struct kk_device *dev)
+{
+   simple_mtx_init(&dev->rt.lock, mtx_plain);
+   dev->rt.indirect_prep = NULL;
+   dev->rt.indirect_prep_tried = false;
+   dev->rt.next_shader_id = KK_RT_SHADER_ID_FIRST - 1u;
+   dev->rt.next_pipeline_cookie = 0u;
+}
+
+void
+kk_rt_device_finish(struct kk_device *dev)
+{
+   if (dev->rt.indirect_prep) {
+      mtl_release(dev->rt.indirect_prep);
+      dev->rt.indirect_prep = NULL;
+   }
+   dev->rt.indirect_prep_tried = false;
+   simple_mtx_destroy(&dev->rt.lock);
+}
+
+static mtl_compute_pipeline_state *
+kk_rt_get_indirect_prep_pso(struct kk_device *dev)
+{
+   simple_mtx_lock(&dev->rt.lock);
+   if (!dev->rt.indirect_prep_tried) {
+      nir_shader *nir = kk_rt_build_indirect_prep_nir();
+      if (nir) {
+         if (kk_compile_nir_compute_pso(dev, nir, false,
+                                        &dev->rt.indirect_prep) != VK_SUCCESS)
+            dev->rt.indirect_prep = NULL;
+      }
+      dev->rt.indirect_prep_tried = true;
+   }
+   mtl_compute_pipeline_state *pso = dev->rt.indirect_prep;
+   simple_mtx_unlock(&dev->rt.lock);
+   return pso;
+}
+
+static void
+kk_rt_pipeline_destroy(struct vk_device *vk_dev,
+                       struct vk_pipeline *vk_pipeline,
+                       const VkAllocationCallbacks *pAllocator)
+{
+   struct kk_rt_pipeline *pipeline =
+      container_of(vk_pipeline, struct kk_rt_pipeline, vk);
+
+   if (pipeline->uber_pso) {
+      mtl_release(pipeline->uber_pso);
+      pipeline->uber_pso = NULL;
+   }
+
+   if (pipeline->stages) {
+      for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+         if (pipeline->stages[i].nir) {
+            ralloc_free(pipeline->stages[i].nir);
+            pipeline->stages[i].nir = NULL;
+         }
+      }
+      vk_free2(&vk_dev->alloc, pAllocator, pipeline->stages);
+      pipeline->stages = NULL;
+   }
+
+   if (pipeline->groups) {
+      vk_free2(&vk_dev->alloc, pAllocator, pipeline->groups);
+      pipeline->groups = NULL;
+   }
+
+   vk_pipeline_free(vk_dev, pAllocator, &pipeline->vk);
+}
+
+static void
+kk_rt_pipeline_cmd_bind(struct vk_command_buffer *vk_cmd,
+                        struct vk_pipeline *vk_pipeline)
+{
+   struct kk_cmd_buffer *cmd = container_of(vk_cmd, struct kk_cmd_buffer, vk);
+   struct kk_rt_pipeline *pipeline =
+      container_of(vk_pipeline, struct kk_rt_pipeline, vk);
+
+   cmd->rt_used = true;
+   cmd->state.rt.pipeline = pipeline;
+   if (!pipeline->dynamic_stack_size)
+      cmd->state.rt.stack_size_set = false;
+}
+
+static VkResult
+kk_rt_pipeline_get_executable_properties(
+   struct vk_device *device, struct vk_pipeline *pipeline,
+   uint32_t *executable_count, VkPipelineExecutablePropertiesKHR *properties)
+{
+   (void)device;
+   (void)pipeline;
+   VK_OUTARRAY_MAKE_TYPED(VkPipelineExecutablePropertiesKHR, out, properties,
+                          executable_count);
+   return vk_outarray_status(&out);
+}
+
+static VkResult
+kk_rt_pipeline_get_executable_statistics(
+   struct vk_device *device, struct vk_pipeline *pipeline,
+   uint32_t executable_index, uint32_t *statistic_count,
+   VkPipelineExecutableStatisticKHR *statistics)
+{
+   (void)device;
+   (void)pipeline;
+   (void)executable_index;
+   (void)statistic_count;
+   (void)statistics;
+   return VK_SUCCESS;
+}
+
+static VkResult
+kk_rt_pipeline_get_internal_representations(
+   struct vk_device *device, struct vk_pipeline *pipeline,
+   uint32_t executable_index, uint32_t *internal_representation_count,
+   VkPipelineExecutableInternalRepresentationKHR *internal_representations)
+{
+   (void)device;
+   (void)pipeline;
+   (void)executable_index;
+   (void)internal_representation_count;
+   (void)internal_representations;
+   return VK_SUCCESS;
+}
+
+static const struct vk_pipeline_ops kk_rt_pipeline_ops = {
+   .destroy = kk_rt_pipeline_destroy,
+   .cmd_bind = kk_rt_pipeline_cmd_bind,
+   .get_executable_properties = kk_rt_pipeline_get_executable_properties,
+   .get_executable_statistics = kk_rt_pipeline_get_executable_statistics,
+   .get_internal_representations = kk_rt_pipeline_get_internal_representations,
+};
+
+static VkResult
+kk_rt_init_stages(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
+                  const VkRayTracingPipelineCreateInfoKHR *create_info,
+                  VkPipelineCreateFlags2KHR flags)
+{
+   uint32_t idx = 0;
+
+   for (uint32_t i = 0; i < create_info->stageCount; i++) {
+      const VkPipelineShaderStageCreateInfo *sinfo = &create_info->pStages[i];
+      struct kk_rt_stage *dst = &pipeline->stages[idx++];
+
+      vk_pipeline_robustness_state_fill(&dev->vk.robustness_state,
+                                        &dst->robustness, create_info->pNext,
+                                        sinfo->pNext);
+      struct spirv_to_nir_options spirv_opts =
+         kk_rt_spirv_options(&dst->robustness);
+
+      nir_shader *nir = NULL;
+      VkResult result = vk_pipeline_shader_stage_to_nir(
+         &dev->vk, flags, sinfo, &spirv_opts, &kk_nir_options, NULL, &nir);
+      if (result != VK_SUCCESS)
+         return result;
+
+      kk_rt_preprocess_stage(dev, nir, &dst->robustness, &dst->stack_size);
+
+      dst->nir = nir;
+      dst->stage = nir->info.stage;
+      dst->shader_id = p_atomic_inc_return(&dev->rt.next_shader_id);
+   }
+
+   if (create_info->pLibraryInfo) {
+      for (uint32_t li = 0; li < create_info->pLibraryInfo->libraryCount; li++) {
+         VK_FROM_HANDLE(kk_rt_pipeline, lib,
+                        create_info->pLibraryInfo->pLibraries[li]);
+         for (uint32_t si = 0; si < lib->stage_count; si++) {
+            const struct kk_rt_stage *src = &lib->stages[si];
+            struct kk_rt_stage *dst = &pipeline->stages[idx++];
+
+            dst->stage = src->stage;
+            dst->shader_id = src->shader_id;
+            dst->stack_size = src->stack_size;
+            dst->robustness = src->robustness;
+            if (src->nir) {
+               dst->nir = nir_shader_clone(NULL, src->nir);
+               if (!dst->nir)
+                  return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+         }
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+kk_rt_init_groups(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
+                  const VkRayTracingPipelineCreateInfoKHR *create_info)
+{
+   uint32_t idx = 0;
+
+   for (uint32_t i = 0; i < create_info->groupCount; i++) {
+      const VkRayTracingShaderGroupCreateInfoKHR *ginfo =
+         &create_info->pGroups[i];
+      struct kk_rt_group *dst = &pipeline->groups[idx++];
+
+      dst->type = ginfo->type;
+      dst->general_or_chit = VK_SHADER_UNUSED_KHR;
+      dst->anyhit = VK_SHADER_UNUSED_KHR;
+      dst->isec = VK_SHADER_UNUSED_KHR;
+
+      uint32_t main_id = 0u;
+      uint32_t ahit_id = 0u;
+      uint32_t isec_id = 0u;
+
+      switch (ginfo->type) {
+      case VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR:
+         if (ginfo->generalShader != VK_SHADER_UNUSED_KHR) {
+            if (ginfo->generalShader >= create_info->stageCount)
+               return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+            dst->general_or_chit = ginfo->generalShader;
+            main_id = pipeline->stages[dst->general_or_chit].shader_id;
+         }
+         break;
+      case VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR:
+         if (ginfo->closestHitShader != VK_SHADER_UNUSED_KHR) {
+            if (ginfo->closestHitShader >= create_info->stageCount)
+               return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+            dst->general_or_chit = ginfo->closestHitShader;
+            main_id = pipeline->stages[dst->general_or_chit].shader_id;
+         }
+         if (ginfo->anyHitShader != VK_SHADER_UNUSED_KHR) {
+            if (ginfo->anyHitShader >= create_info->stageCount)
+               return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+            dst->anyhit = ginfo->anyHitShader;
+            ahit_id = pipeline->stages[dst->anyhit].shader_id;
+         }
+         break;
+      case VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR:
+         if (ginfo->closestHitShader != VK_SHADER_UNUSED_KHR) {
+            if (ginfo->closestHitShader >= create_info->stageCount)
+               return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+            dst->general_or_chit = ginfo->closestHitShader;
+            main_id = pipeline->stages[dst->general_or_chit].shader_id;
+         }
+         if (ginfo->anyHitShader != VK_SHADER_UNUSED_KHR) {
+            if (ginfo->anyHitShader >= create_info->stageCount)
+               return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+            dst->anyhit = ginfo->anyHitShader;
+            ahit_id = pipeline->stages[dst->anyhit].shader_id;
+         }
+         if (ginfo->intersectionShader != VK_SHADER_UNUSED_KHR) {
+            if (ginfo->intersectionShader >= create_info->stageCount)
+               return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+            dst->isec = ginfo->intersectionShader;
+            isec_id = pipeline->stages[dst->isec].shader_id;
+         }
+         break;
+      default:
+         return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+      }
+
+      dst->handle = (struct kk_rt_group_handle){
+         .magic = KK_RT_HANDLE_MAGIC,
+         .general_or_chit_id = main_id,
+         .anyhit_id = ahit_id,
+         .isec_id = isec_id,
+         .group_type = (uint32_t)ginfo->type,
+         .pipeline_cookie = pipeline->pipeline_cookie,
+         .pad = {0u, 0u},
+      };
+   }
+
+   if (create_info->pLibraryInfo) {
+      uint32_t stage_base = create_info->stageCount;
+      for (uint32_t li = 0; li < create_info->pLibraryInfo->libraryCount; li++) {
+         VK_FROM_HANDLE(kk_rt_pipeline, lib,
+                        create_info->pLibraryInfo->pLibraries[li]);
+         for (uint32_t gi = 0; gi < lib->group_count; gi++) {
+            const struct kk_rt_group *src = &lib->groups[gi];
+            struct kk_rt_group *dst = &pipeline->groups[idx++];
+
+            dst->type = src->type;
+            dst->general_or_chit =
+               (src->general_or_chit != VK_SHADER_UNUSED_KHR)
+                  ? (stage_base + src->general_or_chit)
+                  : VK_SHADER_UNUSED_KHR;
+            dst->anyhit = (src->anyhit != VK_SHADER_UNUSED_KHR)
+                             ? (stage_base + src->anyhit)
+                             : VK_SHADER_UNUSED_KHR;
+            dst->isec = (src->isec != VK_SHADER_UNUSED_KHR)
+                           ? (stage_base + src->isec)
+                           : VK_SHADER_UNUSED_KHR;
+            /* Preserve handle shader IDs from the library so handles queried
+             * from either the library or the linked pipeline match. */
+            dst->handle = src->handle;
+         }
+         stage_base += lib->stage_count;
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+kk_create_rt_pipeline_one(struct kk_device *dev,
+                          const VkRayTracingPipelineCreateInfoKHR *create_info,
+                          const VkAllocationCallbacks *pAllocator,
+                          VkPipeline *out_pipeline)
+{
+   const VkPipelineCreateFlags2KHR flags =
+      vk_rt_pipeline_create_flags(create_info);
+   const bool is_library =
+      (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
+
+   if (!is_library &&
+       (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)) {
+      *out_pipeline = VK_NULL_HANDLE;
+      return VK_PIPELINE_COMPILE_REQUIRED;
+   }
+
+   struct kk_rt_pipeline *pipeline = vk_pipeline_zalloc(
+      &dev->vk, &kk_rt_pipeline_ops, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+      flags, pAllocator, sizeof(*pipeline));
+   if (!pipeline)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   pipeline->is_library = is_library;
+   pipeline->pipeline_cookie =
+      p_atomic_inc_return(&dev->rt.next_pipeline_cookie);
+   pipeline->max_recursion_depth =
+      MIN2(create_info->maxPipelineRayRecursionDepth, KK_RT_MAX_RECURSION_DEPTH);
+
+   if (create_info->pDynamicState) {
+      for (uint32_t i = 0; i < create_info->pDynamicState->dynamicStateCount; i++) {
+         if (create_info->pDynamicState->pDynamicStates[i] ==
+             VK_DYNAMIC_STATE_RAY_TRACING_PIPELINE_STACK_SIZE_KHR) {
+            pipeline->dynamic_stack_size = true;
+            break;
+         }
+      }
+   }
+
+   uint32_t total_stages = create_info->stageCount;
+   uint32_t total_groups = create_info->groupCount;
+   if (create_info->pLibraryInfo) {
+      for (uint32_t i = 0; i < create_info->pLibraryInfo->libraryCount; i++) {
+         VK_FROM_HANDLE(kk_rt_pipeline, lib,
+                        create_info->pLibraryInfo->pLibraries[i]);
+         total_stages += lib->stage_count;
+         total_groups += lib->group_count;
+      }
+   }
+
+   pipeline->stage_count = total_stages;
+   pipeline->group_count = total_groups;
+
+   VkResult result = VK_SUCCESS;
+   if (total_stages > 0) {
+      pipeline->stages = vk_zalloc2(&dev->vk.alloc, pAllocator,
+                                    sizeof(*pipeline->stages) * total_stages, 8,
+                                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!pipeline->stages) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto fail;
+      }
+   }
+
+   if (total_groups > 0) {
+      pipeline->groups = vk_zalloc2(&dev->vk.alloc, pAllocator,
+                                    sizeof(*pipeline->groups) * total_groups, 8,
+                                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!pipeline->groups) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto fail;
+      }
+   }
+
+   result = kk_rt_init_stages(dev, pipeline, create_info, flags);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   result = kk_rt_init_groups(dev, pipeline, create_info);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   if (!is_library) {
+      VK_FROM_HANDLE(vk_pipeline_layout, layout, create_info->layout);
+      nir_shader *uber = NULL;
+      result = kk_rt_build_uber_shader(dev, pipeline, layout, flags, &uber);
+      if (result != VK_SUCCESS)
+         goto fail;
+
+      result = kk_compile_nir_compute_pso(dev, uber, true, &pipeline->uber_pso);
+      if (result != VK_SUCCESS)
+         goto fail;
+
+      /* Executable pipelines no longer need stage NIRs after PSO creation. */
+      for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+         if (pipeline->stages[i].nir) {
+            ralloc_free(pipeline->stages[i].nir);
+            pipeline->stages[i].nir = NULL;
+         }
+      }
+   }
+
+   *out_pipeline = kk_rt_pipeline_to_handle(pipeline);
+   return VK_SUCCESS;
+
+fail:
+   kk_rt_pipeline_destroy(&dev->vk, &pipeline->vk, pAllocator);
+   *out_pipeline = VK_NULL_HANDLE;
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_CreateRayTracingPipelinesKHR(
+   VkDevice _device, VkDeferredOperationKHR deferredOperation,
+   VkPipelineCache pipelineCache, uint32_t createInfoCount,
+   const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
+   const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
+{
+   VK_FROM_HANDLE(kk_device, dev, _device);
+   (void)deferredOperation;
+   (void)pipelineCache;
+
+   VkResult result = VK_SUCCESS;
+   uint32_t i = 0;
+   for (; i < createInfoCount; i++) {
+      VkPipelineCreateFlags2KHR flags =
+         vk_rt_pipeline_create_flags(&pCreateInfos[i]);
+      VkResult r = kk_create_rt_pipeline_one(dev, &pCreateInfos[i], pAllocator,
+                                             &pPipelines[i]);
+      if (r != VK_SUCCESS) {
+         pPipelines[i] = VK_NULL_HANDLE;
+         if (result == VK_SUCCESS || r != VK_PIPELINE_COMPILE_REQUIRED)
+            result = r;
+         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR) {
+            i++;
+            break;
+         }
+      }
+   }
+
+   for (; i < createInfoCount; i++)
+      pPipelines[i] = VK_NULL_HANDLE;
+
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_GetRayTracingShaderGroupHandlesKHR(VkDevice _device, VkPipeline _pipeline,
+                                      uint32_t firstGroup, uint32_t groupCount,
+                                      size_t dataSize, void *pData)
+{
+   VK_FROM_HANDLE(kk_device, dev, _device);
+   VK_FROM_HANDLE(kk_rt_pipeline, pipeline, _pipeline);
+
+   if (firstGroup > pipeline->group_count ||
+       groupCount > pipeline->group_count - firstGroup)
+      return vk_error(dev, VK_ERROR_UNKNOWN);
+
+   if (dataSize < (size_t)groupCount * KK_RT_HANDLE_SIZE)
+      return vk_error(dev, VK_ERROR_UNKNOWN);
+
+   uint8_t *dst = pData;
+   for (uint32_t i = 0; i < groupCount; i++) {
+      memcpy(dst + (size_t)i * KK_RT_HANDLE_SIZE,
+             &pipeline->groups[firstGroup + i].handle, KK_RT_HANDLE_SIZE);
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_GetRayTracingCaptureReplayShaderGroupHandlesKHR(
+   VkDevice _device, VkPipeline _pipeline, uint32_t firstGroup,
+   uint32_t groupCount, size_t dataSize, void *pData)
+{
+   (void)_device;
+   (void)_pipeline;
+   (void)firstGroup;
+   (void)groupCount;
+   if (pData && dataSize > 0)
+      memset(pData, 0, dataSize);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkDeviceSize VKAPI_CALL
+kk_GetRayTracingShaderGroupStackSizeKHR(VkDevice _device, VkPipeline _pipeline,
+                                        uint32_t group,
+                                        VkShaderGroupShaderKHR groupShader)
+{
+   (void)_device;
+   VK_FROM_HANDLE(kk_rt_pipeline, pipeline, _pipeline);
+
+   if (group >= pipeline->group_count)
+      return 0;
+
+   const struct kk_rt_group *g = &pipeline->groups[group];
+   uint32_t stage_idx = VK_SHADER_UNUSED_KHR;
+
+   switch (groupShader) {
+   case VK_SHADER_GROUP_SHADER_GENERAL_KHR:
+      if (g->type == VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR)
+         stage_idx = g->general_or_chit;
+      break;
+   case VK_SHADER_GROUP_SHADER_CLOSEST_HIT_KHR:
+      if (g->type != VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR)
+         stage_idx = g->general_or_chit;
+      break;
+   case VK_SHADER_GROUP_SHADER_ANY_HIT_KHR:
+      stage_idx = g->anyhit;
+      break;
+   case VK_SHADER_GROUP_SHADER_INTERSECTION_KHR:
+      stage_idx = g->isec;
+      break;
+   default:
+      return 0;
+   }
+
+   if (stage_idx == VK_SHADER_UNUSED_KHR || stage_idx >= pipeline->stage_count)
+      return 0;
+
+   return pipeline->stages[stage_idx].stack_size;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdSetRayTracingPipelineStackSizeKHR(VkCommandBuffer commandBuffer,
+                                        uint32_t pipelineStackSize)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+
+   cmd->rt_used = true;
+   cmd->state.rt.stack_size = pipelineStackSize;
+   cmd->state.rt.stack_size_set = true;
+}
+
+/* ------------------------------------------------------------------------
+ * TraceRays Direct & Indirect Execution
+ * ------------------------------------------------------------------------ */
+
+static struct kk_rt_sbt_region
+kk_rt_copy_sbt_region(const VkStridedDeviceAddressRegionKHR *src)
+{
+   if (!src || src->deviceAddress == 0 || src->size == 0)
+      return (struct kk_rt_sbt_region){0};
+   return (struct kk_rt_sbt_region){
+      .addr = src->deviceAddress,
+      .stride = src->stride,
+      .size = src->size,
+      .pad = 0,
+   };
+}
+
+static void
+kk_rt_compute_worker_budget(const struct kk_cmd_buffer *cmd,
+                            const struct kk_rt_pipeline *pipeline,
+                            uint32_t *stack_stride_out,
+                            uint32_t *max_workers_out)
+{
+   uint32_t call_stack = pipeline->default_stack_size;
+   if (cmd->state.rt.stack_size_set)
+      call_stack = MAX2(cmd->state.rt.stack_size, pipeline->min_stack_size);
+
+   uint32_t stack_stride =
+      align(KK_RT_WORKER_HEADER_SIZE + MAX2(call_stack, 256u), 16u);
+   uint32_t cap_workers = KK_RT_MAX_SCRATCH_BYTES / stack_stride;
+   cap_workers &= ~(KK_RT_LOCAL_SIZE - 1u);
+   if (cap_workers < KK_RT_LOCAL_SIZE) {
+      /* Clamp per-worker stack if an extreme dynamic stack size was requested
+       * so at least one full workgroup fits inside the bounded scratch cap. */
+      cap_workers = KK_RT_LOCAL_SIZE;
+      stack_stride =
+         MIN2(stack_stride, (KK_RT_MAX_SCRATCH_BYTES / KK_RT_LOCAL_SIZE) & ~15u);
+   }
+
+   *stack_stride_out = stack_stride;
+   *max_workers_out = MIN2(cap_workers, KK_RT_MAX_WORKERS);
+}
+
+static uint64_t
+kk_rt_ensure_scratch(struct kk_cmd_buffer *cmd, uint32_t needed_bytes)
+{
+   if (cmd->state.rt.scratch_gpu && cmd->state.rt.scratch_capacity >= needed_bytes)
+      return cmd->state.rt.scratch_gpu;
+
+   struct kk_ptr ptr = kk_pool_alloc_gpu(cmd, needed_bytes, 256u);
+   if (unlikely(!ptr.gpu))
+      return 0;
+
+   cmd->state.rt.scratch_gpu = ptr.gpu;
+   cmd->state.rt.scratch_capacity = needed_bytes;
+   return ptr.gpu;
+}
+
+static bool
+kk_rt_flush_state(struct kk_cmd_buffer *cmd, struct kk_rt_pipeline *pipeline,
+                  uint64_t params_gpu, mtl_compute_encoder *encoder)
+{
+   struct kk_descriptor_state *desc = &cmd->state.rt.descriptors;
+
+   if (desc->push_dirty)
+      kk_cmd_buffer_flush_push_descriptors(cmd, desc);
+
+#if KK_PVG_TRACKING
+   kk_pvg_flush_descriptor_uses(desc, encoder, 0u, pipeline->used_tex_sets_mask);
+#endif
+
+   desc->root.cs.rt_params = params_gpu;
+   desc->root_dirty = true;
+
+   uint64_t root_gpu =
+      kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+   if (unlikely(!root_gpu))
+      return false;
+
+   kk_cmd_bind_root_to_argument_table(cmd, root_gpu);
+   mtl_compute_set_pipeline_state(encoder, pipeline->uber_pso);
+   return true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdTraceRaysKHR(
+   VkCommandBuffer commandBuffer,
+   const VkStridedDeviceAddressRegionKHR *pRaygenShaderBindingTable,
+   const VkStridedDeviceAddressRegionKHR *pMissShaderBindingTable,
+   const VkStridedDeviceAddressRegionKHR *pHitShaderBindingTable,
+   const VkStridedDeviceAddressRegionKHR *pCallableShaderBindingTable,
+   uint32_t width, uint32_t height, uint32_t depth)
+{
+   if (width == 0 || height == 0 || depth == 0)
+      return;
+
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   struct kk_rt_pipeline *pipeline = cmd->state.rt.pipeline;
+   if (unlikely(!pipeline || !pipeline->uber_pso))
+      return;
+
+   cmd->rt_used = true;
+
+   uint32_t stack_stride = 0;
+   uint32_t max_workers = 0;
+   kk_rt_compute_worker_budget(cmd, pipeline, &stack_stride, &max_workers);
+
+   /* Overflow-safe total invocation count clamped to max_workers. */
+   const uint64_t wh = (uint64_t)width * (uint64_t)height;
+   uint32_t active_workers = max_workers;
+   if (wh <= UINT64_MAX / (uint64_t)depth) {
+      const uint64_t total = wh * (uint64_t)depth;
+      if (total < (uint64_t)max_workers)
+         active_workers = (uint32_t)total;
+   }
+   const uint32_t groups_x = DIV_ROUND_UP(active_workers, KK_RT_LOCAL_SIZE);
+   const uint32_t dispatched_workers = groups_x * KK_RT_LOCAL_SIZE;
+   const uint32_t scratch_bytes = dispatched_workers * stack_stride;
+
+   const uint64_t stack_base = kk_rt_ensure_scratch(cmd, scratch_bytes);
+   if (unlikely(!stack_base))
+      return;
+
+   struct kk_rt_dispatch_params params = {
+      .raygen = kk_rt_copy_sbt_region(pRaygenShaderBindingTable),
+      .miss = kk_rt_copy_sbt_region(pMissShaderBindingTable),
+      .hit = kk_rt_copy_sbt_region(pHitShaderBindingTable),
+      .callable = kk_rt_copy_sbt_region(pCallableShaderBindingTable),
+      .stack_base = stack_base,
+      .stack_stride = stack_stride,
+      .max_workers = dispatched_workers,
+      .launch_width = width,
+      .launch_height = height,
+      .launch_depth = depth,
+      .max_recursion_depth = pipeline->max_recursion_depth,
+      .indirect_dims_addr = 0,
+   };
+   struct kk_ptr params_ptr = kk_pool_upload(cmd, &params, sizeof(params), 16u);
+   if (unlikely(!params_ptr.gpu))
+      return;
+
+   const struct mtl_size local_size = {KK_RT_LOCAL_SIZE, 1u, 1u};
+   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+
+   if (cmd->state.cond_render.enabled) {
+      VkDispatchIndirectCommand indirect = {groups_x, 1u, 1u};
+      struct kk_ptr patched =
+         kk_pool_upload(cmd, &indirect, sizeof(indirect), 16u);
+      if (unlikely(!patched.gpu))
+         return;
+
+      struct kk_grid one = kk_grid_1d(1u);
+      if (cmd->state.cond_render.inverted) {
+         libkk_predicate_indirect_eq_zero(cmd, one, false, patched.gpu,
+                                          patched.gpu,
+                                          cmd->state.cond_render.address, 3u, 3u);
+      } else {
+         libkk_predicate_indirect_neq_zero(cmd, one, false, patched.gpu,
+                                           patched.gpu,
+                                           cmd->state.cond_render.address, 3u, 3u);
+      }
+      encoder = cs_get_compute(cmd);
+      mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+      if (!kk_rt_flush_state(cmd, pipeline, params_ptr.gpu, encoder))
+         return;
+      mtl_dispatch_threadgroups_with_indirect_buffer(encoder, patched.gpu,
+                                                     local_size);
+   } else {
+      if (!kk_rt_flush_state(cmd, pipeline, params_ptr.gpu, encoder))
+         return;
+      const struct mtl_size grid_size = {dispatched_workers, 1u, 1u};
+      mtl_dispatch_threads(encoder, grid_size, local_size);
+   }
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdTraceRaysIndirectKHR(
+   VkCommandBuffer commandBuffer,
+   const VkStridedDeviceAddressRegionKHR *pRaygenShaderBindingTable,
+   const VkStridedDeviceAddressRegionKHR *pMissShaderBindingTable,
+   const VkStridedDeviceAddressRegionKHR *pHitShaderBindingTable,
+   const VkStridedDeviceAddressRegionKHR *pCallableShaderBindingTable,
+   VkDeviceAddress indirectDeviceAddress)
+{
+   if (indirectDeviceAddress == 0)
+      return;
+
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   struct kk_rt_pipeline *pipeline = cmd->state.rt.pipeline;
+   if (unlikely(!pipeline || !pipeline->uber_pso))
+      return;
+
+   mtl_compute_pipeline_state *prep_pso = kk_rt_get_indirect_prep_pso(dev);
+   if (unlikely(!prep_pso)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   cmd->rt_used = true;
+
+   uint32_t stack_stride = 0;
+   uint32_t max_workers = 0;
+   kk_rt_compute_worker_budget(cmd, pipeline, &stack_stride, &max_workers);
+
+   const uint32_t max_groups = max_workers / KK_RT_LOCAL_SIZE;
+   const uint32_t scratch_bytes = max_workers * stack_stride;
+
+   const uint64_t stack_base = kk_rt_ensure_scratch(cmd, scratch_bytes);
+   if (unlikely(!stack_base))
+      return;
+
+   struct kk_ptr dispatch_out =
+      kk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 16u);
+   if (unlikely(!dispatch_out.gpu))
+      return;
+
+   struct kk_rt_indirect_prep_args prep_args = {
+      .indirect_dims_addr = indirectDeviceAddress,
+      .dispatch_out_addr = dispatch_out.gpu,
+      .cond_addr = cmd->state.cond_render.address,
+      .max_groups = max_groups,
+      .local_size = KK_RT_LOCAL_SIZE,
+      .cond_enabled = cmd->state.cond_render.enabled ? 1u : 0u,
+      .cond_inverted = cmd->state.cond_render.inverted ? 1u : 0u,
+   };
+   struct kk_ptr prep_ptr =
+      kk_pool_upload(cmd, &prep_args, sizeof(prep_args), 16u);
+   if (unlikely(!prep_ptr.gpu))
+      return;
+
+   struct kk_rt_dispatch_params params = {
+      .raygen = kk_rt_copy_sbt_region(pRaygenShaderBindingTable),
+      .miss = kk_rt_copy_sbt_region(pMissShaderBindingTable),
+      .hit = kk_rt_copy_sbt_region(pHitShaderBindingTable),
+      .callable = kk_rt_copy_sbt_region(pCallableShaderBindingTable),
+      .stack_base = stack_base,
+      .stack_stride = stack_stride,
+      .max_workers = max_workers,
+      .launch_width = 0,
+      .launch_height = 0,
+      .launch_depth = 0,
+      .max_recursion_depth = pipeline->max_recursion_depth,
+      .indirect_dims_addr = indirectDeviceAddress,
+   };
+   struct kk_ptr params_ptr = kk_pool_upload(cmd, &params, sizeof(params), 16u);
+   if (unlikely(!params_ptr.gpu))
+      return;
+
+   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+
+   /* 1-thread prep kernel computes clamped indirect threadgroups. */
+   const struct mtl_size one = {1u, 1u, 1u};
+#if KK_PVG_TRACKING
+   pvg_encoder_set_bound_tracking(encoder);
+#endif
+   kk_cmd_bind_root_to_argument_table(cmd, prep_ptr.gpu);
+   mtl_compute_set_pipeline_state(encoder, prep_pso);
+   mtl_dispatch_threads(encoder, one, one);
+   mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+                                    MTL_STAGE_DISPATCH,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+   if (!kk_rt_flush_state(cmd, pipeline, params_ptr.gpu, encoder))
+      return;
+
+   const struct mtl_size local_size = {KK_RT_LOCAL_SIZE, 1u, 1u};
+   mtl_dispatch_threadgroups_with_indirect_buffer(encoder, dispatch_out.gpu,
+                                                  local_size);
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
+}

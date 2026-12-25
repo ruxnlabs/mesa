@@ -1314,16 +1314,22 @@ static bool
 lower_rq_initialize_as(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
 {
    (void)_data;
-   if (intrin->intrinsic != nir_intrinsic_rq_initialize)
+   unsigned as_src;
+   if (intrin->intrinsic == nir_intrinsic_rq_initialize)
+      as_src = 1;
+   else if (intrin->intrinsic == nir_intrinsic_trace_ray ||
+            intrin->intrinsic == nir_intrinsic_rt_trace_ray)
+      as_src = 0;
+   else
       return false;
 
-   nir_def *as = intrin->src[1].ssa;
+   nir_def *as = intrin->src[as_src].ssa;
    if (classify_as_def(as, 0) == AS_SRC_DESCRIPTOR)
       return false;
 
    b->cursor = nir_before_instr(&intrin->instr);
    nir_def *resolved = resolve_as_src(b, as, 0);
-   nir_src_rewrite(&intrin->src[1], resolved);
+   nir_src_rewrite(&intrin->src[as_src], resolved);
    return true;
 }
 

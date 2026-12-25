@@ -10,6 +10,9 @@
 #if KK_RAY_QUERY
 #include "kk_acceleration.h"
 #endif
+#if KK_RAY_QUERY && KK_AIR
+#include "kk_rt_pipeline.h"
+#endif
 #if KK_AIR
 #include "kk_air.h"
 #endif
@@ -580,6 +583,10 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_sampler_heap;
    }
 
+#if KK_RAY_QUERY && KK_AIR
+   kk_rt_device_init(dev);
+#endif
+
    if (pdev->settings.gpu_capture_immediately) {
       mtl_start_gpu_capture(dev->mtl_handle, pdev->settings.gpu_capture_dir);
       dev->gpu_capture_active = true;
@@ -645,6 +652,9 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    /* Meta first since it may destroy Vulkan objects */
    kk_device_finish_meta(dev);
+#if KK_RAY_QUERY && KK_AIR
+   kk_rt_device_finish(dev);
+#endif
    kk_device_finish_lib(dev);
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
    kk_query_table_finish(dev, &dev->occlusion_queries);
@@ -767,7 +777,8 @@ kk_enabled_stages(struct kk_device *dev)
       stages |= MTL_STAGE_OBJECTS | MTL_STAGE_MESH;
 
    if (dev->vk.enabled_features.accelerationStructure ||
-       dev->vk.enabled_features.rayQuery)
+       dev->vk.enabled_features.rayQuery ||
+       dev->vk.enabled_features.rayTracingPipeline)
       stages |= MTL_STAGE_ACCELERATION_STRUCTURE;
 
    return stages;

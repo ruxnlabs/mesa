@@ -10,6 +10,9 @@
 #include "kk_acceleration.h"
 #include "kk_cmd_buffer.h"
 #endif
+#if KK_RAY_QUERY && KK_AIR
+#include "kk_rt_pipeline.h"
+#endif
 
 #if KK_AIR
 #include "kk_air.h"
@@ -86,6 +89,18 @@ kk_get_vk_version(const struct kk_physical_device *pdev,
    return VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION);
 }
 
+static bool
+kk_rt_pipeline_enabled(const struct kk_physical_device *pdev)
+{
+#if KK_RAY_QUERY && KK_AIR
+   return pdev->info.gpu_apple_family >= 10 &&
+          kk_has_rt_v2(pdev->mtl_dev_handle) &&
+          debug_get_bool_option("KK_KOSM_RT_PIPELINE", false);
+#else
+   return false;
+#endif
+}
+
 static void
 kk_get_device_extensions(const struct kk_instance *instance,
                          const struct kk_physical_device *pdev,
@@ -94,6 +109,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
 #if KK_RAY_QUERY
    const bool ray_query = kk_has_ray_query(pdev->mtl_dev_handle);
    const bool rt_v2 = kk_has_rt_v2(pdev->mtl_dev_handle);
+#endif
+#if KK_RAY_QUERY && KK_AIR
+   const bool rt_pipeline = kk_rt_pipeline_enabled(pdev);
 #endif
    *ext = (struct vk_device_extension_table){
       /* Vulkan 1.1 */
@@ -233,6 +251,10 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .KHR_ray_query = ray_query,
       .KHR_ray_tracing_position_fetch = rt_v2,
 #endif
+#if KK_RAY_QUERY && KK_AIR
+      .KHR_pipeline_library = rt_pipeline,
+      .KHR_ray_tracing_pipeline = rt_pipeline,
+#endif
       .KHR_maintenance7 = true,
       .KHR_maintenance8 = true,
       .KHR_maintenance9 = true,
@@ -354,6 +376,13 @@ kk_get_device_features(
       .rayQuery = supported_extensions->KHR_ray_query,
       .rayTracingPositionFetch =
          supported_extensions->KHR_ray_tracing_position_fetch,
+      .rayTracingPipeline = supported_extensions->KHR_ray_tracing_pipeline,
+      .rayTracingPipelineShaderGroupHandleCaptureReplay = false,
+      .rayTracingPipelineShaderGroupHandleCaptureReplayMixed = false,
+      .rayTracingPipelineTraceRaysIndirect =
+         supported_extensions->KHR_ray_tracing_pipeline,
+      .rayTraversalPrimitiveCulling =
+         supported_extensions->KHR_ray_tracing_pipeline,
       .alphaToOne = true,
       .depthBiasClamp = true,
       .depthBounds = KK_PVG_DEPTH_BOUNDS &&
@@ -872,7 +901,15 @@ kk_get_device_properties(
       /* Vulkan 1.1 properties */
       .subgroupSize = 32,
       .subgroupSupportedStages =
-         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+         (supported_extensions->KHR_ray_tracing_pipeline
+             ? (VK_SHADER_STAGE_RAYGEN_BIT_KHR |
+                VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
+                VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
+                VK_SHADER_STAGE_MISS_BIT_KHR |
+                VK_SHADER_STAGE_INTERSECTION_BIT_KHR |
+                VK_SHADER_STAGE_CALLABLE_BIT_KHR)
+             : 0),
       .subgroupSupportedOperations =
          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
@@ -1101,6 +1138,18 @@ kk_get_device_properties(
 
       /* VK_KHR_fragment_shader_barycentric */
       .triStripVertexOrderIndependentOfProvokingVertex = false,
+
+#if KK_RAY_QUERY && KK_AIR
+      /* VK_KHR_ray_tracing_pipeline */
+      .shaderGroupHandleSize = KK_RT_HANDLE_SIZE,
+      .maxRayRecursionDepth = KK_RT_MAX_RECURSION_DEPTH,
+      .maxShaderGroupStride = KK_RT_MAX_SHADER_GROUP_STRIDE,
+      .shaderGroupBaseAlignment = KK_RT_HANDLE_BASE_ALIGN,
+      .shaderGroupHandleCaptureReplaySize = 0,
+      .maxRayDispatchInvocationCount = (1u << 30),
+      .shaderGroupHandleAlignment = KK_RT_HANDLE_ALIGN,
+      .maxRayHitAttributeSize = KK_RT_MAX_HIT_ATTRIB_SIZE,
+#endif
    };
 
    char gpu_name[256u];
@@ -1227,6 +1276,9 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
          (kk_has_rt_render(pdev->mtl_dev_handle) ? BITFIELD64_BIT(2) : 0) |
          (pdev->vk.supported_extensions.KHR_ray_tracing_position_fetch
              ? BITFIELD64_BIT(3)
+             : 0) |
+         (pdev->vk.supported_extensions.KHR_ray_tracing_pipeline
+             ? BITFIELD64_BIT(4)
              : 0) |
          ((uint64_t)KK_QUERY_SBT_OFFSET << 16),
 #endif
