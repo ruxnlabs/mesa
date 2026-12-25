@@ -149,9 +149,11 @@ The guest uses it for task batches whose worst-case expansion exceeds
 
 `S_MESH_RANGE` (0x8c, three words) carries the GPU address of one aligned
 32-bit batch count in a CPU-mapped data region. The host submits the
-preceding work and waits once for that count. It saves the position after
+preceding work and waits for that count. It saves the position after
 the record, then executes the body through `S_MESH_NEXT` (0x8d, one word)
-`max(1, count)` times. For zero batches the GPU writes zero indirect
+`max(1, count)` times, submitting and waiting periodically on large replay
+counts (every 1,024 encoders or 1 MiB of records) to bound command-buffer
+memory. For zero batches the GPU writes zero indirect
 dimensions, so the single body preserves attachment and binding state
 without launching application work. Both records have argument zero and
 require closed encoders. Ranges cannot nest or cross a stream end.
@@ -253,8 +255,10 @@ Earlier submissions finish before their old child set is released.
 
 What Vulkan's `VK_KHR_acceleration_structure` asks beyond the inline ray queries above: several
 geometries, every vertex format, 64-bit sizes, updates, copies, compaction, any queue, and top
-structures built without the CPU looking at their instances. **State: the layouts are final, no
-helper sets the bit yet.** The version number does not change; the bits alone say what there is.
+structures built without the CPU looking at their instances. **State: the layouts are final;
+the helper sets `KOSM_FEATURE2_RT_V2` and `KOSM_FEATURE2_RT_RENDER` under `KK_KOSM_RAY_QUERY=1`
+(cross-queue ring-order serialization and child-bitmap narrowing remain pending).** The version number
+does not change; the bits alone say what there is.
 
 **Bits.** `caps.features` has four bits left (28 to 31), kept for what a guest kernel must know.
 The caps word at offset 180 was `pad0` and 0 from every helper so far; it is now
