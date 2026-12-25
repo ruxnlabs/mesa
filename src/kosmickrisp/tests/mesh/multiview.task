@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 #version 460
 #extension GL_EXT_mesh_shader : require
-#extension GL_EXT_multiview : require
 layout(local_size_x = 1) in;
 struct Payload {
-   uint view_index;
+   uint tag;
 };
 taskPayloadSharedEXT Payload p;
 void main() {
-   p.view_index = uint(gl_ViewIndex);
+   p.tag = 0x5a5au;
    EmitMeshTasksEXT(1u, 1u, 1u);
 }
