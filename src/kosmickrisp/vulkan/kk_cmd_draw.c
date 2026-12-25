@@ -1809,11 +1809,17 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       /* At diamond boundaries Metal can give the shared pixel to the
        * wrong segment. Approximate Vulkan's (-epsilon, -epsilon^2) endpoint
        * perturbation on the subpixel grid. The Y term rounds to zero.
-       * Moving the origin applies the same tie-break to both endpoints. */
+       * Moving the origin applies the same tie-break to both endpoints.
+       *
+       * It also takes the last pixel from a line drawn to the right that
+       * ends on that pixel's edge, as one across the framebuffer does.
+       * Default lines need not follow the diamond rule, so a mesh shader's
+       * stay as Metal draws them. */
       if (gfx->render.samples == 1 && dyn->ms.rasterization_samples == 1 &&
           !dyn->ms.sample_locations_enable &&
-          (dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_DEFAULT ||
-           dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM) &&
+          (dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM ||
+           (dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_DEFAULT &&
+            !cmd->state.shaders[MESA_SHADER_MESH])) &&
           u_reduced_prim(kk_rast_prim(cmd)) == MESA_PRIM_LINES)
          line_bias = 1.0 / (1u << pdev->vk.properties.subPixelPrecisionBits);
 #endif
