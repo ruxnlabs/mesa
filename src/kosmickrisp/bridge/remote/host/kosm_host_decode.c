@@ -1957,7 +1957,8 @@ create_mesh_pipeline(struct kh_ctx *c,
                      const struct kosm_create_mesh_pipeline *p,
                      uint32_t arg, uint64_t pos)
 {
-   if (p->pad || (arg & ~(0xfu | KOSM_PL_LOGIC_ENABLE | KOSM_PL_LOGIC_MASK)))
+   if (!(c->host->dp->caps.features & KOSM_FEATURE_MESH) || p->pad ||
+       (arg & ~(0xfu | KOSM_PL_LOGIC_ENABLE | KOSM_PL_LOGIC_MASK)))
       return KOSM_ERR_OP;
    if (arg & KOSM_PL_LOGIC_ENABLE) {
       if (!(c->host->dp->caps.features & KOSM_FEATURE_LOGIC_OP))
@@ -4675,8 +4676,9 @@ stream_record(struct kh_stream *s, bool *end)
       return KOSM_ERR_NONE;
    case KOSM_OP_S_MESH_RANGE: {
       WANT(KOSM_WORDS(struct kosm_s_mesh_range));
-      if (arg || s->enc || s->mesh_left || !s->batch ||
-          !(c->host->dp->caps.features & KOSM_FEATURE_MESH_RANGE))
+      if (!(c->host->dp->caps.features & KOSM_FEATURE_MESH_RANGE))
+         return KOSM_ERR_OP;
+      if (arg || s->enc || s->mesh_left || !s->batch)
          return KOSM_ERR_STREAM;
       const struct kosm_s_mesh_range *m = (const void *)rec;
       uint64_t addr = kosm_u64_get(m->count);
@@ -4706,6 +4708,8 @@ stream_record(struct kh_stream *s, bool *end)
    }
    case KOSM_OP_S_MESH_NEXT:
       WANT(1);
+      if (!(c->host->dp->caps.features & KOSM_FEATURE_MESH_RANGE))
+         return KOSM_ERR_OP;
       if (arg || s->enc || !s->mesh_left)
          return KOSM_ERR_STREAM;
       if (--s->mesh_left) {
@@ -5765,9 +5769,9 @@ stream_record(struct kh_stream *s, bool *end)
    }
    case KOSM_OP_S_DRAW_MESH: { /* 1.10 */
       WANT(KOSM_WORDS(struct kosm_s_draw_mesh));
-      RENDER();
-      if (arg)
+      if (arg || !(c->host->dp->caps.features & KOSM_FEATURE_MESH))
          return KOSM_ERR_OP;
+      RENDER();
       const struct kosm_s_draw_mesh *d = (const void *)rec;
       uint64_t otg = group_threads(d->object_tg);
       uint64_t mtg = group_threads(d->mesh_tg);
@@ -5779,9 +5783,9 @@ stream_record(struct kh_stream *s, bool *end)
    }
    case KOSM_OP_S_DRAW_MESH_INDIRECT: { /* 1.10 */
       WANT(KOSM_WORDS(struct kosm_s_draw_mesh_indirect));
-      RENDER();
-      if (arg)
+      if (arg || !(c->host->dp->caps.features & KOSM_FEATURE_MESH))
          return KOSM_ERR_OP;
+      RENDER();
       const struct kosm_s_draw_mesh_indirect *d = (const void *)rec;
       uint64_t otg = group_threads(d->object_tg);
       uint64_t mtg = group_threads(d->mesh_tg);

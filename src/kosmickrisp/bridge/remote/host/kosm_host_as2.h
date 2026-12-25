@@ -202,7 +202,10 @@ kh_x_as_allocated(void *as)
    return ((id<MTLAccelerationStructure>)as).allocatedSize;
 }
 
-/* The empty structure's one build, on a queue of its own, waited for. */
+/* The empty structure's one build, on a queue of its own, waited for: long
+ * for so little work, but not for ever. Every helper does this at its start, and
+ * one whose GPU does not answer goes on without RT v2. */
+#define AS2_START_WAIT_S 5
 static bool
 as2_build_empty(id<MTLDevice> dev, id<MTLAccelerationStructure> as, void *descriptor, uint64_t scratch_bytes)
 {
@@ -232,7 +235,12 @@ as2_build_empty(id<MTLDevice> dev, id<MTLAccelerationStructure> as, void *descri
       dispatch_semaphore_signal(done);
    }];
    [queue commit:&cb count:1 options:options];
-   dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+   if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, AS2_START_WAIT_S * NSEC_PER_SEC))) {
+      /* the GPU may still come to it: what it uses stays */
+      for (id o in @[queue, allocator, cb, scratch, set, as])
+         [o retain];
+      return false;
+   }
    dispatch_release(done);
    return ok;
 }
@@ -255,9 +263,8 @@ as2_budget(uint64_t working_set)
 void
 kh_x_as2_start(struct kosm_host *h)
 {
-   const char *on = getenv("KK_KOSM_RAY_QUERY");
    id<MTLDevice> dev = h->device;
-   if (!on || strcmp(on, "1") || !dev.supportsRaytracing)
+   if (!kh_x_rt_offered(dev))
       return;
    @autoreleasepool {
       static dispatch_once_t once;

@@ -96,6 +96,24 @@ kh_format(uint32_t mtl_format)
  * Caps and clock
  * ------------------------------------------------------------------------ */
 
+/* MTLGPUFamilyApple1 is 1; 0 for a GPU of no Apple family */
+static uint32_t
+apple_family(id<MTLDevice> dev)
+{
+   uint32_t family = 0;
+   for (uint32_t f = MTLGPUFamilyApple1; f <= MTLGPUFamilyApple1 + 20; f++)
+      if ([dev supportsFamily:(MTLGPUFamily)f])
+         family = f - MTLGPUFamilyApple1 + 1;
+   return family;
+}
+
+bool
+kh_x_rt_offered(void *device)
+{
+   id<MTLDevice> dev = (id<MTLDevice>)device;
+   return kh_rt_policy(getenv("KK_KOSM_RAY_QUERY"), apple_family(dev), dev.supportsRaytracing);
+}
+
 void
 kh_x_fill_caps(void *device, struct kosm_caps *caps)
 {
@@ -116,11 +134,7 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
          qtf = 1000000000ull * tb.denom / tb.numer;
       }
       caps->timestamp_frequency = qtf;
-      uint32_t family = 0;
-      for (uint32_t f = MTLGPUFamilyApple1; f <= MTLGPUFamilyApple1 + 20; f++)
-         if ([dev supportsFamily:(MTLGPUFamily)f])
-            family = f - MTLGPUFamilyApple1 + 1;
-      caps->apple_family = family;
+      caps->apple_family = apple_family(dev);
       MTLSize t = dev.maxThreadsPerThreadgroup;
       caps->max_threads_per_group[0] = (uint32_t)t.width;
       caps->max_threads_per_group[1] = (uint32_t)t.height;
@@ -147,15 +161,17 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
       caps->features = KOSM_FEATURE_PRIVATE_TEXTURES | KOSM_FEATURE_METALLIB |
                        KOSM_FEATURE_MSL | KOSM_FEATURE_SURFACE_RGBA8 |
                        KOSM_FEATURE_SURFACE_TEXTURE_WIDTH |
-                       KOSM_FEATURE_MESH | KOSM_FEATURE_TIMESTAMPS |
-                       KOSM_FEATURE_MESH_RANGE;
+                       KOSM_FEATURE_TIMESTAMPS;
+      if (kh_mesh_policy(getenv("KK_KOSM_MESH")))
+         caps->features |= KOSM_FEATURE_MESH | KOSM_FEATURE_MESH_RANGE;
       if (kh_x_multi_supported(dev))
          caps->features |= KOSM_FEATURE_MULTI_DRAW;
-      const char *ray_query = getenv("KK_KOSM_RAY_QUERY");
-      if (ray_query && !strcmp(ray_query, "1") && dev.supportsRaytracing)
+      if (kh_x_rt_offered(dev)) {
          caps->features |= KOSM_FEATURE_RAY_QUERY;
-      if ((caps->features & KOSM_FEATURE_RAY_QUERY) && dev.supportsRaytracingFromRender)
-         caps->features2 |= KOSM_FEATURE2_RT_RENDER;
+         /* for either version's structures: it stays without RT_V2 */
+         if (dev.supportsRaytracingFromRender)
+            caps->features2 |= KOSM_FEATURE2_RT_RENDER;
+      }
       if (dev.supportsBCTextureCompression)
          caps->features |= KOSM_FEATURE_BC | KOSM_FEATURE_BC_3D;
       if (dev.supports32BitFloatFiltering)

@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "kosm_host.h"
 #include "kosm_host_gpu_busy.h"
@@ -1047,6 +1048,29 @@ uint32_t kh_x_build_geometry(struct kh_queue *q, struct kh_batch *batch,
                              struct kh_as_children *children);
 void *kh_x_new_as(void *device, uint64_t bytes);
 uint64_t kh_x_as_allocated(void *as); /* allocatedSize */
+
+/* Whether ray tracing is offered: RAY_QUERY, RT_RENDER, RT_V2 and
+ * kosm_rt_caps all go by this one answer. setting: KK_KOSM_RAY_QUERY in the
+ * helper's environment. "0" turns it off, "1" on wherever Metal has it; without
+ * either (or with anything else) it is on from Apple10 on. */
+static inline bool
+kh_rt_policy(const char *setting, uint32_t apple_family, bool supported)
+{
+   if (setting && !strcmp(setting, "0"))
+      return false;
+   return supported && (apple_family >= 10 || (setting && !strcmp(setting, "1")));
+}
+
+/* Whether mesh pipelines, draws and ranges are offered. setting: KK_KOSM_MESH
+ * in the helper's environment; only "0" turns them off. */
+static inline bool
+kh_mesh_policy(const char *setting)
+{
+   return !setting || strcmp(setting, "0");
+}
+
+/* kh_rt_policy() of this device and the environment. */
+bool kh_x_rt_offered(void *device);
 void kh_x_bind_as(void *table, void *scene, uint32_t binding);
 
 /* RT v2, kosm_host_as2.h. The records' values are checked before. */
