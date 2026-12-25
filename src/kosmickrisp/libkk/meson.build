@@ -10,7 +10,8 @@ libkk_shader_files = files(
   'kk_tessellator.cl',
 )
 
-if get_option('kosmickrisp-bridge') == 'kosm' and host_machine.system() == 'linux'
+# Darwin stubs also produce the SPIR-V used by Windows Kosmodrom guests.
+if kk_bridge == 'kosm' or (kk_bridge == 'stubs' and host_machine.system() == 'darwin')
   libkk_shader_files += files('kk_acceleration.cl')
 endif
 

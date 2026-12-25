@@ -15,12 +15,12 @@
 #include "kosmickrisp/bridge/remote/kosm_records.h"
 
 #include "util/list.h"
+#include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_acceleration_structure.h"
 #include "vk_physical_device.h"
 
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -121,7 +121,7 @@ struct kk_as {
    uint32_t sbt_count;
 };
 
-static pthread_mutex_t kk_as_table_lock = PTHREAD_MUTEX_INITIALIZER;
+static simple_mtx_t kk_as_table_lock = SIMPLE_MTX_INITIALIZER;
 static struct kk_as_dev_state *kk_as_states;
 
 static void
@@ -324,25 +324,25 @@ kk_as_get_dev_state(struct kk_device *dev, bool create)
    if (!dev)
       return NULL;
 
-   pthread_mutex_lock(&kk_as_table_lock);
+   simple_mtx_lock(&kk_as_table_lock);
    struct kk_as_dev_state *st = kk_as_states;
    while (st && st->dev != dev)
       st = st->next;
    if (st) {
       kk_as_dev_state_ref(st);
-      pthread_mutex_unlock(&kk_as_table_lock);
+      simple_mtx_unlock(&kk_as_table_lock);
       if (create && !__atomic_load_n(&st->current_gpu, __ATOMIC_ACQUIRE))
          kk_as_sbt_dir_publish(st);
       return st;
    }
    if (!create) {
-      pthread_mutex_unlock(&kk_as_table_lock);
+      simple_mtx_unlock(&kk_as_table_lock);
       return NULL;
    }
 
    st = calloc(1, sizeof(*st));
    if (!st) {
-      pthread_mutex_unlock(&kk_as_table_lock);
+      simple_mtx_unlock(&kk_as_table_lock);
       return NULL;
    }
    st->dev = dev;
@@ -353,7 +353,7 @@ kk_as_get_dev_state(struct kk_device *dev, bool create)
    util_dynarray_init(&st->dead_bos, NULL);
    st->next = kk_as_states;
    kk_as_states = st;
-   pthread_mutex_unlock(&kk_as_table_lock);
+   simple_mtx_unlock(&kk_as_table_lock);
 
    /* Publish the initial empty directory so root.query_sbt is always valid. */
    if (!kk_as_sbt_dir_publish(st)) {
@@ -498,7 +498,7 @@ kk_as_device_finish(struct kk_device *dev)
    if (!dev)
       return;
 
-   pthread_mutex_lock(&kk_as_table_lock);
+   simple_mtx_lock(&kk_as_table_lock);
    struct kk_as_dev_state **pp = &kk_as_states;
    struct kk_as_dev_state *st = NULL;
    while (*pp) {
@@ -510,7 +510,7 @@ kk_as_device_finish(struct kk_device *dev)
       }
       pp = &(*pp)->next;
    }
-   pthread_mutex_unlock(&kk_as_table_lock);
+   simple_mtx_unlock(&kk_as_table_lock);
 
    if (!st)
       return;

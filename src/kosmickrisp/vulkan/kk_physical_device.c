@@ -139,8 +139,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .KHR_imageless_framebuffer = true,
       .KHR_sampler_mirror_clamp_to_edge = true,
       .KHR_separate_depth_stencil_layouts = true,
-#if KK_AIR && KK_REMOTE && !defined(_WIN32)
-      /* Experimental, restricted to the tested backend and explicit opt-in. */
+#if KK_AIR && KK_REMOTE
+      /* Experimental, restricted to Apple10 or newer and explicit opt-in. */
       .KHR_shader_atomic_int64 =
          pdev->info.gpu_apple_family >= 10 && kk_air_atomic64_lock_bytes() != 0,
       .EXT_shader_image_atomic_int64 =
@@ -191,7 +191,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
          pdev->info.supports_astc_texture_compression,
       /* Seen with Kosmodrom only. */
       .EXT_transform_feedback = KK_REMOTE || KK_METAL,
-#if KK_REMOTE && !defined(_WIN32)
+#if KK_REMOTE
       .EXT_mesh_shader = debug_get_bool_option("KK_KOSM_MESH", false) &&
                          kosm_device_supports_mesh(pdev->mtl_dev_handle),
 #endif

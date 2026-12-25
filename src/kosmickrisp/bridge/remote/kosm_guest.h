@@ -17,6 +17,8 @@ typedef cnd_t pthread_cond_t;
 typedef thrd_t pthread_t;
 static inline int pthread_mutex_init(pthread_mutex_t *m, const void *a)
 { (void)a; return mtx_init(m, mtx_plain) == thrd_success ? 0 : -1; }
+static inline int pthread_mutex_destroy(pthread_mutex_t *m)
+{ mtx_destroy(m); return 0; }
 static inline int pthread_mutex_lock(pthread_mutex_t *m)
 { return mtx_lock(m) == thrd_success ? 0 : -1; }
 static inline int pthread_mutex_unlock(pthread_mutex_t *m)

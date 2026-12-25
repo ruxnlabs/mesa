@@ -7,7 +7,7 @@
 
 #include "kk_format.h"
 
-#if KK_AIR && KK_REMOTE && !defined(_WIN32)
+#if KK_AIR && KK_REMOTE
 #include "kk_air.h"
 #endif
 
@@ -413,7 +413,7 @@ static const struct kk_va_format kk_vf_formats[] = {
 const struct kk_va_format *
 kk_get_va_format(enum pipe_format format)
 {
-#if KK_AIR && KK_REMOTE && !defined(_WIN32)
+#if KK_AIR && KK_REMOTE
    if ((format == PIPE_FORMAT_R64_UINT || format == PIPE_FORMAT_R64_SINT) &&
        kk_air_r64_images()) {
       /* Two physical words. AIR performs the atomic operation under a
