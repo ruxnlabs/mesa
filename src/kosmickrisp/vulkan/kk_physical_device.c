@@ -23,6 +23,9 @@
 #include "kk_wsi.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#if KK_REMOTE
+#include "kosmickrisp/bridge/remote/kosm_guest.h"
+#endif
 #if KK_REMOTE && !defined(_WIN32)
 #include "kosmickrisp/bridge/remote/kosm_sparse.h"
 #endif
@@ -63,14 +66,23 @@
 #endif
 
 static uint32_t
-kk_get_vk_version()
+kk_get_vk_version(const struct kk_physical_device *pdev,
+                  const struct vk_features *features)
 {
    /* Version override takes priority */
    const uint32_t version_override = vk_get_version_override();
    if (version_override)
       return version_override;
 
-   return VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION);
+   /* Vulkan 1.4 requires local reads and, for a graphics device without
+    * host image copy, another family capable of transfers. */
+   if (features->dynamicRenderingLocalRead &&
+       (features->hostImageCopy ||
+        (pdev->queue_family_count > 1 &&
+         (pdev->queue_families[1].queue_flags & VK_QUEUE_TRANSFER_BIT))))
+      return VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION);
+
+   return VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION);
 }
 
 static void
@@ -681,7 +693,6 @@ kk_get_device_properties(
                               : 4000;
 
    *properties = (struct vk_properties){
-      .apiVersion = kk_get_vk_version(),
       .driverVersion = vk_get_driver_version(),
       .vendorID = instance->drirc.debug.force_vk_vendor != 0
                      ? instance->drirc.debug.force_vk_vendor
@@ -1740,6 +1751,24 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    }
 #endif
 
+   pdev->queue_families[pdev->queue_family_count++] = (struct kk_queue_family){
+      .queue_flags =
+         VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT |
+         (supported_features.sparseBinding ? VK_QUEUE_SPARSE_BINDING_BIT : 0),
+      .queue_count = 1,
+   };
+#if KK_REMOTE
+   const struct kosm_device *kosm = (const struct kosm_device *)pdev->mtl_dev_handle;
+   if (kosm->k.queues >= 2) {
+      pdev->queue_families[pdev->queue_family_count++] = (struct kk_queue_family){
+         .queue_flags = VK_QUEUE_TRANSFER_BIT,
+         .queue_count = 1,
+      };
+   }
+#endif
+   assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
+
+   properties.apiVersion = kk_get_vk_version(pdev, &supported_features);
    properties.drmHasRender = false;
 #if KK_PVG && !defined(_WIN32)
    kk_get_drm_properties(pdev, &properties);
@@ -1829,14 +1858,6 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
 
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
-
-   pdev->queue_families[pdev->queue_family_count++] = (struct kk_queue_family){
-      .queue_flags =
-         VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT |
-         (pdev->sparse_types ? VK_QUEUE_SPARSE_BINDING_BIT : 0),
-      .queue_count = 1,
-   };
-   assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
 
    pdev->sync_binary_type = vk_sync_binary_get_type(&kk_sync_type);
 #if KK_PVG && !defined(_WIN32)
