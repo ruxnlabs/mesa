@@ -154,6 +154,27 @@ kk_lower_mesh_inner_indirect_store(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* Metal counts a mesh thread's position in the grid from the object that
+ * launched it, and the driver launches one object per mesh workgroup, or
+ * splits and pairs a grid. Vulkan's ID follows from the workgroup's, which
+ * the grid passes rewrite to the application's. So this has to run before
+ * any of them. */
+static bool
+kk_lower_mesh_global_id(nir_builder *b, nir_intrinsic_instr *intr,
+                        UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_global_invocation_id)
+      return false;
+
+   const uint16_t *size = b->shader->info.workgroup_size;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *first = nir_imul(b, nir_load_workgroup_id(b),
+                             nir_imm_ivec3(b, size[0], size[1], size[2]));
+   nir_def *id = nir_iadd(b, first, nir_load_local_invocation_id(b));
+   nir_def_replace(&intr->def, nir_u2uN(b, id, intr->def.bit_size));
+   return true;
+}
+
 static void
 kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                   UNUSED const struct vk_pipeline_robustness_state *rs)
@@ -218,6 +239,10 @@ kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
       .has_base_workgroup_id = nir->info.stage == MESA_SHADER_COMPUTE,
    };
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
+
+   if (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, kk_lower_mesh_global_id,
+               nir_metadata_control_flow, NULL);
 }
 
 static bool
