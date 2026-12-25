@@ -8,9 +8,14 @@
  *   barrier  the stages the helper adds to ACCELERATION_STRUCTURE
  *   refused  every rule once, nothing given to the GPU
  *   budget   what a context may hold, and that it gets all of it back
+ *   children a scene keeps those it took, and no others: what is given back
+ *            when, with clones and compactions made before the build ran
+ *   queues   KOSM_COMMIT_AS encoded in ring order over three queues, and
+ *            refusals and closes while commits wait for their turn
  *   off      without KK_KOSM_RAY_QUERY there is none of it
- *   churn    [SEED [SECONDS]] builds, updates, copies and destroys at random,
- *            in order as a guest must have them, against a model of every hit
+ *   churn    [SEED [SECONDS]] builds, updates, copies and destroys at random
+ *            on two queues, ordered by an event, under a budget that runs
+ *            out, against a model of every hit and of every byte held
  */
 
 #define RT_CTX   52u
@@ -31,7 +36,8 @@
 
 static struct kh_ctx *rt_ctx;
 static uint8_t *rt_ptr;                /* of the data region */
-static uint64_t rt_gpu, rt_commits[2];
+static uint64_t rt_gpu, rt_commits[KOSM_MAX_QUEUES];
+static uint64_t rt_event;              /* the last value a signal of RT_EVENT was written for */
 static uint8_t rt_stream[1u << 20];
 static uint32_t rt_at, rt_next, rt_serial, rt_scratch;
 
@@ -97,11 +103,19 @@ rt_commit_as(uint32_t queue, uint32_t flags)
    rt_next += (rt_at + 255u) & ~255u;
 }
 
+static bool
+rt_all_done(void)
+{
+   for (uint32_t q = 0; q < rt_ctx->queues; q++)
+      if (ld(&rt_ctx->hdr->completed[q]) < rt_commits[q])
+         return false;
+   return true;
+}
+
 static void
 rt_wait(const char *what)
 {
-   WAIT(what, ctx_dead(rt_ctx) || (ld(&rt_ctx->hdr->completed[0]) >= rt_commits[0] &&
-                                   ld(&rt_ctx->hdr->completed[1]) >= rt_commits[1]));
+   WAIT(what, ctx_dead(rt_ctx) || rt_all_done());
    if (ctx_dead(rt_ctx) || ld32(&rt_ctx->hdr->state) != KOSM_STATE_OK) {
       fprintf(stderr, "rt-v2: %s: error %u, op 0x%x\n", what, rt_ctx->hdr->error, rt_ctx->hdr->error_op);
       fail("rt-v2: the context was refused or lost");
@@ -136,7 +150,8 @@ rt_open(uint32_t serial)
    WAIT("rt-v2's region", ld32(&slot->serial) == r.serial);
    rt_ptr = kh_region_get(rt_ctx, RT_DATA)->ptr;
    rt_gpu = kh_region_get(rt_ctx, RT_DATA)->gpu;
-   rt_commits[0] = rt_commits[1] = 0;
+   memset(rt_commits, 0, sizeof(rt_commits));
+   rt_event = 0;
    rt_next = 0;
    rt_scratch = RT_SCRATCH;
 }
@@ -465,17 +480,24 @@ rt_v2_many(void)
           (unsigned long long)(before >> 20), (unsigned long long)(held >> 20));
 }
 
+/* What rt_trace names. */
+static void
+rt_tracer(void)
+{
+   pipe_submit_msl(RT_CTX, 4u << 20, 31, 32, "trace", rt_msl);
+   pipe_submit_compute(RT_CTX, 33, 32);
+   const struct kosm_create_argument_table tb = {
+      KOSM_HDR(KOSM_OP_CREATE_ARGUMENT_TABLE, KOSM_WORDS(tb), 0), 30, 31};
+   rput(RT_CTX, &tb, sizeof(tb));
+}
+
 static void
 rt_v2_gpu(void)
 {
    if (!(H->dp->caps.features2 & KOSM_FEATURE2_RT_V2))
       fail("rt-v2: not offered");
    rt_open(1);
-   pipe_submit_msl(RT_CTX, 4u << 20, 31, 32, "trace", rt_msl);
-   pipe_submit_compute(RT_CTX, 33, 32);
-   const struct kosm_create_argument_table tb = {
-      KOSM_HDR(KOSM_OP_CREATE_ARGUMENT_TABLE, KOSM_WORDS(tb), 0), 30, 31};
-   rput(RT_CTX, &tb, sizeof(tb));
+   rt_tracer();
 
    /* one of v1, and one of another context: their tokens are worth nothing */
    const struct kosm_create_as_storage v1 = {
@@ -1218,129 +1240,799 @@ rt_v2_budget(void)
    puts("PASS rt-v2 budget");
 }
 
+#define RT_EVENT 40u                   /* a shared event, mirrored in slot 9 */
+#define RT_GATE  10u                   /* an event slot: the kernel's gate */
+
+static void
+rt_event_make(void)
+{
+   const struct kosm_create_sync cs = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(cs), KOSM_SYNC_SHARED_EVENT),
+      .id = RT_EVENT, .slot = 9};
+   rput(RT_CTX, &cs, sizeof(cs));
+}
+
+static void
+rt_queue_event(uint32_t op, uint32_t queue, uint64_t value)
+{
+   const struct kosm_queue_event e = {KOSM_HDR(op, KOSM_WORDS(e), queue), RT_EVENT, kosm_u64_make(value)};
+   rput(RT_CTX, &e, sizeof(e));
+}
+
+/* What queue to runs next comes after all that queue from has: on the GPU, the
+ * signal in the ring before its wait. */
+static void
+rt_then(uint32_t from, uint32_t to)
+{
+   if (from == to)
+      return;
+   rt_queue_event(KOSM_OP_QUEUE_SIGNAL, from, ++rt_event);
+   rt_queue_event(KOSM_OP_QUEUE_WAIT, to, rt_event);
+}
+
+static void
+rt_event_set(uint64_t value)
+{
+   const struct kosm_event_set e = {KOSM_HDR(KOSM_OP_EVENT_SET, KOSM_WORDS(e), 0), RT_EVENT,
+                                    kosm_u64_make(value)};
+   rput(RT_CTX, &e, sizeof(e));
+}
+
+/* The queue's encode thread stops here until rt_gate_open: in the ring with
+ * the next record that is put there. */
+static void
+rt_gate(uint32_t queue, uint64_t value)
+{
+   const struct kosm_queue_event e = {KOSM_HDR(KOSM_OP_QUEUE_WAIT_GATE, KOSM_WORDS(e), queue), RT_GATE,
+                                      kosm_u64_make(value)};
+   rstage(RT_CTX, &e, sizeof(e));
+}
+
+static void
+rt_gate_open(uint64_t value)
+{
+   atomic_store((_Atomic uint64_t *)(rt_ctx->block + rt_ctx->events_offset) + RT_GATE, value);
+}
+
+/* The set of a scene's children; it is shared with clones. */
+static struct kh_as2_set *
+rt_children(uint32_t id)
+{
+   struct kh_as2_ctx *a = atomic_load(&rt_ctx->as2);
+   pthread_mutex_lock(&a->lock);
+   struct kh_as2_set *set = kh_obj_get(rt_ctx, id, KH_AS2)->as2->children;
+   pthread_mutex_unlock(&a->lock);
+   return set;
+}
+
+/* How many it holds for a scene; not all of the table. */
+static uint32_t
+rt_kept(uint32_t id)
+{
+   struct kh_as2_ctx *a = atomic_load(&rt_ctx->as2);
+   const struct kh_as2_set *set = rt_children(id);
+   pthread_mutex_lock(&a->lock);
+   const uint32_t n = !set ? 0 : set->all ? UINT32_MAX : set->count;
+   pthread_mutex_unlock(&a->lock);
+   return n;
+}
+
+/* A bottom structure of so much storage, whose build goes into the stream:
+ * the triangle of slot what, at y = 2 * what. */
+static void
+rt_triangle_at(uint32_t what)
+{
+   float *v = (float *)(rt_ptr + RT_VERTICES + what * 64);
+   const float t[9] = {0, 2.0f * what, 0, 1, 2.0f * what, 0, 0, 2.0f * what + 1, 0};
+   memcpy(v, t, sizeof(t));
+   const struct kosm_as_geometry g =
+      rt_triangle(RT_VERTICES + what * 64, KOSM_AS_FORMAT_RGB32_FLOAT, 12, 12);
+   rt_geometries(RT_GEOMETRY + what * 80, &g, 1, false);
+}
+
+static void
+rt_bottom_of(uint32_t id, uint64_t size, uint32_t what)
+{
+   rt_triangle_at(what);
+   if (size && rt_create(id, size, KOSM_AS2_GENERIC))
+      fail("rt-v2: no room for a structure");
+   rt_build(KOSM_AS2_BOTTOM, id, 0, KOSM_AS2_ALLOW_UPDATE | KOSM_AS2_ALLOW_COMPACTION, 1,
+            RT_GEOMETRY + what * 80);
+}
+
+/* A scene of one instance, the i-th of the memory. */
+static void
+rt_scene_of(uint32_t id, uint32_t src, uint32_t i, uint64_t token)
+{
+   rt_instance(i, 0, token);
+   ((struct kosm_as_instance *)(rt_ptr + RT_INSTANCES))[i].user_id = 1000;
+   rt_build(KOSM_AS2_TOP, id, src, KOSM_AS2_ALLOW_UPDATE | KOSM_AS2_ALLOW_COMPACTION, 1,
+            RT_INSTANCES + i * 72);
+}
+
+static void
+rt_hits(uint32_t queue, uint32_t scene, int what, const char *name)
+{
+   const float at[1][2] = {{0, what < 0 ? 0 : 2.0f * what}};
+   rt_expect(rt_trace(queue, scene, at, 1), 0, what >= 0, 0, 0, 0, name);
+}
+
+static void
+rt_held_is(uint64_t bytes, const char *what)
+{
+   WAIT(what, rt_ctx->as_bytes == bytes);
+}
+
+/* Every byte and slot back, and the context closed. */
+static void
+rt_empty_close(const char *what)
+{
+   WAIT(what, rt_ctx->as_bytes == 0 && !atomic_load(&rt_ctx->has_graves));
+   struct kh_as2_ctx *a = atomic_load(&rt_ctx->as2);
+   for (uint32_t q = 0; q < rt_ctx->queues; q++)
+      if (rt_ctx->q[q].taken)
+         fail("rt-v2: the record of a build that is done");
+   if (a->slots_taken || a->live_first || a->live_last)
+      fail("rt-v2: a slot is not free");
+   ctx_close_at(RT_CTX, rt_ctx->open_serial);
+}
+
+/* 64 MiB of budget, and structures of 24: two and no third. */
+#define RT_BIG (24ull << 20)
+
+static void
+rt_v2_children(void)
+{
+   if (H->rt.budget_bytes != 64u << 20)
+      fail("rt-v2 children: not the budget of the environment");
+   rt_open(1);
+   rt_tracer();
+   rt_event_make();
+
+   /* A scene of 100 alone, and 100 and 101 destroyed: 101 goes, and only it. */
+   rt_begin();
+   rt_compute();
+   rt_bottom_of(100, RT_BIG, 0);
+   rt_bottom_of(101, RT_BIG, 1);
+   rt_order();
+   rt_scene_of(110, 0, 0, rt_token(100));
+   rt_done("a scene of one of two");
+   ctx_consumed(RT_CTX);
+   const uint64_t big = kh_obj_get(rt_ctx, 100, KH_AS2)->as_bytes;
+   const uint64_t top = kh_obj_get(rt_ctx, 110, KH_AS2)->as_bytes;
+   if (rt_kept(110) != 1 || rt_children(110)->members[0].obj != kh_obj_get(rt_ctx, 100, KH_AS2))
+      fail("rt-v2 children: not the one child of the scene");
+   rt_destroy(100);
+   rt_destroy(101);
+   if (rt_create(102, RT_BIG, 0))
+      fail("rt-v2 children: a destroyed structure that no scene has still counts");
+   if (rt_create(103, RT_BIG, 0) != KOSM_ERR_LIMIT)
+      fail("rt-v2 children: a scene's child does not count");
+   rt_destroy(103);
+   rt_hits(0, 110, 0, "a scene whose child is destroyed");
+   rt_destroy(110);
+   rt_held_is(big, "the child gone with its scene");
+   if (rt_create(100, RT_BIG, 0))
+      fail("rt-v2 children: the child of a destroyed scene still counts");
+   rt_destroy(100);
+   rt_destroy(102);
+   rt_held_is(0, "all of it back");
+   puts("rt-v2 children: a scene keeps its own, and nothing else");
+
+   /* The GPU held before the builds: a clone and a compaction are encoded
+    * before anyone knows the scene's children, and then all but those two
+    * are destroyed. Nothing goes while a build may still take it. */
+   rt_queue_event(KOSM_OP_QUEUE_WAIT, 0, 1);
+   rt_begin();
+   rt_compute();
+   rt_bottom_of(100, RT_BIG, 2);
+   if (rt_create(120, 576, KOSM_AS2_BOTTOM))    /* a slot nothing is ever built in */
+      fail("rt-v2 children: no structure 120");
+   rt_bottom_of(101, RT_BIG, 3);
+   rt_order();
+   rt_scene_of(110, 0, 0, rt_token(100));
+   if (rt_create(111, kh_obj_get(rt_ctx, 110, KH_AS2)->size, 0) ||
+       rt_create(112, kh_obj_get(rt_ctx, 110, KH_AS2)->size, 0))
+      fail("rt-v2 children: no room for copies");
+   rt_word(KOSM_OP_S_END_ENCODER, 0);
+   rt_commit_as(0, KOSM_COMMIT_AS);
+   rt_begin();
+   rt_compute();
+   rt_copy(110, 111, KOSM_AS2_CLONE);
+   rt_copy(110, 112, KOSM_AS2_COMPACT);
+   rt_word(KOSM_OP_S_END_ENCODER, 0);
+   rt_commit_as(0, KOSM_COMMIT_AS);
+   ctx_consumed(RT_CTX);
+   if (rt_kept(110) || !rt_children(110) || rt_children(110) != rt_children(111) ||
+       rt_children(110) != rt_children(112))
+      fail("rt-v2 children: a scene and its copies have not one set, empty as yet");
+   /* bits as a shader might leave them there: of a slot never built in, and of
+    * all that are none; the check only adds to them */
+   pthread_mutex_lock(&rt_ctx->compl_lock);
+   struct kh_as2_taken *record = rt_ctx->q[0].taken;
+   if (!record || record->next || record->count != 2 || record->slots < 3)
+      fail("rt-v2 children: not one build in flight");
+   uint32_t known = 0;
+   for (uint32_t i = 0; i < record->count; i++)
+      known |= 1u << record->table->members[i].slot;
+   atomic_fetch_or(&record->bits[0], ~known);
+   pthread_mutex_unlock(&rt_ctx->compl_lock);
+   const uint64_t held = rt_ctx->as_bytes;
+   rt_destroy(100);
+   rt_destroy(101);
+   rt_destroy(110);
+   if (rt_create(103, RT_BIG, 0) != KOSM_ERR_LIMIT || rt_ctx->as_bytes != held)
+      fail("rt-v2 children: storage went while a build that may take it was in flight");
+   rt_destroy(103);
+   rt_event_set(1);
+   rt_wait("a scene and its copies");
+   ctx_consumed(RT_CTX);
+   if (rt_kept(111) != 1)
+      fail("rt-v2 children: a clone made before the build ran has other children");
+   if (rt_create(102, RT_BIG, 0))
+      fail("rt-v2 children: a structure the scene did not take still counts");
+   rt_hits(0, 111, 2, "a clone of a scene not yet built");
+   rt_hits(1, 112, 2, "a compaction of a scene not yet built");
+   /* the clone built again of the other, the compacted one destroyed */
+   rt_begin();
+   rt_compute();
+   rt_bottom_of(102, 0, 4);
+   rt_order();
+   rt_scene_of(111, 0, 0, rt_token(102));
+   rt_done("the clone built again");
+   if (rt_kept(111) != 1 || rt_kept(112) != 1)
+      fail("rt-v2 children: a scene built again, and what it was cloned with");
+   rt_hits(1, 112, 2, "the other clone");
+   rt_destroy(112);
+   rt_destroy(120);
+   rt_destroy(102);
+   rt_held_is(big + kh_obj_get(rt_ctx, 111, KH_AS2)->as_bytes, "the first child gone with its last scene");
+   rt_hits(0, 111, 4, "the clone built again");
+   /* updated in place to no child at all */
+   rt_begin();
+   rt_compute();
+   rt_scene_of(111, 111, 0, KOSM_AS_INACTIVE);
+   rt_done("a scene updated to nothing");
+   rt_held_is(kh_obj_get(rt_ctx, 111, KH_AS2)->as_bytes, "an update gave its child back");
+   rt_hits(0, 111, -1, "a scene of nothing");
+   rt_destroy(111);
+   rt_held_is(0, "all of it back again");
+   puts("rt-v2 children: copies before the build ran, stray bits, a rebuild and an update");
+
+   /* More bitmaps in a commit than one has room for: the last builds share
+    * one and keep what any of them took, those before have their own. A
+    * structure in a high slot makes the bitmaps large. */
+   enum { FAR = 8192, WORDS = FAR / 64 };
+   const uint32_t builds = KH_AS2_BITS_MOST / (FAR / 8) + 64;
+   rt_begin();
+   rt_compute();
+   rt_bottom_of(100, RT_BIG, 5);
+   struct kh_as2_ctx *a = atomic_load(&rt_ctx->as2);
+   uint64_t was[WORDS];
+   pthread_mutex_lock(&a->lock);
+   memcpy(was, a->slots, sizeof(was));
+   memset(a->slots, 0xff, sizeof(was));
+   pthread_mutex_unlock(&a->lock);
+   if (rt_create(101, RT_BIG, KOSM_AS2_BOTTOM) || (rt_token(101) & 0xfffff) != FAR)
+      fail("rt-v2 children: not the slot it should be");
+   pthread_mutex_lock(&a->lock);
+   memcpy(a->slots, was, sizeof(was));
+   pthread_mutex_unlock(&a->lock);
+   rt_bottom_of(101, 0, 6);
+   rt_order();
+   rt_scene_of(110, 0, 0, rt_token(100));
+   rt_order();
+   rt_scene_of(111, 0, 1, rt_token(101));
+   uint64_t sizes[3];
+   if (rt_query(KOSM_AS2_TOP, 0, 1, 0, sizes))
+      fail("rt-v2 children: no sizes");
+   for (uint32_t i = 0; i < builds; i++) {
+      rt_order();
+      rt_scratch = RT_SCRATCH + (1u << 20);
+      const struct kosm_s_build_as2 b =
+         rt_build_record(KOSM_AS2_TOP, 111, 0, 0, 1, RT_INSTANCES + 72, sizes[1]);
+      rt_put(&b, sizeof(b));
+   }
+   rt_order();
+   rt_scene_of(112, 0, 0, rt_token(100));
+   rt_done("more builds than a commit has bitmaps");
+   if (rt_kept(110) != 1 || rt_kept(112) != 2 || rt_children(111) != rt_children(112))
+      fail("rt-v2 children: not those of builds that share a bitmap");
+   rt_destroy(100);
+   rt_destroy(101);
+   rt_destroy(111);
+   rt_hits(0, 110, 5, "a scene with a bitmap of its own");
+   rt_hits(0, 112, 5, "a scene that shares one");
+   rt_held_is(2 * big + 2 * top, "both children of the last");
+   rt_destroy(112);
+   rt_held_is(big + top, "the child of the first");
+   rt_destroy(110);
+   printf("rt-v2 children: %u builds in a commit\n", builds + 3);
+
+   /* A close at its limit: the builds never run, and all goes with the context. */
+   rt_queue_event(KOSM_OP_QUEUE_WAIT, 0, 99);
+   rt_begin();
+   rt_compute();
+   rt_bottom_of(100, RT_BIG, 0);
+   rt_order();
+   rt_scene_of(110, 0, 0, rt_token(100));
+   rt_word(KOSM_OP_S_END_ENCODER, 0);
+   rt_commit_as(0, KOSM_COMMIT_AS);
+   ctx_consumed(RT_CTX);
+   if (!rt_ctx->q[0].taken)
+      fail("rt-v2 children: no build in flight");
+   ctx_close_at(RT_CTX, 1);
+
+   rt_open(2);
+   if (rt_create(100, 576, 0))
+      fail("rt-v2 children: no structure after a close");
+   rt_destroy(100);
+   rt_empty_close("a context after it");
+   if (!sentinel_ok())
+      fail("rt-v2 children: the sentinel is lost");
+   puts("PASS rt-v2 children");
+}
+
+/* Whether a queue's encode thread is through with all handed to it. */
+static bool
+rt_encoded(uint32_t queue)
+{
+   pthread_mutex_lock(&rt_ctx->compl_lock);
+   const bool done = rt_ctx->encoded_pos[queue] >= rt_ctx->pending_pos[queue];
+   pthread_mutex_unlock(&rt_ctx->compl_lock);
+   return done;
+}
+
+static uint64_t
+rt_turns(void)
+{
+   pthread_mutex_lock(&rt_ctx->as_lock);
+   const uint64_t n = rt_ctx->as_encoded;
+   pthread_mutex_unlock(&rt_ctx->as_lock);
+   return n;
+}
+
+static void
+rt_nothing(uint32_t queue, uint32_t flags)
+{
+   rt_begin();
+   rt_commit_as(queue, flags);
+}
+
+/* Queue 0 stands at a gate before the build all else needs. */
+static void
+rt_queues_order(void)
+{
+   rt_open(1);
+   rt_tracer();
+   rt_event_make();
+   ctx_read(RT_CTX);
+   rt_begin();
+   rt_compute();
+   rt_bottom_of(100, 0, 0);
+   rt_order();
+   rt_scene_of(110, 0, 0, rt_token(100));
+   rt_word(KOSM_OP_S_END_ENCODER, 0);
+   rt_gate(0, 1);
+   rt_commit_as(0, KOSM_COMMIT_AS);
+   rt_then(0, 1);
+   /* queue 1: an update of what is not built yet by the helper's account,
+    * behind a commit that takes no turn and is on its way to a batch */
+   if (rt_create(111, kh_obj_get(rt_ctx, 110, KH_AS2)->size, 0))
+      fail("rt-v2 queues: no room for a copy");
+   rt_begin();
+   rt_compute();
+   rt_scene_of(110, 110, 1, rt_token(100));
+   rt_order();
+   rt_copy(110, 111, KOSM_AS2_CLONE);
+   rt_write_size(110, RT_SIZES);
+   rt_word(KOSM_OP_S_END_ENCODER, 0);
+   rt_commit_as(1, KOSM_COMMIT_AS);
+   rt_nothing(2, 0);
+   rt_nothing(2, KOSM_COMMIT_AS);
+   rt_nothing(2, 0);
+   ctx_read(RT_CTX);
+   WAIT("a commit without a turn, in front of one that waits", ld(&rt_ctx->hdr->completed[2]) >= 1);
+   usleep(30000);
+   if (rt_turns() || rt_encoded(1) || rt_encoded(2) || ld(&rt_ctx->hdr->completed[2]) != 1 ||
+       ctx_dead(rt_ctx))
+      fail("rt-v2 queues: a commit was encoded before its turn");
+   rt_gate_open(1);
+   rt_wait("three queues in ring order");
+   if (rt_turns() != 3)
+      fail("rt-v2 queues: a turn not given back");
+   rt_hits(2, 110, 0, "a scene of two queues");
+   rt_hits(0, 111, 0, "its clone");
+
+   /* compacted by a queue that did not build it, the child too, and updated
+    * by the third; traced on all, with no wait of the CPU but for sizes */
+   const uint64_t *sizes = (const uint64_t *)(rt_ptr + RT_SIZES);
+   rt_begin();
+   rt_compute();
+   rt_write_size(100, RT_SIZES + 8);
+   rt_word(KOSM_OP_S_END_ENCODER, 0);
+   rt_commit_as(1, KOSM_COMMIT_AS);
+   rt_wait("a size");
+   if (rt_create(101, sizes[1], 0) || rt_create(112, sizes[0], 0))
+      fail("rt-v2 queues: no room for compacted ones");
+   rt_begin();
+   rt_compute();
+   rt_copy(100, 101, KOSM_AS2_COMPACT);
+   rt_copy(110, 112, KOSM_AS2_COMPACT);
+   rt_word(KOSM_OP_S_END_ENCODER, 0);
+   rt_commit_as(2, KOSM_COMMIT_AS);
+   rt_then(2, 0);
+   rt_begin();
+   rt_compute();
+   rt_scene_of(112, 112, 2, rt_token(101));
+   rt_word(KOSM_OP_S_END_ENCODER, 0);
+   rt_commit_as(0, KOSM_COMMIT_AS);
+   ctx_consumed(RT_CTX);
+   rt_destroy(100);
+   rt_then(0, 1);
+   rt_hits(1, 112, 0, "compacted, updated and traced by three queues");
+   rt_hits(2, 111, 0, "a clone after its child's destroy");
+   for (uint32_t id = 110; id <= 112; id++)
+      rt_destroy(id);
+   rt_destroy(101);
+   rt_empty_close("three queues' structures");
+   puts("rt-v2 queues: encoded in ring order, and nobody else waits");
+}
+
+/* Commits on all queues, each of which wants the account the one before it in
+ * the ring leaves; the CPU waits for none of them. */
+static void
+rt_queues_stream(uint32_t serial)
+{
+   enum { IDS = 60, ROUNDS = 6 };
+   uint64_t s = serial;
+   rt_open(serial);
+   rt_tracer();
+   rt_event_make();
+   for (uint32_t round = 0; round < ROUNDS; round++) {
+      uint32_t queue = below(&s, 3);
+      const uint32_t what = round;
+      rt_begin();
+      rt_compute();
+      rt_bottom_of(100, 0, what);
+      rt_word(KOSM_OP_S_END_ENCODER, 0);
+      rt_commit_as(queue, KOSM_COMMIT_AS);
+      for (uint32_t i = 0; i < IDS; i++) {
+         const uint32_t next = below(&s, 3);
+         rt_then(queue, next);
+         queue = next;
+         rt_begin();
+         rt_compute();
+         if (i == 0)
+            rt_scene_of(110, 0, 0, rt_token(100));
+         else if (rt_create(110 + i, kh_obj_get(rt_ctx, 110, KH_AS2)->size, 0))
+            fail("rt-v2 queues: no room for a clone");
+         else if (i % 5 == 4)       /* the last one's update into a new one */
+            rt_scene_of(110 + i, 110 + i - 1, 0, rt_token(100));
+         else
+            rt_copy(110 + i - 1, 110 + i, KOSM_AS2_CLONE);
+         rt_word(KOSM_OP_S_END_ENCODER, 0);
+         rt_commit_as(queue, KOSM_COMMIT_AS);
+         if (below(&s, 3) == 0)     /* and some that take no turn */
+            rt_nothing(below(&s, 3), 0);
+      }
+      ctx_consumed(RT_CTX);
+      rt_destroy(100);
+      rt_wait("a chain over three queues");
+      for (uint32_t i = 0; i < IDS; i += 7)
+         rt_hits(below(&s, 3), 110 + i, what, "a link of a chain");
+      if (rt_kept(110 + IDS - 1) != 1)
+         fail("rt-v2 queues: the last link's children");
+      for (uint32_t i = 0; i < IDS; i++)
+         rt_destroy(110 + i);
+   }
+   rt_empty_close("the chains' structures");
+   printf("rt-v2 queues: %u chains of %u commits\n", ROUNDS, IDS + 1);
+}
+
+/* Commits waiting for their turn on every queue but the first, which stands
+ * at a gate, when it ends by way. */
+enum { RT_CLOSE, RT_BAD_RECORD, RT_BAD_STREAM, RT_HELD, RT_REOPEN, RT_WAYS };
+
+static void
+rt_queues_cancel(uint32_t serial, uint32_t way)
+{
+   static const char *const names[RT_WAYS] = {"a close", "a bad record", "a bad stream",
+                                              "a close with builds in flight", "a reopen"};
+   rt_open(serial);
+   rt_event_make();
+   if (way == RT_HELD || way == RT_REOPEN) {
+      /* on the GPU, behind a signal the queue at the gate still has to give */
+      rt_queue_event(KOSM_OP_QUEUE_WAIT, 1, 1);
+      rt_begin();
+      rt_compute();
+      rt_bottom_of(100, 0, 0);
+      rt_order();
+      rt_scene_of(110, 0, 0, rt_token(100));
+      rt_word(KOSM_OP_S_END_ENCODER, 0);
+      rt_commit_as(1, KOSM_COMMIT_AS);
+      ctx_consumed(RT_CTX);
+      rt_destroy(100);
+   }
+   const uint64_t before = rt_turns();
+   rt_begin();
+   if (way == RT_BAD_STREAM)
+      rt_word(0xff, 0);
+   rt_gate(0, 1);
+   rt_commit_as(0, KOSM_COMMIT_AS);
+   if (way == RT_HELD || way == RT_REOPEN)
+      rt_queue_event(KOSM_OP_QUEUE_SIGNAL, 0, 1);
+   for (uint32_t i = 0; i < 24; i++) {
+      rt_nothing(1 + i % 2, i % 3 ? KOSM_COMMIT_AS : 0);
+      if (i == 20)
+         rt_nothing(0, KOSM_COMMIT_AS);
+   }
+   ctx_read(RT_CTX);
+   usleep(1000u * (serial % 4));       /* asleep by then, or not yet */
+   if (rt_turns() != before)
+      fail("rt-v2 queues: a commit was encoded before its turn");
+   if (way == RT_BAD_RECORD) {
+      const uint32_t bad = KOSM_HDR(0xff, 1, 0);
+      rput(RT_CTX, &bad, sizeof(bad));
+   } else if (way == RT_BAD_STREAM) {
+      rt_gate_open(1);
+   }
+   if (way == RT_BAD_RECORD || way == RT_BAD_STREAM) {
+      WAIT("a refusal", ctx_dead(rt_ctx));
+      WAIT("commits given up on every queue", rt_all_done());
+      if (rt_turns() != rt_ctx->as_seq)
+         fail("rt-v2 queues: a turn not given back");
+   }
+   const uint64_t t0 = now_ns();
+   if (way == RT_REOPEN) {
+      hc[RT_CTX].dirty = false;        /* it stands at its gate: nobody waits for its ring */
+      struct kh_ctx *c = ctx_open_at(RT_CTX, RT_GPA + (512ull << 20), serial + 1, 8u << 20);
+      if (c->open_serial != serial + 1)
+         fail("rt-v2 queues: not opened again");
+      ctx_close_at(RT_CTX, serial + 1);
+   } else {
+      ctx_close_at(RT_CTX, serial);
+   }
+   if (now_ns() - t0 > 1000000000ull) {
+      fprintf(stderr, "rt-v2 queues: %s took %.1f s\n", names[way], (now_ns() - t0) / 1e9);
+      fail("rt-v2 queues: a close waited for a turn");
+   }
+}
+
+static void
+rt_v2_queues(void)
+{
+   enum { TIMES = 12 };
+   open_queues = 3;
+   rt_queues_order();
+   rt_queues_stream(2);
+   log_level = KOSM_HOST_LOG_ERROR;
+   uint32_t serial = 10;
+   for (uint32_t way = 0; way < RT_REOPEN; way++)
+      for (uint32_t i = 0; i < TIMES; i++)
+         rt_queues_cancel(serial++, way);
+   rt_queues_cancel(serial, RT_REOPEN);
+   open_queues = 2;
+   if (!sentinel_ok())
+      fail("rt-v2 queues: the sentinel is lost");
+   printf("PASS rt-v2 queues: ended %u times with commits waiting for their turn\n", RT_REOPEN * TIMES + 1);
+}
+
 /* Bottom structure b has one triangle at y = 2 * what[b]; a scene has eight
  * instances at x = 10 * i, and hit[i] is the y they were built with, or -1. */
 #define CH_BOTTOM 24u                  /* ids 100 to 123 */
 #define CH_TOP    6u                   /* ids 130 to 135 */
 #define CH_WHATS  16u
 #define CH_FLAGS  (KOSM_AS2_ALLOW_UPDATE | KOSM_AS2_ALLOW_COMPACTION)
+#define CH_MADE   (1u << 20)           /* bottom structures in a run, at most */
+
+struct churn {
+   int what[CH_BOTTOM];                /* -1: there is none */
+   uint32_t made[CH_BOTTOM];           /* which of all made it is */
+   int hit[CH_TOP][8];
+   uint32_t child[CH_TOP][8];          /* made, or 0 */
+   bool scene[CH_TOP];
+   uint32_t *bytes;                    /* by made */
+   uint32_t count;
+   uint64_t limits;
+};
+
+/* What the context may hold with every commit done: the bottom structures
+ * there are, those destroyed that a scene took, once each, and the scenes. */
+static uint64_t
+churn_bytes(const struct churn *ch)
+{
+   uint32_t seen[CH_BOTTOM + CH_TOP * 8], n = 0;
+   uint64_t bytes = 0;
+   for (uint32_t k = 0; k < CH_BOTTOM + CH_TOP * 8; k++) {
+      uint32_t m = 0;
+      if (k < CH_BOTTOM)
+         m = ch->what[k] >= 0 ? ch->made[k] : 0;
+      else if (ch->scene[(k - CH_BOTTOM) / 8])
+         m = ch->child[(k - CH_BOTTOM) / 8][(k - CH_BOTTOM) % 8];
+      for (uint32_t i = 0; m && i < n; i++)
+         m = seen[i] == m ? 0 : m;
+      if (m) {
+         seen[n++] = m;
+         bytes += ch->bytes[m];
+      }
+   }
+   for (uint32_t t = 0; t < CH_TOP; t++)
+      if (ch->scene[t])
+         bytes += kh_obj_get(rt_ctx, 130 + t, KH_AS2)->as_bytes;
+   return bytes;
+}
+
+/* As a guest does it: once more when its commits are done, then without. */
+static bool
+churn_create(struct churn *ch, uint32_t b, uint64_t size)
+{
+   for (uint32_t i = 0; rt_create(100 + b, size, KOSM_AS2_GENERIC); i++) {
+      if (rt_value(100 + b)->status != KOSM_ERR_LIMIT)
+         fail("rt-v2 churn: a structure refused for something else than the budget");
+      rt_destroy(100 + b);
+      ch->limits++;
+      if (i)
+         return false;
+      rt_wait("churn");
+      ctx_consumed(RT_CTX);
+   }
+   if (++ch->count == CH_MADE)
+      fail("rt-v2 churn: too long a run");
+   ch->made[b] = ch->count;
+   ch->bytes[ch->count] = (uint32_t)kh_obj_get(rt_ctx, 100 + b, KH_AS2)->as_bytes;
+   return true;
+}
 
 static void
 rt_v2_churn(uint64_t seed, double seconds)
 {
    uint64_t s = seed * 0x2545f4914f6cdd1dull;
    rt_open(1);
-   pipe_submit_msl(RT_CTX, 4u << 20, 31, 32, "trace", rt_msl);
-   pipe_submit_compute(RT_CTX, 33, 32);
-   const struct kosm_create_argument_table tb = {
-      KOSM_HDR(KOSM_OP_CREATE_ARGUMENT_TABLE, KOSM_WORDS(tb), 0), 30, 31};
-   rput(RT_CTX, &tb, sizeof(tb));
-   for (uint32_t w = 0; w < CH_WHATS; w++) {
-      float *v = (float *)(rt_ptr + RT_VERTICES + w * 64);
-      const float t[9] = {0, 2.0f * w, 0, 1, 2.0f * w, 0, 0, 2.0f * w + 1, 0};
-      memcpy(v, t, sizeof(t));
-      const struct kosm_as_geometry g =
-         rt_triangle(RT_VERTICES + w * 64, KOSM_AS_FORMAT_RGB32_FLOAT, 12, 12);
-      rt_geometries(RT_GEOMETRY + w * 80, &g, 1, false);
-   }
-   int what[CH_BOTTOM], hit[CH_TOP][8];
-   uint64_t token[CH_BOTTOM] = {0}, stale[8] = {0}, traced = 0, ops = 0, hits = 0;
+   rt_tracer();
+   rt_event_make();
+   for (uint32_t w = 0; w < CH_WHATS; w++)
+      rt_triangle_at(w);
+   struct churn ch = {.bytes = calloc(CH_MADE, sizeof(uint32_t))};
+   if (!ch.bytes)
+      fail("out of memory");
+   int *const what = ch.what;
+   uint64_t token[CH_BOTTOM] = {0}, stale[8] = {0}, traced = 0, ops = 0, hits = 0, counted = 0, commits = 0;
    uint32_t rounds = 0;
-   bool scene[CH_TOP] = {false}, sized[CH_BOTTOM] = {false};
+   bool sized[CH_BOTTOM] = {false};
    bool small[CH_BOTTOM] = {false};    /* no room for a build, only for updates */
    for (uint32_t b = 0; b < CH_BOTTOM; b++)
       what[b] = -1;
+   uint64_t bottom[3];
+   struct kosm_as_geometry one;
+   memcpy(&one, rt_ptr + RT_GEOMETRY, sizeof(one));
+   rt_geometries(RT_GEOMETRY + (1u << 20), &one, 1, true);
+   if (rt_query(KOSM_AS2_BOTTOM, CH_FLAGS, 1, RT_GEOMETRY + (1u << 20), bottom))
+      fail("rt-v2 churn: no sizes");
    const uint64_t t0 = now_ns();
    for (; (now_ns() - t0) / 1e9 < seconds; rounds++) {
+      /* A round: commits on either queue, each behind the one before by an
+       * event, and destroys between them. The CPU waits at its end. */
       bool used[CH_BOTTOM] = {false}, touched[CH_TOP] = {false};
-      const uint32_t queue = below(&s, 2);
-      rt_begin();
-      rt_compute();
-      for (uint32_t n = 1 + below(&s, 6); n; n--, ops++) {
-         const uint32_t b = below(&s, CH_BOTTOM), t = below(&s, CH_TOP), from = below(&s, CH_BOTTOM);
-         switch (below(&s, 6)) {
-         case 0:
-         case 1:                       /* a new one, or the same built or updated again */
-            if (what[b] < 0) {
-               what[b] = (int)below(&s, CH_WHATS);
-               rt_build(KOSM_AS2_BOTTOM, 100 + b, 0, CH_FLAGS, 1, RT_GEOMETRY + what[b] * 80);
+      uint32_t queue = below(&s, 2);
+      for (uint32_t parts = 1 + below(&s, 4), part = 0; part < parts; part++, commits++) {
+         if (part) {
+            const uint32_t next = below(&s, 2);
+            rt_then(queue, next);
+            queue = next;
+         }
+         rt_begin();
+         rt_compute();
+         for (uint32_t n = 1 + below(&s, 6); n; n--, ops++) {
+            const uint32_t b = below(&s, CH_BOTTOM), t = below(&s, CH_TOP), from = below(&s, CH_BOTTOM);
+            switch (below(&s, 6)) {
+            case 0:
+            case 1:                    /* a new one, or the same built or updated again */
+               if (what[b] < 0) {
+                  /* up to 8 MiB more than it needs: the budget is to run out */
+                  if (!churn_create(&ch, b, bottom[0] + below(&s, 8u << 20)))
+                     continue;
+                  what[b] = (int)below(&s, CH_WHATS);
+                  rt_build(KOSM_AS2_BOTTOM, 100 + b, 0, CH_FLAGS, 1, RT_GEOMETRY + what[b] * 80);
+                  token[b] = rt_token(100 + b);
+                  small[b] = false;
+               } else {
+                  rt_build(KOSM_AS2_BOTTOM, 100 + b, small[b] || below(&s, 2) ? 100 + b : 0, CH_FLAGS, 1,
+                           RT_GEOMETRY + what[b] * 80);
+               }
+               sized[b] = false;
+               used[b] = true;
+               break;
+            case 2:                    /* a clone, or compacted once the size is known */
+               if (what[from] < 0 || what[b] >= 0 || from == b)
+                  continue;
+               {
+                  const bool compact = sized[from] && !used[from];
+                  const uint64_t size = compact ? *(uint64_t *)(rt_ptr + RT_SIZES + from * 8)
+                                                : kh_obj_get(rt_ctx, 100 + from, KH_AS2)->size;
+                  if (!churn_create(&ch, b, size))
+                     continue;
+                  small[b] = compact || small[from];
+                  rt_copy(100 + from, 100 + b, compact ? KOSM_AS2_COMPACT : KOSM_AS2_CLONE);
+               }
                token[b] = rt_token(100 + b);
-               small[b] = false;
-            } else {
-               rt_build(KOSM_AS2_BOTTOM, 100 + b, small[b] || below(&s, 2) ? 100 + b : 0, CH_FLAGS, 1,
-                        RT_GEOMETRY + what[b] * 80);
+               what[b] = what[from];
+               sized[b] = false;
+               used[b] = used[from] = true;
+               break;
+            case 3:
+               if (what[b] < 0)
+                  continue;
+               rt_write_size(100 + b, RT_SIZES + b * 8);
+               sized[b] = used[b] = true;
+               break;
+            case 4:                    /* a scene, new or updated, of whatever there is */
+               if (touched[t])
+                  continue;
+               for (uint32_t i = 0; i < 8; i++) {
+                  const uint32_t c = below(&s, CH_BOTTOM), k = below(&s, 10);
+                  const bool good = k < 7 && what[c] >= 0;
+                  rt_instance(t * 8 + i, 10.0f * i,
+                              good ? token[c] : k == 7 ? KOSM_AS_INACTIVE : stale[below(&s, 8)]);
+                  ((struct kosm_as_instance *)(rt_ptr + RT_INSTANCES))[t * 8 + i].user_id = 1000 + i;
+                  ch.hit[t][i] = good ? what[c] : -1;
+                  ch.child[t][i] = good ? ch.made[c] : 0;
+               }
+               /* its storage first: small, but the budget may be full of the others */
+               if (!ch.scene[t]) {
+                  uint64_t sizes[3];
+                  if (rt_query(KOSM_AS2_TOP, CH_FLAGS, 8, 0, sizes) ||
+                      rt_create(130 + t, sizes[0], KOSM_AS2_TOP)) {
+                     rt_destroy(130 + t);
+                     ch.limits++;
+                     continue;
+                  }
+               }
+               rt_build(KOSM_AS2_TOP, 130 + t, ch.scene[t] && below(&s, 2) ? 130 + t : 0, CH_FLAGS, 8,
+                        RT_INSTANCES + t * 8 * 72);
+               ch.scene[t] = touched[t] = true;
+               break;
+            default: {                 /* a scene's clone over another, children too */
+               const uint32_t o = below(&s, CH_TOP);
+               if (!ch.scene[t] || !ch.scene[o] || o == t)
+                  continue;
+               rt_copy(130 + o, 130 + t, KOSM_AS2_CLONE);
+               memcpy(ch.hit[t], ch.hit[o], sizeof(ch.hit[t]));
+               memcpy(ch.child[t], ch.child[o], sizeof(ch.child[t]));
             }
-            sized[b] = false;
-            used[b] = true;
-            break;
-         case 2:                       /* a clone, or compacted once the size is known */
-            if (what[from] < 0 || what[b] >= 0 || from == b)
-               continue;
-            {
-               const bool compact = sized[from] && !used[from];
-               const uint64_t size = compact ? *(uint64_t *)(rt_ptr + RT_SIZES + from * 8)
-                                             : kh_obj_get(rt_ctx, 100 + from, KH_AS2)->size;
-               if (rt_create(100 + b, size, KOSM_AS2_GENERIC))
-                  fail("rt-v2 churn: no room for a copy");
-               small[b] = compact || small[from];
-               rt_copy(100 + from, 100 + b, compact ? KOSM_AS2_COMPACT : KOSM_AS2_CLONE);
             }
-            token[b] = rt_token(100 + b);
-            what[b] = what[from];
-            sized[b] = false;
-            used[b] = used[from] = true;
-            break;
-         case 3:
-            if (what[b] < 0)
-               continue;
-            rt_write_size(100 + b, RT_SIZES + b * 8);
-            sized[b] = used[b] = true;
-            break;
-         case 4:                       /* a scene, new or updated, of whatever there is */
-            if (touched[t])
-               continue;
-            for (uint32_t i = 0; i < 8; i++) {
-               const uint32_t c = below(&s, CH_BOTTOM), k = below(&s, 10);
-               const bool good = k < 7 && what[c] >= 0;
-               rt_instance(t * 8 + i, 10.0f * i,
-                           good ? token[c] : k == 7 ? KOSM_AS_INACTIVE : stale[below(&s, 8)]);
-               ((struct kosm_as_instance *)(rt_ptr + RT_INSTANCES))[t * 8 + i].user_id = 1000 + i;
-               hit[t][i] = good ? what[c] : -1;
-            }
-            rt_build(KOSM_AS2_TOP, 130 + t, scene[t] && below(&s, 2) ? 130 + t : 0, CH_FLAGS, 8,
-                     RT_INSTANCES + t * 8 * 72);
-            scene[t] = touched[t] = true;
-            break;
-         default: {                    /* a scene's clone over another, children too */
-            const uint32_t o = below(&s, CH_TOP);
-            if (!scene[t] || !scene[o] || o == t)
-               continue;
-            rt_copy(130 + o, 130 + t, KOSM_AS2_CLONE);
-            memcpy(hit[t], hit[o], sizeof(hit[t]));
+            rt_order();
          }
+         rt_word(KOSM_OP_S_END_ENCODER, 0);
+         rt_commit_as(queue, KOSM_COMMIT_AS);
+         /* Children go when the scenes are encoded: the GPU may still be at it. The
+          * records of these commits name used[] ones by id: those wait for them. */
+         uint32_t gone = below(&s, 4);
+         if (!gone)
+            continue;                  /* the next is written with this one not yet encoded */
+         ctx_consumed(RT_CTX);
+         const bool wait = below(&s, 4) == 0;
+         if (wait)
+            rt_wait("churn");
+         for (; gone; gone--) {
+            const uint32_t b = below(&s, CH_BOTTOM);
+            if (what[b] < 0 || (used[b] && !wait))
+               continue;
+            stale[below(&s, 8)] = token[b];
+            rt_destroy(100 + b);
+            what[b] = -1;
+            sized[b] = false;
+            used[b] = false;
          }
-         rt_order();
       }
-      rt_word(KOSM_OP_S_END_ENCODER, 0);
-      rt_commit_as(queue, KOSM_COMMIT_AS);
-      /* Children go when the scenes are encoded: the GPU may still be at it. The
-       * records of this commit name used[] ones by id: those wait for it. */
+      rt_wait("churn");
       ctx_consumed(RT_CTX);
-      const bool wait = below(&s, 2);
-      if (wait)
-         rt_wait("churn");
-      for (uint32_t n = below(&s, 4); n; n--) {
-         const uint32_t b = below(&s, CH_BOTTOM);
-         if (what[b] < 0 || (used[b] && !wait))
-            continue;
-         stale[below(&s, 8)] = token[b];
-         rt_destroy(100 + b);
-         what[b] = -1;
-         sized[b] = false;
+      if (below(&s, 4) == 0) {
+         rt_held_is(churn_bytes(&ch), "just what the scenes took, and what there is");
+         counted++;
       }
-      rt_wait("churn");               /* and the other queue may go on */
       const uint32_t t = below(&s, CH_TOP);
-      if (!scene[t])
+      if (!ch.scene[t])
          continue;
       float at[8 * CH_WHATS][2];
       for (uint32_t i = 0; i < 8 * CH_WHATS; i++) {
@@ -1349,29 +2041,33 @@ rt_v2_churn(uint64_t seed, double seconds)
       }
       const struct rt_hit *h = rt_trace(below(&s, 2), 130 + t, at, 8 * CH_WHATS);
       for (uint32_t i = 0; i < 8 * CH_WHATS; i++) {
-         const bool is = hit[t][i / CH_WHATS] == (int)(i % CH_WHATS);
+         const bool is = ch.hit[t][i / CH_WHATS] == (int)(i % CH_WHATS);
          rt_expect(h, i, is, i / CH_WHATS, 0, 0, "churn");
          hits += is;
       }
       traced++;
       if (below(&s, 16) == 0) {
          rt_destroy(130 + t);
-         scene[t] = false;
+         ch.scene[t] = false;
       }
    }
    for (uint32_t b = 0; b < CH_BOTTOM; b++)
       if (what[b] >= 0)
          rt_destroy(100 + b);
    for (uint32_t t = 0; t < CH_TOP; t++)
-      if (scene[t])
+      if (ch.scene[t])
          rt_destroy(130 + t);
-   WAIT("every structure released", rt_ctx->as_bytes == 0 && !atomic_load(&rt_ctx->has_graves));
-   if (atomic_load(&rt_ctx->as2)->slots_taken || !sentinel_ok())
-      fail("rt-v2 churn: a slot is not free, or the sentinel is lost");
-   ctx_close_at(RT_CTX, 1);
-   printf("PASS rt-v2 churn: seed %llu, %u commits, %llu records, %llu scenes traced, %llu hits\n",
-          (unsigned long long)seed, rounds, (unsigned long long)ops, (unsigned long long)traced,
-          (unsigned long long)hits);
+   rt_empty_close("every structure released");
+   free(ch.bytes);
+   if (!sentinel_ok())
+      fail("rt-v2 churn: the sentinel is lost");
+   if (seconds >= 1 && (!ch.limits || !counted))
+      fail("rt-v2 churn: the budget never ran out, or was never counted");
+   printf("PASS rt-v2 churn: seed %llu, %u rounds, %llu commits, %llu records, %llu scenes traced, %llu hits, "
+          "%u bottom structures, the budget full %llu times and counted %llu\n",
+          (unsigned long long)seed, rounds, (unsigned long long)commits, (unsigned long long)ops,
+          (unsigned long long)traced, (unsigned long long)hits, ch.count, (unsigned long long)ch.limits,
+          (unsigned long long)counted);
 }
 
 static void
@@ -1411,7 +2107,7 @@ rt_v2_off(void)
 static int
 test_rt_v2(int argc, char **argv)
 {
-   static const char *const names[] = {"gpu", "barrier", "refused", "budget", "off", "churn"};
+   static const char *const names[] = {"gpu", "barrier", "refused", "budget", "off", "churn", "children", "queues"};
    enum { N = sizeof(names) / sizeof(names[0]) };
    setenv("KK_KOSM_RAY_QUERY", "1", 1);
    if (!argc) {
@@ -1436,11 +2132,15 @@ test_rt_v2(int argc, char **argv)
       return 0;
    }
    setenv("GUESTHOUSE_KOSM_IMP_CACHE", "1", 1); /* barriers_watch */
-   if (!strcmp(argv[0], "budget"))
-      setenv("GUESTHOUSE_KOSM_AS_BUDGET_MB", "1", 1);
+   if (!strcmp(argv[0], "budget") || !strcmp(argv[0], "children") || !strcmp(argv[0], "churn"))
+      setenv("GUESTHOUSE_KOSM_AS_BUDGET_MB", "1", 1); /* 64: the least there is */
+   if (!strcmp(argv[0], "queues"))
+      setenv("GUESTHOUSE_KOSM_COALESCE", "4", 1);
+   if (!strcmp(argv[0], "children")) /* it holds more than one commit on the GPU */
+      setenv("GUESTHOUSE_KOSM_AHEAD", "128", 1);
    if (!strcmp(argv[0], "off"))
       unsetenv("KK_KOSM_RAY_QUERY");
-   start_helper(!strcmp(argv[0], "gpu") || !strcmp(argv[0], "barrier") || !strcmp(argv[0], "churn"));
+   start_helper(strcmp(argv[0], "refused") && strcmp(argv[0], "budget") && strcmp(argv[0], "off"));
    if (!strcmp(argv[0], "gpu"))
       rt_v2_gpu();
    else if (!strcmp(argv[0], "barrier"))
@@ -1453,8 +2153,12 @@ test_rt_v2(int argc, char **argv)
       rt_v2_off();
    else if (!strcmp(argv[0], "churn"))
       rt_v2_churn(argc > 1 ? strtoull(argv[1], NULL, 0) : 1, argc > 2 ? atof(argv[2]) : 3);
+   else if (!strcmp(argv[0], "children"))
+      rt_v2_children();
+   else if (!strcmp(argv[0], "queues"))
+      rt_v2_queues();
    else
-      fail("rt-v2 gpu|barrier|refused|budget|off|churn");
+      fail("rt-v2 gpu|barrier|refused|budget|children|queues|off|churn");
    kosm_host_stop(H);
    return 0;
 }

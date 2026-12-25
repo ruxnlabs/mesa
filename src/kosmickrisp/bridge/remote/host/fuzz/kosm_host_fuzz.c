@@ -6,9 +6,10 @@
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
  *        kosm_host_fuzz irq-armed                     control-plane IRQ coalescing and Dekker race
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
- *        kosm_host_fuzz rt-v2 [gpu|barrier|refused|budget|off|churn [SEED [SECONDS]]]
+ *        kosm_host_fuzz rt-v2 [gpu|barrier|refused|budget|children|queues|off|churn [SEED [SECONDS]]]
  *                                                     RT v2: structures built and traced, stages of
- *                                                     barriers, what is refused, the memory budget
+ *                                                     barriers, what is refused, the memory budget,
+ *                                                     what a scene keeps, several queues
  *                                                     (all without an argument)
  *        kosm_host_fuzz coalesce                      multi-commit coalescing and flush boundaries
  *        kosm_host_fuzz multi [look|refuse|cost [MAX] [LIVE] [PASSES]]
@@ -35,8 +36,9 @@
  *                                                     (all without an argument)
  *        kosm_host_fuzz split DUMP.kdmp OUTDIR         one seed a context's life
  *        kosm_host_fuzz seeds OUTDIR                  the seeds it makes itself (kosm_host_seeds.h)
- *        kosm_host_fuzz fuzz --seed N --seconds S --out DIR [SEED.kdmp...]
- *        kosm_host_fuzz one --seed N --iter I --out FILE SEED.kdmp...  (the input of a finding)
+ *        kosm_host_fuzz fuzz --seed N --seconds S --out DIR [SEED.kdmp|DIR...]
+ *        kosm_host_fuzz one --seed N --iter I --out FILE [SEED.kdmp|DIR...]  (the input of a finding;
+ *                                                     a directory gives every *.kdmp in it)
  *        kosm_host_fuzz min IN.kdmp OUT.kdmp          the smallest input that still fails alike
  *
  * libkosm_host's decode path fed from files instead of a guest: the helper's
@@ -73,6 +75,7 @@
 #include "../kosm_host_dump.h"
 #include "../kosm_host_pipeline.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
 #include <fcntl.h>
@@ -163,14 +166,16 @@ in_free(struct input *in)
    memset(in, 0, sizeof(*in));
 }
 
-/* The whole file stays in memory: events point into it. */
+/* The whole file stays in memory: events point into it. Files alone: a
+ * directory opens as well, a pipe would hold the open. */
 static bool
 load(const char *path, struct input *in)
 {
    memset(in, 0, sizeof(*in));
-   int fd = open(path, O_RDONLY);
+   int fd = open(path, O_RDONLY | O_NONBLOCK);
    struct stat st;
-   if (fd < 0 || fstat(fd, &st) || st.st_size < (off_t)sizeof(struct kosm_dump_file)) {
+   if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+       st.st_size < (off_t)sizeof(struct kosm_dump_file)) {
       if (fd >= 0)
          close(fd);
       return false;
@@ -1134,13 +1139,67 @@ cmd_split(int argc, char **argv)
 }
 
 static void
+seed_fail(const char *path, const char *why)
+{
+   fprintf(stderr, "kosm_host_fuzz: %s: %s\n", path, why);
+   exit(2);
+}
+
+static int
+is_dump(const struct dirent *d)
+{
+   const size_t n = strlen(d->d_name);
+   return d->d_name[0] != '.' && n > 5 && !strcmp(d->d_name + n - 5, ".kdmp");
+}
+
+static int
+by_name(const struct dirent **a, const struct dirent **b)
+{
+   return strcmp((*a)->d_name, (*b)->d_name); /* bytes, whatever the locale */
+}
+
+/* The dumps the arguments name, a directory for all *.kdmp in it by name, and
+ * those made here. An iteration's input depends on every seed and their
+ * order: what cannot be loaded ends the program, in the parent as in a child. */
+static void
 load_seeds(int argc, char **argv, struct input **seeds, uint32_t *nseeds)
 {
-   *seeds = calloc((size_t)argc + SEEDS_MADE, sizeof(**seeds));
+   size_t room = (size_t)argc + SEEDS_MADE;
+   *seeds = calloc(room, sizeof(**seeds));
    *nseeds = 0;
-   for (int i = 0; i < argc; i++)
-      if (load(argv[i], &(*seeds)[*nseeds]))
+   if (!*seeds)
+      fail("out of memory");
+   for (int i = 0; i < argc; i++) {
+      struct stat st;
+      if (stat(argv[i], &st))
+         seed_fail(argv[i], strerror(errno));
+      if (!S_ISDIR(st.st_mode)) {
+         if (!load(argv[i], &(*seeds)[*nseeds]))
+            seed_fail(argv[i], "not a dump");
          (*nseeds)++;
+         continue;
+      }
+      struct dirent **names = NULL;
+      const int n = scandir(argv[i], &names, is_dump, by_name);
+      if (n < 0)
+         seed_fail(argv[i], strerror(errno));
+      if (!n)
+         seed_fail(argv[i], "no *.kdmp in this directory");
+      room += (size_t)n;
+      *seeds = realloc(*seeds, room * sizeof(**seeds));
+      if (!*seeds)
+         fail("out of memory");
+      for (int k = 0; k < n; k++) {
+         char path[2048];
+         if (snprintf(path, sizeof(path), "%s/%s", argv[i], names[k]->d_name) >= (int)sizeof(path))
+            seed_fail(argv[i], "a path too long");
+         if (!load(path, &(*seeds)[*nseeds]))
+            seed_fail(path, "not a dump");
+         (*nseeds)++;
+         free(names[k]);
+      }
+      free(names);
+   }
    for (uint32_t i = 0; i < SEEDS_MADE; i++) {
       struct sb *b = seed_made(i);     /* the same in every process */
       (*seeds)[(*nseeds)++] = b->in;   /* its bytes go with the program */
@@ -1247,6 +1306,8 @@ cmd_fuzz(int argc, char **argv)
    struct input *seeds;
    uint32_t nseeds;
    load_seeds(argc - i, argv + i, &seeds, &nseeds);
+   printf("%u seeds loaded, %u made here\n", nseeds - SEEDS_MADE, SEEDS_MADE);
+   fflush(stdout);
    char path[2048];
    snprintf(path, sizeof(path), "%s/findings.txt", out);
    FILE *findings = fopen(path, "a");
