@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 32) in;
+layout(triangles, max_vertices = 3, max_primitives = 1) out;
+shared uint mmem[7168];
+struct Payload {
+   uint gid;
+   uint task_ok;
+};
+taskPayloadSharedEXT Payload p;
+layout(location = 0) perprimitiveEXT out vec4 colour[];
+void main() {
+   uint lid = gl_LocalInvocationIndex;
+   uint gid = p.gid;
+   uint salt = gid * 0x85ebca6bu;
+   for (uint i = lid; i < 7168u; i += 32u)
+      mmem[i] = (i * 0x165667b1u) ^ salt ^ 0x2468ace0u;
+   groupMemoryBarrier();
+   barrier();
+   uint e = 0u;
+   for (uint i = lid; i < 7168u; i += 32u) {
+      uint j = (i + 97u) % 7168u;
+      uint expected = (j * 0x165667b1u) ^ salt ^ 0x2468ace0u;
+      if (mmem[j] != expected)
+         e++;
+   }
+   groupMemoryBarrier();
+   barrier();
+   mmem[lid] = e;
+   groupMemoryBarrier();
+   barrier();
+   SetMeshOutputsEXT(3u, 1u);
+   if (lid == 0u) {
+      uint total = 0u;
+      for (uint k = 0u; k < 32u; ++k)
+         total += mmem[k];
+      bool ok = (p.task_ok == 1u) && (total == 0u);
+      float x = float(gid) - 0.5;
+      gl_MeshVerticesEXT[0].gl_Position = vec4(x - 0.375, -0.75, 0.0, 1.0);
+      gl_MeshVerticesEXT[1].gl_Position = vec4(x + 0.375, -0.75, 0.0, 1.0);
+      gl_MeshVerticesEXT[2].gl_Position = vec4(x,          0.75, 0.0, 1.0);
+      gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0u, 1u, 2u);
+      if (!ok)
+         colour[0] = vec4(0.0, 0.0, 1.0, 1.0);
+      else
+         colour[0] = gid == 0u ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0, 0.0, 0.0, 1.0);
+   }
+}

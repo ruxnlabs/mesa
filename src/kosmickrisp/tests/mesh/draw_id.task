@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer DrawIdBuf {
+   uint mx, my;
+   uint direct_total;
+   uint task_total;
+   uint mesh_total;
+   uint mismatch;
+   uint direct_hits[8];
+   uint task_hits[8];
+   uint mesh_hits[8];
+} buf;
+struct Payload {
+   uint draw_id;
+};
+taskPayloadSharedEXT Payload p;
+void main() {
+   uint id = uint(gl_DrawID);
+   atomicAdd(buf.task_total, 1u);
+   if (id < 8u)
+      atomicAdd(buf.task_hits[id], 1u);
+   p.draw_id = id;
+   EmitMeshTasksEXT(buf.mx, buf.my, 1u);
+}

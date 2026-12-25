@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+struct BigPayload {
+   uint words[5120];
+};
+taskPayloadSharedEXT BigPayload p;
+void main() {
+   p.words[0] = 2u;
+   p.words[5119] = 1u;
+   EmitMeshTasksEXT(1u, 1u, 1u);
+}

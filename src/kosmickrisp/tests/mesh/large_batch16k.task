@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer LargeBatchBuf {
+   uint mx, my;
+   uint task_groups;
+   uint mesh_groups;
+   uint payload_ok;
+   uint xor_ids;
+} buf;
+struct Payload16k {
+   uint words[4096];
+};
+taskPayloadSharedEXT Payload16k p;
+void main() {
+   uint tid = gl_WorkGroupID.x;
+   atomicAdd(buf.task_groups, 1u);
+   atomicXor(buf.xor_ids, tid);
+   p.words[0] = tid;
+   p.words[2047] = tid ^ 0x12345678u;
+   p.words[4095] = tid ^ 0xa5a55a5au;
+   EmitMeshTasksEXT(buf.mx, buf.my, 1u);
+}

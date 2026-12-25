@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 3, max_primitives = 1) out;
+layout(set = 0, binding = 0, std430) buffer BarrierBuf {
+   uint cmd_x, cmd_y, cmd_z, cmd_pad;
+   uint colour[2];
+   uint sentinel;
+   uint mesh_ack;
+   uint verify_ok;
+} buf;
+struct Payload {
+   uint group;
+   uint colour;
+   uint ok;
+};
+taskPayloadSharedEXT Payload p;
+layout(location = 0) perprimitiveEXT out vec4 colour[];
+void main() {
+   uint g = p.group;
+   float x = float(g) - 0.5;
+   SetMeshOutputsEXT(3u, 1u);
+   gl_MeshVerticesEXT[0].gl_Position = vec4(x - 0.375, -0.75, 0.0, 1.0);
+   gl_MeshVerticesEXT[1].gl_Position = vec4(x + 0.375, -0.75, 0.0, 1.0);
+   gl_MeshVerticesEXT[2].gl_Position = vec4(x,          0.75, 0.0, 1.0);
+   gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0u, 1u, 2u);
+   bool ok = (p.ok == 1u) && (buf.sentinel == 0x5a3c1234u) && (buf.colour[g] == p.colour);
+   if (ok && g == 1u)
+      buf.mesh_ack = 0x00c0ffeeu;
+   colour[0] = !ok ? vec4(0.0, 0.0, 1.0, 1.0) :
+               p.colour == 2u ? vec4(0.0, 1.0, 0.0, 1.0) :
+               p.colour == 1u ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(0.0, 0.0, 1.0, 1.0);
+}

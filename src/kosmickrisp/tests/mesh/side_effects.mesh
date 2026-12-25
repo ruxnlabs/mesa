@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 3, max_primitives = 1) out;
+layout(set = 0, binding = 0, std430) buffer SideEffectsBuf {
+   uint mx, my;
+   uint task_groups;
+   uint task_invocations;
+   uint mesh_groups;
+   uint payload_ok;
+   uint color_mode;
+   uint pad0;
+   uint seen[64];
+} buf;
+struct Payload {
+   uint task_id;
+   uint color_mode;
+   uint payload_sum;
+};
+taskPayloadSharedEXT Payload p;
+layout(location = 0) perprimitiveEXT out vec4 colour[];
+void main() {
+   atomicAdd(buf.mesh_groups, 1u);
+   bool ok = (p.payload_sum == 10u);
+   if (ok)
+      atomicAdd(buf.payload_ok, 1u);
+   bool draw = (p.task_id == 0u && gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u);
+   SetMeshOutputsEXT(draw ? 3u : 0u, draw ? 1u : 0u);
+   if (draw) {
+      if (p.color_mode == 1u) {
+         gl_MeshVerticesEXT[0].gl_Position = vec4(-0.875, -0.75, 0.0, 1.0);
+         gl_MeshVerticesEXT[1].gl_Position = vec4(-0.125, -0.75, 0.0, 1.0);
+         gl_MeshVerticesEXT[2].gl_Position = vec4(-0.500,  0.75, 0.0, 1.0);
+         colour[0] = ok ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(0.0, 0.0, 1.0, 1.0);
+      } else if (p.color_mode == 2u) {
+         gl_MeshVerticesEXT[0].gl_Position = vec4( 0.125, -0.75, 0.0, 1.0);
+         gl_MeshVerticesEXT[1].gl_Position = vec4( 0.875, -0.75, 0.0, 1.0);
+         gl_MeshVerticesEXT[2].gl_Position = vec4( 0.500,  0.75, 0.0, 1.0);
+         colour[0] = ok ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(0.0, 0.0, 1.0, 1.0);
+      } else {
+         gl_MeshVerticesEXT[0].gl_Position = vec4(-0.75, -0.75, 0.0, 1.0);
+         gl_MeshVerticesEXT[1].gl_Position = vec4( 0.75, -0.75, 0.0, 1.0);
+         gl_MeshVerticesEXT[2].gl_Position = vec4( 0.00,  0.75, 0.0, 1.0);
+         colour[0] = ok ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(0.0, 0.0, 1.0, 1.0);
+      }
+      gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0u, 1u, 2u);
+   }
+}
