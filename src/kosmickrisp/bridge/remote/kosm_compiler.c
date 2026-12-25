@@ -98,6 +98,8 @@ mtl_new_library_with_data(mtl_compiler *compiler, const void *data,
                           size_t size)
 {
    struct kosm_named *c = compiler;
+   if (!c || !data)
+      return NULL;
    return library_new(c->dev, KOSM_LIBRARY_METALLIB, data, size, 0, 0, 0);
 }
 
@@ -108,6 +110,8 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
                 enum mtl_math_floating_point_functions math_fp_fns)
 {
    struct kosm_named *c = compiler;
+   if (!c || !src)
+      return NULL;
    return library_new(c->dev, KOSM_LIBRARY_MSL, src, strlen(src) + 1,
                       msl_version, (uint8_t)math_mode, (uint8_t)math_fp_fns);
 }
@@ -117,6 +121,8 @@ mtl_new_library_function_descriptor(mtl_library *library,
                                     const char *entry_point)
 {
    struct kosm_named *lib = library;
+   if (!lib || !entry_point)
+      return NULL;
    const size_t name_bytes = strlen(entry_point) + 1;
    if (name_bytes > 128) {
       fprintf(stderr, "kosm: an entry point name longer than 127: %s\n",
@@ -144,7 +150,7 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
                                uint64_t max_total_threads_per_threadgroup)
 {
    struct kosm_named *c = compiler, *fn = function;
-   if (!fn)
+   if (!c || !fn || !fn->h.id)
       return NULL;
    struct kosm_named *p = named_new(c->dev, KOSM_T_PIPELINE, sizeof(*p));
    if (!p)
@@ -268,6 +274,8 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
                         mtl_render_pass_descriptor *descriptor)
 {
    struct kosm_named *c = compiler;
+   if (!c || !descriptor)
+      return NULL;
    struct kosm_named *p = named_new(c->dev, KOSM_T_PIPELINE, sizeof(*p));
    if (!p)
       return NULL;
@@ -290,20 +298,27 @@ kosm_new_mesh_pipeline(mtl_compiler *compiler,
                        mtl_function_descriptor *mesh, uint32_t payload_bytes)
 {
    struct kosm_named *c = compiler;
-   if (!mesh || !kosm_device_supports_mesh(c->dev))
+   struct kosm_named *obj = object;
+   struct kosm_named *msh = mesh;
+   if (!c || !desc || !msh || !msh->h.id || (obj && !obj->h.id) ||
+       !kosm_device_supports_mesh(c->dev))
+      return NULL;
+   if (payload_bytes > 16384u)
+      return NULL;
+   const struct kosm_create_render_pipeline *state = RP(desc);
+   if (state->rasterization > 1u || state->max_amplification > 8u)
       return NULL;
    struct kosm_named *pipeline =
       named_new(c->dev, KOSM_T_PIPELINE, sizeof(*pipeline));
    if (!pipeline)
       return NULL;
-   const struct kosm_create_render_pipeline *state = RP(desc);
    struct kosm_create_mesh_pipeline r = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_MESH_PIPELINE,
                       KOSM_WORDS(struct kosm_create_mesh_pipeline), 0),
       .id = pipeline->h.id,
-      .object_fn = object ? ((struct kosm_named *)object)->h.id : 0,
-      .payload_bytes = payload_bytes,
-      .mesh_fn = ((struct kosm_named *)mesh)->h.id,
+      .object_fn = obj ? obj->h.id : 0,
+      .payload_bytes = (uint16_t)payload_bytes,
+      .mesh_fn = msh->h.id,
       .fragment_fn = state->fragment,
       .raster_samples = state->raster_samples,
       .rasterization = state->rasterization,

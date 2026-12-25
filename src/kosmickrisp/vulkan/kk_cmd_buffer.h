@@ -505,10 +505,11 @@ mtl_stage_to_index(enum mtl_stages stage)
 {
    assert(__builtin_popcount(stage) == 1u);
    unsigned index = ffs(stage) - 1u;
-   /* The MTLStage bit mask has a large gap. MTL_STAGE_RESOURCE_STATE is bit 27
-    * and there are no entries for bits 5-26. So subtract those 21 bits. */
+   /* The MTLStage bit mask has a large gap. MTL_STAGE_RESOURCE_STATE is bit 26
+    * and there are no entries for bits 5-25. So subtract those 21 bits. */
    if (index >= 26u)
-      index -= 21;
+      index -= 21u;
+   assert(index < 10u);
    return index;
 }
 

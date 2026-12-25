@@ -126,10 +126,12 @@ emit_keys(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (s->label[0]) {
       /* Give each vertex a distinct binary label, one exact float per bit.
        * Vertices can be shared and indexed in any order. */
+      nir_def *verts = nir_umin(b, intr->src[0].ssa,
+                                nir_imm_int(b, b->shader->info.mesh.max_vertices_out));
       nir_store_var(b, var, zero, 1);
       nir_push_loop(b);
       nir_def *v = nir_load_var(b, var);
-      nir_break_if(b, nir_uge(b, v, intr->src[0].ssa));
+      nir_break_if(b, nir_uge(b, v, verts));
       for (unsigned j = 0; j < 2; ++j) {
          nir_def *bits[4];
          for (unsigned k = 0; k < 4; ++k)
@@ -151,7 +153,7 @@ record_address(nir_builder *b, const struct mesh_spill *s, nir_def *offset, unsi
 {
    /* Sizes and products were checked at recording. Also confine offsets
     * from undefined vertex data and helper invocations to this draw. */
-   nir_def *last = nir_isub(b, s->size, nir_imm_int(b, bytes));
+   nir_def *last = nir_usub_sat(b, s->size, nir_imm_int(b, bytes));
    return nir_iadd(b, s->base, nir_u2u64(b, nir_umin(b, offset, last)));
 }
 
@@ -310,7 +312,8 @@ kk_nir_spill_mesh_outputs(nir_shader *task, nir_shader *mesh, nir_shader *fs,
       s.label[0] = VARYING_SLOT_VAR0 + u_bit_scan(&mask);
       s.label[1] = VARYING_SLOT_VAR0 + u_bit_scan(&mask);
    }
-   if (!s.records || s.records > 256 || mesh->info.mesh.max_vertices_out > 256)
+   if (!s.records || s.records > 256 || mesh->info.mesh.max_vertices_out > 256 ||
+       (interpolated && !mesh->info.mesh.max_vertices_out))
       return UINT32_MAX;
    s.index_base = mesh->info.mesh.max_vertices_out * s.stride;
    /* The suffix belongs to exactly one physical group. Include it in

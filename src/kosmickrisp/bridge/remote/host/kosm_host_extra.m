@@ -154,6 +154,8 @@ kh_x_fill_caps(void *device, struct kosm_caps *caps)
       const char *ray_query = getenv("KK_KOSM_RAY_QUERY");
       if (ray_query && !strcmp(ray_query, "1") && dev.supportsRaytracing)
          caps->features |= KOSM_FEATURE_RAY_QUERY;
+      if ((caps->features & KOSM_FEATURE_RAY_QUERY) && dev.supportsRaytracingFromRender)
+         caps->features2 |= KOSM_FEATURE2_RT_RENDER;
       if (dev.supportsBCTextureCompression)
          caps->features |= KOSM_FEATURE_BC | KOSM_FEATURE_BC_3D;
       if (dev.supports32BitFloatFiltering)
@@ -361,6 +363,12 @@ kh_x_function_type(void *library, const char *name)
       [f release];
       return type;
    }
+}
+
+bool
+kh_x_is_target(void *texture)
+{
+   return ((id<MTLTexture>)texture).usage & MTLTextureUsageRenderTarget;
 }
 
 /* The fork's depth and stencil store actions (upstream .m lack them). */
@@ -903,7 +911,7 @@ kh_x_geometry_sizes(void *device, uint32_t shape, uint32_t count)
 }
 
 void *
-kh_x_new_as(void *device, uint32_t bytes)
+kh_x_new_as(void *device, uint64_t bytes)
 {
    return [(id<MTLDevice>)device newAccelerationStructureWithSize:bytes];
 }
@@ -952,7 +960,7 @@ drain_guest_waits(struct kh_queue *q)
 }
 
 bool
-kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch)
+kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch, bool reset)
 {
    /* Previously coalesced commits on this queue must submit before this
     * commit's synchronous prefix runs on q->mtl_queue. */
@@ -985,9 +993,12 @@ kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch)
    [queue commit:(id<MTL4CommandBuffer> *)batch->cmds count:batch->count options:opts];
    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
    dispatch_release(done);
+   if (reset && ok)
+      [(id<MTL4CommandAllocator>)batch->allocator reset];
    [cb beginCommandBufferWithAllocator:batch->allocator];
    batch->cmds[0] = cb;
    batch->count = 1;
+   batch->encoders = 0;
    return ok;
 }
 
@@ -1058,7 +1069,7 @@ kh_x_snapshot_instances(struct kh_queue *q, struct kh_batch *batch, void *instan
       [enc copyFromBuffer:instance_buffer sourceOffset:offset
                  toBuffer:copy destinationOffset:0 size:bytes];
       [enc endEncoding];
-      if (!kh_x_submit_prefix(q, batch))
+      if (!kh_x_submit_prefix(q, batch, false))
          return KOSM_ERR_STREAM;
       uint32_t err = resolve_instances(q->ctx, copy.contents, count, children);
       if (!err)
@@ -1106,7 +1117,7 @@ kh_x_build_geometry(struct kh_queue *q, struct kh_batch *batch, struct kh_obj *a
          descriptor:as_descriptor(shape, count, opaque, input)
          scratchBuffer:(MTL4BufferRange){scratch, scratch_bytes}];
       [enc endEncoding];
-      if (!kh_x_submit_prefix(q, batch))
+      if (!kh_x_submit_prefix(q, batch, false))
          return KOSM_ERR_STREAM;
       return KOSM_ERR_NONE;
    }
@@ -1419,3 +1430,4 @@ kh_imp_class_counts(uint32_t *arg, uint32_t *render, uint32_t *compute,
 #undef KH_IMP_FILL
 
 #include "kosm_host_multi.h"
+#include "kosm_host_as2.h"

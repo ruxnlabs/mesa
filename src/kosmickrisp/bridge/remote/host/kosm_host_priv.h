@@ -58,6 +58,7 @@ enum kh_kind {
    KH_BUFFER,
    KH_COUNTER_HEAP,
    KH_ACCELERATION_STRUCTURE,
+   KH_AS2,                            /* CREATE_AS2; never one of the kind above */
 };
 
 /* Only queue zero builds AS objects. A TLAS retains each referenced BLAS and
@@ -79,12 +80,116 @@ struct kh_as {
 /* Metal buffers pending in one KOSM commit. An AS build can submit a
  * prefix and restart the last buffer with the same allocator, since it waits
  * for the prefix first. */
+/* RT v2 (KOSM_FEATURE2_RT_V2, PROTOCOL.md): kosm_host_as2_decode.h has the
+ * rules, kosm_host_as2.h the Metal calls. */
+
+/* 64 bytes of a context's own shared memory, zeroed: a compacted size Metal
+ * writes, or what a check kernel is told and counts (struct kh_as2_check). */
+struct kh_as2_cell {
+   struct kh_as2_cells *page;         /* NULL: none */
+   uint32_t index;
+};
+#define KH_AS2_CELL 64u
+
+struct kh_as2_check {
+   uint32_t count, slots;             /* instances; entries in the table */
+   uint32_t empty[2];                 /* the empty structure's resource ID */
+   uint32_t bad;                      /* the GPU: instances made neutral that were not inactive */
+};
+
+/* What an update compares: a digest of every geometry's words, so that a
+ * structure of 65,536 geometries takes no more of the helper than one of one. */
+struct kh_as2_shape {
+   uint32_t flags, count;
+   uint8_t geometries[32];
+};
+
+/* The bottom structures a top structure may have as instances, a reference to
+ * each. It belongs to the table its build was checked against and holds
+ * every structure that was ever in it, so it has all the build took, and may
+ * have more. Shared by the structures built with that table and their clones. */
+struct kh_as2_set {
+   _Atomic uint32_t refs;
+   uint32_t count, room;              /* as2->lock */
+   struct kh_obj **objects;
+};
+
+struct kh_as2 {
+   _Atomic uint32_t refs;             /* the id's until its grave is reaped, and the sets' */
+   uint64_t token;
+   uint32_t slot;                     /* token's low bits: the entry in the table */
+   /* what the encode threads made of it so far (as2->lock) */
+   uint32_t role;                     /* KOSM_AS2_*, GENERIC until the first build or copy */
+   bool built, destroyed;
+   struct kh_as2_shape shape;         /* of the last build */
+   struct kh_as2_set *children;       /* a top structure's */
+   struct kh_as2_cell size;           /* its present contents compacted, 0 until the GPU wrote it */
+   /* the live bottom structures in the order they became so */
+   struct kh_obj *live_prev, *live_next;
+   uint64_t live_no;                  /* 0: not among them */
+};
+
+/* Memory of the helper's own a queue's builds use, again and again. */
+struct kh_as2_page {
+   struct kh_as2_page *next;
+   void *buffer;
+   uint8_t *ptr;
+   uint64_t gpu, size;
+   uint64_t last;                     /* the last commit that used it */
+   _Atomic bool table;                /* the queue's present table lies in it */
+};
+
+/* A table as the check kernel reads it: {token, resource ID} by slot, 0 where
+ * there is none. Written by the CPU alone. Structures that come to life are
+ * added to it (their slots are empty in it), and a structure withdrawn makes
+ * the queue's next commit begin a new one: so one commit has one. */
+struct kh_as2_table {
+   struct kh_as2_page *page;          /* NULL: none */
+   uint32_t slots;                    /* entries */
+   uint64_t live_no;                  /* the last structure in it */
+   struct kh_as2_set *set;
+   bool stale;                        /* has one withdrawn since */
+};
+
+struct kh_as2_queue {
+   bool attached;                     /* as2->residency is on the Metal queue */
+   bool encoding;                     /* a commit with KOSM_COMMIT_AS (as2->lock) */
+   struct kh_as2_table table;         /* as2->lock */
+   struct kh_as2_page *pages;         /* encode thread */
+   uint64_t bytes;                    /* of them */
+   uint64_t used;                     /* the last commit that took one */
+   void *arguments, *no_arguments;    /* id<MTL4ArgumentTable> */
+};
+
+/* A context's, from its first CREATE_AS2 on. The lock is held for no wait. */
+struct kh_as2_ctx {
+   pthread_mutex_t lock;
+   void *residency;                   /* the helper's memory for builds, the empty structure */
+   void *empty;                       /* retained */
+   uint64_t slots[KOSM_AS2_STRUCTURES_MOST / 64]; /* ring thread: taken, until the storage goes */
+   uint32_t slots_taken;
+   struct kh_obj *live_first, *live_last;
+   uint64_t live_no;                  /* counts them */
+   struct kh_as2_cells *cells;
+   uint32_t bad_builds;               /* ring thread: with instances the check refused */
+   struct kh_as2_queue q[KOSM_MAX_QUEUES];
+};
+
+/* What a build or copy put in the place of, and the cell of a build's check:
+ * let go of like an object the guest destroyed. */
+struct kh_as2_grave {
+   struct kh_as2_set *set;
+   struct kh_as2_cell size, check;
+};
+
 struct kh_batch {
    void *cmds[16];
    uint32_t count;
    void *allocator;
    double gpu_start, gpu_end;         /* completed prefixes of this commit */
    uint32_t encoders;                 /* begun since the last part was submitted */
+   uint32_t geometries;               /* of RT v2 builds in this commit */
+   bool as;                           /* KOSM_COMMIT_AS */
 };
 
 /* One object; immutable once published in the table (atomic pointer), freed
@@ -102,6 +207,8 @@ struct kh_obj {
    uint16_t format;
    uint8_t type, levels, samples, is_view, from_region, resident;
    bool multi_draw;                   /* a pipeline S_MULTI_DRAW may use, whole or one by one */
+   bool mesh;                         /* a pipeline of CREATE_MESH_PIPELINE */
+   bool target;                       /* a texture Metal draws into */
    /* a 2D or 2D-array view of a 3D texture: Metal makes no such
     * view, so mtl is the 3D texture itself and the view's slice s is its
     * depth plane plane_base + s at level level_base + level (as on the PVG
@@ -124,6 +231,8 @@ struct kh_obj {
    uint32_t slot;
    void *listener_ctx;
    struct kh_as *as;
+   struct kh_as2 *as2;
+   uint64_t as_bytes;                 /* of the context's budget, v1's too */
    /* textures over a SURFACE region hold it */
    struct kh_region *surface_region;
    struct kh_ctx *ctx;
@@ -159,6 +268,7 @@ struct kh_grave {
    struct kh_obj *obj;
    struct kh_region *region;
    struct kh_as_children *as_children;                 /* displaced by a completed TLAS rebuild */
+   struct kh_as2_grave *as2;
    uint32_t free_seq;                 /* region frees: answered in order */
 };
 
@@ -399,6 +509,8 @@ struct kh_ctx {
    uint64_t range_bytes_made;         /* their sizes */
    uint32_t range_buffers_made;       /* buffers_made's part over such heaps */
    uint64_t range_buffer_bytes_made;
+   uint64_t as_bytes;                 /* ring thread, then closer: of structures not released */
+   _Atomic(struct kh_as2_ctx *) as2;
    _Atomic uint64_t commits_made;
    _Atomic uint64_t render_passes_made;
    _Atomic uint64_t encode_ns_total;
@@ -423,6 +535,8 @@ struct kh_ctx {
    uint64_t decoded_tail;             /* compl_lock: tail published to hdr->ring_tail */
    _Atomic bool refused;
    bool decoding;                     /* ring thread: currently inside ctx_decode */
+   uint32_t pass_extra;               /* ring thread: what this pass's records cost beyond
+                                         their number, so that other contexts get their turn */
    bool residency_dirty;
    bool values_dirty;                 /* ring thread: value_write() pending KOSM_WAIT_VALUE IRQ */
    /* ring thread only: consecutive KOSM_OP_COMMIT staging for one queue */
@@ -536,7 +650,10 @@ struct kosm_host {
    } pipe_boost;
    _Atomic bool encode_qos_logged;
    pthread_mutex_t clock_lock;        /* serializes kosm_host_set_clock updates */
-   uint64_t as_generation;            /* ring thread: latest issued AS generation */
+   uint64_t as_generation;            /* ring thread: latest issued AS generation, v1's and v2's:
+                                         no token of one is ever the other's */
+   struct kosm_rt_caps rt;            /* as in the device page; bytes 0 without RT v2 */
+   void *as2_empty;                   /* a bottom structure without primitives */
    pthread_mutex_t irq_lock;
    uint64_t next_mem_ns, next_gpu_ns;
    uint16_t gpu_sample_seq;
@@ -753,6 +870,7 @@ void kh_pieces_unmap(uint8_t *ptr, uint64_t size);
 void *kh_x_texture(void *device, void *buffer, uint64_t offset, uint32_t stride,
                    const struct kosm_create_texture *t);
 void *kh_x_library(void *device, uint32_t kind, const void *bytes, uint64_t size);
+bool kh_x_is_target(void *texture); /* MTLTextureUsageRenderTarget */
 uint32_t kh_x_function_type(void *library, const char *name);
 #define KH_FN_VERTEX   1u  /* MTLFunctionType */
 #define KH_FN_FRAGMENT 2u
@@ -808,7 +926,9 @@ void kh_x_fill_mode(void *encoder, uint32_t mode);
 
 uint64_t kh_x_geometry_sizes(void *device, uint32_t shape, uint32_t count);
 uint64_t kh_x_as_id(void *as);
-bool kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch);
+/* Submits the commit's work so far and waits for it. reset: all of it was
+ * encoded with batch->allocator or completed before, whose memory is used again. */
+bool kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch, bool reset);
 /* Waits for the submitted parts of the commit being encoded; false when the
  * context was refused meanwhile. */
 bool kh_parts_wait(struct kh_queue *q);
@@ -840,8 +960,43 @@ uint32_t kh_x_build_geometry(struct kh_queue *q, struct kh_batch *batch,
                              bool opaque, uint64_t input, void *instance_buffer,
                              uint64_t scratch, uint32_t scratch_bytes,
                              struct kh_as_children *children);
-void *kh_x_new_as(void *device, uint32_t bytes);
+void *kh_x_new_as(void *device, uint64_t bytes);
+uint64_t kh_x_as_allocated(void *as); /* allocatedSize */
 void kh_x_bind_as(void *table, void *scene, uint32_t binding);
+
+/* RT v2, kosm_host_as2.h. The records' values are checked before. */
+/* Fills h->rt and h->as2_empty, or leaves both when Metal has no ray tracing or
+ * the helper is not to offer it. */
+void kh_x_as2_start(struct kosm_host *h);
+/* autoreleased; instances: the address of checked ones */
+void *kh_x_as2_descriptor(uint32_t type, uint32_t flags, uint32_t count,
+                          const struct kosm_as_geometry *geometries, uint64_t instances);
+/* structure, build and update scratch; false: Metal has none */
+bool kh_x_as2_sizes(void *device, void *descriptor, uint64_t sizes[3]);
+void kh_x_as2_build(void *encoder, void *descriptor, void *dst, void *refit_from,
+                    uint64_t scratch, uint64_t scratch_bytes);
+void kh_x_as2_copy(void *encoder, void *src, void *dst, bool compact);
+struct kh_as2_ctx *kh_x_as2_ctx_new(struct kosm_host *h);
+void kh_x_as2_ctx_free(struct kh_as2_ctx *a);
+/* a queue's part of it goes, before its Metal queue */
+void kh_x_as2_detach(struct kh_as2_ctx *a, struct kh_queue *q);
+bool kh_x_as2_attach(struct kh_as2_ctx *a, struct kh_queue *q);
+/* as2->lock held */
+bool kh_x_as2_cell_new(struct kosm_host *h, struct kh_as2_ctx *a, struct kh_as2_cell *cell);
+void kh_x_as2_cell_free(struct kh_as2_ctx *a, struct kh_as2_cell *cell);
+void *kh_x_as2_cell_ptr(const struct kh_as2_cell *cell);
+/* takes the lock itself */
+struct kh_as2_page *kh_x_as2_page_new(struct kh_as2_ctx *a, struct kh_queue *q, uint64_t bytes);
+void kh_x_as2_page_free(struct kh_as2_ctx *a, struct kh_as2_page *page);
+/* Reads each of count instances once, writes them checked to out. again: the
+ * GPU may still use out. */
+void kh_x_as2_check(struct kh_as2_queue *aq, void *encoder, const struct kh_as2_cell *cell,
+                    uint32_t count, uint64_t instances, uint64_t out, uint64_t table, bool again,
+                    void *guest_arguments);
+void kh_x_as2_size(void *encoder, void *as, const struct kh_as2_cell *cell, void *dst,
+                   uint64_t dst_offset);
+/* kosm_host_as2_decode.h: a page of the queue's may go when unused for long */
+void kh_as2_idle(struct kh_queue *q, uint64_t commit_no);
 
 /* Protocol 1.10 Metal helpers */
 void *kh_x_new_counter_heap(void *device, uint32_t count);

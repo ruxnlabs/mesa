@@ -248,7 +248,8 @@ end_recording(struct kk_cmd_buffer *cmd)
    }
 
    enum mtl_stages enabled_stages = kk_enabled_stages(dev);
-   if ((chained_stages_after & enabled_stages) != 0u) {
+   chained_stages_after &= enabled_stages;
+   if (chained_stages_after != 0u) {
       if (cmd->metal.compute != NULL) {
          mtl_barrier_after_stages(cmd->metal.compute, chained_stages_after,
                                   enabled_stages,
@@ -258,12 +259,19 @@ end_recording(struct kk_cmd_buffer *cmd)
                                   enabled_stages,
                                   MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       } else {
-         /* Start a new compute encoder which will flush the pending barrier. */
-         cmd->barrier.pending.after = chained_stages_after;
-         cmd->barrier.pending.before = enabled_stages;
-         cs_get_compute(cmd);
+         cmd->barrier.pending.after |= chained_stages_after;
+         cmd->barrier.pending.before |= enabled_stages;
       }
    }
+
+   if (cmd->metal.compute == NULL && cmd->metal.render == NULL &&
+       (cmd->barrier.pending.after & enabled_stages) != 0u &&
+       (cmd->barrier.pending.before & enabled_stages) != 0u) {
+      /* Start a new compute encoder which will flush the pending barrier. */
+      cs_get_compute(cmd);
+   }
+   cmd->barrier.pending.after = 0u;
+   cmd->barrier.pending.before = 0u;
 
    cs_end(cmd);
    mtl_end_command_buffer(cmd->metal.cmd_buf);
@@ -585,8 +593,10 @@ cs_begin_render_pass(struct kk_cmd_buffer *cmd, const struct vk_image *candidate
       cmd->merge.joined = true;
       /* Retain the encoder and its state cache. Order graphics stages
        * before re-emitting dirty graphics state below. */
-      const enum mtl_stages stages = MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT |
-                                     MTL_STAGE_OBJECTS | MTL_STAGE_MESH;
+      const enum mtl_stages stages =
+         (MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_OBJECTS |
+          MTL_STAGE_MESH) &
+         kk_enabled_stages(kk_cmd_buffer_device(cmd));
       mtl_barrier_after_encoder_stages(cmd->metal.render, stages, stages,
                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
    } else {
@@ -1053,7 +1063,7 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
           * Metal allows only the pre-raster stages for `afterStages` in
           * an intra-render-encoder barrier. */
          after_stages &= MTL_STAGE_VERTEX | MTL_STAGE_OBJECTS | MTL_STAGE_MESH;
-         if (after_stages != 0u) {
+         if (after_stages != 0u && before_stages != 0u) {
             /* Barriers in Vulkan render passes only support stages related to
              * render passes. So we can just use the intra-encoder barrier here.
              */
@@ -1782,13 +1792,14 @@ kk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
 
    enum mtl_stages marker_stages = vk_pipeline_stages_to_mtl_stages(
       pInfo->stage, true, dev->vk.enabled_features.conditionalRendering);
+   marker_stages &= kk_enabled_stages(dev);
    marker_stages |= MTL_STAGE_DISPATCH; // The order between marker writes needs
                                         // to be preserved
 
    enum mtl_stages used_stages = mtl_compute_used_stages(enc);
    if (used_stages & marker_stages)
       mtl_barrier_after_encoder_stages(
-         enc, marker_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+         enc, marker_stages & used_stages,
          MTL_STAGE_DISPATCH, MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
    mtl_barrier_after_queue_stages(enc, marker_stages, MTL_STAGE_DISPATCH,

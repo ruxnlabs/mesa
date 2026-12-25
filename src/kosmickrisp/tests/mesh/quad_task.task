@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+layout(push_constant) uniform Push {
+   vec4 rect;
+   vec4 col;
+} pc;
+struct Payload {
+   vec4 rect;
+   vec4 col;
+};
+taskPayloadSharedEXT Payload p;
+void main() {
+   p.rect = pc.rect;
+   p.col = pc.col;
+   EmitMeshTasksEXT(1u, 1u, 1u);
+}

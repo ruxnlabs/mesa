@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 2) in;
+struct Payload {
+   uint task_id;
+};
+taskPayloadSharedEXT Payload p;
+void main() {
+   if (gl_LocalInvocationIndex == 0u)
+      p.task_id = gl_WorkGroupID.x;
+   groupMemoryBarrier();
+   barrier();
+   EmitMeshTasksEXT(2u, 1u, 1u);
+}

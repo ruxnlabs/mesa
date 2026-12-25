@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_multiview : require
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 3, max_primitives = 1) out;
+struct Payload {
+   uint tag;
+};
+taskPayloadSharedEXT Payload p;
+layout(location = 0) perprimitiveEXT out vec4 colour[];
+layout(location = 1) perprimitiveEXT out float meshView[];
+void main() {
+   uint v = uint(gl_ViewIndex);
+   SetMeshOutputsEXT(3u, 1u);
+   gl_MeshVerticesEXT[0].gl_Position = vec4(-0.75, -0.75, 0.0, 1.0);
+   gl_MeshVerticesEXT[1].gl_Position = vec4( 0.75, -0.75, 0.0, 1.0);
+   gl_MeshVerticesEXT[2].gl_Position = vec4( 0.00,  0.75, 0.0, 1.0);
+   gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0u, 1u, 2u);
+   meshView[0] = float(v);
+   if (p.tag != 0x5a5au)
+      colour[0] = vec4(0.0, 0.0, 1.0, 1.0);
+   else if (v == 0u)
+      colour[0] = vec4(0.0, 1.0, 0.0, 1.0);
+   else
+      colour[0] = vec4(1.0, 0.0, 0.0, 1.0);
+}

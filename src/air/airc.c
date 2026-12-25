@@ -12,11 +12,11 @@
  *   --reflect FILE     the bindings and the inputs, as JSON ("-" for stdout)
  *   --bitcode FILE     the bitcode alone, which llvm-dis prints as text
  *   --wrap KIND NAME   make no shader: FILE is bitcode, and -o gets the
- *                      library around it. KIND is vertex, fragment, kernel or mesh
+ *                      library around it. KIND is vertex, fragment, kernel, object or mesh
  *   --attribute NAME INDEX TYPE USED
  *                      with --wrap: a vertex attribute for the library's
  *                      list. TYPE is Metal's MTLDataType number
- *   --stage STAGE      vert, mesh, frag or comp; else from the file's name
+ *   --stage STAGE      vert, task, mesh, frag or comp; else from the file's name
  *   --primitive-rate   experimental single-sample mesh/fragment pair
  *   --entry NAME       the entry point in the SPIR-V, "main" if not given
  *   --name NAME        the function's name in the library, "main0" if not
@@ -320,7 +320,7 @@ main(int argc, char **argv)
    }
    if (!file) {
       fprintf(stderr, "Usage: airc [-o OUT.metallib] [--reflect FILE] "
-                      "[--bitcode FILE] [--stage vert|frag] FILE.spv\n");
+                      "[--bitcode FILE] [--stage vert|task|mesh|frag|comp] FILE.spv\n");
       return 1;
    }
 
@@ -332,6 +332,8 @@ main(int argc, char **argv)
          info.stage = MESA_SHADER_FRAGMENT;
       else if (!strcmp(wrap_kind, "kernel") || !strcmp(wrap_kind, "compute"))
          info.stage = MESA_SHADER_COMPUTE;
+      else if (!strcmp(wrap_kind, "object"))
+         info.stage = MESA_SHADER_TASK;
       else if (!strcmp(wrap_kind, "mesh"))
          info.stage = MESA_SHADER_MESH;
       else {

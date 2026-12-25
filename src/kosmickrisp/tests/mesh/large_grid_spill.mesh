@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 64, max_primitives = 1) out;
+layout(set = 0, binding = 0, std430) buffer LargeSpillBuf {
+   uint mx, my;
+   uint task_groups;
+   uint mesh_groups;
+   uint seen[16];
+} buf;
+struct Payload {
+   uint task_id;
+};
+taskPayloadSharedEXT Payload p;
+layout(location = 0)  flat out uvec4 v0[];
+layout(location = 1)  flat out uvec4 v1[];
+layout(location = 2)  flat out uvec4 v2[];
+layout(location = 3)  flat out uvec4 v3[];
+layout(location = 4)  flat out uvec4 v4[];
+layout(location = 5)  flat out uvec4 v5[];
+layout(location = 6)  flat out uvec4 v6[];
+layout(location = 7)  flat out uvec4 v7[];
+layout(location = 8)  flat out uvec4 v8[];
+layout(location = 9)  flat out uvec4 v9[];
+layout(location = 10) flat out uvec4 v10[];
+layout(location = 11) flat out uvec4 v11[];
+layout(location = 12) flat out uvec4 v12[];
+layout(location = 13) flat out uvec4 v13[];
+layout(location = 14) flat out uvec4 v14[];
+layout(location = 15) flat out uvec4 v15[];
+layout(location = 16) flat out uvec4 v16[];
+layout(location = 17) flat out uvec4 v17[];
+layout(location = 18) flat out uvec4 v18[];
+layout(location = 19) flat out uvec4 v19[];
+layout(location = 20) flat out uvec4 v20[];
+layout(location = 21) flat out uvec4 v21[];
+layout(location = 22) flat out uvec4 v22[];
+layout(location = 23) flat out uvec4 v23[];
+layout(location = 24) flat out uvec4 v24[];
+layout(location = 25) flat out uvec4 v25[];
+layout(location = 26) flat out uvec4 v26[];
+layout(location = 27) flat out uvec4 v27[];
+layout(location = 28) flat out uvec4 v28[];
+layout(location = 29) flat out uvec4 v29[];
+layout(location = 30) flat out uvec4 v30[];
+
+uvec4 mk(uint k, uint s) {
+   uint a = (k * 0x9e3779b9u) ^ s;
+   uint b = (a ^ 0x55aa55aau) * (k + 3u);
+   uint c = (a * 0x45d9f3bu) ^ (k * 0x10001u);
+   uint d = ((a << 5u) | (a >> 27u)) ^ (b + 0x1357u);
+   return uvec4(a, b, c, d);
+}
+
+void main() {
+   atomicAdd(buf.mesh_groups, 1u);
+   bool draw = (p.task_id == 2u && gl_WorkGroupID.x == 2199u && gl_WorkGroupID.y == 0u);
+   SetMeshOutputsEXT(draw ? 3u : 0u, draw ? 1u : 0u);
+   if (draw) {
+      uint s = (p.task_id << 16u) | gl_WorkGroupID.x;
+      gl_MeshVerticesEXT[0].gl_Position = vec4(0.125, -0.75, 0.0, 1.0);
+      gl_MeshVerticesEXT[1].gl_Position = vec4(0.875, -0.75, 0.0, 1.0);
+      gl_MeshVerticesEXT[2].gl_Position = vec4(0.500,  0.75, 0.0, 1.0);
+      gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0u, 1u, 2u);
+      for (uint i = 0u; i < 3u; ++i) {
+         uint key = (i == 0u) ? s : (s ^ (i * 0x11111111u));
+         v0[i]  = mk(0u,  key); v1[i]  = mk(1u,  key); v2[i]  = mk(2u,  key);
+         v3[i]  = mk(3u,  key); v4[i]  = mk(4u,  key); v5[i]  = mk(5u,  key);
+         v6[i]  = mk(6u,  key); v7[i]  = mk(7u,  key); v8[i]  = mk(8u,  key);
+         v9[i]  = mk(9u,  key); v10[i] = mk(10u, key); v11[i] = mk(11u, key);
+         v12[i] = mk(12u, key); v13[i] = mk(13u, key); v14[i] = mk(14u, key);
+         v15[i] = mk(15u, key); v16[i] = mk(16u, key); v17[i] = mk(17u, key);
+         v18[i] = mk(18u, key); v19[i] = mk(19u, key); v20[i] = mk(20u, key);
+         v21[i] = mk(21u, key); v22[i] = mk(22u, key); v23[i] = mk(23u, key);
+         v24[i] = mk(24u, key); v25[i] = mk(25u, key); v26[i] = mk(26u, key);
+         v27[i] = mk(27u, key); v28[i] = mk(28u, key); v29[i] = mk(29u, key);
+         v30[i] = mk(30u, key);
+      }
+   }
+}

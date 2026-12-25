@@ -62,3 +62,64 @@ Without a driver, as `airc` runs: a subpass input is read as a texture at the fr
 A storage buffer's length is read from a buffer of lengths, a 32-bit word for each buffer slot, at buffer slot 25 (`buffer_sizes` in the JSON): SPIRV-Cross's `spvBufferSizeConstants`, where SPIRV-Cross puts it. KosmicKrisp lowers lengths itself.
 
 Not there: arrays of buffers, arrays of textures with no length, cull distances, multiview, sample shading by `interpolateAt` and barycentric coordinates at a sample by its number or at an offset, which Metal has no argument for, tessellation and geometry stages.
+
+## Inline ray queries
+
+Set `KK_KOSM_RAY_QUERY=1` for `airc` or set `air_options.ray_query`. Compute,
+vertex, fragment, task (Metal object) and mesh use the same
+`instancing.triangle_data` intrinsics. The driver has to check
+`KOSM_FEATURE2_RT_RENDER` before offering the four graphics stages. Each
+element of a query array owns an allocated traversal object. Dynamic
+indices load its pointer from a thread-local array. NIR keeps the original
+Vulkan flags and, when needed, the TLAS resource ID per element.
+
+The position getters read three packed float3s from Metal primitive data at
+byte offsets 0, 12 and 24. RT v2 supplies these 36 bytes before the geometry
+transform. Only a position getter reads the data. The ordinary query type
+works with a BLAS built without it.
+
+### Instance SBT offsets
+
+Metal's query has no getter for the instance intersection function table
+offset. Shaders that read this value need a directory, sorted by unsigned
+64-bit Metal TLAS resource ID. Its layout in GPU memory is
+
+```c
+struct query_sbt_entry {
+   uint64_t resource_id;
+   uint64_t offsets_address;
+};
+struct query_sbt {
+   uint32_t count;
+   uint32_t reserved;
+   struct query_sbt_entry entries[];
+};
+```
+
+The directory is 8-byte aligned. Each address points to a 4-byte aligned
+array of uint32_t words, one per Metal instance ID, including any inactive
+slots. Word i contains the low 24 bits of `kosm_as_instance.function_offset`
+for instance i. The shader looks up the scene passed to the last reset,
+then uses the candidate or committed instance ID. It returns zero on a
+directory miss. Custom instance indices need not be unique.
+
+* Standalone `airc --reflect` marks the extra buffer with `"query_sbt": true`.
+  Bind the directory itself at the reflected slot. The reported size is
+  just the header. Allocate 8 + 16 × count bytes.
+* For KosmicKrisp, add a uint64_t directory GPU address to the root table
+  at a nonzero, 8-byte aligned offset and define `KK_QUERY_SBT_OFFSET` as
+  `offsetof(struct kk_root_descriptor_table, query_sbt)` in the guest
+  header. This selects `air_options.query_sbt_offset` in buffer 0. Until the
+  guest supplies this field, the driver rejects shaders needing the directory.
+  Existing acceleration structure descriptors stay one 64-bit resource ID.
+* The guest must populate the words during instance conversion, update
+  them on refit, and preserve them for copies and compaction under the
+  destination resource ID. Keep the directory and arrays resident and
+  synchronized with the TLAS for the lifetime of each draw or dispatch.
+  No host protocol or acceleration structure header field changes.
+
+Run `meson test -C BUILD --suite air`. The NIR test needs no external
+shader compiler. With glslangValidator 14 or newer the suite also compiles
+SPIR-V for all five stages. On a compatible Mac it creates the Metal
+pipelines, dispatches against triangles and boxes, and checks pixels from
+vertex and mesh draws.

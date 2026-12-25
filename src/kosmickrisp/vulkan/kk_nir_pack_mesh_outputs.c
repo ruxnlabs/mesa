@@ -165,8 +165,11 @@ gather_fields(nir_shader *s, struct flat_field *fields)
             f->interpolated = interpolated;
             if (interpolated) {
                nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
-               if (!bary)
-                  return false;
+               if (!bary) {
+                  f->read = true;
+                  f->reject = true;
+                  continue;
+               }
                bool linear = nir_intrinsic_interp_mode(bary) == INTERP_MODE_NOPERSPECTIVE;
                if (f->read && f->linear != linear)
                   f->reject = true;
@@ -467,7 +470,7 @@ kk_nir_pack_mesh_outputs(nir_shader *task, nir_shader *mesh, nir_shader *fs,
 
    struct flat_field fields[32] = {0};
    if (!gather_fields(mesh, fields) || !gather_fields(fs, fields))
-      return 0;
+      return UINT32_MAX;
    if (nir_function_intrinsics_pass(nir_shader_get_entrypoint(mesh), normalize_field,
                                     nir_metadata_control_flow, fields)) {
       nir_function_intrinsics_pass(nir_shader_get_entrypoint(fs), normalize_field,

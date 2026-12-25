@@ -44,6 +44,9 @@ struct kk_mesh_batches_args {
    uint32_t capacity;
    uint32_t streamed;
    uint64_t batch_start;
+   uint64_t tile_base;
+   uint32_t tiles;
+   uint32_t tile_groups;
 };
 
 struct kk_pair_mesh_args {

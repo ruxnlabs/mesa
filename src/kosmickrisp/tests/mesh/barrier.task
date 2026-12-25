@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer BarrierBuf {
+   uint cmd_x, cmd_y, cmd_z, cmd_pad;
+   uint colour[2];
+   uint sentinel;
+   uint mesh_ack;
+   uint verify_ok;
+} buf;
+struct Payload {
+   uint group;
+   uint colour;
+   uint ok;
+};
+taskPayloadSharedEXT Payload p;
+void main() {
+   uint g = gl_WorkGroupID.x;
+   p.group = g;
+   p.colour = buf.colour[g];
+   p.ok = (buf.sentinel == 0x5a3c1234u) ? 1u : 0u;
+   EmitMeshTasksEXT(1u, 1u, 1u);
+}

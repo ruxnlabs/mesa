@@ -6,6 +6,10 @@
  *        kosm_host_fuzz gpu-busy                      GPU interval accounting and load-to-idle
  *        kosm_host_fuzz irq-armed                     control-plane IRQ coalescing and Dekker race
  *        kosm_host_fuzz ray-query                     AS snapshot and reference regressions
+ *        kosm_host_fuzz rt-v2 [gpu|barrier|refused|budget|off|churn [SEED [SECONDS]]]
+ *                                                     RT v2: structures built and traced, stages of
+ *                                                     barriers, what is refused, the memory budget
+ *                                                     (all without an argument)
  *        kosm_host_fuzz coalesce                      multi-commit coalescing and flush boundaries
  *        kosm_host_fuzz multi [look|refuse|cost [MAX] [LIVE] [PASSES]]
  *                                                     multi draws against single ones, refusals
@@ -18,6 +22,9 @@
  *        kosm_host_fuzz quit SEED SECONDS             contexts closed while long commits are encoded
  *        kosm_host_fuzz cost [ENCODERS]               the encode thread's CPU a commit, allocator memory
  *        kosm_host_fuzz imp-cache                     cached ObjC IMP dispatch, proxy guard, toggle
+ *        kosm_host_fuzz attachments [DIR]             render pass attachments Metal does not take;
+ *                                                     with DIR the inputs of regress/ made from them
+ *        kosm_host_fuzz mesh-range [COUNT]            a body replayed so often, and the memory it takes
  *        kosm_host_fuzz pipeline-quit                      a wait for a slow build ends at a refusal
  *        kosm_host_fuzz pipeline-formats              colour formats of pipelines against Metal's word
  *        kosm_host_fuzz pipe-async                    async library/function/pipeline pool stress
@@ -27,7 +34,8 @@
  *                                                     beside a stats reader, and switch file isolation
  *                                                     (all without an argument)
  *        kosm_host_fuzz split DUMP.kdmp OUTDIR         one seed a context's life
- *        kosm_host_fuzz fuzz --seed N --seconds S --out DIR SEED.kdmp...
+ *        kosm_host_fuzz seeds OUTDIR                  the seeds it makes itself (kosm_host_seeds.h)
+ *        kosm_host_fuzz fuzz --seed N --seconds S --out DIR [SEED.kdmp...]
  *        kosm_host_fuzz one --seed N --iter I --out FILE SEED.kdmp...  (the input of a finding)
  *        kosm_host_fuzz min IN.kdmp OUT.kdmp          the smallest input that still fails alike
  *
@@ -543,6 +551,26 @@ sentinel_ok(void)
    return !ctx_dead(c) && ld32(&c->hdr->state) == KOSM_STATE_OK;
 }
 
+static uint64_t
+rnd(uint64_t *s)
+{
+   uint64_t z = (*s += 0x9e3779b97f4a7c15ull);
+   z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+   z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+   return z ^ (z >> 31);
+}
+
+static uint32_t
+below(uint64_t *s, uint32_t n)
+{
+   return n ? (uint32_t)(rnd(s) % n) : 0;
+}
+
+static void ctx_open_rec(struct kosm_k_ctx_open *o, uint32_t index, uint64_t gpa, uint32_t serial);
+static void region_rec(struct kosm_k_region_new *r, uint32_t index, uint32_t id, uint64_t gpa,
+                       uint32_t bytes);
+#include "kosm_host_seeds.h"
+
 /* ------------------------------------------------------------------------
  * Playing an input
  * ------------------------------------------------------------------------ */
@@ -624,9 +652,13 @@ play(const struct input *in, uint32_t from, uint32_t to)
          break;
       case KOSM_DUMP_S:
       case KOSM_DUMP_B:
-         /* the guest writes a chunk again only after consumed passed it */
+         /* the guest writes a chunk again only after consumed passed it, and
+          * into a region only once its slot says it is there */
          ctx_consumed(e->ctx);
-         region_write(e->ctx, e->region, e->where, e->p, e->bytes);
+         WAIT("regions mapped", ctx_dead(ctx_of(e->ctx)) ||
+                                !*(struct kh_map_job *volatile *)&ctx_of(e->ctx)->maps);
+         region_write(e->ctx, e->region, e->where, marks_resolve(e->ctx, e->p, e->bytes),
+                      e->bytes);
          break;
       case KOSM_DUMP_W:
          ctx_consumed(e->ctx);
@@ -673,21 +705,6 @@ play(const struct input *in, uint32_t from, uint32_t to)
  * The mutator: knows records, streams and the dump's events
  * ------------------------------------------------------------------------ */
 
-static uint64_t
-rnd(uint64_t *s)
-{
-   uint64_t z = (*s += 0x9e3779b97f4a7c15ull);
-   z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
-   z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
-   return z ^ (z >> 31);
-}
-
-static uint32_t
-below(uint64_t *s, uint32_t n)
-{
-   return n ? (uint32_t)(rnd(s) % n) : 0;
-}
-
 static const uint32_t interesting[] = {
    0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 63, 64, 127, 128, 255, 256, 1023,
    1024, 2048, 4095, 4096, 16383, 16384, 16385, 65535, 65536, 65537,
@@ -710,7 +727,9 @@ pool_scan(struct pool *pl, const struct input *in, uint32_t to)
          continue;
       const uint32_t *w = (const uint32_t *)e->p;
       const uint32_t op = kosm_hdr_op(w[0]);
-      if (op >= KOSM_OP_CREATE_TEXTURE && op <= KOSM_OP_CREATE_COUNTER_HEAP &&
+      if (((op >= KOSM_OP_CREATE_TEXTURE && op <= KOSM_OP_CREATE_COUNTER_HEAP) ||
+           op == KOSM_OP_CREATE_AS || op == KOSM_OP_CREATE_AS2 || op == KOSM_OP_CREATE_HEAP ||
+           op == KOSM_OP_CREATE_BUFFER || op == KOSM_OP_CREATE_MESH_PIPELINE) &&
           pl->nlive < 4096)
          pl->live[pl->nlive++] = w[1];
       if (op == KOSM_OP_DESTROY)
@@ -757,7 +776,11 @@ static const uint8_t stream_ops[] = {
    0x53, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62,
    0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x70, 0x71, 0x72, 0x73, 0x74,
    0x75, 0x76, 0x77, 0x78, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x8e, 0x8f,
+   /* timestamps, mesh draws and ranges, acceleration structures */
+   0x49, 0x64, 0x79, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e,
 };
+/* beside 0x00 to 0x1f */
+static const uint8_t ring_ops[] = {0x80, 0x81, 0x88, 0x97, 0x0c, 0x0d, 0x0e, 0x0f};
 
 /* One record at p (words of it): a field, its header, or bits. */
 static void
@@ -775,7 +798,8 @@ mutate_record(uint64_t *s, const struct pool *pl, uint32_t *w, uint32_t words,
    }
    case 1: /* op */
       w[0] = (w[0] & ~0xffu) |
-             (stream ? stream_ops[below(s, sizeof(stream_ops))] : below(s, 0x20));
+             (stream ? stream_ops[below(s, sizeof(stream_ops))]
+                     : below(s, 4) ? below(s, 0x20) : ring_ops[below(s, sizeof(ring_ops))]);
       break;
    case 2: { /* length word against the bytes */
       static const int d[] = {-2, -1, 1, 2, 8};
@@ -832,7 +856,23 @@ mutate_chunk(uint64_t *s, const struct pool *pl, struct input *in, uint32_t k)
    uint32_t h;
    memcpy(&h, e->p + o, 4);
    const uint32_t words = kosm_hdr_words(h);
-   switch (below(s, 12)) {
+   switch (below(s, 15)) {
+   case 12:
+   case 13:
+   case 14: { /* a mesh or acceleration structure record more, or in its place */
+      uint32_t made[32];
+      const uint32_t n2 = made_record(s, made);
+      const bool more = n2 != words || below(s, 2);
+      uint8_t *p = own_payload(in, k, n2 * 4);
+      if (more) {
+         memmove(p + o + n2 * 4, p + o, e->bytes - o);
+         e->bytes += n2 * 4;
+      }
+      memcpy(p + o, made, n2 * 4);
+      if (below(s, 3) == 0)
+         mutate_record(s, pl, (uint32_t *)(p + o), n2, true);
+      break;
+   }
    case 0: /* cut: the rest of the chunk is whatever the region held */
       e->bytes = o + 4 * below(s, words + 1);
       break;
@@ -892,7 +932,10 @@ mutate(struct input *out, const struct input *seeds, uint32_t nseeds,
 {
    uint64_t s = seed * 0x2545f4914f6cdd1dull ^ (iter + 1) * 0x9e3779b97f4a7c15ull;
    rnd(&s);
-   const struct input *in = &seeds[below(&s, nseeds)];
+   /* the made ones are the last: a third of the inputs, or all there are */
+   const bool made = nseeds == SEEDS_MADE || below(&s, 3) == 0;
+   const struct input *in = made ? &seeds[nseeds - 1 - below(&s, SEEDS_MADE)]
+                                 : &seeds[below(&s, nseeds - SEEDS_MADE)];
    memset(out, 0, sizeof(*out));
    out->kring_size = in->kring_size;
    if (!in->n)
@@ -900,7 +943,9 @@ mutate(struct input *out, const struct input *seeds, uint32_t nseeds,
    /* the point: mostly a ring record or a chunk */
    uint32_t p = below(&s, in->n);
    const uint32_t want = below(&s, 100);
-   const uint32_t type = want < 50 ? KOSM_DUMP_R : want < 90 ? KOSM_DUMP_S
+   const uint32_t type = made ? (want < 25 ? KOSM_DUMP_R : want < 70 ? KOSM_DUMP_S
+                                 : want < 73 ? KOSM_DUMP_K : KOSM_DUMP_B)
+                       : want < 50 ? KOSM_DUMP_R : want < 90 ? KOSM_DUMP_S
                        : want < 97 ? KOSM_DUMP_K : KOSM_DUMP_B;
    for (uint32_t t = 0; t < in->n && in->e[p].type != type; t++)
       p = (p + 1) % in->n;
@@ -955,9 +1000,15 @@ mutate(struct input *out, const struct input *seeds, uint32_t nseeds,
          w[i] = word_value(&s, pl, w[i]);
       } else if (e->type == KOSM_DUMP_B && e->bytes) {
          uint8_t *b = own_payload(out, p, 0);
-         if (below(&s, 4) == 0)
+         if (below(&s, 4) == 0) {
             e->bytes = below(&s, e->bytes);
-         else
+         } else if (made && e->bytes >= 4) { /* words: geometries, instances, counts */
+            uint32_t *w = (uint32_t *)b;
+            for (uint32_t n = 1 + below(&s, 3); n; n--) {
+               const uint32_t i = below(&s, e->bytes / 4);
+               w[i] = word_value(&s, pl, w[i]);
+            }
+         } else
             for (uint32_t n = 1 + below(&s, 16); n; n--)
                b[below(&s, e->bytes)] ^= 1u << below(&s, 8);
       }
@@ -980,6 +1031,7 @@ cmd_run(int argc, char **argv)
       gpu = true;
       i++;
    }
+   setenv("KK_KOSM_RAY_QUERY", "1", 0);
    start_helper(gpu);
    int bad = 0;
    for (; i < argc; i++) {
@@ -1084,13 +1136,16 @@ cmd_split(int argc, char **argv)
 static void
 load_seeds(int argc, char **argv, struct input **seeds, uint32_t *nseeds)
 {
-   *seeds = calloc(argc, sizeof(**seeds));
+   *seeds = calloc((size_t)argc + SEEDS_MADE, sizeof(**seeds));
    *nseeds = 0;
    for (int i = 0; i < argc; i++)
       if (load(argv[i], &(*seeds)[*nseeds]))
          (*nseeds)++;
-   if (!*nseeds)
-      fail("no seeds");
+   for (uint32_t i = 0; i < SEEDS_MADE; i++) {
+      struct sb *b = seed_made(i);     /* the same in every process */
+      (*seeds)[(*nseeds)++] = b->in;   /* its bytes go with the program */
+      free(b);
+   }
 }
 
 /* the child: iterations from..from+count, a line to the parent before and
@@ -1098,7 +1153,7 @@ load_seeds(int argc, char **argv, struct input **seeds, uint32_t *nseeds)
 static int
 cmd_child(int argc, char **argv)
 {
-   if (argc < 4)
+   if (argc < 3)
       fail("child SEED FROM COUNT SEEDS...");
    const uint64_t seed = strtoull(argv[0], NULL, 0);
    const uint64_t from = strtoull(argv[1], NULL, 0);
@@ -1107,6 +1162,7 @@ cmd_child(int argc, char **argv)
    uint32_t nseeds;
    load_seeds(argc - 3, argv + 3, &seeds, &nseeds);
    progress_fd = 3;
+   setenv("KK_KOSM_RAY_QUERY", "1", 0);
    start_helper(false);
    for (uint64_t i = from; i < from + count; i++) {
       struct input in;
@@ -1124,6 +1180,24 @@ cmd_child(int argc, char **argv)
       in_free(&in);
    }
    kosm_host_stop(H);
+   return 0;
+}
+
+/* The seeds made here as files, to look at or to play. */
+static int
+cmd_seeds(const char *dir)
+{
+   static const char *const names[SEEDS_MADE] = {"mesh", "as-v1", "as-v2-a", "as-v2-b"};
+   struct input *seeds;
+   uint32_t n;
+   load_seeds(0, NULL, &seeds, &n);
+   mkdir(dir, 0755);
+   for (uint32_t i = 0; i < n; i++) {
+      char path[1024];
+      snprintf(path, sizeof(path), "%s/%s.kdmp", dir, names[i]);
+      if (!save(path, &seeds[i], 0, seeds[i].n))
+         fail("cannot write there");
+   }
    return 0;
 }
 
@@ -1167,8 +1241,8 @@ cmd_fuzz(int argc, char **argv)
       else if (!strcmp(argv[i], "--out"))
          out = argv[i + 1];
    }
-   if (!out || i >= argc)
-      fail("fuzz --seed N --seconds S --out DIR SEEDS...");
+   if (!out)
+      fail("fuzz --seed N --seconds S --out DIR [SEEDS...]");
    mkdir(out, 0755);
    struct input *seeds;
    uint32_t nseeds;
@@ -1211,7 +1285,7 @@ cmd_fuzz(int argc, char **argv)
       close(logfd);
       FILE *pr = fdopen(pfd[0], "r");
       int64_t cur = -1;
-      bool hung = false;
+      bool hung = false, over = false;
       char line[256];
       for (;;) {
          struct pollfd p = {pfd[0], POLLIN, 0};
@@ -1235,8 +1309,10 @@ cmd_fuzz(int argc, char **argv)
             hung = true;
             break;
          }
-         if (now_ns() >= t_end)
+         if (now_ns() >= t_end) {
+            over = true;               /* cut off in an input: no finding */
             break;
+         }
       }
       if (hung && cur >= 0) {
          snprintf(path, sizeof(path), "/usr/bin/sample %d 2 -file %s/find-%lld.stacks > /dev/null 2>&1",
@@ -1247,7 +1323,7 @@ cmd_fuzz(int argc, char **argv)
       int status = 0;
       waitpid(pid, &status, 0);
       fclose(pr);
-      if (cur >= 0) {
+      if (cur >= 0 && !over) {
          /* the child died, hung or lost the sentinel inside iteration cur */
          found++;
          snprintf(path, sizeof(path), "%s/find-%lld.kdmp", out, (long long)cur);
@@ -1267,7 +1343,7 @@ cmd_fuzz(int argc, char **argv)
          fflush(findings);
          next = (uint64_t)cur + 1;
          gen++;
-      } else if (next == 0) {
+      } else if (next == 0 && !over) {
          fail("the first child ran nothing (see child-0.log)");
       } else {
          /* the child ended its iterations: its log goes */
@@ -1455,6 +1531,30 @@ test_as_storage(struct kh_ctx *c, uint32_t id, uint32_t shape, uint32_t serial)
    return v[31].value;
 }
 
+/* features2 and what goes with it, against the device's own word. */
+static void
+test_rt_caps(void)
+{
+   const id dev = H->device;
+   const bool render = ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsRaytracingFromRender"));
+   const uint64_t work = H->dp->caps.recommended_working_set;
+   const struct kosm_rt_caps *rt = (const void *)((const uint8_t *)H->dp + KOSM_RT_CAPS_OFFSET);
+   if (H->dp->caps.features2 != (KOSM_FEATURE2_RT_V2 | (render ? KOSM_FEATURE2_RT_RENDER : 0)))
+      fail("features2 is not RT_V2 and, where Metal has it, RT_RENDER");
+   if (rt->bytes != sizeof(*rt) || rt->flags || rt->max_geometries != KOSM_AS2_GEOMETRIES_MOST ||
+       rt->max_instances != KOSM_AS2_INSTANCES_MOST || rt->max_primitives != KOSM_AS2_PRIMITIVES_MOST ||
+       rt->max_structures != KOSM_AS2_STRUCTURES_MOST ||
+       rt->max_primitive_data != KOSM_AS2_PRIMITIVE_DATA_MOST ||
+       rt->scratch_align != KOSM_AS2_SCRATCH_ALIGN || !rt->max_as_bytes ||
+       rt->vertex_formats != 0x200eb681680ull /* the 14 of PROTOCOL.md */ ||
+       (!getenv("GUESTHOUSE_KOSM_AS_BUDGET_MB") && rt->budget_bytes != work / 2) ||
+       rt->budget_bytes > work)
+      fail("kosm_rt_caps");
+   for (uint32_t i = 0; i < sizeof(rt->pad) / sizeof(rt->pad[0]); i++)
+      if (rt->pad[i])
+         fail("kosm_rt_caps' pad");
+}
+
 static int
 test_ray_query(void)
 {
@@ -1464,8 +1564,9 @@ test_ray_query(void)
    if (!(H->dp->caps.features & KOSM_FEATURE_RAY_QUERY))
       fail("ray tracing unavailable");
    const uint32_t short_query[] = {KOSM_HDR(KOSM_OP_QUERY_AS_SIZES, 3, 0), 30, 1};
-   if (H->dp->caps.pad0 || kh_decode_ring(c, short_query, 3, 0) != KOSM_ERR_OP)
-      fail("unexpected ray-query capability or record layout");
+   if (kh_decode_ring(c, short_query, 3, 0) != KOSM_ERR_OP)
+      fail("unexpected ray-query record layout");
+   test_rt_caps();
    struct kh_region *r = kh_region_get(c, 1);
    uint64_t triangle = test_as_storage(c, 1, KOSM_AS_TRIANGLES, 1);
    uint64_t box = test_as_storage(c, 2, KOSM_AS_BOXES, 2);
@@ -1616,6 +1717,8 @@ test_ray_query(void)
 }
 
 #include "kosm_host_close_tests.h"
+#include "kosm_host_attachment_tests.h"
+#include "kosm_host_mesh_tests.h"
 
 /* map-life free|close|stop, one per process. Observe the usual mapping
  * callback without delaying it. At piece 2 the first remap has finished,
@@ -2539,6 +2642,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 #include "kosm_host_multi_tests.h"
 #include "kosm_host_parts_tests.h"
 #include "kosm_host_alloc_tests.h"
+#include "kosm_host_rt_tests.h"
 
 /* How many commits go in one submit follows the commits in flight
  * (kh_adaptive_coalesce_target): on an idle queue the first goes alone, and
@@ -3531,6 +3635,8 @@ main(int argc, char **argv)
       return test_irq_armed();
    if (!strcmp(argv[1], "ray-query"))
       return test_ray_query();
+   if (!strcmp(argv[1], "rt-v2"))
+      return test_rt_v2(argc - 2, argv + 2);
    if (!strcmp(argv[1], "coalesce"))
       return test_coalesce();
    if (!strcmp(argv[1], "multi"))
@@ -3551,6 +3657,10 @@ main(int argc, char **argv)
       return test_imp_cache();
    if (!strcmp(argv[1], "queue-wait-ctx"))
       return test_queue_wait_ctx();
+   if (!strcmp(argv[1], "mesh-range"))
+      return test_mesh_range(argc > 2 ? (uint32_t)atoi(argv[2]) : 100000);
+   if (!strcmp(argv[1], "attachments"))
+      return test_attachments(argc > 2 ? argv[2] : NULL);
    if (!strcmp(argv[1], "pipeline-quit"))
       return test_pipeline_quit();
    if (!strcmp(argv[1], "pipeline-formats"))
@@ -3567,6 +3677,8 @@ main(int argc, char **argv)
       return cmd_split(argc - 2, argv + 2);
    if (!strcmp(argv[1], "fuzz"))
       return cmd_fuzz(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "seeds") && argc == 3)
+      return cmd_seeds(argv[2]);
    if (!strcmp(argv[1], "child"))
       return cmd_child(argc - 2, argv + 2);
    if (!strcmp(argv[1], "one"))

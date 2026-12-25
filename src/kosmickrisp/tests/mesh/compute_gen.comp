@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MIT
+#version 460
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer BarrierBuf {
+   uint cmd_x, cmd_y, cmd_z, cmd_pad;
+   uint colour[2];
+   uint sentinel;
+   uint mesh_ack;
+   uint verify_ok;
+} buf;
+void main() {
+   buf.cmd_x = 2u;
+   buf.cmd_y = 1u;
+   buf.cmd_z = 1u;
+   buf.cmd_pad = 0u;
+   buf.colour[0] = 2u;
+   buf.colour[1] = 1u;
+   buf.sentinel = 0x5a3c1234u;
+   buf.mesh_ack = 0u;
+   buf.verify_ok = 0u;
+}

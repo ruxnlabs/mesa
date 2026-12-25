@@ -223,14 +223,15 @@ kk_nir_lower_descriptors(nir_shader *nir,
 /* KK_WORKAROUND_18 */
 bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
 
-bool kk_nir_needs_mesh_grid(nir_shader *task);
+bool kk_nir_needs_mesh_grid(nir_shader *task, bool check_grid);
 #define KK_MESH_BATCH_BYTES (64u << 20)
 /* A flattened object launch still has a 16-bit X dimension. Leave
  * smaller, unsliced grids in their original three dimensions. */
 static inline uint32_t
 kk_mesh_tile_groups(uint32_t bound, uint32_t group_bytes)
 {
-   if (!group_bytes || bound <= KK_MESH_BATCH_BYTES / group_bytes)
+   if (!group_bytes || group_bytes > KK_MESH_BATCH_BYTES ||
+       bound <= KK_MESH_BATCH_BYTES / group_bytes)
       return 0;
    return MIN2(65535u, KK_MESH_BATCH_BYTES / group_bytes);
 }

@@ -149,9 +149,11 @@ The guest uses it for task batches whose worst-case expansion exceeds
 
 `S_MESH_RANGE` (0x8c, three words) carries the GPU address of one aligned
 32-bit batch count in a CPU-mapped data region. The host submits the
-preceding work and waits once for that count. It saves the position after
+preceding work and waits for that count. It saves the position after
 the record, then executes the body through `S_MESH_NEXT` (0x8d, one word)
-`max(1, count)` times. For zero batches the GPU writes zero indirect
+`max(1, count)` times, submitting and waiting periodically on large replay
+counts (every 1,024 encoders or 1 MiB of records) to bound command-buffer
+memory. For zero batches the GPU writes zero indirect
 dimensions, so the single body preserves attachment and binding state
 without launching application work. Both records have argument zero and
 require closed encoders. Ranges cannot nest or cross a stream end.
@@ -217,7 +219,7 @@ guest without the bit goes on with one record a draw.
 A ray-tracing Metal device offers `KOSM_FEATURE_RAY_QUERY` (bit 18) when
 the helper starts with `KK_KOSM_RAY_QUERY=1`. The Linux ICD also requires
 the process opt-in. The feature bit negotiates these records independently
-of the minor version. The caps word `pad0` is reserved.
+of the minor version.
 
 - `QUERY_AS_SIZES` (0x0c) takes shape in arg and a count up to 65535.
   The low 32 bits of the value give AS bytes and the high 32 bits give
@@ -248,6 +250,350 @@ Metal ID in that copy. The build consumes only the checked copy. A TLAS keeps
 its children resident through traversal, including after a child handle is
 destroyed. Rebuilding the TLAS replaces its child set once the build succeeds.
 Earlier submissions finish before their old child set is released.
+
+### Acceleration structures, second version (`KOSM_FEATURE2_RT_V2`)
+
+What Vulkan's `VK_KHR_acceleration_structure` asks beyond the inline ray queries above: several
+geometries, every vertex format, 64-bit sizes, updates, copies, compaction, any queue, and top
+structures built without the CPU looking at their instances. **State: the layouts are final;
+the helper sets `KOSM_FEATURE2_RT_V2` and `KOSM_FEATURE2_RT_RENDER` under `KK_KOSM_RAY_QUERY=1`
+(cross-queue ring-order serialization and child-bitmap narrowing remain pending).** The version number
+does not change; the bits alone say what there is.
+
+**Bits.** `caps.features` has four bits left (28 to 31), kept for what a guest kernel must know.
+The caps word at offset 180 was `pad0` and 0 from every helper so far; it is now
+`caps.features2`, so a set bit there needs no other sign and an old helper reads as "none". The next
+word, when `features2` is full, is a caps block like the one below, not a change of `kosm_caps`.
+
+- `KOSM_FEATURE2_RT_V2` (bit 0): the helper takes the five records below, `KOSM_COMMIT_AS`, and has
+  filled `struct kosm_rt_caps` (128 bytes at `KOSM_RT_CAPS_OFFSET`, 1408, in the device page, on a
+  line behind `kosm_device_page`; written before `magic`). Without the bit nobody reads that line.
+  It holds the helper's limits, a mask of the vertex formats it takes, and the memory budget. A
+  helper sets the bit all or not at all: nothing below is optional. Like v1 it needs
+  `KK_KOSM_RAY_QUERY=1` in the helper until the CTS has run on it.
+- `KOSM_FEATURE2_RT_RENDER` (bit 1): Metal's `supportsRaytracingFromRender`. The guest offers ray
+  queries in vertex, fragment, task and mesh stages only with it; without it only in compute. It
+  holds for v1's structures too.
+
+v1 stays as it is. The two versions do not mix: v1's records name structures of `CREATE_AS`, v2's
+those of `CREATE_AS2`, anything else is `KOSM_ERR_ID`, and neither's tokens are good in the other's
+instances. All records keep the zero rule; the geometry array and `kosm_rt_caps.flags` do too.
+
+| Record | Op | Where | Bytes | |
+|---|---|---|---|---|
+| `kosm_query_as_sizes2` | 0x0e | context ring | 40 | three 64-bit sizes into three value slots |
+| `kosm_create_as2` | 0x0f | context ring | 32 | storage; resource ID and token into two value slots |
+| `kosm_s_build_as2` | 0x7c | compute encoder | 64 | build or update, bottom or top |
+| `kosm_s_copy_as` | 0x7d | compute encoder | 12 | clone or compact |
+| `kosm_s_write_as_size` | 0x7e | compute encoder | 16 | compacted size, 64 bits, into guest memory |
+| `kosm_as_geometry` | | array in a region | 80 each | one geometry |
+| `kosm_as_instance` | | guest memory | 72 each | one instance, token in the last 8 bytes |
+| `kosm_as_header` | | guest memory | 64 | at a structure's device address |
+
+#### Geometries
+
+A query and a build of a bottom structure name an array of `count` geometries by `kosm_ref`: 4-byte
+aligned, in a GUEST, WINDOW or PAGES region (`KOSM_REGION_STREAMS` or not, no
+`KOSM_REF_BUFFER_BIT`). The helper copies the array into its own memory once and checks and uses that
+copy only. A query's array may be reused once `consumed` passes the record; a build's is part of its
+stream and stays as long as the stream does.
+
+- `type` is `KOSM_AS_TRIANGLES` (0) or `KOSM_AS_BOXES` (2), **the same in every geometry of the array**:
+  Vulkan has that rule and Metal ends the process without it. Both kinds may be in one scene, in
+  different bottom structures. `count` 0 is an empty structure; the helper gives Metal one empty
+  geometry for it (Metal asserts on none).
+- `vertex_format` has `MTLAttributeFormat`'s values. In Vulkan's names: `R32G32B32_SFLOAT` 30,
+  `R32G32B32A32_SFLOAT` 31, `R32G32_SFLOAT` 29, `R16G16B16A16_SFLOAT` 27, `R16G16_SFLOAT` 25,
+  `R16G16B16A16_SNORM` 24, `R16G16_SNORM` 22, `R16G16B16A16_UNORM` 21, `R16G16_UNORM` 19,
+  `R8G8B8A8_SNORM` 12, `R8G8_SNORM` 10, `R8G8B8A8_UNORM` 9, `R8G8_UNORM` 7,
+  `A2B10G10R10_UNORM_PACK32` 41. A fourth component is ignored, a missing third is 0. A format whose
+  bit in `kosm_rt_caps.vertex_formats` is clear is `KOSM_ERR_RANGE`.
+- `stride` is at least the format's size and a multiple of its component's (4 for the packed one);
+  for boxes at least 24 and a multiple of 4. `input` is 4-byte aligned, `indices` aligned to an index,
+  `transform` and `data` to 4. Vulkan allows less (a stride below the format's size, 2-byte aligned
+  vertices); the guest converts such input into the caller's scratch first, as v1 does with all,
+  and counts those bytes into the scratch sizes it reports.
+- `input` already has the range's `primitiveOffset` and `firstVertex * stride` in it, `indices` its
+  `primitiveOffset`. `input_bytes` runs from `input` to the end of the last vertex used, whose
+  stride need not be filled (the helper rounds the length it tells Metal up to whole strides, which
+  the validation layer wants). For boxes it is 0: the length follows from `primitives`.
+- `data` is `data_bytes` bytes a primitive that Metal keeps in the structure and hands to the shader
+  with a hit. For `VK_KHR_ray_tracing_position_fetch` the guest puts the three positions there (36
+  bytes, before `transform`), written by a dispatch of its own ahead of the build.
+- `KOSM_AS_GEOMETRY_TRANSFORM` is in the flags of a query too, where the address is 0, since sizes
+  may depend on it.
+
+**Addresses.** Every address in these records is one the guest's own API gives it: a GPU address.
+The helper never takes a pointer, an object of Metal's or a resource ID from the guest. For each it
+computes the length it needs in 64 bits, refuses an overflow, and looks the range up **in the
+context's own tables**: it must lie, whole, in one GUEST, WINDOW or PAGES region or in one live
+`CREATE_BUFFER` buffer of the same context (`KOSM_ERR_REGION` otherwise, as for indirect arguments).
+
+| Range | Length |
+|---|---|
+| vertices, no indices | `input_bytes`, at least `(3 * primitives - 1) * stride + format size` |
+| vertices, indexed | `input_bytes`, at least one vertex |
+| boxes | `(primitives - 1) * stride + 24` |
+| indices | `3 * primitives * index size` |
+| transform | 48 |
+| data | `(primitives - 1) * data_stride + data_bytes` |
+| instances | `72 * count` |
+| scratch | `scratch_bytes`, at least what the query says for this build |
+| compacted size | 8 |
+
+A geometry without primitives has every address 0 and no lookup. What the helper cannot check is an
+index in guest memory past `input_bytes`, just as in an indexed draw (section 14, 1).
+
+**Limits.** At most 65,536 geometries and 2^28 - 1 primitives a structure, 2^24 - 1 instances, 4,096
+bytes of data a primitive, 2^20 geometries a commit (`KOSM_AS2_*_MOST`); `kosm_rt_caps` may say less,
+never more. Above the first ones `KOSM_ERR_RANGE`, above the commit's `KOSM_ERR_LIMIT`. Primitive and
+instance counts are Metal's own, on which it asserts. Counts are added in 64 bits, and `count` is
+checked before the array is copied. Vulkan demands higher values of some limits; a guest that
+advertises those answers a query above the helper's with sizes no memory has.
+
+#### Sizes, storage, header
+
+`QUERY_AS_SIZES2` writes the structure's size, the build's scratch and the update's scratch, in that
+order, into three different value slots, each with `serial`. The update's is 0 without
+`KOSM_AS2_ALLOW_UPDATE`, and may be 0 with it (it is on an M6): a slot is an answer by its `serial`, not
+by a value above 0. When Metal has no size, or one above `max_as_bytes`, all three have
+status `KOSM_ERR_RANGE` and the context goes on. Flags have Vulkan's bit values:
+
+| Flag | Metal |
+|---|---|
+| `ALLOW_UPDATE` | `UsageRefit` |
+| `ALLOW_COMPACTION` | none; the helper wants it for `S_WRITE_AS_SIZE` and `COMPACT` |
+| `PREFER_FAST_TRACE` | `UsagePreferFastIntersection` |
+| `PREFER_FAST_BUILD` | `UsagePreferFastBuild`; with the one above `KOSM_ERR_RANGE` |
+| `LOW_MEMORY` | `UsageMinimizeMemory` |
+
+Geometry flags: `OPAQUE` is Metal's `opaque`, `NO_DUPLICATE` is `allowDuplicateIntersectionFunctionInvocation`
+off. A build asks Metal for the sizes again, from the same words, and refuses storage or scratch
+below them (`KOSM_ERR_RANGE`).
+
+`CREATE_AS2` makes storage of `size` bytes, at `id` below `values_count`. The value at `id` is the
+`MTLResourceID`, the value at `token_slot` (another slot) the token, both with `serial`. `type`
+`KOSM_AS2_GENERIC` leaves the role to the first build or copy into it; from then on, or from the start
+with another type, the role is fixed until `DESTROY`. If there is no memory, or no budget (below),
+both slots have value 0 and the status, **the context goes on**, and the id is taken by an empty object:
+the guest destroys it as any other, and naming it in a stream is `KOSM_ERR_ID`.
+
+**The token** is 64 bits the guest passes on and never takes apart. It names one `CREATE_AS2`: never 0
+or `KOSM_AS_INACTIVE`, never given out twice while the helper runs, and worth nothing in another
+context.
+
+**The header** (`kosm_as_header`) is what lies at the structure's device address, at the start of the
+Vulkan buffer range:
+
+| Offset | Field | |
+|---|---|---|
+| 0 | `token` | where v1 has it, so the same guest kernels prepare instances for both |
+| 8 | `resource_id` | what `OpConvertUToAccelerationStructureKHR` loads: address + 8 |
+| 16 | `size` | `CREATE_AS2`'s |
+| 24 | `type` | `KOSM_AS2_BOTTOM` or `KOSM_AS2_TOP`, as built |
+| 28 | `version` | `KOSM_AS_HEADER_VERSION` (2) |
+| 32 | | 0, to 64 |
+
+The guest writes it, by a dispatch ahead of each build of and copy into the structure (the buffer may
+be private memory), from the values the helper returned. It is the guest's note to its own
+shaders. **The helper never reads it**, on the CPU or the GPU, so nothing in it needs to be true for
+the helper's sake: a forged token is caught where instances are read, a forged resource ID misleads
+only the shader that loads it. A guest reports at least 64 bytes for any structure.
+
+#### Builds, updates, copies
+
+All three stream records stand in a compute encoder, as dispatches do, on any queue, in a `COMMIT`
+with `KOSM_COMMIT_AS` (`KOSM_ERR_STREAM` otherwise). Builds with no barrier between them may run side by
+side, which is how `vkCmdBuildAccelerationStructuresKHR` with many entries is written. There is no second
+`S_BIND_AS`: shaders find a structure by the resource ID in a descriptor or a header. After a build
+of a top structure the encoder has the guest's argument table again and no pipeline, as after
+`S_MULTI_PREPARE`; the other records leave both alone.
+
+- **Build**: `dst` gets new contents. `src` 0.
+- **Update**: `src` was built with `ALLOW_UPDATE`; `dst` is `src`, or of the same role and at least
+  `src`'s size. `type`, `flags`, `count` and every geometry's `type`, `flags`, `primitives`,
+  `vertex_format`, `index_type` and `data_bytes` are those of `src`'s last build, which the helper
+  keeps and compares (`KOSM_ERR_RANGE`); addresses and strides may differ, and a top structure's instances
+  in all they hold, their children too. It is Metal's refit, never a build in its place: a compacted
+  structure has no room for one.
+- **Clone**: `dst` is at least `src`'s size. **Compact**: `src` was built with `ALLOW_COMPACTION`, and
+  `dst` is at least `src`'s size or at least the compacted size the helper *itself* has read for
+  `src`'s present contents. Otherwise `KOSM_ERR_RANGE`: neither the encoder nor the validation layer
+  looks at the destination's size, and the GPU would write past it. `src` and `dst` differ; `dst` has
+  `src`'s role or none yet. A copy takes over flags, what an update compares, and children.
+- **`S_WRITE_AS_SIZE`**: `id` was built with `ALLOW_COMPACTION`. Metal writes the size into a word of the
+  helper's own, and a copy behind it brings it to `dst`. So when the guest's CPU has seen the size, the
+  helper's word has it too, and a later `COMPACT` finds it while encoding with no wait and no
+  feedback. Any build, update or copy into the structure forgets the word. This is
+  `VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR`; the value is one for `CREATE_AS2.size`.
+
+Vulkan's serialize and deserialize copies, builds on the host, indirect builds, motion and ray tracing
+pipelines are not in this version (`arg` 2 and 3 of `S_COPY_AS` stay refused). `pad` of
+`kosm_s_build_as2` and of `kosm_as_geometry` is where the later ones find room.
+
+**Barriers.** The guest orders its builds with `S_BARRIER` and fences, by the stage
+`ACCELERATION_STRUCTURE`. The helper does part of the work in other stages: it reads instances in a
+dispatch, and copies a compacted size in a blit. So a helper with this bit takes
+`ACCELERATION_STRUCTURE` on either side of any barrier or fence as
+`ACCELERATION_STRUCTURE | DISPATCH | BLIT`, and the guest need not know. What the helper adds of its own
+(between check and build, for example) it orders itself.
+
+#### Top structures without a CPU wait
+
+v1 submits what came before, waits for it, reads the instances and submits again. v2 has the GPU do
+the reading, in the encoder the record is in:
+
+1. The guest's kernel writes `count` `kosm_as_instance` into guest memory: each Vulkan instance with its
+   matrix turned to columns, its flags as `options`, and for `accelerationStructureReference` the token
+   loaded from the header at that address, or `KOSM_AS_INACTIVE` for a null reference.
+2. A kernel of the helper's reads each instance **once** and writes it, checked, to a buffer of the
+   helper's own. Metal builds from that buffer, never from guest memory. The guest may overwrite its
+   instances meanwhile; it changes nothing the check has passed.
+3. A barrier, then Metal's build.
+
+**The table.** The check goes against the context's live table, in memory of the helper's: 65,536
+entries of 16 bytes, `{token, resource ID}`. A token is `generation << 20 | slot`; `generation` counts
+every `CREATE_AS2` of the helper process, from 1, and `slot` is one the *helper* picks (not the id, which a
+guest may use again at once). For instance `i`:
+
+| Token | Result |
+|---|---|
+| `slot` in the table and `entry[slot].token` equals all 64 bits | taken: the entry's resource ID in its place, `options & 15`, `mask & 255`, and bit `slot` set in the build's child bitmap |
+| `KOSM_AS_INACTIVE` | neutral |
+| anything else: 0, unknown, destroyed, another context's, a top structure's, one never built; or options with opaque and non-opaque both | neutral, and counted |
+
+*Neutral* is an instance no ray can hit: mask 0, options 0, the identity matrix, and the resource ID of
+an empty bottom structure the helper made at its start, which every context's residency set holds. It
+stays in the array, so `gl_InstanceID` of the others is right, and `user_id` stays. A build with counted
+instances adds one to the context's `refusals` and is logged with a limit on the rate. It does not refuse
+the context, as v1 does: nobody knows at the time of the record. The number of instances never changes,
+so neither does the size.
+
+**When an entry is live.** Four steps, each in this order:
+
+1. *Published* when an encode thread encodes the first build of, or copy into, a structure as a bottom
+   one, unless its `DESTROY` has been read: resource ID first, then token (release). Before that the entry has token 0, so a structure never
+   built is unknown. `CREATE_AS2` only reserves the slot.
+2. *Withdrawn* when the ring thread reads `DESTROY`: token 0, nothing else touched. No build encoded later
+   can take it. One in flight may or may not, and both are right, because of
+3. *Released* when the storage goes (next paragraph): the resource ID becomes the empty structure's.
+4. *Free again* only when every commit handed over before step 3 has completed, by the rule for graves
+   (section 3). So no kernel ever pairs a new token with an old resource ID, though GPU and CPU touch the
+   table at once and no lock spans them.
+
+**How long a child lives.** A bottom structure's storage goes when nothing of this holds it:
+
+- its `DESTROY` has not been read;
+- a commit handed over before that `DESTROY`, on any queue, has not completed. Any top structure build
+  that could still have found the token is among these, so *every* structure of the table is pinned,
+  with its generation, for as long as a build that can see it is in flight; the CPU need not know which
+  ones the build takes;
+- a top structure has it as a child.
+
+The third takes over from the second with no gap. When Metal's feedback for the build's commit comes, the
+helper reads the child bitmap **before** it counts the commit as completed, and takes a reference on each
+structure whose bit is set. Bits are looked up in the slots as they were pinned; one that names none is
+ignored. The set is an object of its own, shared by a structure and its clones (which may be encoded
+before the set is filled), and dropped when the last of them is rebuilt or destroyed, by the grave rule.
+So a guest may destroy a child while its parent's build or a trace is in flight: both end with the
+storage they began with, and traces of the parent in *later* commits do too. A structure is traced by
+resource ID, which no record names; that is why the helper keeps every live structure and every kept
+child in the residency set of all the context's queues, and why the guest's own rule (section 3: no
+`DESTROY` while a stream that uses the object is not done) covers traces of the destroyed one itself.
+
+The checked copies are not guest memory and not in the budget. At most 256 MiB of them wait for the GPU
+on a queue: past that the encode thread waits for its queue's earlier commits, as it does at 128 commits
+in flight, and one build may exceed it alone.
+
+#### Any queue
+
+Structures belong to the context. A queue may build what another traces, compacts or updates, and the
+guest orders the two as it orders anything else: `QUEUE_SIGNAL` and `QUEUE_WAIT`, or `QUEUE_WAIT_CTX`, all
+on the GPU. No record here waits for the GPU on a CPU, on either side.
+
+The helper's own account of a structure (role, flags, what an update compares, children, the table's
+entry) moves on as streams are encoded, and queues are encoded by threads of their own. Two rules keep it
+right:
+
+- **Helper:** commits with `KOSM_COMMIT_AS` are numbered in ring order, over all queues of the context. An
+  encode thread begins one only when all with lower numbers have been *encoded* or given up. That is a wait
+  for another thread's encoding, never for the GPU. Commits without the flag do not take part, traces
+  among them.
+- **Guest:** when it writes a `COMMIT` with the flag, nothing before it on its queue depends on a signal that
+  is not in the ring yet, neither itself nor through the queue that signals. The plain way to keep this is to
+  write no `QUEUE_WAIT` at all before the `QUEUE_SIGNAL` or `EVENT_SET` that ends it: a submission that waits
+  for a signal still to come (Vulkan's wait before signal) is held in the guest's submit thread until
+  then. Gates and waits for other contexts are free of this: nothing later in this ring ends them. A guest
+  with one queue has only signals from the application's CPU to look out for.
+
+With both, ring order is an order the GPU can run in, so the first rule cannot lock up. An encode thread may
+wait for its queue's earlier commits to complete (128 in flight); those depend only on what is before
+them in the ring, whose encoding waits for nothing later. A guest that breaks
+the second may stop its own queues; a refusal or a close ends that as it ends any wait. A guest that leaves
+a barrier or a semaphore out gets a structure read while it is written: wrong pictures, or a GPU error that
+loses its context.
+
+#### Memory budget
+
+Each context may hold `kosm_rt_caps.budget_bytes` of structures: half of Metal's recommended working set, or
+`GUESTHOUSE_KOSM_AS_BUDGET_MB` in the helper's environment (at least 64, at most the working set).
+
+- **What counts:** `allocatedSize` of the storage of every `CREATE_AS2`, from its creation until the storage
+  is *released*. After `DESTROY` it still counts while a commit or a parent holds it, so a guest cannot get
+  past the budget by destroying children. v1's structures count too, but a `CREATE_AS` is never refused for
+  it.
+- **When it is used up:** the helper first releases what is ready to go, then tries once more. If that does
+  not do, both value slots have status `KOSM_ERR_LIMIT`; when Metal itself has no memory,
+  `KOSM_ERR_NO_MEMORY`. The context goes on in both cases, and `refusals` does not count it. The guest waits
+  for its own commits in flight and tries once more, then returns `VK_ERROR_OUT_OF_DEVICE_MEMORY`. The
+  same holds at `max_structures`.
+- **Close:** the storage goes with the context's other objects once its commits are done, and the account
+  with the context. A feedback that comes after the ring thread let go of the context fills and drops child
+  sets, which are the helper's memory, and writes nothing into the block (`gone`).
+- **`kh_no_gpu`** (the fuzz harness: encoded, never submitted): sizes, storage, budget, lookups and
+  every check are as ever, since they need a device but no GPU work. No kernel runs, so child sets stay
+  empty, compacted sizes stay unknown (a `COMPACT` into less than `src`'s size is refused) and graves are
+  reaped at once. Nothing may submit or wait: v2 has no place that does, unlike v1's `S_BUILD_AS`,
+  which ends with `KOSM_ERR_STREAM` there. `S_MESH_RANGE` reads its count as the input left it and replays
+  its body at most 64 times.
+
+#### What is refused
+
+| | |
+|---|---|
+| `KOSM_ERR_OP` | the bit is not set; a pad, unknown flag, unknown `arg`, or a field its type or mode does not use is not 0; wrong length |
+| `KOSM_ERR_ID` | no such structure, one of v1, an empty one, the wrong role; an update's, copy's or size's `src` never built |
+| `KOSM_ERR_REGION` | the array or a range is not whole in the context's memory |
+| `KOSM_ERR_RANGE` | a limit, format, type, stride, alignment or size above; value slots equal or past the table |
+| `KOSM_ERR_STREAM` | no compute encoder, or a `COMMIT` without `KOSM_COMMIT_AS` |
+| `KOSM_ERR_LIMIT` | 2^20 geometries in a commit |
+
+These refuse the context (section 9). Statuses in value slots and neutral instances do not.
+
+**What this does not promise.** The checks keep a wrong, stale or forged *record or token* from reaching
+Metal. They are no wall against a guest's *shader*: one Metal device runs all guest processes, and a shader
+can already reach any address in it, the live table and a build's scratch included (section 14, 1). The
+helper's CPU therefore never uses a value the GPU wrote as an index or a size without checking it: child
+bits against its own slots, a compacted size against 1 and `src`'s size.
+
+#### Read off Metal
+
+On an M6 with macOS 27.3, 2026-12-25, with programs of their own under the validation layer:
+
+- A bottom build, the check against a table, the top build and a trace ran in one command buffer, for
+  each of the 14 vertex formats. A stale token, a forged one and an inactive one beside a good one were
+  neutral, and the good one was hit with its own instance index.
+- 1,000 triangles: 92,608 bytes, 94,272 with `UsageRefit`, 88,920 compacted; scratch 8,064 to build, 0
+  to refit. 36 bytes of data a triangle: 194,752. An empty structure: 576. 65,536 geometries: 6.8 MB for
+  one triangle each. 2^24 - 1 instances: 3.7 GB.
+- A compacted structure can be refitted in place. A top structure of 64 instances, compacted or not,
+  refitted to other children and to neutral ones and back, gave every ray the hit of its new child.
+- Metal asserts on no geometry, two types in one structure, 2^28 primitives, 2^24 instances, a stride
+  below the format's size or off its component's, vertices not 4-byte aligned, storage below the size.
+- Metal does **not** object to a clone into storage that is too small, to a refit of a structure built
+  without `UsageRefit`, or to fast build and fast intersection together. Those checks are the helper's.
+
+### Sparse buffers
 
 An experimental helper started with `GUESTHOUSE_KOSM_SPARSE_BUFFER_TEST=1`
 sets `KOSM_FEATURE_SPARSE_BUFFER_BIND` when Metal supports 16 KiB placement

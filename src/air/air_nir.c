@@ -158,6 +158,9 @@ struct lower_state {
    char *error;
    /* A storage buffer's length is asked for. */
    bool wants_sizes;
+   nir_variable *query_flags;
+   nir_variable *query_scenes;
+   uint32_t query_sbt_offset;
 };
 
 static void
@@ -598,6 +601,16 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       b->cursor = nir_before_instr(&intr->instr);
       nir_rewrite_image_intrinsic(intr, nir_imm_int(b, entry),
                                   nir_image_intrinsic_type_default);
+      return true;
+   }
+
+   if (intr->intrinsic == nir_intrinsic_load_buffer_ptr_kk &&
+       nir_intrinsic_binding(intr) == UINT32_MAX && state->info->uses_query_sbt &&
+       !state->query_sbt_offset) {
+      int entry = find_binding(state->info, AIR_BINDING_BUFFER, UINT32_MAX,
+                               UINT32_MAX - 2);
+      assert(entry >= 0);
+      nir_intrinsic_set_binding(intr, state->info->bindings[entry].slot);
       return true;
    }
 
@@ -1998,8 +2011,57 @@ lower_io_stores_to_return_block(nir_shader *nir)
    return nir_progress(true, impl, nir_metadata_control_flow);
 }
 
-/* Give scalar query variables stable indices before the regular scratch pass
- * lowers derefs. A query is a Metal traversal object, not byte storage. */
+/* Metal exposes an instance ID but no intersection function table offset.
+ * Look up the TLAS by its 64-bit resource ID, then index its array of
+ * function_offset words by Metal instance ID. See README.md for the ABI. */
+static nir_def *
+query_sbt_index(nir_builder *b, struct lower_state *state, nir_def *scene,
+                nir_def *instance)
+{
+   nir_def *table;
+   if (state->query_sbt_offset) {
+      nir_def *root = nir_load_buffer_ptr_kk(b, 1, 64, .binding = 0);
+      table = nir_load_global_constant(
+         b, 1, 64, nir_iadd_imm(b, root, state->query_sbt_offset), .align_mul = 8);
+   } else {
+      /* The standalone binding gets its slot in assign_slots. */
+      table = nir_load_buffer_ptr_kk(b, 1, 64, .binding = UINT32_MAX);
+   }
+   nir_variable *lo = nir_local_variable_create(b->impl, glsl_uint_type(), "lo");
+   nir_variable *hi = nir_local_variable_create(b->impl, glsl_uint_type(), "hi");
+   nir_variable *result = nir_local_variable_create(b->impl, glsl_uint_type(), "offset");
+   nir_store_var(b, result, nir_imm_int(b, 0), 1);
+   nir_store_var(b, lo, nir_imm_int(b, 0), 1);
+   nir_store_var(b, hi, nir_load_global_constant(b, 1, 32, table, .align_mul = 8), 1);
+
+   nir_loop *loop = nir_push_loop(b);
+   nir_def *left = nir_load_var(b, lo);
+   nir_def *right = nir_load_var(b, hi);
+   nir_if *miss = nir_push_if(b, nir_uge(b, left, right));
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, miss);
+   nir_def *mid = nir_iadd(b, left, nir_ushr_imm(b, nir_isub(b, right, left), 1));
+   nir_def *at = nir_iadd(b, nir_iadd_imm(b, table, 8),
+                          nir_ishl_imm(b, nir_u2u64(b, mid), 4));
+   nir_def *key = nir_load_global_constant(b, 1, 64, at, .align_mul = 8);
+   nir_if *hit = nir_push_if(b, nir_ieq(b, key, scene));
+   nir_def *offsets = nir_load_global_constant(b, 1, 64, nir_iadd_imm(b, at, 8),
+                                             .align_mul = 8);
+   nir_def *addr = nir_iadd(b, offsets, nir_u2u64(b, nir_ishl_imm(b, instance, 2)));
+   nir_def *offset = nir_load_global_constant(b, 1, 32, addr, .align_mul = 4);
+   nir_store_var(b, result, nir_iand_imm(b, offset, 0xffffff), 1);
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, hit);
+   nir_def *less = nir_ult(b, key, scene);
+   nir_store_var(b, lo, nir_bcsel(b, less, nir_iadd_imm(b, mid, 1), left), 1);
+   nir_store_var(b, hi, nir_bcsel(b, less, right, mid), 1);
+   nir_pop_loop(b, loop);
+   return nir_load_var(b, result);
+}
+
+/* Flatten each deref from the innermost subscript outwards. A traversal
+ * object stays opaque to NIR, while the auxiliary values are ordinary
+ * locals, so splitting and promoting constant elements works as usual. */
 static bool
 number_query(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -2007,13 +2069,44 @@ number_query(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    struct lower_state *state = data;
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *index = nir_imm_int(b, 0);
+   unsigned stride = 1;
+   while (deref && deref->deref_type == nir_deref_type_array) {
+      nir_def *subscript = nir_u2u32(b, deref->arr.index.ssa);
+      index = nir_iadd(b, index, nir_imul_imm(b, subscript, stride));
+      deref = nir_deref_instr_parent(deref);
+      stride *= glsl_get_length(deref->type);
+   }
    if (!deref || deref->deref_type != nir_deref_type_var ||
        !deref->var->data.ray_query) {
-      fail(state, "an indirect ray query variable");
+      fail(state, "unsupported ray query deref");
       return false;
    }
-   b->cursor = nir_before_instr(&intr->instr);
-   nir_src_rewrite(&intr->src[0], nir_imm_int(b, deref->var->index));
+   index = nir_iadd_imm(b, index, deref->var->index);
+   nir_src_rewrite(&intr->src[0], index);
+   if (intr->intrinsic == nir_intrinsic_rq_initialize) {
+      if (state->query_flags)
+         nir_store_array_var(b, state->query_flags, index, intr->src[2].ssa, 1);
+      if (state->query_scenes)
+         nir_store_array_var(b, state->query_scenes, index, intr->src[1].ssa, 1);
+   } else if (intr->intrinsic == nir_intrinsic_rq_load) {
+      switch (nir_intrinsic_ray_query_value(intr)) {
+      case nir_ray_query_value_flags:
+         nir_def_replace(&intr->def, nir_load_array_var(b, state->query_flags, index));
+         break;
+      case nir_ray_query_value_intersection_instance_sbt_index: {
+         nir_def *scene = nir_load_array_var(b, state->query_scenes, index);
+         nir_def *instance = nir_rq_load(b, 1, 32, index,
+            .ray_query_value = nir_ray_query_value_intersection_instance_id,
+            .committed = nir_intrinsic_committed(intr));
+         nir_def_replace(&intr->def, query_sbt_index(b, state, scene, instance));
+         break;
+      }
+      default:
+         break;
+      }
+   }
    return true;
 }
 
@@ -2350,12 +2443,50 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
             *error = strdup("ray query disabled");
             return false;
          }
-         var->index = info->num_ray_queries++;
+         if (info->num_ray_queries == UINT32_MAX) {
+            *error = strdup("too many ray queries");
+            return false;
+         }
+         unsigned count = 1;
+         for (const struct glsl_type *t = var->type; glsl_type_is_array(t);
+              t = glsl_get_array_element(t)) {
+            unsigned length = glsl_get_length(t);
+            if (!length || length > (UINT32_MAX - info->num_ray_queries) / count) {
+               *error = strdup("invalid ray query array size");
+               return false;
+            }
+            count *= length;
+         }
+         var->index = info->num_ray_queries;
+         info->num_ray_queries += count;
       }
    }
    if (info->num_ray_queries) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      bool flags = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_rq_load)
+               continue;
+            nir_ray_query_value value = nir_intrinsic_ray_query_value(intr);
+            flags |= value == nir_ray_query_value_flags;
+            info->uses_query_sbt |=
+               value == nir_ray_query_value_intersection_instance_sbt_index;
+         }
+      }
+      if (flags)
+         state.query_flags = nir_local_variable_create(impl,
+            glsl_array_type(glsl_uint_type(), info->num_ray_queries, 0), "ray_flags");
+      if (info->uses_query_sbt) {
+         state.query_sbt_offset = options->query_sbt_offset;
+         state.query_scenes = nir_local_variable_create(impl,
+            glsl_array_type(glsl_uint64_t_type(), info->num_ray_queries, 0), "ray_scenes");
+      }
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, number_query,
-               nir_metadata_control_flow, &state);
+               nir_metadata_none, &state);
       if (state.error) {
          *error = state.error;
          return false;
@@ -2436,6 +2567,16 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
          entry->num_members = 1;
          snprintf(entry->type_name, sizeof(entry->type_name), "uint");
          snprintf(entry->name, sizeof(entry->name), "buffer_sizes");
+      }
+   }
+   if (info->uses_query_sbt && !options->query_sbt_offset) {
+      struct air_binding *entry =
+         add_binding(&state, AIR_BINDING_BUFFER, UINT32_MAX, UINT32_MAX - 2);
+      if (entry) {
+         entry->query_sbt = true;
+         entry->size = 8;
+         snprintf(entry->type_name, sizeof(entry->type_name), "ulong");
+         snprintf(entry->name, sizeof(entry->name), "query_sbt");
       }
    }
    if (!state.error)
@@ -2525,6 +2666,9 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (nir_intrinsic_is_ray_query(op) &&
+             !nir_src_is_const(nir_instr_as_intrinsic(instr)->src[0]))
+            info->indirect_ray_queries = true;
          if (op == nir_intrinsic_load_global || op == nir_intrinsic_store_global ||
              op == nir_intrinsic_load_global_constant ||
              op == nir_intrinsic_global_atomic ||
@@ -2570,7 +2714,7 @@ air_shader_info_json(const struct air_shader_info *info)
    for (unsigned i = 0; i < info->num_bindings; i++) {
       const struct air_binding *b = &info->bindings[i];
       fprintf(f, "%s\n  {\"kind\": \"%s\", ", i ? "," : "", b->acceleration_structure ? "acceleration_structure" : kinds[b->kind]);
-      if (!b->push_constants && !b->buffer_sizes)
+      if (!b->push_constants && !b->buffer_sizes && !b->query_sbt)
          fprintf(f, "\"set\": %u, \"binding\": %u, ", b->set, b->binding);
       fprintf(f, "\"slot\": %u, \"name\": \"%s\", \"type\": \"%s\"", b->slot,
               b->name, b->type_name);
@@ -2580,6 +2724,7 @@ air_shader_info_json(const struct air_shader_info *info)
          fprintf(f, ", \"size\": %u, \"written\": %s%s", b->size,
                  b->written ? "true" : "false",
                  b->push_constants ? ", \"push_constants\": true"
+                 : b->query_sbt ? ", \"query_sbt\": true"
                  : b->buffer_sizes ? ", \"buffer_sizes\": true"
                                    : "");
          fprintf(f, ",\n   \"members\": [");

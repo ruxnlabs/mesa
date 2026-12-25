@@ -306,7 +306,7 @@ kk_mv_query_count(struct kk_cmd_buffer *cmd)
 }
 
 static enum mtl_stages
-kk_query_stages(struct kk_query_pool *pool)
+kk_query_stages(struct kk_device *dev, struct kk_query_pool *pool)
 {
    enum mtl_stages stages = 0u;
 
@@ -323,7 +323,23 @@ kk_query_stages(struct kk_query_pool *pool)
    if (kk_pool_is_oq(pool))
       stages |= MTL_STAGE_FRAGMENT;
 
-   return stages;
+   if (pool->vk.query_type == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT)
+      stages |= MTL_STAGE_MESH;
+
+   if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+      VkQueryPipelineStatisticFlags stats = pool->vk.pipeline_statistics;
+      if (stats & (VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+                   VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT))
+         stages |= MTL_STAGE_VERTEX;
+      if (stats & VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT)
+         stages |= MTL_STAGE_FRAGMENT;
+      if (stats & VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT)
+         stages |= MTL_STAGE_OBJECTS;
+      if (stats & VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT)
+         stages |= MTL_STAGE_MESH;
+   }
+
+   return stages & kk_enabled_stages(dev);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -372,7 +388,8 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
 
    struct mtl_compute_encoder *encoder = cs_get_compute(cmd);
    enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
-   enum mtl_stages query_stages = kk_query_stages(pool);
+   enum mtl_stages query_stages =
+      kk_query_stages(kk_cmd_buffer_device(cmd), pool);
 
    mtl_barrier_after_queue_stages(encoder, query_stages, MTL_STAGE_DISPATCH,
                                   MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
@@ -642,6 +659,11 @@ kk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
     * Queries used with multiview rendering must not span subpasses, i.e.
     * they must begin and end in the same subpass.
     */
+   if (!cmd->metal.render) {
+      enum mtl_stages stages = kk_query_stages(kk_cmd_buffer_device(cmd), pool);
+      kk_cmd_barrier(cmd, stages, MTL_STAGE_DISPATCH);
+   }
+
    uint64_t addr = kk_query_available_addr(pool, query);
    uint32_t count = kk_mv_query_count(cmd);
    for (uint32_t i = 0; i < count; i++) {
@@ -820,7 +842,8 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
    }
 #endif
 
-   enum mtl_stages after_stages = kk_query_stages(pool);
+   enum mtl_stages after_stages =
+      kk_query_stages(kk_cmd_buffer_device(cmd), pool);
 
    /* We have no way to check availability of query results, so always sync. */
    mtl_compute_encoder *encoder = cs_get_compute(cmd);

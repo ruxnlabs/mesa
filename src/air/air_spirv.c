@@ -43,6 +43,7 @@ air_stage_from_name(const char *name)
       {"vert", MESA_SHADER_VERTEX},
       {"comp", MESA_SHADER_COMPUTE},
       {"mesh", MESA_SHADER_MESH},
+      {"task", MESA_SHADER_TASK},
    };
    /* The word that comes last: a set's file is named NAME.STAGE.spv, and
     * NAME may hold another stage's word, as "fragmentshaderbarycentrics". */

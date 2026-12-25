@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 4) in;
+layout(set = 0, binding = 0, std430) buffer SideEffectsBuf {
+   uint mx, my;
+   uint task_groups;
+   uint task_invocations;
+   uint mesh_groups;
+   uint payload_ok;
+   uint color_mode;
+   uint pad0;
+   uint seen[64];
+} buf;
+struct Payload {
+   uint task_id;
+   uint color_mode;
+   uint payload_sum;
+};
+taskPayloadSharedEXT Payload p;
+void main() {
+   uint lid = gl_LocalInvocationIndex;
+   uint tid = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+   if (lid == 0u) {
+      p.task_id = tid;
+      p.color_mode = buf.color_mode;
+      p.payload_sum = 0u;
+   }
+   groupMemoryBarrier();
+   barrier();
+   atomicAdd(p.payload_sum, lid + 1u);
+   atomicAdd(buf.task_invocations, 1u);
+   if (lid == 0u) {
+      atomicAdd(buf.task_groups, 1u);
+      if (tid < 64u)
+         atomicAdd(buf.seen[tid], 1u);
+   }
+   groupMemoryBarrier();
+   barrier();
+   EmitMeshTasksEXT(buf.mx, buf.my, 1u);
+}

@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
+layout(local_size_x = 1) in;
+layout(binding = 0) uniform accelerationStructureEXT scene;
+layout(binding = 1, std430) buffer Results {
+   uint index, flags, mask;
+   float data[];
+};
+
+// C must be a compile-time constant. Check identical fields on both paths.
+#define GET_HIT(C, N) { \
+   data[N] = rayQueryGetIntersectionTEXT(Q, C); \
+   data[N+1] = rayQueryGetIntersectionInstanceCustomIndexEXT(Q, C); \
+   data[N+2] = rayQueryGetIntersectionInstanceIdEXT(Q, C); \
+   data[N+3] = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(Q, C); \
+   data[N+4] = rayQueryGetIntersectionGeometryIndexEXT(Q, C); \
+   data[N+5] = rayQueryGetIntersectionPrimitiveIndexEXT(Q, C); \
+   data[N+6] = rayQueryGetIntersectionBarycentricsEXT(Q, C).x; \
+   data[N+7] = rayQueryGetIntersectionBarycentricsEXT(Q, C).y; \
+   data[N+8] = float(rayQueryGetIntersectionFrontFaceEXT(Q, C)); \
+   data[N+9] = rayQueryGetIntersectionObjectRayOriginEXT(Q, C).x; \
+   data[N+10] = rayQueryGetIntersectionObjectRayDirectionEXT(Q, C).z; \
+   mat4x3 o = rayQueryGetIntersectionObjectToWorldEXT(Q, C); \
+   mat4x3 w = rayQueryGetIntersectionWorldToObjectEXT(Q, C); \
+   data[N+11] = o[0].x; data[N+12] = o[1].y; data[N+13] = o[2].z; data[N+14] = o[3].x; \
+   data[N+15] = w[0].x; data[N+16] = w[1].y; data[N+17] = w[2].z; data[N+18] = w[3].x; \
+   vec3 v[3]; rayQueryGetIntersectionTriangleVertexPositionsEXT(Q, C, v); \
+   data[N+19] = v[0].x; data[N+20] = v[1].x; data[N+21] = v[2].y; data[N+22] = v[2].z; \
+}
+
+void main()
+{
+   rayQueryEXT queries[4];
+   uint i = index;
+   rayQueryInitializeEXT(queries[0], scene, 1, 0xff, vec3(0), 0.1, vec3(0, 0, 1), 100);
+#define Q queries[i]
+   rayQueryInitializeEXT(Q, scene, flags, mask, vec3(3.5, 5, 1), 0.25, vec3(0, 0, 2), 20);
+   data[0] = rayQueryGetRayFlagsEXT(queries[0]);
+   data[1] = rayQueryGetRayFlagsEXT(Q);
+   data[2] = rayQueryGetRayTMinEXT(Q);
+   data[3] = rayQueryGetWorldRayOriginEXT(Q).x;
+   data[4] = rayQueryGetWorldRayDirectionEXT(Q).z;
+   while (rayQueryProceedEXT(Q)) {
+      data[5] = rayQueryGetIntersectionTypeEXT(Q, false);
+      if (rayQueryGetIntersectionTypeEXT(Q, false) == gl_RayQueryCandidateIntersectionAABBEXT) {
+         data[6] = float(rayQueryGetIntersectionCandidateAABBOpaqueEXT(Q));
+         rayQueryGenerateIntersectionEXT(Q, 3.0);
+      } else {
+         GET_HIT(false, 8)
+         rayQueryConfirmIntersectionEXT(Q);
+      }
+   }
+   data[7] = rayQueryGetIntersectionTypeEXT(Q, true);
+   if (rayQueryGetIntersectionTypeEXT(Q, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+      GET_HIT(true, 32)
+}
