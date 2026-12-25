@@ -1178,8 +1178,12 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
       atomic_store_explicit(&pl->state, PL_BUILT, memory_order_release);
    } else {
       atomic_fetch_add(&p->st.refused, 1);
-      fprintf(stderr, "kosm: %s pipeline refused: %s\n", what,
-              err ? err.localizedDescription.UTF8String : "no function");
+      if (err)
+         fprintf(stderr, "kosm: %s pipeline refused: %s (%s:%ld)\n", what,
+                 err.localizedDescription.UTF8String, err.domain.UTF8String,
+                 (long)err.code);
+      else
+         fprintf(stderr, "kosm: %s pipeline refused: no function\n", what);
       atomic_store_explicit(&pl->state, PL_REFUSED, memory_order_release);
    }
    atomic_fetch_add(&p->generation, 1);
