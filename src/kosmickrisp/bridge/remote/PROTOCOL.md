@@ -354,9 +354,9 @@ context's own tables**: it must lie, whole, in one GUEST, WINDOW or PAGES region
 
 | Range | Length |
 |---|---|
-| vertices, no indices | `input_bytes`, at least `(3 * primitives - 1) * stride + format size` |
+| vertices, no indices | `max(input_bytes, 3 * primitives * stride)`, with `input_bytes` at least `(3 * primitives - 1) * stride + format size` |
 | vertices, indexed | `input_bytes`, at least one vertex |
-| boxes | `(primitives - 1) * stride + 24` |
+| boxes | `primitives * stride` |
 | indices | `3 * primitives * index size` |
 | transform | 48 |
 | data | `(primitives - 1) * data_stride + data_bytes` |

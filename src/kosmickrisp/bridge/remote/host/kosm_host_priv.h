@@ -1082,6 +1082,30 @@ bool kh_x_rt_offered(void *device);
 void kh_x_bind_as(void *table, void *scene, uint32_t binding);
 
 /* RT v2, kosm_host_as2.h. The records' values are checked before. */
+/* Exact byte spans handed to Metal for a checked geometry with primitives > 0.
+ * Counts are below 2^28 and strides below 2^32, so no product passes 64 bits. */
+static inline uint64_t
+kh_as2_box_bytes(const struct kosm_as_geometry *g)
+{
+   return (uint64_t)g->primitives * g->stride;
+}
+
+static inline uint64_t
+kh_as2_vertex_bytes(const struct kosm_as_geometry *g)
+{
+   if (g->index_type == KOSM_AS_INDEX_NONE)
+      return 3ull * g->primitives * g->stride;
+   return kosm_u64_get(g->input_bytes);
+}
+
+static inline uint64_t
+kh_as2_data_bytes(const struct kosm_as_geometry *g)
+{
+   return g->primitives && g->data_bytes
+             ? (uint64_t)(g->primitives - 1) * g->data_stride + g->data_bytes
+             : 0;
+}
+
 /* Fills h->rt and h->as2_empty, or leaves both when Metal has no ray tracing or
  * the helper is not to offer it. */
 void kh_x_as2_start(struct kosm_host *h);

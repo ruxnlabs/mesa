@@ -96,7 +96,7 @@ as2_geometry(const struct kosm_as_geometry *g)
          [[MTL4AccelerationStructureBoundingBoxGeometryDescriptor new] autorelease];
       d.boundingBoxCount = primitives;
       d.boundingBoxStride = g->stride;
-      d.boundingBoxBuffer = primitives ? as2_at(g->input, primitives * g->stride)
+      d.boundingBoxBuffer = primitives ? as2_at(g->input, kh_as2_box_bytes(g))
                                        : (MTL4BufferRange){as2_nothing.gpuAddress, as2_nothing.length};
       out = d;
    } else {
@@ -106,12 +106,7 @@ as2_geometry(const struct kosm_as_geometry *g)
       d.vertexFormat = (MTLAttributeFormat)g->vertex_format;
       d.vertexStride = g->stride;
       if (primitives) {
-         /* in whole strides, which the validation layer wants */
-         const uint64_t bytes = kosm_u64_get(g->input_bytes);
-         const uint64_t rem = g->stride ? bytes % g->stride : 0;
-         const uint64_t pad = rem ? g->stride - rem : 0;
-         const uint64_t vlen = bytes <= UINT64_MAX - pad ? bytes + pad : bytes;
-         d.vertexBuffer = as2_at(g->input, vlen);
+         d.vertexBuffer = as2_at(g->input, kh_as2_vertex_bytes(g));
          if (g->index_type != KOSM_AS_INDEX_NONE) {
             const bool wide = g->index_type == KOSM_AS_INDEX_UINT32;
             d.indexType = wide ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
@@ -125,7 +120,7 @@ as2_geometry(const struct kosm_as_geometry *g)
       out = d;
    }
    if (g->data_bytes) {
-      out.primitiveDataBuffer = as2_at(g->data, primitives * g->data_stride);
+      out.primitiveDataBuffer = as2_at(g->data, kh_as2_data_bytes(g));
       out.primitiveDataStride = g->data_stride;
       out.primitiveDataElementSize = g->data_bytes;
    }

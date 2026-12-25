@@ -2910,6 +2910,7 @@ struct kh_rp_att_sig {
    uint8_t init_store;
    uint8_t eff_store;
    bool resolve;
+   void *resolve_mtl;
 };
 
 /* what an attachment is, as S_STORE_ACTION's arg names it */
@@ -4077,6 +4078,7 @@ att_validate_sig(struct kh_stream *s, const struct kosm_attachment *a,
       .init_store = (uint8_t)store,
       .eff_store = (uint8_t)store,
       .resolve = rt != NULL,
+      .resolve_mtl = rt ? rt->mtl : NULL,
    };
    *load_out = (a->actions >> KOSM_ATT_LOAD_SHIFT) & 3;
    *resolve_out = rt != NULL;
@@ -4112,8 +4114,7 @@ pass_check(struct kh_stream *s, const struct kh_rp_sig *sig,
          return KOSM_ERR_RANGE;
       }
       if (sig->depth.resolve && sig->stencil.resolve &&
-          (kh_obj_get(s->c, depth->resolve_texture, KH_TEXTURE)->mtl !=
-              kh_obj_get(s->c, stencil->resolve_texture, KH_TEXTURE)->mtl ||
+          (sig->depth.resolve_mtl != sig->stencil.resolve_mtl ||
            depth->resolve_level != stencil->resolve_level ||
            depth->resolve_slice != stencil->resolve_slice)) {
          snprintf(s->why, sizeof(s->why), "depth and stencil resolved into two places");
@@ -4349,8 +4350,7 @@ render_begin(struct kh_stream *s)
       touched_color |= 1u << i;
       err = att_setup(s, ad, a, KH_ATT_COLOR, b, &samples);
       if (!err && (a->actions & KOSM_ATT_CLEAR)) {
-         struct kh_obj *t = kh_obj_get(s->c, a->texture, KH_TEXTURE);
-         const struct kh_format *f = kh_format(t->format);
+         const struct kh_format *f = kh_format(next_sig.color[i].format);
          struct mtl_clear_color cc;
          for (int k = 0; k < 4; k++) {
             uint32_t w = clear[k];
