@@ -22,7 +22,7 @@ void main()
    if ((outBuf.baseRayFlags & 256u) != 0u)
       f |= gl_RayFlagsSkipTrianglesEXT;
    if ((outBuf.baseRayFlags & 512u) != 0u)
-      f |= gl_RayFlagsSkipAABBsEXT;
+      f |= gl_RayFlagsSkipAABBEXT;
 
    if ((n & 1u) != 0u)
       f |= gl_RayFlagsOpaqueEXT;

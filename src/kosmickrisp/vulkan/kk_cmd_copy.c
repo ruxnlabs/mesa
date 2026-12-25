@@ -7,6 +7,9 @@
 
 #include "kk_cmd_buffer.h"
 
+#if KK_RAY_QUERY
+#include "kk_acceleration.h"
+#endif
 #include "kk_bo.h"
 #include "kk_buffer.h"
 #include "kk_device.h"
@@ -36,6 +39,13 @@ kk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
          encoder, src->metal.handle,
          kk_buffer_mtl_offset(src, region->srcOffset), dst->metal.handle,
          kk_buffer_mtl_offset(dst, region->dstOffset), region->size);
+#if KK_RAY_QUERY
+      if (src->vk.device_address && dst->vk.device_address && region->size) {
+         kk_as_track_buffer_copy(cmd, src->vk.device_address + region->srcOffset,
+                                 dst->vk.device_address + region->dstOffset,
+                                 region->size);
+      }
+#endif
    }
 }
 

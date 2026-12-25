@@ -41,7 +41,7 @@ test_archive_pair(id<MTLDevice> device,
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
    if (@available(macOS 26.0, *)) {
       if (![device supportsFamily:MTLGPUFamilyMetal4])
-         return 0;
+         return 77;
 
       id<MTLLibrary> ma = load_library(device, mesh_a_path);
       id<MTLLibrary> fa = load_library(device, frag_a_path);
@@ -111,17 +111,21 @@ test_archive_pair(id<MTLDevice> device,
          }
 
          id<MTL4Archive> archive = [device newArchiveWithURL:url error:&error];
-         if (!archive) {
+         MTL4CompilerTaskOptions *opts = nil;
+         if (archive) {
+            opts = [MTL4CompilerTaskOptions new];
+            opts.lookupArchives = @[archive];
+         } else {
             [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
             /* Under MTL_SHADER_VALIDATION=1 Metal tags serialized archives with
              * an incompatible deployment target on macOS 27; fall back to
              * direct compilation without lookupArchives in that mode. */
             const char *sv = getenv("MTL_SHADER_VALIDATION");
-            if (sv && strcmp(sv, "1") == 0)
-               continue;
-            fprintf(stderr, "MTL4 archive open dir=%d failed: %s\n", dir,
-                    error ? error.localizedDescription.UTF8String : "unknown");
-            return 1;
+            if (!sv || strcmp(sv, "1") != 0) {
+               fprintf(stderr, "MTL4 archive open dir=%d failed: %s\n", dir,
+                       error ? error.localizedDescription.UTF8String : "unknown");
+               return 1;
+            }
          }
 
          MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
@@ -133,9 +137,6 @@ test_archive_pair(id<MTLDevice> device,
                     error ? error.localizedDescription.UTF8String : "unknown");
             return 1;
          }
-
-         MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
-         opts.lookupArchives = @[archive];
 
          MTL4MeshRenderPipelineDescriptor *d2 =
             [MTL4MeshRenderPipelineDescriptor new];
@@ -170,6 +171,7 @@ test_archive_pair(id<MTLDevice> device,
    (void)frag_a_path;
    (void)mesh_b_path;
    (void)frag_b_path;
+   return 77;
 #endif
    return 0;
 }

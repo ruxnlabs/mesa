@@ -19,4 +19,6 @@ void kk_as_device_finish(struct kk_device *dev);
 uint64_t kk_as_resource_id(VkAccelerationStructureKHR handle);
 uint64_t kk_as_query_sbt_addr(struct kk_device *dev);
 uint64_t kk_as_cmd_use_sbt_dir(struct kk_cmd_buffer *cmd);
+void kk_as_track_buffer_copy(struct kk_cmd_buffer *cmd, uint64_t src_va,
+                             uint64_t dst_va, uint64_t size);
 #endif

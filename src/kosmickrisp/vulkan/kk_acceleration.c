@@ -18,6 +18,8 @@
 #include "util/list.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
+#include "util/rand_xor.h"
 #include "util/simple_mtx.h"
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
@@ -74,9 +76,9 @@ struct kk_as_sbt_entry_rec {
 };
 
 #define KK_AS_TOP_CACHE_SIZE     16u
-#define KK_AS_MAX_SNAPSHOTS      256u
-#define KK_AS_MAX_SNAPSHOT_BYTES (128ull << 20)
-#define KK_AS_VA_MAP_CAP         256u
+#define KK_AS_MAX_SNAPSHOTS      512u
+#define KK_AS_MAX_SNAPSHOT_BYTES (256ull << 20)
+#define KK_AS_VA_MAP_CAP         512u
 
 #define KK_AS_SERIAL_MAGIC       0x4b4b4153u /* "KKAS" */
 #define KK_AS_SERIAL_VERSION     1u
@@ -111,6 +113,7 @@ struct kk_as_snapshot {
    struct kk_as_bo_ref *sbt_bo;
    uint32_t sbt_copy_elems;
    uint64_t size;
+   uint64_t accounted_bytes;
    uint32_t role;
    uint32_t build_flags;
    uint64_t update_scratch_bytes;
@@ -151,6 +154,7 @@ struct kk_as_dev_state {
    struct util_dynarray dead_bos; /* struct kk_bo * */
 
    uint64_t next_snapshot_id;
+   uint8_t compat_uuid[VK_UUID_SIZE];
    struct list_head snapshots; /* struct kk_as_snapshot, oldest first */
    uint32_t snapshot_count;
    uint64_t snapshot_bytes;
@@ -212,22 +216,40 @@ kk_as_serial_checksum(uint64_t snap_id, uint64_t des_size, uint32_t role,
 }
 
 static void
-kk_as_serial_uuids(struct kk_device *dev, uint8_t driver_uuid[VK_UUID_SIZE],
-                   uint8_t compat_uuid[VK_UUID_SIZE])
+kk_as_init_compat_uuid(struct kk_device *dev, struct kk_as_dev_state *st)
 {
+   static uint64_t device_nonce_seq = 0;
    struct kk_physical_device *pdev = kk_device_physical(dev);
-   memcpy(driver_uuid, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
-
-   static const char tag[] = "kosmickrisp-rt-v2-as-compat-v1";
+   static const char tag[] = "kosmickrisp-rt-v2-as-compat-v2";
    const uint32_t family = (uint32_t)pdev->info.gpu_apple_family;
+   uint64_t rng[2] = {0, 0};
+   s_rand_xorshift128plus(rng, true);
+   const uint64_t seq = __atomic_add_fetch(&device_nonce_seq, 1, __ATOMIC_RELAXED);
+   const uint64_t now = (uint64_t)os_time_get_nano();
+   const uintptr_t ptr = (uintptr_t)st;
+
    struct mesa_blake3 ctx;
    blake3_hash digest;
    _mesa_blake3_init(&ctx);
    _mesa_blake3_update(&ctx, tag, sizeof(tag));
    _mesa_blake3_update(&ctx, &family, sizeof(family));
    _mesa_blake3_update(&ctx, pdev->vk.properties.deviceUUID, VK_UUID_SIZE);
+   _mesa_blake3_update(&ctx, rng, sizeof(rng));
+   _mesa_blake3_update(&ctx, &seq, sizeof(seq));
+   _mesa_blake3_update(&ctx, &now, sizeof(now));
+   _mesa_blake3_update(&ctx, &ptr, sizeof(ptr));
    _mesa_blake3_final(&ctx, digest);
-   memcpy(compat_uuid, digest, VK_UUID_SIZE);
+   memcpy(st->compat_uuid, digest, VK_UUID_SIZE);
+}
+
+static void
+kk_as_serial_uuids(struct kk_device *dev, const struct kk_as_dev_state *st,
+                   uint8_t driver_uuid[VK_UUID_SIZE],
+                   uint8_t compat_uuid[VK_UUID_SIZE])
+{
+   struct kk_physical_device *pdev = kk_device_physical(dev);
+   memcpy(driver_uuid, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
+   memcpy(compat_uuid, st->compat_uuid, VK_UUID_SIZE);
 }
 
 static struct kk_as_snapshot *
@@ -478,6 +500,7 @@ kk_as_get_dev_state(struct kk_device *dev, bool create)
    }
    st->dev = dev;
    st->refs = 2; /* 1 for table, 1 for caller */
+   kk_as_init_compat_uuid(dev, st);
    pthread_mutex_init(&st->lock, NULL);
    list_inithead(&st->active_bo_refs);
    list_inithead(&st->active_dirs);
@@ -675,16 +698,38 @@ kk_as_ensure_blas_addrs_bo_locked(struct kk_device *dev, struct kk_as *as,
    return true;
 }
 
+static void
+kk_as_va_map_record_locked(struct kk_as_dev_state *st, uint64_t dst_va,
+                           uint64_t snapshot_id)
+{
+   st->va_map[st->va_map_head] = (struct kk_as_serial_pending){
+      .dst_va = dst_va,
+      .snapshot_id = snapshot_id,
+   };
+   st->va_map_head = (st->va_map_head + 1u) % KK_AS_VA_MAP_CAP;
+   if (st->va_map_count < KK_AS_VA_MAP_CAP)
+      st->va_map_count++;
+}
+
 static bool
 kk_as_snapshot_register(struct kk_as_dev_state *st, struct kk_as_snapshot *snap,
-                        uint64_t dst_va)
+                        uint64_t dst_va, VkResult *err_out)
 {
-   struct list_head evicted;
-   list_inithead(&evicted);
-
    pthread_mutex_lock(&st->lock);
    if (st->finished) {
       pthread_mutex_unlock(&st->lock);
+      if (err_out)
+         *err_out = VK_ERROR_OUT_OF_HOST_MEMORY;
+      return false;
+   }
+
+   /* Hard budget enforcement: never silently evict live serialized blobs. */
+   if (st->snapshot_count >= KK_AS_MAX_SNAPSHOTS ||
+       snap->accounted_bytes > KK_AS_MAX_SNAPSHOT_BYTES ||
+       st->snapshot_bytes > KK_AS_MAX_SNAPSHOT_BYTES - snap->accounted_bytes) {
+      pthread_mutex_unlock(&st->lock);
+      if (err_out)
+         *err_out = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       return false;
    }
 
@@ -692,37 +737,13 @@ kk_as_snapshot_register(struct kk_as_dev_state *st, struct kk_as_snapshot *snap,
    if (snap->id == 0)
       snap->id = ++st->next_snapshot_id;
 
-   /* Evict oldest snapshots if adding this one exceeds count or memory cap. */
-   while (!list_is_empty(&st->snapshots) &&
-          (st->snapshot_count >= KK_AS_MAX_SNAPSHOTS ||
-           snap->size > KK_AS_MAX_SNAPSHOT_BYTES ||
-           st->snapshot_bytes > KK_AS_MAX_SNAPSHOT_BYTES - snap->size)) {
-      struct kk_as_snapshot *old =
-         list_first_entry(&st->snapshots, struct kk_as_snapshot, link);
-      list_del(&old->link);
-      st->snapshot_count--;
-      st->snapshot_bytes -= MIN2(st->snapshot_bytes, old->size);
-      list_addtail(&old->link, &evicted);
-   }
-
    kk_as_snapshot_ref(snap);
    list_addtail(&snap->link, &st->snapshots);
    st->snapshot_count++;
-   st->snapshot_bytes += snap->size;
+   st->snapshot_bytes += snap->accounted_bytes;
 
-   st->va_map[st->va_map_head] = (struct kk_as_serial_pending){
-      .dst_va = dst_va,
-      .snapshot_id = snap->id,
-   };
-   st->va_map_head = (st->va_map_head + 1u) % KK_AS_VA_MAP_CAP;
-   if (st->va_map_count < KK_AS_VA_MAP_CAP)
-      st->va_map_count++;
+   kk_as_va_map_record_locked(st, dst_va, snap->id);
    pthread_mutex_unlock(&st->lock);
-
-   list_for_each_entry_safe(struct kk_as_snapshot, old, &evicted, link) {
-      list_del(&old->link);
-      kk_as_snapshot_unref(old);
-   }
    return true;
 }
 
@@ -765,15 +786,18 @@ kk_as_va_map_lookup(struct kk_as_dev_state *st, uint64_t va)
    return id;
 }
 
-static uint64_t
-kk_as_read_serial_snapshot_from_regions(struct kk_device *dev, uint64_t src_va)
+static bool
+kk_as_read_serial_payload_from_regions(struct kk_device *dev,
+                                       const struct kk_as_dev_state *st,
+                                       uint64_t src_va,
+                                       struct kk_as_serial_payload *payload_out)
 {
    struct kosm_device *bridge = dev->mtl_handle;
    uint8_t exp_driver[VK_UUID_SIZE];
    uint8_t exp_compat[VK_UUID_SIZE];
-   kk_as_serial_uuids(dev, exp_driver, exp_compat);
+   kk_as_serial_uuids(dev, st, exp_driver, exp_compat);
 
-   uint64_t snapshot_id = 0;
+   bool valid = false;
    pthread_mutex_lock(&bridge->mem_lock);
    for (uint32_t id = 1; id < bridge->k.regions_count; id++) {
       struct kosm_region *r = bridge->regions[id];
@@ -820,11 +844,90 @@ kk_as_read_serial_snapshot_from_regions(struct kk_device *dev, uint64_t src_va)
       if (payload.checksum != exp_cksum)
          break;
 
-      snapshot_id = payload.snapshot_id;
+      *payload_out = payload;
+      valid = true;
       break;
    }
    pthread_mutex_unlock(&bridge->mem_lock);
-   return snapshot_id;
+   return valid;
+}
+
+void
+kk_as_track_buffer_copy(struct kk_cmd_buffer *cmd, uint64_t src_va,
+                        uint64_t dst_va, uint64_t size)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, false);
+   if (!st)
+      return;
+
+   uint64_t src_snap = 0;
+   bool found_src = false;
+
+   /* Check same-CB pending serializations first. */
+   const uint32_t pend_count = util_dynarray_num_elements(
+      &cmd->as_serial_pending, struct kk_as_serial_pending);
+   if (pend_count > 0) {
+      const struct kk_as_serial_pending *pends =
+         util_dynarray_begin(&cmd->as_serial_pending);
+      for (uint32_t i = pend_count; i > 0; i--) {
+         if (pends[i - 1].dst_va == src_va) {
+            src_snap = pends[i - 1].snapshot_id;
+            found_src = true;
+            break;
+         }
+      }
+   }
+
+   if (!found_src) {
+      struct kk_as_serial_payload payload = {0};
+      const bool cpu_ok =
+         kk_as_read_serial_payload_from_regions(dev, st, src_va, &payload);
+      const uint64_t va_id = kk_as_va_map_lookup(st, src_va);
+      if (cpu_ok && payload.snapshot_id >= va_id)
+         src_snap = payload.snapshot_id;
+      else if (va_id)
+         src_snap = va_id;
+   }
+
+   /* If dst_va previously held a pending serialized blob and is now
+    * overwritten by a non-AS copy, record a tombstone (0) so Tier 1 does not
+    * return the stale snapshot. If src_va holds a serialized blob, propagate
+    * its snapshot_id to dst_va for same-CB CopyBuffer -> Deserialize. */
+   bool dst_had_entry = false;
+   if (pend_count > 0) {
+      const struct kk_as_serial_pending *pends =
+         util_dynarray_begin(&cmd->as_serial_pending);
+      for (uint32_t i = pend_count; i > 0; i--) {
+         if (pends[i - 1].dst_va >= dst_va &&
+             pends[i - 1].dst_va - dst_va < size) {
+            dst_had_entry = true;
+            break;
+         }
+      }
+   }
+
+   if (src_snap != 0) {
+      struct kk_as_serial_pending *slot = util_dynarray_grow(
+         &cmd->as_serial_pending, struct kk_as_serial_pending, 1);
+      if (slot) {
+         slot->dst_va = dst_va;
+         slot->snapshot_id = src_snap;
+      }
+      pthread_mutex_lock(&st->lock);
+      if (!st->finished)
+         kk_as_va_map_record_locked(st, dst_va, src_snap);
+      pthread_mutex_unlock(&st->lock);
+   } else if (dst_had_entry) {
+      struct kk_as_serial_pending *slot = util_dynarray_grow(
+         &cmd->as_serial_pending, struct kk_as_serial_pending, 1);
+      if (slot) {
+         slot->dst_va = dst_va;
+         slot->snapshot_id = 0;
+      }
+   }
+
+   kk_as_dev_state_unref(st);
 }
 
 static inline void
@@ -2661,15 +2764,27 @@ kk_CmdCopyAccelerationStructureToMemoryKHR(
                                           : NULL;
    uint32_t *conv_copy = NULL;
    uint32_t conv_words = 0;
+   bool conv_oom = false;
    if (src->converted_geoms && src->converted_words) {
       conv_copy = malloc((size_t)src->converted_words * sizeof(uint32_t));
-      if (conv_copy) {
+      if (!conv_copy) {
+         conv_oom = true;
+      } else {
          memcpy(conv_copy, src->converted_geoms,
                 (size_t)src->converted_words * sizeof(uint32_t));
          conv_words = src->converted_words;
       }
    }
    simple_mtx_unlock(&src->lock);
+
+   if (conv_oom) {
+      if (src_sbt)
+         mtl_release(src_sbt);
+      if (src_addrs)
+         mtl_release(src_addrs);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
 
    if (!built || (role != KOSM_AS2_BOTTOM && role != KOSM_AS2_TOP)) {
       if (src_sbt)
@@ -2746,6 +2861,9 @@ kk_CmdCopyAccelerationStructureToMemoryKHR(
    snap->sbt_bo = snap_sbt;
    snap->sbt_copy_elems = sbt_copy_elems;
    snap->size = snap_size;
+   snap->accounted_bytes = snap_size +
+                           (uint64_t)sbt_copy_elems * sizeof(uint32_t) +
+                           (uint64_t)conv_words * sizeof(uint32_t);
    snap->role = role;
    snap->build_flags = build_flags;
    snap->update_scratch_bytes = update_sc;
@@ -2754,8 +2872,11 @@ kk_CmdCopyAccelerationStructureToMemoryKHR(
    snap->converted_geoms = conv_copy;
    snap->converted_words = conv_words;
 
-   const uint64_t dst_va = pInfo->dst.deviceAddress;
-   if (!kk_as_snapshot_register(st, snap, dst_va)) {
+   /* Reserve the pending entry before registering so allocation failure leaves
+    * device state untouched (important under 32-bit / WoW64 pressure). */
+   struct kk_as_serial_pending *pend_slot = util_dynarray_grow(
+      &cmd->as_serial_pending, struct kk_as_serial_pending, 1);
+   if (!pend_slot) {
       kk_as_snapshot_unref(snap);
       if (src_sbt)
          mtl_release(src_sbt);
@@ -2765,13 +2886,29 @@ kk_CmdCopyAccelerationStructureToMemoryKHR(
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
+
+   const uint64_t dst_va = pInfo->dst.deviceAddress;
+   VkResult reg_err = VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (!kk_as_snapshot_register(st, snap, dst_va, &reg_err)) {
+      (void)util_dynarray_pop(&cmd->as_serial_pending,
+                              struct kk_as_serial_pending);
+      kk_as_snapshot_unref(snap);
+      if (src_sbt)
+         mtl_release(src_sbt);
+      if (src_addrs)
+         mtl_release(src_addrs);
+      kk_as_dev_state_unref(st);
+      vk_command_buffer_set_error(&cmd->vk, reg_err);
+      return;
+   }
+
+   uint8_t driver_uuid[VK_UUID_SIZE];
+   uint8_t compat_uuid[VK_UUID_SIZE];
+   kk_as_serial_uuids(dev, st, driver_uuid, compat_uuid);
    kk_as_dev_state_unref(st);
 
-   struct kk_as_serial_pending pend = {
-      .dst_va = dst_va,
-      .snapshot_id = snap->id,
-   };
-   util_dynarray_append(&cmd->as_serial_pending, pend);
+   pend_slot->dst_va = dst_va;
+   pend_slot->snapshot_id = snap->id;
 
    if (src_sbt)
       kosm_cmdbuf_retain(cmd->metal.cmd_buf, src_sbt);
@@ -2795,9 +2932,6 @@ kk_CmdCopyAccelerationStructureToMemoryKHR(
 
    kosm_s_copy_as(enc, KOSM_AS2_CLONE, src->host, snap->host);
 
-   uint8_t driver_uuid[VK_UUID_SIZE];
-   uint8_t compat_uuid[VK_UUID_SIZE];
-   kk_as_serial_uuids(dev, driver_uuid, compat_uuid);
    uint64_t uuid0 = 0, uuid1 = 0, uuid2 = 0, uuid3 = 0;
    memcpy(&uuid0, driver_uuid + 0, 8);
    memcpy(&uuid1, driver_uuid + 8, 8);
@@ -2857,8 +2991,10 @@ kk_CmdCopyMemoryToAccelerationStructureKHR(
 
    const uint64_t src_va = pInfo->src.deviceAddress;
    uint64_t snapshot_id = 0;
+   struct kk_as_serial_payload cpu_payload = {0};
+   bool have_cpu_payload = false;
 
-   /* Tier 1: same-command-buffer pending Serialize -> Barrier -> Deserialize. */
+   /* Tier 1: same-command-buffer pending Serialize/Copy -> Barrier -> Deserialize. */
    const uint32_t pend_count = util_dynarray_num_elements(
       &cmd->as_serial_pending, struct kk_as_serial_pending);
    if (pend_count > 0) {
@@ -2872,21 +3008,49 @@ kk_CmdCopyMemoryToAccelerationStructureKHR(
       }
    }
 
-   /* Tier 2: CPU-mapped guest region (cross-CB, host memcpy, or host-patched
-    * TLAS bottom-level handles). */
-   if (!snapshot_id)
-      snapshot_id = kk_as_read_serial_snapshot_from_regions(dev, src_va);
-
-   /* Tier 3: device-wide VA map fallback (device-local private buffer or
-    * pipelined cross-CB submission). */
-   if (!snapshot_id)
-      snapshot_id = kk_as_va_map_lookup(st, src_va);
+   /* Tier 2 & 3: CPU-mapped guest region vs device-wide VA map; pick the newer
+    * monotonic snapshot_id when both match so pipelined overwrites win over
+    * older executed bytes while host-copied buffers resolve from CPU bytes. */
+   if (!snapshot_id) {
+      const bool cpu_ok =
+         kk_as_read_serial_payload_from_regions(dev, st, src_va, &cpu_payload);
+      const uint64_t va_id = kk_as_va_map_lookup(st, src_va);
+      if (cpu_ok && cpu_payload.snapshot_id >= va_id) {
+         snapshot_id = cpu_payload.snapshot_id;
+         have_cpu_payload = true;
+      } else if (va_id) {
+         snapshot_id = va_id;
+      }
+   }
 
    struct kk_as_snapshot *snap = kk_as_snapshot_find(st, snapshot_id);
    kk_as_dev_state_unref(st);
    if (!snap) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
+   }
+
+   if (have_cpu_payload &&
+       (snap->role != cpu_payload.role ||
+        snap->size != cpu_payload.deserialized_size ||
+        snap->instance_count != cpu_payload.instance_count)) {
+      kk_as_snapshot_unref(snap);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   /* Pre-allocate converted_geoms copy outside dst->lock so OOM never leaves
+    * dst with partial metadata. */
+   uint32_t *new_conv = NULL;
+   if (snap->converted_geoms && snap->converted_words) {
+      new_conv = malloc((size_t)snap->converted_words * sizeof(uint32_t));
+      if (!new_conv) {
+         kk_as_snapshot_unref(snap);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      memcpy(new_conv, snap->converted_geoms,
+             (size_t)snap->converted_words * sizeof(uint32_t));
    }
 
    struct kk_as_bo_ref *dst_sbt = NULL;
@@ -2933,11 +3097,14 @@ kk_CmdCopyMemoryToAccelerationStructureKHR(
          dst->update_scratch_bytes = snap->update_scratch_bytes;
          dst->geom_count = snap->geom_count;
          dst->sbt_count = snap->instance_count;
-         kk_as_set_converted_geoms(dst, snap->converted_geoms,
-                                   snap->converted_words);
+         free(dst->converted_geoms);
+         dst->converted_geoms = new_conv;
+         dst->converted_words = new_conv ? snap->converted_words : 0;
+         new_conv = NULL;
       }
    }
    simple_mtx_unlock(&dst->lock);
+   free(new_conv);
 
    if (drop_sbt) {
       kk_as_sbt_remove(dev, dst->resource);
@@ -3015,9 +3182,14 @@ kk_GetDeviceAccelerationStructureCompatibilityKHR(
        !pVersionInfo->pVersionData)
       return;
 
+   struct kk_as_dev_state *st = kk_as_get_dev_state(dev, true);
+   if (!st)
+      return;
+
    uint8_t exp_driver[VK_UUID_SIZE];
    uint8_t exp_compat[VK_UUID_SIZE];
-   kk_as_serial_uuids(dev, exp_driver, exp_compat);
+   kk_as_serial_uuids(dev, st, exp_driver, exp_compat);
+   kk_as_dev_state_unref(st);
 
    const uint8_t *ver = pVersionInfo->pVersionData;
    if (memcmp(ver, exp_driver, VK_UUID_SIZE) == 0 &&
@@ -3083,13 +3255,15 @@ kk_CmdWriteAccelerationStructuresPropertiesKHR(
          return;
       }
 
+      if (accelerationStructureCount > UINT32_MAX / sizeof(uint64_t) ||
+          (size_t)accelerationStructureCount > SIZE_MAX / sizeof(uint64_t)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+
       uint64_t stack_sizes[16];
       uint64_t *sizes = stack_sizes;
       if (accelerationStructureCount > ARRAY_SIZE(stack_sizes)) {
-         if ((size_t)accelerationStructureCount > SIZE_MAX / sizeof(uint64_t)) {
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-            return;
-         }
          sizes = malloc((size_t)accelerationStructureCount * sizeof(uint64_t));
          if (!sizes) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -3113,7 +3287,7 @@ kk_CmdWriteAccelerationStructuresPropertiesKHR(
       }
 
       struct kk_ptr sizes_ptr = kk_pool_upload(
-         cmd, sizes, (size_t)accelerationStructureCount * sizeof(uint64_t), 8u);
+         cmd, sizes, (uint32_t)((size_t)accelerationStructureCount * sizeof(uint64_t)), 8u);
       if (sizes != stack_sizes)
          free(sizes);
       if (unlikely(!sizes_ptr.gpu))

@@ -111,20 +111,24 @@ failed=0
 
 if [ "$check_kill_switch" -eq 1 ]; then
     set +e
-    KK_KOSM_RT_PIPELINE=0 ./rt_pipeline --check-kill-switch
+    env -u KK_KOSM_RAY_QUERY KK_KOSM_RT_PIPELINE=0 ./rt_pipeline --check-kill-switch
     rc_off=$?
-    env -u KK_KOSM_RT_PIPELINE ./rt_pipeline --check-default-on
+    env -u KK_KOSM_RT_PIPELINE KK_KOSM_RAY_QUERY=0 ./rt_pipeline --check-kill-switch
+    rc_rq_off=$?
+    env -u KK_KOSM_RT_PIPELINE -u KK_KOSM_RAY_QUERY ./rt_pipeline --check-default-on
     rc_on=$?
     set -e
-    if [ "$rc_off" -eq 0 ] && [ "$rc_on" -eq 0 ]; then
+    if [ "$rc_off" -eq 0 ] && [ "$rc_rq_off" -eq 0 ] && [ "$rc_on" -eq 0 ]; then
         echo "PASS: kill-switch"
         passed=$((passed + 1))
-    elif [ "$rc_off" -eq 77 ] || [ "$rc_on" -eq 77 ]; then
+    elif { [ "$rc_off" -ne 0 ] && [ "$rc_off" -ne 77 ]; } ||
+         { [ "$rc_rq_off" -ne 0 ] && [ "$rc_rq_off" -ne 77 ]; } ||
+         { [ "$rc_on" -ne 0 ] && [ "$rc_on" -ne 77 ]; }; then
+        echo "FAIL: kill-switch (rc_off=$rc_off rc_rq_off=$rc_rq_off rc_on=$rc_on)" >&2
+        failed=$((failed + 1))
+    else
         echo "SKIP: kill-switch"
         skipped=$((skipped + 1))
-    else
-        echo "FAIL: kill-switch (rc_off=$rc_off rc_on=$rc_on)" >&2
-        failed=$((failed + 1))
     fi
 fi
 

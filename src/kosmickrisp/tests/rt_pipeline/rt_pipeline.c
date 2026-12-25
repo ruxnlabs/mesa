@@ -3369,6 +3369,53 @@ case_as_serialize(const struct ctx *c)
    CHECK(res[3].hit == 2u, "deserialized ray 3 expected miss, got %u",
          res[3].hit);
 
+   /* Build a brand-new TLAS directly over the deserialized BLASes A2 & B2 and
+    * trace rays against it to prove deserialized BLASes are independently valid. */
+   VkAccelerationStructureInstanceKHR insts_deser[3] = {
+      make_inst(mat_scale_translate(1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f), 11u, 0u,
+                blasA2.addr),
+      make_inst(mat_scale_translate(2.0f, 3.0f, 1.0f, 30.0f, 5.0f, 1.0f), 22u,
+                0u, blasA2.addr),
+      make_inst(mat_scale_translate(1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f), 33u, 0u,
+                blasB2.addr),
+   };
+   struct accel tlas_deser_blas = build_tlas(c, 3, insts_deser);
+   memset(out_buf.map, 0, 4 * sizeof(struct tri_ray_out));
+   VkWriteDescriptorSetAccelerationStructureKHR as_w2 = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+      .accelerationStructureCount = 1,
+      .pAccelerationStructures = &tlas_deser_blas.handle,
+   };
+   VkWriteDescriptorSet write_tlas2 = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .pNext = &as_w2,
+      .dstSet = ds,
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+   };
+   vkUpdateDescriptorSets(c->dev, 1, &write_tlas2, 0, NULL);
+
+   cmd = cmd_begin(c);
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pipe);
+   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, layout,
+                           0, 1, &ds, 0, NULL);
+   c->cmd_trace_rays(cmd, &rgen, &miss, &hit, &empty, 4, 1, 1);
+   cmd_submit_wait(c, cmd);
+
+   CHECK(res[0].hit == 1u && res[0].custom_index == 11u,
+         "deserialized BLAS ray 0 failed: hit=%u custom=%u",
+         res[0].hit, res[0].custom_index);
+   CHECK(res[1].hit == 1u && res[1].custom_index == 33u,
+         "deserialized BLAS ray 1 failed: hit=%u custom=%u",
+         res[1].hit, res[1].custom_index);
+   CHECK(res[2].hit == 1u && res[2].custom_index == 22u,
+         "deserialized BLAS ray 2 failed: hit=%u custom=%u",
+         res[2].hit, res[2].custom_index);
+   CHECK(res[3].hit == 2u, "deserialized BLAS ray 3 expected miss, got %u",
+         res[3].hit);
+
+   as_destroy(c, &tlas_deser_blas);
    vkDestroyDescriptorPool(c->dev, dpool, NULL);
    vkDestroyPipeline(c->dev, pipe, NULL);
    vkDestroyShaderModule(c->dev, m_rgen, NULL);

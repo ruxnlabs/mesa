@@ -176,6 +176,18 @@ kk_rt_preprocess_stage(struct kk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_lower_memory_model);
+   /* Promote shaderRecordEXT (nir_var_mem_constant) to nir_var_mem_global so
+    * reads lower to coherent AIR_AS_DEVICE loads alongside SBT handle loads. */
+   {
+      bool promoted_const = false;
+      nir_foreach_variable_with_modes(var, nir, nir_var_mem_constant) {
+         var->data.mode = nir_var_mem_global;
+         promoted_const = true;
+      }
+      if (promoted_const)
+         nir_fixup_deref_modes(nir);
+   }
+
    NIR_PASS(_, nir, nir_lower_explicit_io,
             nir_var_mem_global | nir_var_mem_constant,
             nir_address_format_64bit_global);
@@ -1326,17 +1338,22 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                   nir_def *cand_t = nir_rq_load(
                      b, 1, 32, &rq_c->def, .committed = false,
                      .ray_query_value = nir_ray_query_value_intersection_t);
+                  nir_def *front = nir_rq_load(
+                     b, 1, 1, &rq_c->def, .committed = false,
+                     .ray_query_value = nir_ray_query_value_intersection_front_face);
                   nir_def *bary = nir_rq_load(
                      b, 2, 32, &rq_c->def, .committed = false,
                      .ray_query_value = nir_ray_query_value_intersection_barycentrics);
 
                   /* Deduplicate hardware ray-triangle intersection rounding
                    * differences (1-4 ULPs) on shared edges/vertices of
-                   * watertight meshes: if an adjacent triangle on a shared
-                   * edge was already committed at comm_t >= cand_t within
-                   * 4 ULPs, skip re-invoking AnyHit on the edge duplicate.
-                   * Interior hits, ignoreIntersectionEXT (comm_type == 0),
-                   * opaque triangles, and AABBs are unaffected. */
+                   * watertight meshes: if an adjacent triangle with the same
+                   * hit SBT record and facing on a shared edge was already
+                   * committed at comm_t >= cand_t within 4 ULPs, skip
+                   * re-invoking AnyHit on the edge duplicate. Interior hits,
+                   * different hit groups/facing, ignoreIntersectionEXT
+                   * (comm_type == 0), opaque triangles, and AABBs are
+                   * unaffected. */
                   nir_def *cur_comm_type = nir_rq_load(
                      b, 1, 32, &rq_c->def, .committed = true,
                      .ray_query_value = nir_ray_query_value_intersection_type);
@@ -1353,12 +1370,21 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                      b, nir_ieq_imm(b, cur_comm_type, 1),
                      nir_iand(b, nir_fge_imm(b, cand_t, 0.0f), cand_on_edge));
 
-                  nir_def *dup_hit = nir_imm_false(b);
+                  nir_def *no_dup = nir_imm_false(b);
+                  nir_def *dup_hit = no_dup;
                   nir_push_if(b, check_dup);
                   {
                      nir_def *comm_t = nir_rq_load(
                         b, 1, 32, &rq_c->def, .committed = true,
                         .ray_query_value = nir_ray_query_value_intersection_t);
+                     nir_def *comm_front = nir_rq_load(
+                        b, 1, 1, &rq_c->def, .committed = true,
+                        .ray_query_value = nir_ray_query_value_intersection_front_face);
+                     nir_def *comm_geom_idx = nir_rq_load(
+                        b, 1, 32, &rq_c->def, .committed = true,
+                        .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+                     nir_def *comm_sbt_idx =
+                        compute_hit_sbt_index(b, v, comm_geom_idx, true);
                      nir_def *comm_bary = nir_rq_load(
                         b, 2, 32, &rq_c->def, .committed = true,
                         .ray_query_value = nir_ray_query_value_intersection_barycentrics);
@@ -1373,20 +1399,19 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                      nir_def *u_cand = nir_iand_imm(b, cand_t, 0x7fffffffu);
                      nir_def *ulps_ok =
                         nir_ule_imm(b, nir_isub(b, u_comm, u_cand), 4u);
-                     dup_hit = nir_iand(b, nir_fge(b, comm_t, cand_t),
-                                        nir_iand(b, ulps_ok, comm_on_edge));
+                     nir_def *same_group_and_face =
+                        nir_iand(b, nir_ieq(b, comm_sbt_idx, sbt_idx),
+                                 nir_ieq(b, comm_front, front));
+                     dup_hit = nir_iand(
+                        b, nir_iand(b, nir_fge(b, comm_t, cand_t), same_group_and_face),
+                        nir_iand(b, ulps_ok, comm_on_edge));
                   }
                   nir_push_else(b, NULL);
                   nir_pop_if(b, NULL);
-                  nir_def *skip_edge_dup =
-                     nir_if_phi(b, dup_hit, nir_imm_false(b));
+                  nir_def *skip_edge_dup = nir_if_phi(b, dup_hit, no_dup);
 
                   nir_push_if(b, nir_inot(b, skip_edge_dup));
                   {
-                     nir_def *front = nir_rq_load(
-                        b, 1, 1, &rq_c->def, .committed = false,
-                        .ray_query_value = nir_ray_query_value_intersection_front_face);
-
                      nir_def *cand_attrib_addr = nir_iadd_imm(
                         b, nir_load_var(b, v->worker_stack_base),
                         KK_RT_WORKER_CAND_ATTRIB_OFF);
