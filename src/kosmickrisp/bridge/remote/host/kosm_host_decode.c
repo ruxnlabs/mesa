@@ -184,12 +184,12 @@ buf_range_end(uint64_t gpu, uint64_t size)
 static bool
 buf_range_add(struct kh_ctx *c, struct kh_obj *o)
 {
-   pthread_mutex_lock(&c->buf_lock);
+   pthread_rwlock_wrlock(&c->buf_lock);
    if (c->buf_count == c->buf_cap) {
       uint32_t cap = c->buf_cap ? c->buf_cap * 2 : 64;
       struct kh_buf_range *m = realloc(c->bufs, cap * sizeof(*m));
       if (!m) {
-         pthread_mutex_unlock(&c->buf_lock);
+         pthread_rwlock_unlock(&c->buf_lock);
          return false;
       }
       c->bufs = m;
@@ -213,14 +213,14 @@ buf_range_add(struct kh_ctx *c, struct kh_obj *o)
    c->buf_count++;
    for (uint32_t i = lo + 1; i < c->buf_count && c->bufs[i].max_end < max_end; i++)
       c->bufs[i].max_end = max_end;
-   pthread_mutex_unlock(&c->buf_lock);
+   pthread_rwlock_unlock(&c->buf_lock);
    return true;
 }
 
 static void
 buf_range_remove(struct kh_ctx *c, struct kh_obj *o)
 {
-   pthread_mutex_lock(&c->buf_lock);
+   pthread_rwlock_wrlock(&c->buf_lock);
    uint32_t lo = 0, hi = c->buf_count;
    while (lo < hi) {
       uint32_t mid = lo + (hi - lo) / 2;
@@ -247,7 +247,7 @@ buf_range_remove(struct kh_ctx *c, struct kh_obj *o)
          break;
       }
    }
-   pthread_mutex_unlock(&c->buf_lock);
+   pthread_rwlock_unlock(&c->buf_lock);
 }
 
 static bool
@@ -546,13 +546,19 @@ kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
    bury_grave(c, g);
 }
 
-/* ring thread: release what no commit uses any more */
+/* ring thread: release what no commit uses any more. When max_graves or
+ * max_regions is non-zero, stop after that budget and set c->reap_more so
+ * the ring thread yields back to K_SHOW / COMMIT between chunks. */
 void
-kh_reap(struct kh_ctx *c)
+kh_reap_budget(struct kh_ctx *c, uint32_t max_graves, uint32_t max_regions)
 {
-   if (!atomic_load_explicit(&c->has_graves, memory_order_acquire))
+   if (!atomic_load_explicit(&c->has_graves, memory_order_acquire)) {
+      c->reap_more = false;
       return;
+   }
    struct kh_grave *ready = NULL, **tail = &ready;
+   bool more_ready = false;
+   uint32_t n_graves = 0, n_regions = 0;
    pthread_mutex_lock(&c->compl_lock);
    const uint64_t seq = atomic_load_explicit(&c->reap_seq, memory_order_relaxed);
    const uint64_t unpin_seq = atomic_load_explicit(&c->host->vk_unpin_seq, memory_order_acquire);
@@ -591,15 +597,27 @@ kh_reap(struct kh_ctx *c)
          p = &g->next;
          continue;
       }
+      if ((max_graves && n_graves >= max_graves) ||
+          (max_regions && g->region && n_regions >= max_regions)) {
+         more_ready = true;
+         break;
+      }
       *p = g->next;
       g->next = NULL;
       *tail = g;
       tail = &g->next;
+      n_graves++;
+      if (g->region)
+         n_regions++;
    }
-   c->graves_tail = p; /* the next of the last grave kept, or &graves */
+   if (!*p)
+      c->graves_tail = p; /* the next of the last grave kept, or &graves */
    atomic_store_explicit(&c->has_graves, c->graves != NULL, memory_order_release);
-   c->reap_seen = seq;
-   c->vk_unpin_seen = unpin_seq;
+   c->reap_more = more_ready;
+   if (!more_ready) {
+      c->reap_seen = seq;
+      c->vk_unpin_seen = unpin_seq;
+   }
    pthread_mutex_unlock(&c->compl_lock);
 
    bool freed = false;
@@ -624,7 +642,7 @@ kh_reap(struct kh_ctx *c)
     * surface would keep the surface's pages from going back to the guest
     * (a surface of the helper's own is answered free only when Metal has
     * let go of everything over it). Committed here, as at a COMMIT. */
-   if (released && c->residency_dirty && c->residency) {
+   if (released && (!more_ready || freed) && c->residency_dirty && c->residency) {
       mtl_residency_set_commit(c->residency);
       c->residency_dirty = false;
    }
@@ -633,6 +651,12 @@ kh_reap(struct kh_ctx *c)
                             c->pending_free_seq, memory_order_release);
       kh_maybe_irq(c, KOSM_WAIT_CLOSE);
    }
+}
+
+void
+kh_reap(struct kh_ctx *c)
+{
+   kh_reap_budget(c, 0, 0);
 }
 
 /* ------------------------------------------------------------------------
@@ -721,6 +745,13 @@ region_publish(struct kh_ctx *c, struct kh_region *r)
       c->residency_dirty = true;
    }
    atomic_store_explicit(&c->regions[r->id], r, memory_order_release);
+   uint32_t want = r->id + 1;
+   uint32_t cur = atomic_load_explicit(&c->regions_hi, memory_order_relaxed);
+   while (want > cur &&
+          !atomic_compare_exchange_weak_explicit(&c->regions_hi, &cur, want,
+                                                 memory_order_release,
+                                                 memory_order_relaxed))
+      ;
 }
 
 static void
@@ -3467,7 +3498,10 @@ addr_resolve_aligned(struct kh_stream *s, uint64_t addr, uint64_t bytes, uint32_
          }
       }
    }
-   for (uint32_t i = 0; i < s->c->regions_count; i++) {
+   uint32_t regions_hi = atomic_load_explicit(&s->c->regions_hi, memory_order_acquire);
+   if (regions_hi > s->c->regions_count)
+      regions_hi = s->c->regions_count;
+   for (uint32_t i = 0; i < regions_hi; i++) {
       r = kh_region_get(s->c, i);
       if (r && r->buffer && r->gpu && addr >= r->gpu && bytes <= r->size &&
           addr - r->gpu <= r->size - bytes) {
@@ -3477,7 +3511,7 @@ addr_resolve_aligned(struct kh_stream *s, uint64_t addr, uint64_t bytes, uint32_
          return KOSM_ERR_NONE;
       }
    }
-   pthread_mutex_lock(&s->c->buf_lock);
+   pthread_rwlock_rdlock(&s->c->buf_lock);
    uint32_t lo = 0, hi = s->c->buf_count;
    while (lo < hi) {
       uint32_t mid = lo + (hi - lo) / 2;
@@ -3504,11 +3538,11 @@ addr_resolve_aligned(struct kh_stream *s, uint64_t addr, uint64_t bytes, uint32_
          }
          if (buffer)
             *buffer = b.obj->mtl;
-         pthread_mutex_unlock(&s->c->buf_lock);
+         pthread_rwlock_unlock(&s->c->buf_lock);
          return KOSM_ERR_NONE;
       }
    }
-   pthread_mutex_unlock(&s->c->buf_lock);
+   pthread_rwlock_unlock(&s->c->buf_lock);
    return KOSM_ERR_REGION;
 }
 

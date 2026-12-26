@@ -64,6 +64,11 @@ bool mtl_device_get_fault(mtl_device *dev, struct mtl_device_fault *fault);
 /* Live surface tokens created by the calling process on Windows; -ENOSYS elsewhere. */
 int mtl_device_query_my_surfaces(mtl_device *dev, void *entries,
                                  uint32_t max_entries, uint32_t *total_out);
+#ifdef _WIN32
+/* Cross-process Local\RuxnSurfSync2 swapchain hooks for Windows Vulkan WSI. */
+void mtl_device_win_surfsync_acquire(mtl_device *dev, uint64_t surface_token);
+void mtl_device_win_surfsync_present(mtl_device *dev, uint64_t surface_token);
+#endif
 /* The render node the bridge of the Linux guest draws through, which the
  * device keeps; -1 where there is none. Only that bridge has it. */
 int mtl_device_get_drm_fd(mtl_device *dev);

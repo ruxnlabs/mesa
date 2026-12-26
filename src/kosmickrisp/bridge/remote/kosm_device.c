@@ -1590,6 +1590,41 @@ mtl_device_query_my_surfaces(mtl_device *device, void *entries,
    return kosm_kernel_query_my_surfaces(&dev->k, entries, max_entries,
                                         total_out);
 }
+
+void
+mtl_device_win_surfsync_acquire(mtl_device *device, uint64_t surface_token)
+{
+   struct kosm_device *dev = device;
+   if (!dev || !surface_token)
+      return;
+   uint32_t rctx = 0, rqueue = 0, rser = 0;
+   uint64_t rcno = 0;
+   if (!kosm_wsi_win_surfsync_acquire(&dev->k, surface_token, &rctx, &rqueue,
+                                      &rser, &rcno))
+      return;
+   pthread_mutex_lock(&dev->ring_lock);
+   pthread_mutex_lock(&dev->queue_lock);
+   for (uint32_t i = 0; i < KOSM_MAX_QUEUES; i++) {
+      if (dev->queues[i])
+         kosm_wsi_wait_ctx_add(&dev->queues[i]->gates, rctx, rqueue, rser, rcno);
+   }
+   pthread_mutex_unlock(&dev->queue_lock);
+   pthread_mutex_unlock(&dev->ring_lock);
+}
+
+void
+mtl_device_win_surfsync_present(mtl_device *device, uint64_t surface_token)
+{
+   struct kosm_device *dev = device;
+   if (!dev || !surface_token)
+      return;
+   pthread_mutex_lock(&dev->queue_lock);
+   uint32_t q = dev->last_queue;
+   uint64_t cno = q < KOSM_MAX_QUEUES ? dev->last_commit_no[q] : 0;
+   pthread_mutex_unlock(&dev->queue_lock);
+   if (cno)
+      kosm_wsi_win_surfsync_present(&dev->k, surface_token, q, cno);
+}
 #endif
 
 bool

@@ -472,6 +472,22 @@ mtl_device_query_my_surfaces(mtl_device *device, void *entries,
       total_out);
 }
 
+#ifdef _WIN32
+void
+mtl_device_win_surfsync_acquire(mtl_device *device, uint64_t surface_token)
+{
+   (void)device;
+   (void)surface_token;
+}
+
+void
+mtl_device_win_surfsync_present(mtl_device *device, uint64_t surface_token)
+{
+   (void)device;
+   (void)surface_token;
+}
+#endif
+
 int
 mtl_device_get_drm_fd(mtl_device *device)
 {

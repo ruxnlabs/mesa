@@ -125,6 +125,22 @@ uint32_t kosm_wsi_gates_take(struct kosm_wsi_gates *gates, uint32_t queue,
 /* Import a Windows PVG surface token as a KOSM_REGION_SURFACE. */
 int kosm_wsi_surface_import_token(struct kosm_kernel *k, uint64_t token,
                                   struct kosm_wsi_surface *out);
+/* Enqueue a direct cross-context GPU wait (KOSM_OP_QUEUE_WAIT_CTX) onto gates. */
+bool kosm_wsi_wait_ctx_add(struct kosm_wsi_gates *gates, uint32_t prod_ctx,
+                           uint32_t prod_queue, uint32_t prod_serial,
+                           uint64_t prod_commit);
+/* Local\RuxnSurfSync2 v2 cross-process swapchain surface sync on Windows:
+ * acquire reads DWM's last reader tuple (waiting for any pending uncommitted
+ * reader frame) so the caller can queue KOSM_OP_QUEUE_WAIT_CTX; present
+ * publishes Vulkan's real (ctx, queue, serial, commit_no) and stamps K_SHOW. */
+bool kosm_wsi_win_surfsync_acquire(struct kosm_kernel *k,
+                                   uint64_t surface_token,
+                                   uint32_t *prod_ctx, uint32_t *prod_queue,
+                                   uint32_t *prod_serial,
+                                   uint64_t *prod_commit);
+void kosm_wsi_win_surfsync_present(struct kosm_kernel *k,
+                                   uint64_t surface_token, uint32_t queue,
+                                   uint64_t commit_no);
 #endif
 
 #endif /* KOSM_GUEST_WSI_H */

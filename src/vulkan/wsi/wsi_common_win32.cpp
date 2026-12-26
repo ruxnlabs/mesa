@@ -957,6 +957,10 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
       }
       if (was_queued)
          wsi_wait_end(chain, WSI_WIN32_WAIT_ACQUIRE_FENCE, fencing);
+      if (chain->wsi->wsi->win32.acquire_surface &&
+          chain->images[index].dxgi.surface_token)
+         chain->wsi->wsi->win32.acquire_surface(
+            chain->base.device, chain->images[index].dxgi.surface_token);
       wsi_wait_end(chain, WSI_WIN32_WAIT_ACQUIRE, acquiring);
       *image_index = index;
       return VK_SUCCESS;
@@ -1075,6 +1079,11 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
    uint32_t image_idx =
       ((uintptr_t)image - (uintptr_t)chain->images) / sizeof(*image);
    uint32_t rect_count = damage ? damage->rectangleCount : 0;
+
+   if (chain->is_d3d11 && chain->wsi->wsi->win32.present_surface &&
+       image->dxgi.surface_token)
+      chain->wsi->wsi->win32.present_surface(chain->base.device,
+                                             image->dxgi.surface_token);
 
    if (chain->is_d3d11 && chain->present_thread_running) {
       RECT *rects = NULL;

@@ -66,7 +66,7 @@
  * startup and the number of Metal lookups per miss by default. */
 #define KOSM_PIPELINE_GENERATIONS 128
 #define KOSM_PIPELINE_STORE_MB    512
-#define KOSM_PIPELINE_LIB_CACHE_MAX 256u
+#define KOSM_PIPELINE_LIB_CACHE_MAX 1024u
 #define KOSM_PIPELINE_LIB_CACHE_BYTES (512ull << 20) /* and no more than this of blobs */
 #define KOSM_PIPELINE_ARCHIVE_QUEUE_MAX 128u
 #define KOSM_PIPELINE_STORE_VERSION "1"
@@ -142,7 +142,6 @@ struct kosm_host_pipelines {
    dispatch_group_t inflight;    /* builds, archiver work and the stats timer */
    _Atomic uint32_t archive_pending;
    uint32_t archive_queue_max;
-   _Atomic uint64_t last_idle_bump_ns;
    os_unfair_lock lib_lock;
    NSMutableDictionary<NSData *, id<MTLLibrary>> *libraries;
    NSMutableOrderedSet<NSData *> *libraries_lru;
@@ -538,21 +537,6 @@ copy_options(struct kosm_host_pipelines *p)
    return opts;
 }
 
-static void
-purge_libraries(struct kosm_host_pipelines *p)
-{
-   @autoreleasepool {
-      os_unfair_lock_lock(&p->lib_lock);
-      if (p->libraries.count > 0) {
-         [p->libraries removeAllObjects];
-         [p->libraries_lru removeAllObjects];
-         [p->library_sizes removeAllObjects];
-         p->library_bytes = 0;
-      }
-      os_unfair_lock_unlock(&p->lib_lock);
-   }
-}
-
 /* Must only run on save_queue (or during create()). */
 static bool
 ensure_archiver_locked(struct kosm_host_pipelines *p)
@@ -780,17 +764,62 @@ archive_limit(const char *name, uint64_t fallback, uint64_t max)
    return !errno && !*end && n <= max ? n : fallback;
 }
 
+static uint32_t
+pipeline_host_pcores(void)
+{
+   static _Atomic uint32_t cached;
+   uint32_t n = atomic_load_explicit(&cached, memory_order_relaxed);
+   if (n)
+      return n;
+   int total = 0;
+   int nlevels = 0;
+   size_t len = sizeof(nlevels);
+   if (sysctlbyname("hw.nperflevels", &nlevels, &len, NULL, 0) == 0 && nlevels > 0) {
+      if (nlevels > 4)
+         nlevels = 4;
+      for (int i = 0; i < nlevels; i++) {
+         char key[40], name[32] = "";
+         size_t nlen = sizeof(name) - 1;
+         snprintf(key, sizeof(key), "hw.perflevel%d.name", i);
+         if (sysctlbyname(key, name, &nlen, NULL, 0) == 0 &&
+             strcmp(name, "Efficiency") == 0)
+            continue;
+         int cnt = 0;
+         size_t clen = sizeof(cnt);
+         snprintf(key, sizeof(key), "hw.perflevel%d.physicalcpu", i);
+         if (sysctlbyname(key, &cnt, &clen, NULL, 0) == 0 && cnt > 0)
+            total += cnt;
+      }
+   }
+   if (total <= 0) {
+      len = sizeof(total);
+      if (sysctlbyname("hw.perflevel0.physicalcpu", &total, &len, NULL, 0) != 0 || total <= 0) {
+         total = 0;
+         len = sizeof(total);
+         if (sysctlbyname("hw.ncpu", &total, &len, NULL, 0) != 0 || total <= 0)
+            total = 1;
+      }
+   }
+   n = (uint32_t)total;
+   atomic_store_explicit(&cached, n, memory_order_relaxed);
+   return n;
+}
+
 static dispatch_qos_class_t
 pipeline_bg_qos(void)
 {
    const char *v = getenv("GUESTHOUSE_KOSM_BG_QOS");
-   if (v && strcmp(v, "background") == 0)
+   if (!v || !*v)
+      return pipeline_host_pcores() >= 8 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
+   if (strcmp(v, "background") == 0)
       return QOS_CLASS_BACKGROUND;
-   if (v && strcmp(v, "default") == 0)
+   if (strcmp(v, "default") == 0)
       return QOS_CLASS_DEFAULT;
-   if (v && strcmp(v, "initiated") == 0)
+   if (strcmp(v, "initiated") == 0)
       return QOS_CLASS_USER_INITIATED;
-   return QOS_CLASS_UTILITY; /* the default, as kh_bg_qos()'s, and inherit */
+   if (strcmp(v, "utility") == 0)
+      return QOS_CLASS_UTILITY;
+   return pipeline_host_pcores() >= 8 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
 }
 
 struct kosm_host_pipelines *
@@ -829,7 +858,13 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, pipeline_bg_qos(), 0));
       p->urgent = dispatch_queue_create("kosm.pipelines.urgent",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
-      p->slots = dispatch_semaphore_create(KOSM_PIPELINE_IN_FLIGHT);
+      const uint32_t pcores = pipeline_host_pcores();
+      long in_flight = KOSM_PIPELINE_IN_FLIGHT;
+      if (pcores >= 16 && in_flight < 64)
+         in_flight = 64;
+      else if (pcores >= 8 && in_flight < 48)
+         in_flight = 48;
+      p->slots = dispatch_semaphore_create(in_flight);
       p->save_queue = dispatch_queue_create("kosm.pipelines.save",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0));
       p->opened = dispatch_group_create();
@@ -904,20 +939,6 @@ library_key(const struct kosm_create_library *rec, const void *bytes,
 }
 
 static void save_later(struct kosm_host_pipelines *p);
-
-static void
-schedule_idle_purge(struct kosm_host_pipelines *p)
-{
-   uint64_t now = now_ns();
-   uint64_t prev = atomic_load_explicit(&p->last_idle_bump_ns, memory_order_relaxed);
-   if (now - prev < 250ULL * NSEC_PER_MSEC)
-      return;
-   if (!atomic_compare_exchange_strong_explicit(
-          &p->last_idle_bump_ns, &prev, now,
-          memory_order_relaxed, memory_order_relaxed))
-      return;
-   dispatch_async(p->save_queue, ^{ save_later(p); });
-}
 
 mtl_library *
 kosm_host_library_lookup(struct kosm_host_pipelines *p, const struct kosm_create_library *rec,
@@ -994,7 +1015,6 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
       }
       if (p->dump)
          objc_setAssociatedObject(lib, &dump_key_tag, k, OBJC_ASSOCIATION_RETAIN);
-      bool cached_now = false;
       os_unfair_lock_lock(&p->lib_lock);
       id<MTLLibrary> had = p->libraries[k];
       if (had) {
@@ -1012,11 +1032,8 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
             [p->libraries removeObjectForKey:evict];
             [p->libraries_lru removeObjectAtIndex:0];
          }
-         cached_now = true;
       }
       os_unfair_lock_unlock(&p->lib_lock);
-      if (cached_now)
-         schedule_idle_purge(p);
       if (p->dump && !had) {
          NSString *name = hex(key, sizeof(key));
          [[NSData dataWithBytes:bytes length:rec->size]
@@ -1055,7 +1072,6 @@ save_now(struct kosm_host_pipelines *p)
                  (unsigned long long)bytes, (unsigned long long)p->cap_bytes);
          [fm removeItemAtURL:tmp error:nil];
          release_archiver_locked(p);
-         purge_libraries(p);
          return;
       }
       /* Named by its bytes; keep prior generations since serializer resets below. */
@@ -1082,7 +1098,6 @@ save_now(struct kosm_host_pipelines *p)
       store_trim(p, to);
       attach_generation_locked(p, to, bytes);
       release_archiver_locked(p);
-      purge_libraries(p);
    }
 }
 
@@ -1092,7 +1107,8 @@ kosm_host_pipelines_save(struct kosm_host_pipelines *p)
    dispatch_sync(p->save_queue, ^{ save_now(p); });
 }
 
-/* A save and library cache purge a few seconds after the last build of a burst. */
+/* A save a few seconds after the last build of a burst. Keep the bounded
+ * LRU library cache warm across active sessions instead of purging it. */
 static void
 save_later(struct kosm_host_pipelines *p)
 {
@@ -1100,10 +1116,8 @@ save_later(struct kosm_host_pipelines *p)
    if (p->delayed_save)
       dispatch_block_cancel(p->delayed_save);
    p->delayed_save = dispatch_block_create(0, ^{
-      if (atomic_load(&p->generation) == gen && atomic_load(&p->pending) == 0) {
+      if (atomic_load(&p->generation) == gen && atomic_load(&p->pending) == 0)
          save_now(p);
-         purge_libraries(p);
-      }
    });
    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, KOSM_PIPELINE_SAVE_DELAY_S * NSEC_PER_SEC),
                   p->save_queue, p->delayed_save);

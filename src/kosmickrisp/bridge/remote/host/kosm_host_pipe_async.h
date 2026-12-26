@@ -64,7 +64,7 @@ struct kh_pipe_job {
 struct kh_pipe_lane {
    struct kosm_host *host;
    const char *name;
-   pthread_t threads[2];
+   pthread_t threads[KH_PIPE_LANE_MAX_THREADS];
    uint32_t nthreads;
    pthread_mutex_t lock;
    pthread_cond_t cond;
@@ -126,11 +126,104 @@ kh_ctx_compile_wake(struct kh_ctx *c)
    pthread_mutex_unlock(&c->compile_lock);
 }
 
+/* Move the queued job for target to the head of lane l so a blocked draw
+ * does not wait behind a long FIFO burst. Collects any still-pending upstream
+ * dependency object pointers (used only as opaque keys in upstream lanes). */
+static void
+pipe_lane_promote(struct kh_pipe_lane *l, const void *target,
+                  const void *deps_out[3], uint32_t *ndeps_out)
+{
+   uint32_t nd = 0;
+   pthread_mutex_lock(&l->lock);
+   struct kh_pipe_job *prev = NULL, *j = l->head;
+   while (j && j->obj != target) {
+      prev = j;
+      j = j->queued;
+   }
+   if (j) {
+      if (prev) {
+         prev->queued = j->queued;
+         if (l->tail == j)
+            l->tail = prev;
+         j->queued = l->head;
+         l->head = j;
+      }
+      if (deps_out) {
+         struct kh_obj *cand[3] = {NULL, NULL, NULL};
+         switch (j->kind) {
+         case KH_PIPE_JOB_FUNCTION:
+            cand[0] = j->u.fn.lib;
+            break;
+         case KH_PIPE_JOB_RENDER_PIPELINE:
+            cand[0] = j->u.render.vs;
+            cand[1] = j->u.render.fs;
+            break;
+         case KH_PIPE_JOB_MESH_PIPELINE:
+            cand[0] = j->u.mesh.of;
+            cand[1] = j->u.mesh.mf;
+            cand[2] = j->u.mesh.ff;
+            break;
+         case KH_PIPE_JOB_COMPUTE_PIPELINE:
+            cand[0] = j->u.compute.fn;
+            break;
+         case KH_PIPE_JOB_LIBRARY:
+            break;
+         }
+         for (uint32_t i = 0; i < 3; i++) {
+            if (cand[i] &&
+                atomic_load_explicit(&cand[i]->state, memory_order_acquire) == KH_OBJ_PENDING)
+               deps_out[nd++] = cand[i];
+         }
+      }
+   }
+   pthread_mutex_unlock(&l->lock);
+   if (ndeps_out)
+      *ndeps_out = nd;
+}
+
+static void
+pipe_promote(struct kh_pipe_async *pa, const struct kh_obj *o)
+{
+   if (!pa || !o)
+      return;
+   const void *fns[3] = {NULL, NULL, NULL};
+   uint32_t nfns = 0;
+   const void *libs[3] = {NULL, NULL, NULL};
+   uint32_t nlibs = 0;
+   switch (o->kind) {
+   case KH_RENDER_PIPELINE:
+   case KH_COMPUTE_PIPELINE:
+      pipe_lane_promote(&pa->lanes[KH_PIPE_LANE_PSO], o, fns, &nfns);
+      for (uint32_t i = 0; i < nfns; i++) {
+         const void *fn_libs[3] = {NULL, NULL, NULL};
+         uint32_t nl = 0;
+         pipe_lane_promote(&pa->lanes[KH_PIPE_LANE_FN], fns[i], fn_libs, &nl);
+         for (uint32_t k = 0; k < nl && nlibs < 3; k++)
+            libs[nlibs++] = fn_libs[k];
+      }
+      for (uint32_t i = 0; i < nlibs; i++)
+         pipe_lane_promote(&pa->lanes[KH_PIPE_LANE_LIB], libs[i], NULL, NULL);
+      break;
+   case KH_FUNCTION:
+      pipe_lane_promote(&pa->lanes[KH_PIPE_LANE_FN], o, libs, &nlibs);
+      for (uint32_t i = 0; i < nlibs; i++)
+         pipe_lane_promote(&pa->lanes[KH_PIPE_LANE_LIB], libs[i], NULL, NULL);
+      break;
+   case KH_LIBRARY:
+      pipe_lane_promote(&pa->lanes[KH_PIPE_LANE_LIB], o, NULL, NULL);
+      break;
+   default:
+      break;
+   }
+}
+
 bool
 kh_obj_wait_slow(struct kh_ctx *c, struct kh_obj *o)
 {
    const bool want_boost = (qos_class_self() >= QOS_CLASS_USER_INITIATED);
    const bool boosted = want_boost && kh_pipe_boost_enter(c->host);
+   if (c->host->pipe_async)
+      pipe_promote(c->host->pipe_async, o);
    uint32_t st;
    pthread_mutex_lock(&c->compile_lock);
    while ((st = atomic_load_explicit(&o->state, memory_order_acquire)) == KH_OBJ_PENDING &&
@@ -445,16 +538,20 @@ kh_pipe_async_start(struct kosm_host *h)
    if (!pa)
       goto fail;
    h->pipe_async = pa;
-   if (!pipe_lane_start(h, &pa->lanes[KH_PIPE_LANE_LIB], "kosm-pipe-lib", 2) ||
-       !pipe_lane_start(h, &pa->lanes[KH_PIPE_LANE_FN], "kosm-pipe-fn", 1) ||
-       !pipe_lane_start(h, &pa->lanes[KH_PIPE_LANE_PSO], "kosm-pipe-pso", 1)) {
+   const uint32_t pcores = kh_host_pcores();
+   const uint32_t n_lib = pcores >= 16 ? 8u : (pcores >= 8 ? 4u : 2u);
+   const uint32_t n_fn = pcores >= 16 ? 4u : (pcores >= 8 ? 2u : 1u);
+   const uint32_t n_pso = pcores >= 16 ? 8u : (pcores >= 8 ? 4u : 1u);
+   if (!pipe_lane_start(h, &pa->lanes[KH_PIPE_LANE_LIB], "kosm-pipe-lib", n_lib) ||
+       !pipe_lane_start(h, &pa->lanes[KH_PIPE_LANE_FN], "kosm-pipe-fn", n_fn) ||
+       !pipe_lane_start(h, &pa->lanes[KH_PIPE_LANE_PSO], "kosm-pipe-pso", n_pso)) {
       kh_pipe_async_stop(h);
       goto fail;
    }
    pthread_mutex_lock(&h->pipe_boost.lock);
    uint32_t nt = 0;
    for (uint32_t i = 0; i < KH_PIPE_LANES; i++) {
-      for (uint32_t j = 0; j < pa->lanes[i].nthreads && nt < 4; j++)
+      for (uint32_t j = 0; j < pa->lanes[i].nthreads && nt < KH_PIPE_MAX_WORKERS; j++)
          h->pipe_boost.threads[nt++] = pa->lanes[i].threads[j];
    }
    h->pipe_boost.nthreads = nt;
@@ -463,8 +560,8 @@ kh_pipe_async_start(struct kosm_host *h)
    const char *qname = NULL;
    (void)kh_bg_qos(&qname);
    kh_log(h, KOSM_HOST_LOG_INFO,
-          "compiling libraries and pipelines asynchronously (%u workers, qos=%s)",
-          nt, qname);
+          "compiling libraries and pipelines asynchronously (%u workers: %u lib, %u fn, %u pso, qos=%s)",
+          nt, n_lib, n_fn, n_pso, qname);
    return;
 fail:
    kh_log(h, KOSM_HOST_LOG_WARN,

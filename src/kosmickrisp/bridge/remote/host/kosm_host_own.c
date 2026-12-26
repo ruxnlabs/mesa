@@ -183,7 +183,8 @@ kh_own_new(struct kosm_host *h, const struct kosm_k_surface_new *rec)
    const bool fp16 = format == KH_SHOW_FP16;
    const uint32_t bpp = fp16 ? 8 : 4;
    const bool packed = (format == KH_SHOW_RGB10 || format == KH_SHOW_BGR10) &&
-                       (h->dp->caps.features & KOSM_FEATURE_SURFACE_HDR10);
+                       (h->dp->caps.features &
+                        (KOSM_FEATURE_SURFACE_HDR10 | KOSM_FEATURE_SURFACE_HDR10_V2));
    const uint8_t bgra_align_log2 = h->dp->caps.linear_align_log2[packed ? format : KH_SHOW_BGRA8];
    const uint32_t bgra_align = bgra_align_log2 < 32 ? 1u << bgra_align_log2 : 0;
    const uint32_t align = fp16 ? h->own_fp16_align : bgra_align;
@@ -309,20 +310,30 @@ own_iosurface_buffer(struct kosm_host *h, struct kh_own *s)
 }
 
 /* Under own_lock: whether (width, height) matches a scanout mode offered to
- * the guest or the last shown display size. */
+ * the guest or the last shown display size. Also allow 4-pixel-aligned widths
+ * matching a mode whose odd/unaligned width was rounded up by the display
+ * allocation path. */
+static bool
+own_width_matches(uint32_t mode_w, uint32_t width)
+{
+   return mode_w == width || ((mode_w + 3u) & ~3u) == width;
+}
+
 static bool
 own_matches_scanout_mode(const struct kosm_host *h, uint32_t width,
                          uint32_t height)
 {
    if (h->own_mode_count > 0) {
       for (uint32_t i = 0; i < h->own_mode_count; i++) {
-         if (h->own_mode_w[i] == width && h->own_mode_h[i] == height)
+         if (own_width_matches(h->own_mode_w[i], width) &&
+             h->own_mode_h[i] == height)
             return true;
       }
       return false;
    }
    if (h->own_last_show_w && h->own_last_show_h)
-      return h->own_last_show_w == width && h->own_last_show_h == height;
+      return own_width_matches(h->own_last_show_w, width) &&
+             h->own_last_show_h == height;
    /* With a custom allocator installed and no modes yet, let the allocator
     * decide eligibility. */
    return h->own_surface_alloc != NULL && width >= 64 && height >= 64;
@@ -334,7 +345,8 @@ own_format_direct_compatible(const struct kosm_host *h, uint32_t format)
    if (format == KH_SHOW_BGRA8 || format == KH_SHOW_FP16)
       return true;
    if (format == KH_SHOW_BGR10 &&
-       (h->dp->caps.features & KOSM_FEATURE_SURFACE_HDR10))
+       (h->dp->caps.features &
+        (KOSM_FEATURE_SURFACE_HDR10 | KOSM_FEATURE_SURFACE_HDR10_V2)))
       return true;
    return false;
 }

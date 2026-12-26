@@ -379,6 +379,8 @@ kosm_kernel_open(struct kosm_kernel *k)
       goto fail;
    }
    k->pool_bytes = pool_bytes;
+   k->ctx_index = o.ctx_index;
+   k->open_serial = o.open_serial;
    k->page = (const struct kosm_device_page *)(uintptr_t)o.device_va;
    k->block = (uint8_t *)(uintptr_t)o.block_va;
    k->block_size = o.block_size;
@@ -599,6 +601,22 @@ kosm_kernel_query_my_surfaces(struct kosm_kernel *k, void *entries_void,
    if (total_out)
       *total_out = q.total;
    return (int)n;
+}
+
+int
+kosm_kernel_mark_surface_commit(struct kosm_kernel *k, uint64_t surface_token,
+                                uint32_t queue, uint64_t commit_no)
+{
+   struct kosm_win *win = k->win;
+   if (!win || !surface_token || !commit_no)
+      return -EINVAL;
+   struct ruxnwddm_escape_kosm_surface_commit sc;
+   memset(&sc, 0, sizeof(sc));
+   fill_header(&sc.header, RUXNWDDM_ESCAPE_KOSM_SURFACE_COMMIT);
+   sc.surface_token = surface_token;
+   sc.commit_no = commit_no;
+   sc.queue = queue;
+   return send_escape(win->escape, win->adapter, win->device, &sc, sizeof(sc));
 }
 
 int

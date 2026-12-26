@@ -265,7 +265,7 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
       pthread_cond_destroy(&c->compile_cond);
       pthread_mutex_destroy(&c->compile_lock);
    }
-   pthread_mutex_destroy(&c->buf_lock);
+   pthread_rwlock_destroy(&c->buf_lock);
    pthread_cond_destroy(&c->as_cond); /* the encode threads are joined */
    pthread_mutex_destroy(&c->as_lock);
    free(c->regions);
