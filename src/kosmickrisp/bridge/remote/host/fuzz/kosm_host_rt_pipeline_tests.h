@@ -763,7 +763,7 @@ rp_blobs_test(void)
    rt_open(1);
    memset(rt_ptr, 0, bytes);
    uint64_t most = 0, jobs;
-   kh_pipe_async_test_hold_ms = 60;
+   kh_pipe_async_test_hold_ms = 240;
    for (uint32_t i = 0; i < BLOBS; i++) {
       rp_blob(i, bytes);
       const uint64_t now = kh_pipe_blob_bytes(H, &jobs);

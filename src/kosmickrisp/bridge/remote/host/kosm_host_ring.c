@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -89,17 +90,48 @@ kh_qos_name(qos_class_t q)
    }
 }
 
+uint32_t
+kh_host_pcores(void)
+{
+   static _Atomic uint32_t cached;
+   uint32_t n = atomic_load_explicit(&cached, memory_order_relaxed);
+   if (n)
+      return n;
+   int val = 0;
+   size_t len = sizeof(val);
+   if (sysctlbyname("hw.perflevel0.physicalcpu", &val, &len, NULL, 0) != 0 || val <= 0) {
+      val = 0;
+      len = sizeof(val);
+      if (sysctlbyname("hw.ncpu", &val, &len, NULL, 0) != 0 || val <= 0)
+         val = 1;
+   }
+   n = (uint32_t)val;
+   atomic_store_explicit(&cached, n, memory_order_relaxed);
+   return n;
+}
+
 /* GUESTHOUSE_KOSM_BG_QOS: the class of the threads that map, close and
  * compile beside the ring. A program often waits for a pipeline within the
- * same image, so utility by default: background keeps them on the
- * efficiency cores, where a build took three to six times as long. */
+ * same image. On hosts with 8+ performance cores default to user-initiated so
+ * compiles run on P-cores rather than stalling draws on E-cores; smaller Macs
+ * default to utility to leave P-cores for guest vCPUs. */
 static qos_class_t
 bg_qos_parse(const char **name_out, bool *unknown_out)
 {
    const char *v = getenv("GUESTHOUSE_KOSM_BG_QOS");
    if (unknown_out)
       *unknown_out = false;
-   if (!v || !*v || strcmp(v, "utility") == 0) {
+   if (!v || !*v) {
+      if (kh_host_pcores() >= 8) {
+         if (name_out)
+            *name_out = "user-initiated";
+         return QOS_CLASS_USER_INITIATED;
+      }
+      if (name_out)
+         *name_out = "utility";
+      return QOS_CLASS_UTILITY;
+   }
+   if (strcmp(v, "utility") == 0) {
       if (name_out)
          *name_out = "utility";
       return QOS_CLASS_UTILITY;
@@ -126,6 +158,11 @@ bg_qos_parse(const char **name_out, bool *unknown_out)
    }
    if (unknown_out)
       *unknown_out = true;
+   if (kh_host_pcores() >= 8) {
+      if (name_out)
+         *name_out = "user-initiated";
+      return QOS_CLASS_USER_INITIATED;
+   }
    if (name_out)
       *name_out = "utility";
    return QOS_CLASS_UTILITY;
@@ -193,7 +230,7 @@ kh_pipe_boost_leave(struct kosm_host *h)
 {
    pthread_mutex_lock(&h->pipe_boost.lock);
    if (h->pipe_boost.waiters > 0 && --h->pipe_boost.waiters == 0) {
-      for (uint32_t i = 0; i < 4; i++) {
+      for (uint32_t i = 0; i < KH_PIPE_MAX_WORKERS; i++) {
          if (h->pipe_boost.ov[i]) {
             pthread_override_qos_class_end_np(h->pipe_boost.ov[i]);
             h->pipe_boost.ov[i] = NULL;
@@ -1120,7 +1157,7 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
    c->regions_count = o->regions_count;
    c->kctx = kctx;
    pthread_mutex_init(&c->compl_lock, NULL);
-   pthread_mutex_init(&c->buf_lock, NULL);
+   pthread_rwlock_init(&c->buf_lock, NULL);
    pthread_mutex_init(&c->compile_lock, NULL);
    pthread_cond_init(&c->compile_cond, NULL);
    pthread_mutex_init(&c->as_lock, NULL);
@@ -1148,7 +1185,7 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
       pthread_mutex_destroy(&c->compile_lock);
       pthread_cond_destroy(&c->as_cond);
       pthread_mutex_destroy(&c->as_lock);
-      pthread_mutex_destroy(&c->buf_lock);
+      pthread_rwlock_destroy(&c->buf_lock);
       pthread_mutex_destroy(&c->compl_lock);
       free(c->regions);
       free(c);
@@ -1810,6 +1847,8 @@ kh_needs_reap(const struct kh_ctx *c)
 {
    if (!atomic_load_explicit(&c->has_graves, memory_order_acquire))
       return false;
+   if (c->reap_more)
+      return true;
    if (atomic_load_explicit(&c->reap_seq, memory_order_acquire) != c->reap_seen)
       return true;
    return atomic_load_explicit(&c->is_vk_split, memory_order_acquire) &&
@@ -1828,7 +1867,8 @@ any_needs_reap(const struct kosm_host *h, bool *has_any_graves)
          continue;
       if (atomic_load_explicit(&c->has_graves, memory_order_acquire)) {
          graves = true;
-         if (atomic_load_explicit(&c->reap_seq, memory_order_acquire) != c->reap_seen ||
+         if (c->reap_more ||
+             atomic_load_explicit(&c->reap_seq, memory_order_acquire) != c->reap_seen ||
              (atomic_load_explicit(&c->is_vk_split, memory_order_acquire) &&
               unpin_seq != c->vk_unpin_seen))
             any = true;
@@ -1840,14 +1880,14 @@ any_needs_reap(const struct kosm_host *h, bool *has_any_graves)
 }
 
 static void
-reap_open(struct kosm_host *h, void **pool)
+reap_open(struct kosm_host *h, void **pool, uint32_t max_graves, uint32_t max_regions)
 {
    for (uint32_t k = 0; k < h->nopen; k++) {
       struct kh_ctx *c = h->ctx[h->open[k]];
       if (c && kh_needs_reap(c)) {
          if (!*pool)
             *pool = kh_x_pool_push();
-         kh_reap(c);
+         kh_reap_budget(c, max_graves, max_regions);
       }
    }
 }
@@ -1861,14 +1901,15 @@ reap_open(struct kosm_host *h, void **pool)
  *
  * 1 (default): raised timeshare priority (THREAD_PRECEDENCE_POLICY, 63,
  * above QEMU vCPUs and app threads, below system real-time threads), bounded
- * by sleep budget over RAISE_WINDOW_NS (20 ms): less than half asleep drops
- * to the task's base priority (31) so a guest flood cannot starve host cores;
- * more than three quarters asleep restores priority 63.
+ * by sleep budget over RAISE_WINDOW_NS (200 ms): less than 10% asleep over a
+ * full 200 ms window drops to the task's base priority (31) so a sustained
+ * guest flood cannot starve host cores without thrashing during high-FPS
+ * gameplay; 25% or more asleep restores priority 63.
  * 2: time-constraint RT policy (unbounded, for lane A/B comparison).
  * 0: untouched (keeps QOS_CLASS_USER_INITIATED).
  *
  * Only the ring thread itself changes its policy. */
-#define RAISE_WINDOW_NS 20000000ull
+#define RAISE_WINDOW_NS 200000000ull
 #define RAISE_TOP       63
 
 static int
@@ -1985,10 +2026,10 @@ raise_follow(struct kosm_host *h, struct kh_raise *k, uint64_t now)
    k->win_begin = now;
    k->win_slept = 0;
    char why[64];
-   if (k->state == KH_RAISE_UP && slept * 2 < span) {
+   if (k->state == KH_RAISE_UP && slept * 10 < span) {
       snprintf(why, sizeof(why), " (%.1f of %.1f ms asleep)", slept / 1e6, span / 1e6);
       raise_apply(h, k, KH_RAISE_DOWN, now, why);
-   } else if (k->state == KH_RAISE_DOWN && slept * 4 > span * 3) {
+   } else if (k->state == KH_RAISE_DOWN && slept * 4 >= span) {
       snprintf(why, sizeof(why), " (%.1f of %.1f ms asleep)", slept / 1e6, span / 1e6);
       raise_apply(h, k, KH_RAISE_UP, now, why);
    }
@@ -2035,7 +2076,7 @@ ring_main(void *arg)
          }
       }
       if (work || woke_idle)
-         reap_open(h, &pool);
+         reap_open(h, &pool, 16, 2);
       uint64_t now = kh_now_ns();
       /* A doorbell can wake an idle ring without publishing any work. Keep
        * the device-page sample current even if poll never times out. */
@@ -2067,8 +2108,9 @@ ring_main(void *arg)
          }
       }
       /* Reap any graves whose commits completed during the idle spin/naps
-       * before parking on poll(). */
-      reap_open(h, &pool);
+       * before parking on poll(). Bound each pass so incoming flips/commits
+       * are serviced at the top of the loop if a large burst is draining. */
+      reap_open(h, &pool, 32, 4);
       if (pool)
          kh_x_pool_drain(&pool);
 

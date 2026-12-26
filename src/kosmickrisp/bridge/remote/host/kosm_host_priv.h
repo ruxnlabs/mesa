@@ -351,7 +351,9 @@ struct kh_work {
 #define KH_PART_ALLOCATORS 32u        /* early parts in flight a queue, at most */
 #define KH_ALLOCATORS (KH_AHEAD + KH_PART_ALLOCATORS)
 #define KH_ALLOCATOR_IDLE 4096u       /* takes after which an unused one goes */
-#define KH_BUF_CACHE 4u               /* encode-thread KH_BUFFER address cache */
+#define KH_BUF_CACHE 32u              /* encode-thread KH_BUFFER address cache */
+#define KH_PIPE_LANE_MAX_THREADS 8u   /* max workers per async compile lane */
+#define KH_PIPE_MAX_WORKERS (KH_PIPE_LANE_MAX_THREADS * 3u)
 #define KH_COALESCE_DEFAULT_COMMITS 4u
 #define KH_COALESCE_MAX_COMMITS 16u
 #define KH_COALESCE_MAX_CMDS 32u
@@ -583,6 +585,7 @@ struct kh_ctx {
 
    _Atomic(_Atomic(struct kh_obj *) *) pages[KH_PAGES];
    _Atomic(struct kh_region *) *regions; /* regions_count entries */
+   _Atomic uint32_t regions_hi;          /* highest published buffer region id + 1 */
    uint32_t pending_free_seq;         /* highest free_seq answered */
    uint32_t announced_free_seq;       /* highest free_seq K_REGION_FREE named */
    struct kh_map_job *maps, *maps_tail; /* ring thread until detach, then closer */
@@ -623,6 +626,7 @@ struct kh_ctx {
    _Atomic bool has_graves;           /* true while graves != NULL (updated under compl_lock) */
    _Atomic uint64_t reap_seq;         /* bumped under compl_lock on bury / done_upto / encoded_pos */
    uint64_t reap_seen;                /* ring thread: reap_seq at last kh_reap() scan */
+   bool reap_more;                    /* ring thread: budget hit with ready graves left */
    struct kh_grave *graves;
    struct kh_grave **graves_tail;     /* the last grave's next (NULL: &graves) */
    pthread_mutex_t compile_lock;      /* async library/function/pipeline waiters */
@@ -630,7 +634,7 @@ struct kh_ctx {
    _Atomic uint32_t pending_compiles; /* in-flight async compile jobs for this ctx */
    _Atomic uint32_t large_groups;     /* dispatches skipped for their group's size */
    struct kh_pipe_job *pipe_jobs_head, *pipe_jobs_tail; /* under compl_lock, ordered by ring_pos */
-   pthread_mutex_t buf_lock;          /* live KH_BUFFER gpu ranges (addr_check) */
+   pthread_rwlock_t buf_lock;         /* live KH_BUFFER gpu ranges (addr_check) */
    struct kh_buf_range *bufs;
    uint32_t buf_count, buf_cap;
    uint64_t encoded_pos[KOSM_MAX_QUEUES]; /* ring_end of last encoded work */
@@ -702,8 +706,8 @@ struct kosm_host {
       bool active;
       uint32_t waiters;
       uint32_t nthreads;
-      pthread_t threads[4];           /* 2 lib + 1 fn + 1 pso */
-      pthread_override_t ov[4];
+      pthread_t threads[KH_PIPE_MAX_WORKERS];
+      pthread_override_t ov[KH_PIPE_MAX_WORKERS];
       _Atomic uint64_t boosts;
    } pipe_boost;
    _Atomic bool encode_qos_logged;
@@ -758,6 +762,7 @@ struct kosm_host {
 /* kosm_host_ring.c */
 void kh_log(struct kosm_host *h, int level, const char *fmt, ...)
    __attribute__((format(printf, 3, 4)));
+uint32_t kh_host_pcores(void);
 qos_class_t kh_bg_qos(const char **name_out);
 const char *kh_qos_name(qos_class_t q);
 qos_class_t kh_apply_thread_qos(struct kosm_host *h, const char *who,
@@ -867,6 +872,7 @@ bool kh_imp_cache_enabled(void);
 uint32_t kh_ahead(void);
 void kh_bury(struct kh_ctx *c, struct kh_obj *o, struct kh_region *r,
              uint32_t free_seq);
+void kh_reap_budget(struct kh_ctx *c, uint32_t max_graves, uint32_t max_regions);
 void kh_reap(struct kh_ctx *c);
 /* the check that failed (c->why), and a ring record's key fields */
 void kh_why(struct kh_ctx *c, const char *fmt, ...)

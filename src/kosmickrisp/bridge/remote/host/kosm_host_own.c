@@ -309,20 +309,30 @@ own_iosurface_buffer(struct kosm_host *h, struct kh_own *s)
 }
 
 /* Under own_lock: whether (width, height) matches a scanout mode offered to
- * the guest or the last shown display size. */
+ * the guest or the last shown display size. Also allow 4-pixel-aligned widths
+ * matching a mode whose odd/unaligned width was rounded up by the display
+ * allocation path. */
+static bool
+own_width_matches(uint32_t mode_w, uint32_t width)
+{
+   return mode_w == width || ((mode_w + 3u) & ~3u) == width;
+}
+
 static bool
 own_matches_scanout_mode(const struct kosm_host *h, uint32_t width,
                          uint32_t height)
 {
    if (h->own_mode_count > 0) {
       for (uint32_t i = 0; i < h->own_mode_count; i++) {
-         if (h->own_mode_w[i] == width && h->own_mode_h[i] == height)
+         if (own_width_matches(h->own_mode_w[i], width) &&
+             h->own_mode_h[i] == height)
             return true;
       }
       return false;
    }
    if (h->own_last_show_w && h->own_last_show_h)
-      return h->own_last_show_w == width && h->own_last_show_h == height;
+      return own_width_matches(h->own_last_show_w, width) &&
+             h->own_last_show_h == height;
    /* With a custom allocator installed and no modes yet, let the allocator
     * decide eligibility. */
    return h->own_surface_alloc != NULL && width >= 64 && height >= 64;
