@@ -97,15 +97,36 @@ kh_host_pcores(void)
    uint32_t n = atomic_load_explicit(&cached, memory_order_relaxed);
    if (n)
       return n;
-   int val = 0;
-   size_t len = sizeof(val);
-   if (sysctlbyname("hw.perflevel0.physicalcpu", &val, &len, NULL, 0) != 0 || val <= 0) {
-      val = 0;
-      len = sizeof(val);
-      if (sysctlbyname("hw.ncpu", &val, &len, NULL, 0) != 0 || val <= 0)
-         val = 1;
+   int total = 0;
+   int nlevels = 0;
+   size_t len = sizeof(nlevels);
+   if (sysctlbyname("hw.nperflevels", &nlevels, &len, NULL, 0) == 0 && nlevels > 0) {
+      if (nlevels > 4)
+         nlevels = 4;
+      for (int i = 0; i < nlevels; i++) {
+         char key[40], name[32] = "";
+         size_t nlen = sizeof(name) - 1;
+         snprintf(key, sizeof(key), "hw.perflevel%d.name", i);
+         if (sysctlbyname(key, name, &nlen, NULL, 0) == 0 &&
+             strcmp(name, "Efficiency") == 0)
+            continue;
+         int cnt = 0;
+         size_t clen = sizeof(cnt);
+         snprintf(key, sizeof(key), "hw.perflevel%d.physicalcpu", i);
+         if (sysctlbyname(key, &cnt, &clen, NULL, 0) == 0 && cnt > 0)
+            total += cnt;
+      }
    }
-   n = (uint32_t)val;
+   if (total <= 0) {
+      len = sizeof(total);
+      if (sysctlbyname("hw.perflevel0.physicalcpu", &total, &len, NULL, 0) != 0 || total <= 0) {
+         total = 0;
+         len = sizeof(total);
+         if (sysctlbyname("hw.ncpu", &total, &len, NULL, 0) != 0 || total <= 0)
+            total = 1;
+      }
+   }
+   n = (uint32_t)total;
    atomic_store_explicit(&cached, n, memory_order_relaxed);
    return n;
 }
