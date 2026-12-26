@@ -44,6 +44,7 @@ struct kosm_kernel {
 #ifdef _WIN32
    void *win;
    uint64_t pool_bytes;
+   uint32_t open_serial;
 #endif
 };
 
@@ -88,6 +89,9 @@ void kosm_kernel_ring_doorbell(struct kosm_kernel *k);
 bool kosm_kernel_get_luid(struct kosm_kernel *k, uint8_t luid[8]);
 int kosm_kernel_query_my_surfaces(struct kosm_kernel *k, void *entries,
                                   uint32_t max_entries, uint32_t *total_out);
+int kosm_kernel_mark_surface_commit(struct kosm_kernel *k,
+                                    uint64_t surface_token, uint32_t queue,
+                                    uint64_t commit_no);
 #endif
 
 #endif /* KOSM_GUEST_KERNEL_H */

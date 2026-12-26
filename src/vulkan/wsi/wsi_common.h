@@ -164,6 +164,9 @@ struct wsi_device {
       VkResult (*create_image_memory_from_token)(
          VkDevice device, uint64_t surface_token, VkImage image,
          const VkAllocationCallbacks *alloc, VkDeviceMemory *out);
+      /* Optional cross-process swapchain surface sync hooks for D3D11/DXGI. */
+      void (*acquire_surface)(VkDevice device, uint64_t surface_token);
+      void (*present_surface)(VkDevice device, uint64_t surface_token);
       /* Times the DXGI path's waits for a driver's statistics, or NULL:
        * wait_start() is 0 when they are off. Sites: enum wsi_win32_wait. */
       uint64_t (*wait_start)(void);

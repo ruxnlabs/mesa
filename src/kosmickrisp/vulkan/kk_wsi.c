@@ -366,6 +366,20 @@ kk_wsi_create_image_memory_from_token(VkDevice _device, uint64_t surface_token,
    return kk_device_memory_import_surface_token(dev, surface_token, image,
                                                 alloc, memory_out);
 }
+
+static void
+kk_wsi_acquire_surface(VkDevice _device, uint64_t surface_token)
+{
+   VK_FROM_HANDLE(kk_device, dev, _device);
+   mtl_device_win_surfsync_acquire(dev->mtl_handle, surface_token);
+}
+
+static void
+kk_wsi_present_surface(VkDevice _device, uint64_t surface_token)
+{
+   VK_FROM_HANDLE(kk_device, dev, _device);
+   mtl_device_win_surfsync_present(dev->mtl_handle, surface_token);
+}
 #endif
 
 void
@@ -418,6 +432,8 @@ kk_init_wsi(struct kk_physical_device *pdev)
       kk_wsi_create_d3d11_swapchain_tokens;
    wsi->win32.create_image_memory_from_token =
       kk_wsi_create_image_memory_from_token;
+   wsi->win32.acquire_surface = kk_wsi_acquire_surface;
+   wsi->win32.present_surface = kk_wsi_present_surface;
    wsi->win32.wait_start = kk_wsi_wait_start;
    wsi->win32.wait_end = kk_wsi_wait_end;
    wsi->win32.wait_value = kk_wsi_wait_value;
