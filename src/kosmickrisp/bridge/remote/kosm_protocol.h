@@ -398,7 +398,10 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 #define KOSM_FEATURE_VDEC_IOSURFACE    (1u << 26)
 /* S_MULTI_PREPARE, S_MULTI_DRAW and KOSM_PL_MULTI_DRAW. */
 #define KOSM_FEATURE_MULTI_DRAW        (1u << 27)
-/* Bits 28..31 are free and kept for what the guest's kernel must know; what
+/* Owned RGB10A2Unorm / BGR10A2Unorm HDR10 scanout for WDDM 2.5+ guests
+ * (pre-0.4.6.0 Windows drivers ignore bit 28 and boot clean SDR). */
+#define KOSM_FEATURE_SURFACE_HDR10_V2  (1u << 28)
+/* Bits 29..31 are free and kept for what the guest's kernel must know; what
  * only a process reads goes into features2. */
 
 /* kosm_caps.features2: 0 from every helper before it had a name (pad0), so

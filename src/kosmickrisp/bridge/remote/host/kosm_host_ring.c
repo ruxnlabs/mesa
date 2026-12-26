@@ -1390,7 +1390,8 @@ show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t arg,
       fits = mapping_id && width && height && width <= 16384 && height <= 16384 &&
              pitch / 4 >= width && pitch <= 4 * 16384 + 64 && format == KH_SHOW_BGRA8;
    if (transfer && !(transfer == KOSM_SHOW_PQ &&
-                     (h->dp->caps.features & KOSM_FEATURE_SURFACE_HDR10) &&
+                     (h->dp->caps.features &
+                      (KOSM_FEATURE_SURFACE_HDR10 | KOSM_FEATURE_SURFACE_HDR10_V2)) &&
                      (format == KH_SHOW_RGB10 || format == KH_SHOW_BGR10)))
       fits = false;
    if (wait_rec &&
@@ -2279,10 +2280,15 @@ kosm_host_start(const struct kosm_host_config *config)
          h->own_fp16_align = kh_x_owned_align(h->device, KH_SHOW_FP16, dp->caps.linear_align_log2[KH_SHOW_FP16]);
          if (h->own_fp16_align)
             dp->caps.features |= KOSM_FEATURE_SURFACE_FP16;
-         if (h->own_fp16_align && (h->cfg.owned_scanout_flags & KOSM_HOST_OWNED_SCANOUT_HDR10) &&
+         if (h->own_fp16_align &&
+             (h->cfg.owned_scanout_flags &
+              (KOSM_HOST_OWNED_SCANOUT_HDR10 | KOSM_HOST_OWNED_SCANOUT_HDR10_V2)) &&
              kh_x_owned_align(h->device, KH_SHOW_RGB10, dp->caps.linear_align_log2[KH_SHOW_RGB10]) &&
-             kh_x_owned_align(h->device, KH_SHOW_BGR10, dp->caps.linear_align_log2[KH_SHOW_BGR10]))
-            dp->caps.features |= KOSM_FEATURE_SURFACE_HDR10;
+             kh_x_owned_align(h->device, KH_SHOW_BGR10, dp->caps.linear_align_log2[KH_SHOW_BGR10])) {
+            dp->caps.features |= KOSM_FEATURE_SURFACE_HDR10_V2;
+            if (h->cfg.owned_scanout_flags & KOSM_HOST_OWNED_SCANOUT_HDR10)
+               dp->caps.features |= KOSM_FEATURE_SURFACE_HDR10;
+         }
       }
    }
    if (kh_vk_host_init(h))

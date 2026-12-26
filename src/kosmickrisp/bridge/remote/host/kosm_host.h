@@ -176,6 +176,9 @@ typedef void (*kosm_host_log_fn)(void *user, int level, const char *line);
 /* Opt in to zero-copy helper-owned IOSurface backing for scanout-eligible
  * owned surfaces (kosm_host_own_surface_iosurface). */
 #define KOSM_HOST_OWNED_SCANOUT_ZERO_COPY (1ull << 2)
+/* Opt in to packed 10-bit HDR10 via KOSM_FEATURE_SURFACE_HDR10_V2 (bit 28),
+ * leaving legacy bit 17 clear so pre-0.4.6.0 Windows guests stay on SDR. */
+#define KOSM_HOST_OWNED_SCANOUT_HDR10_V2 (1ull << 3)
 #define KOSM_HOST_SHOW_PQ (1u << 31)
 
 struct kosm_host_config {

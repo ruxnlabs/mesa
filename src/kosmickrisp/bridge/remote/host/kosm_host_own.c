@@ -183,7 +183,8 @@ kh_own_new(struct kosm_host *h, const struct kosm_k_surface_new *rec)
    const bool fp16 = format == KH_SHOW_FP16;
    const uint32_t bpp = fp16 ? 8 : 4;
    const bool packed = (format == KH_SHOW_RGB10 || format == KH_SHOW_BGR10) &&
-                       (h->dp->caps.features & KOSM_FEATURE_SURFACE_HDR10);
+                       (h->dp->caps.features &
+                        (KOSM_FEATURE_SURFACE_HDR10 | KOSM_FEATURE_SURFACE_HDR10_V2));
    const uint8_t bgra_align_log2 = h->dp->caps.linear_align_log2[packed ? format : KH_SHOW_BGRA8];
    const uint32_t bgra_align = bgra_align_log2 < 32 ? 1u << bgra_align_log2 : 0;
    const uint32_t align = fp16 ? h->own_fp16_align : bgra_align;
@@ -344,7 +345,8 @@ own_format_direct_compatible(const struct kosm_host *h, uint32_t format)
    if (format == KH_SHOW_BGRA8 || format == KH_SHOW_FP16)
       return true;
    if (format == KH_SHOW_BGR10 &&
-       (h->dp->caps.features & KOSM_FEATURE_SURFACE_HDR10))
+       (h->dp->caps.features &
+        (KOSM_FEATURE_SURFACE_HDR10 | KOSM_FEATURE_SURFACE_HDR10_V2)))
       return true;
    return false;
 }
