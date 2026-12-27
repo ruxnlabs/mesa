@@ -14,6 +14,7 @@
 #include "kk_image.h"
 #include "kk_physical_device.h"
 #include "kk_rt_pipeline.h"
+#include "kk_rt_split.h"
 #include "kk_rt_table.h"
 #if KK_REMOTE
 #include "kk_tiled.h"
@@ -574,6 +575,7 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
        * commits: those may still run when the device is gone. */
       if (cmd_buffer->rt_used) {
          kk_rt_report_bound(dev);
+         kk_rt_split_heed(dev);
          kk_rt_tables_report(dev);
       }
       kk_rt_tables_submit(cmd_buffer);
