@@ -48,6 +48,9 @@
  *        kosm_host_fuzz heaps                         buffers in a heap with every option
  *        kosm_host_fuzz waits                         a commit is complete before a later wait is over
  *        kosm_host_fuzz crashes                       pipelines beside one that crashes Metal's compiler
+ *        kosm_host_fuzz ready                         the word that a pipeline's build has ended, also
+ *                                                     when its id is another object's by then (no GPU work)
+ *        kosm_host_fuzz ready-stop                    the same when the host stops meanwhile
  *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice|overlap|callbacks]
  *        kosm_host_fuzz close [nested|reopen|busy|lives|switches]  closes in a nested drain, a reopen,
  *                                                     a close with commits running, short lives
@@ -1640,7 +1643,10 @@ test_as_storage(struct kh_ctx *c, uint32_t id, uint32_t shape, uint32_t serial)
    return v[31].value;
 }
 
-/* features2 and what goes with it, against the device's own word. */
+/* The bits of features2 that speak of ray tracing. */
+#define RT_FEATURES2 (KOSM_FEATURE2_RT_V2 | KOSM_FEATURE2_RT_RENDER)
+
+/* They and what goes with them, against the device's own word. */
 static void
 test_rt_caps(void)
 {
@@ -1648,7 +1654,7 @@ test_rt_caps(void)
    const bool render = ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsRaytracingFromRender"));
    const uint64_t work = H->dp->caps.recommended_working_set;
    const struct kosm_rt_caps *rt = (const void *)((const uint8_t *)H->dp + KOSM_RT_CAPS_OFFSET);
-   if (H->dp->caps.features2 != (KOSM_FEATURE2_RT_V2 | (render ? KOSM_FEATURE2_RT_RENDER : 0)))
+   if ((H->dp->caps.features2 & RT_FEATURES2) != (KOSM_FEATURE2_RT_V2 | (render ? KOSM_FEATURE2_RT_RENDER : 0)))
       fail("features2 is not RT_V2 and, where Metal has it, RT_RENDER");
    if (rt->bytes != sizeof(*rt) || rt->flags || rt->max_geometries != KOSM_AS2_GEOMETRIES_MOST ||
        rt->max_instances != KOSM_AS2_INSTANCES_MOST || rt->max_primitives != KOSM_AS2_PRIMITIVES_MOST ||
@@ -2751,6 +2757,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 
 #include "kosm_host_multi_tests.h"
 #include "kosm_host_crash_tests.h"
+#include "kosm_host_ready_tests.h"
 #include "kosm_host_parts_tests.h"
 #include "kosm_host_alloc_tests.h"
 #include "kosm_host_rt_tests.h"
@@ -3790,6 +3797,10 @@ main(int argc, char **argv)
       return test_pipeline_quit();
    if (!strcmp(argv[1], "pipeline-formats"))
       return test_pipeline_formats();
+   if (!strcmp(argv[1], "ready"))
+      return test_ready();
+   if (!strcmp(argv[1], "ready-stop"))
+      return test_ready_stop();
    if (!strcmp(argv[1], "crashes"))
       return test_crashes();
    if (!strcmp(argv[1], "pipe-async"))

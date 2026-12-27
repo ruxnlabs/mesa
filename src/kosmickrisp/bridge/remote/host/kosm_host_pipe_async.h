@@ -103,7 +103,7 @@ kh_pipe_blob_bytes(struct kosm_host *h, uint64_t *jobs)
 }
 
 /* Set only by the fuzz harness to hold async library compiles deterministically. */
-uint32_t kh_pipe_async_test_hold_ms;
+_Atomic uint32_t kh_pipe_async_test_hold_ms;
 
 static inline void
 pipe_obj_retain(struct kh_obj *o)
@@ -416,6 +416,7 @@ pipe_run_job(struct kosm_host *h, struct kh_pipe_job *j)
       kh_x_pool_drain(&pool);
       atomic_fetch_add_explicit(&h->pipe_async->pso_jobs, 1, memory_order_relaxed);
       pipe_finish_obj(c, o, KH_OBJ_READY);
+      tell_when_ended(o); /* a job that FAILED has a context that ended, which gets no answer */
       break;
    }
    }
