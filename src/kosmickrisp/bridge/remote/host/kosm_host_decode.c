@@ -1204,6 +1204,13 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          free(o);
          return KOSM_ERR_RANGE;
       }
+      const struct kh_obj *buf = t->memory.region & KOSM_REF_BUFFER_BIT
+                                    ? kh_obj_get(c, t->memory.region & ~KOSM_REF_BUFFER_BIT, KH_BUFFER) : NULL;
+      if (buf && buf->sparse_heap) {
+         kh_why(c, "linear texture: over a buffer without memory of its own");
+         free(o);
+         return KOSM_ERR_RANGE;
+      }
       uint64_t bytes = (uint64_t)t->linear_stride * t->height * t->layers;
       void *mem_buf = NULL;
       if (!buf_ref_check(c, t->memory, bytes, &mem_buf)) {
