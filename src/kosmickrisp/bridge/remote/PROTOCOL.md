@@ -1628,7 +1628,14 @@ value slot is written only after its object exists).
   and GPU (`<build>-<GPU architecture>-1`; the folders of others are removed at start). Each
   flush writes a generation with only the pipelines missing from the open archives, through
   `MTL4PipelineDataSetSerializer` on a separate archiver compiler, one build at a time (the
-  serializer crashes with several async builds in flight).
+  serializer crashes with several async builds in flight). Metal's own cache on
+  disk gives the archiver what the builder's compiler made, in some 10 ms also for a kernel that
+  took a minute; without that cache it is a second compile on the slow
+  cores, which the log says. Of a burst the archiver takes 128 pipelines
+  (`GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX`), of large kernels eight times as many, up to 256 MiB of
+  their libraries. It saves 3 s after the last, and at the latest 30 s after the
+  first that is not saved. When the helper is to end it saves at once, before it waits for contexts
+  or builds, as it may be killed; what the archiver could not take by then follows after them.
   - **A generation's name is the SHA-256 of its bytes** (the first 16 bytes, hex). At start the
     helper opens every generation, in the background (builds wait for it; 80-100 ms for the
     80 MB of three Counter-Strike 2 sessions), after it hashed the file: one whose bytes are not what was written is

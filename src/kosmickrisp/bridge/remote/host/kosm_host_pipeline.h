@@ -53,6 +53,11 @@ bool kosm_host_logic_supported(void);
 struct kosm_host_pipelines *
 kosm_host_pipelines_create(mtl_device *device, const char *archive_path);
 
+/* The helper is about to end: what is ready for the archive gets onto the disk
+ * now, in the background. Any thread, any number of times, but not beside or
+ * after kosm_host_pipelines_destroy(), which does it once more. */
+void kosm_host_pipelines_stopping(struct kosm_host_pipelines *p);
+
 /* Waits for queued builds, saves the archive, frees everything. Handles still
  * held stay valid until released. */
 void kosm_host_pipelines_destroy(struct kosm_host_pipelines *p);
@@ -161,6 +166,7 @@ struct kosm_host_pipeline_stats {
    uint64_t archive_open_ns;    /* checking and opening the store */
    uint64_t archive_bytes;      /* at open, then after each save */
    uint64_t saves;
+   uint64_t saves_failed;       /* what was in them is not in the store */
    uint64_t build_ns;           /* builds, from handed to Metal to ended, summed */
    uint64_t build_max_ns;
    uint64_t archive_hits;       /* built pipelines an opened archive had */
