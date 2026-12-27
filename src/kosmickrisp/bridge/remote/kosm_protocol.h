@@ -412,7 +412,11 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
  * functions may run ray queries. Without it only kernels may. Only together
  * with KOSM_FEATURE_RAY_QUERY or KOSM_FEATURE2_RT_V2. */
 #define KOSM_FEATURE2_RT_RENDER        (1u << 1)
-#define KOSM_FEATURE2_TILES            (1u << 2) /* kosm_tiles.h; sparse_tile_bytes is 65536 */
+/* kosm_tiles.h; sparse_tile_bytes is 65536. What the helper checks keeps a
+ * faulty guest from faulting the GPU, not one that means to: its shaders can ask
+ * a texture for residency codes that must not be asked, as they can use any wrong
+ * address or never end. GUESTHOUSE_KOSM_TILES=0 at the helper turns tiles off. */
+#define KOSM_FEATURE2_TILES            (1u << 2)
 /* CREATE_COMPUTE_PIPELINE with KOSM_CP_TELL */
 #define KOSM_FEATURE2_PIPELINE_READY   (1u << 3)
 /* and there KOSM_CP_LATER beside it */

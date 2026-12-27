@@ -95,15 +95,23 @@ tt_commit(uint32_t at)
    rput(MD_CTX, rec, sizeof(rec));
 }
 
+/* Neither refused by the helper nor lost to an error of Metal's. */
+static void
+tt_living(void)
+{
+   if (!ctx_dead(md_ctx) && !ld32(&md_ctx->hdr->state))
+      return;
+   fprintf(stderr, "tiles: state %u, error %u, detail %u\n", md_ctx->hdr->state, md_ctx->hdr->error,
+           md_ctx->hdr->error_detail);
+   fail("tiles: the context was refused or lost");
+}
+
 static void
 tt_wait(void)
 {
    for (uint32_t q = 0; q < 2 && tt_no[q]; q++)
       WAIT("a tiles commit", ctx_dead(md_ctx) || ld(&md_ctx->hdr->completed[q]) >= tt_no[q]);
-   if (ctx_dead(md_ctx)) {
-      fprintf(stderr, "tiles: error %u\n", md_ctx->hdr->error);
-      fail("tiles: the context was refused");
-   }
+   tt_living();
 }
 
 static void
@@ -498,6 +506,19 @@ tt_parents(void)
       tt_place_buffer(151, 150, 0, 65536);
       tt_place_buffer(152, 150, 65536, 65536);
       tt_holds(heap, 3, "a heap with two buffers");
+      /* every option a buffer may ask for, the cache mode that no heap has too */
+      static const uint32_t options[] = {0, 1, 0x20, 0x21, 0x100, 0x101, 0x120, 0x121};
+      for (uint32_t i = 0; i < 8; i++) {
+         const struct kosm_create_buffer o = {
+            .hdr = KOSM_HDR(KOSM_OP_CREATE_BUFFER, KOSM_WORDS(o), 0), .id = 160 + i, .serial = 160 + i, .heap_id = 150,
+            .offset = kosm_u64_make(131072), .size = kosm_u64_make(65536), .options = options[i]};
+         rput(MD_CTX, &o, sizeof(o));
+         if (!tt_obj(160 + i, KH_BUFFER)->mtl)
+            fail("tiles: no buffer in a heap with one of the options");
+         tt_destroy(160 + i);
+      }
+      tt_mac_bytes();
+      tt_holds(heap, 3, "a heap with two buffers again");
       tt_destroy(150);
       tt_mac_bytes(); /* graves are looked at */
       tt_holds(heap, 2, "a destroyed heap with two buffers");
@@ -619,8 +640,6 @@ tt_twin_tail(void)
          fprintf(stderr, "tiles: step %u: %u tiles of the tail, not %u\n", i, tiles->tail_mapped[0], step[i].mapped);
          exit(1);
       }
-      struct kosm_tile_op again = {.resource = 150, .x = 0, .width = 1, .height = 1, .level = tiles->tail};
-      const bool full = step[i].mapped == all;
       struct kh_tiles copy = *tiles;
       uint8_t on[64];
       uint32_t mapped = tiles->tail_mapped[0];
@@ -629,8 +648,8 @@ tt_twin_tail(void)
       memcpy(on, tiles->tail_on, all);
       copy.tail_on = on;
       copy.tail_mapped = &mapped;
-      if (kh_twin_tail(&copy, &again, false) != !full)
-         fail("tiles: taking one tile of the tail away");
+      if (kh_twin_tail(&copy, &op, step[i].heap != 0) != (step[i].mapped == all))
+         fail("tiles: the same operation on the tail again");
    }
    tt_wait();
    ctx_close_at(MD_CTX, tt_serial);
@@ -820,34 +839,4 @@ tt_refusals(void)
    if (ctx_dead(md_ctx) || s->serial != 5 || s->value != kosm_tiled_pack(3, 7, 7, 1))
       fail("tiles: the query's answer");
    ctx_close_at(MD_CTX, tt_serial);
-}
-
-static int
-test_tiles(int argc, char **argv)
-{
-   const char *what = argc ? argv[0] : "";
-   start_helper(true);
-   if (!(H->dp->caps.features2 & KOSM_FEATURE2_TILES)) {
-      puts("SKIP tiles: the helper does not offer them");
-      return 0;
-   }
-   if (!*what || !strcmp(what, "storm"))
-      tt_storm(argc > 1 ? (uint32_t)atoi(argv[1]) : 60);
-   if (!*what || !strcmp(what, "lives"))
-      tt_lives();
-   if (!*what || !strcmp(what, "queues"))
-      tt_two_queues();
-   if (!*what || !strcmp(what, "holds")) {
-      tt_parents();
-      tt_counts();
-      tt_no_memory();
-      tt_twin_tail();
-   }
-   if (!*what || !strcmp(what, "refuse"))
-      tt_refusals();
-   if (!sentinel_ok())
-      fail("sentinel lost after the tiles test");
-   kosm_host_stop(H);
-   puts("PASS tiles");
-   return 0;
 }

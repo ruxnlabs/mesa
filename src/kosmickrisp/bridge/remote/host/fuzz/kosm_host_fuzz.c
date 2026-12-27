@@ -2764,6 +2764,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 #include "kosm_host_ready_tests.h"
 #include "kosm_host_progress_tests.h"
 #include "kosm_host_tiles_tests.h"
+#include "kosm_host_tiles_orders.h"
 #include "kosm_host_parts_tests.h"
 #include "kosm_host_alloc_tests.h"
 #include "kosm_host_rt_tests.h"
