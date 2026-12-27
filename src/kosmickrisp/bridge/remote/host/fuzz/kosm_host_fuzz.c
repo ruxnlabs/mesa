@@ -46,6 +46,7 @@
  *        kosm_host_fuzz pipeline-formats              colour formats of pipelines against Metal's word
  *        kosm_host_fuzz pipe-async                    async library/function/pipeline pool stress
  *        kosm_host_fuzz heaps                         buffers in a heap with every option
+ *        kosm_host_fuzz waits                         a commit is complete before a later wait is over
  *        kosm_host_fuzz closex [side|timeout|stop|reopen|late|twice|overlap|callbacks]
  *        kosm_host_fuzz close [nested|reopen|busy|lives|switches]  closes in a nested drain, a reopen,
  *                                                     a close with commits running, short lives
@@ -2754,6 +2755,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 #include "kosm_host_rt_pipeline_tests.h"
 #include "kosm_host_policy_tests.h"
 #include "kosm_host_heap_tests.h"
+#include "kosm_host_wait_tests.h"
 
 /* How many commits go in one submit follows the commits in flight
  * (kh_adaptive_coalesce_target): on an idle queue the first goes alone, and
@@ -3790,6 +3792,8 @@ main(int argc, char **argv)
       return test_pipe_async();
    if (!strcmp(argv[1], "heaps"))
       return test_heaps();
+   if (!strcmp(argv[1], "waits"))
+      return test_waits();
    if (!strcmp(argv[1], "closex"))
       return test_closex(argc - 2, argv + 2);
    if (!strcmp(argv[1], "close"))
