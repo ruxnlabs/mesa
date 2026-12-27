@@ -1581,7 +1581,12 @@ value slot is written only after its object exists).
   once. Two workers handle library misses, one creates functions and one queues pipelines.
   `GUESTHOUSE_KOSM_PIPE_ASYNC=0` moves these steps back to the ring thread. Metal builds up to
   32 queued pipelines concurrently. An encode thread blocked on an object temporarily boosts
-  the workers and can start a queued build immediately at user-initiated QoS.
+  the workers and can start a queued build immediately at user-initiated QoS. Metal's compiler
+  keeps the priority an asynchronous request came with. So a compute pipeline whose library has
+  256 KiB or more, which takes from half a second to minutes, is built synchronously on a thread
+  of its own at the class below, and whoever waits for it raises that thread and with it the compiler.
+  4 to 16 are built that way at once, as many as there are fast cores; the others wait for a place,
+  unless a program waits for them. One waited for before it starts needs no thread.
   `GUESTHOUSE_KOSM_BG_QOS` defaults to `utility`, since a program often waits for a pipeline within
   the same image. `background` limits competition with encoding and display but keeps the builds on
   the efficiency cores; `default` or `initiated` gained little more in Counter-Strike 2. The class
