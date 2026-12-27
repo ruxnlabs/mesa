@@ -135,6 +135,23 @@ static void kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
                                  uint64_t tables_addr, uint64_t dims_addr,
                                  const uint32_t *size);
 
+/* KK_KOSM_RT_SKIP: what a frame costs without its rays. 1: no launch does anything,
+ * and what it would have written stays as it was, so the picture is wrong. N > 1:
+ * N seconds so and N seconds as always. The structures are still built. */
+DEBUG_GET_ONCE_NUM_OPTION(rt_skip, "KK_KOSM_RT_SKIP", 0)
+
+static bool
+skips_rays(struct kk_cmd_buffer *cmd)
+{
+   const int64_t mode = debug_get_option_rt_skip();
+   if (likely(mode <= 0) ||
+       (mode > 1 && os_time_get_nano() / (mode * 1000000000ll) % 2 == 0))
+      return false;
+   if (cmd->profile)
+      cmd->profile->counts.rays_skipped++;
+   return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdTraceRaysKHR(
    VkCommandBuffer commandBuffer,
@@ -151,6 +168,8 @@ kk_CmdTraceRaysKHR(
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_rt_pipeline *pipeline = cmd->state.rt.pipeline;
    if (unlikely(!pipeline || (!pipeline->uber_pso && !pipeline->split)))
+      return;
+   if (unlikely(skips_rays(cmd)))
       return;
 
    if (pipeline->split) {
@@ -259,6 +278,8 @@ kk_CmdTraceRaysKHR(
       mtl_dispatch_threads(encoder, grid_size, local_size);
    }
 
+   if (cmd->profile)
+      cmd->profile->counts.rays_launched++;
    const uint32_t size[3] = {width, height, depth};
    kk_gpu_time_rays(cmd, NULL, size, pipeline->stage_count, false);
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
@@ -273,6 +294,8 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
                      uint64_t tables_addr, uint64_t dims_addr,
                      const uint32_t *size)
 {
+   if (unlikely(skips_rays(cmd)))
+      return;
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_rt_pipeline *pipeline = cmd->state.rt.pipeline;
    if (unlikely(!pipeline || (!pipeline->uber_pso && !pipeline->split)))
@@ -435,6 +458,8 @@ kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
    mtl_dispatch_threadgroups_with_indirect_buffer(encoder, dispatch_out.gpu,
                                                   local_size);
 
+   if (cmd->profile)
+      cmd->profile->counts.rays_launched++;
    kk_gpu_time_rays(cmd, shader, size, pipeline->stage_count, false);
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 }
