@@ -80,6 +80,7 @@ struct kk_rt_cut {
    uint32_t *found; /* what the step writes at its end: 0 until then */
    uint32_t *place; /* in the next part, for the kernel */
    mtl_compute_pipeline_state *idle; /* any kernel, for a launch of nothing */
+   uint32_t *shader; /* kk_gpu_time_shader's, or NULL */
 };
 /* Cuts the command buffer. NULL without memory. */
 struct kk_rt_cut *kk_rt_cut_add(struct kk_cmd_buffer *cmd,

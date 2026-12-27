@@ -478,6 +478,8 @@ struct kosm_cmdbuf {
    uint32_t hoist_table;        /* the stream's table at the jump, and */
    uint64_t hoist_addr;         /* what its binding 0 was told there */
    bool hoist_addr_sent;
+   uint32_t hoist_stamp_heap;   /* a time stamp behind the block, or 0 */
+   uint32_t hoist_stamp;
    uint32_t extra_jumps;        /* jumps that do not end a chunk */
    uint32_t multi_slots;        /* S_MULTI_PREPARE slots used in this render encoder */
    uint32_t multi_waiting;      /* summed max_count across prepared slots in this render encoder */
