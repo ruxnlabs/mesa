@@ -462,6 +462,7 @@ kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
    if (was)
       return;
    kh_as_turn_wake(c);
+   kh_gate_wake(c);
    pthread_mutex_lock(&c->compl_lock);
    if (atomic_load_explicit(&c->gone, memory_order_relaxed)) {
       pthread_mutex_unlock(&c->compl_lock);
@@ -822,6 +823,34 @@ kh_as_turn_wake(struct kh_ctx *c)
    pthread_mutex_unlock(&c->as_lock);
 }
 
+void
+kh_gate_wake(struct kh_ctx *c)
+{
+   /* Dekker fence: order preceding gate slot, refused, or stop stores before
+    * inspecting whether any encode thread is parked on gate_cond. */
+   atomic_thread_fence(memory_order_seq_cst);
+   if (__builtin_expect(
+          atomic_load_explicit(&c->gate_waiters, memory_order_acquire) == 0, 1))
+      return;
+   pthread_mutex_lock(&c->gate_lock);
+   pthread_cond_broadcast(&c->gate_cond);
+   pthread_mutex_unlock(&c->gate_lock);
+}
+
+static void
+gate_wake_all(struct kosm_host *h)
+{
+   atomic_thread_fence(memory_order_seq_cst);
+   if (__builtin_expect(
+          atomic_load_explicit(&h->gate_waiters, memory_order_acquire) == 0, 1))
+      return;
+   for (uint32_t k = 0; k < h->nopen; k++) {
+      struct kh_ctx *c = h->ctx[h->open[k]];
+      if (c && atomic_load_explicit(&c->gate_waiters, memory_order_acquire) > 0)
+         kh_gate_wake(c);
+   }
+}
+
 /* Nothing more of the commit will reach Metal: the display and other queues
  * that wait for it go on. */
 void
@@ -918,6 +947,7 @@ encode_main(void *arg)
          q->head = w->next;
          if (!q->head)
             q->tail = NULL;
+         kh_queue_sync_head_coalesceable(q);
       }
       const bool stop = q->stop;
       pthread_mutex_unlock(&q->lock);
@@ -970,16 +1000,22 @@ encode_main(void *arg)
          if (q->coalesce.commit_count > 0) {
             bool adaptive_idle = false;
             const uint32_t target = kh_queue_coalesce_target(q, &adaptive_idle);
+            const uint32_t batch_cap =
+               adaptive_idle ? KH_COALESCE_DEFAULT_COMMITS : target;
             const uint64_t first_no = q->coalesce.commits[0].commit_no;
             const uint64_t last_no =
                q->coalesce.commits[q->coalesce.commit_count - 1].commit_no;
             const uint64_t wait_max =
                atomic_load_explicit(&q->show_wait_max, memory_order_acquire);
-            if (adaptive_idle)
+            /* On an idle queue (in_flight == 0), flush a lone commit right away,
+             * but if another coalesceable commit is already queued on q->head,
+             * keep coalescing instead of emitting an extra Metal commit. */
+            if (adaptive_idle && q->coalesce.commit_count == 1 &&
+                !atomic_load_explicit(&q->head_coalesceable, memory_order_acquire))
                kh_coalesce_flush(q, KH_FLUSH_ADAPTIVE_IDLE);
-            else if (target <= 1)
+            else if (!adaptive_idle && target <= 1)
                kh_coalesce_flush(q, KH_FLUSH_DISABLED);
-            else if (q->coalesce.commit_count >= target)
+            else if (q->coalesce.commit_count >= batch_cap)
                kh_coalesce_flush(q, KH_FLUSH_MAX_COMMITS);
             else if (q->coalesce.stream_records >= KH_COALESCE_MAX_RECORDS)
                kh_coalesce_flush(q, KH_FLUSH_MAX_RECORDS);
@@ -1018,10 +1054,25 @@ encode_main(void *arg)
           * set; the slot index was checked against events_count */
          _Atomic uint64_t *slot =
             (_Atomic uint64_t *)(c->block + c->events_offset) + w->gate_slot;
-         while (atomic_load_explicit(slot, memory_order_acquire) < w->value &&
-                !q->stop && !atomic_load(&c->refused)) {
-            struct timespec ts = {0, 50000};
-            nanosleep(&ts, NULL);
+         if (atomic_load_explicit(slot, memory_order_acquire) < w->value &&
+             !atomic_load_explicit(&q->stop, memory_order_acquire) &&
+             !atomic_load_explicit(&c->refused, memory_order_acquire)) {
+            pthread_mutex_lock(&c->gate_lock);
+            atomic_fetch_add_explicit(&c->gate_waiters, 1, memory_order_seq_cst);
+            atomic_fetch_add_explicit(&c->host->gate_waiters, 1, memory_order_seq_cst);
+            atomic_thread_fence(memory_order_seq_cst);
+            while (atomic_load_explicit(slot, memory_order_acquire) < w->value &&
+                   !atomic_load_explicit(&q->stop, memory_order_acquire) &&
+                   !atomic_load_explicit(&c->refused, memory_order_acquire)) {
+               /* Bounded 1 ms fallback catches direct guest memory writes
+                * without a doorbell/kick while event/doorbell/refusal wakes
+                * unblock promptly via gate_cond. */
+               struct timespec ts = {0, 1000000};
+               pthread_cond_timedwait_relative_np(&c->gate_cond, &c->gate_lock, &ts);
+            }
+            atomic_fetch_sub_explicit(&c->host->gate_waiters, 1, memory_order_release);
+            atomic_fetch_sub_explicit(&c->gate_waiters, 1, memory_order_release);
+            pthread_mutex_unlock(&c->gate_lock);
          }
          break;
       }
@@ -1191,6 +1242,8 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
    pthread_cond_init(&c->compile_cond, NULL);
    pthread_mutex_init(&c->as_lock, NULL);
    pthread_cond_init(&c->as_cond, NULL);
+   pthread_mutex_init(&c->gate_lock, NULL);
+   pthread_cond_init(&c->gate_cond, NULL);
    if (pieces) {
       char why[160] = "";
       c->block = kh_pieces_map(h, index, 0, kosm_u64_get(o->gpa), o->pad,
@@ -1212,6 +1265,8 @@ ctx_open(struct kosm_host *h, const struct kosm_k_ctx_open *o, uint32_t index)
          h->cfg.unmap(h->cfg.user, index, 0, c->block, o->size);
       pthread_cond_destroy(&c->compile_cond);
       pthread_mutex_destroy(&c->compile_lock);
+      pthread_cond_destroy(&c->gate_cond);
+      pthread_mutex_destroy(&c->gate_lock);
       pthread_cond_destroy(&c->as_cond);
       pthread_mutex_destroy(&c->as_lock);
       pthread_rwlock_destroy(&c->buf_lock);
@@ -2083,6 +2138,7 @@ ring_main(void *arg)
    uint32_t naps = 0;
    bool woke_idle = false; /* a poll timeout: one pass, then back to sleep */
    int doorbell = h->cfg.doorbell_fd;
+   uint64_t kick_seen = atomic_load_explicit(&h->kick_seq, memory_order_acquire);
 
    while (!atomic_load(&h->stop)) {
       const uint64_t pass_begin = kh_now_ns();
@@ -2104,6 +2160,32 @@ ring_main(void *arg)
             if (!c)
                continue;
             work |= ctx_decode_one(h, c);
+         }
+      }
+      if (work)
+         gate_wake_all(h);
+      if (__builtin_expect(
+             atomic_load_explicit(&h->gate_waiters, memory_order_acquire) > 0, 0)) {
+         uint64_t ks = atomic_load_explicit(&h->kick_seq, memory_order_acquire);
+         if (ks != kick_seen) {
+            kick_seen = ks;
+            gate_wake_all(h);
+         }
+         if (doorbell >= 0) {
+            char dbuf[64];
+            ssize_t got = read(doorbell, dbuf, sizeof(dbuf));
+            if (got > 0) {
+               atomic_fetch_add(&h->st.doorbells, 1);
+               while ((got = read(doorbell, dbuf, sizeof(dbuf))) > 0)
+                  ;
+               gate_wake_all(h);
+               work = true;
+            }
+            if (got == 0) {
+               kh_log(h, KOSM_HOST_LOG_WARN,
+                      "ring thread: the doorbell hung up (eof): not polled any more");
+               doorbell = -1;
+            }
          }
       }
       if (work || woke_idle)
@@ -2166,6 +2248,7 @@ ring_main(void *arg)
             ssize_t got = 0;
             while ((got = read(doorbell, buf, sizeof(buf))) > 0)
                ;
+            gate_wake_all(h);
             /* A doorbell that hung up reads as ready forever and would keep
              * the thread from sleeping; the timeout and kick still wake it. */
             if ((p[1].revents & (POLLHUP | POLLERR | POLLNVAL)) || got == 0) {
@@ -2175,9 +2258,12 @@ ring_main(void *arg)
                doorbell = -1;
             }
          }
-         if (r > 0 && (p[0].revents & POLLIN))
+         if (r > 0 && (p[0].revents & POLLIN)) {
             while (read(h->kick_pipe[0], buf, sizeof(buf)) > 0)
                ;
+            kick_seen = atomic_load_explicit(&h->kick_seq, memory_order_acquire);
+            gate_wake_all(h);
+         }
          /* the timeout is only for reaping and the memory figure */
          woke_idle = r == 0;
       }
@@ -2390,7 +2476,10 @@ kosm_host_set_clock(struct kosm_host *h, int64_t counter_offset)
 __attribute__((visibility("default"))) void
 kosm_host_kick(struct kosm_host *h)
 {
-   if (h && h->kick_pipe[1] >= 0) {
+   if (!h)
+      return;
+   atomic_fetch_add_explicit(&h->kick_seq, 1, memory_order_release);
+   if (h->kick_pipe[1] >= 0) {
       char b = 1;
       (void)!write(h->kick_pipe[1], &b, 1);
    }

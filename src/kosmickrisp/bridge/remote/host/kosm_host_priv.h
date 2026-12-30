@@ -429,6 +429,7 @@ kh_work_free(struct kh_work *w)
 #define KH_ALLOCATORS (KH_AHEAD + KH_PART_ALLOCATORS)
 #define KH_ALLOCATOR_IDLE 4096u       /* takes after which an unused one goes */
 #define KH_BUF_CACHE 32u              /* encode-thread KH_BUFFER address cache */
+#define KH_REGION_CACHE 4u            /* encode-thread region address cache */
 #define KH_PIPE_LANE_MAX_THREADS 8u   /* max workers per async compile lane */
 #define KH_PIPE_MAX_WORKERS (KH_PIPE_LANE_MAX_THREADS * 3u)
 #define KH_COALESCE_DEFAULT_COMMITS 4u
@@ -459,6 +460,13 @@ struct kh_buf_hit {
    uint64_t gpu;
    uint64_t size;
    uint32_t id;
+};
+
+struct kh_region_hit {
+   uint64_t gpu;
+   uint64_t size;
+   uint32_t id;
+   uint32_t serial;
 };
 
 struct kh_ctx;
@@ -553,6 +561,7 @@ struct kh_queue {
    pthread_mutex_t lock;
    pthread_cond_t cond;
    struct kh_work *head, *tail;
+   _Atomic bool head_coalesceable;    /* q->head is a normal KOSM_OP_COMMIT (updated under q->lock) */
    _Atomic bool stop;
    /* ring thread (or kvk-decode for Split-ICD contexts) */
    _Atomic uint64_t handed;           /* last commit_no handed */
@@ -570,7 +579,13 @@ struct kh_queue {
    struct kh_parts *parts;            /* of the commit being encoded, from its first one on */
    void *rp_desc;                     /* reusable MTL4RenderPassDescriptor */
    struct kh_buf_hit buf_hit[KH_BUF_CACHE];
+   uint32_t buf_hit_count;
    uint32_t buf_hit_next;
+   uint32_t buf_hit_mru;
+   struct kh_region_hit region_hit[KH_REGION_CACHE];
+   uint32_t region_hit_count;
+   uint32_t region_hit_next;
+   uint32_t region_hit_mru;
    struct kh_multi *multi;            /* from the first S_MULTI_PREPARE on */
    bool multi_late;                   /* the last completion frees it (under ctx->compl_lock) */
    bool pending_event_wait;           /* queue wait preceding a synchronous AS build */
@@ -595,6 +610,15 @@ struct kh_queue {
    struct kh_as2_taken *taken, **taken_tail; /* RT v2 builds of commits not completed (ctx->compl_lock) */
 };
 
+static inline void
+kh_queue_sync_head_coalesceable(struct kh_queue *q)
+{
+   const struct kh_work *h = q->head;
+   const bool coal =
+      h && h->op == KOSM_OP_COMMIT && !(h->flags & KH_COMMIT_BINDS);
+   atomic_store_explicit(&q->head_coalesceable, coal, memory_order_release);
+}
+
 /* A commit given up more than KH_WINDOW past the queue's last completed one. */
 struct kh_late_done {
    struct kh_late_done *next;
@@ -607,6 +631,14 @@ struct kh_buf_range {
    uint64_t size;
    uint64_t max_end;                  /* max(gpu + size) over bufs[0..i] */
    struct kh_obj *obj;
+};
+
+struct kh_region_range {
+   uint64_t gpu;
+   uint64_t size;
+   uint64_t max_end;                  /* max(gpu + size) over region_ranges[0..i] */
+   uint32_t id;
+   uint32_t serial;
 };
 
 /* Private until done. The worker takes jobs in FIFO order under its lock
@@ -655,6 +687,9 @@ struct kh_ctx {
    pthread_mutex_t as_lock;           /* a leaf */
    pthread_cond_t as_cond;
    uint64_t as_encoded;               /* as_lock: all up to it are encoded or given up */
+   pthread_mutex_t gate_lock;         /* a leaf: KOSM_OP_QUEUE_WAIT_GATE waiters */
+   pthread_cond_t gate_cond;
+   _Atomic uint32_t gate_waiters;     /* encode threads waiting in WAIT_GATE */
    _Atomic uint64_t commits_made;
    _Atomic uint64_t render_passes_made;
    _Atomic uint64_t encode_ns_total;
@@ -719,9 +754,12 @@ struct kh_ctx {
    _Atomic uint32_t pending_compiles; /* in-flight async compile jobs for this ctx */
    _Atomic uint32_t large_groups;     /* dispatches skipped for their group's size */
    struct kh_pipe_job *pipe_jobs_head, *pipe_jobs_tail; /* under compl_lock, ordered by ring_pos */
-   pthread_rwlock_t buf_lock;         /* live KH_BUFFER gpu ranges (addr_check) */
+   pthread_rwlock_t buf_lock;         /* live KH_BUFFER & region gpu ranges (addr_check) */
    struct kh_buf_range *bufs;
    uint32_t buf_count, buf_cap;
+   struct kh_region_range *region_ranges;
+   uint32_t region_range_count, region_range_cap;
+   bool region_ranges_overflow;       /* OOM fallback: scan regions_hi linearly */
    uint64_t encoded_pos[KOSM_MAX_QUEUES]; /* ring_end of last encoded work */
    uint64_t pending_pos[KOSM_MAX_QUEUES]; /* ring_end of last handed work */
 
@@ -765,6 +803,8 @@ struct kosm_host {
    struct kh_raise raise;
    _Atomic bool stop;
    int kick_pipe[2];
+   _Atomic uint64_t kick_seq;         /* bumped on kosm_host_kick() */
+   _Atomic uint32_t gate_waiters;     /* open contexts' encode threads in WAIT_GATE */
    struct kh_ctx *ctx[KOSM_MAX_CONTEXTS]; /* written by the ring thread under
                                             ctx_lock; read elsewhere under it */
    uint32_t open[KOSM_MAX_CONTEXTS];      /* ring thread: indices of ctx[] set */
@@ -874,6 +914,8 @@ bool kh_as_turn(struct kh_queue *q, uint64_t as_seq);
 void kh_as_turn_over(struct kh_ctx *c, uint64_t as_seq);
 /* after refused or stop: who waits for a turn looks again */
 void kh_as_turn_wake(struct kh_ctx *c);
+/* wake encode threads parked in KOSM_OP_QUEUE_WAIT_GATE */
+void kh_gate_wake(struct kh_ctx *c);
 uint64_t kh_now_ns(void);
 void kh_raise_irq(struct kosm_host *h);
 void kh_maybe_irq_index(struct kosm_host *h, uint32_t index, uint32_t bits);

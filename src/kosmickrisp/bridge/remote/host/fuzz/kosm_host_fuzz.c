@@ -25,6 +25,10 @@
  *                                                     and KK_KOSM_MESH=0, and older guests
  *                                                     (all without an argument)
  *        kosm_host_fuzz coalesce                      multi-commit coalescing and flush boundaries
+ *        kosm_host_fuzz wait-gate                     QUEUE_WAIT_GATE condvar wakeups & cancel
+ *        kosm_host_fuzz coalesce-lookahead            adaptive idle coalescing lookahead on q->head
+ *        kosm_host_fuzz rp-hazard                     broadened RP merge hazard lookahead & reset
+ *        kosm_host_fuzz addr-cache                    region/buffer GPU address lookup cache
  *        kosm_host_fuzz multi [look|refuse|cost [MAX] [LIVE] [PASSES]]
  *                                                     multi draws against single ones, refusals
  *                                                     (both without an argument), and their cost
@@ -623,6 +627,7 @@ static void region_rec(struct kosm_k_region_new *r, uint32_t index, uint32_t id,
  * ------------------------------------------------------------------------ */
 
 static _Atomic uint64_t fuzz_ctx_unmaps[KOSM_MAX_CONTEXTS];
+static int fuzz_doorbell_fd = -1;
 
 static void
 unmap_cb(void *user, uint32_t ctx, uint32_t region, void *ptr, uint64_t size)
@@ -670,7 +675,7 @@ start_helper(bool gpu)
    cfg.device_page = dp;
    cfg.kernel_block = kb;
    cfg.kernel_block_size = kb_size;
-   cfg.doorbell_fd = -1;
+   cfg.doorbell_fd = fuzz_doorbell_fd;
    cfg.helper_epoch = 1;
    cfg.map = map_cb;
    cfg.unmap = unmap_cb;
@@ -3660,6 +3665,7 @@ test_imp_cache(void)
 }
 
 #include "kosm_host_format_tests.h"
+#include "kosm_host_hotpath_tests.h"
 /* kh_view_class against Metal: a view of every format of a texture of every
  * format, where Metal's assertion (a SIGABRT) is its no. Of a 2D, a 2D array
  * and a 3D texture. */
@@ -3774,6 +3780,14 @@ main(int argc, char **argv)
       return test_policy(argc - 2, argv + 2);
    if (!strcmp(argv[1], "coalesce"))
       return test_coalesce();
+   if (!strcmp(argv[1], "wait-gate"))
+      return test_wait_gate();
+   if (!strcmp(argv[1], "coalesce-lookahead"))
+      return test_coalesce_lookahead();
+   if (!strcmp(argv[1], "rp-hazard"))
+      return test_rp_hazard();
+   if (!strcmp(argv[1], "addr-cache"))
+      return test_addr_cache();
    if (!strcmp(argv[1], "multi"))
       return test_multi(argc - 2, argv + 2);
    if (!strcmp(argv[1], "tiles"))
