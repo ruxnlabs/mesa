@@ -429,6 +429,7 @@ kh_work_free(struct kh_work *w)
 #define KH_ALLOCATORS (KH_AHEAD + KH_PART_ALLOCATORS)
 #define KH_ALLOCATOR_IDLE 4096u       /* takes after which an unused one goes */
 #define KH_BUF_CACHE 32u              /* encode-thread KH_BUFFER address cache */
+#define KH_REGION_CACHE 4u            /* encode-thread region address cache */
 #define KH_PIPE_LANE_MAX_THREADS 8u   /* max workers per async compile lane */
 #define KH_PIPE_MAX_WORKERS (KH_PIPE_LANE_MAX_THREADS * 3u)
 #define KH_COALESCE_DEFAULT_COMMITS 4u
@@ -459,6 +460,13 @@ struct kh_buf_hit {
    uint64_t gpu;
    uint64_t size;
    uint32_t id;
+};
+
+struct kh_region_hit {
+   uint64_t gpu;
+   uint64_t size;
+   uint32_t id;
+   uint32_t serial;
 };
 
 struct kh_ctx;
@@ -571,7 +579,13 @@ struct kh_queue {
    struct kh_parts *parts;            /* of the commit being encoded, from its first one on */
    void *rp_desc;                     /* reusable MTL4RenderPassDescriptor */
    struct kh_buf_hit buf_hit[KH_BUF_CACHE];
+   uint32_t buf_hit_count;
    uint32_t buf_hit_next;
+   uint32_t buf_hit_mru;
+   struct kh_region_hit region_hit[KH_REGION_CACHE];
+   uint32_t region_hit_count;
+   uint32_t region_hit_next;
+   uint32_t region_hit_mru;
    struct kh_multi *multi;            /* from the first S_MULTI_PREPARE on */
    bool multi_late;                   /* the last completion frees it (under ctx->compl_lock) */
    bool pending_event_wait;           /* queue wait preceding a synchronous AS build */
@@ -617,6 +631,14 @@ struct kh_buf_range {
    uint64_t size;
    uint64_t max_end;                  /* max(gpu + size) over bufs[0..i] */
    struct kh_obj *obj;
+};
+
+struct kh_region_range {
+   uint64_t gpu;
+   uint64_t size;
+   uint64_t max_end;                  /* max(gpu + size) over region_ranges[0..i] */
+   uint32_t id;
+   uint32_t serial;
 };
 
 /* Private until done. The worker takes jobs in FIFO order under its lock
@@ -732,9 +754,12 @@ struct kh_ctx {
    _Atomic uint32_t pending_compiles; /* in-flight async compile jobs for this ctx */
    _Atomic uint32_t large_groups;     /* dispatches skipped for their group's size */
    struct kh_pipe_job *pipe_jobs_head, *pipe_jobs_tail; /* under compl_lock, ordered by ring_pos */
-   pthread_rwlock_t buf_lock;         /* live KH_BUFFER gpu ranges (addr_check) */
+   pthread_rwlock_t buf_lock;         /* live KH_BUFFER & region gpu ranges (addr_check) */
    struct kh_buf_range *bufs;
    uint32_t buf_count, buf_cap;
+   struct kh_region_range *region_ranges;
+   uint32_t region_range_count, region_range_cap;
+   bool region_ranges_overflow;       /* OOM fallback: scan regions_hi linearly */
    uint64_t encoded_pos[KOSM_MAX_QUEUES]; /* ring_end of last encoded work */
    uint64_t pending_pos[KOSM_MAX_QUEUES]; /* ring_end of last handed work */
 

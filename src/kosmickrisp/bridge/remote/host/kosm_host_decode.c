@@ -72,16 +72,16 @@ util_ffs64(int64_t val)
 struct kh_obj *
 kh_obj_get(struct kh_ctx *c, uint32_t id, uint32_t kind)
 {
-   if (id == 0 || id > KOSM_ID_MAX)
+   if (__builtin_expect(id == 0 || id > KOSM_ID_MAX, 0))
       return NULL;
    _Atomic(struct kh_obj *) *page =
       atomic_load_explicit(&c->pages[id >> KH_PAGE_BITS], memory_order_acquire);
-   if (!page)
+   if (__builtin_expect(!page, 0))
       return NULL;
    struct kh_obj *o =
       atomic_load_explicit(&page[id & ((1u << KH_PAGE_BITS) - 1)],
                            memory_order_acquire);
-   if (!o || (kind != KH_NONE && o->kind != kind))
+   if (__builtin_expect(!o || (kind != KH_NONE && o->kind != kind), 0))
       return NULL;
    return o;
 }
@@ -107,7 +107,7 @@ obj_put(struct kh_ctx *c, uint32_t id, struct kh_obj *o)
 struct kh_region *
 kh_region_get(struct kh_ctx *c, uint32_t id)
 {
-   if (id == 0 || id >= c->regions_count)
+   if (__builtin_expect(id == 0 || id >= c->regions_count, 0))
       return NULL;
    return atomic_load_explicit(&c->regions[id], memory_order_acquire);
 }
@@ -243,6 +243,90 @@ buf_range_remove(struct kh_ctx *c, struct kh_obj *o)
             if (c->bufs[k].max_end == max_end)
                break;
             c->bufs[k].max_end = max_end;
+         }
+         break;
+      }
+   }
+   pthread_rwlock_unlock(&c->buf_lock);
+}
+
+static void
+region_range_add(struct kh_ctx *c, const struct kh_region *r)
+{
+   if (!r->buffer || !r->gpu)
+      return;
+   pthread_rwlock_wrlock(&c->buf_lock);
+   if (c->region_ranges_overflow) {
+      pthread_rwlock_unlock(&c->buf_lock);
+      return;
+   }
+   if (c->region_range_count == c->region_range_cap) {
+      uint32_t cap = c->region_range_cap ? c->region_range_cap * 2 : 32;
+      struct kh_region_range *m = realloc(c->region_ranges, cap * sizeof(*m));
+      if (!m) {
+         c->region_ranges_overflow = true;
+         pthread_rwlock_unlock(&c->buf_lock);
+         return;
+      }
+      c->region_ranges = m;
+      c->region_range_cap = cap;
+   }
+   uint32_t lo = 0, hi = c->region_range_count;
+   while (lo < hi) {
+      uint32_t mid = lo + (hi - lo) / 2;
+      if (c->region_ranges[mid].gpu <= r->gpu)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   if (lo < c->region_range_count)
+      memmove(&c->region_ranges[lo + 1], &c->region_ranges[lo],
+              (c->region_range_count - lo) * sizeof(*c->region_ranges));
+   uint64_t prev = lo ? c->region_ranges[lo - 1].max_end : 0;
+   uint64_t end = buf_range_end(r->gpu, r->size);
+   uint64_t max_end = end > prev ? end : prev;
+   c->region_ranges[lo] = (struct kh_region_range){
+      .gpu = r->gpu, .size = r->size, .max_end = max_end,
+      .id = r->id, .serial = r->serial,
+   };
+   c->region_range_count++;
+   for (uint32_t i = lo + 1; i < c->region_range_count &&
+                             c->region_ranges[i].max_end < max_end; i++)
+      c->region_ranges[i].max_end = max_end;
+   pthread_rwlock_unlock(&c->buf_lock);
+}
+
+static void
+region_range_remove(struct kh_ctx *c, const struct kh_region *r)
+{
+   if (!r->buffer || !r->gpu)
+      return;
+   pthread_rwlock_wrlock(&c->buf_lock);
+   uint32_t lo = 0, hi = c->region_range_count;
+   while (lo < hi) {
+      uint32_t mid = lo + (hi - lo) / 2;
+      if (c->region_ranges[mid].gpu < r->gpu)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   for (uint32_t i = lo; i < c->region_range_count &&
+                         c->region_ranges[i].gpu == r->gpu; i++) {
+      if (c->region_ranges[i].id == r->id &&
+          c->region_ranges[i].serial == r->serial) {
+         c->region_range_count--;
+         if (i < c->region_range_count)
+            memmove(&c->region_ranges[i], &c->region_ranges[i + 1],
+                    (c->region_range_count - i) * sizeof(*c->region_ranges));
+         uint64_t max_end = i ? c->region_ranges[i - 1].max_end : 0;
+         for (uint32_t k = i; k < c->region_range_count; k++) {
+            uint64_t end = buf_range_end(c->region_ranges[k].gpu,
+                                         c->region_ranges[k].size);
+            if (end > max_end)
+               max_end = end;
+            if (c->region_ranges[k].max_end == max_end)
+               break;
+            c->region_ranges[k].max_end = max_end;
          }
          break;
       }
@@ -786,6 +870,7 @@ region_publish(struct kh_ctx *c, struct kh_region *r)
       mtl_residency_set_add_allocation(c->residency, r->buffer);
       c->residency_dirty = true;
    }
+   region_range_add(c, r);
    atomic_store_explicit(&c->regions[r->id], r, memory_order_release);
    uint32_t want = r->id + 1;
    uint32_t cur = atomic_load_explicit(&c->regions_hi, memory_order_relaxed);
@@ -962,6 +1047,8 @@ kh_region_free(struct kh_ctx *c, const struct kosm_k_region_free *rf)
          atomic_store_explicit(&c->regions[rf->region], NULL,
                                memory_order_release);
    }
+   if (r)
+      region_range_remove(c, r);
    if (!r && c->maps && rf->free_seq) {
       struct kh_map_job *j = map_find(c, rf->region);
       if (j && !j->free_seq && j->rn.serial == rf->serial)
@@ -3603,6 +3690,59 @@ pend_take(struct kh_stream *s, uint32_t kind)
    }
 }
 
+static inline void
+queue_region_cache_put(struct kh_queue *q, const struct kh_region *r)
+{
+   if (!q)
+      return;
+   uint32_t slot = KH_REGION_CACHE;
+   for (uint32_t i = 0; i < q->region_hit_count; i++) {
+      if (q->region_hit[i].size == 0) {
+         slot = i;
+         break;
+      }
+   }
+   if (slot == KH_REGION_CACHE) {
+      if (q->region_hit_count < KH_REGION_CACHE)
+         slot = q->region_hit_count++;
+      else
+         slot = q->region_hit_next++ % KH_REGION_CACHE;
+   }
+   q->region_hit[slot] = (struct kh_region_hit){
+      .gpu = r->gpu,
+      .size = r->size,
+      .id = r->id,
+      .serial = r->serial,
+   };
+   q->region_hit_mru = slot;
+}
+
+static inline void
+queue_buf_cache_put(struct kh_queue *q, uint64_t gpu, uint64_t size, uint32_t id)
+{
+   if (!q)
+      return;
+   uint32_t slot = KH_BUF_CACHE;
+   for (uint32_t i = 0; i < q->buf_hit_count; i++) {
+      if (q->buf_hit[i].size == 0) {
+         slot = i;
+         break;
+      }
+   }
+   if (slot == KH_BUF_CACHE) {
+      if (q->buf_hit_count < KH_BUF_CACHE)
+         slot = q->buf_hit_count++;
+      else
+         slot = q->buf_hit_next++ % KH_BUF_CACHE;
+   }
+   q->buf_hit[slot] = (struct kh_buf_hit){
+      .gpu = gpu,
+      .size = size,
+      .id = id,
+   };
+   q->buf_hit_mru = slot;
+}
+
 /* An address inside one of the context's regions or buffers with room for
  * bytes, aligned to align (a power of two): 0, KOSM_ERR_RANGE when it is not
  * aligned, or KOSM_ERR_REGION. */
@@ -3610,43 +3750,105 @@ static uint32_t
 addr_resolve_aligned(struct kh_stream *s, uint64_t addr, uint64_t bytes, uint32_t align,
                      void **buffer)
 {
-   if (addr & (align - 1))
+   if (__builtin_expect(addr & (align - 1), 0))
       return KOSM_ERR_RANGE;
    struct kh_region *r = s->addr_hit;
-   if (r && addr >= r->gpu && bytes <= r->size && addr - r->gpu <= r->size - bytes) {
+   if (__builtin_expect(r && addr >= r->gpu && bytes <= r->size &&
+                        addr - r->gpu <= r->size - bytes, 1)) {
       if (buffer)
          *buffer = r->buffer;
       return KOSM_ERR_NONE;
    }
    if (s->q) {
-      for (uint32_t i = 0; i < KH_BUF_CACHE; i++) {
-         struct kh_buf_hit *h = &s->q->buf_hit[i];
-         if (h->size && addr >= h->gpu && bytes <= h->size &&
-             addr - h->gpu <= h->size - bytes) {
-            struct kh_obj *live = kh_obj_get(s->c, h->id, KH_BUFFER);
-            if (live && live->gpu == h->gpu && live->size == h->size) {
-               if (buffer)
-                  *buffer = live->mtl;
-               return KOSM_ERR_NONE;
+      const uint32_t bh_n = s->q->buf_hit_count;
+      if (bh_n) {
+         const uint32_t mru = s->q->buf_hit_mru;
+         for (uint32_t k = 0; k < bh_n; k++) {
+            uint32_t i = mru + k;
+            if (i >= bh_n)
+               i -= bh_n;
+            struct kh_buf_hit *h = &s->q->buf_hit[i];
+            if (h->size && addr >= h->gpu && bytes <= h->size &&
+                addr - h->gpu <= h->size - bytes) {
+               struct kh_obj *live = kh_obj_get(s->c, h->id, KH_BUFFER);
+               if (live && live->gpu == h->gpu && live->size == h->size) {
+                  s->q->buf_hit_mru = i;
+                  if (buffer)
+                     *buffer = live->mtl;
+                  return KOSM_ERR_NONE;
+               }
+               h->size = 0;
             }
-            h->size = 0;
+         }
+      }
+      const uint32_t rh_n = s->q->region_hit_count;
+      if (rh_n) {
+         const uint32_t rmru = s->q->region_hit_mru;
+         for (uint32_t k = 0; k < rh_n; k++) {
+            uint32_t i = rmru + k;
+            if (i >= rh_n)
+               i -= rh_n;
+            struct kh_region_hit *rh = &s->q->region_hit[i];
+            if (rh->size && addr >= rh->gpu && bytes <= rh->size &&
+                addr - rh->gpu <= rh->size - bytes) {
+               r = kh_region_get(s->c, rh->id);
+               if (r && r->serial == rh->serial && r->buffer &&
+                   r->gpu == rh->gpu && r->size == rh->size) {
+                  s->q->region_hit_mru = i;
+                  s->addr_hit = r;
+                  if (buffer)
+                     *buffer = r->buffer;
+                  return KOSM_ERR_NONE;
+               }
+               rh->size = 0;
+            }
          }
       }
    }
-   uint32_t regions_hi = atomic_load_explicit(&s->c->regions_hi, memory_order_acquire);
-   if (regions_hi > s->c->regions_count)
-      regions_hi = s->c->regions_count;
-   for (uint32_t i = 0; i < regions_hi; i++) {
-      r = kh_region_get(s->c, i);
-      if (r && r->buffer && r->gpu && addr >= r->gpu && bytes <= r->size &&
-          addr - r->gpu <= r->size - bytes) {
-         s->addr_hit = r;
-         if (buffer)
-            *buffer = r->buffer;
-         return KOSM_ERR_NONE;
+   pthread_rwlock_rdlock(&s->c->buf_lock);
+   if (__builtin_expect(!s->c->region_ranges_overflow, 1)) {
+      uint32_t lo = 0, hi = s->c->region_range_count;
+      while (lo < hi) {
+         uint32_t mid = lo + (hi - lo) / 2;
+         if (s->c->region_ranges[mid].gpu <= addr)
+            lo = mid + 1;
+         else
+            hi = mid;
+      }
+      for (uint32_t i = lo; i > 0; i--) {
+         struct kh_region_range rr = s->c->region_ranges[i - 1];
+         if (bytes > rr.max_end || addr > rr.max_end - bytes)
+            break;
+         if (addr >= rr.gpu && bytes <= rr.size && addr - rr.gpu <= rr.size - bytes) {
+            r = kh_region_get(s->c, rr.id);
+            if (r && r->serial == rr.serial && r->buffer &&
+                r->gpu == rr.gpu && r->size == rr.size) {
+               s->addr_hit = r;
+               queue_region_cache_put(s->q, r);
+               if (buffer)
+                  *buffer = r->buffer;
+               pthread_rwlock_unlock(&s->c->buf_lock);
+               return KOSM_ERR_NONE;
+            }
+         }
+      }
+   } else {
+      uint32_t regions_hi = atomic_load_explicit(&s->c->regions_hi, memory_order_acquire);
+      if (regions_hi > s->c->regions_count)
+         regions_hi = s->c->regions_count;
+      for (uint32_t i = 1; i < regions_hi; i++) {
+         r = kh_region_get(s->c, i);
+         if (r && r->buffer && r->gpu && addr >= r->gpu && bytes <= r->size &&
+             addr - r->gpu <= r->size - bytes) {
+            s->addr_hit = r;
+            queue_region_cache_put(s->q, r);
+            if (buffer)
+               *buffer = r->buffer;
+            pthread_rwlock_unlock(&s->c->buf_lock);
+            return KOSM_ERR_NONE;
+         }
       }
    }
-   pthread_rwlock_rdlock(&s->c->buf_lock);
    uint32_t lo = 0, hi = s->c->buf_count;
    while (lo < hi) {
       uint32_t mid = lo + (hi - lo) / 2;
@@ -3663,14 +3865,8 @@ addr_resolve_aligned(struct kh_stream *s, uint64_t addr, uint64_t bytes, uint32_
          bool live = kh_obj_get(s->c, b.obj->id, KH_BUFFER) == b.obj;
          if (buffer && !live)
             continue;
-         if (live && s->q) {
-            uint32_t slot = s->q->buf_hit_next++ % KH_BUF_CACHE;
-            s->q->buf_hit[slot] = (struct kh_buf_hit){
-               .gpu = b.gpu,
-               .size = b.size,
-               .id = b.obj->id,
-            };
-         }
+         if (live)
+            queue_buf_cache_put(s->q, b.gpu, b.size, b.obj->id);
          if (buffer)
             *buffer = b.obj->mtl;
          pthread_rwlock_unlock(&s->c->buf_lock);
@@ -3743,7 +3939,9 @@ stream_next(struct kh_stream *s)
 static uint32_t
 stream_at(struct kh_stream *s, struct kosm_ref ref)
 {
-   struct kh_region *r = kh_region_get(s->c, ref.region);
+   struct kh_region *r = (s->r && s->r->id == ref.region)
+                            ? s->r
+                            : kh_region_get(s->c, ref.region);
    if (!r) {
       snprintf(s->why, sizeof(s->why), "stream region %u gone", ref.region);
       return KOSM_ERR_STREAM;
@@ -3897,10 +4095,13 @@ rp_att_compatible(const struct kh_rp_att_sig *prev,
            prev->init_store == MTL_STORE_ACTION_UNKNOWN);
 }
 
-/* Peek ahead across a render pass's initial setup records (PAD, default
- * amplification, argument table bindings) to refuse merging if the incoming
- * pass begins with a cross-pass consumer barrier, fence wait, visibility
- * query, timestamp, or binds a current render target as a sampled texture. */
+#define KH_RP_HAZARD_LOOKAHEAD 32u
+
+/* Peek ahead across a render pass's initial setup records (up to 32 records)
+ * until the first draw or end of encoder, refusing to merge if the incoming
+ * pass contains a cross-pass barrier, fence, visibility mode, timestamp,
+ * vdec import, non-default amplification, attachment-matching sampled texture,
+ * unknown/unexpected op, or more than 32 setup records before the first draw. */
 static bool
 rp_next_has_hazard(const struct kh_stream *s)
 {
@@ -3908,34 +4109,59 @@ rp_next_has_hazard(const struct kh_stream *s)
    if (!r || !r->ptr)
       return true;
    uint64_t pos = s->pos;
-   for (uint32_t step = 0; step < 8; step++) {
+   for (uint32_t step = 0; step < KH_RP_HAZARD_LOOKAHEAD; step++) {
       if (pos + 4 > r->size)
-         return false;
+         return true;
       uint32_t h0 = *(const volatile uint32_t *)(r->ptr + pos);
       uint32_t words = kosm_hdr_words(h0);
       if (words == 0 || pos + words * 4ull > r->size)
          return true;
       uint32_t op = kosm_hdr_op(h0);
       uint32_t arg = kosm_hdr_arg(h0);
-      if (op == KOSM_OP_S_BARRIER || op == KOSM_OP_S_FENCE_WAIT ||
-          op == KOSM_OP_S_FENCE_UPDATE || op == KOSM_OP_S_VISIBILITY_MODE ||
-          op == KOSM_OP_S_RENDER_TIMESTAMP || op == KOSM_OP_VDEC_IMPORT)
-         return true;
-      if (op == KOSM_OP_S_TEXTURE && words == KOSM_WORDS(struct kosm_s_texture)) {
+      switch (op) {
+      case KOSM_OP_S_DRAW:
+      case KOSM_OP_S_DRAW_SHORT:
+      case KOSM_OP_S_DRAW_INDEXED:
+      case KOSM_OP_S_DRAW_INDEXED_SHORT:
+      case KOSM_OP_S_DRAW_INDIRECT:
+      case KOSM_OP_S_DRAW_INDEXED_INDIRECT:
+      case KOSM_OP_S_DRAW_MESH:
+      case KOSM_OP_S_DRAW_MESH_INDIRECT:
+      case KOSM_OP_S_MULTI_DRAW:
+      case KOSM_OP_S_END_ENCODER:
+         return false;
+
+      case KOSM_OP_PAD:
+      case KOSM_OP_S_RENDER_TABLE:
+      case KOSM_OP_S_ADDR:
+      case KOSM_OP_S_ADDR_DELTA:
+      case KOSM_OP_S_INDEX_BASE:
+      case KOSM_OP_S_VIEWPORTS:
+      case KOSM_OP_S_SCISSORS:
+      case KOSM_OP_S_RASTER:
+      case KOSM_OP_S_FILL_MODE:
+      case KOSM_OP_S_DEPTH_BIAS:
+      case KOSM_OP_S_DEPTH_BOUNDS:
+      case KOSM_OP_S_STENCIL_REF:
+      case KOSM_OP_S_BLEND_COLOR:
+      case KOSM_OP_S_RENDER_PIPELINE:
+      case KOSM_OP_S_DEPTH_STENCIL:
+         pos += words * 4ull;
+         break;
+
+      case KOSM_OP_S_TEXTURE: {
+         if (words != KOSM_WORDS(struct kosm_s_texture))
+            return true;
          struct kosm_s_texture st;
          memcpy(&st, r->ptr + pos, sizeof(st));
          struct kh_obj *tx = kh_obj_get(s->c, st.texture, KH_TEXTURE);
-         if (tx && rp_sig_uses_texture(&s->rp_sig, tx->id, tx->root_tex_id, tx->mtl))
+         if (!tx || rp_sig_uses_texture(&s->rp_sig, tx->id, tx->root_tex_id, tx->mtl))
             return true;
          pos += words * 4ull;
-         continue;
+         break;
       }
-      if (op == KOSM_OP_PAD || op == KOSM_OP_S_RENDER_TABLE ||
-          op == KOSM_OP_S_ADDR || op == KOSM_OP_S_ADDR_DELTA) {
-         pos += words * 4ull;
-         continue;
-      }
-      if (op == KOSM_OP_S_AMPLIFICATION) {
+
+      case KOSM_OP_S_AMPLIFICATION: {
          if (arg != 1 || words != 2)
             return true;
          uint32_t layer0 = 0;
@@ -3943,11 +4169,14 @@ rp_next_has_hazard(const struct kh_stream *s)
          if (layer0 != 0)
             return true;
          pos += words * 4ull;
-         continue;
+         break;
       }
-      break;
+
+      default:
+         return true;
+      }
    }
-   return false;
+   return true;
 }
 
 static void
@@ -3960,6 +4189,7 @@ rp_reset_dirty_state(struct kh_stream *s)
    s->skip_draws = false;
    s->raster_set = false;
    s->raster_state = 0;
+   s->render_tables = 0;
 
    if (dirty & KH_RP_DIRTY_RASTER) {
       if (__builtin_expect(ri && ri->set_cull_mode, 1))
@@ -5087,18 +5317,26 @@ stream_record(struct kh_stream *s, bool *end)
    case KOSM_OP_S_ADDR: {
       WANT(KOSM_WORDS(struct kosm_s_addr));
       const struct kosm_s_addr *a = (const void *)rec;
-      struct kh_obj *t = kh_obj_get(c, a->table, KH_ARG_TABLE);
-      if (!t)
-         return KOSM_ERR_ID;
-      if (arg >= t->max_buffers)
-         return KOSM_ERR_RANGE;
-      struct kh_table_state *ts = table_state(s, t);
-      if (!ts)
-         return KOSM_ERR_LIMIT;
+      struct kh_table_state *ts = s->cur_table;
+      struct kh_obj *t;
+      if (__builtin_expect(ts && ts->table->id == a->table, 1)) {
+         t = ts->table;
+         if (arg >= t->max_buffers)
+            return KOSM_ERR_RANGE;
+      } else {
+         t = kh_obj_get(c, a->table, KH_ARG_TABLE);
+         if (!t)
+            return KOSM_ERR_ID;
+         if (arg >= t->max_buffers)
+            return KOSM_ERR_RANGE;
+         ts = table_state(s, t);
+         if (!ts)
+            return KOSM_ERR_LIMIT;
+         s->cur_table = ts;
+      }
       uint64_t addr = kosm_u64_get(a->address);
       ts->last[arg] = addr;
       ts->set |= 1u << arg;
-      s->cur_table = ts;
       /* GPU addresses are not checked (PROTOCOL.md section 9) */
       imp_set_address(s, t, addr, arg);
       return KOSM_ERR_NONE;
@@ -5849,7 +6087,10 @@ stream_record(struct kh_stream *s, bool *end)
    case KOSM_OP_S_TEXTURE: { /* 1.4 */
       WANT(KOSM_WORDS(struct kosm_s_texture));
       const struct kosm_s_texture *st = (const void *)rec;
-      struct kh_obj *tb = kh_obj_get(c, st->table, KH_ARG_TABLE);
+      struct kh_obj *tb =
+         __builtin_expect(s->cur_table && s->cur_table->table->id == st->table, 1)
+            ? s->cur_table->table
+            : kh_obj_get(c, st->table, KH_ARG_TABLE);
       struct kh_obj *tx = kh_obj_get(c, st->texture, KH_TEXTURE);
       if (!tb || !tx || !tx->mtl)
          return KOSM_ERR_ID;
@@ -7017,6 +7258,10 @@ kh_ctx_release_all(struct kh_ctx *c)
    free(c->bufs);
    c->bufs = NULL;
    c->buf_count = c->buf_cap = 0;
+   free(c->region_ranges);
+   c->region_ranges = NULL;
+   c->region_range_count = c->region_range_cap = 0;
+   c->region_ranges_overflow = false;
 }
 
 #include "kosm_host_vk.c"
