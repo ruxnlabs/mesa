@@ -156,6 +156,19 @@ give_type(struct typing *t, struct air_value *user, unsigned index,
    if (value->type == want)
       return;
 
+   /* Avoid chaining pointer bitcasts in the same address space. */
+   while (value->kind == AIR_VALUE_INSTR && value->instr.op == AIR_OP_BITCAST &&
+          value->type->kind == AIR_TYPE_POINTER &&
+          want->kind == AIR_TYPE_POINTER && value->type->n == want->n &&
+          value->instr.operands[0]->type->kind == AIR_TYPE_POINTER &&
+          value->instr.operands[0]->type->n == want->n) {
+      value = value->instr.operands[0];
+   }
+   if (value->type == want) {
+      air_set_operand(user, index, value);
+      return;
+   }
+
    switch (value->kind) {
    case AIR_VALUE_CONST_NULL:
       air_set_operand(user, index, air_const_null(want));
@@ -289,6 +302,209 @@ type_operands(struct typing *t, struct air_function *function,
    }
 }
 
+static unsigned
+typed_pointee_stride(const struct air_type *type)
+{
+   switch (type->kind) {
+   case AIR_TYPE_HALF:
+      return 2;
+   case AIR_TYPE_FLOAT:
+      return 4;
+   case AIR_TYPE_DOUBLE:
+      return 8;
+   case AIR_TYPE_INT:
+      return (type->n == 8 || type->n == 16 || type->n == 32 || type->n == 64)
+                ? type->n / 8
+                : 0;
+   case AIR_TYPE_VECTOR:
+      if (type->n != 2 && type->n != 4)
+         return 0;
+      return type->n * typed_pointee_stride(type->element);
+   default:
+      return 0;
+   }
+}
+
+static void
+rewrite_uses(struct air_function *f, struct air_value *old,
+             struct air_value *repl)
+{
+   air_foreach_block(ub, f) {
+      air_foreach_instr(uv, ub) {
+         for (unsigned k = 0; k < uv->instr.num_operands; k++) {
+            if (uv->instr.operands[k] == old)
+               uv->instr.operands[k] = repl;
+         }
+      }
+   }
+}
+
+/* Rewrite aligned `gep i8, base, C` whose only uses are bitcasts to the same
+ * scalar/vec2/vec4 pointer type `T*` to `gep T, (bitcast base to T*), C/stride`
+ * when `base` already has a `T*` cast in the block or >= 2 such GEPs share it. */
+static void
+retype_gep_bytes(struct air_module *m, struct air_function *f)
+{
+   unsigned count = 0;
+   air_foreach_block(block, f) {
+      air_foreach_instr(v, block)
+         v->index = count++;
+   }
+   struct air_type **only_type =
+      rzalloc_array(m, struct air_type *, MAX2(count, 1));
+   bool *eligible = rzalloc_array(m, bool, MAX2(count, 1));
+
+   air_foreach_block(block, f) {
+      air_foreach_instr(v, block) {
+         struct air_instr *in = &v->instr;
+         if (in->op == AIR_OP_GEP && in->num_operands == 2 &&
+             in->source_type && in->source_type->kind == AIR_TYPE_INT &&
+             in->source_type->n == 8 && v->type->kind == AIR_TYPE_POINTER &&
+             in->operands[1]->kind == AIR_VALUE_CONST_INT &&
+             in->operands[0]->type->kind == AIR_TYPE_POINTER &&
+             in->operands[0]->type->n == v->type->n) {
+            eligible[v->index] = true;
+         }
+      }
+   }
+   air_foreach_block(block, f) {
+      air_foreach_instr(v, block) {
+         struct air_instr *in = &v->instr;
+         for (unsigned i = 0; i < in->num_operands; i++) {
+            struct air_value *op = in->operands[i];
+            if (op->kind != AIR_VALUE_INSTR || !eligible[op->index])
+               continue;
+            if (in->op == AIR_OP_BITCAST && i == 0 &&
+                v->type->kind == AIR_TYPE_POINTER &&
+                v->type->n == op->type->n &&
+                typed_pointee_stride(v->type->element)) {
+               unsigned stride = typed_pointee_stride(v->type->element);
+               int64_t soff =
+                  (int64_t)air_const_int_value(op->instr.operands[1], true);
+               if (soff % (int64_t)stride == 0 &&
+                   (!only_type[op->index] || only_type[op->index] == v->type)) {
+                  only_type[op->index] = v->type;
+                  continue;
+               }
+            }
+            eligible[op->index] = false;
+         }
+      }
+   }
+
+   struct gep_group {
+      struct air_value *base;
+      struct air_type *want;
+      struct air_value *cast;
+      unsigned hits;
+   };
+   air_foreach_block(block, f) {
+      unsigned cap = 16, num = 0;
+      struct gep_group *groups = ralloc_array(m, struct gep_group, cap);
+      air_foreach_instr(v, block) {
+         if (v->instr.op == AIR_OP_BITCAST &&
+             v->type->kind == AIR_TYPE_POINTER &&
+             typed_pointee_stride(v->type->element)) {
+            struct air_value *base = v->instr.operands[0];
+            bool found = false;
+            for (unsigned j = 0; j < num; j++) {
+               if (groups[j].base == base && groups[j].want == v->type) {
+                  found = true;
+                  break;
+               }
+            }
+            if (!found) {
+               if (num == cap) {
+                  cap *= 2;
+                  groups = reralloc(m, groups, struct gep_group, cap);
+               }
+               groups[num++] = (struct gep_group){
+                  .base = base, .want = v->type, .cast = v};
+            }
+         }
+      }
+      air_foreach_instr(v, block) {
+         if (!eligible[v->index] || !only_type[v->index])
+            continue;
+         struct air_value *base = v->instr.operands[0];
+         struct air_type *want = only_type[v->index];
+         bool found = false;
+         for (unsigned j = 0; j < num; j++) {
+            if (groups[j].base == base && groups[j].want == want) {
+               groups[j].hits++;
+               found = true;
+               break;
+            }
+         }
+         if (!found) {
+            if (num == cap) {
+               cap *= 2;
+               groups = reralloc(m, groups, struct gep_group, cap);
+            }
+            groups[num++] = (struct gep_group){
+               .base = base, .want = want, .hits = 1};
+         }
+      }
+      air_foreach_instr(v, block) {
+         if (!eligible[v->index] || !only_type[v->index])
+            continue;
+         struct air_value *base = v->instr.operands[0];
+         struct air_type *want = only_type[v->index];
+         struct gep_group *g = NULL;
+         for (unsigned j = 0; j < num; j++) {
+            if (groups[j].base == base && groups[j].want == want) {
+               g = &groups[j];
+               break;
+            }
+         }
+         if (!g)
+            continue;
+         if (!g->cast) {
+            if (g->hits < 2)
+               continue;
+            struct air_builder b = {.module = m};
+            air_position_before(&b, v);
+            g->cast = air_build_cast(&b, AIR_OP_BITCAST, base, want);
+         } else {
+            bool seen_cast = false;
+            air_foreach_instr(scan, block) {
+               if (scan == g->cast) {
+                  seen_cast = true;
+                  break;
+               }
+               if (scan == v)
+                  break;
+            }
+            if (!seen_cast)
+               continue;
+         }
+         unsigned stride = typed_pointee_stride(want->element);
+         int64_t soff =
+            (int64_t)air_const_int_value(v->instr.operands[1], true);
+         v->instr.source_type = want->element;
+         v->instr.operands[0] = g->cast;
+         v->instr.operands[1] =
+            air_const_int(v->instr.operands[1]->type,
+                          (uint64_t)(soff / (int64_t)stride));
+         v->type = want;
+      }
+      ralloc_free(groups);
+   }
+
+   air_foreach_block(block, f) {
+      air_foreach_instr_safe(v, block) {
+         if (v->instr.op == AIR_OP_BITCAST &&
+             v->type == v->instr.operands[0]->type) {
+            rewrite_uses(f, v, v->instr.operands[0]);
+            list_del(&v->instr.link);
+         }
+      }
+   }
+
+   ralloc_free(only_type);
+   ralloc_free(eligible);
+}
+
 bool
 air_module_type_pointers(struct air_module *m, char **error)
 {
@@ -334,6 +550,116 @@ air_module_type_pointers(struct air_module *m, char **error)
       air_foreach_block(block, f) {
          air_foreach_instr_safe(v, block)
             type_operands(&t, f, v);
+      }
+   }
+
+   /* Retype inttoptr directly when every use is a bitcast to the same pointer
+    * type, and deduplicate identical pointer bitcasts within each block. */
+   if (!t.error) {
+      list_for_each_entry(struct air_function, f, &m->functions, link) {
+         if (air_function_is_declaration(f))
+            continue;
+         /* Pass 1: track single bitcast target for each inttoptr. */
+         unsigned count = 0;
+         air_foreach_block(block, f) {
+            air_foreach_instr(v, block) {
+               v->index = count++;
+            }
+         }
+         struct air_type **only_type =
+            rzalloc_array(m, struct air_type *, MAX2(count, 1));
+         bool *eligible = rzalloc_array(m, bool, MAX2(count, 1));
+         air_foreach_block(block, f) {
+            air_foreach_instr(v, block) {
+               if (v->instr.op == AIR_OP_INTTOPTR &&
+                   v->type->kind == AIR_TYPE_POINTER)
+                  eligible[v->index] = true;
+            }
+         }
+         air_foreach_block(block, f) {
+            air_foreach_instr(v, block) {
+               struct air_instr *in = &v->instr;
+               for (unsigned i = 0; i < in->num_operands; i++) {
+                  struct air_value *op = in->operands[i];
+                  if (op->kind != AIR_VALUE_INSTR || !eligible[op->index])
+                     continue;
+                  if (in->op == AIR_OP_BITCAST && i == 0 &&
+                      v->type->kind == AIR_TYPE_POINTER &&
+                      v->type->n == op->type->n) {
+                     if (!only_type[op->index])
+                        only_type[op->index] = v->type;
+                     else if (only_type[op->index] != v->type)
+                        eligible[op->index] = false;
+                  } else {
+                     eligible[op->index] = false;
+                  }
+               }
+            }
+         }
+         air_foreach_block(block, f) {
+            air_foreach_instr(v, block) {
+               if (eligible[v->index] && only_type[v->index])
+                  v->type = only_type[v->index];
+            }
+         }
+         air_foreach_block(block, f) {
+            air_foreach_instr_safe(v, block) {
+               struct air_instr *in = &v->instr;
+               for (unsigned i = 0; i < in->num_operands; i++) {
+                  struct air_value *op = in->operands[i];
+                  while (op->kind == AIR_VALUE_INSTR &&
+                         op->instr.op == AIR_OP_BITCAST &&
+                         op->type == op->instr.operands[0]->type) {
+                     op = op->instr.operands[0];
+                  }
+                  in->operands[i] = op;
+               }
+            }
+         }
+         air_foreach_block(block, f) {
+            air_foreach_instr_safe(v, block) {
+               if (v->instr.op == AIR_OP_BITCAST &&
+                   v->type == v->instr.operands[0]->type)
+                  list_del(&v->instr.link);
+            }
+         }
+         ralloc_free(only_type);
+         ralloc_free(eligible);
+
+         /* Pass 2: deduplicate identical pointer bitcasts in each block. */
+         air_foreach_block(block, f) {
+            unsigned cap = 16, num = 0;
+            struct air_value **bcs =
+               ralloc_array(m, struct air_value *, cap);
+            air_foreach_instr_safe(v, block) {
+               struct air_instr *in = &v->instr;
+               if (in->op == AIR_OP_BITCAST &&
+                   v->type->kind == AIR_TYPE_POINTER) {
+                  struct air_value *dup = NULL;
+                  for (unsigned j = 0; j < num; j++) {
+                     if (bcs[j]->instr.operands[0] == in->operands[0] &&
+                         bcs[j]->type == v->type) {
+                        dup = bcs[j];
+                        break;
+                     }
+                  }
+                  if (dup) {
+                     rewrite_uses(f, v, dup);
+                     list_del(&v->instr.link);
+                  } else {
+                     if (num == cap) {
+                        cap *= 2;
+                        bcs = reralloc(m, bcs, struct air_value *, cap);
+                     }
+                     bcs[num++] = v;
+                  }
+               }
+            }
+            ralloc_free(bcs);
+         }
+
+         /* Pass 3: fold aligned byte GEPs onto a shared typed base pointer. */
+         retype_gep_bytes(m, f);
       }
    }
 

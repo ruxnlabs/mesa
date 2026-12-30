@@ -13,6 +13,7 @@
  * Usage: air_ir_test [OUT.bc]
  */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,9 +28,221 @@
       }                                                                        \
    } while (0)
 
+static bool
+instr_in_function(const struct air_function *f, const struct air_value *target)
+{
+   air_foreach_block(block, f) {
+      air_foreach_instr(v, block) {
+         if (v == target)
+            return true;
+      }
+   }
+   return false;
+}
+
+static void
+test_optimizer_regressions(void)
+{
+   struct air_module *m = air_module_create("opt_regressions");
+   air_module_set_triple(m, "air64_v29-apple-macosx27.2.0");
+   struct air_type *i1 = air_type_int(m, 1);
+   struct air_type *i8 = air_type_int(m, 8);
+   struct air_type *i32 = air_type_int(m, 32);
+   struct air_type *i64 = air_type_int(m, 64);
+   struct air_type *f32 = air_type_float(m);
+   struct air_type *p1 = air_type_pointer(m, 1);
+   struct air_type *v4f32 = air_type_vector(m, f32, 4);
+   struct air_type *ret_t = air_type_struct(
+      m, (struct air_type *[]){p1, p1, p1, p1, f32, i64, i64}, 7, false);
+   struct air_type *fn_t = air_type_function(
+      m, ret_t, (struct air_type *[]){p1, i64, v4f32, v4f32}, 4, false);
+   struct air_global *g1 = air_add_global(m, "g1", i32, 1);
+   struct air_global *g2 = air_add_global(m, "g2", i32, 1);
+   struct air_function *fn = air_add_function(m, "regress", fn_t);
+   struct air_block *entry = air_append_block(fn);
+   struct air_builder b = {.module = m};
+   air_position_at_end(&b, entry);
+
+   struct air_value *base = air_function_param(fn, 0);
+   struct air_value *off = air_function_param(fn, 1);
+   struct air_value *va = air_function_param(fn, 2);
+   struct air_value *vb = air_function_param(fn, 3);
+
+   /* P0 #1: chained byte GEPs widening i32 sum to i64, skipping i64 overflow. */
+   struct air_value *g_step1 = air_build_gep(
+      &b, i8, base, (struct air_value *[]){air_const_int(i32, 2000000000u)}, 1);
+   struct air_value *g_step2 = air_build_gep(
+      &b, i8, g_step1, (struct air_value *[]){air_const_int(i32, 2000000000u)},
+      1);
+   struct air_value *go_step1 = air_build_gep(
+      &b, i8, base,
+      (struct air_value *[]){air_const_int(i64, (uint64_t)INT64_MAX)}, 1);
+   struct air_value *go_step2 = air_build_gep(
+      &b, i8, go_step1, (struct air_value *[]){air_const_int(i64, 1)}, 1);
+
+   /* P1 #4: inttoptr(ptrtoint(p to i32)) must not fold to p. */
+   struct air_value *p2i32 = air_build_cast(&b, AIR_OP_PTRTOINT, base, i32);
+   struct air_value *i2p_trunc = air_build_cast(&b, AIR_OP_INTTOPTR, p2i32, p1);
+
+   /* P1 #5: inttoptr(add(ptrtoint(p), off)) must not rewrite to gep. */
+   struct air_value *p2i64 = air_build_cast(&b, AIR_OP_PTRTOINT, base, i64);
+   struct air_value *addr_add = air_build_binop(&b, AIR_OP_ADD, p2i64, off);
+   struct air_value *i2p_add = air_build_cast(&b, AIR_OP_INTTOPTR, addr_add, p1);
+
+   /* P2 #7: extractelement(shufflevector) with i1 index must emit i32 lane. */
+   struct air_value *mask = air_const_vector(
+      (struct air_value *[]){air_const_int(i32, 0), air_const_int(i32, 2)}, 2);
+   struct air_value *shuf = air_build_shuffle_vector(&b, va, vb, mask);
+   struct air_value *ext =
+      air_build_extract_element(&b, shuf, air_const_int(i1, 1));
+
+   /* P2 #8: CONST_CAST of distinct globals must not compare equal;
+    * distinct CONST_CAST nodes of the same global must compare equal. */
+   struct air_value *cg1 = air_const_cast(AIR_OP_PTRTOINT, &g1->value, i64);
+   struct air_value *cg1_dup = air_const_cast(AIR_OP_PTRTOINT, &g1->value, i64);
+   struct air_value *cg2 = air_const_cast(AIR_OP_PTRTOINT, &g2->value, i64);
+   struct air_value *diff_globals = air_build_binop(&b, AIR_OP_SUB, cg1, cg2);
+   struct air_value *same_globals =
+      air_build_binop(&b, AIR_OP_SUB, cg1, cg1_dup);
+
+   struct air_value *rv = air_const_undef(ret_t);
+   rv = air_build_insert_value(&b, rv, g_step2, 0);
+   rv = air_build_insert_value(&b, rv, go_step2, 1);
+   rv = air_build_insert_value(&b, rv, i2p_trunc, 2);
+   rv = air_build_insert_value(&b, rv, i2p_add, 3);
+   rv = air_build_insert_value(&b, rv, ext, 4);
+   rv = air_build_insert_value(&b, rv, diff_globals, 5);
+   rv = air_build_insert_value(&b, rv, same_globals, 6);
+   air_build_ret(&b, rv);
+
+   char *error = NULL;
+   CHECK(air_module_check(m, &error));
+   air_module_optimize(m);
+   CHECK(air_module_check(m, &error));
+
+   struct air_value *ret = air_block_terminator(entry);
+   CHECK(ret && ret->instr.op == AIR_OP_RET);
+   struct air_value *res[7] = {0};
+   struct air_value *cur = ret->instr.operands[0];
+   while (cur->kind == AIR_VALUE_INSTR && cur->instr.op == AIR_OP_INSERTVALUE) {
+      res[cur->instr.indices[0]] = cur->instr.operands[1];
+      cur = cur->instr.operands[0];
+   }
+
+   /* P0 #1 assertions. */
+   CHECK(res[0]->kind == AIR_VALUE_INSTR && res[0]->instr.op == AIR_OP_GEP);
+   CHECK(res[0]->instr.operands[0] == base);
+   CHECK(res[0]->instr.operands[1]->kind == AIR_VALUE_CONST_INT);
+   CHECK(res[0]->instr.operands[1]->type == i64);
+   CHECK(res[0]->instr.operands[1]->integer == 4000000000ull);
+   CHECK(res[1]->kind == AIR_VALUE_INSTR && res[1]->instr.op == AIR_OP_GEP);
+   CHECK(res[1]->instr.operands[0]->kind == AIR_VALUE_INSTR &&
+         res[1]->instr.operands[0]->instr.op == AIR_OP_GEP);
+   CHECK(res[1]->instr.operands[0]->instr.operands[0] == base);
+
+   /* P1 #4 assertion. */
+   CHECK(res[2] == i2p_trunc);
+   CHECK(res[2]->kind == AIR_VALUE_INSTR && res[2]->instr.op == AIR_OP_INTTOPTR);
+
+   /* P1 #5 assertion. */
+   CHECK(res[3] == i2p_add);
+   CHECK(res[3]->kind == AIR_VALUE_INSTR && res[3]->instr.op == AIR_OP_INTTOPTR);
+
+   /* P2 #7 assertion. */
+   CHECK(res[4]->kind == AIR_VALUE_INSTR &&
+         res[4]->instr.op == AIR_OP_EXTRACTELEMENT);
+   CHECK(res[4]->instr.operands[0] == va);
+   CHECK(res[4]->instr.operands[1]->kind == AIR_VALUE_CONST_INT);
+   CHECK(res[4]->instr.operands[1]->type == i32);
+   CHECK(res[4]->instr.operands[1]->integer == 2);
+
+   /* P2 #8 assertions. */
+   CHECK(res[5]->kind == AIR_VALUE_INSTR && res[5]->instr.op == AIR_OP_SUB);
+   CHECK(res[6]->kind == AIR_VALUE_CONST_INT && res[6]->integer == 0);
+
+   air_module_destroy(m);
+}
+
+static void
+test_chained_identity_bitcast_phi(void)
+{
+   /* P2 #9: Pass 1 in air_module_type_pointers() must peel chained identity
+    * bitcasts referenced by a loop-header phi before deleting them. */
+   struct air_module *m = air_module_create("chained_bitcast");
+   air_module_set_triple(m, "air64_v29-apple-macosx27.2.0");
+   struct air_type *i1 = air_type_int(m, 1);
+   struct air_type *i64 = air_type_int(m, 64);
+   struct air_type *f32 = air_type_float(m);
+   struct air_type *p1 = air_type_pointer(m, 1);
+   struct air_type *p1_f32 = air_type_typed_pointer(m, f32, 1);
+   struct air_type *fn_t =
+      air_type_function(m, f32, (struct air_type *[]){i64, i1}, 2, false);
+   struct air_function *fn = air_add_function(m, "chained", fn_t);
+   struct air_value *addr = air_function_param(fn, 0);
+   struct air_value *cond = air_function_param(fn, 1);
+
+   struct air_block *entry = air_append_block(fn);
+   struct air_block *loop = air_append_block(fn);
+   struct air_block *latch = air_append_block(fn);
+   struct air_block *done = air_append_block(fn);
+   struct air_builder b = {.module = m};
+
+   air_position_at_end(&b, entry);
+   struct air_value *p = air_build_cast(&b, AIR_OP_INTTOPTR, addr, p1);
+   air_build_br(&b, loop);
+
+   air_position_at_end(&b, loop);
+   struct air_value *phi = air_build_phi(&b, p1_f32);
+   struct air_value *val = air_build_load(&b, f32, phi, 4);
+   air_build_cond_br(&b, cond, latch, done);
+
+   /* Place chained identity bitcasts after loop so Pass 1 visits phi first. */
+   air_position_at_end(&b, latch);
+   struct air_value *bc1 = air_build_cast(&b, AIR_OP_BITCAST, p, p1_f32);
+   struct air_value *bc2 = air_build_cast(&b, AIR_OP_BITCAST, bc1, p1_f32);
+   air_build_br(&b, loop);
+   air_phi_add_incoming(phi, p, entry);
+   air_phi_add_incoming(phi, bc2, latch);
+
+   air_position_at_end(&b, done);
+   air_build_ret(&b, val);
+
+   char *error = NULL;
+   if (!air_module_type_pointers(m, &error)) {
+      fprintf(stderr, "air_ir_test: %s\n", error);
+      exit(1);
+   }
+   CHECK(phi->instr.operands[0] == p);
+   CHECK(phi->instr.operands[1] == p);
+   CHECK(instr_in_function(fn, p));
+   CHECK(!instr_in_function(fn, bc1));
+   CHECK(!instr_in_function(fn, bc2));
+   air_foreach_block(block, fn) {
+      air_foreach_instr(v, block) {
+         for (unsigned i = 0; i < v->instr.num_operands; i++) {
+            struct air_value *op = v->instr.operands[i];
+            if (op->kind == AIR_VALUE_INSTR)
+               CHECK(instr_in_function(fn, op));
+         }
+      }
+   }
+
+   void *data = NULL;
+   size_t size = 0;
+   if (!air_write_bitcode(m, &data, &size, &error)) {
+      fprintf(stderr, "air_ir_test: %s\n", error);
+      exit(1);
+   }
+   free(data);
+   air_module_destroy(m);
+}
+
 int
 main(int argc, char **argv)
 {
+   test_optimizer_regressions();
+   test_chained_identity_bitcast_phi();
+
    struct air_module *m = air_module_create("test");
    air_module_set_triple(m, "air64_v29-apple-macosx27.2.0");
    air_module_set_data_layout(m, "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-"

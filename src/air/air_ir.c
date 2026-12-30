@@ -18,6 +18,7 @@
 
 #include "util/half_float.h"
 #include "util/ralloc.h"
+#include "util/u_dynarray.h"
 
 struct air_module *
 air_module_create(const char *name)
@@ -1030,4 +1031,1034 @@ air_module_check(const struct air_module *m, char **error)
 
    *error = c.error;
    return !c.error;
+}
+
+/*
+ * Local IR optimizations (opaque-pointer form).
+ */
+
+static bool
+opt_is_pure_instr(const struct air_value *v)
+{
+   switch (v->instr.op) {
+   case AIR_OP_ADD ... AIR_OP_FREM:
+   case AIR_OP_FNEG:
+   case AIR_OP_TRUNC ... AIR_OP_ADDRSPACECAST:
+   case AIR_OP_ICMP:
+   case AIR_OP_FCMP:
+   case AIR_OP_SELECT:
+   case AIR_OP_EXTRACTELEMENT:
+   case AIR_OP_INSERTELEMENT:
+   case AIR_OP_SHUFFLEVECTOR:
+   case AIR_OP_EXTRACTVALUE:
+   case AIR_OP_INSERTVALUE:
+   case AIR_OP_GEP:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+opt_value_equal(const struct air_value *a, const struct air_value *b);
+
+static bool
+opt_const_equal(const struct air_value *a, const struct air_value *b)
+{
+   if (a == b)
+      return true;
+   if (a->kind != b->kind || a->type != b->type)
+      return false;
+   switch (a->kind) {
+   case AIR_VALUE_CONST_INT:
+   case AIR_VALUE_CONST_FLOAT:
+      return a->integer == b->integer;
+   case AIR_VALUE_CONST_VECTOR:
+   case AIR_VALUE_CONST_AGGREGATE:
+      if (a->aggregate.count != b->aggregate.count)
+         return false;
+      for (unsigned i = 0; i < a->aggregate.count; i++) {
+         if (!opt_const_equal(a->aggregate.elements[i],
+                              b->aggregate.elements[i]))
+            return false;
+      }
+      return true;
+   case AIR_VALUE_CONST_CAST:
+      return a->cast.op == b->cast.op &&
+             opt_value_equal(a->cast.operand, b->cast.operand);
+   case AIR_VALUE_CONST_NULL:
+   case AIR_VALUE_CONST_UNDEF:
+   case AIR_VALUE_CONST_POISON:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+opt_value_equal(const struct air_value *a, const struct air_value *b)
+{
+   if (a == b)
+      return true;
+   if (air_value_is_constant(a) && air_value_is_constant(b))
+      return opt_const_equal(a, b);
+   return false;
+}
+
+static bool
+opt_scalar_bits(const struct air_value *v, uint64_t *bits)
+{
+   switch (v->kind) {
+   case AIR_VALUE_CONST_INT:
+      *bits = v->integer;
+      return true;
+   case AIR_VALUE_CONST_FLOAT:
+      *bits = v->float_bits;
+      return true;
+   case AIR_VALUE_CONST_NULL:
+      *bits = 0;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static struct air_value *
+opt_const_from_bits(struct air_type *type, uint64_t bits)
+{
+   unsigned bw = air_type_bit_size(type);
+   bits &= width_mask(bw);
+   return air_type_is_float(type) ? air_const_float_bits(type, bits)
+                                  : air_const_int(type, bits);
+}
+
+static struct air_value *
+opt_const_element(struct air_value *vec, unsigned idx)
+{
+   struct air_type *el = air_type_scalar(vec->type);
+   switch (vec->kind) {
+   case AIR_VALUE_CONST_VECTOR:
+      return idx < vec->aggregate.count ? vec->aggregate.elements[idx] : NULL;
+   case AIR_VALUE_CONST_NULL:
+      return air_const_null(el);
+   case AIR_VALUE_CONST_UNDEF:
+      return air_const_undef(el);
+   case AIR_VALUE_CONST_POISON:
+      return air_const_poison(el);
+   default:
+      if (vec->type->kind != AIR_TYPE_VECTOR && air_value_is_constant(vec) &&
+          idx == 0)
+         return vec;
+      return NULL;
+   }
+}
+
+static bool
+opt_is_splat_int(const struct air_value *v, uint64_t target)
+{
+   if (v->type->kind != AIR_TYPE_VECTOR && v->type->kind != AIR_TYPE_INT)
+      return false;
+   const struct air_type *el =
+      v->type->kind == AIR_TYPE_VECTOR ? v->type->element : v->type;
+   if (el->kind != AIR_TYPE_INT)
+      return false;
+   uint64_t masked = target & width_mask(el->n);
+   if (v->kind == AIR_VALUE_CONST_INT)
+      return v->integer == masked;
+   if (v->kind == AIR_VALUE_CONST_NULL)
+      return masked == 0;
+   if (v->kind == AIR_VALUE_CONST_VECTOR) {
+      for (unsigned i = 0; i < v->aggregate.count; i++) {
+         const struct air_value *e = v->aggregate.elements[i];
+         if (e->kind == AIR_VALUE_CONST_NULL) {
+            if (masked != 0)
+               return false;
+         } else if (e->kind == AIR_VALUE_CONST_INT) {
+            if (e->integer != masked)
+               return false;
+         } else {
+            return false;
+         }
+      }
+      return true;
+   }
+   return false;
+}
+
+static bool
+opt_is_zero_int(const struct air_value *v)
+{
+   return opt_is_splat_int(v, 0);
+}
+
+static bool
+opt_is_one_int(const struct air_value *v)
+{
+   return opt_is_splat_int(v, 1);
+}
+
+static bool
+opt_is_all_ones(const struct air_value *v)
+{
+   return opt_is_splat_int(v, ~0ull);
+}
+
+static struct air_value *
+opt_all_ones_const(struct air_type *type)
+{
+   if (type->kind != AIR_TYPE_VECTOR)
+      return air_const_int(type, ~0ull);
+   if (type->n > 16)
+      return NULL;
+   struct air_value *els[16];
+   for (unsigned i = 0; i < type->n; i++)
+      els[i] = air_const_int(type->element, ~0ull);
+   return air_const_vector(els, type->n);
+}
+
+static bool
+opt_eval_icmp(enum air_predicate pred, unsigned width, uint64_t a, uint64_t b)
+{
+   uint64_t mask = width_mask(width);
+   a &= mask;
+   b &= mask;
+   int64_t sa = (int64_t)a;
+   int64_t sb = (int64_t)b;
+   if (width < 64) {
+      uint64_t sign = 1ull << (width - 1);
+      if (a & sign)
+         sa |= (int64_t)~mask;
+      if (b & sign)
+         sb |= (int64_t)~mask;
+   }
+   switch (pred) {
+   case AIR_ICMP_EQ:  return a == b;
+   case AIR_ICMP_NE:  return a != b;
+   case AIR_ICMP_UGT: return a > b;
+   case AIR_ICMP_UGE: return a >= b;
+   case AIR_ICMP_ULT: return a < b;
+   case AIR_ICMP_ULE: return a <= b;
+   case AIR_ICMP_SGT: return sa > sb;
+   case AIR_ICMP_SGE: return sa >= sb;
+   case AIR_ICMP_SLT: return sa < sb;
+   case AIR_ICMP_SLE: return sa <= sb;
+   default:           return false;
+   }
+}
+
+static bool
+opt_eval_fcmp(enum air_predicate pred, double a, double b)
+{
+   bool uno = isnan(a) || isnan(b);
+   switch (pred) {
+   case AIR_FCMP_FALSE: return false;
+   case AIR_FCMP_OEQ:   return !uno && a == b;
+   case AIR_FCMP_OGT:   return !uno && a > b;
+   case AIR_FCMP_OGE:   return !uno && a >= b;
+   case AIR_FCMP_OLT:   return !uno && a < b;
+   case AIR_FCMP_OLE:   return !uno && a <= b;
+   case AIR_FCMP_ONE:   return !uno && a != b;
+   case AIR_FCMP_ORD:   return !uno;
+   case AIR_FCMP_UNO:   return uno;
+   case AIR_FCMP_UEQ:   return uno || a == b;
+   case AIR_FCMP_UGT:   return uno || a > b;
+   case AIR_FCMP_UGE:   return uno || a >= b;
+   case AIR_FCMP_ULT:   return uno || a < b;
+   case AIR_FCMP_ULE:   return uno || a <= b;
+   case AIR_FCMP_UNE:   return uno || a != b;
+   case AIR_FCMP_TRUE:  return true;
+   default:             return false;
+   }
+}
+
+static struct air_value *
+opt_fold_bitcast_const(struct air_value *v, struct air_type *type)
+{
+   switch (v->kind) {
+   case AIR_VALUE_CONST_NULL:
+      return air_const_null(type);
+   case AIR_VALUE_CONST_UNDEF:
+      return air_const_undef(type);
+   case AIR_VALUE_CONST_POISON:
+      return air_const_poison(type);
+   default:
+      break;
+   }
+   if (v->type->kind == AIR_TYPE_POINTER || type->kind == AIR_TYPE_POINTER)
+      return NULL;
+   unsigned count = air_type_components(type);
+   if (air_type_components(v->type) != count || count > 16)
+      return NULL;
+   if (type->kind == AIR_TYPE_VECTOR) {
+      if (v->kind != AIR_VALUE_CONST_VECTOR)
+         return NULL;
+      struct air_value *els[16];
+      for (unsigned i = 0; i < count; i++) {
+         els[i] = opt_fold_bitcast_const(v->aggregate.elements[i],
+                                         type->element);
+         if (!els[i])
+            return NULL;
+      }
+      return air_const_vector(els, count);
+   }
+   uint64_t bits;
+   if (!opt_scalar_bits(v, &bits))
+      return NULL;
+   if (air_type_bit_size(v->type) != air_type_bit_size(type))
+      return NULL;
+   return opt_const_from_bits(type, bits);
+}
+
+static struct air_value *
+opt_fold_int_binop(enum air_op op, struct air_value *x, struct air_value *y)
+{
+   struct air_type *type = x->type;
+   struct air_type *el = air_type_scalar(type);
+   unsigned count = air_type_components(type);
+   if (el->kind != AIR_TYPE_INT || count > 16)
+      return NULL;
+   unsigned w = el->n;
+   uint64_t mask = width_mask(w);
+   uint64_t sign_bit = 1ull << (w - 1);
+   struct air_value *els[16];
+   for (unsigned i = 0; i < count; i++) {
+      struct air_value *ex = opt_const_element(x, i);
+      struct air_value *ey = opt_const_element(y, i);
+      uint64_t a, b, r;
+      if (!ex || !ey || !opt_scalar_bits(ex, &a) || !opt_scalar_bits(ey, &b))
+         return NULL;
+      a &= mask;
+      b &= mask;
+      switch (op) {
+      case AIR_OP_ADD:
+         r = a + b;
+         break;
+      case AIR_OP_SUB:
+         r = a - b;
+         break;
+      case AIR_OP_MUL:
+         r = a * b;
+         break;
+      case AIR_OP_UDIV:
+         if (!b)
+            return NULL;
+         r = a / b;
+         break;
+      case AIR_OP_UREM:
+         if (!b)
+            return NULL;
+         r = a % b;
+         break;
+      case AIR_OP_SDIV:
+      case AIR_OP_SREM: {
+         if (!b)
+            return NULL;
+         if (a == sign_bit && b == mask)
+            return NULL;
+         int64_t sa = (int64_t)((w < 64 && (a & sign_bit)) ? (a | ~mask) : a);
+         int64_t sb = (int64_t)((w < 64 && (b & sign_bit)) ? (b | ~mask) : b);
+         r = op == AIR_OP_SDIV ? (uint64_t)(sa / sb) : (uint64_t)(sa % sb);
+         break;
+      }
+      case AIR_OP_SHL:
+         if (b >= w)
+            return NULL;
+         r = a << b;
+         break;
+      case AIR_OP_LSHR:
+         if (b >= w)
+            return NULL;
+         r = a >> b;
+         break;
+      case AIR_OP_ASHR: {
+         if (b >= w)
+            return NULL;
+         int64_t sa = (int64_t)((w < 64 && (a & sign_bit)) ? (a | ~mask) : a);
+         r = (uint64_t)(sa >> b);
+         break;
+      }
+      case AIR_OP_AND:
+         r = a & b;
+         break;
+      case AIR_OP_OR:
+         r = a | b;
+         break;
+      case AIR_OP_XOR:
+         r = a ^ b;
+         break;
+      default:
+         return NULL;
+      }
+      els[i] = opt_const_from_bits(el, r);
+   }
+   return count == 1 ? els[0] : air_const_vector(els, count);
+}
+
+static struct air_value *
+opt_fold_instr(struct air_module *m, struct air_value *v, bool *rewrote)
+{
+   struct air_instr *in = &v->instr;
+   struct air_value **ops = in->operands;
+
+   switch (in->op) {
+   case AIR_OP_ADD ... AIR_OP_XOR: {
+      struct air_value *x = ops[0], *y = ops[1];
+      if (air_value_is_constant(x) && air_value_is_constant(y)) {
+         struct air_value *f = opt_fold_int_binop(in->op, x, y);
+         if (f)
+            return f;
+      }
+      switch (in->op) {
+      case AIR_OP_ADD:
+         if (opt_is_zero_int(y))
+            return x;
+         if (opt_is_zero_int(x))
+            return y;
+         /* add x, (sub 0, y) -> sub x, y */
+         if (y->kind == AIR_VALUE_INSTR && y->instr.op == AIR_OP_SUB &&
+             opt_is_zero_int(y->instr.operands[0])) {
+            in->op = AIR_OP_SUB;
+            in->operands[1] = y->instr.operands[1];
+            *rewrote = true;
+         } else if (x->kind == AIR_VALUE_INSTR && x->instr.op == AIR_OP_SUB &&
+                    opt_is_zero_int(x->instr.operands[0])) {
+            in->op = AIR_OP_SUB;
+            in->operands[0] = y;
+            in->operands[1] = x->instr.operands[1];
+            *rewrote = true;
+         }
+         break;
+      case AIR_OP_SUB:
+         if (opt_is_zero_int(y))
+            return x;
+         if (opt_value_equal(x, y))
+            return air_const_null(v->type);
+         if (opt_is_zero_int(x) && y->kind == AIR_VALUE_INSTR &&
+             y->instr.op == AIR_OP_SUB && opt_is_zero_int(y->instr.operands[0]))
+            return y->instr.operands[1];
+         break;
+      case AIR_OP_MUL:
+         if (opt_is_zero_int(y) || opt_is_zero_int(x))
+            return air_const_null(v->type);
+         if (opt_is_one_int(y))
+            return x;
+         if (opt_is_one_int(x))
+            return y;
+         break;
+      case AIR_OP_UDIV:
+      case AIR_OP_SDIV:
+         if (opt_is_one_int(y))
+            return x;
+         break;
+      case AIR_OP_UREM:
+      case AIR_OP_SREM:
+         if (opt_is_one_int(y))
+            return air_const_null(v->type);
+         break;
+      case AIR_OP_SHL:
+      case AIR_OP_LSHR:
+      case AIR_OP_ASHR:
+         if (opt_is_zero_int(y))
+            return x;
+         if (opt_is_zero_int(x))
+            return air_const_null(v->type);
+         break;
+      case AIR_OP_AND:
+         if (opt_is_zero_int(y) || opt_is_zero_int(x))
+            return air_const_null(v->type);
+         if (opt_is_all_ones(y))
+            return x;
+         if (opt_is_all_ones(x))
+            return y;
+         if (opt_value_equal(x, y))
+            return x;
+         break;
+      case AIR_OP_OR:
+         if (opt_is_zero_int(y))
+            return x;
+         if (opt_is_zero_int(x))
+            return y;
+         if (opt_is_all_ones(y))
+            return opt_all_ones_const(v->type);
+         if (opt_is_all_ones(x))
+            return opt_all_ones_const(v->type);
+         if (opt_value_equal(x, y))
+            return x;
+         break;
+      case AIR_OP_XOR:
+         if (opt_is_zero_int(y))
+            return x;
+         if (opt_is_zero_int(x))
+            return y;
+         if (opt_value_equal(x, y))
+            return air_const_null(v->type);
+         if (opt_is_all_ones(y) && x->kind == AIR_VALUE_INSTR &&
+             x->instr.op == AIR_OP_XOR && opt_is_all_ones(x->instr.operands[1]))
+            return x->instr.operands[0];
+         break;
+      default:
+         break;
+      }
+      break;
+   }
+   case AIR_OP_FNEG: {
+      struct air_value *x = ops[0];
+      if (x->kind == AIR_VALUE_INSTR && x->instr.op == AIR_OP_FNEG)
+         return x->instr.operands[0];
+      if (air_value_is_constant(x)) {
+         struct air_type *el = air_type_scalar(v->type);
+         unsigned count = air_type_components(v->type);
+         if (air_type_is_float(el) && count <= 16) {
+            uint64_t sign = 1ull << (air_type_bit_size(el) - 1);
+            struct air_value *els[16];
+            bool ok = true;
+            for (unsigned i = 0; i < count; i++) {
+               struct air_value *ex = opt_const_element(x, i);
+               uint64_t bits;
+               if (!ex || !opt_scalar_bits(ex, &bits)) {
+                  ok = false;
+                  break;
+               }
+               els[i] = air_const_float_bits(el, bits ^ sign);
+            }
+            if (ok)
+               return count == 1 ? els[0] : air_const_vector(els, count);
+         }
+      }
+      break;
+   }
+   case AIR_OP_TRUNC:
+   case AIR_OP_ZEXT:
+   case AIR_OP_SEXT: {
+      struct air_value *x = ops[0];
+      if (x->type == v->type)
+         return x;
+      if (air_value_is_constant(x)) {
+         struct air_type *el = air_type_scalar(v->type);
+         unsigned count = air_type_components(v->type);
+         unsigned from = air_type_bit_size(x->type);
+         if (el->kind == AIR_TYPE_INT && count <= 16 && from >= 1 &&
+             from <= 64) {
+            uint64_t fmask = width_mask(from);
+            uint64_t sign = 1ull << (from - 1);
+            struct air_value *els[16];
+            bool ok = true;
+            for (unsigned i = 0; i < count; i++) {
+               struct air_value *ex = opt_const_element(x, i);
+               uint64_t bits;
+               if (!ex || !opt_scalar_bits(ex, &bits)) {
+                  ok = false;
+                  break;
+               }
+               bits &= fmask;
+               if (in->op == AIR_OP_SEXT && from < 64 && (bits & sign))
+                  bits |= ~fmask;
+               els[i] = opt_const_from_bits(el, bits);
+            }
+            if (ok)
+               return count == 1 ? els[0] : air_const_vector(els, count);
+         }
+      }
+      if (x->kind == AIR_VALUE_INSTR) {
+         if (x->instr.op == in->op) {
+            in->operands[0] = x->instr.operands[0];
+            *rewrote = true;
+         } else if (in->op == AIR_OP_TRUNC &&
+                    (x->instr.op == AIR_OP_ZEXT ||
+                     x->instr.op == AIR_OP_SEXT) &&
+                    x->instr.operands[0]->type == v->type) {
+            return x->instr.operands[0];
+         }
+      }
+      break;
+   }
+   case AIR_OP_BITCAST: {
+      struct air_value *x = ops[0];
+      if (x->type == v->type)
+         return x;
+      if (air_value_is_constant(x)) {
+         struct air_value *f = opt_fold_bitcast_const(x, v->type);
+         if (f)
+            return f;
+      }
+      if (x->kind == AIR_VALUE_INSTR && x->instr.op == AIR_OP_BITCAST) {
+         struct air_value *base = x->instr.operands[0];
+         if (base->type == v->type)
+            return base;
+         in->operands[0] = base;
+         *rewrote = true;
+      }
+      break;
+   }
+   case AIR_OP_ADDRSPACECAST:
+      if (ops[0]->type == v->type)
+         return ops[0];
+      break;
+   case AIR_OP_PTRTOINT:
+      if (ops[0]->kind == AIR_VALUE_INSTR &&
+          ops[0]->instr.op == AIR_OP_INTTOPTR &&
+          ops[0]->instr.operands[0]->type == v->type)
+         return ops[0]->instr.operands[0];
+      break;
+   case AIR_OP_INTTOPTR: {
+      struct air_value *x = ops[0];
+      if (x->kind == AIR_VALUE_INSTR && x->instr.op == AIR_OP_PTRTOINT &&
+          x->type->kind == AIR_TYPE_INT && x->type->n == 64) {
+         struct air_value *p = x->instr.operands[0];
+         if (p->type == v->type)
+            return p;
+      }
+      break;
+   }
+   case AIR_OP_GEP: {
+      bool all_zero = in->num_operands >= 2;
+      for (unsigned i = 1; i < in->num_operands; i++) {
+         if (!opt_is_zero_int(ops[i])) {
+            all_zero = false;
+            break;
+         }
+      }
+      if (all_zero && ops[0]->type == v->type)
+         return ops[0];
+      if (in->num_operands == 2 && in->source_type->kind == AIR_TYPE_INT &&
+          in->source_type->n == 8 && ops[0]->kind == AIR_VALUE_INSTR &&
+          ops[0]->instr.op == AIR_OP_GEP &&
+          ops[0]->instr.num_operands == 2 &&
+          ops[0]->instr.source_type == in->source_type &&
+          ops[0]->instr.operands[1]->kind == AIR_VALUE_CONST_INT &&
+          ops[1]->kind == AIR_VALUE_CONST_INT &&
+          ops[0]->instr.operands[1]->type == ops[1]->type) {
+         int64_t s1 =
+            (int64_t)air_const_int_value(ops[0]->instr.operands[1], true);
+         int64_t s2 = (int64_t)air_const_int_value(ops[1], true);
+         int64_t sum;
+         if (!__builtin_add_overflow(s1, s2, &sum)) {
+            struct air_type *idx_type = ops[1]->type;
+            unsigned w = idx_type->n;
+            if (w < 64) {
+               int64_t limit = (int64_t)(1ull << (w - 1));
+               if (sum < -limit || sum > limit - 1)
+                  idx_type = air_type_int(m, 64);
+            }
+            struct air_value *c = air_const_int(idx_type, (uint64_t)sum);
+            in->operands[0] = ops[0]->instr.operands[0];
+            in->operands[1] = c;
+            in->inbounds = in->inbounds && ops[0]->instr.inbounds;
+            *rewrote = true;
+         }
+      }
+      break;
+   }
+   case AIR_OP_ICMP: {
+      struct air_value *x = ops[0], *y = ops[1];
+      if (air_value_is_constant(x) && air_value_is_constant(y) &&
+          x->type->kind != AIR_TYPE_POINTER) {
+         struct air_type *el = air_type_scalar(x->type);
+         unsigned count = air_type_components(x->type);
+         if (el->kind == AIR_TYPE_INT && count <= 16) {
+            struct air_type *i1 = air_type_int(m, 1);
+            struct air_value *els[16];
+            bool ok = true;
+            for (unsigned i = 0; i < count; i++) {
+               struct air_value *ex = opt_const_element(x, i);
+               struct air_value *ey = opt_const_element(y, i);
+               uint64_t a, b;
+               if (!ex || !ey || !opt_scalar_bits(ex, &a) ||
+                   !opt_scalar_bits(ey, &b)) {
+                  ok = false;
+                  break;
+               }
+               els[i] =
+                  air_const_int(i1, opt_eval_icmp(in->predicate, el->n, a, b));
+            }
+            if (ok)
+               return count == 1 ? els[0] : air_const_vector(els, count);
+         }
+      }
+      if (opt_value_equal(x, y) && x->type->kind == AIR_TYPE_INT) {
+         bool eq_true = in->predicate == AIR_ICMP_EQ ||
+                        in->predicate == AIR_ICMP_UGE ||
+                        in->predicate == AIR_ICMP_ULE ||
+                        in->predicate == AIR_ICMP_SGE ||
+                        in->predicate == AIR_ICMP_SLE;
+         return air_const_int(v->type, eq_true ? 1 : 0);
+      }
+      break;
+   }
+   case AIR_OP_FCMP: {
+      struct air_value *x = ops[0], *y = ops[1];
+      if (air_value_is_constant(x) && air_value_is_constant(y)) {
+         unsigned count = air_type_components(x->type);
+         if (count <= 16) {
+            struct air_type *i1 = air_type_int(m, 1);
+            struct air_value *els[16];
+            bool ok = true;
+            for (unsigned i = 0; i < count; i++) {
+               struct air_value *ex = opt_const_element(x, i);
+               struct air_value *ey = opt_const_element(y, i);
+               double a, b;
+               if (ex && ex->kind == AIR_VALUE_CONST_FLOAT)
+                  a = air_const_float_value(ex);
+               else if (ex && ex->kind == AIR_VALUE_CONST_NULL)
+                  a = 0.0;
+               else {
+                  ok = false;
+                  break;
+               }
+               if (ey && ey->kind == AIR_VALUE_CONST_FLOAT)
+                  b = air_const_float_value(ey);
+               else if (ey && ey->kind == AIR_VALUE_CONST_NULL)
+                  b = 0.0;
+               else {
+                  ok = false;
+                  break;
+               }
+               els[i] = air_const_int(i1, opt_eval_fcmp(in->predicate, a, b));
+            }
+            if (ok)
+               return count == 1 ? els[0] : air_const_vector(els, count);
+         }
+      }
+      break;
+   }
+   case AIR_OP_SELECT: {
+      struct air_value *c = ops[0], *t = ops[1], *f = ops[2];
+      if (c->type->kind == AIR_TYPE_INT && c->type->n == 1) {
+         if (c->kind == AIR_VALUE_CONST_INT)
+            return c->integer ? t : f;
+         if (c->kind == AIR_VALUE_CONST_NULL)
+            return f;
+      } else if (opt_is_all_ones(c)) {
+         return t;
+      } else if (opt_is_zero_int(c)) {
+         return f;
+      }
+      if (opt_value_equal(t, f))
+         return t;
+      if (opt_is_one_int(t) && opt_is_zero_int(f) && v->type == c->type)
+         return c;
+      break;
+   }
+   case AIR_OP_EXTRACTELEMENT: {
+      struct air_value *vec = ops[0], *idx = ops[1];
+      if (idx->kind != AIR_VALUE_CONST_INT && idx->kind != AIR_VALUE_CONST_NULL)
+         break;
+      uint64_t k = idx->kind == AIR_VALUE_CONST_NULL ? 0 : idx->integer;
+      if (k >= vec->type->n)
+         break;
+      if (air_value_is_constant(vec)) {
+         struct air_value *e = opt_const_element(vec, k);
+         if (e)
+            return e;
+      }
+      if (vec->kind == AIR_VALUE_INSTR &&
+          vec->instr.op == AIR_OP_INSERTELEMENT &&
+          (vec->instr.operands[2]->kind == AIR_VALUE_CONST_INT ||
+           vec->instr.operands[2]->kind == AIR_VALUE_CONST_NULL)) {
+         uint64_t ik = vec->instr.operands[2]->kind == AIR_VALUE_CONST_NULL
+                          ? 0
+                          : vec->instr.operands[2]->integer;
+         if (ik == k)
+            return vec->instr.operands[1];
+         in->operands[0] = vec->instr.operands[0];
+         *rewrote = true;
+      } else if (vec->kind == AIR_VALUE_INSTR &&
+                 vec->instr.op == AIR_OP_SHUFFLEVECTOR) {
+         struct air_value *mask = vec->instr.operands[2];
+         struct air_value *me = opt_const_element(mask, k);
+         if (!me)
+            break;
+         if (me->kind == AIR_VALUE_CONST_UNDEF)
+            return air_const_undef(v->type);
+         if (me->kind == AIR_VALUE_CONST_POISON)
+            return air_const_poison(v->type);
+         uint64_t mk;
+         if (!opt_scalar_bits(me, &mk))
+            break;
+         unsigned an = vec->instr.operands[0]->type->n;
+         unsigned bn = vec->instr.operands[1]->type->n;
+         if (mk < an) {
+            in->operands[0] = vec->instr.operands[0];
+            in->operands[1] = air_const_int(air_type_int(m, 32), mk);
+            *rewrote = true;
+         } else if (mk < an + bn) {
+            in->operands[0] = vec->instr.operands[1];
+            in->operands[1] = air_const_int(air_type_int(m, 32), mk - an);
+            *rewrote = true;
+         }
+      }
+      break;
+   }
+   case AIR_OP_INSERTELEMENT: {
+      struct air_value *vec = ops[0], *el = ops[1], *idx = ops[2];
+      if (idx->kind != AIR_VALUE_CONST_INT && idx->kind != AIR_VALUE_CONST_NULL)
+         break;
+      uint64_t k = idx->kind == AIR_VALUE_CONST_NULL ? 0 : idx->integer;
+      if (k >= vec->type->n)
+         break;
+      if (air_value_is_constant(vec) && air_value_is_constant(el) &&
+          vec->type->n <= 16) {
+         struct air_value *els[16];
+         bool ok = true;
+         for (unsigned i = 0; i < vec->type->n; i++) {
+            els[i] = i == k ? el : opt_const_element(vec, i);
+            if (!els[i]) {
+               ok = false;
+               break;
+            }
+         }
+         if (ok)
+            return air_const_vector(els, vec->type->n);
+      }
+      if (vec->kind == AIR_VALUE_INSTR &&
+          vec->instr.op == AIR_OP_INSERTELEMENT &&
+          (vec->instr.operands[2]->kind == AIR_VALUE_CONST_INT ||
+           vec->instr.operands[2]->kind == AIR_VALUE_CONST_NULL)) {
+         uint64_t ik = vec->instr.operands[2]->kind == AIR_VALUE_CONST_NULL
+                          ? 0
+                          : vec->instr.operands[2]->integer;
+         if (ik == k) {
+            in->operands[0] = vec->instr.operands[0];
+            *rewrote = true;
+         }
+      }
+      break;
+   }
+   case AIR_OP_SHUFFLEVECTOR: {
+      struct air_value *a = ops[0], *b = ops[1], *mask = ops[2];
+      unsigned out_n = v->type->n;
+      unsigned in_n = a->type->n;
+      if (out_n <= 16) {
+         bool identity = out_n == in_n;
+         bool all_const = true;
+         struct air_value *els[16];
+         for (unsigned i = 0; i < out_n; i++) {
+            struct air_value *me = opt_const_element(mask, i);
+            if (!me) {
+               identity = false;
+               all_const = false;
+               break;
+            }
+            if (me->kind == AIR_VALUE_CONST_UNDEF) {
+               els[i] = air_const_undef(v->type->element);
+               continue;
+            }
+            if (me->kind == AIR_VALUE_CONST_POISON) {
+               els[i] = air_const_poison(v->type->element);
+               continue;
+            }
+            uint64_t mk;
+            if (!opt_scalar_bits(me, &mk)) {
+               identity = false;
+               all_const = false;
+               break;
+            }
+            if (mk != i)
+               identity = false;
+            struct air_value *src = mk < in_n ? a : b;
+            unsigned sk = mk < in_n ? mk : mk - in_n;
+            if (sk >= src->type->n || !air_value_is_constant(src)) {
+               all_const = false;
+            } else {
+               els[i] = opt_const_element(src, sk);
+               if (!els[i])
+                  all_const = false;
+            }
+         }
+         if (identity)
+            return a;
+         if (all_const)
+            return air_const_vector(els, out_n);
+      }
+      break;
+   }
+   case AIR_OP_EXTRACTVALUE: {
+      if (in->num_indices != 1)
+         break;
+      unsigned k = in->indices[0];
+      struct air_value *agg = ops[0];
+      if (agg->kind == AIR_VALUE_CONST_AGGREGATE && k < agg->aggregate.count)
+         return agg->aggregate.elements[k];
+      if (agg->kind == AIR_VALUE_CONST_NULL)
+         return air_const_null(v->type);
+      if (agg->kind == AIR_VALUE_CONST_UNDEF)
+         return air_const_undef(v->type);
+      if (agg->kind == AIR_VALUE_CONST_POISON)
+         return air_const_poison(v->type);
+      if (agg->kind == AIR_VALUE_INSTR &&
+          agg->instr.op == AIR_OP_INSERTVALUE && agg->instr.num_indices == 1) {
+         if (agg->instr.indices[0] == k)
+            return agg->instr.operands[1];
+         in->operands[0] = agg->instr.operands[0];
+         *rewrote = true;
+      }
+      break;
+   }
+   case AIR_OP_PHI: {
+      struct air_value *same = NULL;
+      bool uniform = true;
+      for (unsigned i = 0; i < in->num_operands; i++) {
+         struct air_value *op = ops[i];
+         if (op == v)
+            continue;
+         if (!same)
+            same = op;
+         else if (!opt_value_equal(same, op)) {
+            uniform = false;
+            break;
+         }
+      }
+      if (uniform && same &&
+          (air_value_is_constant(same) || same->kind == AIR_VALUE_ARGUMENT ||
+           same->kind == AIR_VALUE_GLOBAL))
+         return same;
+      break;
+   }
+   default:
+      break;
+   }
+   return NULL;
+}
+
+static bool
+opt_instr_cse_equal(const struct air_value *a, const struct air_value *b)
+{
+   const struct air_instr *ia = &a->instr, *ib = &b->instr;
+   if (ia->op != ib->op || a->type != b->type ||
+       ia->source_type != ib->source_type || ia->predicate != ib->predicate ||
+       ia->fast_math != ib->fast_math || ia->inbounds != ib->inbounds ||
+       ia->num_operands != ib->num_operands ||
+       ia->num_indices != ib->num_indices)
+      return false;
+   for (unsigned i = 0; i < ia->num_operands; i++) {
+      if (!opt_value_equal(ia->operands[i], ib->operands[i]))
+         return false;
+   }
+   for (unsigned i = 0; i < ia->num_indices; i++) {
+      if (ia->indices[i] != ib->indices[i])
+         return false;
+   }
+   return true;
+}
+
+static void
+opt_rauw(struct air_function *f, struct air_value *old, struct air_value *repl)
+{
+   air_foreach_block(block, f) {
+      air_foreach_instr(v, block) {
+         struct air_instr *in = &v->instr;
+         for (unsigned i = 0; i < in->num_operands; i++) {
+            if (in->operands[i] == old)
+               in->operands[i] = repl;
+         }
+      }
+   }
+}
+
+static bool
+opt_is_dce_root(const struct air_value *v)
+{
+   switch (v->instr.op) {
+   case AIR_OP_LOAD:
+   case AIR_OP_STORE:
+   case AIR_OP_CALL:
+   case AIR_OP_BR:
+   case AIR_OP_CONDBR:
+   case AIR_OP_RET:
+   case AIR_OP_UNREACHABLE:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+opt_dce_function(struct air_function *f, void *mem)
+{
+   struct util_dynarray work;
+   util_dynarray_init(&work, mem);
+
+   air_foreach_block(block, f) {
+      air_foreach_instr(v, block) {
+         v->index = 0;
+         if (opt_is_dce_root(v)) {
+            v->index = 1;
+            util_dynarray_append_typed(&work, struct air_value *, v);
+         }
+      }
+   }
+   while (work.size) {
+      struct air_value *v = util_dynarray_pop(&work, struct air_value *);
+      for (unsigned i = 0; i < v->instr.num_operands; i++) {
+         struct air_value *op = v->instr.operands[i];
+         if (op->kind == AIR_VALUE_INSTR && !op->index) {
+            op->index = 1;
+            util_dynarray_append_typed(&work, struct air_value *, op);
+         }
+      }
+   }
+
+   bool changed = false;
+   air_foreach_block(block, f) {
+      air_foreach_instr_safe(v, block) {
+         if (!v->index) {
+            list_del(&v->instr.link);
+            changed = true;
+         }
+      }
+   }
+   util_dynarray_fini(&work);
+   return changed;
+}
+
+void
+air_module_optimize(struct air_module *m)
+{
+   void *mem = ralloc_context(NULL);
+   struct util_dynarray seen;
+   util_dynarray_init(&seen, mem);
+
+   list_for_each_entry(struct air_function, f, &m->functions, link) {
+      if (air_function_is_declaration(f))
+         continue;
+      for (unsigned iter = 0; iter < 8; iter++) {
+         bool changed = false;
+         air_foreach_block(block, f) {
+            util_dynarray_clear(&seen);
+            air_foreach_instr_safe(v, block) {
+               bool rewrote = false;
+               struct air_value *repl = opt_fold_instr(m, v, &rewrote);
+               if (repl) {
+                  opt_rauw(f, v, repl);
+                  list_del(&v->instr.link);
+                  changed = true;
+                  continue;
+               }
+               if (rewrote)
+                  changed = true;
+               if (!opt_is_pure_instr(v))
+                  continue;
+               struct air_value *dup = NULL;
+               util_dynarray_foreach(&seen, struct air_value *, p) {
+                  if (opt_instr_cse_equal(*p, v)) {
+                     dup = *p;
+                     break;
+                  }
+               }
+               if (dup) {
+                  opt_rauw(f, v, dup);
+                  list_del(&v->instr.link);
+                  changed = true;
+               } else {
+                  util_dynarray_append_typed(&seen, struct air_value *, v);
+               }
+            }
+         }
+         changed |= opt_dce_function(f, mem);
+         if (!changed)
+            break;
+      }
+   }
+
+   ralloc_free(mem);
 }
