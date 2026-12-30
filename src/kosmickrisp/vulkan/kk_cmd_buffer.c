@@ -67,7 +67,7 @@ bool
 kk_pass_profile_enabled(void)
 {
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
-   return debug_get_option_kosm_pass_profile();
+   return debug_get_option_kosm_pass_profile() || kk_gpu_time_enabled();
 #else
    return false;
 #endif
@@ -174,6 +174,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd,
    }
 
    kk_cmd_release_dynamic_ds_state(cmd);
+   kk_gpu_time_release(dev, cmd);
 
 #if KK_REMOTE
    if (cmd->state.gfx.render_pass_descriptor != NULL) {
@@ -303,6 +304,7 @@ kk_cmd_buffer_cut(struct kk_cmd_buffer *cmd)
    if (cmd->vk.base.object_name)
       mtl_command_buffer_set_label(next, cmd->vk.base.object_name);
    mtl_begin_command_buffer(next, cmd->metal.allocator);
+   kk_gpu_time_begin(cmd, false);
 
    /* The next encoder waits for all work on the queue. */
    const enum mtl_stages all = kk_enabled_stages(kk_cmd_buffer_device(cmd));
@@ -561,6 +563,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
          goto fail_allocator;
    }
    mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator);
+   kk_gpu_time_begin(cmd, true);
 
    return VK_SUCCESS;
 
@@ -711,6 +714,23 @@ cs_get_render(struct kk_cmd_buffer *cmd)
    return cmd->metal.render;
 }
 
+/* A pass is cut in two. split_texels: how many texels of its attachments are
+ * stored for that and loaded again, each at most once for every sample. */
+static void
+profile_split(struct kk_cmd_buffer *cmd)
+{
+   const struct kk_rendering_state *r = &cmd->state.gfx.render;
+   struct kk_pass_counts *c = &cmd->profile->counts;
+   uint64_t attachments = r->depth_att.iview || r->stencil_att.iview;
+   for (uint32_t i = 0; i < r->color_att_count; i++)
+      attachments += r->color_att[i].iview != NULL;
+   const uint64_t layers =
+      r->view_mask ? util_bitcount(r->view_mask) : MAX2(r->layer_count, 1u);
+   c->split_compute++;
+   c->split_texels += attachments * layers * MAX2(r->samples, 1u) *
+                      r->area.extent.width * r->area.extent.height;
+}
+
 void
 cs_suspend_render(struct kk_cmd_buffer *cmd)
 {
@@ -721,7 +741,7 @@ cs_suspend_render(struct kk_cmd_buffer *cmd)
    /* If we are inside render, we need to force a restart later */
    if (cmd->metal.render) {
       if (cmd->profile)
-         cmd->profile->counts.split_compute++;
+         profile_split(cmd);
       kk_apply_attachment_store_ops(cmd, true);
       mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
                                MTL_STAGE_FRAGMENT,
@@ -959,8 +979,10 @@ cs_end(struct kk_cmd_buffer *cmd)
 
    /* Render first as it may open a compute encoder for post render writes. */
    if (cmd->metal.render) {
+      kk_gpu_time_before_end(cmd, true);
       end_encoder(cmd, cmd->metal.render);
       cmd->metal.render = NULL;
+      kk_gpu_time_after_end(cmd, true);
 
       /* The stage map is only valid for the current render encoder */
       util_dynarray_clear(&cmd->ts_stage_map);
@@ -968,8 +990,10 @@ cs_end(struct kk_cmd_buffer *cmd)
    }
 
    if (cmd->metal.compute) {
+      kk_gpu_time_before_end(cmd, false);
       end_encoder(cmd, cmd->metal.compute);
       cmd->metal.compute = NULL;
+      kk_gpu_time_after_end(cmd, false);
    }
 }
 

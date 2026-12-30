@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 /* Shared between recording, submit aggregation and the wire. */
 #define KK_PASS_COUNTERS(X)                                                    \
@@ -16,7 +17,10 @@
    X(fan_32) X(fan_64) X(fan_128) X(fan_256) X(fan_over)                       \
    X(flat_32) X(flat_64) X(flat_128) X(flat_256) X(flat_over)                  \
    X(tess) X(gs_prerast)                                                       \
-   X(flat_line) X(flat_indexed) X(fast_draws) X(table_bytes)
+   X(flat_line) X(flat_indexed) X(fast_draws) X(table_bytes)                   \
+   X(robust_null) X(robust_indirect) X(robust_over) X(adjacency) X(predicate)  \
+   X(long_multi) X(split_texels) X(gpu_buffers) X(rays_launched)               \
+   X(rays_skipped)
 
 #define KK_PASS_BOUNDARIES(X)                                                  \
    X(possible) X(cut_barrier) X(cut_compute) X(cut_other) X(cut_target)        \
@@ -55,6 +59,8 @@ kk_pass_interrupt(struct kk_pass_profile *p, enum kk_pass_boundary reason)
 }
 
 bool kk_pass_profile_enabled(void);
+/* stderr, or what KK_KOSM_PASS_FILE names */
+FILE *kk_profile_out(void);
 bool kk_pass_merge_enabled(void);
 
 #endif

@@ -47,7 +47,7 @@
 #include "vk_drm_syncobj.h"
 #include "vk_shader_module.h"
 
-#if KK_PVG && !defined(_WIN32)
+#if KK_PVG && !defined(_WIN32) && !DETECT_OS_APPLE
 #include <fcntl.h>
 #include <sys/stat.h>
 #if DETECT_OS_LINUX
@@ -125,7 +125,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .KHR_device_group = true,
       .KHR_external_fence = true,
       .KHR_external_memory = true,
-#if KK_PVG && !defined(_WIN32)
+#if KK_PVG && !defined(_WIN32) && !DETECT_OS_APPLE
       /* Swapchain images go to the display as dma-bufs. */
       .KHR_external_memory_fd = true,
       .EXT_external_memory_dma_buf = true,
@@ -1808,7 +1808,7 @@ kk_open_pvg_card(void)
 }
 #endif
 
-#if KK_PVG && !defined(_WIN32)
+#if KK_PVG && !defined(_WIN32) && !DETECT_OS_APPLE
 /* VK_EXT_physical_device_drm: the numbers of the render node the bridge
  * draws through, and of the card node of the same device. */
 static void
@@ -1942,7 +1942,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
 
    properties.apiVersion = kk_get_vk_version(pdev, &supported_features);
    properties.drmHasRender = false;
-#if KK_PVG && !defined(_WIN32)
+#if KK_PVG && !defined(_WIN32) && !DETECT_OS_APPLE
    kk_get_drm_properties(pdev, &properties);
 #elif KK_PVG && defined(_WIN32)
    uint8_t luid[VK_LUID_SIZE] = {0};
@@ -2032,7 +2032,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 
    pdev->sync_binary_type = vk_sync_binary_get_type(&kk_sync_type);
-#if KK_PVG && !defined(_WIN32)
+#if KK_PVG && !defined(_WIN32) && !DETECT_OS_APPLE
    /* The emulated binary payloads wait on the CPU and say they export a
     * sync file, as -1, and take none in. A payload shared as SYNC_FD is a
     * sync_file of the kernel driver instead, of the type after them. */
@@ -2042,7 +2042,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    unsigned st_idx = 0;
    pdev->sync_types[st_idx++] = &kk_sync_type;
    pdev->sync_types[st_idx++] = &pdev->sync_binary_type.sync;
-#if KK_PVG && !defined(_WIN32)
+#if KK_PVG && !defined(_WIN32) && !DETECT_OS_APPLE
    pdev->sync_types[st_idx++] = &kk_sync_file_type;
 #endif
    pdev->sync_types[st_idx++] = NULL;

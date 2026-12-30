@@ -10,6 +10,7 @@
 
 #include "kk_private.h"
 
+#include "kk_gpu_time.h"
 #include "kk_query_table.h"
 #include "kk_queue.h"
 #include "kk_xfb.h"
@@ -92,6 +93,14 @@ struct kk_device {
 #if KK_METAL
    struct kk_mtl_archive *mtl_archive;
 #endif
+
+   /* kk_gpu_time.h */
+   struct {
+      simple_mtx_t lock;
+      struct kk_gpu_time_block *blocks, *free; /* all of them; those not in use */
+      mtl_counter_heap *heaps[KK_GPU_TIME_HEAPS];
+      struct kk_bo *bo;
+   } gpu_time;
 
    /* Dispatch table exposed to the user. Required since we need to record all
     * commands due to Metal limitations */

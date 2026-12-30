@@ -60,7 +60,7 @@ kk_profile_open(void)
       profile_file = stderr;
 }
 
-static FILE *
+FILE *
 kk_profile_out(void)
 {
    static once_flag once = ONCE_FLAG_INIT;
@@ -461,6 +461,8 @@ commit_cuts(struct kk_queue *queue, struct kk_cmd_buffer *cmd)
       if (!ok)
          return vk_queue_set_lost(&queue->vk,
                                   "no kernel for a ray tracing launch");
+      if (unlikely(cut->shader))
+         *cut->shader = p_atomic_read(cut->found);
    }
 #endif
    return VK_SUCCESS;
@@ -620,6 +622,8 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
       if (cmd_buffer->profile && kk_cmd_buffer_has_work(cmd_buffer))
          pass_profile_add(queue, cmd_buffer->profile);
+      if (kk_cmd_buffer_has_work(cmd_buffer))
+         kk_gpu_time_submit(queue, cmd_buffer);
 #endif
 
       const bool has_cuts = cmd_buffer->rt_cuts.size > 0u;
@@ -698,6 +702,7 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    }
 
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
+   kk_gpu_time_collect(queue);
    if (queue->profile.id) {
       queue->profile.submits++;
       pass_profile_emit(queue, false);
@@ -852,6 +857,9 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
 {
    /* There may be in-flight command buffers, wait for them to finish. */
    kk_queue_wait_for_commits(queue);
+#if KK_GPU_TIME
+   kk_gpu_time_queue_finish(queue);
+#endif
 
 #if !KK_REMOTE
    mtl_command_queue_remove_residency_set(queue->mtl_handle,

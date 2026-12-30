@@ -135,6 +135,7 @@ kk_files = files(
   'kk_physical_device.h',
   'kk_physical_device.c',
   'kk_query_pool.h',
+  'kk_gpu_time.c',
   'kk_query_pool.c',
   'kk_query_table.h',
   'kk_query_table.c',
@@ -214,7 +215,7 @@ kk_deps = [
 ]
 if kk_air
   kk_deps += [idep_air]
-  if host_machine.system() != 'windows'
+  if host_machine.system() not in ['windows', 'darwin']
     kk_deps += [dep_libdrm]
   endif
 endif
