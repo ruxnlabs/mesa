@@ -59,7 +59,7 @@ ks_cb_release_chunks(struct ks_command_buffer *cb, bool keep_first)
          ks_chunk_free(ctx, &cb->chunks[i], 0);
       cb->chunk_count = 1;
       cb->cur = (uint32_t *)cb->chunks[0].cpu;
-      cb->end = (uint32_t *)(cb->chunks[0].cpu + KS_CHUNK_SIZE - KS_CHUNK_TAIL_RESERVE);
+      cb->end = (uint32_t *)(cb->chunks[0].cpu + cb->chunks[0].size - KS_CHUNK_TAIL_RESERVE);
       cb->last_submit_pos = 0;
       cb->used_in_primary = false;
       return;
@@ -76,7 +76,8 @@ ks_cb_release_chunks(struct ks_command_buffer *cb, bool keep_first)
 }
 
 static bool
-ks_cb_append_chunk(struct ks_command_buffer *cb, struct ks_chunk_ref *out_ref)
+ks_cb_append_chunk(struct ks_command_buffer *cb, bool small,
+                   struct ks_chunk_ref *out_ref)
 {
    if (cb->chunk_count >= cb->chunk_cap) {
       uint32_t new_cap = cb->chunk_cap ? cb->chunk_cap * 2 : 4;
@@ -90,7 +91,9 @@ ks_cb_append_chunk(struct ks_command_buffer *cb, struct ks_chunk_ref *out_ref)
    }
 
    struct ks_chunk_ref ref;
-   if (ks_chunk_alloc(cb->dev->ctx, &ref) != 0) {
+   int ret = small ? ks_chunk_alloc_small(cb->dev->ctx, &ref)
+                   : ks_chunk_alloc(cb->dev->ctx, &ref);
+   if (ret != 0) {
       cb->oom = true;
       return false;
    }
@@ -106,13 +109,13 @@ ks_cmd_grow(struct ks_command_buffer *cb, uint32_t words)
 {
    if (cb->oom)
       return NULL;
-   if (words * 4u > KS_CHUNK_SIZE - KS_CHUNK_TAIL_RESERVE) {
+   if (words > (KS_CHUNK_SIZE - KS_CHUNK_TAIL_RESERVE) / 4u) {
       cb->oom = true;
       return NULL;
    }
 
    struct ks_chunk_ref next;
-   if (!ks_cb_append_chunk(cb, &next))
+   if (!ks_cb_append_chunk(cb, false, &next))
       return NULL;
 
    if (cb->cur) {
@@ -124,7 +127,7 @@ ks_cmd_grow(struct ks_command_buffer *cb, uint32_t words)
    }
 
    cb->cur = (uint32_t *)next.cpu;
-   cb->end = (uint32_t *)(next.cpu + KS_CHUNK_SIZE - KS_CHUNK_TAIL_RESERVE);
+   cb->end = (uint32_t *)(next.cpu + next.size - KS_CHUNK_TAIL_RESERVE);
 
    uint32_t *p = cb->cur;
    cb->cur += words;
@@ -134,7 +137,7 @@ ks_cmd_grow(struct ks_command_buffer *cb, uint32_t words)
 static inline uint32_t *
 ks_cmd_reserve(struct ks_command_buffer *cb, uint32_t words)
 {
-   if (likely(cb->cur && cb->cur + words <= cb->end)) {
+   if (likely(cb->cur && (size_t)(cb->end - cb->cur) >= (size_t)words)) {
       uint32_t *p = cb->cur;
       cb->cur += words;
       return p;
@@ -321,10 +324,10 @@ ks_BeginCommandBuffer(VkCommandBuffer _commandBuffer,
 
    if (cb->chunk_count == 0) {
       struct ks_chunk_ref first;
-      if (!ks_cb_append_chunk(cb, &first))
+      if (!ks_cb_append_chunk(cb, true, &first))
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       cb->cur = (uint32_t *)first.cpu;
-      cb->end = (uint32_t *)(first.cpu + KS_CHUNK_SIZE - KS_CHUNK_TAIL_RESERVE);
+      cb->end = (uint32_t *)(first.cpu + first.size - KS_CHUNK_TAIL_RESERVE);
    }
 
    cb->recording = true;

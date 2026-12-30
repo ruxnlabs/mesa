@@ -404,10 +404,12 @@ struct kvk_tl_signal {
    uint64_t value;
 };
 
-#define KVK_COALESCE_MAX_FENCES  16u
-#define KVK_COALESCE_MAX_WAITS   16u
-#define KVK_COALESCE_MAX_SIGNALS 16u
-#define KVK_COALESCE_MAX_QUERIES 64u
+#define KVK_COALESCE_MAX_FENCES   16u
+#define KVK_COALESCE_MAX_WAITS    16u
+#define KVK_COALESCE_MAX_SIGNALS  16u
+#define KVK_COALESCE_MAX_QUERIES  64u
+#define KVK_COALESCE_MAX_FOLD_CBS 64u
+#define KVK_FOLD_SCAN_MAX_OPS     512u
 
 struct kvk_host_query_pool {
    struct kvk_host_dev *hdev;
@@ -439,10 +441,16 @@ struct kvk_host_queue {
    uint64_t submitted_seq;
    _Atomic uint64_t completed_seq;
    /* Wave 3A: Host submit coalescing state (kvk-decode thread only).
-    * Each guest CB is recorded into its own native VkCommandBuffer inside
-    * slot_cbs[coalesce_slot] and batched into one vkQueueSubmit to avoid
-    * any command-buffer state leakage across guest CB boundaries. */
+    * Non-foldable guest CBs (all graphics/render/query/event/secondary/push-
+    * descriptor CBs) are recorded into their own clean native VkCommandBuffer
+    * inside slot_cbs[coalesce_slot] so dynamic/pipeline/descriptor/root-table
+    * state never leaks across guest CB boundaries. Consecutive self-contained
+    * pure compute/transfer CBs may fold into a single open native CB
+    * (coalesce_fold_cb) capped at KVK_COALESCE_MAX_FOLD_CBS. */
    bool coalesce_open;
+   bool coalesce_fold_open;
+   VkCommandBuffer coalesce_fold_cb;
+   uint32_t coalesce_fold_count;
    uint32_t coalesce_slot;
    uint32_t coalesce_cb_count;
    uint32_t coalesce_count;
@@ -6184,7 +6192,8 @@ kvk_cb_prioritize_pipelines(struct kh_vk_ctx *vk, struct kosm_ref first, uint32_
             }
             uint32_t ext_words;
             memcpy(&ext_words, r->ptr + pos + 4u, 4);
-            if (ext_words < 2 || (uint64_t)ext_words * 4ull > r->size - pos) {
+            if (ext_words < 2 || ext_words > (UINT32_MAX / 4u) ||
+                (uint64_t)ext_words * 4ull > r->size - pos) {
                kh_vk_region_unpin(r);
                return;
             }
@@ -6232,6 +6241,167 @@ kvk_cb_prioritize_pipelines(struct kh_vk_ctx *vk, struct kosm_ref first, uint32_
    }
    if (r)
       kh_vk_region_unpin(r);
+}
+
+/* Returns true iff the guest CB chain at `first` consists solely of
+ * self-contained compute/transfer/barrier commands (no graphics/render/
+ * dynamic-state/query/event/secondary/push-descriptor ops) and explicitly
+ * binds a valid compute pipeline before any dispatch. Consecutive foldable
+ * CBs can share one native VkCommandBuffer without risking any graphics or
+ * pipeline state leakage. */
+static bool
+kvk_cb_can_fold_compute(struct kh_vk_ctx *vk, struct kosm_ref first)
+{
+   struct kh_ctx *c = vk->ctx;
+   struct kosm_ref cur = first;
+   struct kh_region *r = NULL;
+   bool bound_compute_pipe = false;
+   uint32_t ops = 0;
+
+   for (uint32_t chunks = 0; chunks < KVK_MAX_CHUNKS_PER_CB; chunks++) {
+      if (r)
+         kh_vk_region_unpin(r);
+      r = kvk_region_pin(c, cur.region);
+      if (!r || !r->ptr || (cur.offset & 3u) || cur.offset >= r->size) {
+         if (r)
+            kh_vk_region_unpin(r);
+         return false;
+      }
+      uint64_t pos = cur.offset;
+      bool jumped = false;
+
+      while (pos + 4u <= r->size) {
+         if (++ops > KVK_FOLD_SCAN_MAX_OPS) {
+            kh_vk_region_unpin(r);
+            return false;
+         }
+         uint32_t hdr;
+         memcpy(&hdr, r->ptr + pos, 4);
+         uint32_t op = KVK_CMD_OP(hdr);
+         uint32_t words = KVK_CMD_WORDS(hdr);
+         uint32_t arg = KVK_CMD_ARG(hdr);
+
+         if (op == KVK_CMD_END) {
+            kh_vk_region_unpin(r);
+            return true;
+         }
+
+         uint32_t total_bytes;
+         const uint8_t *body;
+         uint32_t body_bytes;
+         if (__builtin_expect(words == 0, 0)) {
+            if (pos + 8u > r->size) {
+               kh_vk_region_unpin(r);
+               return false;
+            }
+            uint32_t ext_words;
+            memcpy(&ext_words, r->ptr + pos + 4u, 4);
+            if (ext_words < 2 || ext_words > (UINT32_MAX / 4u) ||
+                (uint64_t)ext_words * 4ull > r->size - pos) {
+               kh_vk_region_unpin(r);
+               return false;
+            }
+            total_bytes = ext_words * 4u;
+            body = r->ptr + pos + 8u;
+            body_bytes = total_bytes - 8u;
+         } else {
+            total_bytes = words * 4u;
+            if (__builtin_expect((uint64_t)total_bytes > r->size - pos, 0)) {
+               kh_vk_region_unpin(r);
+               return false;
+            }
+            body = r->ptr + pos + 4u;
+            body_bytes = total_bytes - 4u;
+         }
+         pos += total_bytes;
+
+         switch ((enum kvk_cmd_op)op) {
+         case KVK_CMD_JUMP:
+            if (body_bytes < sizeof(struct kosm_ref)) {
+               kh_vk_region_unpin(r);
+               return false;
+            }
+            memcpy(&cur, body, sizeof(cur));
+            jumped = true;
+            break;
+
+         case KVK_CMD_BIND_PIPELINE: {
+            if ((VkPipelineBindPoint)arg != VK_PIPELINE_BIND_POINT_COMPUTE ||
+                body_bytes < sizeof(uint32_t)) {
+               kh_vk_region_unpin(r);
+               return false;
+            }
+            uint32_t pipe_id;
+            memcpy(&pipe_id, body, sizeof(pipe_id));
+            struct kvk_host_obj *po = kvk_obj_get(vk, pipe_id, KVK_OBJ_PIPELINE);
+            if (!po ||
+                atomic_load_explicit(&po->state, memory_order_acquire) == KVK_OBJ_STATE_FAILED) {
+               kh_vk_region_unpin(r);
+               return false;
+            }
+            bound_compute_pipe = true;
+            break;
+         }
+
+         case KVK_CMD_BIND_DESC_SETS:
+            if ((VkPipelineBindPoint)arg != VK_PIPELINE_BIND_POINT_COMPUTE ||
+                body_bytes < sizeof(struct kvk_cmd_bind_ds) - 4u) {
+               kh_vk_region_unpin(r);
+               return false;
+            }
+            break;
+
+         case KVK_CMD_PUSH_CONSTANTS: {
+            if (body_bytes < sizeof(struct kvk_cmd_push_constants) - 4u) {
+               kh_vk_region_unpin(r);
+               return false;
+            }
+            uint32_t stage_flags;
+            memcpy(&stage_flags, body + 4u, sizeof(stage_flags));
+            if ((stage_flags & VK_SHADER_STAGE_COMPUTE_BIT) == 0u) {
+               kh_vk_region_unpin(r);
+               return false;
+            }
+            break;
+         }
+
+         case KVK_CMD_DISPATCH:
+         case KVK_CMD_DISPATCH_INDIRECT:
+         case KVK_CMD_DISPATCH_BASE:
+            if (!bound_compute_pipe) {
+               kh_vk_region_unpin(r);
+               return false;
+            }
+            break;
+
+         case KVK_CMD_COPY_BUFFER:
+         case KVK_CMD_COPY_IMAGE:
+         case KVK_CMD_COPY_BUFFER_TO_IMAGE:
+         case KVK_CMD_COPY_IMAGE_TO_BUFFER:
+         case KVK_CMD_FILL_BUFFER:
+         case KVK_CMD_UPDATE_BUFFER:
+         case KVK_CMD_PIPELINE_BARRIER:
+         case KVK_CMD_PIPELINE_BARRIER2:
+            break;
+
+         default:
+            kh_vk_region_unpin(r);
+            return false;
+         }
+
+         if (jumped)
+            break;
+      }
+
+      if (!jumped) {
+         kh_vk_region_unpin(r);
+         return false;
+      }
+   }
+
+   if (r)
+      kh_vk_region_unpin(r);
+   return false;
 }
 
 static void
@@ -6282,7 +6452,8 @@ kvk_replay_cb_chain(struct kh_vk_ctx *vk, struct kvk_host_dev *hdev,
             }
             uint32_t ext_words;
             memcpy(&ext_words, r->ptr + pos + 4u, 4);
-            if (ext_words < 2 || (uint64_t)ext_words * 4ull > r->size - pos) {
+            if (ext_words < 2 || ext_words > (UINT32_MAX / 4u) ||
+                (uint64_t)ext_words * 4ull > r->size - pos) {
                kh_vk_region_unpin(r);
                return;
             }
@@ -8670,11 +8841,23 @@ kvk_queue_submit_native(struct kh_vk_ctx *vk, struct kvk_host_queue *hq,
    return KOSM_ERR_NONE;
 }
 
+static inline void
+kvk_coalesce_close_fold(struct kvk_host_queue *hq)
+{
+   if (hq && hq->coalesce_fold_open) {
+      hq->hdev->fn.EndCommandBuffer(hq->coalesce_fold_cb);
+      hq->coalesce_fold_open = false;
+      hq->coalesce_fold_cb = VK_NULL_HANDLE;
+      hq->coalesce_fold_count = 0;
+   }
+}
+
 static uint32_t
 kvk_queue_flush_coalesced(struct kh_vk_ctx *vk, struct kvk_host_queue *hq)
 {
    if (!hq || !hq->coalesce_open)
       return KOSM_ERR_NONE;
+   kvk_coalesce_close_fold(hq);
    uint32_t slot = hq->coalesce_slot;
    uint32_t cb_count = hq->coalesce_cb_count;
    uint32_t q_idx = hq->coalesce_queue_idx;
@@ -9054,6 +9237,9 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words,
       hdev->fn.ResetCommandPool(hdev->dev, hq->pools[slot], 0);
       hq->slot_seq[slot] = 0;
       hq->coalesce_open = true;
+      hq->coalesce_fold_open = false;
+      hq->coalesce_fold_cb = VK_NULL_HANDLE;
+      hq->coalesce_fold_count = 0;
       hq->coalesce_slot = slot;
       hq->coalesce_cb_count = 0;
       hq->coalesce_count = 0;
@@ -9070,38 +9256,82 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words,
       kvk_open_queues_add(vk, hq);
    }
 
-   /* Record each guest command buffer into its own clean native VkCommandBuffer
-    * inside slot_cbs[coalesce_slot] so dynamic/pipeline/descriptor state never
-    * leaks across guest CB boundaries while keeping single-vkQueueSubmit batching. */
+   /* Record non-foldable guest CBs (all graphics/render/query/event/secondary/
+    * push-descriptor CBs) into their own clean native VkCommandBuffer inside
+    * slot_cbs[coalesce_slot] so dynamic/pipeline/descriptor/root-table state
+    * never leaks across guest CB boundaries. Consecutive self-contained pure
+    * compute/transfer CBs fold into one native VkCommandBuffer (up to
+    * KVK_COALESCE_MAX_FOLD_CBS) to eliminate per-CB Metal encoder/allocator
+    * overhead on multi-CB compute workloads. */
    VkCommandBufferBeginInfo cbbi = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
    };
    for (uint32_t i = 0; i < sub.cb_count; i++) {
-      VkCommandBuffer cb = kvk_queue_slot_get_cb(hq, hq->coalesce_slot, hq->coalesce_cb_count);
-      if (!cb)
-         return KOSM_ERR_NO_MEMORY;
-      hq->coalesce_cb_count++;
-      hdev->fn.BeginCommandBuffer(cb, &cbbi);
-      if (i == 0 && need_chain_barrier && hdev->fn.CmdPipelineBarrier) {
-         VkMemoryBarrier mb = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-         };
-         hdev->fn.CmdPipelineBarrier(cb,
-                                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                     0, 1, &mb, 0, NULL, 0, NULL);
-      }
       struct kosm_ref cref;
       memcpy(&cref, &cb_chunks[i], sizeof(cref));
       struct kvk_replay_state rst = {
          .hq = hq,
          .cur_view_count = 1u,
       };
-      kvk_replay_cb_chain(vk, hdev, cb, cref, 0, &rst);
-      hdev->fn.EndCommandBuffer(cb);
+
+      bool may_fold = hq->coalesce_fold_open || (i + 1u < sub.cb_count) ||
+                      (fit_in_coalesce && vk->coalesce_enabled);
+      bool can_fold = may_fold && kvk_cb_can_fold_compute(vk, cref);
+
+      if (can_fold) {
+         if (hq->coalesce_fold_open &&
+             hq->coalesce_fold_count >= KVK_COALESCE_MAX_FOLD_CBS)
+            kvk_coalesce_close_fold(hq);
+
+         if (!hq->coalesce_fold_open) {
+            VkCommandBuffer cb =
+               kvk_queue_slot_get_cb(hq, hq->coalesce_slot, hq->coalesce_cb_count);
+            if (!cb)
+               return KOSM_ERR_NO_MEMORY;
+            hq->coalesce_cb_count++;
+            hdev->fn.BeginCommandBuffer(cb, &cbbi);
+            hq->coalesce_fold_open = true;
+            hq->coalesce_fold_cb = cb;
+            hq->coalesce_fold_count = 0;
+         }
+
+         VkCommandBuffer cb = hq->coalesce_fold_cb;
+         if (i == 0 && need_chain_barrier && hdev->fn.CmdPipelineBarrier) {
+            VkMemoryBarrier mb = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+               .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+               .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            };
+            hdev->fn.CmdPipelineBarrier(cb,
+                                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                        0, 1, &mb, 0, NULL, 0, NULL);
+         }
+         kvk_replay_cb_chain(vk, hdev, cb, cref, 0, &rst);
+         hq->coalesce_fold_count++;
+      } else {
+         kvk_coalesce_close_fold(hq);
+         VkCommandBuffer cb =
+            kvk_queue_slot_get_cb(hq, hq->coalesce_slot, hq->coalesce_cb_count);
+         if (!cb)
+            return KOSM_ERR_NO_MEMORY;
+         hq->coalesce_cb_count++;
+         hdev->fn.BeginCommandBuffer(cb, &cbbi);
+         if (i == 0 && need_chain_barrier && hdev->fn.CmdPipelineBarrier) {
+            VkMemoryBarrier mb = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+               .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+               .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            };
+            hdev->fn.CmdPipelineBarrier(cb,
+                                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                        0, 1, &mb, 0, NULL, 0, NULL);
+         }
+         kvk_replay_cb_chain(vk, hdev, cb, cref, 0, &rst);
+         hdev->fn.EndCommandBuffer(cb);
+      }
    }
 
    hq->coalesce_count++;
@@ -9113,6 +9343,7 @@ kvk_handle_submit(struct kh_vk_ctx *vk, const uint32_t *rec, uint32_t words,
 
    if (!join_open && !fit_in_coalesce) {
       /* Oversized submit (or coalescing disabled): flush immediately with raw waits/signals. */
+      kvk_coalesce_close_fold(hq);
       uint32_t slot = hq->coalesce_slot;
       uint32_t cb_count = hq->coalesce_cb_count;
       uint32_t query_n = hq->coalesce_query_count;

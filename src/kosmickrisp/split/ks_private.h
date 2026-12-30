@@ -52,10 +52,25 @@
 #define KS_QUERY_STATE_RESET     0u
 #define KS_QUERY_STATE_WRITTEN   1u
 
-#define KS_CHUNK_SIZE            (128u * 1024u)
-#define KS_CHUNK_TAIL_RESERVE    16u
-#define KS_SLAB_CHUNKS           32u
-#define KS_STREAM_SLAB_SIZE      (KS_CHUNK_SIZE * KS_SLAB_CHUNKS)
+#define KS_SMALL_CHUNK_SIZE            (4u * 1024u)
+#define KS_SMALL_SLAB_CHUNKS           512u
+#define KS_SMALL_STREAM_SLAB_SIZE      (KS_SMALL_CHUNK_SIZE * KS_SMALL_SLAB_CHUNKS)
+#define KS_MAX_SMALL_STREAM_SLABS_SOFT 4u
+
+#define KS_CHUNK_SIZE                  (128u * 1024u)
+#define KS_CHUNK_TAIL_RESERVE          16u
+#define KS_SLAB_CHUNKS                 32u
+#define KS_STREAM_SLAB_SIZE            (KS_CHUNK_SIZE * KS_SLAB_CHUNKS)
+#define KS_SLAB_MASK_WORDS_MAX         8u
+
+static_assert(KS_SLAB_CHUNKS <= KS_SLAB_MASK_WORDS_MAX * 64u,
+              "KS_SLAB_CHUNKS exceeds slab bitmap capacity");
+static_assert(KS_SMALL_SLAB_CHUNKS <= KS_SLAB_MASK_WORDS_MAX * 64u,
+              "KS_SMALL_SLAB_CHUNKS exceeds slab bitmap capacity");
+static_assert(KS_SMALL_CHUNK_SIZE > KS_CHUNK_TAIL_RESERVE,
+              "KS_SMALL_CHUNK_SIZE must exceed tail reserve");
+static_assert((KS_SMALL_STREAM_SLAB_SIZE % KOSM_HOST_PAGE) == 0u,
+              "KS_SMALL_STREAM_SLAB_SIZE must be host-page aligned");
 
 #define KS_MEM_SLAB_SIZE         (16u * 1024u * 1024u)
 #define KS_MEM_SLAB_ALIGN        16384u
@@ -110,8 +125,13 @@ struct ks_stream_slab {
    uint32_t serial;
    uint8_t *cpu;
    uint32_t size;
-   uint32_t free_mask;
-   struct ks_retired_chunk retired_nodes[KS_SLAB_CHUNKS];
+   uint32_t chunk_size;
+   uint32_t chunk_count;
+   uint32_t free_count;
+   uint32_t mask_words;
+   bool is_small;
+   uint64_t free_mask[KS_SLAB_MASK_WORDS_MAX];
+   struct ks_retired_chunk retired_nodes[];
 };
 
 struct ks_chunk_ref {
@@ -119,6 +139,7 @@ struct ks_chunk_ref {
    uint32_t idx;
    uint32_t region_id;
    uint32_t offset;
+   uint32_t size;
    uint8_t *cpu;
 };
 
@@ -182,6 +203,9 @@ struct ks_ctx {
    struct list_head stream_slabs;
    uint32_t stream_slab_count;
    struct list_head retired_chunks;
+   struct list_head small_stream_slabs;
+   uint32_t small_stream_slab_count;
+   struct list_head retired_small_chunks;
    struct list_head retired_regions;
 
    mtx_t id_lock;
@@ -576,6 +600,7 @@ uint64_t ks_send_destroy(struct ks_ctx *ctx, uint32_t op, uint32_t dev_id,
                          uint32_t obj_id);
 
 int ks_chunk_alloc(struct ks_ctx *ctx, struct ks_chunk_ref *out);
+int ks_chunk_alloc_small(struct ks_ctx *ctx, struct ks_chunk_ref *out);
 void ks_chunk_free(struct ks_ctx *ctx, const struct ks_chunk_ref *ref,
                    uint64_t wait_ring_pos);
 

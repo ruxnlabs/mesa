@@ -175,15 +175,23 @@ ks_region_free(struct ks_ctx *ctx, uint32_t region, uint32_t serial,
 }
 
 static struct ks_stream_slab *
-ks_stream_slab_alloc_locked(struct ks_ctx *ctx)
+ks_stream_slab_alloc_locked(struct ks_ctx *ctx, bool is_small)
 {
-   struct ks_stream_slab *slab = calloc(1, sizeof(*slab));
+   const uint32_t chunk_size = is_small ? KS_SMALL_CHUNK_SIZE : KS_CHUNK_SIZE;
+   const uint32_t chunk_count = is_small ? KS_SMALL_SLAB_CHUNKS : KS_SLAB_CHUNKS;
+   const uint32_t slab_bytes =
+      is_small ? KS_SMALL_STREAM_SLAB_SIZE : KS_STREAM_SLAB_SIZE;
+   const size_t struct_bytes =
+      sizeof(struct ks_stream_slab) +
+      (size_t)chunk_count * sizeof(struct ks_retired_chunk);
+
+   struct ks_stream_slab *slab = calloc(1, struct_bytes);
    if (!slab)
       return NULL;
 
    void *cpu = NULL;
    uint64_t aligned = 0;
-   int ret = ks_region_alloc(ctx, KS_STREAM_SLAB_SIZE, KOSM_REGION_STREAMS,
+   int ret = ks_region_alloc(ctx, slab_bytes, KOSM_REGION_STREAMS,
                              &slab->region_id, &slab->serial, &cpu, &aligned);
    if (ret != 0) {
       free(slab);
@@ -192,27 +200,54 @@ ks_stream_slab_alloc_locked(struct ks_ctx *ctx)
 
    slab->cpu = cpu;
    slab->size = (uint32_t)aligned;
-   slab->free_mask = 0xffffffffu;
-   for (uint32_t i = 0; i < KS_SLAB_CHUNKS; i++)
+   slab->chunk_size = chunk_size;
+   slab->chunk_count = chunk_count;
+   slab->free_count = chunk_count;
+   slab->mask_words = (chunk_count + 63u) / 64u;
+   slab->is_small = is_small;
+   for (uint32_t w = 0; w < slab->mask_words; w++) {
+      uint32_t rem = chunk_count - w * 64u;
+      slab->free_mask[w] = (rem >= 64u) ? ~0ull : ((1ull << rem) - 1ull);
+   }
+   for (uint32_t i = 0; i < chunk_count; i++)
       list_inithead(&slab->retired_nodes[i].link);
-   list_addtail(&slab->link, &ctx->stream_slabs);
-   ctx->stream_slab_count++;
+   if (is_small) {
+      list_addtail(&slab->link, &ctx->small_stream_slabs);
+      ctx->small_stream_slab_count++;
+   } else {
+      list_addtail(&slab->link, &ctx->stream_slabs);
+      ctx->stream_slab_count++;
+   }
    return slab;
+}
+
+static void
+ks_reclaim_chunk_list_locked(struct list_head *retired_list, uint64_t consumed)
+{
+   list_for_each_entry_safe(struct ks_retired_chunk, rc, retired_list, link) {
+      if (consumed >= rc->ring_pos) {
+         struct ks_stream_slab *slab = rc->slab;
+         uint32_t w = rc->idx >> 6;
+         uint64_t bit = 1ull << (rc->idx & 63u);
+         assert(rc->idx < slab->chunk_count && (slab->free_mask[w] & bit) == 0);
+         slab->free_mask[w] |= bit;
+         slab->free_count++;
+         list_delinit(&rc->link);
+      }
+   }
 }
 
 static void
 ks_reclaim_retired_locked(struct ks_ctx *ctx)
 {
-   if (list_is_empty(&ctx->retired_chunks) && list_is_empty(&ctx->retired_regions))
+   if (list_is_empty(&ctx->retired_chunks) &&
+       list_is_empty(&ctx->retired_small_chunks) &&
+       list_is_empty(&ctx->retired_regions))
       return;
    uint64_t consumed = KS_LOAD_ACQ(&ctx->hdr->consumed);
 
-   list_for_each_entry_safe(struct ks_retired_chunk, rc, &ctx->retired_chunks, link) {
-      if (consumed >= rc->ring_pos) {
-         rc->slab->free_mask |= (1u << rc->idx);
-         list_delinit(&rc->link);
-      }
-   }
+   ks_reclaim_chunk_list_locked(&ctx->retired_chunks, consumed);
+   ks_reclaim_chunk_list_locked(&ctx->retired_small_chunks, consumed);
 
    list_for_each_entry_safe(struct ks_retired_region, rr, &ctx->retired_regions, link) {
       if (consumed >= rr->ring_pos) {
@@ -306,9 +341,12 @@ ks_ctx_open(struct ks_ctx *ctx)
    ctx->batch_len = 0;
    ctx->fence_info_unavail = 0;
    ctx->stream_slab_count = 0;
+   ctx->small_stream_slab_count = 0;
 
    list_inithead(&ctx->stream_slabs);
    list_inithead(&ctx->retired_chunks);
+   list_inithead(&ctx->small_stream_slabs);
+   list_inithead(&ctx->retired_small_chunks);
    list_inithead(&ctx->retired_regions);
 
    ctx->next_sync_slot = 1;
@@ -329,7 +367,7 @@ ks_ctx_open(struct ks_ctx *ctx)
    ctx->reply_cpu = reply_cpu;
    ctx->reply_size = (uint32_t)reply_aligned;
 
-   if (!ks_stream_slab_alloc_locked(ctx)) {
+   if (!ks_stream_slab_alloc_locked(ctx, true)) {
       ret = -ENOMEM;
       goto fail_reply;
    }
@@ -378,6 +416,8 @@ ks_ctx_close(struct ks_ctx *ctx)
    mtx_lock(&ctx->stream_lock);
    list_for_each_entry_safe(struct ks_retired_chunk, rc, &ctx->retired_chunks, link)
       list_delinit(&rc->link);
+   list_for_each_entry_safe(struct ks_retired_chunk, rc, &ctx->retired_small_chunks, link)
+      list_delinit(&rc->link);
    list_for_each_entry_safe(struct ks_retired_region, rr, &ctx->retired_regions, link) {
       ks_region_free(ctx, rr->region_id, rr->serial, rr->cpu, rr->size);
       list_del(&rr->link);
@@ -388,6 +428,13 @@ ks_ctx_close(struct ks_ctx *ctx)
       list_del(&s->link);
       free(s);
    }
+   list_for_each_entry_safe(struct ks_stream_slab, s, &ctx->small_stream_slabs, link) {
+      ks_region_free(ctx, s->region_id, s->serial, s->cpu, s->size);
+      list_del(&s->link);
+      free(s);
+   }
+   ctx->stream_slab_count = 0;
+   ctx->small_stream_slab_count = 0;
    mtx_unlock(&ctx->stream_lock);
 
    if (ctx->query_shadow_region) {
@@ -884,31 +931,42 @@ ks_send_init(struct ks_ctx *ctx, void **reply_copy_out, uint32_t *reply_bytes_ou
    return VK_SUCCESS;
 }
 
-int
-ks_chunk_alloc(struct ks_ctx *ctx, struct ks_chunk_ref *out)
+static int
+ks_chunk_alloc_pool(struct ks_ctx *ctx, bool is_small, struct ks_chunk_ref *out)
 {
+   struct list_head *slab_list =
+      is_small ? &ctx->small_stream_slabs : &ctx->stream_slabs;
+   struct list_head *retired_list =
+      is_small ? &ctx->retired_small_chunks : &ctx->retired_chunks;
+   uint32_t *slab_count =
+      is_small ? &ctx->small_stream_slab_count : &ctx->stream_slab_count;
+   const uint32_t soft_cap =
+      is_small ? KS_MAX_SMALL_STREAM_SLABS_SOFT : KS_MAX_STREAM_SLABS_SOFT;
+
    mtx_lock(&ctx->stream_lock);
    ks_reclaim_retired_locked(ctx);
 
    struct ks_stream_slab *found = NULL;
-   list_for_each_entry(struct ks_stream_slab, s, &ctx->stream_slabs, link) {
-      if (s->free_mask != 0) {
+   list_for_each_entry(struct ks_stream_slab, s, slab_list, link) {
+      if (s->free_count != 0) {
          found = s;
          break;
       }
    }
 
-   if (!found && !list_is_empty(&ctx->retired_chunks) &&
-       ctx->stream_slab_count >= KS_MAX_STREAM_SLABS_SOFT) {
-      struct ks_retired_chunk *oldest =
-         list_first_entry(&ctx->retired_chunks, struct ks_retired_chunk, link);
-      uint64_t wait_pos = oldest->ring_pos;
+   if (!found && !list_is_empty(retired_list) && *slab_count >= soft_cap) {
+      uint64_t wait_pos = UINT64_MAX;
+      list_for_each_entry(struct ks_retired_chunk, rc, retired_list, link) {
+         if (rc->ring_pos < wait_pos)
+            wait_pos = rc->ring_pos;
+      }
       mtx_unlock(&ctx->stream_lock);
-      ks_wait_consumed_raw(ctx, wait_pos);
+      if (wait_pos != UINT64_MAX)
+         ks_wait_consumed_raw(ctx, wait_pos);
       mtx_lock(&ctx->stream_lock);
       ks_reclaim_retired_locked(ctx);
-      list_for_each_entry(struct ks_stream_slab, s, &ctx->stream_slabs, link) {
-         if (s->free_mask != 0) {
+      list_for_each_entry(struct ks_stream_slab, s, slab_list, link) {
+         if (s->free_count != 0) {
             found = s;
             break;
          }
@@ -916,42 +974,71 @@ ks_chunk_alloc(struct ks_ctx *ctx, struct ks_chunk_ref *out)
    }
 
    if (!found) {
-      found = ks_stream_slab_alloc_locked(ctx);
+      found = ks_stream_slab_alloc_locked(ctx, is_small);
       if (!found) {
          mtx_unlock(&ctx->stream_lock);
          return -ENOMEM;
       }
    }
 
-   uint32_t idx = (uint32_t)u_bit_scan(&found->free_mask);
+   uint32_t idx = UINT32_MAX;
+   for (uint32_t w = 0; w < found->mask_words; w++) {
+      if (found->free_mask[w] != 0) {
+         unsigned b = (unsigned)__builtin_ctzll(found->free_mask[w]);
+         found->free_mask[w] &= ~(1ull << b);
+         found->free_count--;
+         idx = (w << 6) | b;
+         break;
+      }
+   }
+   assert(idx < found->chunk_count);
    mtx_unlock(&ctx->stream_lock);
 
    out->slab = found;
    out->idx = idx;
    out->region_id = found->region_id;
-   out->offset = idx * KS_CHUNK_SIZE;
+   out->offset = idx * found->chunk_size;
+   out->size = found->chunk_size;
    out->cpu = found->cpu + out->offset;
    return 0;
+}
+
+int
+ks_chunk_alloc(struct ks_ctx *ctx, struct ks_chunk_ref *out)
+{
+   return ks_chunk_alloc_pool(ctx, false, out);
+}
+
+int
+ks_chunk_alloc_small(struct ks_ctx *ctx, struct ks_chunk_ref *out)
+{
+   return ks_chunk_alloc_pool(ctx, true, out);
 }
 
 void
 ks_chunk_free(struct ks_ctx *ctx, const struct ks_chunk_ref *ref,
               uint64_t wait_ring_pos)
 {
-   if (!ref || !ref->slab || ref->idx >= KS_SLAB_CHUNKS)
+   if (!ref || !ref->slab || ref->idx >= ref->slab->chunk_count)
       return;
 
+   struct ks_stream_slab *slab = ref->slab;
+   uint32_t w = ref->idx >> 6;
+   uint64_t bit = 1ull << (ref->idx & 63u);
+
    mtx_lock(&ctx->stream_lock);
-   assert((ref->slab->free_mask & (1u << ref->idx)) == 0 &&
-          list_is_empty(&ref->slab->retired_nodes[ref->idx].link));
+   assert((slab->free_mask[w] & bit) == 0 &&
+          list_is_empty(&slab->retired_nodes[ref->idx].link));
    if (wait_ring_pos == 0 || KS_LOAD_ACQ(&ctx->hdr->consumed) >= wait_ring_pos) {
-      ref->slab->free_mask |= (1u << ref->idx);
+      slab->free_mask[w] |= bit;
+      slab->free_count++;
    } else {
-      struct ks_retired_chunk *rc = &ref->slab->retired_nodes[ref->idx];
-      rc->slab = ref->slab;
+      struct ks_retired_chunk *rc = &slab->retired_nodes[ref->idx];
+      rc->slab = slab;
       rc->idx = ref->idx;
       rc->ring_pos = wait_ring_pos;
-      list_addtail(&rc->link, &ctx->retired_chunks);
+      list_addtail(&rc->link,
+                   slab->is_small ? &ctx->retired_small_chunks : &ctx->retired_chunks);
    }
    mtx_unlock(&ctx->stream_lock);
 }
