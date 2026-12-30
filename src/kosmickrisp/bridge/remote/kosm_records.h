@@ -176,6 +176,22 @@ struct kosm_create_compute_pipeline {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_create_compute_pipeline) == 16, "ccp");
 
+/* The arg of CREATE_COMPUTE_PIPELINE, with KOSM_FEATURE2_PIPELINE_READY: the
+ * record is the longer one, and when the build has ended the value slot at the
+ * pipeline's id gets serial, and status when Metal refused it. An encode thread
+ * that takes the pipeline does not wait from then on. */
+#define KOSM_CP_TELL 1u
+struct kosm_create_compute_pipeline_tell {
+   struct kosm_create_compute_pipeline base;
+   uint32_t serial; /* never 0 */
+   uint32_t pad;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_compute_pipeline_tell) == 24,
+                   "create compute pipeline tell");
+/* Beside KOSM_CP_TELL, with KOSM_FEATURE2_PIPELINE_LATER: nobody will wait for this
+ * pipeline soon. A large kernel without it is built at the higher priority at once. */
+#define KOSM_CP_LATER 2u
+
 struct kosm_stencil_face {
    uint8_t fail, depth_fail, pass; /* VkStencilOp */
    uint8_t compare;                /* VkCompareOp */

@@ -145,6 +145,12 @@ void kosm_host_attachment_depth_plane(void *descriptor, uint32_t plane,
  * 32768 queries). */
 void kosm_host_visibility_accumulate(void *descriptor);
 
+/* Calls ended(user, built) once, on some thread, when a wait for the build
+ * would be over: at once if it ended already. Also after
+ * kosm_host_pipelines_destroy(). */
+void kosm_host_pipeline_when_ended(struct kosm_host_pipeline *pl,
+                                   void (*ended)(void *user, bool built), void *user);
+
 /* true once the build ended (built or refused); never waits. */
 bool kosm_host_pipeline_ready(const struct kosm_host_pipeline *pl);
 
@@ -172,6 +178,7 @@ struct kosm_host_pipeline_stats {
    uint64_t archive_hits;       /* built pipelines an opened archive had */
    uint64_t archived;           /* built pipelines none had: into this process's */
    uint64_t again;              /* builds done a second time, after a crash of the compiler */
+   uint64_t soon;               /* large builds asked for at user-initiated: KOSM_CP_TELL without _LATER */
    uint64_t raised;             /* large builds already with the compiler that a waiter raised */
 };
 /* Set only by the harness (kosm_host_pipeline_alone.h). */

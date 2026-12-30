@@ -87,7 +87,7 @@
  * take ids below the context's values_count (K_CTX_OPEN, KOSM_VALUES_DEFAULT);
  * the low range is "values and stream-named objects": pipelines and
  * depth-stencil states take low ids too, for the 4-byte stream forms, and
- * leave their value slots unused;
+ * leave their value slots unused, but for KOSM_CP_TELL (kosm_records.h);
  * when none is left the guest fails the create with
  * VK_ERROR_OUT_OF_DEVICE_MEMORY. */
 #define KOSM_ID_NONE       0u
@@ -411,6 +411,10 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
  * functions may run ray queries. Without it only kernels may. Only together
  * with KOSM_FEATURE_RAY_QUERY or KOSM_FEATURE2_RT_V2. */
 #define KOSM_FEATURE2_RT_RENDER        (1u << 1)
+/* CREATE_COMPUTE_PIPELINE with KOSM_CP_TELL */
+#define KOSM_FEATURE2_PIPELINE_READY   (1u << 3)
+/* and there KOSM_CP_LATER beside it */
+#define KOSM_FEATURE2_PIPELINE_LATER   (1u << 4)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */

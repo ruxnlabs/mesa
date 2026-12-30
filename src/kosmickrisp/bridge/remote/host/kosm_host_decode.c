@@ -424,6 +424,8 @@ release_as_children(struct kh_as_children *children)
    }
 }
 
+#include "kosm_host_ready.h"
+
 void
 kh_obj_release(struct kh_obj *o)
 {
@@ -451,6 +453,10 @@ kh_obj_release(struct kh_obj *o)
       buf_range_remove(o->ctx, o);
    if (o->listener_ctx)
       kh_x_unlisten(o->listener_ctx);
+   if (o->tell) {
+      kh_tell_cut(o->tell);
+      tell_unref(o->tell);
+   }
    if (o->pl)
       kosm_host_pipeline_release(o->pl);
    if (o->resident && o->ctx) {
@@ -670,8 +676,9 @@ value_write(struct kh_ctx *c, uint32_t id, uint32_t serial, uint64_t value,
    /* id < values_count was checked by the caller */
    struct kosm_value_slot *s =
       (struct kosm_value_slot *)(c->block + c->values_offset) + id;
-   s->value = value;
-   s->status = status;
+   /* atomic, as a guest can have a pipeline's word written here at the same time (kosm_host_ready.h) */
+   atomic_store_explicit((_Atomic uint64_t *)&s->value, value, memory_order_relaxed);
+   atomic_store_explicit((_Atomic uint32_t *)&s->status, status, memory_order_relaxed);
    atomic_store_explicit((_Atomic uint32_t *)&s->serial, serial,
                          memory_order_release);
    atomic_fetch_add_explicit((_Atomic uint64_t *)&c->hdr->values_seq, 1,
@@ -2083,7 +2090,7 @@ create_mesh_pipeline(struct kh_ctx *c,
 static uint32_t
 create_compute_pipeline(struct kh_ctx *c,
                         const struct kosm_create_compute_pipeline *p,
-                        uint64_t pos)
+                        uint32_t serial, uint64_t pos)
 {
    struct kh_obj *fn = kh_obj_get(c, p->function, KH_FUNCTION);
    if (!fn)
@@ -2103,11 +2110,21 @@ create_compute_pipeline(struct kh_ctx *c,
    uint32_t err = new_obj(c, p->id, KH_COMPUTE_PIPELINE, &o);
    if (err)
       return err;
+   if (serial) {
+      if (o->id >= c->values_count)
+         err = KOSM_ERR_ID;
+      else if (!(o->tell = tell_new(c, o->id, serial)))
+         err = KOSM_ERR_NO_MEMORY;
+      if (err) {
+         kh_obj_release(o);
+         return err;
+      }
+   }
    struct kosm_create_compute_pipeline rec = *p;
    if (pending && c->host->pipe_async) {
       struct kh_pipe_job *j = calloc(1, sizeof(*j));
       if (!j) {
-         free(o);
+         kh_obj_release(o);
          return KOSM_ERR_NO_MEMORY;
       }
       atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
@@ -2127,7 +2144,10 @@ create_compute_pipeline(struct kh_ctx *c,
       return KOSM_ERR_NONE;
    }
    o->pl = kosm_host_pipeline_compute(c->host->pipelines, &rec, fn->mtl);
-   return publish(c, o);
+   err = publish(c, o);
+   if (!err)
+      tell_when_ended(o);
+   return err;
 }
 
 static mtl_stencil_descriptor *
@@ -2496,6 +2516,8 @@ destroy(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg)
       obj_put(c, id, NULL);
       if (o->kind == KH_AS2)
          as2_destroy(c, o);
+      if (o->tell)
+         kh_tell_cut(o->tell);
       kh_bury(c, o, NULL, 0);
    }
    return KOSM_ERR_NONE;
@@ -2832,10 +2854,20 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
       FIXED(struct kosm_create_counter_heap);
       return create_counter_heap(c, (const void *)rec, arg);
    case KOSM_OP_CREATE_COMPUTE_PIPELINE:
+      if (arg == KOSM_CP_TELL || arg == (KOSM_CP_TELL | KOSM_CP_LATER)) {
+         FIXED(struct kosm_create_compute_pipeline_tell);
+         const struct kosm_create_compute_pipeline_tell *r = (const void *)rec;
+         const uint32_t serial = r->serial;
+         if (r->pad)
+            return KOSM_ERR_OP;
+         if (!serial)
+            return KOSM_ERR_RANGE;
+         return create_compute_pipeline(c, &r->base, serial, pos);
+      }
       FIXED(struct kosm_create_compute_pipeline);
       if (arg)
          return KOSM_ERR_OP;
-      return create_compute_pipeline(c, (const void *)rec, pos);
+      return create_compute_pipeline(c, (const void *)rec, 0, pos);
    case KOSM_OP_CREATE_DEPTH_STENCIL:
       FIXED(struct kosm_create_depth_stencil);
       return create_depth_stencil(c, (const void *)rec, arg);
@@ -6839,8 +6871,12 @@ kh_ctx_release_all(struct kh_ctx *c)
    for (uint32_t p = 0; p < KH_PAGES; p++) {
       if (!c->pages[p])
          continue;
-      for (uint32_t i = 0; i < (1u << KH_PAGE_BITS); i++)
-         kh_obj_release(atomic_load(&c->pages[p][i]));
+      for (uint32_t i = 0; i < (1u << KH_PAGE_BITS); i++) {
+         struct kh_obj *o = atomic_load(&c->pages[p][i]);
+         if (o && o->tell) /* a job that hangs may hold the object for longer */
+            kh_tell_cut(o->tell);
+         kh_obj_release(o);
+      }
       free(c->pages[p]);
       c->pages[p] = NULL;
    }

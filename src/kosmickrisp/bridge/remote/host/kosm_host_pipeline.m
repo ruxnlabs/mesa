@@ -165,6 +165,7 @@ struct kosm_host_pipelines {
    NSUInteger pinned_files;      /* private links in work, including retired generations */
    dispatch_group_t opened;      /* left once the store is open */
    dispatch_queue_t queue;       /* builds, GUESTHOUSE_KOSM_BG_QOS */
+   dispatch_queue_t soon;        /* builds a program is about to wait for, QoS user-initiated */
    dispatch_queue_t urgent;      /* builds a waiter started, QoS user-initiated */
    /* large kernels nobody waits for yet (kosm_host_pipeline_raise.h) */
    dispatch_queue_t large;       /* a thread each, GUESTHOUSE_KOSM_BG_QOS */
@@ -200,7 +201,7 @@ struct kosm_host_pipelines {
    struct {
       _Atomic uint64_t libraries, library_hits, library_refused, queued,
          built, refused, waits, wait_ns, wait_max_ns, saves, archive_bytes,
-         hurried, build_ns, build_max_ns, archive_hits, archived, render_hits, compute_hits, again, raised, saves_failed;
+         hurried, build_ns, build_max_ns, archive_hits, archived, render_hits, compute_hits, again, raised, soon, saves_failed;
    } st;
    uint64_t archive_open_ns;
    dispatch_source_t reporter;   /* GUESTHOUSE_KOSM_STATS_MS: a line of the counters */
@@ -935,6 +936,8 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       p->inflight = dispatch_group_create();
       p->queue = dispatch_queue_create("kosm.pipelines",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, pipeline_bg_qos(), 0));
+      p->soon = dispatch_queue_create("kosm.pipelines.soon",
+         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
       p->urgent = dispatch_queue_create("kosm.pipelines.urgent",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
       const uint32_t pcores = pipeline_host_pcores();
@@ -1410,9 +1413,9 @@ pipeline_new(struct kosm_host_pipelines *p)
 }
 
 static void
-pipeline_submit(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl)
+pipeline_submit(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl, dispatch_queue_t queue)
 {
-   dispatch_async(p->queue, ^{
+   dispatch_async(queue, ^{
       queue_start(p, pl);
       kosm_host_pipeline_release(pl);
    });
@@ -1709,7 +1712,7 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
    }
    if (p->recent)
       os_unfair_lock_unlock(&p->recent_lock);
-   pipeline_submit(p, pl);
+   pipeline_submit(p, pl, p->queue);
    return pl;
 }
 
@@ -1813,7 +1816,7 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
          });
       }
    };
-   pipeline_submit(p, pl);
+   pipeline_submit(p, pl, p->queue);
    return pl;
 }
 
@@ -1885,6 +1888,11 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
    }
    struct kosm_host_pipeline *pl = pipeline_new(p);
    pl->large_bytes = library_large(fn);
+   /* A guest that wants to be told waits itself, where no encode thread shows it. */
+   const uint32_t arg = kosm_hdr_arg(rec->hdr);
+   const bool soon = pl->large_bytes && (arg & KOSM_CP_TELL) && !(arg & KOSM_CP_LATER);
+   if (soon)
+      atomic_fetch_add(&p->st.soon, 1);
    pl->start = ^{
       @autoreleasepool {
          dispatch_group_wait(p->opened, DISPATCH_TIME_FOREVER);
@@ -1899,7 +1907,7 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
          d.computeFunctionDescriptor = fn;
          if (max_threads)
             d.maxTotalThreadsPerThreadgroup = max_threads;
-         const bool raisable = pl->large_bytes && p->large_most;
+         const bool raisable = pl->large_bytes && p->large_most && !soon;
          dispatch_block_t ask = ^{
             [p->compiler newComputePipelineStateWithDescriptor:d
                                            compilerTaskOptions:copy_options(p)
@@ -1932,7 +1940,7 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
    }
    if (p->compute)
       os_unfair_lock_unlock(&p->recent_lock);
-   pipeline_submit(p, pl);
+   pipeline_submit(p, pl, soon ? p->soon : p->queue);
    return pl;
 }
 
@@ -1991,6 +1999,17 @@ bool
 kosm_host_pipeline_ready(const struct kosm_host_pipeline *pl)
 {
    return atomic_load_explicit(&pl->state, memory_order_acquire) != PL_QUEUED;
+}
+
+void
+kosm_host_pipeline_when_ended(struct kosm_host_pipeline *pl, void (*ended)(void *user, bool built),
+                              void *user)
+{
+   kosm_host_pipeline_retain(pl);
+   dispatch_group_notify(pl->done, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      ended(user, atomic_load_explicit(&pl->state, memory_order_acquire) == PL_BUILT);
+      kosm_host_pipeline_release(pl);
+   });
 }
 
 void *
@@ -2067,7 +2086,7 @@ kosm_host_pipelines_stats(struct kosm_host_pipelines *p, struct kosm_host_pipeli
    o->saves = p->st.saves; o->saves_failed = p->st.saves_failed; o->build_ns = p->st.build_ns;
    o->build_max_ns = p->st.build_max_ns;
    o->archive_hits = p->st.archive_hits; o->archived = p->st.archived;
-   o->again = p->st.again; o->raised = p->st.raised;
+   o->again = p->st.again; o->raised = p->st.raised; o->soon = p->st.soon;
 }
 
 void
@@ -2083,6 +2102,7 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
    /* A waiter may have finished the build while its original queue turn
     * was acquiring a slot. That turn still needs the owner's semaphore. */
    dispatch_sync(p->queue, ^{});
+   dispatch_sync(p->soon, ^{});
    /* A delayed save can still be queued after the last build has finished. */
    dispatch_sync(p->save_queue, ^{
       if (p->delayed_save)
@@ -2123,7 +2143,7 @@ kosm_host_pipelines_destroy(struct kosm_host_pipelines *p)
       if (p->work)
          [[NSFileManager defaultManager] removeItemAtURL:p->work error:nil];
       p->work = nil;
-      p->queue = nil; p->urgent = nil; p->large = nil; p->large_held = nil; p->slots = nil;
+      p->queue = nil; p->soon = nil; p->urgent = nil; p->large = nil; p->large_held = nil; p->slots = nil;
       p->gate.again = nil; p->gate.held = nil;
       p->save_queue = nil; p->inflight = nil; p->libraries = nil;
       p->libraries_lru = nil;

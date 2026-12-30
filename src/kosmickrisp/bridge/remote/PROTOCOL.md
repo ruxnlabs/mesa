@@ -1158,7 +1158,8 @@ crashes the helper.
   only when read; under Kosmodrom each texture, view and sampler takes one at creation. When none is
   left, the guest fails the create with `VK_ERROR_OUT_OF_DEVICE_MEMORY` (no record is written).
   The low range is "values and stream-named objects": pipelines and depth-stencil states take low
-  ids too, so that streams name them in the 4-byte forms; their value slots stay unused.
+  ids too, so that streams name them in the 4-byte forms; their value slots stay unused, but for a
+  compute pipeline whose guest wants to be told when it is built (section 8).
 - Objects the helper makes: textures, views, samplers, libraries, functions, render and compute
   pipelines, depth-stencil states, argument tables, fences, events, shared events, counter heaps.
   Everything else at the seam is guest-only: buffers (region + offset), heaps (ranges of regions),
@@ -1613,6 +1614,24 @@ value slot is written only after its object exists).
   its build; it holds that command buffer and the queue's later commits, never the ring thread,
   never another context. There is no watchdog on the hold itself (the PVG path's 10 s limit does not
   apply); only an exported fence that the hold keeps unsignalled for 30 s ends the context (§7).
+- **Told when built** (`KOSM_FEATURE2_PIPELINE_READY`, bit 3 of `caps.features2`; bit 2 is reserved). A
+  command stream that names an unfinished pipeline stands still, so a guest that can do without
+  it for a while wants to know. `CREATE_COMPUTE_PIPELINE` with `arg` 1 (`KOSM_CP_TELL`) is
+  `kosm_create_compute_pipeline_tell`: two words longer, a `serial` that is not 0 and a `pad` that is.
+  When the build has ended, found in the archive or not, the helper writes the value slot at the
+  pipeline's id: `value` 1 and `status` 0, or if Metal refused it `value` 0 and `status`
+  `KOSM_ERR_METAL`; then `serial`, with release, bumps `values_seq` and raises the interrupt for
+  `KOSM_WAIT_VALUE`. From then on an encode
+  thread that takes the pipeline does not wait. After the `DESTROY` of the id nothing is written:
+  the id may be a texture's by then, whose resource id lies in that slot. Until then the slot is the
+  pipeline's: a guest that names it for a size or a token as well gets one of the two or a mix. With `arg` 0 the record is
+  the short one and nothing is written. Such a guest waits for the
+  pipeline itself, where the helper does not see it, so the helper builds a large kernel (above) with
+  this `arg` at user-initiated QoS from the start. With `KOSM_FEATURE2_PIPELINE_LATER` (bit 4) the
+  guest can add `KOSM_CP_LATER` (`arg` 3) for a pipeline that it needs only later: that one is built
+  like those with `arg` 0, and raised when an encode thread waits for it.
+  Refused are an id at or above `values_count` (`KOSM_ERR_ID`), a `serial` of 0 (`KOSM_ERR_RANGE`),
+  and a `pad`, a length or another `arg` that is not as said here (`KOSM_ERR_OP`).
 - **Failed:** a pipeline or library Metal refuses is logged, its draws are skipped, `refusals` is
   counted; the context stays `OK` (Vulkan has no way back to a create call that returned).
   When one shader crashes Metal's compiler service, the builds beside it fail too and Metal keeps
