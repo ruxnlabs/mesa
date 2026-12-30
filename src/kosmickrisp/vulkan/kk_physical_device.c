@@ -24,6 +24,7 @@
 #include "kk_instance.h"
 #include "kk_nir_lower_vbo.h"
 #include "kk_sync.h"
+#include "kk_tiled.h"
 #include "kk_wsi.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -296,11 +297,14 @@ kk_get_device_extensions(const struct kk_instance *instance,
          KK_REMOTE || KK_METAL || KK_EXPERIMENTAL(CUSTOM_BORDER),
       .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
+      .EXT_conservative_rasterization = KK_REMOTE && KK_AIR,
       .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
       .EXT_device_fault = KK_REMOTE,
+      .EXT_dynamic_rendering_unused_attachments = KK_REMOTE,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_metal = true,
+      .EXT_fragment_shader_interlock = KK_AIR,
       /* Neither bridge of the guest can make a buffer over a program's own
        * pages (mtl_new_buffer_with_bytes_no_copy): the import failed with
        * VK_ERROR_INVALID_EXTERNAL_HANDLE. */
@@ -635,8 +639,17 @@ kk_get_device_features(
       /* VK_EXT_depth_clip_enable */
       .depthClipEnable = true,
 
+      /* VK_EXT_fragment_shader_interlock: pixel interlock is exact with one
+       * sample a pixel; with more, pipelines are refused unless
+       * KK_PIXEL_INTERLOCK_MSAA=1 (kk_nir_lower_interlock.c). */
+      .fragmentShaderSampleInterlock = KK_AIR,
+      .fragmentShaderPixelInterlock = KK_AIR,
+
       /* VK_EXT_device_fault */
       .deviceFaultEXT = supported_extensions->EXT_device_fault,
+
+      /* VK_EXT_dynamic_rendering_unused_attachments */
+      .dynamicRenderingUnusedAttachments = supported_extensions->EXT_dynamic_rendering_unused_attachments,
 
       /* VK_EXT_extended_dynamic_state3 */
       .extendedDynamicState3DepthClampEnable = true,
@@ -1133,6 +1146,17 @@ kk_get_device_properties(
       .robustStorageBufferAccessSizeAlignment = KK_SSBO_BOUNDS_CHECK_ALIGNMENT,
       .robustUniformBufferAccessSizeAlignment = KK_MIN_UBO_ALIGNMENT,
 
+      /* VK_EXT_conservative_rasterization */
+      .primitiveOverestimationSize = 1.0f / 64.0f, /* kk_conservative.cl */
+      .maxExtraPrimitiveOverestimationSize = 0.0f,
+      .extraPrimitiveOverestimationSizeGranularity = 0.0f,
+      .primitiveUnderestimation = false,
+      .conservativePointAndLineRasterization = false,
+      .degenerateTrianglesRasterized = false,
+      .degenerateLinesRasterized = false,
+      .fullyCoveredFragmentShaderInputVariable = false,
+      .conservativeRasterizationPostDepthCoverage = false,
+
       /* VK_EXT_sample_locations */
       /* Metal does not support sample positions for single sample */
       .sampleLocationSampleCounts = sample_counts & ~VK_SAMPLE_COUNT_1_BIT,
@@ -1260,6 +1284,11 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    _mesa_blake3_update(&blake3_ctx,
                        &instance->drirc.misc.position_always_invariant,
                        sizeof(instance->drirc.misc.position_always_invariant));
+
+   /* Older shaders ask a tiled image itself for residency codes, which can fault
+    * the GPU: never one of those, whatever the build says of itself. */
+   static const char residency[] = "residency-of-what-is-only-read-v2";
+   _mesa_blake3_update(&blake3_ctx, residency, sizeof(residency));
 
 #if KK_AIR
    /* KK_AIR_CONSTANTS=0 writes other code for the same shader, and has to
@@ -1832,8 +1861,24 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    struct vk_properties properties;
    kk_get_device_properties(pdev, instance, &supported_extensions, &properties);
 
+#if KK_REMOTE
+#if !defined(_WIN32)
+   const bool pages = kosm_sparse_supported(pdev->mtl_dev_handle);
+#else
+   const bool pages = false;
+#endif
+   /* Its memory is that without pages. */
+   pdev->tiled = !pages && mtl_device_has_pageless_heaps(pdev->mtl_dev_handle) &&
+                 kk_tiled_offer(pdev, &supported_features, &properties);
+   /* A pass may have what the pipeline does not name, and that stays. */
+   pdev->write_masks = kosm_device_supports_write_masks(pdev->mtl_dev_handle);
+   if (!pdev->write_masks) {
+      supported_extensions.EXT_dynamic_rendering_unused_attachments = false;
+      supported_features.dynamicRenderingUnusedAttachments = false;
+   }
+#endif
 #if KK_REMOTE && !defined(_WIN32)
-   if (kosm_sparse_supported(pdev->mtl_dev_handle)) {
+   if (pages) {
       supported_features.sparseBinding = true;
       supported_features.sparseResidencyBuffer = true;
 #if KK_SPARSE_R64
@@ -1923,7 +1968,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
 #endif
 
 #if KK_REMOTE && !defined(_WIN32)
-   if (supported_features.sparseBinding) {
+   if (supported_features.sparseBinding && !pdev->tiled) {
       uint32_t idx = pdev->mem_heap_count++;
       pdev->mem_heaps[idx] = (struct kk_memory_heap){
          .size = KOSM_SPARSE_HEAP_BYTES,

@@ -81,6 +81,14 @@ struct kk_root_descriptor_table {
    /* Device-wide sorted instance SBT offset directory for inline ray queries. */
    uint64_t query_sbt;
    uint64_t statistics[KK_STAT_COUNT];
+
+   /* For conservative rasterization. The last, as it is copied for pipelines
+    * with it alone (kk_upload_descriptor_root). */
+   struct {
+      float viewport_size[KK_MAX_VIEWPORTS][2];
+      float viewport_place[KK_MAX_VIEWPORTS][4]; /* its middle, and which way y goes */
+      uint32_t flags;
+   } conservative;
 };
 
 #define KK_QUERY_SBT_OFFSET offsetof(struct kk_root_descriptor_table, query_sbt)
@@ -201,6 +209,7 @@ struct kk_rendering_state {
    struct kk_attachment depth_att;
    struct kk_attachment stencil_att;
    struct kk_attachment fsr_att;
+   uint16_t bound; /* what there is of them, as kk_shader::targets */
 
    bool ms_bresenham_lines;
    /* Barrier tracking to understand if we need to split render passes. */
@@ -235,6 +244,8 @@ struct kk_graphics_state {
    mtl_depth_stencil_state *depth_stencil_state;
    mtl_render_pass_descriptor *render_pass_descriptor;
    bool is_depth_stencil_dynamic;
+   bool no_pipeline;     /* none could be made for the pass: draws are left out */
+   uint8_t conservative; /* what the viewports and the depth clip mode are for */
    bool is_cull_front_and_back;
    bool need_to_start_render_pass;
 

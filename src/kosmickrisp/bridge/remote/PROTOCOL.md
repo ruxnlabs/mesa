@@ -751,6 +751,87 @@ replayed streams. It does not cover arbitrary Metal texture operations.
   `KOSM_SPARSE_UNMAP` removes the mapping. Completion numbers and feedback
   use the same queue and sequence as stream commits.
 
+### Tiled resources (`KOSM_FEATURE2_TILES`)
+
+Buffers and textures whose memory is given and taken in tiles of 64 KiB while they live: Vulkan's sparse
+resources, Direct3D 12's reserved ones. A helper sets the bit (`caps.features2` bit 2) and
+`caps.sparse_tile_bytes` = 65,536 when Metal has placement sparse resources (macOS 26.4) with tiles of that
+size in the standard shapes for 2D textures of one sample (128 by 128 texels of 4 bytes, 256 by 256 of BC7
+...). `GUESTHOUSE_KOSM_TILES=0` keeps it from doing so. No record of before changes. A helper without
+the bit refuses the new ones, and a guest that does not know it never sends them. The records are in
+`kosm_tiles.h`. The experimental sparse buffers above stay as they are and have nothing to do with these.
+
+| Record | Makes | Refused |
+|---|---|---|
+| `CREATE_HEAP`, kind `KOSM_HEAP_TILES` | a private placement heap, in which buffers can also be placed as in kind 0 | not whole tiles, more than `max_buffer_length`, not private |
+| `CREATE_BUFFER`, arg `KOSM_BUFFER_TILED` | addresses with nothing behind them | a heap or an offset, not whole tiles |
+| `CREATE_TEXTURE`, flag `KOSM_TEXTURE_TILED` | a 2D, 2D array, cube or cube array texture with nothing behind it | other types, more than one sample, stencil, memory, LINEAR |
+| ... with `KOSM_TEXTURE_BLOCKS` too | one of 8 bytes a texel whose tiles show the same as those of a texture compressed in blocks of 8 bytes | more than one level, a tile that is not full, other formats, a cube |
+| ... with `KOSM_TEXTURE_CODES` too | a read-only twin of a texture shaders write, for its residency codes | no write usage |
+| `QUERY_TILED_TEXTURE` (0x98) | in a value slot: tile size, first level of the mip tail, tiles of one slice's tail | as the texture |
+| `COMMIT`, flag `KOSM_COMMIT_TILES` | 1 to 32 operations: a box of tiles gets tiles of a heap, or loses what it has | a box not inside its level, heap tiles not inside the heap, a commit number out of turn |
+
+A resource has at most 4,194,304 tiles, a context 16,777,216 (`KOSM_ERR_LIMIT`). The query needs no object
+and tells what the texture would be: the tail depends on size, format, levels and usage (Metal begins it a
+level later for a texture shaders write), so the guest does not calculate it.
+
+**Order.** The operations are done one after another, at the commit's place in its queue: after all the
+queue's earlier commits, before all later ones. The commit has a number, a completion and feedback like
+any other. Between two queues the guest needs an event, as ever.
+
+**What is where nothing is.** Reads give 0, also in copies, sampling and render passes, and a shader's read,
+sample or gather of a texture says that it was not resident. Writes are dropped, but only at the next
+barrier: until then the same address can read back what was written there. Direct3D 12 allows that at
+tier 2. The contents of a heap's tile stay when it leaves a resource. Two resources with the same
+tile see the same bytes if both are buffers (placed ones too), or both textures of the same tile shape,
+format size and level kind, with a barrier between. A compressed texture and one of its blocks' size do too
+where every tile is full: with 16 bytes a block as they are, with 8 bytes if the other one has
+`KOSM_TEXTURE_BLOCKS`. The GPU has the middle two quarters of a tile the other way round then, and the helper
+maps that texture in pages of 16 KiB. Operations count tiles of 64 KiB all the same.
+
+**Lives.** The helper keeps a table of what is behind each tile. A heap the guest destroys lives until the last
+tile of it was taken away, or given again elsewhere, by a completed commit, or its resource is gone. If a tile is
+changed from one queue while its last change on another is not complete, the helper cannot know which comes
+last, and the heap that was there stays until the resource is gone. What is placed in a heap keeps the heap,
+a texture over a buffer keeps the buffer, and a view its texture, all in the residency set too, also when the
+guest has destroyed them. A view of a texture over a surface does not: the surface's region would stay, and
+region frees are answered in order. A linear 2D texture over a tiled or sparse buffer is refused (`KOSM_ERR_RANGE`), a texel buffer over a
+tiled one is not.
+
+**What Metal needs** (macOS 27.3, an M6; the helper sees to it):
+
+- No order holds between two mapping calls on a queue. An event is signalled and waited for between them.
+- Taking tiles away does not clear the GPU's address cache: reads and writes go on in the old page. A tile
+  given again where a resident resource already has it does. The helper gives one of its own after each commit
+  that took any away.
+- A tiled render target without `MTLTextureUsagePixelFormatView` is compressed, with a part of the data outside
+  its tiles. The helper adds the usage always.
+- A texel buffer over a tiled buffer needs the page size in its descriptor.
+- Aliases are only consistent behind barriers with `MTL4VisibilityOptionResourceAlias`, which all of a
+  stream's are.
+
+- **A shader must not ask a tiled texture with write usage for residency codes.** Metal's are wrong there: with
+  2 and 8 bytes a texel for half of the tiles, with other sizes for some holes and for the mip tail. The place
+  the GPU looks at can be outside of all memory, and then it is a page fault, the context is lost and the GPU
+  restarted. Read-only ones were right in 38,000 of 38,000 tiles. So the guest's driver makes a twin with
+  `KOSM_TEXTURE_CODES`, does every operation to both, reads the value from the one and the code from the other.
+  The helper maps the twin in pages of 16 KiB, as its mip tail then never begins before the first one's.
+  - It cannot see what a shader asks. So it makes a tiled texture with write usage only for a guest that names a
+    twin of the same type, format, size and levels in `linear_stride`; else the texture's value has a status and
+    there is none. The twin stays as long as the texture.
+  - **What stays open:** a guest that means harm can still have a shader ask the texture itself, and the GPU
+    restarts. That gives it nothing new: a shader with a wild address or without an end does the same with every
+    guest. `GUESTHOUSE_KOSM_TILES=0` at the helper turns tiled resources off.
+  - The heap an operation names is checked for a twin too, but it is never behind it: all its pages that say
+    "resident" are one tile of the context's own. So whatever two queues do to a twin, it points to no heap the
+    guest has destroyed. A copy from a twin reads nothing useful.
+  - From the mip tail on the twin says "resident" when all tiles of the slice's tail are mapped. Which tile
+    of it is behind which level is not known, and this way no hole is called resident. Only when a tail has more
+    than one tile and two queues change it at the same time can its code be that of either order, until the next
+    operation on the slice's tail.
+
+`kosm_host_fuzz tiles` compares what the GPU reads with a model of all this.
+
 **1.9**, a further addition (no record, no layout and no feature bit changes): a helper that takes
 the place of one that died while the guest runs. Section 9's "Helper restart" says how; it needs a
 helper process that was handed the first one's connection to QEMU and the SETUP it was sent, and a

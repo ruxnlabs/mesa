@@ -28,6 +28,7 @@
 #include "kosm_host_vk.h"
 #include "kosm_host_imp.h"
 #include "../kosm_protocol.h"
+#include "../kosm_tiles.h"
 #include "../../mtl_types.h"
 
 struct kosm_host_pipelines;
@@ -267,9 +268,19 @@ struct kh_obj {
    const struct kh_arg_table_imps *arg_imps;
    /* heaps and buffers */
    uint64_t gpu, size;
-   uint32_t sparse_heap_refs;         /* sparse backing only: table + buffers */
+   /* So many hold it, the table among them: 0 for an object only the table has.
+    * What lies in it holds it (`under`), a tile that is mapped, a sparse buffer. A
+    * guest can add to it as often as it has commits, so it has 64 bits. */
+   uint64_t holds;
+   struct kh_obj *under;              /* held: the heap this is placed in, the buffer
+                                         this texture lies over, the texture this is a
+                                         view of, or a tiled texture's twin */
+   bool sparse_backing;               /* a heap of kind KOSM_HEAP_SPARSE_BACKING */
    struct kh_obj *sparse_heap;        /* sparse buffer's permanent backing heap */
    _Atomic uint8_t *sparse_pages;      /* allocation owned by this sparse buffer */
+   struct kh_tiles *tiles;            /* a tiled buffer or texture: what is behind it */
+   bool tile_heap;                    /* a heap of kind KOSM_HEAP_TILES */
+   bool range_heap;                   /* a heap of kind KOSM_HEAP_RANGE */
    struct kh_range *range;            /* a heap of kind KOSM_HEAP_RANGE */
    /* shared events */
    uint32_t slot;
@@ -310,6 +321,7 @@ struct kh_grave {
                                          handed work (a queue signal or wait
                                          holds its event until encoded) */
    struct kh_obj *obj;
+   uint64_t obj_refs;                  /* a tile heap: so many tiles left it; else 0 */
    struct kh_region *region;
    struct kh_as_children *as_children;                 /* displaced by a completed TLAS rebuild */
    struct kh_as2_grave *as2;
@@ -339,8 +351,72 @@ struct kh_work {
    union {
       struct kosm_ref chunk[16];
       struct kosm_sparse_buffer_range bind;
+      struct kh_tile_batch *tiles;     /* KOSM_COMMIT_TILES, the work's own */
    };
 };
+
+/* What lies behind a tiled resource (kosm_host_tiles_decode.h). */
+struct kh_tile {
+   struct kh_obj *heap;               /* with one of its holds, or NULL */
+   uint64_t last;                     /* queue << 60 | commit_no of its last change */
+};
+
+struct kh_tiles {
+   uint32_t count, mapped;
+   uint32_t slices, per_slice;        /* a buffer is one slice of one level */
+   uint32_t levels;                   /* that can be named: the tail counts as one */
+   uint32_t first[17], width[17], height[17];
+   uint8_t flags;                     /* of a texture */
+   uint8_t tail;                      /* its first level in the mip tail, which `levels` ends with */
+   struct kh_tile *tile;
+   struct kh_obj **held;              /* each with one of its holds */
+   uint32_t held_count, held_cap;
+   /* a twin for the codes (KOSM_TEXTURE_CODES): which tiles of each slice's mip
+    * tail are mapped, a byte each, and how many */
+   uint8_t *tail_on;
+   uint32_t *tail_mapped;
+};
+
+/* Which part of a mip tail a tile of it is behind is Metal's own affair, and the
+ * twin's has other pages. So the twin's tail says "resident" when all tiles of the
+ * slice's tail are mapped. True: they are, with this operation. Said for each
+ * operation in the order of the ring, and each one brings Metal's tail to that state,
+ * also when it was there already: another queue's may have come in between. */
+static inline bool
+kh_twin_tail(struct kh_tiles *t, const struct kosm_tile_op *op, bool map)
+{
+   if (!t->tail_on || op->level != t->tail)
+      return map;
+   uint8_t *on = t->tail_on + (uint64_t)op->slice * t->width[t->tail];
+   uint32_t *mapped = &t->tail_mapped[op->slice];
+   for (uint32_t x = op->x; x < op->x + op->width; x++) {
+      *mapped += map - on[x];
+      on[x] = map;
+   }
+   return *mapped == t->width[t->tail];
+}
+
+/* What a KOSM_COMMIT_TILES asks for, checked. The objects outlive the commit. */
+struct kh_tile_batch {
+   uint32_t count;
+   struct {
+      const struct kh_obj *resource;
+      void *heap; /* Metal's, or NULL to take away; for a twin kh_ctx::twin_tile */
+      struct kosm_tile_op op;
+      uint8_t flags, tail; /* a texture's, as in struct kh_tiles */
+   } ops[KOSM_TILE_OPS_MAX];
+};
+
+/* Commits that are not made of streams. */
+#define KH_COMMIT_BINDS (KOSM_COMMIT_SPARSE_BUFFER | KOSM_COMMIT_TILES)
+
+static inline void
+kh_work_free(struct kh_work *w)
+{
+   if (w->op == KOSM_OP_COMMIT && (w->flags & KOSM_COMMIT_TILES))
+      free(w->tiles);
+   free(w);
+}
 
 #define KH_SHOW_BGRA8 80u             /* MTLPixelFormatBGRA8Unorm */
 #define KH_SHOW_RGB10 90u
@@ -562,6 +638,9 @@ struct kh_ctx {
    uint32_t ranges_made;              /* heaps of kind KOSM_HEAP_RANGE, so far */
    uint64_t range_bytes_made;         /* their sizes */
    uint32_t range_buffers_made;       /* buffers_made's part over such heaps */
+   uint32_t tiles_total;              /* of its live tiled resources */
+   bool tiles_ready;                  /* kh_x_tiles_own() is in the residency set */
+   void *twin_tile;                   /* a heap of one tile, behind all twins (KOSM_TEXTURE_CODES) */
    uint64_t range_buffer_bytes_made;
    /* kh_ensure_nothing(): from the first queue or argument table on */
    void *no_table, *nothing;
@@ -995,6 +1074,15 @@ void *kh_x_new_heap(void *device, uint64_t size, uint8_t storage_mode, bool spar
 void *kh_x_new_sparse_buffer(void *device, uint64_t size);
 bool kh_x_sparse_bind(struct kh_queue *q, const struct kh_work *w);
 void kh_x_before_wait(struct kh_queue *q);
+/* tiled resources (kosm_host_tiles.h) */
+bool kh_x_tiles_supported(void *device);
+void *kh_x_new_tile_heap(void *device, uint64_t size);
+extern uint32_t kh_x_tile_heap_test_fail; /* tests: so many get no memory */
+void *kh_x_new_tiled_buffer(void *device, uint64_t size);
+/* With KOSM_TEXTURE_BLOCKS and KOSM_TEXTURE_CODES its Metal pages are quarters of a tile. */
+void *kh_x_new_tiled_texture(void *device, const struct kosm_create_texture *t, uint64_t *layout);
+bool kh_x_tiles_own(void *device, void *own[2]);
+bool kh_x_tiles_commit(struct kh_queue *q, const struct kh_work *w);
 void kh_commit_gpu_time(struct kh_ctx *c, double start, double end);
 void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                     uint32_t flags, uint32_t error, double start, double end);

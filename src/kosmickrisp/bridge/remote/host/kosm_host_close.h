@@ -179,7 +179,7 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
          q->head = w->next;
          if (w->op == KOSM_OP_QUEUE_WAIT_CTX && w->wait_event)
             mtl_release(w->wait_event);
-         free(w);
+         kh_work_free(w);
       }
       if (!keep && q->multi) {
          /* at the limit it stays for the commits still out */
@@ -259,6 +259,7 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
    const bool done = commits_done && cbs_done && compiles_done;
    kh_ctx_release_all(c);
    mtl_release(c->residency);
+   mtl_release(c->twin_tile);
    if (c->no_table) {
       mtl_release(c->no_table);
       mtl_release(c->nothing);

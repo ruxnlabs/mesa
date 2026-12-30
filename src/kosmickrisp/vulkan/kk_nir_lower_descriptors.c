@@ -31,6 +31,10 @@
 
 #include "vulkan/vulkan_core.h"
 
+#if KK_REMOTE
+#include "kk_tiled.h"
+#endif
+
 struct lower_descriptors_ctx {
    const struct kk_descriptor_set_layout *set_layouts[KK_MAX_SETS];
    uint32_t used_tex_sets_mask;
@@ -424,12 +428,17 @@ lower_2d_storage_view(nir_builder *b, nir_intrinsic_instr *intr,
 }
 #endif
 
+#if KK_REMOTE
+static nir_def *texel_buffer_residency(nir_builder *b, nir_def *desc, nir_def *x, unsigned bits,
+                                       struct lower_descriptors_ctx *ctx);
+#endif
+
 /* An R64 storage texel buffer may overlap an SSBO. Use the same memory
  * operations and address-based locks for both. Bounds are in whole
  * texels so a negative index or null descriptor cannot reach a lock. */
 static nir_def *
 emit_r64_access(nir_builder *b, nir_intrinsic_instr *intr, nir_def *desc,
-                nir_def *extent, nir_def **residency)
+                nir_def *extent, nir_def **residency, struct lower_descriptors_ctx *ctx)
 {
    const bool report = intr->intrinsic == nir_intrinsic_image_deref_sparse_load;
    const bool load = report || intr->intrinsic == nir_intrinsic_image_deref_load;
@@ -546,8 +555,13 @@ emit_r64_access(nir_builder *b, nir_intrinsic_instr *intr, nir_def *desc,
    if (!value)
       return NULL;
    nir_def *result = nir_if_phi(b, value, zero);
-   if (report)
+   if (report) {
       *residency = nir_b2i64(b, nir_inot(b, valid));
+#if KK_REMOTE
+      if (!extent) /* and what a tiled buffer's tiles say (kk_tiled.h) */
+         *residency = nir_ior(b, *residency, texel_buffer_residency(b, desc, index, 64, ctx));
+#endif
+   }
    return result;
 }
 
@@ -565,6 +579,11 @@ r64_result(nir_builder *b, nir_def *value, nir_def *residency)
    components[value->num_components] = residency;
    return nir_vec(b, components, value->num_components + 1);
 }
+
+#if KK_REMOTE
+static void lower_image_residency(nir_builder *b, nir_intrinsic_instr *intr, nir_def *resource_addr,
+                                  nir_alu_type type, struct lower_descriptors_ctx *ctx);
+#endif
 
 static bool
 lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
@@ -593,9 +612,12 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
 #endif
    nir_def *residency = NULL;
    if (r64 && nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF) {
+#if KK_REMOTE
+      addressable |= intr->intrinsic == nir_intrinsic_image_deref_sparse_load;
+#endif
       if (!addressable)
          return false;
-      nir_def *value = emit_r64_access(b, intr, resource_addr, NULL, &residency);
+      nir_def *value = emit_r64_access(b, intr, resource_addr, NULL, &residency, ctx);
       if (value)
          nir_def_replace(&intr->def, r64_result(b, value, residency));
       else
@@ -641,7 +663,7 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
          b, 1, 32, nir_iadd_imm(b, resource_addr,
             offsetof(struct kk_storage_image_descriptor, sparse_extent)), 4);
       nir_push_if(b, nir_ine_imm(b, extent, 0));
-      raw = emit_r64_access(b, intr, resource_addr, extent, &residency);
+      raw = emit_r64_access(b, intr, resource_addr, extent, &residency, ctx);
       nir_push_else(b, NULL);
    }
 #endif
@@ -691,6 +713,12 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
                       nir_vector_insert_imm(
                          b, coord, nir_u2uN(b, x, coord->bit_size), 0));
    }
+#if KK_REMOTE
+   if (intr->intrinsic == nir_intrinsic_bindless_image_sparse_load) {
+      lower_image_residency(b, intr, resource_addr, type, ctx);
+      return true; /* a sparse image is no 3D one */
+   }
+#endif
 #if KK_SHADER_2D_VIEW_OF_3D
    if (ctx->lower_2d_views_of_3d &&
        nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_2D &&
@@ -757,11 +785,10 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_intrinsic_load_draw_id:
       return lower_sysval_to_per_draw(b, intrin, draw_id);
 
-#if KK_SPARSE_R64
+#if KK_REMOTE
+   /* A code is 0 when all is there (nir_to_air.c, emit_r64_access). */
    case nir_intrinsic_is_sparse_texels_resident:
    case nir_intrinsic_sparse_residency_code_and:
-      if (!kk_air_sparse_r64_residency())
-         return false;
       b->cursor = nir_before_instr(&intrin->instr);
       if (intrin->intrinsic == nir_intrinsic_sparse_residency_code_and) {
          nir_def_replace(&intrin->def, nir_ior(b, intrin->src[0].ssa, intrin->src[1].ssa));
@@ -786,6 +813,61 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
       return false;
    }
 }
+
+#if KK_REMOTE
+/* The residency code of texel x of a texel buffer's texture, which the
+ * descriptor at desc is of: that of its tile in the texture beside the sparse
+ * buffer (kk_tiled.h). Where there is none, there is memory. */
+static nir_def *
+texel_buffer_residency(nir_builder *b, nir_def *desc, nir_def *x, unsigned bits,
+                       struct lower_descriptors_ctx *ctx)
+{
+   nir_def *addr = nir_iadd_imm(b, desc, offsetof(struct kk_texel_buffer_descriptor, residency_gpu_resource_id));
+   nir_def *id = load_speculatable(b, 1, 64, addr, 8);
+   nir_push_if(b, nir_ine_imm(b, id, 0));
+   nir_def *where = load_speculatable(
+      b, 2, 32, nir_iadd_imm(b, desc, offsetof(struct kk_texel_buffer_descriptor, residency_tile)), 8);
+   nir_def *at = nir_channel(b, where, 1);
+   nir_def *byte = nir_iadd(b, nir_ishl(b, nir_u2u64(b, x), nir_ushr_imm(b, at, 16)),
+                            nir_u2u64(b, nir_iand_imm(b, at, 0xffff)));
+   nir_def *tile = nir_iadd(b, nir_u2u32(b, nir_ushr_imm(b, byte, 16)), nir_channel(b, where, 0));
+   nir_def *row = nir_udiv_imm(b, tile, KK_RESIDENCY_COLS);
+   nir_def *p = nir_vec3(b, nir_imul_imm(b, nir_umod_imm(b, tile, KK_RESIDENCY_COLS), KK_RESIDENCY_TEXELS),
+                         nir_imul_imm(b, nir_umod_imm(b, row, KK_RESIDENCY_ROWS), KK_RESIDENCY_TEXELS),
+                         nir_udiv_imm(b, row, KK_RESIDENCY_ROWS));
+   nir_def *handle = nir_load_texture_handle_kk(b, 1, 64, addr, .dest_type = nir_type_uint32,
+                                                .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true);
+   nir_tex_instr *txf = nir_tex_instr_create(b->shader, 3);
+   txf->op = nir_texop_txf;
+   txf->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   txf->is_array = true;
+   txf->is_sparse = true;
+   txf->coord_components = 3;
+   txf->dest_type = nir_type_uint32;
+   txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+   txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, p);
+   txf->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+   nir_def_init(&txf->instr, &txf->def, nir_tex_instr_dest_size(txf), 32);
+   nir_builder_instr_insert(b, &txf->instr);
+   nir_def *code = nir_u2uN(b, nir_channel(b, &txf->def, 4), bits);
+   nir_push_else(b, NULL);
+   nir_def *there = nir_imm_intN_t(b, 0, bits);
+   nir_pop_if(b, NULL);
+   ctx->added_control_flow = true;
+   return nir_if_phi(b, code, there);
+}
+
+/* def, a sparse read of a texel buffer, becomes value with code behind it. */
+static void
+replace_sparse(nir_builder *b, nir_def *def, nir_def *value, nir_def *code)
+{
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < value->num_components; i++)
+      c[i] = nir_channel(b, value, i);
+   c[value->num_components] = code;
+   nir_def_replace(def, nir_vec(b, c, value->num_components + 1));
+}
+#endif
 
 /* A texel buffer fetch or size. The descriptor says at run time where in the
  * texture the view starts and whether an element is three texels of it (see
@@ -823,15 +905,34 @@ lower_texel_buffer_layout(nir_builder *b, nir_tex_instr *tex,
    assert(coord_idx >= 0);
    nir_def *coord = tex->src[coord_idx].src.ssa;
    unsigned n = tex->def.num_components, bits = tex->def.bit_size;
+   /* An index past the last element stays past it after the multiply and
+    * the at most KK_MIN_TEXEL_BUFFER_ALIGNMENT + 2 added to it. */
+   nir_def *element = nir_umin_imm(
+      b, coord, (UINT32_MAX - KK_MIN_TEXEL_BUFFER_ALIGNMENT) / 3 - 1);
+
+#if KK_REMOTE
+   if (tex->is_sparse) {
+      nir_def *desc = load_resource_addr(b, 1, 64, deref, 0, ctx);
+      /* Of a three component element, its first and its last byte's. */
+      nir_def *x = nir_uadd_sat(b, nir_bcsel(b, three, nir_imul_imm(b, element, 3), coord), first_texel);
+      nir_def *end = nir_uadd_sat(b, x, nir_bcsel(b, three, nir_imm_int(b, 2), nir_imm_int(b, 0)));
+      nir_def *code = nir_ior(b, texel_buffer_residency(b, desc, x, bits, ctx),
+                              texel_buffer_residency(b, desc, end, bits, ctx));
+      nir_tex_instr *plain = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      plain->is_sparse = false;
+      plain->def.num_components = n - 1;
+      nir_builder_instr_insert(b, &plain->instr);
+      replace_sparse(b, &tex->def, &plain->def, code);
+      tex = plain;
+      b->cursor = nir_before_instr(&tex->instr);
+      n--;
+   }
+#endif
 
    ctx->added_control_flow = true;
    nir_push_if(b, three);
    nir_def *comps[4];
    {
-      /* An index past the last element stays past it after the multiply and
-       * the at most KK_MIN_TEXEL_BUFFER_ALIGNMENT + 2 added to it. */
-      nir_def *element = nir_umin_imm(
-         b, coord, (UINT32_MAX - KK_MIN_TEXEL_BUFFER_ALIGNMENT) / 3 - 1);
       nir_def *first =
          nir_iadd(b, nir_imul_imm(b, element, 3), first_texel);
       for (unsigned c = 0; c < 3; c++) {
@@ -858,6 +959,143 @@ lower_texel_buffer_layout(nir_builder *b, nir_tex_instr *tex,
 
    nir_def_replace(&tex->def, nir_if_phi(b, rgb, &whole->def));
 }
+
+#if KK_REMOTE
+/* Only a texture that shaders do not write may be asked for residency codes: for
+ * others Metal has wrong ones, and the GPU may look for them where no memory is, which
+ * ends in a page fault and a restart of the GPU (M6, macOS 27.3). So the shader asks
+ * no texture but the one that the descriptor names for it at `asked`, and none if
+ * there is none. That is the image itself, then one read does, or its twin that is
+ * only read (kk_tiled.h): then the value is read from the image as if nobody had
+ * asked, and the code is that of the same read of the twin. */
+struct residency {
+   nir_def *asked, *itself;           /* addresses of the two IDs */
+   nir_def *(*value)(nir_builder *b, void *read);
+   nir_def *(*code)(nir_builder *b, void *read, nir_def *asked);
+   void *read;
+   unsigned bits;
+};
+
+static nir_def *
+lower_residency(nir_builder *b, const struct residency *r, nir_def **code_out)
+{
+   nir_def *id = load_speculatable(b, 1, 64, r->asked, 8);
+   nir_push_if(b, nir_iand(b, nir_ine_imm(b, id, 0), nir_ieq(b, id, load_speculatable(b, 1, 64, r->itself, 8))));
+   nir_def *both = r->code(b, r->read, r->asked);
+   const unsigned n = both->num_components - 1;
+   nir_def *own = nir_trim_vector(b, both, n), *own_code = nir_channel(b, both, n);
+   nir_push_else(b, NULL);
+   nir_def *value = r->value(b, r->read);
+   nir_push_if(b, nir_ine_imm(b, id, 0));
+   nir_def *twin = nir_channel(b, r->code(b, r->read, r->asked), n);
+   nir_push_else(b, NULL);
+   nir_def *resident = nir_imm_intN_t(b, 0, r->bits);
+   nir_pop_if(b, NULL);
+   nir_def *code = nir_if_phi(b, twin, resident);
+   nir_pop_if(b, NULL);
+   *code_out = nir_if_phi(b, own_code, code);
+   return nir_if_phi(b, own, value);
+}
+
+static nir_def *
+tex_value(nir_builder *b, void *read)
+{
+   nir_tex_instr *plain = nir_instr_as_tex(nir_instr_clone(b->shader, &((nir_tex_instr *)read)->instr));
+   plain->is_sparse = false;
+   plain->def.num_components--;
+   nir_builder_instr_insert(b, &plain->instr);
+   return &plain->def;
+}
+
+static nir_def *
+tex_code(nir_builder *b, void *read, nir_def *asked)
+{
+   nir_tex_instr *tex = nir_instr_as_tex(nir_instr_clone(b->shader, &((nir_tex_instr *)read)->instr));
+   nir_def *handle =
+      tex->is_shadow ? nir_load_depth_texture_kk(b, 1, 64, asked, .image_dim = tex->sampler_dim,
+                                                 .image_array = tex->is_array)
+                     : nir_load_texture_handle_kk(b, 1, 64, asked, .dest_type = tex->dest_type,
+                                                  .image_dim = tex->sampler_dim, .image_array = tex->is_array);
+   tex->src[nir_tex_instr_src_index(tex, nir_tex_src_texture_handle)].src = nir_src_for_ssa(handle);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
+static void
+lower_tex_residency(nir_builder *b, nir_tex_instr *tex, nir_deref_instr *deref,
+                    unsigned plane_offset_B, struct lower_descriptors_ctx *ctx)
+{
+   if (!tex->is_sparse || tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+      return;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   const struct residency r = {
+      .asked = load_resource_addr(
+         b, 1, 64, deref,
+         plane_offset_B + offsetof(struct kk_sampled_image_descriptor, residency_gpu_resource_id), ctx),
+      .itself = load_resource_addr(
+         b, 1, 64, deref,
+         plane_offset_B + offsetof(struct kk_sampled_image_descriptor, image_gpu_resource_id), ctx),
+      .value = tex_value, .code = tex_code, .read = tex, .bits = tex->def.bit_size};
+   nir_def *code, *value = lower_residency(b, &r, &code);
+   replace_sparse(b, &tex->def, value, code);
+   ctx->added_control_flow = true;
+}
+
+struct image_read {
+   nir_intrinsic_instr *intr;
+   nir_alu_type type;
+};
+
+static nir_def *
+image_value(nir_builder *b, void *read)
+{
+   nir_intrinsic_instr *plain =
+      nir_instr_as_intrinsic(nir_instr_clone(b->shader, &((struct image_read *)read)->intr->instr));
+   plain->intrinsic = nir_intrinsic_bindless_image_load;
+   plain->num_components = --plain->def.num_components;
+   nir_builder_instr_insert(b, &plain->instr);
+   return &plain->def;
+}
+
+static nir_def *
+image_code(nir_builder *b, void *read, nir_def *asked)
+{
+   const struct image_read *r = read;
+   nir_def *handle = nir_load_texture_handle_kk(
+      b, 1, 64, asked, .dest_type = r->type, .image_dim = nir_intrinsic_image_dim(r->intr),
+      .image_array = nir_intrinsic_image_array(r->intr), .access = ACCESS_NON_WRITEABLE,
+      .flags = msl_convert_access_flag(ACCESS_NON_WRITEABLE));
+   nir_intrinsic_instr *codes = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &r->intr->instr));
+   codes->src[0] = nir_src_for_ssa(handle);
+   nir_builder_instr_insert(b, &codes->instr);
+   return &codes->def;
+}
+
+static void
+lower_image_residency(nir_builder *b, nir_intrinsic_instr *intr, nir_def *resource_addr,
+                      nir_alu_type type, struct lower_descriptors_ctx *ctx)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   struct image_read read = {intr, type};
+   nir_def *value, *code;
+   if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF) {
+      nir_def *x = nir_u2u32(b, nir_channel(b, intr->src[1].ssa, 0));
+      code = texel_buffer_residency(b, resource_addr, x, intr->def.bit_size, ctx);
+      value = image_value(b, &read);
+   } else {
+      const struct residency r = {
+         .asked = nir_iadd_imm(b, resource_addr,
+                               offsetof(struct kk_storage_image_descriptor, residency_gpu_resource_id)),
+         .itself = nir_iadd_imm(b, resource_addr,
+                                offsetof(struct kk_storage_image_descriptor, image_gpu_resource_id)),
+         .value = image_value, .code = image_code, .read = &read, .bits = intr->def.bit_size};
+      value = lower_residency(b, &r, &code);
+      ctx->added_control_flow = true;
+   }
+   replace_sparse(b, &intr->def, value, code);
+}
+#endif
 
 static nir_def *
 fetch_bilinear_texel(nir_builder *b, nir_def *texture, nir_def *coord)
@@ -1076,6 +1314,9 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
       lower_texel_buffer_layout(b, tex, nir_src_as_deref(nir_src_for_ssa(texture)),
                                ctx);
    }
+#if KK_REMOTE
+   lower_tex_residency(b, tex, nir_src_as_deref(nir_src_for_ssa(texture)), plane_offset_B, ctx);
+#endif
 
    return true;
 }

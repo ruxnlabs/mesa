@@ -12,6 +12,9 @@
 #include "kk_format.h"
 #include "kk_image.h"
 #include "kk_physical_device.h"
+#if KK_REMOTE
+#include "kk_tiled.h"
+#endif
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/mtl_format.h"
@@ -47,6 +50,26 @@ remove_1d_view_types(enum VkImageViewType type)
    if (type == VK_IMAGE_VIEW_TYPE_1D_ARRAY)
       return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
    return type;
+}
+
+/* No shader may ever ask a tiled texture for residency codes that shaders write:
+ * the GPU can fault. So there is no view of one without that of its twin. The
+ * handles are there before the helper has made anything; the IDs are its answer. */
+static bool
+codes_there(struct kk_image_view *view, uint8_t plane)
+{
+   mtl_texture *of[2] = {view->planes[plane].mtl_handle_sampled_codes,
+                         view->planes[plane].mtl_handle_storage_codes};
+   uint64_t *id[2] = {&view->planes[plane].sampled_codes_id, &view->planes[plane].storage_codes_id};
+   const VkImageUsageFlags usage[2] = {VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_STORAGE_BIT};
+   for (uint32_t i = 0; i < 2; i++) {
+      if (!view->has_codes || !(view->vk.usage & usage[i]))
+         continue;
+      *id[i] = of[i] ? mtl_texture_get_gpu_resource_id(of[i]) : 0;
+      if (!*id[i])
+         return false;
+   }
+   return true;
 }
 
 VkResult
@@ -164,8 +187,13 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
 
       /* Block texel view requires subresource aliasing. We do it here to avoid
        * having to create a texture for every possible subresource up-front */
-      if (util_format_is_compressed(plane->layout.format.pipe) &&
-          !util_format_is_compressed(view_layout.format.pipe)) {
+      const bool block_view = util_format_is_compressed(plane->layout.format.pipe) &&
+                              !util_format_is_compressed(view_layout.format.pipe);
+#if KK_REMOTE
+      if (block_view && image->tiles)
+         mtl_handle = image->tiles->blocks; /* kk_tiled.c */
+#endif
+      if (block_view && !image->tiles) {
          uint64_t subres_offset_B =
             kk_get_layer_level_B(&plane->layout, view_layout.base_array_layer,
                                  view_layout.base_level);
@@ -201,7 +229,19 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
          mtl_handle = image->planes[image_plane].mtl_handle_array;
       }
 
+      /* The same view of the twin with the residency codes (kk_tiled.h): of the
+       * image itself, or of a compressed one's blocks. */
+      mtl_texture *codes = NULL;
+#if KK_REMOTE
+      if (image->tiles && block_view == util_format_is_compressed(plane->layout.format.pipe))
+         codes = image->tiles->codes;
+      view->has_codes = codes != NULL;
+#endif
+
       if (view->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) {
+         if (codes)
+            view->planes[view_plane].mtl_handle_sampled_codes =
+               mtl_new_texture_view_with(codes, &view_layout, true);
          view->planes[view_plane].mtl_handle_sampled =
             mtl_new_texture_view_with(mtl_handle, &view_layout, true);
 #if !KK_PVG
@@ -216,6 +256,10 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
          if (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
              view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
             view_layout.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+
+         if (codes)
+            view->planes[view_plane].mtl_handle_storage_codes =
+               mtl_new_texture_view_with(codes, &view_layout, true);
 
          struct kk_view_layout storage_layout = view_layout;
          if (kk_image_view_is_2d_slice(view)) {
@@ -298,7 +342,8 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
           ((view->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
            !view->planes[plane].mtl_handle_input) ||
           ((view->vk.usage & attachment) &&
-           !view->planes[plane].mtl_handle_render)) {
+           !view->planes[plane].mtl_handle_render) ||
+          !codes_there(view, plane)) {
          mesa_loge("kk_image_view_init: nil Metal view handle (fmt=%u usage=0x%x img_fmt=%u img_usage=0x%x)",
                    (unsigned)view->vk.format, (unsigned)view->vk.usage,
                    (unsigned)image->vk.format, (unsigned)image->vk.usage);
@@ -320,6 +365,12 @@ kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view)
 
       if (view->planes[plane].mtl_handle_storage)
          mtl_release(view->planes[plane].mtl_handle_storage);
+
+      if (view->planes[plane].mtl_handle_sampled_codes)
+         mtl_release(view->planes[plane].mtl_handle_sampled_codes);
+
+      if (view->planes[plane].mtl_handle_storage_codes)
+         mtl_release(view->planes[plane].mtl_handle_storage_codes);
 
       if (view->planes[plane].mtl_handle_input)
          mtl_release(view->planes[plane].mtl_handle_input);

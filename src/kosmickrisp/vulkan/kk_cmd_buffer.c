@@ -362,10 +362,12 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
 
    {
       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
-      /* Root at 0, samplers at 1 and per draw data at 2 */
-      mtl_set_max_buffer_binding_count(desc, 3u);
+      /* Root at 0, samplers at 1, per draw data at 2, and at 3 what fragments
+       * of a pixel are ordered by: read only, so any buffer does. */
+      mtl_set_max_buffer_binding_count(desc, 4u);
       cmd->argument_table = mtl_new_argument_table(dev->mtl_handle, desc);
       mtl_set_address(cmd->argument_table, dev->samplers.table.bo->gpu, 1u);
+      mtl_set_address(cmd->argument_table, dev->samplers.table.bo->gpu, 3u);
       mtl_release(desc);
    }
 
@@ -1551,7 +1553,10 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
 {
    struct kk_descriptor_state *desc = kk_get_descriptors_state(cmd, bind_point);
    struct kk_root_descriptor_table *root = &desc->root;
-   struct kk_ptr root_ptr = kk_pool_alloc(cmd, sizeof(*root), 8u);
+   const uint32_t bytes = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.gfx.conservative
+                             ? sizeof(*root)
+                             : offsetof(struct kk_root_descriptor_table, conservative);
+   struct kk_ptr root_ptr = kk_pool_alloc(cmd, bytes, 8u);
    if (unlikely(!root_ptr.gpu))
       return 0u;
 
@@ -1564,7 +1569,7 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
    root->query_sbt = 0;
 #endif
 
-   memcpy(root_ptr.cpu, root, sizeof(*root));
+   memcpy(root_ptr.cpu, root, bytes);
 #if KK_RAY_QUERY
    if (root->query_sbt) {
       struct kk_root_descriptor_table *copy = root_ptr.cpu;

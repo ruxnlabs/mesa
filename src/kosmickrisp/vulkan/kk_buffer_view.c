@@ -136,10 +136,12 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
    if (kk_format_is_r64_integer(view->vk.format) &&
        pdev->vk.supported_extensions.EXT_shader_image_atomic_int64) {
       view->mtl_texel_buffer_handle = NULL;
+      view->texture_offset_B = view->vk.offset;
+      view->texel_log2_B = 3;
       *pBufferView = kk_buffer_view_to_handle(view);
       return VK_SUCCESS;
    }
-   if (view->vk.buffer->create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+   if (!pdev->tiled && (view->vk.buffer->create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)) {
       vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
       return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
    }
@@ -209,6 +211,8 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
          },
       .linear_stride_B = width_px * texel_B,
    };
+   view->texture_offset_B = mtl_offset_B;
+   view->texel_log2_B = util_logbase2(util_format_get_blocksize(p_format));
    view->mtl_texel_buffer_handle = mtl_new_texture_with_descriptor_linear(
       buffer->metal.handle, &layout, mtl_offset_B);
    if (!view->mtl_texel_buffer_handle) {

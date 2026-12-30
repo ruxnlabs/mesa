@@ -26,12 +26,16 @@ struct kk_sampled_image_descriptor {
    uint16_t image_min_lod_fp16;
    uint16_t image_min_lod_uint16;
 
-   uint16_t pad_to_64_bits;
+   uint16_t pad;
    uint32_t border[4];
    /* Zero for unsupported views and samplers. These can be bound separately. */
    uint32_t bilinear_size[2];
    uint32_t bilinear_sampler;
-   uint32_t pad_to_power_2[3];
+   uint32_t pad_to_64_bits;
+   /* Of a sparse image: the same view of a texture that shaders do not write and
+    * that has the image's tiles, for the residency codes. The image's own if they
+    * do not write that, else its twin's (kk_tiled.h). 0: all of it is resident. */
+   uint64_t residency_gpu_resource_id;
 };
 
 static_assert(sizeof(struct kk_sampled_image_descriptor) == 64,
@@ -52,14 +56,19 @@ struct kk_storage_image_descriptor {
    uint32_t slice_plus_one;
    /* Nonzero for a sparse R64 VA in place of a texture ID. */
    uint32_t sparse_extent;
+#endif
+#if KK_REMOTE
+   uint64_t residency_gpu_resource_id; /* as in the sampled image's */
+   uint32_t pad_to_32[KK_SHADER_2D_VIEW_OF_3D ? 2 : 4];
 #if KK_SPARSE_R64
    struct kk_sparse_descriptor sparse;
+   uint64_t pad_to_64[2];
 #endif
 #endif
 };
 
 static_assert(sizeof(struct kk_storage_image_descriptor) ==
-                 (KK_SPARSE_R64 ? 32 : KK_SHADER_2D_VIEW_OF_3D ? 16 : 8),
+                 (KK_SPARSE_R64 ? 64 : KK_REMOTE ? 32 : KK_SHADER_2D_VIEW_OF_3D ? 16 : 8),
               "kk_storage_image_descriptor has no holes");
 
 #define KK_TEXEL_BUFFER_THREE_COMPONENT 0x1u
@@ -83,12 +92,21 @@ struct kk_texel_buffer_descriptor {
     */
    uint32_t layout;
    uint32_t r64_elements;
+#if KK_REMOTE
+   /* Of a sparse buffer: the texture whose tiles are mapped as the buffer's
+    * are (kk_tiled.h), else 0, and where in the buffer this texture starts:
+    * the tile, the byte in it, and from bit 16 the texel's size, log2. */
+   uint64_t residency_gpu_resource_id;
+   uint32_t residency_tile;
+   uint32_t residency_at;
 #if KK_SPARSE_R64
    struct kk_sparse_descriptor sparse;
+   uint64_t pad_to_64[2];
+#endif
 #endif
 };
 
-static_assert(sizeof(struct kk_texel_buffer_descriptor) == (KK_SPARSE_R64 ? 32 : 16),
+static_assert(sizeof(struct kk_texel_buffer_descriptor) == (KK_SPARSE_R64 ? 64 : KK_REMOTE ? 32 : 16),
               "kk_texel_buffer_descriptor has no holes");
 
 /* This has to match nir_address_format_64bit_bounded_global */

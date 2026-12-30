@@ -207,6 +207,9 @@ struct air_ctx {
    struct air_type *i1, *i8, *i16, *i32, *i64, *f16, *f32;
 
    struct air_value **defs;
+   /* Of a sparse read, whose def has a component more than its value in defs:
+    * that component, 0 when all that was read is there. */
+   struct air_value **residency;
    struct air_value **queries;
    struct air_value *query_array;
 
@@ -894,6 +897,16 @@ from_f32(struct air_ctx *ctx, struct air_value *value, unsigned bit_size)
  * Sources.
  */
 
+/* The byte beside what a read returned is 0 when all of it was there. */
+static void
+set_residency(struct air_ctx *ctx, const nir_def *def, struct air_value *call)
+{
+   struct air_value *byte = air_build_extract_value(&ctx->b, call, 1);
+   struct air_value *missing = air_build_icmp(&ctx->b, AIR_ICMP_NE, byte, air_const_int(ctx->i8, 0));
+   ctx->residency[def->index] =
+      air_convert(ctx, missing, 'u', 'u', int_type(ctx, def->bit_size));
+}
+
 static struct air_value *
 get_src(struct air_ctx *ctx, nir_src src)
 {
@@ -906,9 +919,31 @@ get_src(struct air_ctx *ctx, nir_src src)
    return value;
 }
 
+/* A sparse read's def as a source of anything but an ALU instruction has no
+ * type here: kk_shader.c splits such vectors (kk_split_sparse_vectors). */
+static bool
+reads_residency(struct air_ctx *ctx, const nir_alu_instr *alu, unsigned index)
+{
+   const nir_def *def = alu->src[index].src.ssa;
+   if (!ctx->residency[def->index])
+      return false;
+   bool code = false, value = false;
+   for (unsigned i = 0; i < nir_ssa_alu_instr_src_components(alu, index); i++) {
+      const bool last = alu->src[index].swizzle[i] == def->num_components - 1;
+      code |= last;
+      value |= !last;
+   }
+   if (code && value)
+      fail(ctx, "a sparse read's code in a vector with its value");
+   return code;
+}
+
 static struct air_value *
 alu_src(struct air_ctx *ctx, nir_alu_instr *alu, unsigned index)
 {
+   if (reads_residency(ctx, alu, index))
+      return splat(ctx, ctx->residency[alu->src[index].src.ssa->index],
+                   nir_ssa_alu_instr_src_components(alu, index));
    return swizzle(ctx, get_src(ctx, alu->src[index].src),
                   alu->src[index].swizzle,
                   nir_ssa_alu_instr_src_components(alu, index));
@@ -2435,6 +2470,21 @@ emit_barrier(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       air_call(ctx, name, air_type_void(ctx->m), args, 3);
 }
 
+/* The first access to a buffer of a raster order group waits for the earlier
+ * fragments of the pixel, the last lets the later ones go on. */
+static void
+emit_interlock(struct air_ctx *ctx)
+{
+   for (unsigned i = 0; i < ctx->info->num_bindings; i++) {
+      if (!ctx->info->bindings[i].raster_order)
+         continue;
+      air_build_load(&ctx->b, ctx->i32, arg(ctx, ctx->binding_arg[i]), 4)
+         ->instr.is_volatile = true;
+      return;
+   }
+   fail(ctx, "an interlock without a buffer of a raster order group");
+}
+
 static bool
 is_mask_constant64(nir_scalar s)
 {
@@ -3214,6 +3264,7 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_image_atomic:
    case nir_intrinsic_image_atomic_swap:
    case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_sparse_load:
    case nir_intrinsic_bindless_image_store:
    case nir_intrinsic_bindless_image_size:
    case nir_intrinsic_bindless_image_levels:
@@ -3221,6 +3272,11 @@ emit_intrinsic(struct air_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_bindless_image_atomic_swap:
    case nir_intrinsic_bindless_image_fence_kk:
       emit_image(ctx, intr);
+      break;
+
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+      emit_interlock(ctx);
       break;
 
    case nir_intrinsic_load_buffer_ptr_kk:
@@ -3613,8 +3669,11 @@ emit_tex_buffer(struct air_ctx *ctx, nir_tex_instr *tex,
    struct air_value *call = air_call(
       ctx, name, air_type_struct(ctx->m, members, 2, false), args, 4);
    struct air_value *value = air_build_extract_value(&ctx->b, call, 0);
-   if (tex->def.num_components < 4)
-      value = swizzle(ctx, value, first, tex->def.num_components);
+   const unsigned want = tex->def.num_components - tex->is_sparse;
+   if (tex->is_sparse)
+      set_residency(ctx, &tex->def, call);
+   if (want < 4)
+      value = swizzle(ctx, value, first, want);
    if (tex->def.bit_size != 32)
       value = base == nir_type_float
                  ? from_f32(ctx, value, tex->def.bit_size)
@@ -3920,20 +3979,23 @@ emit_tex(struct air_ctx *ctx, nir_tex_instr *tex)
       air_type_struct(ctx->m, result_members, 2, false);
    struct air_value *call =
       air_call(ctx, name, returns, args.values, args.count);
-   /* What is read, and a byte beside it that says nothing here. */
+   /* What is read, and a byte beside it that says whether it was there. */
    struct air_value *value = air_build_extract_value(&ctx->b, call, 0);
+   const unsigned want = tex->def.num_components - tex->is_sparse;
+   if (tex->is_sparse)
+      set_residency(ctx, &tex->def, call);
 
    unsigned have = components_of(value);
-   if (have == 1 && tex->def.num_components > 1) {
+   if (have == 1 && want > 1) {
       /* A depth texture read as a colour: the depth, then 0, 0 and 1. */
       struct air_value *wide = air_const_vector(
          (struct air_value *[]){const_f32(ctx, 0.0), const_f32(ctx, 0.0),
                                 const_f32(ctx, 0.0), const_f32(ctx, 1.0)},
          4);
       wide = build_insert_element(ctx, wide, value, 0);
-      value = swizzle(ctx, wide, first, tex->def.num_components);
-   } else if (tex->def.num_components < have) {
-      value = swizzle(ctx, value, first, tex->def.num_components);
+      value = swizzle(ctx, wide, first, want);
+   } else if (want < have) {
+      value = swizzle(ctx, value, first, want);
    }
    if (tex->def.bit_size != 32)
       value = (base == nir_type_float || kind.depth)
@@ -4315,8 +4377,12 @@ emit_image(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       air_call(ctx, name, air_type_struct(ctx->m, members, 2, false),
                args.values, args.count);
    struct air_value *value = air_build_extract_value(&ctx->b, call, 0);
-   if (intr->def.num_components < 4)
-      value = swizzle(ctx, value, first, intr->def.num_components);
+   const bool sparse = intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
+   const unsigned want = intr->def.num_components - sparse;
+   if (sparse)
+      set_residency(ctx, &intr->def, call);
+   if (want < 4)
+      value = swizzle(ctx, value, first, want);
    ctx->defs[intr->def.index] = value;
 }
 
@@ -4809,6 +4875,8 @@ add_system_values(struct air_ctx *ctx)
       if (!need[i])
          continue;
       md_add_string(ctx, &md, air_sysvals[i].word);
+      if (i == AIR_SYSVAL_SAMPLE_MASK_IN && ctx->nir->info.fs.post_depth_coverage)
+         md_add_string(ctx, &md, "air.post_depth_coverage");
       if (i == AIR_SYSVAL_POSITION) {
          md_add_string(ctx, &md, "air.center");
          md_add_string(ctx, &md, "air.no_perspective");
@@ -4945,6 +5013,10 @@ add_bindings(struct air_ctx *ctx)
                        binding->written ? "air.read_write" : "air.read");
          md_add_string(ctx, &md, "air.address_space");
          md_add_i32(ctx, &md, address_space);
+         if (binding->raster_order) {
+            md_add_string(ctx, &md, "air.raster_order_group");
+            md_add_i32(ctx, &md, 0);
+         }
          if (members) {
             md_add_string(ctx, &md, "air.struct_type_info");
             md_add(&md, members);
@@ -5373,6 +5445,8 @@ emit_module_metadata(struct air_ctx *ctx)
                                 md_i32(ctx, options->max_mesh_workgroups)};
       function[n++] = md_node(ctx, limit, ARRAY_SIZE(limit));
    }
+   if (ctx->nir->info.stage == MESA_SHADER_FRAGMENT && ctx->nir->info.fs.early_fragment_tests)
+      function[n++] = md_string(ctx, "early_fragment_tests");
    md_named(ctx,
             ctx->nir->info.stage == MESA_SHADER_VERTEX     ? "air.vertex"
             : ctx->nir->info.stage == MESA_SHADER_TASK ? "air.object"
@@ -5505,6 +5579,7 @@ nir_to_air(nir_shader *nir, const struct air_options *options,
    }
 
    ctx.defs = calloc(impl->ssa_alloc, sizeof(ctx.defs[0]));
+   ctx.residency = calloc(impl->ssa_alloc, sizeof(ctx.residency[0]));
    ctx.block_start = calloc(impl->num_blocks + 1, sizeof(ctx.block_start[0]));
    ctx.block_end = calloc(impl->num_blocks + 1, sizeof(ctx.block_end[0]));
    unsigned phi_count = 0;
@@ -5561,6 +5636,7 @@ nir_to_air(nir_shader *nir, const struct air_options *options,
    free(ctx.block_start);
    free(ctx.block_end);
    free(ctx.defs);
+   free(ctx.residency);
    air_module_destroy(ctx.m);
 
    *error = ctx.error;

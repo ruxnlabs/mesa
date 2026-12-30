@@ -20,6 +20,7 @@
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 
+#include "kosmickrisp/libkk/kk_conservative.h"
 #include "kosmickrisp/libkk/kk_tessellator.h"
 
 #include "poly/geometry.h"
@@ -217,6 +218,8 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
          mtl_render_pass_descriptor_get_color_attachment(pass_descriptor, i);
       kk_clear_common_attachment_description(attachment_descriptor);
    }
+   render->bound = (render->depth_att.iview ? KK_TARGET_DEPTH : 0) |
+                   (render->stencil_att.iview ? KK_TARGET_STENCIL : 0);
    for (uint32_t i = 0; i < ARRAY_SIZE(render->color_att); i++) {
       struct kk_attachment *color_att = &render->color_att[i];
       const struct kk_image_view *iview = color_att->iview;
@@ -229,6 +232,8 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_color_attachment(pass_descriptor,
                                                          logical_index);
+
+      render->bound |= BITFIELD_BIT(logical_index);
 
       assert(iview->plane_count ==
              1); /* TODO_KOSMICKRISP Handle multiplanar images? */
@@ -986,7 +991,7 @@ kk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
 }
 
 static void
-kk_flush_vp_state(struct kk_cmd_buffer *cmd, double bias_x, double bias_y)
+kk_flush_vp_state(struct kk_cmd_buffer *cmd, double bias_x, double bias_y, bool wide)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
@@ -1009,6 +1014,15 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd, double bias_x, double bias_y)
       size_t x1 = CLAMP(rect->offset.x + rect->extent.width, origin.x, end.x);
       size_t y0 = CLAMP(rect->offset.y, origin.y, end.y);
       size_t y1 = CLAMP(rect->offset.y + rect->extent.height, origin.y, end.y);
+      if (wide && i < dyn->vp.viewport_count) {
+         /* No more than the viewport the application has. */
+         const VkViewport *vp = &dyn->vp.viewports[i];
+         const float bottom = vp->y + vp->height;
+         x0 = CLAMP(floorf(vp->x), (float)x0, (float)x1);
+         x1 = CLAMP(ceilf(vp->x + vp->width), (float)x0, (float)x1);
+         y0 = CLAMP(floorf(MIN2(vp->y, bottom)), (float)y0, (float)y1);
+         y1 = CLAMP(ceilf(MAX2(vp->y, bottom)), (float)y0, (float)y1);
+      }
       size_t minx = MIN2(x0, x1);
       size_t miny = MIN2(y0, y1);
       size_t maxx = MAX2(x0, x1);
@@ -1035,6 +1049,13 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd, double bias_x, double bias_y)
       viewports[i].originY = vp->y + vp->height + bias_y;
       viewports[i].width = vp->width;
       viewports[i].height = -vp->height;
+      if (wide) { /* kk_conservative.h */
+         const double side = KK_CONSERVATIVE_WIDE * MAX2(vp->width, fabsf(vp->height));
+         viewports[i].originX = vp->x + (vp->width - side) * 0.5;
+         viewports[i].width = side;
+         viewports[i].height = vp->height < 0 ? side : -side;
+         viewports[i].originY = vp->y + (vp->height - viewports[i].height) * 0.5;
+      }
 
       if (dyn->rs.depth_clamp_enable ||
           vk_rasterization_state_depth_clip_enable(&dyn->rs)) {
@@ -1261,6 +1282,8 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
    struct kk_graphics_state *gfx = &cmd->state.gfx;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
+   const bool unused_ok = device->vk.enabled_features.dynamicRenderingUnusedAttachments;
+
    /* Depth/stencil state may be dynamic, handle it as part of the pipeline. */
    if (cmd->state.gfx.is_depth_stencil_dynamic &&
        (IS_DIRTY(DS_DEPTH_TEST_ENABLE) | IS_DIRTY(DS_DEPTH_WRITE_ENABLE) |
@@ -1269,9 +1292,10 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
         IS_DIRTY(DS_STENCIL_WRITE_MASK))) {
       kk_cmd_release_dynamic_ds_state(cmd);
 
-      bool has_depth = dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT;
+      const uint16_t there = unused_ok ? gfx->render.bound : ~0;
+      bool has_depth = dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT && there & KK_TARGET_DEPTH;
       bool has_stencil =
-         dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_STENCIL_BIT;
+         dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_STENCIL_BIT && there & KK_TARGET_STENCIL;
       gfx->depth_stencil_state = kk_compile_depth_stencil_state(
          device, &dyn->ds, has_depth, has_stencil);
       mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
@@ -1281,9 +1305,19 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_MESH];
       if (!vs)
          vs = cmd->state.shaders[MESA_SHADER_VERTEX];
-      mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
-      if (gfx->depth_stencil_state)
-         mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
+      mtl_render_pipeline_state *render = vs->pipeline.gfx.render;
+      mtl_depth_stencil_state *ds = gfx->depth_stencil_state;
+      if (vs->targets != gfx->render.bound && unused_ok) {
+         const struct kk_target_variant *v = kk_shader_target_variant(device, vs, &gfx->render);
+         render = v ? v->render : NULL;
+         if (v && v->ds_handle)
+            ds = v->ds_handle;
+      }
+      gfx->no_pipeline = !render;
+      if (render)
+         mtl_render_set_pipeline_state(enc, render);
+      if (ds)
+         mtl_set_depth_stencil_state(enc, ds);
    }
 
    /* Merge tess info before GS construction since that depends on
@@ -1797,13 +1831,16 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       }
    }
 
+   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+   const uint8_t conservative = vs ? vs->info.vs.conservative : 0;
+
    /* We enable raster discard by setting scissor to size (0, 0) */
    if (!(dyn->rs.rasterizer_discard_enable || gfx->is_cull_front_and_back) &&
        (IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
         IS_DIRTY(VP_SCISSOR_COUNT) || IS_DIRTY(VP_SCISSORS) ||
         IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
         IS_DIRTY(RS_LINE_MODE) || IS_DIRTY(MS_RASTERIZATION_SAMPLES) ||
-        IS_DIRTY(MS_SAMPLE_LOCATIONS_ENABLE))) {
+        IS_DIRTY(MS_SAMPLE_LOCATIONS_ENABLE) || conservative != gfx->conservative)) {
       double bias_x = 0.0, bias_y = 0.0;
 #if KK_REMOTE
       /* At diamond boundaries Metal can give the shared pixel to the
@@ -1831,7 +1868,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
             bias_x = -subpixel;
       }
 #endif
-      kk_flush_vp_state(cmd, bias_x, bias_y);
+      kk_flush_vp_state(cmd, bias_x, bias_y, conservative == 2);
    }
 
    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
@@ -1871,7 +1908,9 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
    }
 
    if (IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
-       IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS)) {
+       IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
+       conservative != gfx->conservative ||
+       (conservative && (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) || IS_DIRTY(RS_POLYGON_MODE)))) {
       /* Mapping of Vulkan clamp/clip combinations to Metal:
        * - Clamp Off, Clip Off:
        *     Use Metal's clamp mode with the viewport depth range set to [0, 1],
@@ -1886,6 +1925,29 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
        */
       bool clamp = dyn->rs.depth_clamp_enable;
       bool clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+
+      /* Clipped already with conservative rasterization, and what goes on past
+       * the triangle's edge must not be. */
+      gfx->conservative = conservative;
+      if (conservative) {
+         for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
+            const VkViewport *vp = &dyn->vp.viewports[i];
+            desc->root.conservative.viewport_size[i][0] = fabsf(vp->width);
+            desc->root.conservative.viewport_size[i][1] = fabsf(vp->height);
+            desc->root.conservative.viewport_place[i][0] = vp->x + vp->width * 0.5f;
+            desc->root.conservative.viewport_place[i][1] = vp->y + vp->height * 0.5f;
+            desc->root.conservative.viewport_place[i][2] = vp->height < 0 ? -1 : 1;
+         }
+         desc->root.conservative.flags =
+            (clip ? KK_CONSERVATIVE_CLIP : 0) |
+            (dyn->vp.depth_clip_negative_one_to_one ? KK_CONSERVATIVE_NEGATIVE_ONE : 0) |
+            (dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ? KK_CONSERVATIVE_LINES : 0);
+         /* a wireframe is not clipped yet but for its depth, if the fragment shader has that */
+         if (dyn->rs.polygon_mode == VK_POLYGON_MODE_FILL || conservative == 2) {
+            clamp |= clip;
+            clip = false;
+         }
+      }
 
       enum mtl_depth_clip_mode mode =
          clip ? MTL_DEPTH_CLIP_MODE_CLIP : MTL_DEPTH_CLIP_MODE_CLAMP;
@@ -1911,6 +1973,12 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
                desc->root.draw.viewport_z_range[i * 2] = vp->minDepth;
                desc->root.draw.viewport_z_range[i * 2 + 1] = vp->maxDepth;
             }
+         }
+      }
+      if (conservative == 2) { /* the fragment shader has the depth */
+         for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
+            desc->root.draw.viewport_z_range[i * 2] = dyn->vp.viewports[i].minDepth;
+            desc->root.draw.viewport_z_range[i * 2 + 1] = dyn->vp.viewports[i].maxDepth;
          }
       }
       desc->root_dirty = true;
@@ -3389,6 +3457,8 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    kk_flush_gfx_state(cmd);
+   if (unlikely(cmd->state.gfx.no_pipeline))
+      return;
 
    data->restart = dyn->ia.primitive_restart_enable;
    data->restart_index = dyn->ia.primitive_restart_index;
@@ -4272,6 +4342,8 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
             }
 
             kk_flush_gfx_state(cmd);
+            if (unlikely(gfx->no_pipeline))
+               return;
             mtl_render_encoder *render = cs_get_render(cmd);
             if (gfx->render.view_mask)
                kk_set_view_mask(render, 0);
@@ -4409,6 +4481,8 @@ kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t ad
       }
    }
    kk_flush_gfx_state(cmd);
+   if (unlikely(cmd->state.gfx.no_pipeline))
+      return;
    mtl_render_encoder *enc = cs_get_render(cmd);
    if (cmd->state.gfx.render.view_mask)
       kk_set_view_mask(enc, 0);

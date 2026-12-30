@@ -114,10 +114,12 @@ kk_files = files(
   'kk_image.c',
   'kk_instance.h',
   'kk_instance.c',
+  'kk_nir_conservative.c',
   'kk_nir_lower_custom_border.c',
   'kk_nir_lower_denorm_flush.c',
   'kk_nir_lower_descriptors.c',
   'kk_nir_lower_image_view_min_lod.c',
+  'kk_nir_lower_interlock.c',
   'kk_nir_lower_mesh_distances.c',
   'kk_nir_mesh_grid.c',
   'kk_nir_statistics.c',
@@ -156,6 +158,9 @@ if kk_ray_query and kk_air
 endif
 if kk_air
   kk_files += files('kk_air.c', 'kk_air.h')
+endif
+if kk_remote
+  kk_files += files('kk_tiled.c', 'kk_tiled.h')
 endif
 if kk_metal
   kk_files += files('kk_mtl_archive.h', 'kk_mtl_archive.m')

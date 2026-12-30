@@ -19,6 +19,9 @@
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_format.h"
+#if KK_REMOTE
+#include "kk_tiled.h"
+#endif
 #include "kk_image_view.h"
 #include "kk_image.h"
 #if KK_SPARSE_R64
@@ -493,6 +496,12 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
 #endif
          }
 
+#if KK_REMOTE
+         if (container_of(view->vk.image, struct kk_image, vk)->tiles && !is_input_attachment)
+            desc[plane].residency_gpu_resource_id = view->has_codes
+               ? view->planes[plane].sampled_codes_id : desc[plane].image_gpu_resource_id;
+#endif
+
          float min_lod = MAX2(view->vk.min_lod - view->vk.base_mip_level, 0.0);
          desc[plane].image_min_lod_fp16 = _mesa_float_to_half(min_lod);
          desc[plane].image_min_lod_uint16 = min_lod;
@@ -613,12 +622,13 @@ get_storage_image_view_desc(
       if (kk_image_view_is_2d_slice(view))
          desc.slice_plus_one = view->vk.storage.z_slice_offset + 1;
 #if KK_SPARSE_R64
-      if (view->vk.image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
+      const struct kk_image *image = container_of(view->vk.image, struct kk_image, vk);
+      /* A sparse image on tiled resources has no buffer behind it. */
+      if (image->sparse_buffer) {
          VkExtent3D e = view->vk.extent;
          desc.slice_plus_one = view->vk.image->image_type == VK_IMAGE_TYPE_3D
             ? view->vk.storage.z_slice_count : view->vk.layer_count;
          desc.sparse_extent = e.width | (e.height << 16);
-         const struct kk_image *image = container_of(view->vk.image, struct kk_image, vk);
          desc.sparse.page_map = kosm_sparse_page_map(image->sparse_buffer);
          desc.sparse.resource_base = image->planes[0].addr;
          if (view->vk.base_mip_level < image->sparse_tail_lod)
@@ -640,6 +650,11 @@ get_storage_image_view_desc(
 #else
       assert(view->planes[plane].storage_gpu_resource_id);
       desc.image_gpu_resource_id = view->planes[plane].storage_gpu_resource_id;
+#endif
+#if KK_REMOTE
+      if (container_of(view->vk.image, struct kk_image, vk)->tiles)
+         desc.residency_gpu_resource_id =
+            view->has_codes ? view->planes[plane].storage_codes_id : desc.image_gpu_resource_id;
 #endif
    }
 
@@ -709,6 +724,20 @@ write_dynamic_buffer_desc(struct kk_descriptor_set *set,
    };
 }
 
+#if KK_REMOTE
+/* Where the residency codes of a sparse buffer's view are (kk_tiled.h) */
+static void
+texel_buffer_residency(struct kk_texel_buffer_descriptor *desc, const struct kk_buffer_view *view)
+{
+   const struct kk_buffer *buffer = container_of(view->vk.buffer, struct kk_buffer, vk);
+   if (!buffer->residency_gpu_resource_id)
+      return;
+   desc->residency_gpu_resource_id = buffer->residency_gpu_resource_id;
+   desc->residency_tile = (uint32_t)(view->texture_offset_B / KK_TILE_B);
+   desc->residency_at = (uint32_t)(view->texture_offset_B % KK_TILE_B) | (uint32_t)view->texel_log2_B << 16;
+}
+#endif
+
 static void
 write_buffer_view_desc(struct kk_descriptor_set *set,
                        UNUSED struct kk_push_descriptor_set *push_set,
@@ -733,11 +762,17 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
             desc.sparse.resource_base = buf->vk.device_address;
          }
 #endif
+#if KK_REMOTE
+         texel_buffer_residency(&desc, view);
+#endif
       } else {
          assert(view->mtl_texel_buffer_handle);
          desc.layout =
             (view->three_component ? KK_TEXEL_BUFFER_THREE_COMPONENT : 0u) |
             ((uint32_t)view->first_texel << KK_TEXEL_BUFFER_FIRST_SHIFT);
+#if KK_REMOTE
+         texel_buffer_residency(&desc, view);
+#endif
 #if KK_PVG
          uint64_t gpu_id = pvg_get_or_place_tex_id(&view->texel_buffer_gpu_id,
                                                    view->mtl_texel_buffer_handle);

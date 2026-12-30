@@ -409,6 +409,11 @@ kh_range_unref(void *range)
 static void as2_free(struct kh_obj *o);
 static void as2_destroy(struct kh_ctx *c, struct kh_obj *o);
 static void as2_grave_release(struct kh_ctx *c, struct kh_as2_grave *g, bool closing);
+static void tiles_free(struct kh_obj *o);
+static uint32_t tiled_texture_check(struct kh_ctx *c, const struct kosm_create_texture *t);
+static uint32_t tiled_texture_new(struct kh_ctx *c, const struct kosm_create_texture *t, struct kh_obj *o);
+static uint32_t create_tile_heap(struct kh_ctx *c, const struct kosm_create_heap *r);
+static uint32_t create_tiled_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b);
 static void as2_taken_end(struct kh_ctx *c);
 static void as2_ctx_end(struct kh_ctx *c);
 static uint32_t as2_query(struct kh_ctx *c, const struct kosm_query_as_sizes2 *r, uint32_t arg);
@@ -426,29 +431,28 @@ release_as_children(struct kh_as_children *children)
 
 #include "kosm_host_ready.h"
 
-void
-kh_obj_release(struct kh_obj *o)
+/* Lets one hold on o go. With the last one o goes, and what is returned has one less. */
+static struct kh_obj *
+obj_release_one(struct kh_obj *o)
 {
-   if (!o)
-      return;
    if (atomic_load_explicit(&o->async_refs, memory_order_relaxed) != 0 &&
        atomic_fetch_sub_explicit(&o->async_refs, 1, memory_order_acq_rel) != 1)
-      return;
+      return NULL;
    if (o->as) {
       if (atomic_fetch_sub(&o->as->refs, 1) != 1)
-         return;
+         return NULL;
       release_as_children(o->as->children);
       free(o->as);
    }
    if (o->as2) {
       if (atomic_fetch_sub_explicit(&o->as2->refs, 1, memory_order_acq_rel) != 1)
-         return;
+         return NULL;
       as2_free(o);
    }
    if (o->as_bytes) /* ring thread or closer; other kinds may end elsewhere */
       o->ctx->as_bytes -= o->as_bytes;
-   if (o->sparse_heap_refs && --o->sparse_heap_refs)
-      return;
+   if (o->holds && --o->holds)
+      return NULL; /* something else still has it */
    if (o->kind == KH_BUFFER && o->gpu && o->ctx)
       buf_range_remove(o->ctx, o);
    if (o->listener_ctx)
@@ -465,6 +469,8 @@ kh_obj_release(struct kh_obj *o)
    }
    if (o->mtl)
       mtl_release(o->mtl);
+   if (o->tiles)
+      tiles_free(o);
    if (o->sparse_heap) {
       free(o->sparse_pages);
       kh_obj_release(o->sparse_heap);
@@ -473,7 +479,34 @@ kh_obj_release(struct kh_obj *o)
       kh_range_unref(o->range);
    if (o->surface_region)
       kh_region_release(o->ctx, o->surface_region);
+   struct kh_obj *under = o->under;
    free(o);
+   return under;
+}
+
+/* One after the other: a guest can make a view of a view as often as it likes. */
+void
+kh_obj_release(struct kh_obj *o)
+{
+   while (o)
+      o = obj_release_one(o);
+}
+
+/* o lies in or over parent, or is a view of it, which stays, and stays resident, as long as o does:
+ * Metal keeps the memory, but not in the context's residency set. The ring thread. */
+static void
+lies_under(struct kh_obj *o, struct kh_obj *parent)
+{
+   parent->holds += parent->holds ? 1 : 2; /* the table's, too */
+   o->under = parent;
+}
+
+/* The buffer a reference names, if it names one. */
+static struct kh_obj *
+ref_buffer(struct kh_ctx *c, struct kosm_ref ref)
+{
+   return ref.region != KOSM_REGION_PRIVATE && (ref.region & KOSM_REF_BUFFER_BIT)
+             ? kh_obj_get(c, ref.region & ~KOSM_REF_BUFFER_BIT, KH_BUFFER) : NULL;
 }
 
 void
@@ -633,6 +666,8 @@ kh_reap_budget(struct kh_ctx *c, uint32_t max_graves, uint32_t max_regions)
       ready = g->next;
       release_as_children(g->as_children);
       as2_grave_release(c, g->as2, false);
+      if (g->obj_refs > 1)
+         g->obj->holds -= g->obj_refs - 1;
       kh_obj_release(g->obj);
       if (g->region)
          kh_region_release(c, g->region);
@@ -995,12 +1030,10 @@ kh_why(struct kh_ctx *c, const char *fmt, ...)
       }                                                                      \
    } while (0)
 
+/* Metal's rules for a texture of these fields, whatever its memory. */
 static uint32_t
-create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
+texture_shape_check(struct kh_ctx *c, const struct kosm_create_texture *t)
 {
-   struct kosm_host *h = c->host;
-   CHECK(t->id >= c->values_count, KOSM_ERR_ID);
-   CHECK(t->pad, KOSM_ERR_OP);
    const struct kh_format *f = kh_format(t->pixel_format);
    const uint32_t md = max_dim(c);
    /* a texel buffer view: kk_buffer_view.c makes it linear over
@@ -1028,10 +1061,12 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
    CHECK(t->levels == 0 || t->levels > 16, KOSM_ERR_RANGE);
    if (!samples_offered(c, t->samples)) {
       kh_why(c, "samples %u not in the caps' sample counts 0x%x", t->samples,
-             h->dp->caps.sample_counts);
+             c->host->dp->caps.sample_counts);
       return KOSM_ERR_RANGE;
    }
-   CHECK(t->flags & ~(KOSM_TEXTURE_LINEAR | KOSM_TEXTURE_OPTIMIZED | KOSM_TEXTURE_HEAP), KOSM_ERR_RANGE);
+   CHECK(t->flags & ~(KOSM_TEXTURE_LINEAR | KOSM_TEXTURE_OPTIMIZED | KOSM_TEXTURE_HEAP |
+                      KOSM_TEXTURE_TILED | KOSM_TEXTURE_BLOCKS | KOSM_TEXTURE_CODES), KOSM_ERR_RANGE);
+   CHECK((t->flags & (KOSM_TEXTURE_BLOCKS | KOSM_TEXTURE_CODES)) && !(t->flags & KOSM_TEXTURE_TILED), KOSM_ERR_RANGE);
    CHECK((t->flags & KOSM_TEXTURE_LINEAR) && (t->flags & KOSM_TEXTURE_HEAP), KOSM_ERR_RANGE);
    CHECK(t->usage & ~0x37u, KOSM_ERR_RANGE);
    CHECK((t->usage & KH_USAGE_ATOMIC) && !atomic_format(t->pixel_format),
@@ -1084,9 +1119,25 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          return KOSM_ERR_RANGE;
       }
    }
+   return KOSM_ERR_NONE;
+}
+
+static uint32_t
+create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
+{
+   struct kosm_host *h = c->host;
+   CHECK(t->id >= c->values_count, KOSM_ERR_ID);
+   CHECK(t->pad, KOSM_ERR_OP);
+   uint32_t err = texture_shape_check(c, t);
+   if (!err && (t->flags & KOSM_TEXTURE_TILED))
+      err = tiled_texture_check(c, t);
+   if (err)
+      return err;
+   const struct kh_format *f = kh_format(t->pixel_format);
+   const bool tb = t->type == MTL_TEXTURE_TYPE_TEXTURE_BUFFER;
 
    struct kh_obj *o;
-   uint32_t err = new_obj(c, t->id, KH_TEXTURE, &o);
+   err = new_obj(c, t->id, KH_TEXTURE, &o);
    if (err)
       return err;
    o->width = t->width;
@@ -1135,6 +1186,12 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
       o->resident = 1;
       mtl_residency_set_add_allocation(c->residency, o->mtl);
       c->residency_dirty = true;
+   } else if (t->flags & KOSM_TEXTURE_TILED) {
+      err = tiled_texture_new(c, t, o);
+      if (err) {
+         kh_obj_release(o);
+         return err;
+      }
    } else if (t->flags & KOSM_TEXTURE_HEAP) {
       if (t->linear_stride) {
          kh_why(c, "heap texture with linear_stride");
@@ -1142,7 +1199,7 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          return KOSM_ERR_RANGE;
       }
       struct kh_obj *hp = kh_obj_get(c, t->memory.region, KH_HEAP);
-      if (!hp || !hp->mtl || hp->sparse_heap_refs) {
+      if (!hp || !hp->mtl || hp->sparse_backing || hp->tile_heap) {
          free(o);
          return KOSM_ERR_ID;
       }
@@ -1151,6 +1208,7 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          return KOSM_ERR_REGION;
       }
       o->mtl = kh_x_texture_heap(hp->mtl, t->memory.offset, t);
+      lies_under(o, hp);
    } else if (tb) {
       /* one row of width texels at a 16-byte offset (KosmicKrisp's
        * minTexelBufferOffsetAlignment, KK_MIN_TEXEL_BUFFER_ALIGNMENT, and
@@ -1167,13 +1225,10 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          free(o);
          return KOSM_ERR_RANGE;
       }
-      if (t->memory.region & KOSM_REF_BUFFER_BIT) {
-         struct kh_obj *buf = kh_obj_get(c, t->memory.region & ~KOSM_REF_BUFFER_BIT,
-                                         KH_BUFFER);
-         if (buf && buf->sparse_heap) {
-            free(o);
-            return KOSM_ERR_RANGE;
-         }
+      struct kh_obj *buf = ref_buffer(c, t->memory);
+      if (buf && buf->sparse_heap) {
+         free(o);
+         return KOSM_ERR_RANGE;
       }
       void *mem_buf = NULL;
       if (!buf_ref_check(c, t->memory, t->linear_stride, &mem_buf)) {
@@ -1185,6 +1240,8 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
       o->from_region = 1;
       o->mtl = kh_x_texture(h->device, mem_buf, t->memory.offset,
                             t->linear_stride, t);
+      if (buf)
+         lies_under(o, buf);
    } else if (t->memory.region == KOSM_REGION_PRIVATE) {
       if (t->memory.offset || (t->flags & KOSM_TEXTURE_LINEAR) ||
           t->linear_stride) {
@@ -1218,9 +1275,8 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          free(o);
          return KOSM_ERR_RANGE;
       }
-      const struct kh_obj *buf = t->memory.region & KOSM_REF_BUFFER_BIT
-                                    ? kh_obj_get(c, t->memory.region & ~KOSM_REF_BUFFER_BIT, KH_BUFFER) : NULL;
-      if (buf && buf->sparse_heap) {
+      struct kh_obj *buf = ref_buffer(c, t->memory);
+      if (buf && (buf->sparse_heap || buf->tiles)) {
          kh_why(c, "linear texture: over a buffer without memory of its own");
          free(o);
          return KOSM_ERR_RANGE;
@@ -1236,6 +1292,8 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
       o->from_region = 1;
       o->mtl = kh_x_texture(h->device, mem_buf, t->memory.offset,
                             t->linear_stride, t);
+      if (buf)
+         lies_under(o, buf);
    }
    uint64_t value = o->mtl ? mtl_texture_get_gpu_resource_id(o->mtl) : 0;
    o->gpu_resource_id = value;
@@ -1438,6 +1496,10 @@ create_view(struct kh_ctx *c, const struct kosm_create_view *v)
    bool planes;
    const uint32_t why = view_check(c, p, v, &planes);
    o->is_view = 1;
+   /* Not over a surface: that texture holds a region, and frees of regions are
+    * answered in order. A view the guest forgot would keep all later ones. */
+   if (!p->surface_region)
+      lies_under(o, p);
    /* the view's level 0 is the parent's base_level (render targets
     * and copies are checked against a level's size) */
    o->width = minify(p->width, v->base_level);
@@ -2250,8 +2312,10 @@ create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
 {
    const bool sparse = hp->kind == KOSM_HEAP_SPARSE_BACKING;
    if ((sparse && !(c->host->dp->caps.features & KOSM_FEATURE_SPARSE_BUFFER_BIND)) ||
-       arg || hp->kind > KOSM_HEAP_SPARSE_BACKING || hp->pad[0] || hp->pad[1])
+       arg || hp->kind > KOSM_HEAP_TILES || hp->pad[0] || hp->pad[1])
       return KOSM_ERR_OP;
+   if (hp->kind == KOSM_HEAP_TILES)
+      return create_tile_heap(c, hp);
    uint64_t size = kosm_u64_get(hp->size);
    if (hp->kind == KOSM_HEAP_RANGE) {
       if (size == 0 || size > c->host->dp->caps.max_buffer_length ||
@@ -2264,6 +2328,7 @@ create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
       /* without addresses the heap still stands: a buffer over it then
        * answers KOSM_ERR_NO_MEMORY in its value */
       o->range = kh_range_new(size);
+      o->range_heap = true;
       o->size = size;
       c->ranges_made++;
       c->range_bytes_made += size;
@@ -2277,7 +2342,7 @@ create_heap(struct kh_ctx *c, const struct kosm_create_heap *hp, uint32_t arg)
    uint32_t err = new_obj(c, hp->id, KH_HEAP, &o);
    if (err)
       return err;
-   o->sparse_heap_refs = sparse ? 1 : 0;
+   o->sparse_backing = sparse;
    o->mtl = kh_x_new_heap(c->host->device, size, hp->storage_mode, sparse);
    if (!o->mtl) {
       free(o);
@@ -2338,6 +2403,8 @@ create_as(struct kh_ctx *c, const struct kosm_create_as_storage *r)
 static uint32_t
 create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg)
 {
+   if (arg == KOSM_BUFFER_TILED)
+      return create_tiled_buffer(c, b);
    const bool sparse = arg == KOSM_BUFFER_SPARSE;
    if (arg && (!sparse || !(c->host->dp->caps.features &
                            KOSM_FEATURE_SPARSE_BUFFER_BIND)))
@@ -2353,15 +2420,15 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
    bool over_range = false;
    if (sparse) {
       hp = kh_obj_get(c, b->heap_id, KH_HEAP);
-      if (!hp || !hp->sparse_heap_refs)
+      if (!hp || !hp->sparse_backing)
          return KOSM_ERR_ID;
       if (offset || b->options != 0x20 || size % KOSM_SPARSE_PAGE)
          return KOSM_ERR_RANGE;
    } else if (b->heap_id) {
       hp = kh_obj_get(c, b->heap_id, KH_HEAP);
-      if (!hp || hp->sparse_heap_refs)
+      if (!hp || hp->sparse_backing)
          return KOSM_ERR_ID;
-      over_range = !hp->mtl;
+      over_range = hp->range_heap;
       if (offset > hp->size || size > hp->size - offset)
          return KOSM_ERR_REGION;
       if (over_range && ((offset | size) & (KOSM_HOST_PAGE - 1)))
@@ -2374,10 +2441,16 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
    if (err)
       return err;
    if (sparse) {
+      void *own[2];
+      if (!c->tiles_ready && kh_x_tiles_own(c->host->device, own)) {
+         mtl_residency_set_add_allocation(c->residency, own[0]);
+         mtl_residency_set_add_allocation(c->residency, own[1]);
+         c->tiles_ready = true;
+      }
       o->sparse_pages = calloc(size / KOSM_SPARSE_PAGE, sizeof(*o->sparse_pages));
       if (o->sparse_pages)
          o->mtl = kh_x_new_sparse_buffer(c->host->device, size);
-      hp->sparse_heap_refs++;
+      hp->holds += hp->holds ? 1 : 2;
       o->sparse_heap = hp;
    } else if (over_range) {
       struct kh_range *r = hp->range;
@@ -2388,10 +2461,12 @@ create_buffer(struct kh_ctx *c, const struct kosm_create_buffer *b, uint32_t arg
          if (!o->mtl)
             kh_range_unref(r);
       }
-   } else {
+   } else if (!hp || hp->mtl) { /* else the heap got no memory, and so has the buffer none */
       o->mtl = kh_x_new_buffer(c->host->device, hp ? hp->mtl : NULL,
                                offset, size, b->options);
    }
+   if (hp && !sparse && !over_range) /* one over a range holds that, and is resident itself */
+      lies_under(o, hp);
    uint64_t gpu = o->mtl ? mtl_buffer_get_gpu_address(o->mtl) : 0;
    uint32_t status = o->mtl ? KOSM_ERR_NONE : KOSM_ERR_NO_MEMORY;
    if (o->mtl) {
@@ -2567,7 +2642,7 @@ hand(struct kh_ctx *c, uint32_t queue, struct kh_work *w)
    if (!kh_queue_start(c, queue)) {
       if (w->op == KOSM_OP_QUEUE_WAIT_CTX && w->wait_event)
          mtl_release(w->wait_event);
-      free(w);
+      kh_work_free(w);
       return KOSM_ERR_NO_MEMORY;
    }
    w->t_handed = mach_absolute_time();
@@ -2587,6 +2662,8 @@ hand(struct kh_ctx *c, uint32_t queue, struct kh_work *w)
    return KOSM_ERR_NONE;
 }
 
+#include "kosm_host_tiles_decode.h"
+
 static uint32_t
 commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
        uint64_t end)
@@ -2594,6 +2671,8 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
    const struct kosm_commit *cm = (const void *)rec;
    uint32_t queue = arg & 0xf, count = ((arg >> 4) & 0xf) + 1;
    uint32_t flags = arg >> 8;
+   if (flags & KOSM_COMMIT_TILES)
+      return commit_tiles(c, rec, words, arg, end);
    const bool sparse = flags & KOSM_COMMIT_SPARSE_BUFFER;
    const uint32_t payload_words = sparse ? KOSM_WORDS(struct kosm_sparse_buffer_range)
                                          : 2 * count;
@@ -2920,6 +2999,9 @@ kh_decode_ring(struct kh_ctx *c, const uint32_t *rec, uint32_t words,
    case KOSM_OP_VDEC_IMPORT:
       FIXED(struct kosm_vdec_import);
       return vdec_import_texture(c, (const void *)rec, arg);
+   case KOSM_OP_QUERY_TILED_TEXTURE:
+      FIXED(struct kosm_query_tiled_texture);
+      return query_tiled_texture(c, (const void *)rec, arg);
    case KOSM_OP_DESTROY:
       return destroy(c, rec, words, arg);
    case KOSM_OP_COMMIT:
@@ -4550,8 +4632,8 @@ skip_dispatch(struct kh_stream *s, uint64_t local)
  * Metal 4's own pipelines know nothing of depth and stencil, and a pass may
  * have either beside them; the classic ones want them alike too, but for the
  * mesh ones. Its validation layer ends the process on a mismatch. A Vulkan
- * guest cannot mean one (dynamicRenderingUnusedAttachments is not offered) but
- * for draws_nothing(). */
+ * guest that offers dynamicRenderingUnusedAttachments makes a pipeline for each
+ * kind of pass, so none means one but for draws_nothing(). */
 static uint32_t
 pass_fits(struct kh_stream *s, const struct kh_obj *p)
 {
@@ -6737,11 +6819,12 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       kh_commit_skipped(q, w);
       return;
    }
-   if (w->flags & KOSM_COMMIT_SPARSE_BUFFER) {
+   if (w->flags & KH_COMMIT_BINDS) {
       /* Linux submits sparse updates and blits on the same Vulkan queue.
        * Record these mappings here, in encode order, not while the ring
        * reads ahead of earlier copies. A failed submission loses the context. */
-      for (uint32_t i = 0; i < w->bind.page_count; ++i)
+      const bool tiles = w->flags & KOSM_COMMIT_TILES;
+      for (uint32_t i = 0; !tiles && i < w->bind.page_count; ++i)
          atomic_store_explicit(&w->sparse_buffer->sparse_pages[w->bind.first_page + i],
                                w->bind.heap_page != KOSM_SPARSE_UNMAP, memory_order_relaxed);
       if (kh_no_gpu) {
@@ -6754,9 +6837,9 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
                q->show_cpu_signaled = w->commit_no;
          }
          kh_commit_done(c, q->index, w->commit_no, w->flags, 0, 0, 0);
-      } else if (!kh_x_sparse_bind(q, w)) {
+      } else if (!(tiles ? kh_x_tiles_commit(q, w) : kh_x_sparse_bind(q, w))) {
          kh_refuse_text(c, KOSM_ERR_NO_MEMORY, w->ring_end, KOSM_OP_COMMIT, "",
-                        "sparse buffer mapping submission");
+                        "mapping submission");
          kh_commit_skipped(q, w);
       } else {
          if (w->commit_no > atomic_load_explicit(&q->submitted_seq, memory_order_relaxed))
@@ -6898,6 +6981,8 @@ kh_ctx_release_all(struct kh_ctx *c)
       c->graves = g->next;
       release_as_children(g->as_children);
       as2_grave_release(c, g->as2, true);
+      if (g->obj_refs > 1)
+         g->obj->holds -= g->obj_refs - 1;
       kh_obj_release(g->obj);
       kh_region_release(c, g->region);
       free(g);

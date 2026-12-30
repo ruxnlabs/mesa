@@ -18,6 +18,11 @@
 #include "kosmickrisp/bridge/remote/kosm_sparse.h"
 #endif
 
+#if KK_REMOTE
+#include "kk_tiled.h"
+#include "kosmickrisp/bridge/remote/kosm_tiles_guest.h"
+#endif
+
 #include "util/list.h"
 #include "util/u_memory.h"
 #include "util/vma.h"
@@ -27,6 +32,10 @@ kk_get_buffer_alignment(const struct kk_device *dev, uint64_t size,
                         VkBufferUsageFlags2KHR usage_flags,
                         VkBufferCreateFlags create_flags)
 {
+#if KK_REMOTE
+   if (kk_device_physical(dev)->tiled && (create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
+      return KK_TILE_B;
+#endif
 #if KK_REMOTE && !defined(_WIN32)
    if (create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
       return KOSM_SPARSE_PAGE;
@@ -206,8 +215,30 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
    if (!buffer)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+#if KK_REMOTE
+   if (pdev->tiled && (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)) {
+      /* For texel views a tile more, which stays empty: Metal rounds a view's offset
+       * and its size up to 16 KiB each before it compares them with the end. */
+      const bool texels = buffer->vk.usage & (VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |
+                                              VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT);
+      const uint64_t extra = texels ? KK_TILE_B : 0, most = kosm_tiled_buffer_most(dev->mtl_handle);
+      buffer->metal.handle = buffer->vk.size <= most - extra
+         ? kosm_tiled_buffer(dev->mtl_handle, align64(buffer->vk.size, KK_TILE_B) + extra) : NULL;
+      if (!buffer->metal.handle) {
+         vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+      buffer->vk.device_address = mtl_buffer_get_gpu_address(buffer->metal.handle);
+      const VkResult result = kk_tiled_buffer_residency_create(dev, buffer);
+      if (result != VK_SUCCESS) {
+         mtl_release(buffer->metal.handle);
+         vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+         return result;
+      }
+   }
+#endif
 #if KK_REMOTE && !defined(_WIN32)
-   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+   if (!pdev->tiled && (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)) {
       /* Metal tier 1 cannot make a texture view over this VA. */
       if (!pdev->sparse_types || (buffer->vk.usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) ||
           ((buffer->vk.usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) &&
@@ -242,6 +273,10 @@ kk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
 #if KK_RAY_QUERY
    kk_as_forget_input(dev, buffer);
+#endif
+#if KK_REMOTE
+   if (buffer->residency)
+      mtl_release(buffer->residency);
 #endif
    if (buffer->metal.handle)
       mtl_release(buffer->metal.handle);
@@ -278,6 +313,8 @@ kk_GetDeviceBufferMemoryRequirements(
    if (pdev->sparse_types &&
        (pInfo->pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
       pMemoryRequirements->memoryRequirements.memoryTypeBits = pdev->sparse_types;
+   if (pdev->tiled && (pInfo->pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
+      pMemoryRequirements->memoryRequirements.memoryTypeBits = pdev->pageless_types;
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
       switch (sType) {
