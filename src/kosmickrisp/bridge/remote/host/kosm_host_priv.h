@@ -655,6 +655,9 @@ struct kh_ctx {
    pthread_mutex_t as_lock;           /* a leaf */
    pthread_cond_t as_cond;
    uint64_t as_encoded;               /* as_lock: all up to it are encoded or given up */
+   pthread_mutex_t gate_lock;         /* a leaf: KOSM_OP_QUEUE_WAIT_GATE waiters */
+   pthread_cond_t gate_cond;
+   _Atomic uint32_t gate_waiters;     /* encode threads waiting in WAIT_GATE */
    _Atomic uint64_t commits_made;
    _Atomic uint64_t render_passes_made;
    _Atomic uint64_t encode_ns_total;
@@ -765,6 +768,8 @@ struct kosm_host {
    struct kh_raise raise;
    _Atomic bool stop;
    int kick_pipe[2];
+   _Atomic uint64_t kick_seq;         /* bumped on kosm_host_kick() */
+   _Atomic uint32_t gate_waiters;     /* open contexts' encode threads in WAIT_GATE */
    struct kh_ctx *ctx[KOSM_MAX_CONTEXTS]; /* written by the ring thread under
                                             ctx_lock; read elsewhere under it */
    uint32_t open[KOSM_MAX_CONTEXTS];      /* ring thread: indices of ctx[] set */
@@ -874,6 +879,8 @@ bool kh_as_turn(struct kh_queue *q, uint64_t as_seq);
 void kh_as_turn_over(struct kh_ctx *c, uint64_t as_seq);
 /* after refused or stop: who waits for a turn looks again */
 void kh_as_turn_wake(struct kh_ctx *c);
+/* wake encode threads parked in KOSM_OP_QUEUE_WAIT_GATE */
+void kh_gate_wake(struct kh_ctx *c);
 uint64_t kh_now_ns(void);
 void kh_raise_irq(struct kosm_host *h);
 void kh_maybe_irq_index(struct kosm_host *h, uint32_t index, uint32_t bits);

@@ -2519,6 +2519,7 @@ kh_event_reached(void *target, uint64_t value)
    atomic_fetch_add_explicit((_Atomic uint64_t *)&c->kctx->events_seq, 1,
                              memory_order_release);
    pthread_mutex_unlock(&c->compl_lock);
+   kh_gate_wake(c);
    kh_maybe_irq(c, KOSM_WAIT_EVENT);
 }
 
