@@ -1204,6 +1204,13 @@ create_texture(struct kh_ctx *c, const struct kosm_create_texture *t)
          free(o);
          return KOSM_ERR_RANGE;
       }
+      const struct kh_obj *buf = t->memory.region & KOSM_REF_BUFFER_BIT
+                                    ? kh_obj_get(c, t->memory.region & ~KOSM_REF_BUFFER_BIT, KH_BUFFER) : NULL;
+      if (buf && buf->sparse_heap) {
+         kh_why(c, "linear texture: over a buffer without memory of its own");
+         free(o);
+         return KOSM_ERR_RANGE;
+      }
       uint64_t bytes = (uint64_t)t->linear_stride * t->height * t->layers;
       void *mem_buf = NULL;
       if (!buf_ref_check(c, t->memory, bytes, &mem_buf)) {
@@ -6857,6 +6864,13 @@ kh_ctx_release_all(struct kh_ctx *c)
          mtl_release(c->q[i].rp_desc);
          c->q[i].rp_desc = NULL;
       }
+      mtl_release(c->q[i].empty_cb);
+      mtl_release(c->q[i].empty_alloc[0]);
+      mtl_release(c->q[i].empty_alloc[1]);
+      mtl_release(c->q[i].empty_opts[0]);
+      mtl_release(c->q[i].empty_opts[1]);
+      c->q[i].empty_cb = c->q[i].empty_alloc[0] = c->q[i].empty_alloc[1] = NULL;
+      c->q[i].empty_opts[0] = c->q[i].empty_opts[1] = NULL;
    }
    free(c->bufs);
    c->bufs = NULL;

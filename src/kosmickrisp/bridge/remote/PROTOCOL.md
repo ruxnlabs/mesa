@@ -1295,6 +1295,10 @@ rule.
 3. full barrier, then reads `ctx_wait[ctx]`; if non-zero it raises MSI vector 2 (through its socket
    to `pvg-fwd`, like the PVG device's interrupts today), at most once per pass over its completions.
 
+Metal keeps the feedback of a commit back while a wait queued behind it is not over, though the work is
+done. So before a `QUEUE_WAIT` or `QUEUE_WAIT_CTX` the helper puts an empty commit of its own when the
+queue has a commit that is not complete: a guest may wait for that one first and end the wait then.
+
 **Shared events.** Event slots are not written from commit feedback (a submit with only waits and
 signals has none, and a queue wait between commit and signal would make the copy early). For every
 `QUEUE_SIGNAL` on a shared event and every `EVENT_SET` the helper registers Metal's own notification
@@ -1605,6 +1609,10 @@ value slot is written only after its object exists).
   apply); only an exported fence that the hold keeps unsignalled for 30 s ends the context (§7).
 - **Failed:** a pipeline or library Metal refuses is logged, its draws are skipped, `refusals` is
   counted; the context stays `OK` (Vulkan has no way back to a create call that returned).
+  When one shader crashes Metal's compiler service, the builds beside it fail too and Metal keeps
+  that answer for the rest of the process. The helper therefore builds such a pipeline once more,
+  alone and with new names for its functions; only what fails again alone counts as refused. It
+  does so for at most 16 failures alone (one is forgotten a minute), so a guest cannot stall it.
 - **Cache and archive:** the helper runs with one fixed app identity so that Metal's own shader
   cache persists (30-37x on the second run). The identity comes from an Info.plist embedded in
   the helper binary; a code-signature identifier alone is not enough, and a program in an app's
