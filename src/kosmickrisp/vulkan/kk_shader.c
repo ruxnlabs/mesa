@@ -30,6 +30,9 @@
 #include "kk_sampler.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+#if KK_REMOTE
+#include "kosmickrisp/bridge/remote/kosm_queue.h"
+#endif
 #include "kosmickrisp/bridge/ns_process_info.h"
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 #include "kosmickrisp/compiler/nir_to_msl.h"
@@ -2406,8 +2409,14 @@ kk_compile_compute_pipeline(struct kk_device *device,
          : mtl_new_compute_pipeline_state(device->mtl_compiler_handle, function,
                                           local_size_threads);
 #else
-   mtl_compute_pipeline_state *pipeline = mtl_new_compute_pipeline_state(
-      device->mtl_compiler_handle, function, local_size_threads);
+   mtl_compute_pipeline_state *pipeline =
+#if KK_REMOTE
+      kosm_new_compute_pipeline_state(device->mtl_compiler_handle, function,
+                                      local_size_threads, data->later);
+#else
+      mtl_new_compute_pipeline_state(device->mtl_compiler_handle, function,
+                                     local_size_threads);
+#endif
 #endif
    mtl_release(function);
    mtl_release(library);
@@ -3855,9 +3864,28 @@ kk_rt_lower_stage_descriptors(
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 }
 
+/* KK_KOSM_RT_DUMP=FOLDER writes the Metal library of each ray tracing pipeline
+ * there, to compile it again without the program. */
+static void
+dump_library(const struct msl_compile_data *data, const char *kind)
+{
+   static uint32_t count;
+   const char *folder = os_get_option("KK_KOSM_RT_DUMP");
+   if (!folder || !folder[0])
+      return;
+   char path[1024];
+   snprintf(path, sizeof(path), "%s/%s-%03u.metallib", folder, kind,
+            p_atomic_inc_return(&count));
+   FILE *f = fopen(path, "wb");
+   if (!f || fwrite(data->code, 1, data->code_size, f) != data->code_size)
+      mesa_logw("kk: %s was not written", path);
+   if (f)
+      fclose(f);
+}
+
 VkResult
 kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir,
-                           bool ray_query,
+                           bool ray_query, bool later,
                            mtl_compute_pipeline_state **pipe_out)
 {
    assert(nir->info.stage == MESA_SHADER_COMPUTE);
@@ -3879,6 +3907,9 @@ kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir,
       kk_msl_free(&data);
       return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
    }
+
+   dump_library(&data, ray_query ? "rt" : "step");
+   data.later = later;
 
    VkResult result = kk_compile_compute_pipeline(dev, &data, local_size_threads,
                                                  pipe_out);

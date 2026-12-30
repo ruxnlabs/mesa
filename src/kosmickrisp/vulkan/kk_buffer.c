@@ -12,6 +12,7 @@
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
+#include "kk_rt_table.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #if KK_REMOTE && !defined(_WIN32)
@@ -273,6 +274,9 @@ kk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
 #if KK_RAY_QUERY
    kk_as_forget_input(dev, buffer);
+#if KK_AIR
+   kk_rt_tables_forget_buffer(dev, buffer);
+#endif
 #endif
 #if KK_REMOTE
    if (buffer->residency)
@@ -439,6 +443,9 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
    buffer->vk.device_address = gpu_addr + buffer->metal.offset;
 #if KK_RAY_QUERY
    kk_as_note_input(dev, buffer);
+#if KK_AIR
+   kk_rt_tables_note_buffer(dev, buffer);
+#endif
 #endif
 #if !KK_REMOTE
    /* We need Metal to give us a CPU mapping so it correctly captures the

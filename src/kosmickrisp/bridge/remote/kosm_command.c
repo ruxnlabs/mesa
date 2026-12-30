@@ -1309,6 +1309,16 @@ kosm_s_write_as_size(mtl_compute_encoder *encoder, struct kosm_named *as,
 }
 
 void
+kosm_cmdbuf_share(mtl_command_buffer *from, mtl_command_buffer *to)
+{
+   const struct kosm_cmdbuf *f = from;
+   if (f && f->rec && to) {
+      util_dynarray_foreach(&f->rec->retained, void *, obj)
+         rec_retain_obj(to, *obj);
+   }
+}
+
+void
 kosm_cmdbuf_retain(mtl_command_buffer *cmd, void *obj)
 {
    if (cmd && obj)
@@ -1466,6 +1476,38 @@ mtl_compute_set_pipeline_state(mtl_compute_encoder *encoder,
    s_object(cb, KOSM_OP_S_COMPUTE_PIPELINE, p->h.id);
    rec_retain_obj(cb, p);
    cb->pipeline = p->h.id;
+}
+
+uint32_t *
+kosm_compute_leave_pipeline(mtl_compute_encoder *encoder)
+{
+   struct kosm_cmdbuf *cb = CB_OF(encoder);
+   uint32_t *place = s_reserve(cb, 8); /* the longer of the two forms */
+   cb->pipeline = 0;
+   if (cb->failed || !cb->at)
+      return NULL;
+   /* The helper refuses this one, should nothing come here. */
+   place[0] = KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 2, 0);
+   place[1] = 0;
+   return place;
+}
+
+void
+kosm_compute_put_pipeline(uint32_t *place,
+                          mtl_compute_pipeline_state *state_handle)
+{
+   const struct kosm_named *p = state_handle;
+   if (!place)
+      return;
+   /* As s_object writes them. The commands are not committed yet, or were run
+    * whole before, so nobody reads this now. */
+   if (p->h.id < 0x10000) {
+      place[0] = KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 1, p->h.id);
+      place[1] = KOSM_HDR(KOSM_OP_PAD, 1, 0);
+   } else {
+      place[0] = KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 2, 0);
+      place[1] = p->h.id;
+   }
 }
 
 void
@@ -2167,6 +2209,9 @@ queue_destroy(struct kosm_object *object)
    dev->queues[q->index] = NULL;
    pthread_mutex_unlock(&dev->queue_lock);
    util_dynarray_fini(&q->pending);
+   util_dynarray_foreach(&q->open_waits, struct kosm_open_wait, w)
+      mtl_release(w->sync);
+   util_dynarray_fini(&q->open_waits);
 }
 
 mtl_command_queue *
@@ -2179,6 +2224,7 @@ mtl_new_command_queue(mtl_device *device)
       return NULL;
    q->dev = dev;
    util_dynarray_init(&q->pending, NULL);
+   util_dynarray_init(&q->open_waits, NULL);
    pthread_mutex_lock(&dev->queue_lock);
    uint32_t i = 0;
    while (i < dev->k.queues && dev->queues[i])
@@ -2252,13 +2298,64 @@ sync_slot_value(const struct kosm_sync *s, uint64_t value)
 }
 
 static void
-sync_reaches(struct kosm_sync *s, uint64_t slot_value)
+raise_to(uint64_t *at, uint64_t value)
 {
-   uint64_t prev = __atomic_load_n(&s->high, __ATOMIC_RELAXED);
-   while (slot_value > prev &&
-          !__atomic_compare_exchange_n(&s->high, &prev, slot_value, false,
+   uint64_t prev = __atomic_load_n(at, __ATOMIC_RELAXED);
+   while (value > prev &&
+          !__atomic_compare_exchange_n(at, &prev, value, false,
                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
       ;
+}
+
+static void
+sync_reaches(struct kosm_sync *s, uint64_t slot_value)
+{
+   raise_to(&s->high, slot_value);
+}
+
+static bool
+wait_is_open(const struct kosm_open_wait *w)
+{
+   const struct kosm_sync *s = w->sync;
+   return w->slot_value > __atomic_load_n(&s->sure, __ATOMIC_RELAXED) &&
+          w->slot_value > LOAD_ACQ(&s->n.dev->k.events[s->slot]);
+}
+
+bool
+kosm_queue_is_open(mtl_command_queue *queue)
+{
+   struct kosm_queue *q = queue;
+   struct kosm_open_wait *w = util_dynarray_begin(&q->open_waits);
+   uint32_t n = util_dynarray_num_elements(&q->open_waits, struct kosm_open_wait);
+   for (uint32_t i = 0; i < n;) {
+      if (wait_is_open(&w[i])) {
+         i++;
+      } else {
+         mtl_release(w[i].sync);
+         w[i] = w[--n];
+      }
+   }
+   q->open_waits.size = n * sizeof(*w);
+   return n != 0;
+}
+
+uint64_t
+kosm_queue_last_commit(mtl_command_queue *queue)
+{
+   return ((struct kosm_queue *)queue)->commit_no;
+}
+
+bool
+kosm_queue_has_completed(mtl_command_queue *queue, uint64_t commit_no)
+{
+   const struct kosm_queue *q = queue;
+   return LOAD_ACQ(&q->dev->k.header->completed[q->index]) >= commit_no;
+}
+
+void
+kosm_device_publish(mtl_device *device)
+{
+   kosm_publish(device);
 }
 
 void
@@ -2290,8 +2387,21 @@ queue_event(struct kosm_queue *q, uint32_t op, struct kosm_sync *s,
             uint64_t value)
 {
    value = sync_slot_value(s, value);
+   if (op == KOSM_OP_QUEUE_WAIT) {
+      const struct kosm_open_wait w = {s, value};
+      /* Lets go of those that are over: nothing else does on a queue that only
+       * waits, and their events have slots others need. */
+      if (q->open_waits.size)
+         (void)kosm_queue_is_open(q);
+      if (s->kind == KOSM_SYNC_SHARED_EVENT && wait_is_open(&w)) {
+         mtl_retain(s);
+         util_dynarray_append(&q->open_waits, w);
+      }
+   }
    if (op == KOSM_OP_QUEUE_SIGNAL) {
       sync_reaches(s, value);
+      if (!kosm_queue_is_open(q))
+         raise_to(&s->sure, value);
       pthread_mutex_lock(&q->dev->queue_lock);
       if (value >= s->signal_val) {
          s->signal_queue = q->index + 1;
@@ -2816,6 +2926,7 @@ sync_new(struct kosm_device *dev, uint32_t kind)
    s->base = base;
    s->last_set = base;
    s->high = base;
+   s->sure = base;
    struct kosm_create_sync r = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(struct kosm_create_sync),
                      kind),
@@ -2862,6 +2973,7 @@ mtl_shared_event_set_signaled_value(mtl_shared_event *event_handle,
    struct kosm_sync *s = event_handle;
    value = sync_slot_value(s, value);
    sync_reaches(s, value);
+   raise_to(&s->sure, value);
    uint64_t prev = __atomic_load_n(&s->last_set, __ATOMIC_RELAXED);
    while (value > prev &&
           !__atomic_compare_exchange_n(&s->last_set, &prev, value, false,
