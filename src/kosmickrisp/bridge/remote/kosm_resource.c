@@ -726,18 +726,60 @@ buffer_place_pages(struct kosm_device *dev, struct kosm_buffer *b)
    return ok;
 }
 
-/* priv_lock held. */
+static void
+pchunk_destroy(struct kosm_device *dev, struct kosm_pchunk *chunk)
+{
+   if (!chunk)
+      return;
+   if (chunk->shared)
+      util_vma_heap_finish(&chunk->vma);
+   kosm_hobj_release(dev, &chunk->buf);
+   free(chunk);
+}
+
+/* priv_lock held; releases priv_lock across pchunk_new() host round-trips so
+ * concurrent buffer binds do not serialize on W2 waits, matching
+ * buffer_place_pages(). Any redundant chunk created under contention is
+ * returned via *discard_out for destruction after priv_lock is released. */
 static bool
-buffer_place(struct kosm_device *dev, struct kosm_buffer *b)
+buffer_place(struct kosm_device *dev, struct kosm_buffer *b,
+             struct kosm_pchunk **discard_out)
 {
    const uint64_t size = align64(MAX2(b->length, 1), KOSM_PBUF_ALIGN);
    struct kosm_pchunk *chunk = NULL;
    uint64_t at = 0;
    if (size > KOSM_PCHUNK_SMALL) {
+      b->priv_creating = true;
+      pthread_mutex_unlock(&dev->priv_lock);
       chunk = pchunk_new(dev, align64(size, KOSM_HOST_PAGE), false);
-      if (!chunk)
-         return false;
-   } else {
+      pthread_mutex_lock(&dev->priv_lock);
+      if (chunk) {
+         chunk->used += size;
+         b->priv_offset = 0;
+         b->priv_size = size;
+         STORE_REL(&b->priv, chunk);
+      }
+      b->priv_creating = false;
+      pthread_cond_broadcast(&dev->priv_cond);
+      return chunk != NULL;
+   }
+
+   util_dynarray_foreach(&dev->pchunks, struct kosm_pchunk *, c) {
+      at = util_vma_heap_alloc(&(*c)->vma, size, KOSM_PBUF_ALIGN);
+      if (at) {
+         chunk = *c;
+         break;
+      }
+   }
+   if (!chunk) {
+      b->priv_creating = true;
+      pthread_mutex_unlock(&dev->priv_lock);
+      struct kosm_pchunk *fresh = pchunk_new(dev, KOSM_PCHUNK_BYTES, true);
+      pthread_mutex_lock(&dev->priv_lock);
+
+      /* Re-scan dev->pchunks first: another thread may have published a shared
+       * chunk while priv_lock was released. Reuse it and discard the redundant
+       * fresh chunk after unlocking priv_lock. */
       util_dynarray_foreach(&dev->pchunks, struct kosm_pchunk *, c) {
          at = util_vma_heap_alloc(&(*c)->vma, size, KOSM_PBUF_ALIGN);
          if (at) {
@@ -745,15 +787,30 @@ buffer_place(struct kosm_device *dev, struct kosm_buffer *b)
             break;
          }
       }
-      if (!chunk) {
-         chunk = pchunk_new(dev, KOSM_PCHUNK_BYTES, true);
-         if (!chunk)
-            return false;
-         at = util_vma_heap_alloc(&chunk->vma, size, KOSM_PBUF_ALIGN);
-         util_dynarray_append(&dev->pchunks, chunk);
+      if (chunk) {
+         *discard_out = fresh;
+      } else if (fresh) {
+         at = util_vma_heap_alloc(&fresh->vma, size, KOSM_PBUF_ALIGN);
+         if (at) {
+            chunk = fresh;
+            util_dynarray_append(&dev->pchunks, chunk);
+         } else {
+            *discard_out = fresh;
+         }
       }
-      at -= KOSM_PCHUNK_BASE;
+
+      if (chunk) {
+         at -= KOSM_PCHUNK_BASE;
+         chunk->used += size;
+         b->priv_offset = at;
+         b->priv_size = size;
+         STORE_REL(&b->priv, chunk);
+      }
+      b->priv_creating = false;
+      pthread_cond_broadcast(&dev->priv_cond);
+      return chunk != NULL;
    }
+   at -= KOSM_PCHUNK_BASE;
    chunk->used += size;
    b->priv_offset = at;
    b->priv_size = size;
@@ -880,17 +937,20 @@ kosm_buffer_private(struct kosm_buffer *b, struct kosm_hobj **named,
    }
    struct kosm_pchunk *chunk = LOAD_ACQ(&b->priv);
    if (!chunk) {
+      struct kosm_pchunk *discard = NULL;
       pthread_mutex_lock(&dev->priv_lock);
       while (!b->priv && b->priv_creating)
          pthread_cond_wait(&dev->priv_cond, &dev->priv_lock);
       if (!b->priv && !(dev->private_mode == KOSM_PRIVATE_PAGES
                            ? buffer_place_pages(dev, b)
-                           : buffer_place(dev, b))) {
+                           : buffer_place(dev, b, &discard))) {
          pthread_mutex_unlock(&dev->priv_lock);
+         pchunk_destroy(dev, discard);
          return false;
       }
       chunk = b->priv;
       pthread_mutex_unlock(&dev->priv_lock);
+      pchunk_destroy(dev, discard);
    }
    if (named)
       *named = &chunk->buf;
@@ -1374,9 +1434,13 @@ uint64_t
 mtl_texture_get_gpu_resource_id(mtl_texture *texture)
 {
    struct kosm_texture *t = texture;
-   if (!t->resource_id)
-      t->resource_id = kosm_value_wait(t->dev, t->h.id, t->serial);
-   return t->resource_id;
+   uint64_t id = LOAD_ACQ(&t->resource_id);
+   if (!id) {
+      id = kosm_value_wait(t->dev, t->h.id, t->serial);
+      if (id)
+         STORE_REL(&t->resource_id, id);
+   }
+   return id;
 }
 
 uint32_t
@@ -1604,9 +1668,13 @@ uint64_t
 mtl_sampler_get_gpu_resource_id(mtl_sampler *sampler)
 {
    struct kosm_sampler *s = sampler;
-   if (!s->resource_id)
-      s->resource_id = kosm_value_wait(s->dev, s->h.id, s->serial);
-   return s->resource_id;
+   uint64_t id = LOAD_ACQ(&s->resource_id);
+   if (!id) {
+      id = kosm_value_wait(s->dev, s->h.id, s->serial);
+      if (id)
+         STORE_REL(&s->resource_id, id);
+   }
+   return id;
 }
 
 /* --- residency: the helper keeps a context's memory resident itself ------ */

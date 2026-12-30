@@ -173,50 +173,43 @@ retained_ht_reset(struct kosm_cmdbuf *cb)
 }
 
 /* The stream's chunks go back once the helper read past the last commit
- * that named them, or at once if none did. */
+ * that named them, or at once if none did. Caller holds dev->mem_lock. */
 static void
-data_chunks_drop(struct kosm_cmdbuf *cb)
+chunks_return_locked(struct kosm_device *dev, struct util_dynarray *chunks,
+                     bool committed, uint64_t commit_pos)
 {
-   struct kosm_device *dev = cb->dev;
-   unsigned n = util_dynarray_num_elements(&cb->data_chunks, struct kosm_chunk);
-   if (n) {
-      pthread_mutex_lock(&dev->mem_lock);
-      util_dynarray_foreach(&cb->data_chunks, struct kosm_chunk, c) {
-         if (cb->committed) {
-            struct kosm_returning r = {.pos = cb->last_commit_pos, .chunk = *c};
-            util_dynarray_append(&dev->returning_chunks, r);
-            STORE_REL(&dev->reclaim_pending, true);
-         } else {
-            chunk_put_locked(dev, *c);
-         }
+   util_dynarray_foreach(chunks, struct kosm_chunk, c) {
+      if (committed) {
+         struct kosm_returning r = {.pos = commit_pos, .chunk = *c};
+         util_dynarray_append(&dev->returning_chunks, r);
+         STORE_REL(&dev->reclaim_pending, true);
+      } else {
+         chunk_put_locked(dev, *c);
       }
-      pthread_mutex_unlock(&dev->mem_lock);
-      util_dynarray_clear(&cb->data_chunks);
    }
-   cb->geo_has_cur = false;
-   cb->geo_used = 0;
+   util_dynarray_clear(chunks);
 }
 
 static void
 stream_drop(struct kosm_cmdbuf *cb)
 {
    struct kosm_device *dev = cb->dev;
-   unsigned n = util_dynarray_num_elements(&cb->chunks, struct kosm_chunk);
-   if (n) {
+   const unsigned nchunks =
+      util_dynarray_num_elements(&cb->chunks, struct kosm_chunk);
+   const unsigned ndata =
+      util_dynarray_num_elements(&cb->data_chunks, struct kosm_chunk);
+   if (nchunks || ndata) {
       pthread_mutex_lock(&dev->mem_lock);
-      util_dynarray_foreach(&cb->chunks, struct kosm_chunk, c) {
-         if (cb->committed) {
-            struct kosm_returning r = {.pos = cb->last_commit_pos, .chunk = *c};
-            util_dynarray_append(&dev->returning_chunks, r);
-            STORE_REL(&dev->reclaim_pending, true);
-         } else {
-            chunk_put_locked(dev, *c);
-         }
-      }
+      if (nchunks)
+         chunks_return_locked(dev, &cb->chunks, cb->committed,
+                              cb->last_commit_pos);
+      if (ndata)
+         chunks_return_locked(dev, &cb->data_chunks, cb->committed,
+                              cb->last_commit_pos);
       pthread_mutex_unlock(&dev->mem_lock);
-      util_dynarray_clear(&cb->chunks);
    }
-   data_chunks_drop(cb);
+   cb->geo_has_cur = false;
+   cb->geo_used = 0;
    util_dynarray_foreach(&cb->tables, struct kosm_table *, t) {
       if ((*t)->cb == cb) {
          (*t)->cb = NULL;
@@ -291,22 +284,35 @@ rec_retain_obj(struct kosm_cmdbuf *cb, void *obj)
 {
    if (!cb->rec || !obj)
       return;
+   const uint32_t gen = cb->retained_gen;
    const uint32_t idx =
       (uint32_t)(((uintptr_t)obj >> 6) ^ ((uintptr_t)obj >> 12)) & 63u;
-   if (cb->retained_ht[idx].gen == cb->retained_gen &&
-       cb->retained_ht[idx].obj == obj)
+   const uint32_t alt = idx ^ 1u;
+   /* 2-way set-associative LRU probe within one cache line avoids ping-pong
+    * fallbacks to the linear scan on hash collisions. */
+   if (cb->retained_ht[idx].gen == gen && cb->retained_ht[idx].obj == obj)
       return;
+   if (cb->retained_ht[alt].gen == gen && cb->retained_ht[alt].obj == obj) {
+      void *prev_obj = cb->retained_ht[idx].obj;
+      uint32_t prev_gen = cb->retained_ht[idx].gen;
+      cb->retained_ht[idx] = cb->retained_ht[alt];
+      cb->retained_ht[alt].obj = prev_obj;
+      cb->retained_ht[alt].gen = prev_gen;
+      return;
+   }
    util_dynarray_foreach(&cb->rec->retained, void *, p) {
       if (*p == obj) {
+         cb->retained_ht[alt] = cb->retained_ht[idx];
          cb->retained_ht[idx].obj = obj;
-         cb->retained_ht[idx].gen = cb->retained_gen;
+         cb->retained_ht[idx].gen = gen;
          return;
       }
    }
    mtl_retain(obj);
    util_dynarray_append(&cb->rec->retained, obj);
+   cb->retained_ht[alt] = cb->retained_ht[idx];
    cb->retained_ht[idx].obj = obj;
-   cb->retained_ht[idx].gen = cb->retained_gen;
+   cb->retained_ht[idx].gen = gen;
 }
 
 /* One-word form with the id in arg below 0x10000, else two words. */
@@ -386,37 +392,39 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
 
    const unsigned nchunks =
       util_dynarray_num_elements(&cb->chunks, struct kosm_chunk);
+   const unsigned ndata =
+      util_dynarray_num_elements(&cb->data_chunks, struct kosm_chunk);
    const bool keep_first =
       pool_reuse && nchunks > 0 &&
       (!cb->committed || kosm_device_consumed(dev) >= cb->last_commit_pos);
    if (keep_first) {
       struct kosm_chunk first =
          *util_dynarray_element(&cb->chunks, struct kosm_chunk, 0);
-      if (nchunks > 1) {
+      if (nchunks > 1 || ndata > 0) {
          pthread_mutex_lock(&dev->mem_lock);
          for (unsigned i = 1; i < nchunks; i++) {
             chunk_put_locked(
                dev, *util_dynarray_element(&cb->chunks, struct kosm_chunk, i));
          }
+         if (ndata)
+            chunks_return_locked(dev, &cb->data_chunks, cb->committed,
+                                 cb->last_commit_pos);
          pthread_mutex_unlock(&dev->mem_lock);
          cb->chunks.size = sizeof(struct kosm_chunk);
       }
       cb->cur = first;
-   } else if (nchunks > 0) {
+   } else if (nchunks > 0 || ndata > 0) {
       pthread_mutex_lock(&dev->mem_lock);
-      util_dynarray_foreach(&cb->chunks, struct kosm_chunk, c) {
-         if (cb->committed) {
-            struct kosm_returning r = {.pos = cb->last_commit_pos, .chunk = *c};
-            util_dynarray_append(&dev->returning_chunks, r);
-            STORE_REL(&dev->reclaim_pending, true);
-         } else {
-            chunk_put_locked(dev, *c);
-         }
-      }
+      if (nchunks)
+         chunks_return_locked(dev, &cb->chunks, cb->committed,
+                              cb->last_commit_pos);
+      if (ndata)
+         chunks_return_locked(dev, &cb->data_chunks, cb->committed,
+                              cb->last_commit_pos);
       pthread_mutex_unlock(&dev->mem_lock);
-      util_dynarray_clear(&cb->chunks);
    }
-   data_chunks_drop(cb);
+   cb->geo_has_cur = false;
+   cb->geo_used = 0;
    cb->committed = false;
 
    struct kosm_rec *rec = NULL;
@@ -462,6 +470,9 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
    cb->encoder_has_ts = false;
    cb->records = cb->bytes = 0;
    cb->table = 0;
+   /* Host index_addr/index_len slots persist across encoders within one stream. */
+   memset(cb->index_len, 0, sizeof(cb->index_len));
+   cb->index_next = 0;
    util_dynarray_clear(&cb->stamps);
    util_dynarray_clear(&cb->hoists);
    cb->hoist_jump = NULL;
@@ -719,7 +730,6 @@ encoder_state_reset(struct kosm_cmdbuf *cb)
    cb->scissor_count = 0;
    cb->vis_mode = MTL_VISIBILITY_RESULT_MODE_DISABLED;
    cb->vis_result = (struct kosm_ref){0, 0};
-   memset(cb->index_len, 0, sizeof(cb->index_len));
 }
 
 static struct kosm_encoder *
@@ -891,9 +901,15 @@ hoist_flush(struct kosm_cmdbuf *cb)
    hoist_barrier(cb, KOSM_BARRIER_QUEUE_STAGES, MTL_STAGE_ALL,
                  MTL_STAGE_DISPATCH);
    uint32_t pipeline = 0;
+   bool cur_addr_set = false;
+   uint64_t cur_addr = 0;
+   bool had_item = false;
    util_dynarray_foreach(&cb->hoists, struct kosm_hoist, h) {
-      hoist_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, MTL_STAGE_DISPATCH,
-                    MTL_STAGE_DISPATCH);
+      if (had_item) {
+         hoist_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, MTL_STAGE_DISPATCH,
+                       MTL_STAGE_DISPATCH);
+      }
+      had_item = true;
       if (h->is_multi) {
          struct kosm_s_multi_prepare *m = (void *)s_reserve(cb, sizeof(*m));
          *m = h->multi;
@@ -901,7 +917,20 @@ hoist_flush(struct kosm_cmdbuf *cb)
          pipeline = 0;
          continue;
       }
-      hoist_addr(cb, h->table, h->root);
+      if (!cur_addr_set) {
+         hoist_addr(cb, h->table, h->root);
+         cur_addr = h->root;
+         cur_addr_set = true;
+      } else if (h->root != cur_addr) {
+         if (h->root > cur_addr && !((h->root - cur_addr) & 15u) &&
+             (h->root - cur_addr) / 16u <= KOSM_ADDR_DELTA_MAX_STEP) {
+            s_word(cb, KOSM_OP_S_ADDR_DELTA,
+                   KOSM_ADDR_DELTA_ARG(0u, (h->root - cur_addr) / 16u));
+         } else {
+            hoist_addr(cb, h->table, h->root);
+         }
+         cur_addr = h->root;
+      }
       if (h->pipeline != pipeline) {
          s_object(cb, KOSM_OP_S_COMPUTE_PIPELINE, h->pipeline);
          pipeline = h->pipeline;
@@ -912,10 +941,17 @@ hoist_flush(struct kosm_cmdbuf *cb)
       memcpy(d->local, h->local, sizeof(d->local));
       d->pad = 0;
    }
-   hoist_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, MTL_STAGE_DISPATCH,
-                 MTL_STAGE_DISPATCH);
-   if (table_id && cb->hoist_addr_sent)
-      hoist_addr(cb, table_id, cb->hoist_addr);
+   if (table_id && cb->hoist_addr_sent &&
+       (!cur_addr_set || cur_addr != cb->hoist_addr)) {
+      if (cur_addr_set && cb->hoist_addr > cur_addr &&
+          !((cb->hoist_addr - cur_addr) & 15u) &&
+          (cb->hoist_addr - cur_addr) / 16u <= KOSM_ADDR_DELTA_MAX_STEP) {
+         s_word(cb, KOSM_OP_S_ADDR_DELTA,
+                KOSM_ADDR_DELTA_ARG(0u, (cb->hoist_addr - cur_addr) / 16u));
+      } else {
+         hoist_addr(cb, table_id, cb->hoist_addr);
+      }
+   }
    /* All stages, not the dispatch alone: the helper may hold an encoder's
     * last barrier for the next encoder only, and the one held before this
     * block was meant for the render encoder that follows it. */
@@ -1657,13 +1693,15 @@ mtl_new_render_command_encoder_with_descriptor(
                           atts * sizeof(struct kosm_attachment) + clears +
                           positions * 8;
    const uint32_t arg = mask | (visibility ? 0x400 : 0) | positions << 11;
+   const uint16_t rt_w = (uint16_t)MIN2(d->width, 0xffff);
+   const uint16_t rt_h = (uint16_t)MIN2(d->height, 0xffff);
    hoist_mark(cb);
    uint8_t *p = (uint8_t *)s_reserve(cb, bytes);
    struct kosm_s_render_begin *b = (void *)p;
    *b = (struct kosm_s_render_begin){
       .hdr = KOSM_HDR(KOSM_OP_S_RENDER_BEGIN, bytes / 4, arg),
-      .width = (uint16_t)MIN2(d->width, 0xffff),
-      .height = (uint16_t)MIN2(d->height, 0xffff),
+      .width = rt_w,
+      .height = rt_h,
       .layers = (uint16_t)MAX2(d->layers, 1),
       .samples = (uint8_t)MAX2(d->samples, 1),
    };
@@ -1713,7 +1751,14 @@ mtl_new_render_command_encoder_with_descriptor(
    memcpy(clear, d->position, positions * 8);
    cb->pass_visibility = visibility ? d->visibility : NULL;
    cb->visibility = NULL;
-   return encoder_new(cb, true);
+   struct kosm_encoder *e = encoder_new(cb, true);
+   /* Metal initializes a new (and host-merged via rp_reset_dirty_state) render
+    * encoder's scissor to the full render target {0, 0, rt_w, rt_h}. */
+   if (e && rt_w && rt_h) {
+      cb->scissor_count = 1;
+      cb->scissors[0] = (struct kosm_scissor){0, 0, rt_w, rt_h};
+   }
+   return e;
 }
 
 void
@@ -1997,12 +2042,13 @@ kosm_mesh_range(mtl_command_buffer *cmd, uint64_t count)
    r->count = kosm_u64_make(count);
    cb->mesh_body = true;
    /* Replaying the body starts with the bindings left by its last
-    * iteration. Seed each binding with an absolute address before
-    * allowing deltas or suppressing redundant table updates again. */
+    * iteration. Seed each binding and index base with an absolute record
+    * before allowing deltas or reusing cached base slots again. */
    util_dynarray_foreach(&cb->tables, struct kosm_table *, t) {
       if ((*t)->cb == cb && (*t)->rec == cb->rec_no)
          (*t)->sent_mask = 0;
    }
+   memset(cb->index_len, 0, sizeof(cb->index_len));
 }
 
 void
@@ -2095,16 +2141,21 @@ mtl_draw_indexed_primitives(mtl_render_encoder *encoder,
    /* the short form: a base slot whose range ends where this one does */
    const uint64_t end = index_addr + index_buffer_length;
    unsigned slot = 4;
+   unsigned same_end = 4;
    for (unsigned s = 0; s < 4; s++) {
-      if (cb->index_len[s] && index_addr >= cb->index_addr[s] &&
-          cb->index_addr[s] + cb->index_len[s] == end &&
-          index_addr - cb->index_addr[s] <= UINT32_MAX) {
-         slot = s;
-         break;
+      if (!cb->index_len[s])
+         continue;
+      if (cb->index_addr[s] + cb->index_len[s] == end) {
+         if (index_addr >= cb->index_addr[s] &&
+             index_addr - cb->index_addr[s] <= UINT32_MAX) {
+            slot = s;
+            break;
+         }
+         same_end = s;
       }
    }
    if (slot == 4) {
-      slot = cb->index_next++ & 3;
+      slot = same_end < 4 ? same_end : (cb->index_next++ & 3);
       cb->index_addr[slot] = index_addr;
       cb->index_len[slot] = index_buffer_length;
       struct kosm_s_index_base *b = (void *)s_reserve(cb, sizeof(*b));
@@ -2489,7 +2540,19 @@ mtl_signal_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
 void
 mtl_wait_for_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
 {
-   queue_event(queue, KOSM_OP_QUEUE_WAIT, event, value);
+   struct kosm_queue *q = queue;
+   struct kosm_sync *s = event;
+   /* Only skip when the host has already published completion into the shared
+    * events table (guaranteeing all prior GPU work up to `value` finished).
+    * Skipping avoids a redundant ring_lock + QUEUE_WAIT that would split host
+    * commit coalescing. Still reap finished earlier waits on this queue. */
+   if (s->kind == KOSM_SYNC_SHARED_EVENT &&
+       LOAD_ACQ(&s->n.dev->k.events[s->slot]) >= sync_slot_value(s, value)) {
+      if (q->open_waits.size)
+         (void)kosm_queue_is_open(q);
+      return;
+   }
+   queue_event(q, KOSM_OP_QUEUE_WAIT, s, value);
 }
 
 /* A command buffer that could not be recorded whole is never handed to the
@@ -2590,8 +2653,12 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       const bool want = (feedback && last) || stamped;
       /* W6: at most compl_count commits with feedback in flight. Reserve the
        * credit atomically with the capacity check under queue_lock so two
-       * queues cannot both claim the last slot. */
+       * queues cannot both claim the last slot. Reuse free_pending under the
+       * same lock acquisition when available. */
+      const bool pool_reuse = kosm_reset_pool_enabled();
       bool reserved_feedback = false;
+      bool checked_free = false;
+      struct kosm_pending *p = NULL;
       if (want) {
          for (;;) {
             pthread_mutex_lock(&dev->queue_lock);
@@ -2600,6 +2667,13 @@ mtl_command_queue_commit(mtl_command_queue *queue,
             if (room) {
                dev->feedback_in_flight++;
                reserved_feedback = true;
+               if (pool_reuse) {
+                  checked_free = true;
+                  if (util_dynarray_num_elements(&dev->free_pending,
+                                                 struct kosm_pending *) > 0)
+                     p = util_dynarray_pop(&dev->free_pending,
+                                           struct kosm_pending *);
+               }
             }
             pthread_mutex_unlock(&dev->queue_lock);
             if (room)
@@ -2610,8 +2684,7 @@ mtl_command_queue_commit(mtl_command_queue *queue,
          }
       }
 
-      struct kosm_pending *p = NULL;
-      if (kosm_reset_pool_enabled()) {
+      if (!p && !checked_free && pool_reuse) {
          pthread_mutex_lock(&dev->queue_lock);
          if (util_dynarray_num_elements(&dev->free_pending,
                                         struct kosm_pending *) > 0)
@@ -2655,17 +2728,23 @@ mtl_command_queue_commit(mtl_command_queue *queue,
       uint32_t words[4 + 2 * 16];
       struct kosm_commit *c = (void *)words;
       struct kosm_ref *refs = (void *)(c + 1);
+      struct kosm_rec *recs[16];
+      uint32_t nrecs = 0;
       bool has_as = false;
       for (uint32_t i = 0; i < n; i++) {
          refs[i] = cbs[i]->first;
          if (!cbs[i]->failed && cbs[i]->has_as)
             has_as = true;
-         if (cbs[i]->rec) {
-            pthread_mutex_lock(&dev->life_lock);
-            cbs[i]->rec->in_flight++;
-            pthread_mutex_unlock(&dev->life_lock);
-            util_dynarray_append(&p->recs, cbs[i]->rec);
-         }
+         if (cbs[i]->rec)
+            recs[nrecs++] = cbs[i]->rec;
+      }
+      if (nrecs) {
+         pthread_mutex_lock(&dev->life_lock);
+         for (uint32_t i = 0; i < nrecs; i++)
+            recs[i]->in_flight++;
+         pthread_mutex_unlock(&dev->life_lock);
+         for (uint32_t i = 0; i < nrecs; i++)
+            util_dynarray_append(&p->recs, recs[i]);
       }
 
       pthread_mutex_lock(&dev->ring_lock);
