@@ -215,7 +215,7 @@ kk_deps = [
 ]
 if kk_air
   kk_deps += [idep_air]
-  if host_machine.system() != 'windows'
+  if host_machine.system() not in ['windows', 'darwin']
     kk_deps += [dep_libdrm]
   endif
 endif
