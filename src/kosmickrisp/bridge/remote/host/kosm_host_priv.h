@@ -553,6 +553,7 @@ struct kh_queue {
    pthread_mutex_t lock;
    pthread_cond_t cond;
    struct kh_work *head, *tail;
+   _Atomic bool head_coalesceable;    /* q->head is a normal KOSM_OP_COMMIT (updated under q->lock) */
    _Atomic bool stop;
    /* ring thread (or kvk-decode for Split-ICD contexts) */
    _Atomic uint64_t handed;           /* last commit_no handed */
@@ -594,6 +595,15 @@ struct kh_queue {
    struct kh_feedback fb[KH_WINDOW];  /* fixed per-in-flight feedback slots (commit_no % KH_WINDOW) */
    struct kh_as2_taken *taken, **taken_tail; /* RT v2 builds of commits not completed (ctx->compl_lock) */
 };
+
+static inline void
+kh_queue_sync_head_coalesceable(struct kh_queue *q)
+{
+   const struct kh_work *h = q->head;
+   const bool coal =
+      h && h->op == KOSM_OP_COMMIT && !(h->flags & KH_COMMIT_BINDS);
+   atomic_store_explicit(&q->head_coalesceable, coal, memory_order_release);
+}
 
 /* A commit given up more than KH_WINDOW past the queue's last completed one. */
 struct kh_late_done {

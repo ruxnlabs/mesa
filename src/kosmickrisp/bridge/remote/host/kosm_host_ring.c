@@ -947,6 +947,7 @@ encode_main(void *arg)
          q->head = w->next;
          if (!q->head)
             q->tail = NULL;
+         kh_queue_sync_head_coalesceable(q);
       }
       const bool stop = q->stop;
       pthread_mutex_unlock(&q->lock);
@@ -999,16 +1000,22 @@ encode_main(void *arg)
          if (q->coalesce.commit_count > 0) {
             bool adaptive_idle = false;
             const uint32_t target = kh_queue_coalesce_target(q, &adaptive_idle);
+            const uint32_t batch_cap =
+               adaptive_idle ? KH_COALESCE_DEFAULT_COMMITS : target;
             const uint64_t first_no = q->coalesce.commits[0].commit_no;
             const uint64_t last_no =
                q->coalesce.commits[q->coalesce.commit_count - 1].commit_no;
             const uint64_t wait_max =
                atomic_load_explicit(&q->show_wait_max, memory_order_acquire);
-            if (adaptive_idle)
+            /* On an idle queue (in_flight == 0), flush a lone commit right away,
+             * but if another coalesceable commit is already queued on q->head,
+             * keep coalescing instead of emitting an extra Metal commit. */
+            if (adaptive_idle && q->coalesce.commit_count == 1 &&
+                !atomic_load_explicit(&q->head_coalesceable, memory_order_acquire))
                kh_coalesce_flush(q, KH_FLUSH_ADAPTIVE_IDLE);
-            else if (target <= 1)
+            else if (!adaptive_idle && target <= 1)
                kh_coalesce_flush(q, KH_FLUSH_DISABLED);
-            else if (q->coalesce.commit_count >= target)
+            else if (q->coalesce.commit_count >= batch_cap)
                kh_coalesce_flush(q, KH_FLUSH_MAX_COMMITS);
             else if (q->coalesce.stream_records >= KH_COALESCE_MAX_RECORDS)
                kh_coalesce_flush(q, KH_FLUSH_MAX_RECORDS);

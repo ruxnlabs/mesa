@@ -2630,6 +2630,7 @@ kh_staged_flush(struct kh_ctx *c)
    else
       q->head = head;
    q->tail = tail;
+   kh_queue_sync_head_coalesceable(q);
    pthread_cond_signal(&q->cond);
    pthread_mutex_unlock(&q->lock);
 }
@@ -2658,6 +2659,7 @@ hand(struct kh_ctx *c, uint32_t queue, struct kh_work *w)
    else
       q->head = w;
    q->tail = w;
+   kh_queue_sync_head_coalesceable(q);
    pthread_cond_signal(&q->cond);
    pthread_mutex_unlock(&q->lock);
    return KOSM_ERR_NONE;
@@ -2731,7 +2733,10 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
     * staged is of this queue, or was handed over above */
    if (flags & KOSM_COMMIT_AS)
       w->as_seq = ++c->as_seq;
-   const uint32_t max_c = kh_queue_coalesce_target(&c->q[queue], NULL);
+   /* Stage back-to-back normal commits within one ring pass whenever coalescing
+    * is enabled (even when in_flight == 0) so bursts arrive on q->head together
+    * and the encode thread's idle lookahead can coalesce them in one submit. */
+   const uint32_t max_c = kh_commit_coalesce_max();
    if (!sparse && max_c > 1) {
       if (c->staged_head &&
           (c->staged_count >= max_c || c->staged_cmds + count > KH_COALESCE_MAX_CMDS))
@@ -6346,6 +6351,7 @@ commit_part(struct kh_stream *s)
    struct kh_allocator *next = allocator_take(q);
    if (!next)
       return;
+   /* Fresh per-part MTL4CommitOptions (see kh_coalesce_flush comment). */
    mtl_commit_options *opt = mtl_new_commit_options();
    if (!opt) {
       allocator_give(next);
@@ -6586,6 +6592,11 @@ kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
       fi->prefix_end = q->coalesce.commits[i].prefix_end;
    }
    struct kh_feedback *f0 = &q->fb[first_no % KH_WINDOW];
+   /* Allocate fresh MTL4CommitOptions per submission: on Metal 4 (verified on
+    * Apple M6, macOS 27.3.1), commit:count:options: consumes/drains registered
+    * feedback handlers on the first commit so reusing an options object without
+    * re-adding a handler silently drops feedback; re-adding relies on that
+    * undocumented drain behavior (no public reset API) and showed no speedup. */
    mtl_commit_options *opt = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(opt, feedback, f0);
    mtl_command_queue_commit(q->mtl_queue, q->coalesce.cmds, cmd_count, opt);
@@ -6944,6 +6955,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    f->commit_no = w->commit_no;
    f->prefix_start = batch.gpu_start;
    f->prefix_end = batch.gpu_end;
+   /* Fresh per-commit MTL4CommitOptions (see kh_coalesce_flush comment). */
    mtl_commit_options *opt = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(opt, feedback, f);
    mtl_command_queue_commit(q->mtl_queue, batch.cmds, batch.count, opt);
