@@ -34,6 +34,7 @@
 
 #include "kosm_drm.h"
 #include "kosm_vk_proto.h"
+#include "ks_ring_helpers.h"
 #include "ks_entrypoints.h"
 
 #define KS_LOAD_ACQ(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
@@ -51,10 +52,25 @@
 #define KS_QUERY_STATE_RESET     0u
 #define KS_QUERY_STATE_WRITTEN   1u
 
-#define KS_CHUNK_SIZE            (128u * 1024u)
-#define KS_CHUNK_TAIL_RESERVE    16u
-#define KS_SLAB_CHUNKS           32u
-#define KS_STREAM_SLAB_SIZE      (KS_CHUNK_SIZE * KS_SLAB_CHUNKS)
+#define KS_SMALL_CHUNK_SIZE            (4u * 1024u)
+#define KS_SMALL_SLAB_CHUNKS           512u
+#define KS_SMALL_STREAM_SLAB_SIZE      (KS_SMALL_CHUNK_SIZE * KS_SMALL_SLAB_CHUNKS)
+#define KS_MAX_SMALL_STREAM_SLABS_SOFT 4u
+
+#define KS_CHUNK_SIZE                  (128u * 1024u)
+#define KS_CHUNK_TAIL_RESERVE          16u
+#define KS_SLAB_CHUNKS                 32u
+#define KS_STREAM_SLAB_SIZE            (KS_CHUNK_SIZE * KS_SLAB_CHUNKS)
+#define KS_SLAB_MASK_WORDS_MAX         8u
+
+static_assert(KS_SLAB_CHUNKS <= KS_SLAB_MASK_WORDS_MAX * 64u,
+              "KS_SLAB_CHUNKS exceeds slab bitmap capacity");
+static_assert(KS_SMALL_SLAB_CHUNKS <= KS_SLAB_MASK_WORDS_MAX * 64u,
+              "KS_SMALL_SLAB_CHUNKS exceeds slab bitmap capacity");
+static_assert(KS_SMALL_CHUNK_SIZE > KS_CHUNK_TAIL_RESERVE,
+              "KS_SMALL_CHUNK_SIZE must exceed tail reserve");
+static_assert((KS_SMALL_STREAM_SLAB_SIZE % KOSM_HOST_PAGE) == 0u,
+              "KS_SMALL_STREAM_SLAB_SIZE must be host-page aligned");
 
 #define KS_MEM_SLAB_SIZE         (16u * 1024u * 1024u)
 #define KS_MEM_SLAB_ALIGN        16384u
@@ -96,13 +112,26 @@ ks_is_surface_format(VkFormat format)
           format == VK_FORMAT_R8G8B8A8_SRGB;
 }
 
+struct ks_retired_chunk {
+   struct list_head link;
+   struct ks_stream_slab *slab;
+   uint32_t idx;
+   uint64_t ring_pos;
+};
+
 struct ks_stream_slab {
    struct list_head link;
    uint32_t region_id;
    uint32_t serial;
    uint8_t *cpu;
    uint32_t size;
-   uint32_t free_mask;
+   uint32_t chunk_size;
+   uint32_t chunk_count;
+   uint32_t free_count;
+   uint32_t mask_words;
+   bool is_small;
+   uint64_t free_mask[KS_SLAB_MASK_WORDS_MAX];
+   struct ks_retired_chunk retired_nodes[];
 };
 
 struct ks_chunk_ref {
@@ -110,14 +139,8 @@ struct ks_chunk_ref {
    uint32_t idx;
    uint32_t region_id;
    uint32_t offset;
+   uint32_t size;
    uint8_t *cpu;
-};
-
-struct ks_retired_chunk {
-   struct list_head link;
-   struct ks_stream_slab *slab;
-   uint32_t idx;
-   uint64_t ring_pos;
 };
 
 struct ks_retired_region {
@@ -155,6 +178,8 @@ struct ks_ctx {
 
    mtx_t ring_lock;
    uint64_t head;
+   uint64_t published_head;
+   uint64_t cached_tail;
    uint32_t unpublished;
    bool vk_split_active;
    bool lost;
@@ -178,6 +203,9 @@ struct ks_ctx {
    struct list_head stream_slabs;
    uint32_t stream_slab_count;
    struct list_head retired_chunks;
+   struct list_head small_stream_slabs;
+   uint32_t small_stream_slab_count;
+   struct list_head retired_small_chunks;
    struct list_head retired_regions;
 
    mtx_t id_lock;
@@ -552,6 +580,8 @@ int ks_wait_timed(struct ks_ctx *ctx, uint32_t what, uint32_t index,
                   uint64_t value, int64_t timeout_ns, struct ks_wait_stats *stats);
 int ks_wait(struct ks_ctx *ctx, uint32_t what, uint32_t index, uint64_t value,
             int64_t timeout_ns);
+int ks_wait_nopub(struct ks_ctx *ctx, uint32_t what, uint32_t index,
+                  uint64_t value, int64_t timeout_ns);
 void ks_wait_consumed(struct ks_ctx *ctx, uint64_t ring_pos);
 
 VkResult ks_send_init(struct ks_ctx *ctx, void **reply_copy_out,
@@ -570,6 +600,7 @@ uint64_t ks_send_destroy(struct ks_ctx *ctx, uint32_t op, uint32_t dev_id,
                          uint32_t obj_id);
 
 int ks_chunk_alloc(struct ks_ctx *ctx, struct ks_chunk_ref *out);
+int ks_chunk_alloc_small(struct ks_ctx *ctx, struct ks_chunk_ref *out);
 void ks_chunk_free(struct ks_ctx *ctx, const struct ks_chunk_ref *ref,
                    uint64_t wait_ring_pos);
 

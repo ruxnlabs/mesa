@@ -149,7 +149,7 @@ ks_BindBufferMemory(VkDevice _device,
    KS_FROM_HANDLE(ks_buffer, buf, _buffer);
    KS_FROM_HANDLE(ks_device_memory, mem, _memory);
 
-   buf->bda = 0;
+   KS_STORE_REL(&buf->bda, 0);
    uint64_t wire_offset = mem->slab_offset + memoryOffset;
    struct kvk_op_bind_mem op = {
       .hdr = { .op = KVK_OP_BIND_BUFFER_MEM, .flags = 0, .size = sizeof(op) },

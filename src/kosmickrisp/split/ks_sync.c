@@ -294,8 +294,6 @@ ks_WaitForFences(VkDevice _device,
             continue;
          if (!ks_ctx_ok(ctx))
             return VK_ERROR_DEVICE_LOST;
-         if (timeout == 0)
-            return VK_TIMEOUT;
 
          int64_t rem = -1;
          if (end != UINT64_MAX) {
@@ -306,7 +304,7 @@ ks_WaitForFences(VkDevice _device,
             rem = (diff > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)diff;
          }
 
-         int ret = ks_wait(ctx, KOSM_WAIT_EVENT, f->event_slot, f->target_val, rem);
+         int ret = ks_wait_nopub(ctx, KOSM_WAIT_EVENT, f->event_slot, f->target_val, rem);
          if (ret == -ETIME)
             return VK_TIMEOUT;
          if (ret != 0)
@@ -329,8 +327,6 @@ ks_WaitForFences(VkDevice _device,
       }
       if (!ks_ctx_ok(ctx))
          return VK_ERROR_DEVICE_LOST;
-      if (timeout == 0)
-         return VK_TIMEOUT;
       uint64_t now = ks_now_ns();
       if (now >= end)
          return VK_TIMEOUT;
@@ -624,8 +620,6 @@ ks_WaitSemaphores(VkDevice _device,
             continue;
          if (!ks_ctx_ok(ctx))
             return VK_ERROR_DEVICE_LOST;
-         if (timeout == 0)
-            return VK_TIMEOUT;
 
          int64_t rem = -1;
          if (end != UINT64_MAX) {
@@ -636,7 +630,7 @@ ks_WaitSemaphores(VkDevice _device,
             rem = (diff > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)diff;
          }
 
-         int ret = ks_wait(ctx, KOSM_WAIT_EVENT, sem->event_slot, val, rem);
+         int ret = ks_wait_nopub(ctx, KOSM_WAIT_EVENT, sem->event_slot, val, rem);
          if (ret == -ETIME)
             return VK_TIMEOUT;
          if (ret != 0)
@@ -655,8 +649,6 @@ ks_WaitSemaphores(VkDevice _device,
       }
       if (!ks_ctx_ok(ctx))
          return VK_ERROR_DEVICE_LOST;
-      if (timeout == 0)
-         return VK_TIMEOUT;
       uint64_t now = ks_now_ns();
       if (now >= end)
          return VK_TIMEOUT;
@@ -779,7 +771,8 @@ ks_submit_one(struct ks_queue *q,
               uint32_t cb_count, struct ks_command_buffer *const *cbs,
               uint32_t signal_count, const struct kvk_sem_op *signals,
               struct ks_semaphore *const *signal_sems,
-              struct ks_fence *fence)
+              struct ks_fence *fence,
+              bool publish_last)
 {
    struct ks_ctx *ctx = q->dev->ctx;
 
@@ -807,8 +800,11 @@ ks_submit_one(struct ks_queue *q,
                        w_n * (uint32_t)sizeof(struct kvk_sem_op) +
                        chunk_cbs * (uint32_t)sizeof(struct kosm_ref) +
                        s_n * (uint32_t)sizeof(struct kvk_sem_op);
-      if (total > KS_MAX_RING_RECORD_BYTES)
+      if (total > KS_MAX_RING_RECORD_BYTES) {
+         if (cb_done > 0)
+            ks_ring_publish(ctx);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
 
       uint8_t buf[KS_MAX_RING_RECORD_BYTES];
       q->commit_no++;
@@ -870,7 +866,8 @@ ks_submit_one(struct ks_queue *q,
                struct ks_query_pool *qp = qop->pool;
                if (!qp || !qp->shadow || qop->first_query >= qp->query_count)
                   continue;
-               uint32_t end = MIN2(qp->query_count, qop->first_query + qop->query_count);
+               uint32_t end = qop->first_query +
+                              MIN2(qp->query_count - qop->first_query, qop->query_count);
                mtx_lock(&qp->lock);
                if (qop->is_reset) {
                   for (uint32_t qi = qop->first_query; qi < end; qi++) {
@@ -893,7 +890,7 @@ ks_submit_one(struct ks_queue *q,
          dst += s_n * sizeof(struct kvk_sem_op);
       }
 
-      uint64_t ring_pos = ks_ring_write(ctx, buf, total, is_last);
+      uint64_t ring_pos = ks_ring_write(ctx, buf, total, is_last && publish_last);
       for (uint32_t i = 0; i < chunk_cbs; i++)
          cbs[cb_done + i]->last_submit_pos = ring_pos;
 
@@ -915,7 +912,7 @@ ks_QueueSubmit(VkQueue _queue,
    if (submitCount == 0) {
       if (!fence)
          return VK_SUCCESS;
-      return ks_submit_one(q, 0, NULL, 0, NULL, 0, NULL, NULL, fence);
+      return ks_submit_one(q, 0, NULL, 0, NULL, 0, NULL, NULL, fence, true);
    }
 
    for (uint32_t i = 0; i < submitCount; i++) {
@@ -950,6 +947,8 @@ ks_QueueSubmit(VkQueue _queue,
       if ((s->waitSemaphoreCount && !waits) ||
           (s->signalSemaphoreCount && (!signals || !sig_sems)) ||
           (s->commandBufferCount && !cbs)) {
+         if (i > 0)
+            ks_ring_publish(q->dev->ctx);
          if (waits != stack_waits) free(waits);
          if (signals != stack_signals) free(signals);
          if (sig_sems != stack_sig_sems) free(sig_sems);
@@ -1002,15 +1001,18 @@ ks_QueueSubmit(VkQueue _queue,
                                    w_out, waits,
                                    s->commandBufferCount, cbs,
                                    s->signalSemaphoreCount, signals, sig_sems,
-                                   (i == submitCount - 1) ? fence : NULL);
+                                   (i == submitCount - 1) ? fence : NULL,
+                                   i == submitCount - 1);
 
       if (waits != stack_waits) free(waits);
       if (signals != stack_signals) free(signals);
       if (sig_sems != stack_sig_sems) free(sig_sems);
       if (cbs != stack_cbs) free(cbs);
 
-      if (res != VK_SUCCESS)
+      if (res != VK_SUCCESS) {
+         ks_ring_publish(q->dev->ctx);
          return res;
+      }
    }
 
    return VK_SUCCESS;
@@ -1028,7 +1030,7 @@ ks_QueueSubmit2(VkQueue _queue,
    if (submitCount == 0) {
       if (!fence)
          return VK_SUCCESS;
-      return ks_submit_one(q, 0, NULL, 0, NULL, 0, NULL, NULL, fence);
+      return ks_submit_one(q, 0, NULL, 0, NULL, 0, NULL, NULL, fence, true);
    }
 
    for (uint32_t i = 0; i < submitCount; i++) {
@@ -1056,6 +1058,8 @@ ks_QueueSubmit2(VkQueue _queue,
       if ((s->waitSemaphoreInfoCount && !waits) ||
           (s->signalSemaphoreInfoCount && (!signals || !sig_sems)) ||
           (s->commandBufferInfoCount && !cbs)) {
+         if (i > 0)
+            ks_ring_publish(q->dev->ctx);
          if (waits != stack_waits) free(waits);
          if (signals != stack_signals) free(signals);
          if (sig_sems != stack_sig_sems) free(sig_sems);
@@ -1106,15 +1110,18 @@ ks_QueueSubmit2(VkQueue _queue,
                                    w_out, waits,
                                    s->commandBufferInfoCount, cbs,
                                    s->signalSemaphoreInfoCount, signals, sig_sems,
-                                   (i == submitCount - 1) ? fence : NULL);
+                                   (i == submitCount - 1) ? fence : NULL,
+                                   i == submitCount - 1);
 
       if (waits != stack_waits) free(waits);
       if (signals != stack_signals) free(signals);
       if (sig_sems != stack_sig_sems) free(sig_sems);
       if (cbs != stack_cbs) free(cbs);
 
-      if (res != VK_SUCCESS)
+      if (res != VK_SUCCESS) {
+         ks_ring_publish(q->dev->ctx);
          return res;
+      }
    }
 
    return VK_SUCCESS;
@@ -1129,6 +1136,6 @@ ks_QueueBindSparse(VkQueue _queue,
    KS_FROM_HANDLE(ks_queue, q, _queue);
    KS_FROM_HANDLE(ks_fence, fence, _fence);
    if (bindInfoCount == 0 && fence)
-      return ks_submit_one(q, 0, NULL, 0, NULL, 0, NULL, NULL, fence);
+      return ks_submit_one(q, 0, NULL, 0, NULL, 0, NULL, NULL, fence, true);
    return VK_ERROR_FEATURE_NOT_PRESENT;
 }

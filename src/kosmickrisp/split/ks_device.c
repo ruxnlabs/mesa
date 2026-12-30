@@ -271,7 +271,7 @@ ks_QueueWaitIdle(VkQueue _queue)
    if (q->commit_no == 0)
       return ks_ctx_ok(ctx) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
 
-   int ret = ks_wait(ctx, KOSM_WAIT_QUEUE, q->queue_index, q->commit_no, -1);
+   int ret = ks_wait_nopub(ctx, KOSM_WAIT_QUEUE, q->queue_index, q->commit_no, -1);
    return ret == 0 ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
 }
 

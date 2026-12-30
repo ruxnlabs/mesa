@@ -68,7 +68,7 @@ ks_send_mem_release(struct ks_ctx *ctx, uint32_t dev_id, uint32_t mem_id)
       .dev_id = dev_id,
       .mem_id = mem_id,
    };
-   return ks_ring_write(ctx, &rec, sizeof(rec), true);
+   return ks_ring_write(ctx, &rec, sizeof(rec), false);
 }
 
 static struct ks_mem_slab *

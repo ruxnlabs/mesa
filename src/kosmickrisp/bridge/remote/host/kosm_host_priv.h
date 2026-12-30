@@ -884,6 +884,22 @@ struct kosm_host {
    uint64_t encode_cpu_reported;         /* kosm_host_stats' last (ctx_lock) */
 };
 
+/* Dekker check for waking kosm-ring via kick_pipe after a release store to
+ * reap_seq / vk_unpin_seq. Matches Windows vk_split_should_ring_doorbell's
+ * dp != NULL && magic == KOSM_MAGIC guard. */
+static inline bool
+kh_helper_sleeping(const struct kosm_host *h)
+{
+   if (!h || !h->dp)
+      return false;
+   atomic_thread_fence(memory_order_seq_cst);
+   if (atomic_load_explicit((_Atomic uint32_t *)&h->dp->magic,
+                            memory_order_acquire) != KOSM_MAGIC)
+      return false;
+   return atomic_load_explicit((_Atomic uint32_t *)&h->dp->helper_sleeping,
+                               memory_order_acquire) != 0u;
+}
+
 /* kosm_host_ring.c */
 void kh_log(struct kosm_host *h, int level, const char *fmt, ...)
    __attribute__((format(printf, 3, 4)));
