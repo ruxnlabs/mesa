@@ -17,6 +17,9 @@
 #include "kosmickrisp/compiler/nir_to_msl.h"
 
 #include "compiler/nir/nir.h"
+#include "compiler/nir/nir_serialize.h"
+#include "util/hash_table.h"
+#include "util/mesa-blake3.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
 
@@ -33,6 +36,7 @@ kk_rt_device_init(struct kk_device *dev)
    dev->rt.indirect_prep = NULL;
    dev->rt.indirect_prep_tried = false;
    dev->rt.next_shader_id = KK_RT_SHADER_ID_FIRST - 1u;
+   dev->rt.shaders = NULL;
    dev->rt.next_pipeline_cookie = 0u;
 }
 
@@ -44,7 +48,75 @@ kk_rt_device_finish(struct kk_device *dev)
       dev->rt.indirect_prep = NULL;
    }
    dev->rt.indirect_prep_tried = false;
+   _mesa_hash_table_destroy(dev->rt.shaders, NULL); /* and its contents */
    simple_mtx_destroy(&dev->rt.lock);
+}
+
+static uint32_t
+known_shader_hash(const void *key)
+{
+   return *(const uint32_t *)key;
+}
+
+static bool
+known_shader_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(((struct kk_rt_known_shader *)0)->key)) == 0;
+}
+
+/* Finds the shader by what it does, or gives it the next ID. */
+static struct kk_rt_known_shader *
+kk_rt_know_shader(struct kk_device *dev, const nir_shader *nir,
+                  const struct vk_pipeline_robustness_state *rs)
+{
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, true);
+   /* Its descriptors are lowered by these later. */
+   const uint32_t robustness[] = {
+      rs->storage_buffers, rs->uniform_buffers, rs->vertex_inputs, rs->images,
+      rs->null_storage_buffer_descriptor, rs->null_uniform_buffer_descriptor};
+   blob_write_bytes(&blob, robustness, sizeof(robustness));
+   uint8_t key[32];
+   const bool whole = !blob.out_of_memory;
+   if (whole)
+      _mesa_blake3_compute(blob.data, blob.size, key);
+   blob_finish(&blob);
+   if (!whole)
+      return NULL;
+
+   struct kk_rt_known_shader *known = NULL;
+   simple_mtx_lock(&dev->rt.lock);
+   if (!dev->rt.shaders)
+      dev->rt.shaders = _mesa_hash_table_create(NULL, known_shader_hash,
+                                                known_shader_equal);
+   if (dev->rt.shaders) {
+      struct hash_entry *e = _mesa_hash_table_search(dev->rt.shaders, key);
+      if (e) {
+         known = e->data;
+      } else if ((known = rzalloc(dev->rt.shaders, struct kk_rt_known_shader))) {
+         memcpy(known->key, key, sizeof(key));
+         known->id = p_atomic_inc_return(&dev->rt.next_shader_id);
+         _mesa_hash_table_insert(dev->rt.shaders, known->key, known);
+      }
+   }
+   simple_mtx_unlock(&dev->rt.lock);
+   return known;
+}
+
+uint32_t
+kk_rt_resume_ids(struct kk_device *dev, struct kk_rt_known_shader *known,
+                 uint32_t count)
+{
+   simple_mtx_lock(&dev->rt.lock);
+   if (known->resume_count != count) {
+      known->first_resume_id =
+         p_atomic_add_return(&dev->rt.next_shader_id, count) - count + 1u;
+      known->resume_count = count;
+   }
+   const uint32_t first = known->first_resume_id;
+   simple_mtx_unlock(&dev->rt.lock);
+   return first;
 }
 
 static mtl_compute_pipeline_state *
@@ -196,7 +268,10 @@ kk_rt_init_stages(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
 
       dst->nir = nir;
       dst->stage = nir->info.stage;
-      dst->shader_id = p_atomic_inc_return(&dev->rt.next_shader_id);
+      dst->known = kk_rt_know_shader(dev, nir, &dst->robustness);
+      if (!dst->known)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      dst->shader_id = dst->known->id;
 
       if (pipeline->is_library &&
           dst->stage != MESA_SHADER_ANY_HIT &&
@@ -215,6 +290,7 @@ kk_rt_init_stages(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
 
             dst->stage = src->stage;
             dst->shader_id = src->shader_id;
+            dst->known = src->known;
             dst->stack_size = src->stack_size;
             dst->robustness = src->robustness;
             if (src->nir) {
@@ -604,26 +680,33 @@ kk_rt_copy_sbt_region(const VkStridedDeviceAddressRegionKHR *src)
    };
 }
 
-static void
-kk_rt_compute_worker_budget(const struct kk_cmd_buffer *cmd,
+static bool
+kk_rt_compute_worker_budget(struct kk_cmd_buffer *cmd,
                             const struct kk_rt_pipeline *pipeline,
                             uint32_t *stack_stride_out,
                             uint32_t *max_workers_out)
 {
-   const uint64_t max_stride =
-      (uint64_t)(KK_RT_MAX_SCRATCH_BYTES / KK_RT_LOCAL_SIZE) & ~15ull;
-   const uint64_t max_call_stack = max_stride - KK_RT_WORKER_HEADER_SIZE;
-
    uint64_t call_stack = pipeline->default_stack_size;
    if (cmd->state.rt.stack_size_set)
       call_stack = MAX2((uint64_t)cmd->state.rt.stack_size,
                         (uint64_t)pipeline->min_stack_size);
 
-   call_stack = CLAMP(call_stack, 256ull, max_call_stack);
+   call_stack = MAX2(call_stack, 256ull);
 
-   uint64_t stride64 = align64(KK_RT_WORKER_HEADER_SIZE + call_stack, 16ull);
-   stride64 = MIN2(stride64, max_stride);
-   uint32_t stack_stride = (uint32_t)stride64;
+   const uint64_t stride64 =
+      align64(KK_RT_WORKER_HEADER_SIZE + call_stack, 16ull);
+   /* A program may ask for far more than its shaders can use. Only what the
+    * pipeline itself says it needs has to fit. */
+   const uint64_t need = MIN2(call_stack, (uint64_t)pipeline->default_stack_size);
+   if (!pipeline->inline_calls &&
+       KK_RT_WORKER_HEADER_SIZE + need > KK_RT_MAX_STACK_STRIDE) {
+      mesa_loge("kk: a ray tracing stack of %" PRIu64 " bytes, more than %u",
+                need, KK_RT_MAX_STACK_STRIDE);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+   const uint32_t stack_stride =
+      (uint32_t)MIN2(stride64, KK_RT_MAX_STACK_STRIDE);
 
    uint32_t cap_workers = KK_RT_MAX_SCRATCH_BYTES / stack_stride;
    cap_workers &= ~(KK_RT_LOCAL_SIZE - 1u);
@@ -632,6 +715,7 @@ kk_rt_compute_worker_budget(const struct kk_cmd_buffer *cmd,
 
    *stack_stride_out = stack_stride;
    *max_workers_out = MIN2(cap_workers, KK_RT_MAX_WORKERS);
+   return true;
 }
 
 static uint64_t
@@ -699,7 +783,8 @@ kk_CmdTraceRaysKHR(
 
    uint32_t stack_stride = 0;
    uint32_t max_workers = 0;
-   kk_rt_compute_worker_budget(cmd, pipeline, &stack_stride, &max_workers);
+   if (!kk_rt_compute_worker_budget(cmd, pipeline, &stack_stride, &max_workers))
+      return;
 
    /* Overflow-safe total invocation count clamped to max_workers. */
    const uint64_t wh = (uint64_t)width * (uint64_t)height;
@@ -709,13 +794,21 @@ kk_CmdTraceRaysKHR(
       if (total < (uint64_t)max_workers)
          active_workers = (uint32_t)total;
    }
+   if (pipeline->inline_calls)
+      active_workers = kk_rt_launch_slots(width, height, depth);
    const uint32_t groups_x = DIV_ROUND_UP(active_workers, KK_RT_LOCAL_SIZE);
    const uint32_t dispatched_workers = groups_x * KK_RT_LOCAL_SIZE;
-   const uint32_t scratch_bytes = dispatched_workers * stack_stride;
 
-   const uint64_t stack_base = kk_rt_ensure_scratch(cmd, scratch_bytes);
-   if (unlikely(!stack_base))
-      return;
+   uint64_t stack_base = 0;
+   if (!pipeline->inline_calls) {
+#if KK_REMOTE
+      if (!kk_cmd_ensure_mesh_replay_event(cmd))
+         return;
+#endif
+      stack_base = kk_rt_ensure_scratch(cmd, dispatched_workers * stack_stride);
+      if (unlikely(!stack_base))
+         return;
+   }
 
    struct kk_rt_dispatch_params params = {
       .raygen = kk_rt_copy_sbt_region(pRaygenShaderBindingTable),
@@ -774,19 +867,13 @@ kk_CmdTraceRaysKHR(
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-kk_CmdTraceRaysIndirectKHR(
-   VkCommandBuffer commandBuffer,
-   const VkStridedDeviceAddressRegionKHR *pRaygenShaderBindingTable,
-   const VkStridedDeviceAddressRegionKHR *pMissShaderBindingTable,
-   const VkStridedDeviceAddressRegionKHR *pHitShaderBindingTable,
-   const VkStridedDeviceAddressRegionKHR *pCallableShaderBindingTable,
-   VkDeviceAddress indirectDeviceAddress)
+/* The launch size is at dims_addr. The shader binding tables come from
+ * tables, or from a VkTraceRaysIndirectCommand2KHR at tables_addr. */
+static void
+kk_rt_trace_indirect(struct kk_cmd_buffer *cmd,
+                     const struct kk_rt_sbt_region tables[4],
+                     uint64_t tables_addr, uint64_t dims_addr)
 {
-   if (indirectDeviceAddress == 0)
-      return;
-
-   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_rt_pipeline *pipeline = cmd->state.rt.pipeline;
    if (unlikely(!pipeline || !pipeline->uber_pso))
@@ -799,42 +886,37 @@ kk_CmdTraceRaysIndirectKHR(
    }
 
    cmd->rt_used = true;
+#if KK_REMOTE
+   /* The size and the tables are put into the commands' own memory. */
+   if (!kk_cmd_ensure_mesh_replay_event(cmd))
+      return;
+#endif
 
    uint32_t stack_stride = 0;
    uint32_t max_workers = 0;
-   kk_rt_compute_worker_budget(cmd, pipeline, &stack_stride, &max_workers);
-
-   const uint32_t max_groups = max_workers / KK_RT_LOCAL_SIZE;
-   const uint32_t scratch_bytes = max_workers * stack_stride;
-
-   const uint64_t stack_base = kk_rt_ensure_scratch(cmd, scratch_bytes);
-   if (unlikely(!stack_base))
+   if (!kk_rt_compute_worker_budget(cmd, pipeline, &stack_stride, &max_workers))
       return;
+
+   uint64_t stack_base = 0;
+   if (pipeline->inline_calls) {
+      max_workers = 1u << 31;
+   } else {
+      stack_base = kk_rt_ensure_scratch(cmd, max_workers * stack_stride);
+      if (unlikely(!stack_base))
+         return;
+   }
+   const uint32_t max_groups = max_workers / KK_RT_LOCAL_SIZE;
 
    struct kk_ptr dispatch_out =
       kk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 16u);
    if (unlikely(!dispatch_out.gpu))
       return;
 
-   struct kk_rt_indirect_prep_args prep_args = {
-      .indirect_dims_addr = indirectDeviceAddress,
-      .dispatch_out_addr = dispatch_out.gpu,
-      .cond_addr = cmd->state.cond_render.address,
-      .max_groups = max_groups,
-      .local_size = KK_RT_LOCAL_SIZE,
-      .cond_enabled = cmd->state.cond_render.enabled ? 1u : 0u,
-      .cond_inverted = cmd->state.cond_render.inverted ? 1u : 0u,
-   };
-   struct kk_ptr prep_ptr =
-      kk_pool_upload(cmd, &prep_args, sizeof(prep_args), 16u);
-   if (unlikely(!prep_ptr.gpu))
-      return;
-
    struct kk_rt_dispatch_params params = {
-      .raygen = kk_rt_copy_sbt_region(pRaygenShaderBindingTable),
-      .miss = kk_rt_copy_sbt_region(pMissShaderBindingTable),
-      .hit = kk_rt_copy_sbt_region(pHitShaderBindingTable),
-      .callable = kk_rt_copy_sbt_region(pCallableShaderBindingTable),
+      .raygen = tables ? tables[0] : (struct kk_rt_sbt_region){0},
+      .miss = tables ? tables[1] : (struct kk_rt_sbt_region){0},
+      .hit = tables ? tables[2] : (struct kk_rt_sbt_region){0},
+      .callable = tables ? tables[3] : (struct kk_rt_sbt_region){0},
       .stack_base = stack_base,
       .stack_stride = stack_stride,
       .max_workers = max_workers,
@@ -842,10 +924,27 @@ kk_CmdTraceRaysIndirectKHR(
       .launch_height = 0,
       .launch_depth = 0,
       .max_recursion_depth = pipeline->max_recursion_depth,
-      .indirect_dims_addr = indirectDeviceAddress,
+      .indirect_dims_addr = dims_addr,
    };
    struct kk_ptr params_ptr = kk_pool_upload(cmd, &params, sizeof(params), 16u);
    if (unlikely(!params_ptr.gpu))
+      return;
+
+   struct kk_rt_indirect_prep_args prep_args = {
+      .indirect_dims_addr = dims_addr,
+      .dispatch_out_addr = dispatch_out.gpu,
+      .cond_addr = cmd->state.cond_render.address,
+      .max_groups = max_groups,
+      .local_size = KK_RT_LOCAL_SIZE,
+      .cond_enabled = cmd->state.cond_render.enabled ? 1u : 0u,
+      .cond_inverted = cmd->state.cond_render.inverted ? 1u : 0u,
+      .tables_addr = tables_addr,
+      .params_out_addr = tables_addr ? params_ptr.gpu : 0u,
+      .thread_per_slot = pipeline->inline_calls ? 1u : 0u,
+   };
+   struct kk_ptr prep_ptr =
+      kk_pool_upload(cmd, &prep_args, sizeof(prep_args), 16u);
+   if (unlikely(!prep_ptr.gpu))
       return;
 
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
@@ -870,4 +969,41 @@ kk_CmdTraceRaysIndirectKHR(
                                                   local_size);
 
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdTraceRaysIndirectKHR(
+   VkCommandBuffer commandBuffer,
+   const VkStridedDeviceAddressRegionKHR *pRaygenShaderBindingTable,
+   const VkStridedDeviceAddressRegionKHR *pMissShaderBindingTable,
+   const VkStridedDeviceAddressRegionKHR *pHitShaderBindingTable,
+   const VkStridedDeviceAddressRegionKHR *pCallableShaderBindingTable,
+   VkDeviceAddress indirectDeviceAddress)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+
+   if (indirectDeviceAddress == 0)
+      return;
+
+   const struct kk_rt_sbt_region tables[4] = {
+      kk_rt_copy_sbt_region(pRaygenShaderBindingTable),
+      kk_rt_copy_sbt_region(pMissShaderBindingTable),
+      kk_rt_copy_sbt_region(pHitShaderBindingTable),
+      kk_rt_copy_sbt_region(pCallableShaderBindingTable),
+   };
+   kk_rt_trace_indirect(cmd, tables, 0u, indirectDeviceAddress);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
+                            VkDeviceAddress indirectDeviceAddress)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+
+   if (indirectDeviceAddress == 0)
+      return;
+
+   kk_rt_trace_indirect(
+      cmd, NULL, indirectDeviceAddress,
+      indirectDeviceAddress + offsetof(VkTraceRaysIndirectCommand2KHR, width));
 }

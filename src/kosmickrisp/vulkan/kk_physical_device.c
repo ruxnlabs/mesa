@@ -255,6 +255,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
 #endif
 #if KK_RAY_QUERY && KK_AIR
       .KHR_pipeline_library = rt_pipeline,
+      .KHR_ray_tracing_maintenance1 = rt_v2,
       .KHR_ray_tracing_pipeline = rt_pipeline,
 #endif
       .KHR_maintenance7 = true,
@@ -315,6 +316,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_multi_draw = true,
       .EXT_mutable_descriptor_type = true,
       .EXT_nested_command_buffer = true,
+#if KK_RAY_QUERY && KK_AIR
+      .EXT_pipeline_library_group_handles = rt_pipeline,
+#endif
       .EXT_post_depth_coverage = true,
       .EXT_primitive_restart_index = true,
       .EXT_primitive_topology_list_restart = true,
@@ -378,6 +382,11 @@ kk_get_device_features(
       .rayQuery = supported_extensions->KHR_ray_query,
       .rayTracingPositionFetch =
          supported_extensions->KHR_ray_tracing_position_fetch,
+      .rayTracingMaintenance1 =
+         supported_extensions->KHR_ray_tracing_maintenance1,
+      .rayTracingPipelineTraceRaysIndirect2 =
+         supported_extensions->KHR_ray_tracing_maintenance1 &&
+         supported_extensions->KHR_ray_tracing_pipeline,
       .rayTracingPipeline = supported_extensions->KHR_ray_tracing_pipeline,
       .rayTracingPipelineShaderGroupHandleCaptureReplay = false,
       .rayTracingPipelineShaderGroupHandleCaptureReplayMixed = false,
@@ -658,6 +667,10 @@ kk_get_device_features(
       .nestedCommandBuffer = true,
       .nestedCommandBufferRendering = true,
       .nestedCommandBufferSimultaneousUse = true,
+
+      /* VK_EXT_pipeline_library_group_handles */
+      .pipelineLibraryGroupHandles =
+         supported_extensions->EXT_pipeline_library_group_handles,
 
       /* VK_EXT_primitive_restart_index */
       .primitiveRestartIndex = true,

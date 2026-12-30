@@ -254,6 +254,9 @@ kk_rt_preprocess_stage(struct kk_device *dev, nir_shader *nir,
  * ------------------------------------------------------------------------ */
 
 struct kk_rt_uber_vars {
+   /* The stack is the function's own memory, not a part of the dispatch's */
+   bool local_stack;
+
    nir_variable *worker_stack_base;
    nir_variable *stack_stride;
    nir_variable *max_recursion_depth;
@@ -264,11 +267,19 @@ struct kk_rt_uber_vars {
    nir_variable *shader_record_ptr;
    nir_variable *payload_abs_offset;
 
+   /* A call that a shader asks for: the size of its frame, or 0 for none, the
+    * shader to go on with, and the payload in the frame. See emit_transfer. */
+   nir_variable *call_frame_size;
+   nir_variable *call_resume_id;
+   nir_variable *call_payload;
+
    nir_variable *launch_id;
    nir_variable *launch_size;
 
    /* Active trace_ray / hit parameters */
    nir_variable *accel_struct;
+   /* Its instances' offsets into the hit table, or 0: ask the directory */
+   nir_variable *sbt_offsets;
    nir_variable *flags;
    nir_variable *cull_mask;
    nir_variable *sbt_offset;
@@ -325,6 +336,22 @@ struct kk_rt_uber_ctx {
    bool uses_wto;
    bool uses_obj_ray;
    bool uses_pos_fetch;
+   /* Some trace has its structure from a descriptor */
+   bool uses_sbt_directory;
+
+   /* Every shader a ray calls is put in place of the trace that calls it, see
+    * plan_inline_calls. The offsets are those of the frames on the stack. */
+   bool inline_calls;
+   uint32_t inline_levels; /* of traces, the ray generation shader's are 1 */
+   uint32_t inline_callee_frame;
+   uint32_t inline_leaf_sp;
+   uint32_t inline_anyhit_sp;
+   uint32_t inline_stack_size;
+   struct {
+      nir_function *traversal_fn;
+      struct util_dynarray cases; /* hit and miss, struct kk_rt_switch_case */
+   } level[KK_RT_MAX_RECURSION_DEPTH + 1];
+   struct util_dynarray callable_cases; /* struct kk_rt_switch_case */
 
    struct util_dynarray main_cases;   /* struct kk_rt_switch_case */
    struct util_dynarray anyhit_cases; /* struct kk_rt_switch_case */
@@ -366,31 +393,128 @@ frame_addr(nir_builder *b, const struct kk_rt_uber_vars *v, nir_def *sp,
    return worker_addr_from_off(b, v, off);
 }
 
-static void
-emit_copy_32_bytes(nir_builder *b, nir_def *dst_addr, nir_def *src_addr)
+/* The stack by a byte offset from its start. */
+static nir_def *
+load_stack(nir_builder *b, const struct kk_rt_uber_vars *v,
+           unsigned num_components, unsigned bit_size, nir_def *offset,
+           unsigned align_mul, unsigned align_offset,
+           enum gl_access_qualifier access)
 {
-   nir_def *w0 = nir_load_global(b, 4, 32, src_addr, .align_mul = 16);
-   nir_def *w1 =
-      nir_load_global(b, 4, 32, nir_iadd_imm(b, src_addr, 16), .align_mul = 16);
-   nir_store_global(b, w0, dst_addr, .align_mul = 16, .write_mask = 0xf);
-   nir_store_global(b, w1, nir_iadd_imm(b, dst_addr, 16), .align_mul = 16,
-                    .write_mask = 0xf);
+   if (v->local_stack)
+      return nir_load_scratch(b, num_components, bit_size, offset,
+                              .align_mul = align_mul,
+                              .align_offset = align_offset);
+   return nir_load_global(b, num_components, bit_size,
+                          worker_addr_from_off(b, v, offset),
+                          .align_mul = align_mul, .align_offset = align_offset,
+                          .access = access);
 }
+
+static void
+store_stack(nir_builder *b, const struct kk_rt_uber_vars *v, nir_def *value,
+            nir_def *offset, unsigned align_mul, unsigned align_offset,
+            unsigned write_mask, enum gl_access_qualifier access)
+{
+   if (v->local_stack) {
+      nir_store_scratch(b, value, offset, .align_mul = align_mul,
+                        .align_offset = align_offset, .write_mask = write_mask);
+      return;
+   }
+   nir_store_global(b, value, worker_addr_from_off(b, v, offset),
+                    .align_mul = align_mul, .align_offset = align_offset,
+                    .write_mask = write_mask, .access = access);
+}
+
+static void
+copy_stack_32_bytes(nir_builder *b, const struct kk_rt_uber_vars *v,
+                    nir_def *dst, nir_def *src)
+{
+   nir_def *w0 = load_stack(b, v, 4, 32, src, 16, 0, 0);
+   nir_def *w1 = load_stack(b, v, 4, 32, nir_iadd_imm(b, src, 16), 16, 0, 0);
+   store_stack(b, v, w0, dst, 16, 0, 0xf, 0);
+   store_stack(b, v, w1, nir_iadd_imm(b, dst, 16), 16, 0, 0xf, 0);
+}
+
+/* What a shader leaves in shader_id for emit_transfer to return to its caller */
+#define KK_RT_SHADER_ID_RETURN UINT32_MAX
 
 static void
 emit_rt_return(nir_builder *b, const struct kk_rt_uber_vars *v)
 {
-   nir_def *sp = nir_load_var(b, v->stack_ptr);
-   nir_def *ret_id = nir_load_global(
-      b, 1, 32, frame_addr(b, v, sp, KK_RT_FRAME_RETURN_ID_OFF), .align_mul = 4);
-   nir_def *caller_sp = nir_load_global(
-      b, 1, 32, frame_addr(b, v, sp, KK_RT_FRAME_CALLER_SP_OFF), .align_mul = 4);
-   nir_def *caller_depth = nir_load_global(
-      b, 1, 32, frame_addr(b, v, sp, KK_RT_FRAME_CALLER_DEPTH_OFF), .align_mul = 4);
+   nir_store_var(b, v->shader_id,
+                 nir_imm_int(b, v->local_stack ? KK_RT_SHADER_ID_NONE
+                                               : KK_RT_SHADER_ID_RETURN),
+                 0x1);
+}
 
-   nir_store_var(b, v->shader_id, ret_id, 0x1);
-   nir_store_var(b, v->stack_ptr, caller_sp, 0x1);
-   nir_store_var(b, v->recursion_depth, caller_depth, 0x1);
+/* Calls and returns for the shader that just ran. There is one copy of this
+ * behind all shaders, and not one in each: pipelines have hundreds of them, and
+ * the time Metal's compiler takes goes with the square of the whole. */
+static void
+emit_transfer(nir_builder *b, const struct kk_rt_uber_vars *v)
+{
+   static_assert(KK_RT_FRAME_CALLER_SP_OFF == KK_RT_FRAME_RETURN_ID_OFF + 4 &&
+                    KK_RT_FRAME_PAYLOAD_OFF == KK_RT_FRAME_RETURN_ID_OFF + 8 &&
+                    KK_RT_FRAME_CALLER_DEPTH_OFF ==
+                       KK_RT_FRAME_RETURN_ID_OFF + 12,
+                 "one vector");
+
+   nir_def *sp = nir_load_var(b, v->stack_ptr);
+   nir_def *depth = nir_load_var(b, v->recursion_depth);
+   nir_def *callee = nir_load_var(b, v->shader_id);
+   nir_def *frame_size = nir_load_var(b, v->call_frame_size);
+
+   nir_push_if(b, nir_ine_imm(b, frame_size, 0));
+   {
+      nir_def *new_sp = nir_iadd(b, sp, frame_size);
+      nir_def *resume_id = nir_load_var(b, v->call_resume_id);
+      nir_def *payload = nir_iadd(b, sp, nir_load_var(b, v->call_payload));
+      nir_def *stride = nir_load_var(b, v->stack_stride);
+
+      /* Only traces count as recursion */
+      nir_def *trace = nir_ieq_imm(b, callee, KK_RT_SHADER_ID_TRAVERSAL);
+      nir_def *depth_ok = nir_ior(
+         b, nir_inot(b, trace),
+         nir_ult(b, depth, nir_load_var(b, v->max_recursion_depth)));
+      nir_def *stack_ok = nir_iand(
+         b, nir_ult(b, sp, new_sp),
+         nir_iand(b, nir_uge_imm(b, stride, KK_RT_FRAME_HEADER_SIZE),
+                  nir_uge(b,
+                          nir_iadd_imm(b, stride,
+                                       -(int)KK_RT_FRAME_HEADER_SIZE),
+                          new_sp)));
+      nir_def *callable = nir_ine_imm(b, callee, KK_RT_SHADER_ID_NONE);
+
+      nir_push_if(b, nir_iand(b, callable, nir_iand(b, depth_ok, stack_ok)));
+      {
+         nir_store_global(
+            b,
+            nir_vec4(b, resume_id, sp, nir_isub(b, payload, new_sp), depth),
+            frame_addr(b, v, new_sp, KK_RT_FRAME_RETURN_ID_OFF),
+            .align_mul = 16, .write_mask = 0xf);
+         nir_store_var(b, v->stack_ptr, new_sp, 0x1);
+         nir_store_var(b, v->payload_abs_offset, payload, 0x1);
+         nir_store_var(b, v->recursion_depth,
+                       nir_iadd(b, depth, nir_b2i32(b, trace)), 0x1);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_store_var(b, v->shader_id, resume_id, 0x1);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_push_if(b, nir_ieq_imm(b, callee, KK_RT_SHADER_ID_RETURN));
+      nir_def *frame = nir_load_global(
+         b, 4, 32, frame_addr(b, v, sp, KK_RT_FRAME_RETURN_ID_OFF),
+         .align_mul = 16);
+      nir_store_var(b, v->shader_id, nir_channel(b, frame, 0), 0x1);
+      nir_store_var(b, v->stack_ptr, nir_channel(b, frame, 1), 0x1);
+      nir_store_var(b, v->recursion_depth, nir_channel(b, frame, 3), 0x1);
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
 }
 
 struct sbt_lookup_result {
@@ -477,50 +601,35 @@ cmp_switch_case(const void *a, const void *b)
 static void
 emit_switch_dispatch_range(nir_builder *b, nir_def *sid,
                            const struct kk_rt_switch_case *cases,
-                           uint32_t lo, uint32_t hi,
-                           bool default_rt_return,
-                           const struct kk_rt_uber_vars *v)
+                           uint32_t lo, uint32_t hi)
 {
-   if (lo >= hi) {
-      if (default_rt_return)
-         emit_rt_return(b, v);
-      return;
-   }
-
    if (lo + 1u == hi) {
       nir_push_if(b, nir_ieq_imm(b, sid, cases[lo].shader_id));
       nir_build_call(b, cases[lo].fn, 0, NULL);
-      if (default_rt_return) {
-         nir_push_else(b, NULL);
-         emit_rt_return(b, v);
-      }
       nir_pop_if(b, NULL);
       return;
    }
 
    uint32_t mid = lo + (hi - lo) / 2u;
    nir_push_if(b, nir_ult_imm(b, sid, cases[mid].shader_id));
-   emit_switch_dispatch_range(b, sid, cases, lo, mid, default_rt_return, v);
+   emit_switch_dispatch_range(b, sid, cases, lo, mid);
    nir_push_else(b, NULL);
-   emit_switch_dispatch_range(b, sid, cases, mid, hi, default_rt_return, v);
+   emit_switch_dispatch_range(b, sid, cases, mid, hi);
    nir_pop_if(b, NULL);
 }
 
 static void
 emit_switch_dispatch(nir_builder *b, nir_def *sid,
-                     struct util_dynarray *arr, bool default_rt_return,
-                     const struct kk_rt_uber_vars *v)
+                     struct util_dynarray *arr)
 {
    uint32_t count =
       util_dynarray_num_elements(arr, struct kk_rt_switch_case);
-   if (count == 0) {
-      if (default_rt_return)
-         emit_rt_return(b, v);
+   if (count == 0)
       return;
-   }
+
    struct kk_rt_switch_case *cases = util_dynarray_begin(arr);
    qsort(cases, count, sizeof(*cases), cmp_switch_case);
-   emit_switch_dispatch_range(b, sid, cases, 0, count, default_rt_return, v);
+   emit_switch_dispatch_range(b, sid, cases, 0, count);
 }
 
 static void
@@ -544,11 +653,15 @@ init_uber_vars(struct kk_rt_uber_ctx *ctx)
    v->recursion_depth = nir_variable_create(s, nir_var_shader_temp, u32, "rt.rec_depth");
    v->shader_record_ptr = nir_variable_create(s, nir_var_shader_temp, u64, "rt.record_ptr");
    v->payload_abs_offset = nir_variable_create(s, nir_var_shader_temp, u32, "rt.payload_abs");
+   v->call_frame_size = nir_variable_create(s, nir_var_shader_temp, u32, "rt.call_frame");
+   v->call_resume_id = nir_variable_create(s, nir_var_shader_temp, u32, "rt.call_resume");
+   v->call_payload = nir_variable_create(s, nir_var_shader_temp, u32, "rt.call_payload");
 
    v->launch_id = nir_variable_create(s, nir_var_shader_temp, uvec3, "rt.launch_id");
    v->launch_size = nir_variable_create(s, nir_var_shader_temp, uvec3, "rt.launch_size");
 
    v->accel_struct = nir_variable_create(s, nir_var_shader_temp, u64, "rt.accel_struct");
+   v->sbt_offsets = nir_variable_create(s, nir_var_shader_temp, u64, "rt.sbt_offsets");
    v->flags = nir_variable_create(s, nir_var_shader_temp, u32, "rt.flags");
    v->cull_mask = nir_variable_create(s, nir_var_shader_temp, u32, "rt.cull_mask");
    v->sbt_offset = nir_variable_create(s, nir_var_shader_temp, u32, "rt.sbt_offset");
@@ -626,6 +739,10 @@ scan_stage_usage(struct kk_rt_uber_ctx *ctx, nir_shader *nir)
          case nir_intrinsic_load_ray_triangle_vertex_positions:
             ctx->uses_pos_fetch = true;
             break;
+         case nir_intrinsic_trace_ray:
+            if (intr->src[0].ssa->num_components == 1)
+               ctx->uses_sbt_directory = true;
+            break;
          default:
             break;
          }
@@ -698,6 +815,14 @@ clone_stage_into_uber(struct kk_rt_uber_ctx *ctx, nir_shader *src,
    return fn;
 }
 
+/* The frame of a hit or miss shader that a trace of this level called */
+static uint32_t
+inline_callee_sp(const struct kk_rt_uber_ctx *ctx, uint32_t level)
+{
+   return ctx->inline_leaf_sp -
+          (ctx->inline_levels + 1 - level) * ctx->inline_callee_frame;
+}
+
 struct lower_fn_ctx {
    struct kk_rt_uber_ctx *uber_ctx;
    mesa_shader_stage stage;
@@ -705,72 +830,130 @@ struct lower_fn_ctx {
    const uint32_t *resume_ids;
    uint32_t num_resumes;
    bool is_resume;
+   /* Of the stage's frame when it is inlined, and how many traces led to it */
+   uint32_t inline_sp;
+   uint32_t level;
 };
+
+/* What kk_nir_lower_rq_addresses made of a trace's structure */
+static void
+store_accel_struct(nir_builder *b, const struct kk_rt_uber_vars *v, nir_def *as)
+{
+   nir_store_var(b, v->accel_struct, nir_channel(b, as, 0), 0x1);
+   nir_store_var(b, v->sbt_offsets,
+                 as->num_components > 1 ? nir_channel(b, as, 1)
+                                        : nir_imm_int64(b, 0),
+                 0x1);
+}
+
+static nir_def *
+stage_sp(nir_builder *b, const struct lower_fn_ctx *lctx)
+{
+   return lctx->uber_ctx->inline_calls
+             ? nir_imm_int(b, lctx->inline_sp)
+             : nir_load_var(b, lctx->uber_ctx->vars.stack_ptr);
+}
+
+/* A trace whose traversal, hit and miss shaders stand right here. They are
+ * copies for this level of traces, with frames of their own above the
+ * caller's. Of the caller nothing is to be saved but what the shaders share: a
+ * hit shader has read what it asks of its ray before it traces another
+ * (hoist_rt_intrinsics_to_top). A trace beyond the declared depth is left out.
+ */
+static void
+emit_inline_trace_ray(nir_builder *b, nir_intrinsic_instr *intr,
+                      struct lower_fn_ctx *lctx)
+{
+   struct kk_rt_uber_ctx *uctx = lctx->uber_ctx;
+   struct kk_rt_uber_vars *v = &uctx->vars;
+   const uint32_t level = lctx->level + 1;
+   if (level > uctx->inline_levels)
+      return;
+
+   nir_def *record_ptr = nir_load_var(b, v->shader_record_ptr);
+   nir_def *payload = nir_load_var(b, v->payload_abs_offset);
+
+   nir_store_var(b, v->payload_abs_offset,
+                 nir_iadd_imm(b, intr->src[10].ssa, lctx->inline_sp), 0x1);
+   store_accel_struct(b, v, intr->src[0].ssa);
+   nir_store_var(b, v->flags, intr->src[1].ssa, 0x1);
+   nir_store_var(b, v->cull_mask, nir_iand_imm(b, intr->src[2].ssa, 0xFFu), 0x1);
+   nir_store_var(b, v->sbt_offset, nir_iand_imm(b, intr->src[3].ssa, 0xFu), 0x1);
+   nir_store_var(b, v->sbt_stride, nir_iand_imm(b, intr->src[4].ssa, 0xFu), 0x1);
+   nir_store_var(b, v->miss_index, nir_iand_imm(b, intr->src[5].ssa, 0xFFFFu), 0x1);
+   nir_store_var(b, v->origin, intr->src[6].ssa, 0x7);
+   nir_store_var(b, v->tmin, intr->src[7].ssa, 0x1);
+   nir_store_var(b, v->direction, intr->src[8].ssa, 0x7);
+   nir_store_var(b, v->ray_tmax, intr->src[9].ssa, 0x1);
+   nir_store_var(b, v->hit_tmax, intr->src[9].ssa, 0x1);
+
+   nir_build_call(b, uctx->level[level].traversal_fn, 0, NULL);
+   emit_switch_dispatch(b, nir_load_var(b, v->shader_id),
+                        &uctx->level[level].cases);
+
+   nir_store_var(b, v->payload_abs_offset, payload, 0x1);
+   nir_store_var(b, v->shader_record_ptr, record_ptr, 0x1);
+}
+
+static void
+emit_inline_execute_callable(nir_builder *b, nir_intrinsic_instr *intr,
+                             struct lower_fn_ctx *lctx)
+{
+   struct kk_rt_uber_ctx *uctx = lctx->uber_ctx;
+   struct kk_rt_uber_vars *v = &uctx->vars;
+   nir_def *record_ptr = nir_load_var(b, v->shader_record_ptr);
+   nir_def *payload = nir_load_var(b, v->payload_abs_offset);
+
+   struct sbt_lookup_result sbt = emit_sbt_lookup(
+      b, offsetof(struct kk_rt_dispatch_params, callable), intr->src[0].ssa,
+      false);
+   nir_store_var(b, v->payload_abs_offset,
+                 nir_iadd_imm(b, intr->src[1].ssa, lctx->inline_sp), 0x1);
+   nir_store_var(b, v->shader_record_ptr, sbt.record_ptr, 0x1);
+   emit_switch_dispatch(b, sbt.general_or_chit_id, &uctx->callable_cases);
+
+   nir_store_var(b, v->payload_abs_offset, payload, 0x1);
+   nir_store_var(b, v->shader_record_ptr, record_ptr, 0x1);
+}
+
+/* Asks emit_transfer for a call; the shader has to end behind this. */
+static void
+emit_call(nir_builder *b, struct lower_fn_ctx *lctx, nir_intrinsic_instr *intr,
+          nir_def *callee, nir_def *payload)
+{
+   struct kk_rt_uber_vars *v = &lctx->uber_ctx->vars;
+   const uint32_t call_idx = nir_intrinsic_call_idx(intr);
+   assert(call_idx < lctx->num_resumes);
+   const uint32_t frame_size =
+      align(MAX2(nir_intrinsic_stack_size(intr), KK_RT_FRAME_HEADER_SIZE), 16u);
+
+   nir_store_var(b, v->call_frame_size, nir_imm_int(b, frame_size), 0x1);
+   nir_store_var(b, v->call_resume_id,
+                 nir_imm_int(b, lctx->resume_ids[call_idx]), 0x1);
+   nir_store_var(b, v->call_payload, payload, 0x1);
+   nir_store_var(b, v->shader_id, callee, 0x1);
+}
 
 static void
 emit_lower_rt_trace_ray(nir_builder *b, nir_intrinsic_instr *intr,
                         struct lower_fn_ctx *lctx)
 {
    struct kk_rt_uber_vars *v = &lctx->uber_ctx->vars;
-   const uint32_t call_idx = nir_intrinsic_call_idx(intr);
-   assert(call_idx < lctx->num_resumes);
-   const uint32_t resume_id = lctx->resume_ids[call_idx];
-   const uint32_t frame_size =
-      align(MAX2(nir_intrinsic_stack_size(intr), KK_RT_FRAME_HEADER_SIZE), 16u);
 
-   nir_def *sp = nir_load_var(b, v->stack_ptr);
-   nir_def *new_sp = nir_iadd_imm(b, sp, frame_size);
-   nir_def *payload_abs = nir_iadd(b, sp, intr->src[10].ssa);
-   nir_def *payload_rel = nir_isub(b, payload_abs, new_sp);
-   nir_def *rec_depth = nir_load_var(b, v->recursion_depth);
-   nir_def *max_rec = nir_load_var(b, v->max_recursion_depth);
-   nir_def *stride = nir_load_var(b, v->stack_stride);
+   store_accel_struct(b, v, intr->src[0].ssa);
+   nir_store_var(b, v->flags, intr->src[1].ssa, 0x1);
+   nir_store_var(b, v->cull_mask, nir_iand_imm(b, intr->src[2].ssa, 0xFFu), 0x1);
+   nir_store_var(b, v->sbt_offset, nir_iand_imm(b, intr->src[3].ssa, 0xFu), 0x1);
+   nir_store_var(b, v->sbt_stride, nir_iand_imm(b, intr->src[4].ssa, 0xFu), 0x1);
+   nir_store_var(b, v->miss_index, nir_iand_imm(b, intr->src[5].ssa, 0xFFFFu), 0x1);
+   nir_store_var(b, v->origin, intr->src[6].ssa, 0x7);
+   nir_store_var(b, v->tmin, intr->src[7].ssa, 0x1);
+   nir_store_var(b, v->direction, intr->src[8].ssa, 0x7);
+   nir_store_var(b, v->ray_tmax, intr->src[9].ssa, 0x1);
+   nir_store_var(b, v->hit_tmax, intr->src[9].ssa, 0x1);
 
-   nir_def *depth_ok = nir_ult(b, rec_depth, max_rec);
-   nir_def *stack_ok = nir_iand(
-      b, nir_ult(b, sp, new_sp),
-      nir_iand(b, nir_uge_imm(b, stride, KK_RT_FRAME_HEADER_SIZE),
-               nir_uge(b, nir_iadd_imm(b, stride, -(int)KK_RT_FRAME_HEADER_SIZE),
-                       new_sp)));
-
-   nir_push_if(b, nir_iand(b, depth_ok, stack_ok));
-   {
-      nir_store_global(b, nir_imm_int(b, resume_id),
-                       frame_addr(b, v, new_sp, KK_RT_FRAME_RETURN_ID_OFF),
-                       .align_mul = 4, .write_mask = 1);
-      nir_store_global(b, sp,
-                       frame_addr(b, v, new_sp, KK_RT_FRAME_CALLER_SP_OFF),
-                       .align_mul = 4, .write_mask = 1);
-      nir_store_global(b, payload_rel,
-                       frame_addr(b, v, new_sp, KK_RT_FRAME_PAYLOAD_OFF),
-                       .align_mul = 4, .write_mask = 1);
-      nir_store_global(b, rec_depth,
-                       frame_addr(b, v, new_sp, KK_RT_FRAME_CALLER_DEPTH_OFF),
-                       .align_mul = 4, .write_mask = 1);
-
-      nir_store_var(b, v->stack_ptr, new_sp, 0x1);
-      nir_store_var(b, v->payload_abs_offset, payload_abs, 0x1);
-      nir_store_var(b, v->recursion_depth, nir_iadd_imm(b, rec_depth, 1), 0x1);
-
-      nir_store_var(b, v->accel_struct, intr->src[0].ssa, 0x1);
-      nir_store_var(b, v->flags, intr->src[1].ssa, 0x1);
-      nir_store_var(b, v->cull_mask, nir_iand_imm(b, intr->src[2].ssa, 0xFFu), 0x1);
-      nir_store_var(b, v->sbt_offset, nir_iand_imm(b, intr->src[3].ssa, 0xFu), 0x1);
-      nir_store_var(b, v->sbt_stride, nir_iand_imm(b, intr->src[4].ssa, 0xFu), 0x1);
-      nir_store_var(b, v->miss_index, nir_iand_imm(b, intr->src[5].ssa, 0xFFFFu), 0x1);
-      nir_store_var(b, v->origin, intr->src[6].ssa, 0x7);
-      nir_store_var(b, v->tmin, intr->src[7].ssa, 0x1);
-      nir_store_var(b, v->direction, intr->src[8].ssa, 0x7);
-      nir_store_var(b, v->ray_tmax, intr->src[9].ssa, 0x1);
-      nir_store_var(b, v->hit_tmax, intr->src[9].ssa, 0x1);
-
-      nir_store_var(b, v->shader_id, nir_imm_int(b, KK_RT_SHADER_ID_TRAVERSAL), 0x1);
-   }
-   nir_push_else(b, NULL);
-   {
-      nir_store_var(b, v->shader_id, nir_imm_int(b, resume_id), 0x1);
-   }
-   nir_pop_if(b, NULL);
+   emit_call(b, lctx, intr, nir_imm_int(b, KK_RT_SHADER_ID_TRAVERSAL),
+             intr->src[10].ssa);
 }
 
 static void
@@ -778,55 +961,12 @@ emit_lower_rt_execute_callable(nir_builder *b, nir_intrinsic_instr *intr,
                                struct lower_fn_ctx *lctx)
 {
    struct kk_rt_uber_vars *v = &lctx->uber_ctx->vars;
-   const uint32_t call_idx = nir_intrinsic_call_idx(intr);
-   assert(call_idx < lctx->num_resumes);
-   const uint32_t resume_id = lctx->resume_ids[call_idx];
-   const uint32_t frame_size =
-      align(MAX2(nir_intrinsic_stack_size(intr), KK_RT_FRAME_HEADER_SIZE), 16u);
-
    struct sbt_lookup_result sbt = emit_sbt_lookup(
       b, offsetof(struct kk_rt_dispatch_params, callable), intr->src[0].ssa,
       false);
 
-   nir_def *sp = nir_load_var(b, v->stack_ptr);
-   nir_def *new_sp = nir_iadd_imm(b, sp, frame_size);
-   nir_def *payload_abs = nir_iadd(b, sp, intr->src[1].ssa);
-   nir_def *payload_rel = nir_isub(b, payload_abs, new_sp);
-   nir_def *rec_depth = nir_load_var(b, v->recursion_depth);
-   nir_def *stride = nir_load_var(b, v->stack_stride);
-
-   nir_def *stack_ok = nir_iand(
-      b, nir_ult(b, sp, new_sp),
-      nir_iand(b, nir_uge_imm(b, stride, KK_RT_FRAME_HEADER_SIZE),
-               nir_uge(b, nir_iadd_imm(b, stride, -(int)KK_RT_FRAME_HEADER_SIZE),
-                       new_sp)));
-   nir_def *can_call =
-      nir_iand(b, nir_ine_imm(b, sbt.general_or_chit_id, 0), stack_ok);
-
-   nir_push_if(b, can_call);
-   {
-      nir_store_global(b, nir_imm_int(b, resume_id),
-                       frame_addr(b, v, new_sp, KK_RT_FRAME_RETURN_ID_OFF),
-                       .align_mul = 4, .write_mask = 1);
-      nir_store_global(b, sp,
-                       frame_addr(b, v, new_sp, KK_RT_FRAME_CALLER_SP_OFF),
-                       .align_mul = 4, .write_mask = 1);
-      nir_store_global(b, payload_rel,
-                       frame_addr(b, v, new_sp, KK_RT_FRAME_PAYLOAD_OFF),
-                       .align_mul = 4, .write_mask = 1);
-      nir_store_global(b, rec_depth,
-                       frame_addr(b, v, new_sp, KK_RT_FRAME_CALLER_DEPTH_OFF),
-                       .align_mul = 4, .write_mask = 1);
-
-      nir_store_var(b, v->stack_ptr, new_sp, 0x1);
-      nir_store_var(b, v->shader_record_ptr, sbt.record_ptr, 0x1);
-      nir_store_var(b, v->shader_id, sbt.general_or_chit_id, 0x1);
-   }
-   nir_push_else(b, NULL);
-   {
-      nir_store_var(b, v->shader_id, nir_imm_int(b, resume_id), 0x1);
-   }
-   nir_pop_if(b, NULL);
+   nir_store_var(b, v->shader_record_ptr, sbt.record_ptr, 0x1);
+   emit_call(b, lctx, intr, sbt.general_or_chit_id, intr->src[1].ssa);
 }
 
 static nir_def *
@@ -867,29 +1007,33 @@ emit_lower_report_intersection(nir_builder *b, nir_intrinsic_instr *intr,
             nir_store_var(b, v->hit_tmax, hit_t, 0x1);
             nir_store_var(b, v->hit_kind, hit_kind, 0x1);
 
-            nir_def *saved_sp = nir_load_var(b, v->stack_ptr);
-            nir_def *ahit_sp = nir_iadd_imm(b, saved_sp, lctx->stage_frame_size);
-            nir_def *stride = nir_load_var(b, v->stack_stride);
-            nir_def *stack_ok = nir_iand(
-               b, nir_ult(b, saved_sp, ahit_sp),
-               nir_iand(b, nir_uge_imm(b, stride, KK_RT_FRAME_HEADER_SIZE),
-                        nir_uge(b,
-                                nir_iadd_imm(b, stride,
-                                             -(int)KK_RT_FRAME_HEADER_SIZE),
-                                ahit_sp)));
-            nir_push_if(b, stack_ok);
-            {
-               nir_def *payload_rel =
-                  nir_isub(b, nir_load_var(b, v->payload_abs_offset), ahit_sp);
-               nir_store_global(
-                  b, payload_rel,
-                  frame_addr(b, v, ahit_sp, KK_RT_FRAME_PAYLOAD_OFF),
-                  .align_mul = 4, .write_mask = 1);
-               nir_store_var(b, v->stack_ptr, ahit_sp, 0x1);
-               emit_switch_dispatch(b, ahit_id, &uctx->anyhit_cases, false, v);
-               nir_store_var(b, v->stack_ptr, saved_sp, 0x1);
+            if (uctx->inline_calls) {
+               emit_switch_dispatch(b, ahit_id, &uctx->anyhit_cases);
+            } else {
+               nir_def *saved_sp = nir_load_var(b, v->stack_ptr);
+               nir_def *ahit_sp = nir_iadd_imm(b, saved_sp, lctx->stage_frame_size);
+               nir_def *stride = nir_load_var(b, v->stack_stride);
+               nir_def *stack_ok = nir_iand(
+                  b, nir_ult(b, saved_sp, ahit_sp),
+                  nir_iand(b, nir_uge_imm(b, stride, KK_RT_FRAME_HEADER_SIZE),
+                           nir_uge(b,
+                                   nir_iadd_imm(b, stride,
+                                                -(int)KK_RT_FRAME_HEADER_SIZE),
+                                   ahit_sp)));
+               nir_push_if(b, stack_ok);
+               {
+                  nir_def *payload_rel =
+                     nir_isub(b, nir_load_var(b, v->payload_abs_offset), ahit_sp);
+                  nir_store_global(
+                     b, payload_rel,
+                     frame_addr(b, v, ahit_sp, KK_RT_FRAME_PAYLOAD_OFF),
+                     .align_mul = 4, .write_mask = 1);
+                  nir_store_var(b, v->stack_ptr, ahit_sp, 0x1);
+                  emit_switch_dispatch(b, ahit_id, &uctx->anyhit_cases);
+                  nir_store_var(b, v->stack_ptr, saved_sp, 0x1);
+               }
+               nir_pop_if(b, NULL);
             }
-            nir_pop_if(b, NULL);
          }
          nir_pop_if(b, NULL);
       }
@@ -899,9 +1043,8 @@ emit_lower_report_intersection(nir_builder *b, nir_intrinsic_instr *intr,
          nir_deref_instr *rq_deref = nir_build_deref_var(b, v->rq);
          nir_rq_generate_intersection(b, &rq_deref->def, hit_t);
 
-         nir_def *wbase = nir_load_var(b, v->worker_stack_base);
-         emit_copy_32_bytes(b, nir_iadd_imm(b, wbase, KK_RT_WORKER_COMM_ATTRIB_OFF),
-                            nir_iadd_imm(b, wbase, KK_RT_WORKER_CAND_ATTRIB_OFF));
+         copy_stack_32_bytes(b, v, nir_imm_int(b, KK_RT_WORKER_COMM_ATTRIB_OFF),
+                             nir_imm_int(b, KK_RT_WORKER_CAND_ATTRIB_OFF));
          nir_store_var(b, v->comm_hit_kind, hit_kind, 0x1);
          nir_store_var(b, v->hit_tmax, hit_t, 0x1);
          nir_store_var(b, reported, nir_imm_true(b), 0x1);
@@ -962,6 +1105,8 @@ lower_stage_helper_fn(nir_function_impl *impl, struct lower_fn_ctx *lctx)
          bool remove = true;
 
          switch (intr->intrinsic) {
+         case nir_intrinsic_trace_ray:
+         case nir_intrinsic_execute_callable:
          case nir_intrinsic_rt_trace_ray:
          case nir_intrinsic_rt_execute_callable:
          case nir_intrinsic_report_ray_intersection:
@@ -1042,54 +1187,50 @@ lower_stage_helper_fn(nir_function_impl *impl, struct lower_fn_ctx *lctx)
             break;
          }
          case nir_intrinsic_load_scratch: {
-            nir_def *abs_off =
-               nir_iadd(&b, nir_load_var(&b, v->stack_ptr), intr->src[0].ssa);
-            nir_def *addr = worker_addr_from_off(&b, v, abs_off);
+            /* No memory for the payload's place in an inlined shader */
+            if (uctx->inline_calls && nir_src_is_const(intr->src[0]) &&
+                nir_src_as_uint(intr->src[0]) == KK_RT_FRAME_PAYLOAD_OFF) {
+               assert(intr->def.num_components == 1 && intr->def.bit_size == 32);
+               def = nir_iadd_imm(&b, nir_load_var(&b, v->payload_abs_offset),
+                                  -(int64_t)lctx->inline_sp);
+               break;
+            }
             unsigned align_mul = MIN2(MAX2(nir_intrinsic_align_mul(intr), 1u), 16u);
-            def = nir_load_global(&b, intr->def.num_components,
-                                  intr->def.bit_size, addr,
-                                  .align_mul = align_mul,
-                                  .align_offset = nir_intrinsic_align_offset(intr) % align_mul,
-                                  .access = nir_intrinsic_access(intr));
+            def = load_stack(&b, v, intr->def.num_components, intr->def.bit_size,
+                             nir_iadd(&b, stage_sp(&b, lctx), intr->src[0].ssa),
+                             align_mul,
+                             nir_intrinsic_align_offset(intr) % align_mul,
+                             nir_intrinsic_access(intr));
             break;
          }
          case nir_intrinsic_store_scratch: {
-            nir_def *abs_off =
-               nir_iadd(&b, nir_load_var(&b, v->stack_ptr), intr->src[1].ssa);
-            nir_def *addr = worker_addr_from_off(&b, v, abs_off);
             unsigned align_mul = MIN2(MAX2(nir_intrinsic_align_mul(intr), 1u), 16u);
-            nir_store_global(&b, intr->src[0].ssa, addr,
-                             .align_mul = align_mul,
-                             .align_offset = nir_intrinsic_align_offset(intr) % align_mul,
-                             .write_mask = nir_intrinsic_write_mask(intr));
+            store_stack(&b, v, intr->src[0].ssa,
+                        nir_iadd(&b, stage_sp(&b, lctx), intr->src[1].ssa),
+                        align_mul, nir_intrinsic_align_offset(intr) % align_mul,
+                        nir_intrinsic_write_mask(intr), 0);
             break;
          }
          case nir_intrinsic_load_shared: {
             /* Candidate hitAttributeEXT in AnyHit / Intersection. */
-            nir_def *off =
-               nir_iadd_imm(&b, intr->src[0].ssa,
-                            nir_intrinsic_base(intr) + KK_RT_WORKER_CAND_ATTRIB_OFF);
-            nir_def *addr = worker_addr_from_off(&b, v, off);
             unsigned align_mul = MIN2(MAX2(nir_intrinsic_align_mul(intr), 1u), 16u);
-            def = nir_load_global(&b, intr->def.num_components,
-                                  intr->def.bit_size, addr,
-                                  .align_mul = align_mul,
-                                  .align_offset = nir_intrinsic_align_offset(intr) % align_mul,
-                                  .access = nir_intrinsic_access(intr));
+            def = load_stack(
+               &b, v, intr->def.num_components, intr->def.bit_size,
+               nir_iadd_imm(&b, intr->src[0].ssa,
+                            nir_intrinsic_base(intr) + KK_RT_WORKER_CAND_ATTRIB_OFF),
+               align_mul, nir_intrinsic_align_offset(intr) % align_mul,
+               nir_intrinsic_access(intr));
             break;
          }
          case nir_intrinsic_store_shared: {
             /* Candidate hitAttributeEXT in Intersection. */
-            nir_def *off =
-               nir_iadd_imm(&b, intr->src[1].ssa,
-                            nir_intrinsic_base(intr) + KK_RT_WORKER_CAND_ATTRIB_OFF);
-            nir_def *addr = worker_addr_from_off(&b, v, off);
             unsigned align_mul = MIN2(MAX2(nir_intrinsic_align_mul(intr), 1u), 16u);
-            nir_store_global(&b, intr->src[0].ssa, addr,
-                             .align_mul = align_mul,
-                             .align_offset = nir_intrinsic_align_offset(intr) % align_mul,
-                             .write_mask = nir_intrinsic_write_mask(intr),
-                             .access = nir_intrinsic_access(intr));
+            store_stack(
+               &b, v, intr->src[0].ssa,
+               nir_iadd_imm(&b, intr->src[1].ssa,
+                            nir_intrinsic_base(intr) + KK_RT_WORKER_CAND_ATTRIB_OFF),
+               align_mul, nir_intrinsic_align_offset(intr) % align_mul,
+               nir_intrinsic_write_mask(intr), nir_intrinsic_access(intr));
             break;
          }
          default:
@@ -1112,6 +1253,12 @@ lower_stage_helper_fn(nir_function_impl *impl, struct lower_fn_ctx *lctx)
       nir_def *def = NULL;
 
       switch (intr->intrinsic) {
+      case nir_intrinsic_trace_ray:
+         emit_inline_trace_ray(&b, intr, lctx);
+         break;
+      case nir_intrinsic_execute_callable:
+         emit_inline_execute_callable(&b, intr, lctx);
+         break;
       case nir_intrinsic_rt_trace_ray: {
          emit_lower_rt_trace_ray(&b, intr, lctx);
          /* Exit the helper immediately so we never fall through to the
@@ -1180,7 +1327,8 @@ lower_stage_helper_fn(nir_function_impl *impl, struct lower_fn_ctx *lctx)
    }
 
    /* Guard stage entry against stack overflow before any scratch access. */
-   if (!lctx->is_resume && lctx->stage_frame_size > KK_RT_FRAME_HEADER_SIZE) {
+   if (!uctx->inline_calls && !lctx->is_resume &&
+       lctx->stage_frame_size > KK_RT_FRAME_HEADER_SIZE) {
       nir_cf_list body;
       nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
       b.cursor = nir_before_impl(impl);
@@ -1253,22 +1401,62 @@ populate_hit_state_from_rq(nir_builder *b, struct kk_rt_uber_ctx *ctx,
 }
 
 static nir_def *
-compute_hit_sbt_index(nir_builder *b, struct kk_rt_uber_vars *v,
+compute_hit_sbt_index(nir_builder *b, struct kk_rt_uber_ctx *ctx,
                       nir_def *geom_idx, bool committed)
 {
+   struct kk_rt_uber_vars *v = &ctx->vars;
    nir_deref_instr *rq = nir_build_deref_var(b, v->rq);
-   nir_def *inst_sbt = nir_rq_load(
+   nir_def *offsets = nir_load_var(b, v->sbt_offsets);
+
+   nir_push_if(b, nir_ine_imm(b, offsets, 0));
+   nir_def *instance = nir_rq_load(
       b, 1, 32, &rq->def, .committed = committed,
-      .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index);
+      .ray_query_value = nir_ray_query_value_intersection_instance_id);
+   nir_def *own = nir_iand_imm(
+      b,
+      nir_load_global(
+         b, 1, 32,
+         nir_iadd(b, offsets, nir_u2u64(b, nir_ishl_imm(b, instance, 2))),
+         .align_mul = 4),
+      0xffffff);
+   nir_push_else(b, NULL);
+   nir_def *found =
+      ctx->uses_sbt_directory
+         ? nir_rq_load(b, 1, 32, &rq->def, .committed = committed,
+                       .ray_query_value =
+                          nir_ray_query_value_intersection_instance_sbt_index)
+         : nir_imm_int(b, 0);
+   nir_pop_if(b, NULL);
+   nir_def *inst_sbt = nir_if_phi(b, own, found);
+
    return nir_iadd(b,
                    nir_iadd(b, nir_load_var(b, v->sbt_offset),
                             nir_imul(b, nir_load_var(b, v->sbt_stride), geom_idx)),
                    inst_sbt);
 }
 
+/* The transform of a hit's instance in one word, to tell whether two hits lie
+ * in triangles that were placed alike. */
+static nir_def *
+transform_hash(nir_builder *b, nir_def *rq, bool committed)
+{
+   nir_def *hash = nir_imm_int(b, 0x811c9dc5);
+   for (unsigned c = 0; c < 4; c++) {
+      nir_def *column = nir_rq_load(
+         b, 3, 32, rq, .committed = committed, .column = c,
+         .ray_query_value = nir_ray_query_value_intersection_object_to_world);
+      for (unsigned r = 0; r < 3; r++) {
+         hash = nir_imul_imm(b, nir_ixor(b, hash, nir_channel(b, column, r)),
+                             0x01000193);
+         hash = nir_ixor(b, hash, nir_ushr_imm(b, hash, 15));
+      }
+   }
+   return hash;
+}
+
 /* Build the single hardware ray_query traversal helper function (shader_id = 1). */
 static nir_function *
-build_traversal_function(struct kk_rt_uber_ctx *ctx)
+build_traversal_function(struct kk_rt_uber_ctx *ctx, uint32_t level)
 {
    nir_function *fn = nir_function_create(ctx->uber, "rt_traversal");
    nir_function_impl *impl = nir_function_impl_create(fn);
@@ -1283,6 +1471,24 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
    nir_store_var(b, v->ahit_accept, nir_imm_false(b), 0x1);
    nir_store_var(b, v->ahit_terminate, nir_imm_false(b), 0x1);
    nir_store_var(b, v->isec_terminated, nir_imm_false(b), 0x1);
+
+   /* The last hit on an edge that an any-hit shader ignored: its distance, its
+    * place in the hit table plus one, or 0, the side of its triangle and its
+    * instance's transform (transform_hash). */
+   nir_variable *ignored_t = NULL, *ignored_sbt = NULL, *ignored_front = NULL;
+   nir_variable *ignored_xform = NULL;
+   if (ctx->uses_anyhit) {
+      ignored_t = nir_local_variable_create(impl, glsl_float_type(), "rt.ign_t");
+      ignored_sbt = nir_local_variable_create(impl, glsl_uint_type(), "rt.ign_sbt");
+      ignored_front =
+         nir_local_variable_create(impl, glsl_bool_type(), "rt.ign_front");
+      ignored_xform =
+         nir_local_variable_create(impl, glsl_uint_type(), "rt.ign_xform");
+      nir_store_var(b, ignored_xform, nir_imm_int(b, 0), 0x1);
+      nir_store_var(b, ignored_t, nir_imm_float(b, 0.0f), 0x1);
+      nir_store_var(b, ignored_sbt, nir_imm_int(b, 0), 0x1);
+      nir_store_var(b, ignored_front, nir_imm_false(b), 0x1);
+   }
 
    nir_def *as_handle = nir_load_var(b, v->accel_struct);
    nir_push_if(b, nir_ine_imm(b, as_handle, 0));
@@ -1323,7 +1529,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                nir_def *geom_idx = nir_rq_load(
                   b, 1, 32, &rq_c->def, .committed = false,
                   .ray_query_value = nir_ray_query_value_intersection_geometry_index);
-               nir_def *sbt_idx = compute_hit_sbt_index(b, v, geom_idx, false);
+               nir_def *sbt_idx = compute_hit_sbt_index(b, ctx, geom_idx, false);
                struct sbt_lookup_result sbt = emit_sbt_lookup(
                   b, offsetof(struct kk_rt_dispatch_params, hit), sbt_idx, true);
 
@@ -1351,9 +1557,13 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                    * hit SBT record and facing on a shared edge was already
                    * committed at comm_t >= cand_t within 4 ULPs, skip
                    * re-invoking AnyHit on the edge duplicate. Interior hits,
-                   * different hit groups/facing, ignoreIntersectionEXT
-                   * (comm_type == 0), opaque triangles, and AABBs are
-                   * unaffected. */
+                   * different hit groups/facing, opaque triangles, and AABBs
+                   * are unaffected. The same goes for a neighbour of a hit
+                   * the AnyHit shader has just ignored on such an edge.
+                   *
+                   * Only triangles with identical transforms can share an
+                   * edge. Vulkan asks for this within one instance, its
+                   * conformance test closedFan2 between instances too. */
                   nir_def *cur_comm_type = nir_rq_load(
                      b, 1, 32, &rq_c->def, .committed = true,
                      .ray_query_value = nir_ray_query_value_intersection_type);
@@ -1384,7 +1594,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                         b, 1, 32, &rq_c->def, .committed = true,
                         .ray_query_value = nir_ray_query_value_intersection_geometry_index);
                      nir_def *comm_sbt_idx =
-                        compute_hit_sbt_index(b, v, comm_geom_idx, true);
+                        compute_hit_sbt_index(b, ctx, comm_geom_idx, true);
                      nir_def *comm_bary = nir_rq_load(
                         b, 2, 32, &rq_c->def, .committed = true,
                         .ray_query_value = nir_ray_query_value_intersection_barycentrics);
@@ -1402,21 +1612,42 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                      nir_def *same_group_and_face =
                         nir_iand(b, nir_ieq(b, comm_sbt_idx, sbt_idx),
                                  nir_ieq(b, comm_front, front));
+                     nir_def *same_transform =
+                        nir_ieq(b, transform_hash(b, &rq_c->def, true),
+                                transform_hash(b, &rq_c->def, false));
                      dup_hit = nir_iand(
                         b, nir_iand(b, nir_fge(b, comm_t, cand_t), same_group_and_face),
-                        nir_iand(b, ulps_ok, comm_on_edge));
+                        nir_iand(b, nir_iand(b, ulps_ok, comm_on_edge),
+                                 same_transform));
                   }
                   nir_push_else(b, NULL);
                   nir_pop_if(b, NULL);
                   nir_def *skip_edge_dup = nir_if_phi(b, dup_hit, no_dup);
 
+                  nir_def *ignored_ulps = nir_iabs(
+                     b, nir_isub(b, nir_load_var(b, ignored_t), cand_t));
+                  nir_def *ignored_dup = nir_iand(
+                     b,
+                     nir_iand(b, cand_on_edge,
+                              nir_ieq(b, nir_load_var(b, ignored_sbt),
+                                      nir_iadd_imm(b, sbt_idx, 1))),
+                     nir_iand(b, nir_ule_imm(b, ignored_ulps, 4u),
+                              nir_ieq(b, nir_load_var(b, ignored_front), front)));
+                  nir_push_if(b, ignored_dup);
+                  nir_def *ignored_shares =
+                     nir_ieq(b, nir_load_var(b, ignored_xform),
+                             transform_hash(b, &rq_c->def, false));
+                  nir_push_else(b, NULL);
+                  nir_pop_if(b, NULL);
+                  skip_edge_dup = nir_ior(
+                     b, skip_edge_dup,
+                     nir_if_phi(b, ignored_shares, no_dup));
+
                   nir_push_if(b, nir_inot(b, skip_edge_dup));
                   {
-                     nir_def *cand_attrib_addr = nir_iadd_imm(
-                        b, nir_load_var(b, v->worker_stack_base),
-                        KK_RT_WORKER_CAND_ATTRIB_OFF);
-                     nir_store_global(b, bary, cand_attrib_addr, .align_mul = 8,
-                                      .write_mask = 0x3);
+                     store_stack(b, v, bary,
+                                 nir_imm_int(b, KK_RT_WORKER_CAND_ATTRIB_OFF), 8,
+                                 0, 0x3, 0);
 
                      nir_store_var(b, v->hit_tmax, cand_t, 0x1);
                      nir_store_var(b, v->hit_kind,
@@ -1439,14 +1670,24 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
 
                      nir_store_var(b, v->ahit_accept, nir_imm_true(b), 0x1);
                      nir_store_var(b, v->ahit_terminate, term_on_first, 0x1);
-                     emit_switch_dispatch(b, sbt.anyhit_id, &ctx->anyhit_cases,
-                                          false, v);
+                     emit_switch_dispatch(b, sbt.anyhit_id, &ctx->anyhit_cases);
 
                      nir_push_if(b, nir_load_var(b, v->ahit_accept));
                      {
                         nir_rq_confirm_intersection(b, &rq_c->def);
                         nir_push_if(b, nir_load_var(b, v->ahit_terminate));
                         nir_rq_terminate(b, &rq_c->def);
+                        nir_pop_if(b, NULL);
+                     }
+                     nir_push_else(b, NULL);
+                     {
+                        nir_push_if(b, cand_on_edge);
+                        nir_store_var(b, ignored_t, cand_t, 0x1);
+                        nir_store_var(b, ignored_sbt,
+                                      nir_iadd_imm(b, sbt_idx, 1), 0x1);
+                        nir_store_var(b, ignored_front, front, 0x1);
+                        nir_store_var(b, ignored_xform,
+                                      transform_hash(b, &rq_c->def, false), 0x1);
                         nir_pop_if(b, NULL);
                      }
                      nir_pop_if(b, NULL);
@@ -1476,7 +1717,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                nir_def *geom_idx = nir_rq_load(
                   b, 1, 32, &rq_c->def, .committed = false,
                   .ray_query_value = nir_ray_query_value_intersection_geometry_index);
-               nir_def *sbt_idx = compute_hit_sbt_index(b, v, geom_idx, false);
+               nir_def *sbt_idx = compute_hit_sbt_index(b, ctx, geom_idx, false);
                struct sbt_lookup_result sbt = emit_sbt_lookup(
                   b, offsetof(struct kk_rt_dispatch_params, hit), sbt_idx, true);
 
@@ -1514,7 +1755,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                   nir_store_var(b, v->shader_record_ptr, sbt.record_ptr, 0x1);
                   populate_hit_state_from_rq(b, ctx, false, geom_idx);
 
-                  emit_switch_dispatch(b, sbt.isec_id, &ctx->isec_cases, false, v);
+                  emit_switch_dispatch(b, sbt.isec_id, &ctx->isec_cases);
                }
                nir_pop_if(b, NULL);
             }
@@ -1564,7 +1805,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
             nir_def *geom_idx = nir_rq_load(
                b, 1, 32, &rq_hit->def, .committed = true,
                .ray_query_value = nir_ray_query_value_intersection_geometry_index);
-            nir_def *sbt_idx = compute_hit_sbt_index(b, v, geom_idx, true);
+            nir_def *sbt_idx = compute_hit_sbt_index(b, ctx, geom_idx, true);
             struct sbt_lookup_result hit_sbt = emit_sbt_lookup(
                b, offsetof(struct kk_rt_dispatch_params, hit), sbt_idx, true);
 
@@ -1577,9 +1818,11 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                nir_store_var(b, v->shader_record_ptr, hit_sbt.record_ptr, 0x1);
                populate_hit_state_from_rq(b, ctx, true, geom_idx);
 
-               nir_def *chit_attrib_addr =
-                  frame_addr(b, v, nir_load_var(b, v->stack_ptr),
-                             KK_RT_FRAME_HIT_ATTRIB_OFF);
+               nir_def *chit_attrib_off = nir_iadd_imm(
+                  b,
+                  ctx->inline_calls ? nir_imm_int(b, inline_callee_sp(ctx, level))
+                                    : nir_load_var(b, v->stack_ptr),
+                  KK_RT_FRAME_HIT_ATTRIB_OFF);
 
                nir_push_if(b, nir_ieq_imm(b, comm_type, 1)); /* TRIANGLE */
                {
@@ -1593,8 +1836,7 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                   nir_def *bary = nir_rq_load(
                      b, 2, 32, &rq_hit->def, .committed = true,
                      .ray_query_value = nir_ray_query_value_intersection_barycentrics);
-                  nir_store_global(b, bary, chit_attrib_addr, .align_mul = 8,
-                                   .write_mask = 0x3);
+                  store_stack(b, v, bary, chit_attrib_off, 8, 0, 0x3, 0);
                   if (ctx->uses_pos_fetch) {
                      for (unsigned c = 0; c < 3; c++) {
                         nir_store_var(
@@ -1609,10 +1851,8 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
                nir_push_else(b, NULL); /* GENERATED AABB */
                {
                   nir_store_var(b, v->hit_kind, nir_load_var(b, v->comm_hit_kind), 0x1);
-                  nir_def *comm_src = nir_iadd_imm(
-                     b, nir_load_var(b, v->worker_stack_base),
-                     KK_RT_WORKER_COMM_ATTRIB_OFF);
-                  emit_copy_32_bytes(b, chit_attrib_addr, comm_src);
+                  copy_stack_32_bytes(b, v, chit_attrib_off,
+                                      nir_imm_int(b, KK_RT_WORKER_COMM_ATTRIB_OFF));
                }
                nir_pop_if(b, NULL);
 
@@ -1636,6 +1876,121 @@ build_traversal_function(struct kk_rt_uber_ctx *ctx)
    nir_pop_if(b, NULL);
 
    return fn;
+}
+
+/* The order in which a launch's invocations are handed out. The 32 threads of
+ * a SIMD group get a tile of 8x4 neighbours, whose rays go much the same way,
+ * or 32 in a row when the launch is less than four high. Slots of a tile that
+ * lie outside of the launch run nothing. A launch so narrow and long that they
+ * would not leave room for all of it goes without tiles.
+ */
+struct launch_grid {
+   nir_def *size;
+   nir_def *tile_w_log2, *tile_h_log2;
+   nir_def *tiles_x, *tiles_per_layer;
+   nir_def *dense;
+   nir_def *slots;
+};
+
+#define KK_RT_TILE_LOG2 5
+
+static struct launch_grid
+build_launch_grid(nir_builder *b, nir_def *size)
+{
+   struct launch_grid g = {.size = size};
+   nir_def *w = nir_channel(b, size, 0);
+   nir_def *h = nir_channel(b, size, 1);
+   nir_def *d = nir_channel(b, size, 2);
+
+   nir_def *flat = nir_ult_imm(b, h, 4);
+   g.tile_w_log2 = nir_bcsel(b, flat, nir_imm_int(b, 5), nir_imm_int(b, 3));
+   g.tile_h_log2 = nir_isub_imm(b, KK_RT_TILE_LOG2, g.tile_w_log2);
+
+   /* A launch has at most 2^30 invocations (maxRayDispatchInvocationCount), so
+    * each of the products below fits with the up to 31 more a tile adds. What
+    * asks for more than that is cut off here instead of running for ever. */
+   nir_def *one = nir_imm_int(b, 1);
+   g.tiles_x = nir_ushr(
+      b, nir_iadd(b, w, nir_iadd_imm(b, nir_ishl(b, one, g.tile_w_log2), -1)),
+      g.tile_w_log2);
+   nir_def *tiles_y = nir_ushr(
+      b, nir_iadd(b, h, nir_iadd_imm(b, nir_ishl(b, one, g.tile_h_log2), -1)),
+      g.tile_h_log2);
+   nir_def *layer64 =
+      nir_imul(b, nir_u2u64(b, g.tiles_x), nir_u2u64(b, tiles_y));
+   nir_def *most = nir_imm_int64(b, 1ull << (31 - KK_RT_TILE_LOG2));
+   layer64 = nir_umin(b, layer64, most);
+   nir_def *tiles64 = nir_imul(b, layer64, nir_u2u64(b, d));
+   g.dense = nir_ult(b, most, tiles64);
+   tiles64 = nir_umin(b, tiles64, most);
+   nir_def *all = nir_imm_int64(b, 1ull << 31);
+   nir_def *rays64 = nir_umin(
+      b,
+      nir_imul(b,
+               nir_umin(b, nir_imul(b, nir_u2u64(b, w), nir_u2u64(b, h)), all),
+               nir_u2u64(b, d)),
+      all);
+   g.tiles_per_layer = nir_umax(b, nir_u2u32(b, layer64), one);
+   g.tiles_x = nir_umax(b, g.tiles_x, one);
+   g.slots = nir_bcsel(
+      b, g.dense, nir_u2u32(b, rays64),
+      nir_ishl_imm(b, nir_u2u32(b, tiles64), KK_RT_TILE_LOG2));
+   return g;
+}
+
+/* build_launch_grid's slots, for a size the CPU knows */
+uint32_t
+kk_rt_launch_slots(uint32_t width, uint32_t height, uint32_t depth)
+{
+   const uint32_t tile_w = height < 4 ? 32 : 8, tile_h = height < 4 ? 1 : 4;
+   const uint64_t most = 1ull << (31 - KK_RT_TILE_LOG2);
+   const uint64_t layer = MIN2((uint64_t)DIV_ROUND_UP(width, tile_w) *
+                                  DIV_ROUND_UP(height, tile_h),
+                               most);
+   if (layer * depth > most) {
+      const uint64_t all = 1ull << 31;
+      return (uint32_t)MIN2(MIN2((uint64_t)width * height, all) * depth, all);
+   }
+   return (uint32_t)(layer * depth << KK_RT_TILE_LOG2);
+}
+
+static nir_def *
+launch_grid_id(nir_builder *b, const struct launch_grid *g, nir_def *slot)
+{
+   nir_def *tile = nir_ushr_imm(b, slot, KK_RT_TILE_LOG2);
+   nir_def *lane = nir_iand_imm(b, slot, (1u << KK_RT_TILE_LOG2) - 1u);
+
+   nir_def *z = nir_udiv(b, tile, g->tiles_per_layer);
+   nir_def *in_layer = nir_isub(b, tile, nir_imul(b, z, g->tiles_per_layer));
+   nir_def *tile_y = nir_udiv(b, in_layer, g->tiles_x);
+   nir_def *tile_x = nir_isub(b, in_layer, nir_imul(b, tile_y, g->tiles_x));
+
+   nir_def *lane_y = nir_ushr(b, lane, g->tile_w_log2);
+   nir_def *lane_x = nir_isub(b, lane, nir_ishl(b, lane_y, g->tile_w_log2));
+   nir_def *tiled =
+      nir_vec3(b, nir_iadd(b, nir_ishl(b, tile_x, g->tile_w_log2), lane_x),
+               nir_iadd(b, nir_ishl(b, tile_y, g->tile_h_log2), lane_y), z);
+
+   nir_push_if(b, g->dense);
+   nir_def *one = nir_imm_int(b, 1);
+   nir_def *w = nir_umax(b, nir_channel(b, g->size, 0), one);
+   nir_def *h = nir_umax(b, nir_channel(b, g->size, 1), one);
+   nir_def *row = nir_udiv(b, slot, w);
+   nir_def *layer = nir_udiv(b, row, h);
+   nir_def *dense =
+      nir_vec3(b, nir_isub(b, slot, nir_imul(b, row, w)),
+               nir_isub(b, row, nir_imul(b, layer, h)), layer);
+   nir_push_else(b, NULL);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, dense, tiled);
+}
+
+static nir_def *
+launch_grid_holds(nir_builder *b, const struct launch_grid *g, nir_def *id)
+{
+   return nir_iand(
+      b, nir_ult(b, nir_channel(b, id, 0), nir_channel(b, g->size, 0)),
+      nir_ult(b, nir_channel(b, id, 1), nir_channel(b, g->size, 1)));
 }
 
 static uint32_t
@@ -1758,11 +2113,172 @@ kk_rt_measure_recursive_stage_stack(const nir_shader *nir)
    return align(MAX2(max_stage_stack, KK_RT_FRAME_HEADER_SIZE), 16u);
 }
 
+static void
+uber_ctx_finish(struct kk_rt_uber_ctx *ctx)
+{
+   util_dynarray_fini(&ctx->main_cases);
+   util_dynarray_fini(&ctx->anyhit_cases);
+   util_dynarray_fini(&ctx->isec_cases);
+   for (uint32_t i = 0; i < ARRAY_SIZE(ctx->level); i++)
+      util_dynarray_fini(&ctx->level[i].cases);
+   util_dynarray_fini(&ctx->callable_cases);
+}
+
+/* KK_KOSM_RT_INLINE=0 keeps every pipeline to the stack and the loop. */
+DEBUG_GET_ONCE_BOOL_OPTION(rt_inline, "KK_KOSM_RT_INLINE", true)
+/* KK_KOSM_RT_STATS=1 prints a line on the size of each pipeline. */
+DEBUG_GET_ONCE_BOOL_OPTION(rt_stats, "KK_KOSM_RT_STATS", false)
+
+/* What an inlined pipeline may grow to: the instructions a plan expects in
+ * place of all traces and calls together, those that are really there, before
+ * the optimizer sees them, and the bytes of the stack. */
+#define KK_RT_INLINE_MAX_PLAN   32768u
+#define KK_RT_INLINE_MAX_INSTRS 131072u
+#define KK_RT_INLINE_MAX_STACK  4096u
+
+/* Whether each trace can have its traversal, hit and miss shaders in place, and
+ * their traces theirs, down to the declared recursion depth: no state goes
+ * through memory, and no loop looks up which shader is next. That is one copy
+ * of them for a ray generation shader with one trace and shaders that trace no
+ * further, but grows with a power of the traces in the hit shaders. Callable
+ * shaders that call others have no declared depth.
+ *
+ * Lays out the stack: the header, the ray generation shader's frame, one for a
+ * hit or miss shader on each level, and on top those of the shaders that call
+ * none: callable or intersection, and any-hit above intersection.
+ */
+static bool
+plan_inline_calls(struct kk_rt_uber_ctx *ctx)
+{
+   const struct kk_rt_pipeline *pipeline = ctx->pipeline;
+   uint32_t raygen = 0, callee = 32u, callable = 0, isec = 0, anyhit = 0;
+   struct {
+      uint64_t instrs, traces, calls, reports;
+   } gen = {0}, hit = {0}, call = {0}, box = {0}, any = {0};
+
+   if (!debug_get_option_rt_inline())
+      return false;
+
+   for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+      const struct kk_rt_stage *st = &pipeline->stages[i];
+      if (!st->nir)
+         continue;
+      /* One that came through several libraries is there once. */
+      bool dup = false;
+      for (uint32_t prev = 0; prev < i && !dup; prev++)
+         dup = pipeline->stages[prev].shader_id == st->shader_id;
+      if (dup)
+         continue;
+
+      const uint32_t frame =
+         align(MAX2(st->nir->scratch_size, KK_RT_FRAME_HEADER_SIZE), 16u);
+      __typeof__(gen) *sum;
+      switch (st->stage) {
+      case MESA_SHADER_RAYGEN:
+         raygen = MAX2(raygen, frame);
+         sum = &gen;
+         break;
+      case MESA_SHADER_INTERSECTION:
+         isec = MAX2(isec, frame);
+         sum = &box;
+         break;
+      case MESA_SHADER_ANY_HIT:
+         anyhit = MAX2(anyhit, frame);
+         sum = &any;
+         break;
+      case MESA_SHADER_CALLABLE:
+         callable = MAX2(callable, frame);
+         sum = &call;
+         break;
+      default:
+         callee = MAX2(callee, frame);
+         sum = &hit;
+         break;
+      }
+
+      nir_foreach_block(block, nir_shader_get_entrypoint(st->nir)) {
+         nir_foreach_instr(instr, block) {
+            /* A texture becomes some more when its descriptor is looked up. */
+            sum->instrs += instr->type == nir_instr_type_tex ? 16 : 1;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            sum->traces += op == nir_intrinsic_trace_ray;
+            sum->calls += op == nir_intrinsic_execute_callable;
+            sum->reports += op == nir_intrinsic_report_ray_intersection;
+         }
+      }
+   }
+   if (call.calls || call.traces)
+      return false;
+
+   ctx->inline_levels = 0;
+   if (gen.traces)
+      ctx->inline_levels = hit.traces ? pipeline->max_recursion_depth : 1u;
+   if (gen.traces && !pipeline->max_recursion_depth)
+      return false;
+
+   /* The traversal is a few hundred instructions itself. */
+   const uint64_t traversal =
+      512u + box.instrs + (1u + box.reports) * any.instrs;
+   uint64_t below = 0; /* what a trace of the level below comes to */
+   for (uint32_t i = 0; i < ctx->inline_levels; i++) {
+      below = traversal + hit.instrs + hit.calls * call.instrs +
+              hit.traces * below;
+      if (below > KK_RT_INLINE_MAX_PLAN)
+         return false;
+   }
+   if (gen.instrs + gen.traces * below + gen.calls * call.instrs >
+       KK_RT_INLINE_MAX_PLAN)
+      return false;
+
+   ctx->inline_callee_frame = callee;
+   ctx->inline_leaf_sp = KK_RT_WORKER_HEADER_SIZE + raygen +
+                         ctx->inline_levels * callee;
+   ctx->inline_anyhit_sp = ctx->inline_leaf_sp + isec;
+   ctx->inline_stack_size = MAX2(ctx->inline_leaf_sp + callable,
+                                 ctx->inline_anyhit_sp + anyhit);
+   return ctx->inline_stack_size <= KK_RT_INLINE_MAX_STACK;
+}
+
+static uint32_t
+count_instrs(nir_shader *nir)
+{
+   uint32_t count = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl)
+         count += exec_list_length(&block->instr_list);
+   }
+   return count;
+}
+
+static VkResult
+build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
+                  const struct vk_pipeline_layout *layout,
+                  VkPipelineCreateFlags2KHR create_flags, bool may_inline,
+                  nir_shader **uber_out);
+
+/* *uber_out stays NULL when may_inline led to too large a shader. */
 VkResult
 kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
                         const struct vk_pipeline_layout *layout,
                         VkPipelineCreateFlags2KHR create_flags,
                         nir_shader **uber_out)
+{
+   *uber_out = NULL;
+   VkResult result = build_uber_shader(dev, pipeline, layout, create_flags,
+                                       true, uber_out);
+   if (result == VK_SUCCESS && !*uber_out)
+      result = build_uber_shader(dev, pipeline, layout, create_flags, false,
+                                 uber_out);
+   return result;
+}
+
+static VkResult
+build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
+                  const struct vk_pipeline_layout *layout,
+                  VkPipelineCreateFlags2KHR create_flags, bool may_inline,
+                  nir_shader **uber_out)
 {
    struct kk_rt_uber_ctx ctx = {
       .dev = dev,
@@ -1771,6 +2287,7 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       .main_cases = UTIL_DYNARRAY_INIT,
       .anyhit_cases = UTIL_DYNARRAY_INIT,
       .isec_cases = UTIL_DYNARRAY_INIT,
+      .callable_cases = UTIL_DYNARRAY_INIT,
    };
 
    /* Determine which stage kinds & hit intrinsics are actually referenced. */
@@ -1808,6 +2325,9 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    ctx.uber = ub.shader;
 
    init_uber_vars(&ctx);
+   ctx.inline_calls = may_inline && plan_inline_calls(&ctx);
+   ctx.vars.local_stack = ctx.inline_calls;
+   pipeline->inline_calls = ctx.inline_calls;
 
    /* First lower and add AnyHit helper functions (referenced by both
     * Intersection reportIntersection and Triangle candidate handling). */
@@ -1860,9 +2380,7 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       snprintf(name, sizeof(name), "rt_ahit_%u", st->shader_id);
       nir_function *fn = clone_stage_into_uber(&ctx, work, name);
       if (!fn) {
-         util_dynarray_fini(&ctx.main_cases);
-         util_dynarray_fini(&ctx.anyhit_cases);
-         util_dynarray_fini(&ctx.isec_cases);
+         uber_ctx_finish(&ctx);
          ralloc_free(tmp_ctx);
          ralloc_free(ctx.uber);
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -1871,6 +2389,7 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
          .uber_ctx = &ctx,
          .stage = MESA_SHADER_ANY_HIT,
          .stage_frame_size = st->stack_size,
+         .inline_sp = ctx.inline_anyhit_sp,
       };
       lower_stage_helper_fn(fn->impl, &lctx);
 
@@ -1916,9 +2435,7 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       snprintf(name, sizeof(name), "rt_isec_%u", st->shader_id);
       nir_function *fn = clone_stage_into_uber(&ctx, work, name);
       if (!fn) {
-         util_dynarray_fini(&ctx.main_cases);
-         util_dynarray_fini(&ctx.anyhit_cases);
-         util_dynarray_fini(&ctx.isec_cases);
+         uber_ctx_finish(&ctx);
          ralloc_free(tmp_ctx);
          ralloc_free(ctx.uber);
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -1927,6 +2444,7 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
          .uber_ctx = &ctx,
          .stage = MESA_SHADER_INTERSECTION,
          .stage_frame_size = st->stack_size,
+         .inline_sp = ctx.inline_leaf_sp,
       };
       lower_stage_helper_fn(fn->impl, &lctx);
 
@@ -1935,11 +2453,29 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    }
 
    /* Pass 3: Recursive stages (RayGen, ClosestHit, Miss, Callable) split via
-    * nir_lower_shader_calls into entry + resume shaders. */
-   for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+    * nir_lower_shader_calls into entry + resume shaders. Inlined ones stay
+    * whole, and those that are called come before those that call: callable
+    * shaders, hit and miss shaders from the last level to the first, and the
+    * ray generation shaders. */
+   const uint32_t rounds = ctx.inline_calls ? ctx.inline_levels + 2u : 1u;
+   nir_shader **lowered =
+      rzalloc_array(tmp_ctx, nir_shader *, MAX2(pipeline->stage_count, 1u));
+   for (uint32_t n = 0; n < pipeline->stage_count * rounds; n++) {
+      const uint32_t i = n % MAX2(pipeline->stage_count, 1u);
+      const uint32_t round = n / MAX2(pipeline->stage_count, 1u);
+      const uint32_t level = rounds - 1u - round; /* 0 for ray generation */
       struct kk_rt_stage *st = &pipeline->stages[i];
+
+      if (i == 0 && ctx.inline_calls && level >= 1u &&
+          level <= ctx.inline_levels)
+         ctx.level[level].traversal_fn = build_traversal_function(&ctx, level);
       if (!st->nir || st->stage == MESA_SHADER_ANY_HIT ||
           st->stage == MESA_SHADER_INTERSECTION)
+         continue;
+      if (ctx.inline_calls &&
+          (st->stage == MESA_SHADER_CALLABLE ? round != 0
+           : st->stage == MESA_SHADER_RAYGEN ? level != 0
+                                             : round == 0 || level == 0))
          continue;
 
       bool dup = false;
@@ -1953,12 +2489,17 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       if (dup)
          continue;
 
-      nir_shader *work = nir_shader_clone(tmp_ctx, st->nir);
+      /* Lowered already for another level */
+      nir_shader *work = lowered[i];
+      const bool again = work != NULL;
+      if (!again) {
+         work = nir_shader_clone(tmp_ctx, st->nir);
 
-      /* Hoist ray intrinsics to top BEFORE nir_lower_shader_calls so live
-       * parent values are spilled onto the stack across recursive calls. */
-      NIR_PASS(_, work, hoist_rt_intrinsics_to_top);
-      NIR_PASS(_, work, nir_opt_cse);
+         /* Hoist ray intrinsics to top BEFORE nir_lower_shader_calls so live
+          * parent values are spilled onto the stack across recursive calls. */
+         NIR_PASS(_, work, hoist_rt_intrinsics_to_top);
+         NIR_PASS(_, work, nir_opt_cse);
+      }
 
       const nir_lower_shader_calls_options call_opts = {
          .address_format = nir_address_format_32bit_offset,
@@ -1967,22 +2508,22 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       };
       nir_shader **resumes = NULL;
       uint32_t num_resumes = 0;
-      nir_lower_shader_calls(work, &call_opts, &resumes, &num_resumes, tmp_ctx);
+      if (!ctx.inline_calls)
+         nir_lower_shader_calls(work, &call_opts, &resumes, &num_resumes, tmp_ctx);
 
       uint32_t max_stage_stack = measure_max_call_stack(work);
       uint32_t *resume_ids = NULL;
       if (num_resumes > 0) {
          resume_ids = ralloc_array(tmp_ctx, uint32_t, num_resumes);
          if (!resume_ids) {
-            util_dynarray_fini(&ctx.main_cases);
-            util_dynarray_fini(&ctx.anyhit_cases);
-            util_dynarray_fini(&ctx.isec_cases);
+            uber_ctx_finish(&ctx);
             ralloc_free(tmp_ctx);
             ralloc_free(ctx.uber);
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
+         const uint32_t first = kk_rt_resume_ids(dev, st->known, num_resumes);
          for (uint32_t r = 0; r < num_resumes; r++) {
-            resume_ids[r] = p_atomic_inc_return(&dev->rt.next_shader_id);
+            resume_ids[r] = first + r;
             max_stage_stack = MAX2(max_stage_stack,
                                    measure_max_call_stack(resumes[r]));
          }
@@ -2011,36 +2552,37 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       for (uint32_t p = 0; p <= num_resumes; p++) {
          nir_shader *part = (p == 0) ? work : resumes[p - 1];
          if (p > 0 && stage_part_has_uninit_rq(part)) {
-            util_dynarray_fini(&ctx.main_cases);
-            util_dynarray_fini(&ctx.anyhit_cases);
-            util_dynarray_fini(&ctx.isec_cases);
+            uber_ctx_finish(&ctx);
             ralloc_free(tmp_ctx);
             ralloc_free(ctx.uber);
             return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
          }
-         uint32_t part_tex_mask = 0;
-         kk_rt_lower_stage_descriptors(dev, part, &st->robustness,
-                                       layout ? layout->set_count : 0u,
-                                       layout ? layout->set_layouts : NULL,
-                                       &part_tex_mask);
-         used_tex_sets |= part_tex_mask;
-         NIR_PASS(_, part, nir_remove_dead_derefs);
-         NIR_PASS(_, part, nir_remove_dead_variables,
-                  nir_var_uniform | nir_var_image | nir_var_mem_ubo |
-                     nir_var_mem_ssbo | nir_var_mem_push_const |
-                     nir_var_mem_constant,
-                  NULL);
+         if (!again) {
+            uint32_t part_tex_mask = 0;
+            kk_rt_lower_stage_descriptors(dev, part, &st->robustness,
+                                          layout ? layout->set_count : 0u,
+                                          layout ? layout->set_layouts : NULL,
+                                          &part_tex_mask);
+            used_tex_sets |= part_tex_mask;
+            NIR_PASS(_, part, nir_remove_dead_derefs);
+            NIR_PASS(_, part, nir_remove_dead_variables,
+                     nir_var_uniform | nir_var_image | nir_var_mem_ubo |
+                        nir_var_mem_ssbo | nir_var_mem_push_const |
+                        nir_var_mem_constant,
+                     NULL);
+         }
+         if (ctx.inline_calls)
+            lowered[i] = part;
 
          const uint32_t part_id = (p == 0) ? st->shader_id : resume_ids[p - 1];
          char name[64];
          snprintf(name, sizeof(name), "rt_%s_%u%s%u",
                   _mesa_shader_stage_to_string(st->stage), st->shader_id,
-                  p == 0 ? "_entry" : "_res", p);
+                  ctx.inline_calls ? "_level" : p == 0 ? "_entry" : "_res",
+                  ctx.inline_calls ? level : p);
          nir_function *fn = clone_stage_into_uber(&ctx, part, name);
          if (!fn) {
-            util_dynarray_fini(&ctx.main_cases);
-            util_dynarray_fini(&ctx.anyhit_cases);
-            util_dynarray_fini(&ctx.isec_cases);
+            uber_ctx_finish(&ctx);
             ralloc_free(tmp_ctx);
             ralloc_free(ctx.uber);
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -2052,17 +2594,28 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
             .resume_ids = resume_ids,
             .num_resumes = num_resumes,
             .is_resume = (p > 0),
+            .inline_sp = st->stage == MESA_SHADER_RAYGEN
+                            ? KK_RT_WORKER_HEADER_SIZE
+                         : st->stage == MESA_SHADER_CALLABLE
+                            ? ctx.inline_leaf_sp
+                            : inline_callee_sp(&ctx, level),
+            .level = level,
          };
          lower_stage_helper_fn(fn->impl, &lctx);
 
          struct kk_rt_switch_case sc = {.shader_id = part_id, .fn = fn};
-         util_dynarray_append(&ctx.main_cases, sc);
+         if (!ctx.inline_calls || st->stage == MESA_SHADER_RAYGEN)
+            util_dynarray_append(&ctx.main_cases, sc);
+         else if (st->stage == MESA_SHADER_CALLABLE)
+            util_dynarray_append(&ctx.callable_cases, sc);
+         else
+            util_dynarray_append(&ctx.level[level].cases, sc);
       }
    }
 
    /* Add the single hardware ray_query traversal function (shader_id = 1). */
-   {
-      nir_function *trav_fn = build_traversal_function(&ctx);
+   if (!ctx.inline_calls) {
+      nir_function *trav_fn = build_traversal_function(&ctx, 0);
       struct kk_rt_switch_case sc = {
          .shader_id = KK_RT_SHADER_ID_TRAVERSAL,
          .fn = trav_fn,
@@ -2073,8 +2626,7 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    /* Record computed stack sizes & descriptor set usage on pipeline. */
    pipeline->used_tex_sets_mask = used_tex_sets;
    const uint64_t max_call_stack =
-      ((uint64_t)(KK_RT_MAX_SCRATCH_BYTES / KK_RT_LOCAL_SIZE) & ~15ull) -
-      KK_RT_WORKER_HEADER_SIZE;
+      KK_RT_MAX_STACK_STRIDE - KK_RT_WORKER_HEADER_SIZE;
    const uint64_t rec = pipeline->max_recursion_depth;
    const uint64_t max_hit_or_miss =
       MAX3((uint64_t)max_chit_stack, (uint64_t)max_miss_stack,
@@ -2085,15 +2637,13 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    const uint64_t min_stack64 =
       align64(MAX2((uint64_t)max_raygen_stack, 256ull), 16ull);
    if (min_stack64 > max_call_stack) {
-      util_dynarray_fini(&ctx.main_cases);
-      util_dynarray_fini(&ctx.anyhit_cases);
-      util_dynarray_fini(&ctx.isec_cases);
+      uber_ctx_finish(&ctx);
       ralloc_free(tmp_ctx);
       ralloc_free(ctx.uber);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
    const uint64_t def_stack64 =
-      MIN2(align64(MAX2(default_call_stack, 256ull), 16ull), max_call_stack);
+      MIN2(align64(MAX2(default_call_stack, 256ull), 16ull), 1ull << 31);
    pipeline->default_stack_size = (uint32_t)def_stack64;
    pipeline->min_stack_size = (uint32_t)min_stack64;
 
@@ -2132,49 +2682,45 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
       nir_def *dims = nir_if_phi(&ub, dims_ind, dims_inline);
       nir_store_var(&ub, v->launch_size, dims, 0x7);
 
-      nir_def *w64 = nir_u2u64(&ub, nir_channel(&ub, dims, 0));
-      nir_def *h64 = nir_u2u64(&ub, nir_channel(&ub, dims, 1));
-      nir_def *d64 = nir_u2u64(&ub, nir_channel(&ub, dims, 2));
-      nir_def *wh64 = nir_imul(&ub, w64, h64);
-      nir_def *total64 = nir_imul(&ub, wh64, d64);
+      const struct launch_grid grid = build_launch_grid(&ub, dims);
 
       nir_def *num_wg_x = nir_channel(&ub, nir_load_num_workgroups(&ub), 0);
       nir_def *active_workers =
          nir_umin(&ub, nir_imul_imm(&ub, num_wg_x, KK_RT_LOCAL_SIZE), max_workers);
-      nir_def *stride64 =
-         nir_u2u64(&ub, nir_umax(&ub, active_workers, nir_imm_int(&ub, 1)));
+      nir_def *stride = nir_umax(&ub, active_workers, nir_imm_int(&ub, 1));
 
       struct sbt_lookup_result rg_sbt = emit_sbt_lookup(
          &ub, offsetof(struct kk_rt_dispatch_params, raygen), NULL, false);
 
-      nir_def *can_run = nir_iand(
-         &ub, nir_ine_imm(&ub, rg_sbt.general_or_chit_id, 0),
-         nir_uge_imm(&ub, stack_stride,
-                     KK_RT_WORKER_HEADER_SIZE + KK_RT_FRAME_HEADER_SIZE));
+      nir_def *can_run = nir_ine_imm(&ub, rg_sbt.general_or_chit_id, 0);
+      if (!ctx.inline_calls)
+         can_run = nir_iand(
+            &ub, can_run,
+            nir_uge_imm(&ub, stack_stride,
+                        KK_RT_WORKER_HEADER_SIZE + KK_RT_FRAME_HEADER_SIZE));
 
       nir_push_if(&ub, can_run);
       {
          nir_variable *flat_var =
-            nir_local_variable_create(ub.impl, glsl_uint64_t_type(), "rt.flat");
-         nir_store_var(&ub, flat_var, nir_u2u64(&ub, worker_id), 0x1);
+            nir_local_variable_create(ub.impl, glsl_uint_type(), "rt.flat");
+         nir_store_var(&ub, flat_var, worker_id, 0x1);
 
          nir_loop *grid_loop = nir_push_loop(&ub);
          {
             nir_def *flat = nir_load_var(&ub, flat_var);
-            nir_break_if(&ub, nir_uge(&ub, flat, total64));
+            nir_break_if(&ub, nir_uge(&ub, flat, grid.slots));
 
-            nir_def *z = nir_u2u32(&ub, nir_udiv(&ub, flat, wh64));
-            nir_def *rem = nir_umod(&ub, flat, wh64);
-            nir_def *y = nir_u2u32(&ub, nir_udiv(&ub, rem, w64));
-            nir_def *x = nir_u2u32(&ub, nir_umod(&ub, rem, w64));
-            nir_store_var(&ub, v->launch_id, nir_vec3(&ub, x, y, z), 0x7);
+            nir_def *launch_id = launch_grid_id(&ub, &grid, flat);
+            nir_store_var(&ub, v->launch_id, launch_id, 0x7);
+            nir_push_if(&ub, launch_grid_holds(&ub, &grid, launch_id));
 
             /* Initialize RayGen root frame at stack_ptr = KK_RT_WORKER_HEADER_SIZE
              * and clear per-iteration state so no dispatch_loop PHI starts undef. */
             nir_def *root_sp = nir_imm_int(&ub, KK_RT_WORKER_HEADER_SIZE);
-            nir_store_global(&ub, nir_imm_ivec4(&ub, 0, 0, 0, 0),
-                             frame_addr(&ub, v, root_sp, KK_RT_FRAME_RETURN_ID_OFF),
-                             .align_mul = 16, .write_mask = 0xf);
+            if (!ctx.inline_calls)
+               nir_store_global(&ub, nir_imm_ivec4(&ub, 0, 0, 0, 0),
+                                frame_addr(&ub, v, root_sp, KK_RT_FRAME_RETURN_ID_OFF),
+                                .align_mul = 16, .write_mask = 0xf);
 
             nir_def *z32 = nir_imm_int(&ub, 0);
             nir_def *z64 = nir_imm_int64(&ub, 0);
@@ -2186,7 +2732,10 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
             nir_store_var(&ub, v->recursion_depth, z32, 0x1);
             nir_store_var(&ub, v->shader_record_ptr, rg_sbt.record_ptr, 0x1);
             nir_store_var(&ub, v->payload_abs_offset, z32, 0x1);
+            nir_store_var(&ub, v->call_resume_id, z32, 0x1);
+            nir_store_var(&ub, v->call_payload, z32, 0x1);
             nir_store_var(&ub, v->accel_struct, z64, 0x1);
+            nir_store_var(&ub, v->sbt_offsets, z64, 0x1);
             nir_store_var(&ub, v->flags, z32, 0x1);
             nir_store_var(&ub, v->cull_mask, z32, 0x1);
             nir_store_var(&ub, v->sbt_offset, z32, 0x1);
@@ -2227,15 +2776,29 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
             nir_store_var(&ub, v->shader_id, rg_sbt.general_or_chit_id, 0x1);
 
             /* Switch-dispatch loop: RayGen -> Traversal/Callable -> Resume -> 0. */
-            nir_loop *dispatch_loop = nir_push_loop(&ub);
-            {
-               nir_def *sid = nir_load_var(&ub, v->shader_id);
-               nir_break_if(&ub, nir_ieq_imm(&ub, sid, KK_RT_SHADER_ID_NONE));
-               emit_switch_dispatch(&ub, sid, &ctx.main_cases, true, v);
+            if (ctx.inline_calls) {
+               emit_switch_dispatch(&ub, rg_sbt.general_or_chit_id,
+                                    &ctx.main_cases);
+            } else {
+               nir_loop *dispatch_loop = nir_push_loop(&ub);
+               {
+                  nir_def *sid = nir_load_var(&ub, v->shader_id);
+                  nir_break_if(&ub, nir_ieq_imm(&ub, sid, KK_RT_SHADER_ID_NONE));
+                  /* An ID that no shader has returns */
+                  emit_rt_return(&ub, v);
+                  nir_store_var(&ub, v->call_frame_size, z32, 0x1);
+                  emit_switch_dispatch(&ub, sid, &ctx.main_cases);
+                  emit_transfer(&ub, v);
+               }
+               nir_pop_loop(&ub, dispatch_loop);
             }
-            nir_pop_loop(&ub, dispatch_loop);
+            nir_pop_if(&ub, NULL);
 
-            nir_store_var(&ub, flat_var, nir_iadd(&ub, flat, stride64), 0x1);
+            /* A thread of its own for each slot of the launch */
+            if (ctx.inline_calls)
+               nir_jump(&ub, nir_jump_break);
+            else
+               nir_store_var(&ub, flat_var, nir_iadd(&ub, flat, stride), 0x1);
          }
          nir_pop_loop(&ub, grid_loop);
       }
@@ -2247,6 +2810,13 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    NIR_PASS(_, ctx.uber, nir_lower_returns);
    NIR_PASS(_, ctx.uber, nir_inline_functions);
    nir_remove_non_entrypoints(ctx.uber);
+   const uint32_t raw_instrs = count_instrs(ctx.uber);
+   if (ctx.inline_calls && raw_instrs > KK_RT_INLINE_MAX_INSTRS) {
+      uber_ctx_finish(&ctx);
+      ralloc_free(tmp_ctx);
+      ralloc_free(ctx.uber);
+      return VK_SUCCESS;
+   }
    NIR_PASS(_, ctx.uber, nir_lower_continue_constructs);
    NIR_PASS(_, ctx.uber, nir_lower_global_vars_to_local);
    NIR_PASS(_, ctx.uber, nir_lower_returns);
@@ -2260,18 +2830,75 @@ kk_rt_build_uber_shader(struct kk_device *dev, struct kk_rt_pipeline *pipeline,
    NIR_PASS(_, ctx.uber, nir_remove_dead_variables,
             nir_var_shader_temp | nir_var_function_temp, NULL);
 
-   ctx.uber->scratch_size = 0;
+   ctx.uber->scratch_size = ctx.inline_calls ? ctx.inline_stack_size : 0;
    ctx.uber->info.shared_size = 0;
    nir_shader_gather_info(ctx.uber, nir_shader_get_entrypoint(ctx.uber));
    nir_validate_shader(ctx.uber, "after kk_rt_build_uber_shader");
 
-   util_dynarray_fini(&ctx.main_cases);
-   util_dynarray_fini(&ctx.anyhit_cases);
-   util_dynarray_fini(&ctx.isec_cases);
+   if (debug_get_option_rt_stats())
+      mesa_logi("kk: ray tracing pipeline of %u stages, depth %u: %s, %u levels, "
+                "%u instructions, %u optimized, stack %u",
+                pipeline->stage_count, pipeline->max_recursion_depth,
+                ctx.inline_calls ? "inlined" : "with a stack",
+                ctx.inline_calls ? ctx.inline_levels : 0, raw_instrs,
+                count_instrs(ctx.uber),
+                ctx.inline_calls ? ctx.inline_stack_size
+                                 : pipeline->default_stack_size);
+
+   uber_ctx_finish(&ctx);
    ralloc_free(tmp_ctx);
 
    *uber_out = ctx.uber;
    return VK_SUCCESS;
+}
+
+static nir_def *
+load_u64_align4(nir_builder *b, nir_def *addr, unsigned offset)
+{
+   return nir_pack_64_2x32(b, nir_load_global(b, 2, 32,
+                                              nir_iadd_imm(b, addr, offset),
+                                              .align_mul = 4));
+}
+
+/* Copies the shader binding tables a VkTraceRaysIndirectCommand2KHR names to
+ * the parameters of the dispatch. */
+static void
+copy_indirect_tables(nir_builder *b, nir_def *tables_addr, nir_def *params_addr)
+{
+   static const struct {
+      uint16_t addr, size, stride, region;
+   } tables[] = {
+#define TABLE(name, NAME, STRIDE)                                              \
+   {offsetof(VkTraceRaysIndirectCommand2KHR, name##Address),                   \
+    offsetof(VkTraceRaysIndirectCommand2KHR, name##Size),                      \
+    offsetof(VkTraceRaysIndirectCommand2KHR, name##STRIDE),                    \
+    offsetof(struct kk_rt_dispatch_params, NAME)}
+      /* One record: its stride is its size. */
+      TABLE(raygenShaderRecord, raygen, Size),
+      TABLE(missShaderBindingTable, miss, Stride),
+      TABLE(hitShaderBindingTable, hit, Stride),
+      TABLE(callableShaderBindingTable, callable, Stride),
+#undef TABLE
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(tables); i++) {
+      nir_def *addr = load_u64_align4(b, tables_addr, tables[i].addr);
+      nir_def *size = load_u64_align4(b, tables_addr, tables[i].size);
+      nir_def *stride = load_u64_align4(b, tables_addr, tables[i].stride);
+      nir_def *region = nir_iadd_imm(b, params_addr, tables[i].region);
+      nir_store_global(
+         b, addr,
+         nir_iadd_imm(b, region, offsetof(struct kk_rt_sbt_region, addr)),
+         .align_mul = 8);
+      nir_store_global(
+         b, stride,
+         nir_iadd_imm(b, region, offsetof(struct kk_rt_sbt_region, stride)),
+         .align_mul = 8);
+      nir_store_global(
+         b, size,
+         nir_iadd_imm(b, region, offsetof(struct kk_rt_sbt_region, size)),
+         .align_mul = 8);
+   }
 }
 
 /* 1-thread compute kernel that converts VkTraceRaysIndirectCommandKHR
@@ -2351,6 +2978,18 @@ kk_rt_build_indirect_prep_nir(void)
                                max_workers64);
    nir_def *groups64 =
       nir_udiv(b, nir_iadd(b, total64, nir_iadd_imm(b, ls64, -1)), ls64);
+
+   /* An inlined pipeline runs a thread for each slot of the grid. */
+   nir_def *per_slot = nir_load_global_constant(
+      b, 1, 32,
+      nir_iadd_imm(b, root, offsetof(struct kk_rt_indirect_prep_args, thread_per_slot)),
+      .align_mul = 4);
+   const struct launch_grid grid = build_launch_grid(b, dims);
+   groups64 = nir_bcsel(
+      b, nir_ine_imm(b, per_slot, 0),
+      nir_u2u64(b, nir_udiv(b, nir_iadd(b, grid.slots, nir_iadd_imm(b, local_size, -1)),
+                            local_size)),
+      groups64);
    nir_def *groups_x = nir_bcsel(
       b, nir_iand(b, run, nir_inot(b, any_zero)),
       nir_u2u32(b, nir_umin(b, groups64, mg64)), nir_imm_int(b, 0));
@@ -2359,6 +2998,21 @@ kk_rt_build_indirect_prep_nir(void)
 
    nir_store_global(b, nir_vec3(b, groups_x, yz, yz), out_addr,
                     .align_mul = 4, .write_mask = 0x7);
+
+   nir_def *tables_addr = nir_load_global_constant(
+      b, 1, 64,
+      nir_iadd_imm(b, root, offsetof(struct kk_rt_indirect_prep_args, tables_addr)),
+      .align_mul = 8);
+   nir_push_if(b, nir_ine_imm(b, tables_addr, 0));
+   {
+      nir_def *params_addr = nir_load_global_constant(
+         b, 1, 64,
+         nir_iadd_imm(b, root,
+                      offsetof(struct kk_rt_indirect_prep_args, params_out_addr)),
+         .align_mul = 8);
+      copy_indirect_tables(b, tables_addr, params_addr);
+   }
+   nir_pop_if(b, NULL);
 
    NIR_PASS(_, b->shader, nir_lower_vars_to_ssa);
    nir_shader_gather_info(b->shader, nir_shader_get_entrypoint(b->shader));

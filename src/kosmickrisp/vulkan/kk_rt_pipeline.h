@@ -24,13 +24,20 @@ struct vk_pipeline_layout;
 #define KK_RT_HANDLE_ALIGN              32u
 #define KK_RT_HANDLE_BASE_ALIGN         64u
 #define KK_RT_MAX_SHADER_GROUP_STRIDE   4096u
-#define KK_RT_MAX_RECURSION_DEPTH       4u
+/* What D3D12 promises its programs. The stack is the driver's own memory, a
+ * pipeline takes what its declared depth needs, and a trace beyond the depth
+ * or the stack is left out. */
+#define KK_RT_MAX_RECURSION_DEPTH       31u
 #define KK_RT_MAX_HIT_ATTRIB_SIZE       32u
 #define KK_RT_HANDLE_MAGIC              0x4b4b5254u /* "KKRT" */
 
 #define KK_RT_LOCAL_SIZE                64u
 #define KK_RT_MAX_WORKERS               65536u
+/* The stacks of all workers together. Fewer workers run when each needs a lot,
+ * and only what a single threadgroup takes may go beyond it, up to a stride
+ * that makes 256 MiB. A launch whose stack is larger still is refused. */
 #define KK_RT_MAX_SCRATCH_BYTES         (32u << 20)
+#define KK_RT_MAX_STACK_STRIDE          (4u << 20)
 
 /* Per-worker header at offset 0 of each worker's stack slice:
  *   [0..31]  candidate hit attributes (written by Intersection, read by AnyHit)
@@ -112,14 +119,32 @@ struct kk_rt_indirect_prep_args {
    uint32_t local_size;
    uint32_t cond_enabled;
    uint32_t cond_inverted;
+   /* The dispatch's kk_rt_dispatch_params, for the tables of a
+    * VkTraceRaysIndirectCommand2KHR at tables_addr; else both zero. */
+   uint64_t tables_addr;
+   uint64_t params_out_addr;
+   /* Of an inlined pipeline: max_groups is no limit of the stack's then */
+   uint32_t thread_per_slot;
+   uint32_t pad;
 };
-static_assert(sizeof(struct kk_rt_indirect_prep_args) == 40,
+static_assert(sizeof(struct kk_rt_indirect_prep_args) == 64,
               "kk_rt_indirect_prep_args layout");
+
+/* IDs of a shader and of the parts it is split into where it calls others.
+ * They are in the code of every pipeline with that shader. The same ones for
+ * the same shader give a program that makes a pipeline again the same code,
+ * which Metal has compiled already, in this run or an earlier one. */
+struct kk_rt_known_shader {
+   uint8_t key[32];
+   uint32_t id;
+   uint32_t resume_count, first_resume_id;
+};
 
 struct kk_rt_stage {
    struct nir_shader *nir;
    mesa_shader_stage stage;
    uint32_t shader_id;
+   struct kk_rt_known_shader *known;
    uint32_t stack_size;
    struct vk_pipeline_robustness_state robustness;
 };
@@ -137,6 +162,8 @@ struct kk_rt_pipeline {
 
    bool is_library;
    bool dynamic_stack_size;
+   /* No stack in memory, and a thread for each slot of the launch's grid */
+   bool inline_calls;
    uint32_t pipeline_cookie;
    uint32_t max_recursion_depth;
    uint32_t default_stack_size;
@@ -158,6 +185,9 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_rt_pipeline, vk.base, VkPipeline,
 #if KK_RAY_QUERY && KK_AIR
 void kk_rt_device_init(struct kk_device *dev);
 void kk_rt_device_finish(struct kk_device *dev);
+/* The ID of the first of `count` parts of a shader. */
+uint32_t kk_rt_resume_ids(struct kk_device *dev, struct kk_rt_known_shader *known,
+                          uint32_t count);
 
 /* Internal NIR lowering helpers (kk_nir_lower_rt.c) */
 void kk_rt_preprocess_stage(struct kk_device *dev, struct nir_shader *nir,
@@ -171,6 +201,9 @@ VkResult kk_rt_build_uber_shader(struct kk_device *dev,
                                  const struct vk_pipeline_layout *layout,
                                  VkPipelineCreateFlags2KHR create_flags,
                                  struct nir_shader **uber_out);
+
+/* The slots of a launch's grid of tiles, launch_grid in kk_nir_lower_rt.c */
+uint32_t kk_rt_launch_slots(uint32_t width, uint32_t height, uint32_t depth);
 
 struct nir_shader *kk_rt_build_indirect_prep_nir(void);
 #else
