@@ -1919,6 +1919,9 @@ static struct air_value *
 gep_bytes(struct air_ctx *ctx, struct air_value *pointer,
           struct air_value *offset)
 {
+   if (offset->kind == AIR_VALUE_CONST_NULL ||
+       (offset->kind == AIR_VALUE_CONST_INT && offset->integer == 0))
+      return pointer;
    return air_build_gep(&ctx->b, ctx->i8, pointer, &offset, 1);
 }
 
@@ -1955,8 +1958,11 @@ load_value(struct air_ctx *ctx, nir_def *def, struct air_value *pointer,
    if (def->num_components == 3) {
       value = air_const_poison(air_type_vector(ctx->m, element, 3));
       for (unsigned i = 0; i < 3; i++) {
-         struct air_value *part = air_build_load(
-            &ctx->b, element, pointer_at(ctx, pointer, i * bytes), align);
+         struct air_value *at =
+            i ? air_build_gep(&ctx->b, element, pointer,
+                              (struct air_value *[]){const_i32(ctx, i)}, 1)
+              : pointer;
+         struct air_value *part = air_build_load(&ctx->b, element, at, align);
          part->instr.is_volatile = is_volatile;
          value = build_insert_element(ctx, value, part, i);
       }
@@ -2737,13 +2743,17 @@ emit_store_ssbo(struct air_ctx *ctx, nir_intrinsic_instr *intr)
       store->instr.is_volatile = is_volatile;
       return;
    }
+   struct air_type *element = air_type_scalar(value->type);
    for (unsigned i = 0; i < components; i++) {
       if (!(mask & BITFIELD_BIT(i)))
          continue;
       uint8_t component = i;
       struct air_value *part = swizzle(ctx, value, &component, 1);
-      struct air_value *store =
-         air_build_store(&ctx->b, part, pointer_at(ctx, pointer, i * bytes), align);
+      struct air_value *at =
+         i ? air_build_gep(&ctx->b, element, pointer,
+                           (struct air_value *[]){const_i32(ctx, i)}, 1)
+           : pointer;
+      struct air_value *store = air_build_store(&ctx->b, part, at, align);
       store->instr.is_volatile = is_volatile;
    }
 }
@@ -4994,13 +5004,18 @@ block_type(nir_shader *nir, const struct air_binding *binding)
    nir_variable_mode modes = binding->push_constants
                                 ? nir_var_mem_push_const
                                 : nir_var_mem_ubo | nir_var_mem_ssbo;
+   const struct glsl_type *found = NULL;
    nir_foreach_variable_with_modes(var, nir, modes) {
-      if (binding->push_constants ||
-          (var->data.descriptor_set == binding->set &&
-           var->data.binding == binding->binding))
+      if (binding->push_constants)
          return glsl_without_array(var->type);
+      if (var->data.descriptor_set == binding->set &&
+          var->data.binding == binding->binding) {
+         if (found)
+            return NULL;
+         found = glsl_without_array(var->type);
+      }
    }
-   return NULL;
+   return found;
 }
 
 /* An array of textures or of samplers is handed over as a pointer to a copy
@@ -5011,6 +5026,22 @@ binding_array_type(struct air_ctx *ctx, const struct air_binding *binding)
    struct air_type *pointer = object_type(
       ctx, binding->kind == AIR_BINDING_TEXTURE ? binding->type_name : "sampler");
    return air_type_array(ctx->m, pointer, binding->count);
+}
+
+static bool
+block_is_fixed_size(const struct glsl_type *type)
+{
+   if (glsl_type_is_unsized_array(type))
+      return false;
+   if (glsl_type_is_array(type))
+      return block_is_fixed_size(glsl_get_array_element(type));
+   if (glsl_type_is_struct_or_ifc(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); i++) {
+         if (!block_is_fixed_size(glsl_get_struct_field(type, i)))
+            return false;
+      }
+   }
+   return true;
 }
 
 static void
@@ -5046,8 +5077,14 @@ add_bindings(struct air_ctx *ctx)
          const struct glsl_type *block = block_type(ctx->nir, binding);
          struct air_md *members = block ? struct_type_info(ctx, block) : NULL;
 
+         bool has_known_size =
+            (block && block_is_fixed_size(block) && binding->size > 0) ||
+            (binding->buffer_sizes && binding->size > 0) ||
+            (binding->set == UINT32_MAX && binding->binding == 1 &&
+             binding->slot == 1 && !strcmp(binding->name, "sampler_table") &&
+             binding->size > 0);
          md_add_string(ctx, &md, "air.buffer");
-         if (!binding->written) {
+         if (!binding->written && has_known_size) {
             md_add_string(ctx, &md, "air.buffer_size");
             md_add_i32(ctx, &md, binding->size);
          }
@@ -5526,6 +5563,7 @@ static bool
 write_module(struct air_module *m, void **bitcode, size_t *size, char **error)
 {
    char *complaint = NULL;
+   air_module_optimize(m);
    if (!air_module_type_pointers(m, &complaint)) {
       if (asprintf(error, "the pointers are not typed: %s", complaint) < 0)
          *error = NULL;

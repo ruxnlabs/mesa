@@ -168,6 +168,9 @@ struct lower_state {
    char *error;
    /* A storage buffer's length is asked for. */
    bool wants_sizes;
+   /* Shader writes to SSBO, global, or image memory (disables addrspace(2)
+    * promotion for read-only SSBOs to avoid Metal aliasing hazards). */
+   bool has_mem_writes;
    nir_variable *query_flags;
    nir_variable *query_scenes;
    nir_variable *query_skip_boxes;
@@ -213,17 +216,6 @@ add_binding(struct lower_state *state, enum air_binding_kind kind,
    b->binding = binding;
    b->count = 1;
    return b;
-}
-
-static nir_variable *
-find_block(nir_shader *nir, unsigned set, unsigned binding)
-{
-   nir_foreach_variable_with_modes(var, nir,
-                                   nir_var_mem_ubo | nir_var_mem_ssbo) {
-      if (var->data.descriptor_set == set && var->data.binding == binding)
-         return var;
-   }
-   return NULL;
 }
 
 /* Lists a block's members, structs and arrays of structs taken apart. */
@@ -405,6 +397,104 @@ gather_tex(nir_builder *b, nir_tex_instr *tex, void *data)
 }
 
 static bool
+shader_has_mem_writes(nir_shader *nir)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_store_ssbo:
+         case nir_intrinsic_ssbo_atomic:
+         case nir_intrinsic_ssbo_atomic_swap:
+         case nir_intrinsic_store_global:
+         case nir_intrinsic_global_atomic:
+         case nir_intrinsic_global_atomic_swap:
+         case nir_intrinsic_image_store:
+         case nir_intrinsic_image_atomic:
+         case nir_intrinsic_image_atomic_swap:
+         case nir_intrinsic_bindless_image_store:
+         case nir_intrinsic_bindless_image_atomic:
+         case nir_intrinsic_bindless_image_atomic_swap:
+         case nir_intrinsic_image_deref_store:
+         case nir_intrinsic_image_deref_atomic:
+         case nir_intrinsic_image_deref_atomic_swap:
+            return true;
+         case nir_intrinsic_store_deref:
+         case nir_intrinsic_copy_deref:
+         case nir_intrinsic_deref_atomic:
+         case nir_intrinsic_deref_atomic_swap: {
+            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (!deref ||
+                nir_deref_mode_may_be(deref, nir_var_mem_ssbo |
+                                                nir_var_mem_global))
+               return true;
+            break;
+         }
+         case nir_intrinsic_barrier:
+            if ((nir_intrinsic_memory_semantics(intr) &
+                 NIR_MEMORY_MAKE_VISIBLE) &&
+                (nir_intrinsic_memory_modes(intr) &
+                 (nir_var_mem_ssbo | nir_var_mem_global)))
+               return true;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+ssbo_has_special_load(nir_shader *nir, unsigned set, unsigned binding)
+{
+   const unsigned bad = ACCESS_ATOMIC | ACCESS_VOLATILE | ACCESS_COHERENT;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_deref) {
+            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (!deref || !nir_deref_mode_may_be(deref, nir_var_mem_ssbo))
+               continue;
+            nir_variable *var = nir_deref_instr_get_variable(deref);
+            bool matches = !var || (var->data.descriptor_set == set &&
+                                    var->data.binding == binding);
+            if (matches && (nir_intrinsic_access(intr) & bad))
+               return true;
+         } else if (intr->intrinsic == nir_intrinsic_load_ssbo) {
+            if (!(nir_intrinsic_access(intr) & bad))
+               continue;
+            nir_def *def = intr->src[0].ssa;
+            while (nir_def_instr(def)->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *src =
+                  nir_instr_as_intrinsic(nir_def_instr(def));
+               if (src->intrinsic == nir_intrinsic_load_vulkan_descriptor)
+                  def = src->src[0].ssa;
+               else
+                  break;
+            }
+            if (nir_def_instr(def)->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *src =
+                  nir_instr_as_intrinsic(nir_def_instr(def));
+               if (src->intrinsic == nir_intrinsic_vulkan_resource_index) {
+                  if (nir_intrinsic_desc_set(src) == set &&
+                      nir_intrinsic_binding(src) == binding)
+                     return true;
+                  continue;
+               }
+            }
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
 gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct lower_state *state = data;
@@ -427,10 +517,37 @@ gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          snprintf(entry->name, sizeof(entry->name), "scene%u", binding);
          return false;
       }
-      entry->written =
+      unsigned var_count = 0;
+      unsigned ssbo_count = 0;
+      bool all_ssbo_ro = true;
+      const unsigned bad = ACCESS_ATOMIC | ACCESS_VOLATILE | ACCESS_COHERENT;
+      nir_variable *var = NULL;
+      nir_foreach_variable_with_modes(v, b->shader,
+                                      nir_var_mem_ubo | nir_var_mem_ssbo) {
+         if (v->data.descriptor_set != set || v->data.binding != binding)
+            continue;
+         if (!var)
+            var = v;
+         var_count++;
+         if (v->data.mode == nir_var_mem_ssbo) {
+            ssbo_count++;
+            if (!(v->data.access & ACCESS_NON_WRITEABLE) ||
+                (v->data.access & bad))
+               all_ssbo_ro = false;
+         }
+      }
+      bool is_ssbo =
          nir_intrinsic_desc_type(intr) == nir_descriptor_type_storage_buffer;
-      nir_variable *var = find_block(b->shader, set, binding);
-      if (var) {
+      if (is_ssbo) {
+         bool can_const =
+            !state->has_mem_writes && ssbo_count == 1 && var_count == 1 &&
+            all_ssbo_ro && !ssbo_has_special_load(b->shader, set, binding);
+         if (!can_const)
+            entry->written = true;
+      } else if (var_count > 1) {
+         entry->written = true;
+      }
+      if (var_count == 1 && var) {
          const struct glsl_type *type = glsl_without_array(var->type);
          entry->size = glsl_get_explicit_size(type, false);
          if (!entry->num_members)
@@ -439,6 +556,12 @@ gather_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                   glsl_get_type_name(type));
          snprintf(entry->name, sizeof(entry->name), "%s",
                   var->name ? var->name : "buffer");
+      } else if (var_count > 1) {
+         entry->size = 0;
+         entry->num_members = 0;
+         snprintf(entry->type_name, sizeof(entry->type_name), "buffer");
+         snprintf(entry->name, sizeof(entry->name), "%s",
+                  var && var->name ? var->name : "buffer");
       }
       return false;
    }
@@ -2045,7 +2168,8 @@ query_sbt_index(nir_builder *b, struct lower_state *state, nir_def *scene,
    nir_store_var(b, result, nir_imm_int(b, 0), 1);
    nir_if *has_table = nir_push_if(b, nir_ine_imm(b, table, 0));
    nir_store_var(b, lo, nir_imm_int(b, 0), 1);
-   nir_store_var(b, hi, nir_load_global(b, 1, 32, table, .align_mul = 8), 1);
+   nir_store_var(b, hi, nir_load_global(b, 1, 32, table, .align_mul = 8,
+                                        .access = ACCESS_COHERENT), 1);
 
    nir_loop *loop = nir_push_loop(b);
    nir_def *left = nir_load_var(b, lo);
@@ -2056,13 +2180,16 @@ query_sbt_index(nir_builder *b, struct lower_state *state, nir_def *scene,
    nir_def *mid = nir_iadd(b, left, nir_ushr_imm(b, nir_isub(b, right, left), 1));
    nir_def *at = nir_iadd(b, nir_iadd_imm(b, table, 8),
                           nir_ishl_imm(b, nir_u2u64(b, mid), 4));
-   nir_def *key = nir_load_global(b, 1, 64, at, .align_mul = 8);
+   nir_def *key = nir_load_global(b, 1, 64, at, .align_mul = 8,
+                                  .access = ACCESS_COHERENT);
    nir_if *hit = nir_push_if(b, nir_ieq(b, key, scene));
    nir_def *offsets = nir_load_global(b, 1, 64, nir_iadd_imm(b, at, 8),
-                                      .align_mul = 8);
+                                      .align_mul = 8,
+                                      .access = ACCESS_COHERENT);
    nir_if *has_offsets = nir_push_if(b, nir_ine_imm(b, offsets, 0));
    nir_def *addr = nir_iadd(b, offsets, nir_u2u64(b, nir_ishl_imm(b, instance, 2)));
-   nir_def *offset = nir_load_global(b, 1, 32, addr, .align_mul = 4);
+   nir_def *offset = nir_load_global(b, 1, 32, addr, .align_mul = 4,
+                                     .access = ACCESS_COHERENT);
    nir_store_var(b, result, nir_iand_imm(b, offset, 0xffffff), 1);
    nir_pop_if(b, has_offsets);
    nir_jump(b, nir_jump_break);
@@ -2786,6 +2913,7 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
 
    /* Bindings: find them, give each a slot, and put its entry's number
     * where the instructions name a descriptor. */
+   state.has_mem_writes = shader_has_mem_writes(nir);
    nir_shader_tex_pass(nir, gather_tex, nir_metadata_all, &state);
    nir_shader_intrinsics_pass(nir, gather_intrinsic, nir_metadata_all, &state);
    nir_foreach_variable_with_modes(var, nir, nir_var_mem_push_const) {
@@ -2928,9 +3056,10 @@ air_lower_nir(nir_shader *nir, const struct air_options *options,
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
-         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         nir_intrinsic_op op = intr->intrinsic;
          if (nir_intrinsic_is_ray_query(op) &&
-             !nir_src_is_const(nir_instr_as_intrinsic(instr)->src[0]))
+             !nir_src_is_const(intr->src[0]))
             info->indirect_ray_queries = true;
          if (op == nir_intrinsic_load_global || op == nir_intrinsic_store_global ||
              op == nir_intrinsic_load_global_constant ||

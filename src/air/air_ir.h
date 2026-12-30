@@ -747,6 +747,12 @@ air_set_operand(struct air_value *instr, unsigned index,
  * line in *error, which the caller frees. */
 bool air_module_check(const struct air_module *m, char **error);
 
+/* Runs safe local optimizations on a module of opaque pointers: constant and
+ * identity folding, cast and pointer round-trip simplification, zero-index
+ * and chained byte GEP elimination, insert/extract forwarding, local pure
+ * CSE, and mark-and-sweep dead-instruction elimination. */
+void air_module_optimize(struct air_module *m);
+
 /* Writes the module as LLVM's bitcode behind the wrapper header that LLVM
  * writes for a Darwin target. On success *data is malloc'ed bytes of *size. */
 bool air_write_bitcode(const struct air_module *m, void **data, size_t *size,
