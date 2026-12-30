@@ -299,6 +299,8 @@ void kk_rt_device_finish(struct kk_device *dev);
 #define KK_RT_REPORT_LOGGED 1u
 /* Makes them, with the first pipeline */
 void kk_rt_make_report(struct kk_device *dev);
+uint64_t kk_rt_report_address(struct kk_device *dev);
+mtl_compute_pipeline_state *kk_rt_get_indirect_prep_pso(struct kk_device *dev);
 
 /* Logs once when a launch has reached its bound. For the program's threads: when
  * ray tracing work is submitted, and when the device goes. */
