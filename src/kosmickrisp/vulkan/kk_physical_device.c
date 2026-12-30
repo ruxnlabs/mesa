@@ -49,7 +49,9 @@
 #if KK_PVG && !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/stat.h>
+#if DETECT_OS_LINUX
 #include <sys/sysmacros.h>
+#endif
 #include <unistd.h>
 #include <xf86drm.h>
 #endif
@@ -714,6 +716,11 @@ kk_get_device_properties(
    const uint32_t mesh_threads = large_mesh ? 128 : 32;
    const uint32_t mesh_output = large_mesh ? 32768 : 256 * (16 + 16 + 3);
 
+   /* Seen on an M6: its arithmetic keeps 16- and 32-bit denormals. Earlier
+    * GPUs flush the 32-bit ones or were not tried. A shader that wants them
+    * flushed has that done by kk_nir_lower_denorm_flush. */
+   const bool keeps_denorms = pdev->info.gpu_apple_family >= 11;
+
    uint64_t os_page_size = 4096;
    os_get_page_size(&os_page_size);
 
@@ -746,7 +753,10 @@ kk_get_device_properties(
       .maxImageDimension3D = kk_image_max_dimension(pdev, VK_IMAGE_TYPE_3D),
       .maxImageDimensionCube = kk_image_max_dimension(pdev, VK_IMAGE_TYPE_2D),
       .maxImageArrayLayers = 2048,
-      .maxTexelBufferElements = 16384 * 16384,
+      /* One limit for all formats: an element may take three of Metal's
+       * texels, after those before a view's first (kk_CreateBufferView). */
+      .maxTexelBufferElements =
+         (KK_MAX_TEXEL_BUFFER_WIDTH - (KK_MIN_TEXEL_BUFFER_ALIGNMENT - 1)) / 3,
       .maxUniformBufferRange = 65536,
       .maxStorageBufferRange = UINT32_MAX,
       .maxPushConstantsSize = KK_MAX_PUSH_SIZE,
@@ -943,16 +953,18 @@ kk_get_device_properties(
 #else
       .conformanceVersion = (VkConformanceVersion){1, 4, 6, 2},
 #endif
-      .denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE,
+      .denormBehaviorIndependence =
+         keeps_denorms ? VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL
+                       : VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE,
       .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE,
       .shaderSignedZeroInfNanPreserveFloat16 = true,
       .shaderSignedZeroInfNanPreserveFloat32 = true,
       .shaderSignedZeroInfNanPreserveFloat64 = false,
-      .shaderDenormPreserveFloat16 = false,
-      .shaderDenormPreserveFloat32 = false,
+      .shaderDenormPreserveFloat16 = keeps_denorms,
+      .shaderDenormPreserveFloat32 = keeps_denorms,
       .shaderDenormPreserveFloat64 = false,
       .shaderDenormFlushToZeroFloat16 = false,
-      .shaderDenormFlushToZeroFloat32 = false,
+      .shaderDenormFlushToZeroFloat32 = keeps_denorms,
       .shaderDenormFlushToZeroFloat64 = false,
       .shaderRoundingModeRTEFloat16 = true,
       .shaderRoundingModeRTEFloat32 = true,
@@ -1008,9 +1020,9 @@ kk_get_device_properties(
       .integerDotProduct4x8BitPackedSignedAccelerated = false,
       .integerDotProduct4x8BitPackedMixedSignednessAccelerated = false,
       .storageTexelBufferOffsetAlignmentBytes = KK_MIN_TEXEL_BUFFER_ALIGNMENT,
-      .storageTexelBufferOffsetSingleTexelAlignment = false,
+      .storageTexelBufferOffsetSingleTexelAlignment = true,
       .uniformTexelBufferOffsetAlignmentBytes = KK_MIN_TEXEL_BUFFER_ALIGNMENT,
-      .uniformTexelBufferOffsetSingleTexelAlignment = false,
+      .uniformTexelBufferOffsetSingleTexelAlignment = true,
       .maxBufferSize = pdev->info.max_buffer_size,
 
       /* VK_KHR_push_descriptor */
