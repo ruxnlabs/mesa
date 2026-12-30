@@ -743,10 +743,8 @@ kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
        * reapable, avoiding waiting for poll()'s timeout to advance free_done. */
       if (advanced &&
           atomic_load_explicit(&c->has_graves, memory_order_acquire) &&
-          atomic_load_explicit((_Atomic uint32_t *)&c->host->dp->helper_sleeping,
-                               memory_order_acquire)) {
-         char b = 1;
-         (void)write(c->host->kick_pipe[1], &b, 1);
+          kh_helper_sleeping(c->host)) {
+         kosm_host_kick(c->host);
       }
    }
    /* the last look at c */
@@ -2268,7 +2266,7 @@ ring_main(void *arg)
          woke_idle = r == 0;
       }
       atomic_store_explicit((_Atomic uint32_t *)&h->dp->helper_sleeping, 0,
-                            memory_order_relaxed);
+                            memory_order_release);
       idle_since = kh_now_ns();
       naps = 0;
    }

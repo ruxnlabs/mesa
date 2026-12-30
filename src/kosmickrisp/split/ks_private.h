@@ -34,6 +34,7 @@
 
 #include "kosm_drm.h"
 #include "kosm_vk_proto.h"
+#include "ks_ring_helpers.h"
 #include "ks_entrypoints.h"
 
 #define KS_LOAD_ACQ(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
@@ -96,6 +97,13 @@ ks_is_surface_format(VkFormat format)
           format == VK_FORMAT_R8G8B8A8_SRGB;
 }
 
+struct ks_retired_chunk {
+   struct list_head link;
+   struct ks_stream_slab *slab;
+   uint32_t idx;
+   uint64_t ring_pos;
+};
+
 struct ks_stream_slab {
    struct list_head link;
    uint32_t region_id;
@@ -103,6 +111,7 @@ struct ks_stream_slab {
    uint8_t *cpu;
    uint32_t size;
    uint32_t free_mask;
+   struct ks_retired_chunk retired_nodes[KS_SLAB_CHUNKS];
 };
 
 struct ks_chunk_ref {
@@ -111,13 +120,6 @@ struct ks_chunk_ref {
    uint32_t region_id;
    uint32_t offset;
    uint8_t *cpu;
-};
-
-struct ks_retired_chunk {
-   struct list_head link;
-   struct ks_stream_slab *slab;
-   uint32_t idx;
-   uint64_t ring_pos;
 };
 
 struct ks_retired_region {
@@ -155,6 +157,8 @@ struct ks_ctx {
 
    mtx_t ring_lock;
    uint64_t head;
+   uint64_t published_head;
+   uint64_t cached_tail;
    uint32_t unpublished;
    bool vk_split_active;
    bool lost;
@@ -552,6 +556,8 @@ int ks_wait_timed(struct ks_ctx *ctx, uint32_t what, uint32_t index,
                   uint64_t value, int64_t timeout_ns, struct ks_wait_stats *stats);
 int ks_wait(struct ks_ctx *ctx, uint32_t what, uint32_t index, uint64_t value,
             int64_t timeout_ns);
+int ks_wait_nopub(struct ks_ctx *ctx, uint32_t what, uint32_t index,
+                  uint64_t value, int64_t timeout_ns);
 void ks_wait_consumed(struct ks_ctx *ctx, uint64_t ring_pos);
 
 VkResult ks_send_init(struct ks_ctx *ctx, void **reply_copy_out,

@@ -32,11 +32,19 @@ ks_CreateShaderModule(VkDevice _device,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   if (pCreateInfo->codeSize >
+       UINT32_MAX - sizeof(struct kvk_op_create_shader_module) - 3u) {
+      ks_free_id(dev->ctx, mod->id);
+      vk_object_free(&dev->vk, pAllocator, mod);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    uint32_t code_size = (uint32_t)pCreateInfo->codeSize;
    uint32_t padded_code = align(code_size, 4);
    uint32_t total_size = (uint32_t)sizeof(struct kvk_op_create_shader_module) + padded_code;
 
-   uint8_t *buf = malloc(total_size);
+   uint8_t stack_buf[4096];
+   uint8_t *buf = (total_size <= sizeof(stack_buf)) ? stack_buf : malloc(total_size);
    if (!buf) {
       ks_free_id(dev->ctx, mod->id);
       vk_object_free(&dev->vk, pAllocator, mod);
@@ -57,7 +65,8 @@ ks_CreateShaderModule(VkDevice _device,
       memset(buf + sizeof(op) + code_size, 0, padded_code - code_size);
 
    ks_call_async(dev->ctx, buf, total_size, false);
-   free(buf);
+   if (buf != stack_buf)
+      free(buf);
 
    *pShaderModule = ks_shader_module_to_handle(mod);
    return VK_SUCCESS;

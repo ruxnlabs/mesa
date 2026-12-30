@@ -15,6 +15,7 @@ ks_entrypoints = custom_target(
 
 ks_files = files(
   'ks_private.h',
+  'ks_ring_helpers.h',
   'ks_transport.c',
   'ks_instance.c',
   'ks_wsi.c',

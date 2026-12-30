@@ -1232,7 +1232,7 @@ ks_CmdPushDescriptorSetWithTemplate(
       uint32_t kind = ks_descriptor_payload_kind(e->descriptorType);
 
       bool imm_samp = ks_imm_mask_test(templ->imm_sampler_mask, e->dstBinding) ||
-                      (layout && set < 8u &&
+                      (layout && set < 32u &&
                        ks_imm_mask_test(layout->set_imm_masks[set], e->dstBinding));
       for (uint32_t j = 0; j < e->descriptorCount; j++) {
          const uint8_t *elem = src_bytes + e->offset + (size_t)j * e->stride;
