@@ -1581,7 +1581,12 @@ value slot is written only after its object exists).
   once. Two workers handle library misses, one creates functions and one queues pipelines.
   `GUESTHOUSE_KOSM_PIPE_ASYNC=0` moves these steps back to the ring thread. Metal builds up to
   32 queued pipelines concurrently. An encode thread blocked on an object temporarily boosts
-  the workers and can start a queued build immediately at user-initiated QoS.
+  the workers and can start a queued build immediately at user-initiated QoS. Metal's compiler
+  keeps the priority an asynchronous request came with. So a compute pipeline whose library has
+  256 KiB or more, which takes from half a second to minutes, is built synchronously on a thread
+  of its own at the class below, and whoever waits for it raises that thread and with it the compiler.
+  4 to 16 are built that way at once, as many as there are fast cores; the others wait for a place,
+  unless a program waits for them. One waited for before it starts needs no thread.
   `GUESTHOUSE_KOSM_BG_QOS` defaults to `utility`, since a program often waits for a pipeline within
   the same image. `background` limits competition with encoding and display but keeps the builds on
   the efficiency cores; `default` or `initiated` gained little more in Counter-Strike 2. The class
@@ -1623,7 +1628,14 @@ value slot is written only after its object exists).
   and GPU (`<build>-<GPU architecture>-1`; the folders of others are removed at start). Each
   flush writes a generation with only the pipelines missing from the open archives, through
   `MTL4PipelineDataSetSerializer` on a separate archiver compiler, one build at a time (the
-  serializer crashes with several async builds in flight).
+  serializer crashes with several async builds in flight). Metal's own cache on
+  disk gives the archiver what the builder's compiler made, in some 10 ms also for a kernel that
+  took a minute; without that cache it is a second compile on the slow
+  cores, which the log says. Of a burst the archiver takes 128 pipelines
+  (`GUESTHOUSE_KOSM_ARCHIVE_QUEUE_MAX`), of large kernels eight times as many, up to 256 MiB of
+  their libraries. It saves 3 s after the last, and at the latest 30 s after the
+  first that is not saved. When the helper is to end it saves at once, before it waits for contexts
+  or builds, as it may be killed; what the archiver could not take by then follows after them.
   - **A generation's name is the SHA-256 of its bytes** (the first 16 bytes, hex). At start the
     helper opens every generation, in the background (builds wait for it; 80-100 ms for the
     80 MB of three Counter-Strike 2 sessions), after it hashed the file: one whose bytes are not what was written is
@@ -1643,9 +1655,12 @@ value slot is written only after its object exists).
     exercises eviction with a live reader and recovery after a reader dies.
   - **The store cleans itself.** A generation's first hit in a process updates its modification
     time. At startup and after each save the helper evicts the least recently used generations
-    above 512 MiB (`GUESTHOUSE_KOSM_ARCHIVE_MB`) or 128 files (`GUESTHOUSE_KOSM_ARCHIVE_FILES`).
-    Set the file limit to `0` to use only the byte budget. More files cost time at startup and
-    on each lookup miss. A flush larger than the entire budget is discarded.
+    above 2 GiB (`GUESTHOUSE_KOSM_ARCHIVE_MB`) or 1024 files (`GUESTHOUSE_KOSM_ARCHIVE_FILES`).
+    Above the file limit those smaller than 512 KiB go first, until they are a quarter of it:
+    size stands for build time, and one kernel of a ray tracing pipeline costs more than many of
+    them. Above the byte limit the larger ones go first, unless the small ones have more than a
+    quarter of it. Set the file limit to `0` to use only the byte budget. More files cost time at
+    startup and on each lookup miss. A flush larger than the entire budget is discarded.
     Pipelines from evicted generations are built again once and land
     in a new generation. Entries are found by what they are made of (library bytes, entry
     points, the pipeline's descriptor), so those of different games, guests and guest driver

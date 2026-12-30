@@ -19,7 +19,7 @@ blocks on a pipe while the parent changes the store.
 
 1. Move the entire public store after the reader opens it. A render
    pipeline created earlier must still be a hit.
-2. Fill the store to its default 128 generations by flushing after each
+2. Fill the store to a limit of 128 generations by flushing after each
    kernel. Verify a hit in the last generation before restarting. Have
    a reader hit the oldest generation and hold each generation by inode.
    A second process must evict the next oldest file. The reader must
@@ -30,10 +30,37 @@ blocks on a pipe while the parent changes the store.
    limit, grow the store past 128 generations and set the byte budget to
    1 MiB. Check the exact files retained after a save and the byte counter.
 5. Check that a custom limit of three files applies on open and after a save.
+6. Pad an archive to make small and large generations. Over the file limit
+   the small ones must leave first, down to a quarter of the limit, and over
+   the byte limit the large ones, unless the small ones have more than a
+   quarter of the bytes. Then check the default limit with more than 1024 files.
 
 The test checks both archive hits and newly archived pipelines. It makes
 no assumption about the time taken by the Metal compiler. The subprocess
 timeouts bound failures if the helper hangs.
+
+## Waits for a pipeline
+
+`waits.m` checks that a wait raises the build of a large kernel, once, and
+nothing else does: with several who wait, one who gives up, a build done
+again after a crash of the compiler, and waits at any moment. Eighty large
+kernels at once must leave threads for the rest of the process. The store
+must get on while a program waits, also onto the disk, and when its queue
+is full still take large kernels, but not without a limit in bytes. What
+is ready must be on the disk soon also when only a long build goes on, and
+at once when the helper ends. A second argument (`raise`, `crowd`, `store`,
+`end` or `queue`) runs one part, so that they can run side by side. It only compiles. The command line tools are enough, no Xcode is needed. Run it
+with `-fsanitize=thread`, too:
+
+```sh
+H=src/kosmickrisp/bridge/remote/host
+clang -std=gnu11 -O1 -Wall -fobjc-arc -Wno-unguarded-availability-new -Iinclude -Isrc \
+  -Isrc/kosmickrisp -Isrc/kosmickrisp/bridge -I"$H" "$H/kosm_host_pipeline.m" "$H/tests/waits.m" \
+  -framework Foundation -framework Metal -o waits && ./waits "$(mktemp -d)"
+```
+
+It does not check that the compiler becomes faster: `ps -M` shows the
+priority of its busy thread, 20 before and 31 after the wait.
 
 ## Output merger logic operations
 

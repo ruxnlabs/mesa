@@ -15,7 +15,7 @@
  *  - an encode thread calls kosm_host_pipeline_get() at the first draw or
  *    dispatch that names the pipeline; only that thread waits, only for that
  *    one pipeline, and a build still in the queue then starts at once at
- *    QoS user-initiated;
+ *    QoS user-initiated. A large kernel already in the compiler is raised;
  *  - the archive is opened once in kosm_host_pipelines_create() and saved in
  *    the background (and at destroy).
  *
@@ -46,11 +46,17 @@ bool kosm_host_logic_supported(void);
  * kosm-pipelines.mtl4archive. An empty string turns the archive off. The
  * archives lie in a store, the folder named after the path without its
  * extension (PROTOCOL.md section 8): checked and opened in the background,
- * builds wait for it. Least recently used files go first above 512 MiB
- * (GUESTHOUSE_KOSM_ARCHIVE_MB) or 128 files (GUESTHOUSE_KOSM_ARCHIVE_FILES,
- * 0 for bytes only). NULL if Metal refuses a compiler. */
+ * builds wait for it. Least recently used files go first above 2 GiB
+ * (GUESTHOUSE_KOSM_ARCHIVE_MB) or 1024 files (GUESTHOUSE_KOSM_ARCHIVE_FILES,
+ * 0 for bytes only), above the bytes the large ones first and above the files
+ * the small ones. NULL if Metal refuses a compiler. */
 struct kosm_host_pipelines *
 kosm_host_pipelines_create(mtl_device *device, const char *archive_path);
+
+/* The helper is about to end: what is ready for the archive gets onto the disk
+ * now, in the background. Any thread, any number of times, but not beside or
+ * after kosm_host_pipelines_destroy(), which does it once more. */
+void kosm_host_pipelines_stopping(struct kosm_host_pipelines *p);
 
 /* Waits for queued builds, saves the archive, frees everything. Handles still
  * held stay valid until released. */
@@ -153,18 +159,20 @@ struct kosm_host_pipeline_stats {
    uint64_t built;
    uint64_t refused;
    uint64_t waits;              /* get() calls that had to wait */
-   uint64_t hurried;            /* of them, builds the waiter started at
+   uint64_t hurried;            /* of them, builds the waiter started or sent on at
                                    user-initiated QoS ahead of the queue */
    uint64_t wait_ns;            /* their summed wait */
    uint64_t wait_max_ns;
    uint64_t archive_open_ns;    /* checking and opening the store */
    uint64_t archive_bytes;      /* at open, then after each save */
    uint64_t saves;
+   uint64_t saves_failed;       /* what was in them is not in the store */
    uint64_t build_ns;           /* builds, from handed to Metal to ended, summed */
    uint64_t build_max_ns;
    uint64_t archive_hits;       /* built pipelines an opened archive had */
    uint64_t archived;           /* built pipelines none had: into this process's */
    uint64_t again;              /* builds done a second time, after a crash of the compiler */
+   uint64_t raised;             /* large builds already with the compiler that a waiter raised */
 };
 /* Set only by the harness (kosm_host_pipeline_alone.h). */
 extern _Atomic uint32_t kosm_host_pipeline_test_crashes;
