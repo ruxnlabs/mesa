@@ -502,6 +502,8 @@ kk_isolate_query(struct kk_cmd_buffer *cmd)
       if (cmd->profile)
          cmd->profile->counts.split_query++;
       kk_apply_attachment_store_ops(cmd, true);
+      kk_cmd_add_encoder_producer_barrier(cmd, MTL_STAGE_FRAGMENT,
+                                          MTL_STAGE_FRAGMENT);
       cs_end(cmd);
       cs_start_render(cmd);
    }

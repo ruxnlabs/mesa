@@ -527,7 +527,9 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    /* Ensure any changes to residency are propagated before we submit any
     * work. All resources should have been allocated before submission.
     * Otherwise, users are playing with fire. */
-   kk_device_make_resources_resident(dev);
+   if (submit->command_buffer_count > 0u || submit->buffer_bind_count > 0u ||
+       submit->image_bind_count > 0u || submit->image_opaque_bind_count > 0u)
+      kk_device_make_resources_resident(dev);
 
 #if KK_REMOTE
    const bool tiled = kk_device_physical(dev)->tiled;

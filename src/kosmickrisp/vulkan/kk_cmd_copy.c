@@ -319,29 +319,40 @@ copy_slice_count(const struct kk_image *src, const struct kk_image *dst,
  * the largest of which are 16 bytes. */
 #define KK_COPY_ALIGN_B 16u
 
-static size_t
-copy_buffer_size(enum pipe_format src_format, uint32_t slices,
-                 const VkImageCopy2 *region)
+static inline bool
+kk_size_add_overflow(size_t a, size_t b, size_t *out)
 {
-   const uint32_t stride_B =
-      util_format_get_stride(src_format, region->extent.width);
-   return align64((uint64_t)util_format_get_2d_size(src_format, stride_B,
-                                                    region->extent.height) *
-                     slices,
-                  KK_COPY_ALIGN_B);
+   if (a > SIZE_MAX - b)
+      return true;
+   *out = a + b;
+   return false;
 }
 
-/* Copies images by doing a texture->buffer->texture transfer. Returns the new
- * buffer offset for subsequent copies. */
-static size_t
-copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
-                    uint32_t src_index, struct kk_image *dst,
-                    uint32_t dst_index, mtl_buffer *buffer,
-                    size_t buffer_offset, const VkImageCopy2 *region)
+static inline bool
+kk_size_mul_overflow(size_t a, size_t b, size_t *out)
 {
-   struct kk_image_plane *src_plane = &src->planes[src_index];
-   struct kk_image_plane *dst_plane = &dst->planes[dst_index];
+   if (a != 0u && b > SIZE_MAX / a)
+      return true;
+   *out = a * b;
+   return false;
+}
 
+struct kk_copy_staging_layout {
+   enum pipe_format src_format;
+   enum mtl_blit_options src_options;
+   size_t buffer_stride_B;
+   size_t buffer_size_2d_B;
+   uint32_t region_slices;
+   size_t region_bytes;
+};
+
+static bool
+kk_copy_image_staging_layout(const struct kk_image *src,
+                             const struct kk_image_plane *src_plane,
+                             const struct kk_image *dst,
+                             const VkImageCopy2 *region,
+                             struct kk_copy_staging_layout *out)
+{
    /* Handle depth/stencil for copies to/from compatible color formats */
    enum pipe_format src_format = src_plane->layout.format.pipe;
    enum mtl_blit_options src_options = MTL_BLIT_OPTION_NONE;
@@ -353,6 +364,65 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
       src_format = PIPE_FORMAT_S8_UINT;
       src_options = MTL_BLIT_OPTION_STENCIL_FROM_DEPTH_STENCIL;
    }
+
+   const size_t bw = util_format_get_blockwidth(src_format);
+   const size_t bh = util_format_get_blockheight(src_format);
+   const size_t bsize = util_format_get_blocksize(src_format);
+   size_t w_rounded = 0u, h_rounded = 0u;
+   if (kk_size_add_overflow((size_t)region->extent.width, bw - 1u, &w_rounded) ||
+       kk_size_add_overflow((size_t)region->extent.height, bh - 1u, &h_rounded))
+      return false;
+
+   const size_t nbx = w_rounded / bw;
+   const size_t nby = h_rounded / bh;
+   size_t buffer_stride_B = 0u, buffer_size_2d_B = 0u;
+   if (kk_size_mul_overflow(nbx, bsize, &buffer_stride_B) ||
+       kk_size_mul_overflow(nby, buffer_stride_B, &buffer_size_2d_B))
+      return false;
+
+   const uint32_t region_slices = copy_slice_count(src, dst, region);
+
+   size_t raw_bytes = 0u, aligned_bytes = 0u;
+   if (kk_size_mul_overflow(buffer_size_2d_B, (size_t)region_slices,
+                            &raw_bytes) ||
+       kk_size_add_overflow(raw_bytes, KK_COPY_ALIGN_B - 1u, &aligned_bytes))
+      return false;
+   const size_t region_bytes = aligned_bytes & ~(size_t)(KK_COPY_ALIGN_B - 1u);
+
+   *out = (struct kk_copy_staging_layout){
+      .src_format = src_format,
+      .src_options = src_options,
+      .buffer_stride_B = buffer_stride_B,
+      .buffer_size_2d_B = buffer_size_2d_B,
+      .region_slices = region_slices,
+      .region_bytes = region_bytes,
+   };
+   return true;
+}
+
+/* Copies images by doing a texture->buffer->texture transfer in two separate
+ * phases (all texture->buffer copies, then one BLIT->BLIT barrier, then all
+ * buffer->texture copies) so multi-slice / multi-region copies require only a
+ * single intra-encoder dependency. Returns the new buffer offset for subsequent
+ * copies. */
+static size_t
+copy_through_buffer_phase(struct kk_cmd_buffer *cmd, struct kk_image *src,
+                          uint32_t src_index, struct kk_image *dst,
+                          uint32_t dst_index, mtl_buffer *buffer,
+                          size_t buffer_offset, const VkImageCopy2 *region,
+                          bool to_buffer)
+{
+   struct kk_image_plane *src_plane = &src->planes[src_index];
+   struct kk_image_plane *dst_plane = &dst->planes[dst_index];
+
+   struct kk_copy_staging_layout layout;
+   if (unlikely(!kk_copy_image_staging_layout(src, src_plane, dst, region,
+                                              &layout))) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return buffer_offset;
+   }
+   enum pipe_format src_format = layout.src_format;
+   enum mtl_blit_options src_options = layout.src_options;
 
    enum pipe_format dst_format = dst_plane->layout.format.pipe;
    enum mtl_blit_options dst_options = MTL_BLIT_OPTION_NONE;
@@ -370,18 +440,12 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
 
    mtl_compute_encoder *encoder = cs_get_compute(cmd);
 
-   const uint32_t buffer_stride_B =
-      util_format_get_stride(src_format, region->extent.width);
-   const uint32_t buffer_size_2d_B = util_format_get_2d_size(
-      src_format, buffer_stride_B, region->extent.height);
-
    struct kk_buffer_image_copy_info info;
 
    /* Metal requires buffer_2d_image_size_B to be 0 for 2D images, otherwise
     * the number of bytes between each 2D image of a 3D texture */
-   info.mtl_data.buffer_stride_B = buffer_stride_B;
+   info.mtl_data.buffer_stride_B = layout.buffer_stride_B;
    info.mtl_data.buffer = buffer;
-   info.buffer_slice_size_B = buffer_size_2d_B;
 
    struct mtl_size src_size = vk_extent_3d_to_mtl_size(&region->extent);
    struct mtl_size dst_size = vk_extent_3d_to_mtl_size(&region->extent);
@@ -401,54 +465,85 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
    if (dst_plane->layout.height_px == 1)
       dst_size.y = 1;
 
-   /* A slice at a time, whatever it is of in either image */
-   src_size.z = dst_size.z = 1;
    const bool src_3d = src->vk.image_type == VK_IMAGE_TYPE_3D;
    const bool dst_3d = dst->vk.image_type == VK_IMAGE_TYPE_3D;
-   const uint32_t slices = copy_slice_count(src, dst, region);
-   size_t offset_B = buffer_offset;
+   const bool bulk_3d = src_3d && dst_3d && src_plane->layout.depth_px > 1u &&
+                        dst_plane->layout.depth_px > 1u &&
+                        util_format_get_blockdepth(src_format) == 1u &&
+                        util_format_get_blockdepth(dst_format) == 1u;
 
-   /* Texture->Buffer->Texture */
-   /* TODO_KOSMICKRISP: Split into texture to buffer then buffers to texture to
-    * reduce dependencies. */
-   for (uint32_t i = 0; i < slices; ++i) {
-      info.mtl_data.image = src_plane->mtl_handle;
-      info.mtl_data.image_size = src_size;
-      info.mtl_data.image_origin =
-         vk_offset_3d_to_mtl_origin(&region->srcOffset);
-      info.mtl_data.image_origin.z += src_3d ? i : 0;
-      info.mtl_data.image_slice =
-         src_3d ? 0 : region->srcSubresource.baseArrayLayer + i;
-      info.mtl_data.image_level = region->srcSubresource.mipLevel;
-      info.mtl_data.buffer_2d_image_size_B =
-         src_plane->layout.depth_px == 1u ? 0u : buffer_size_2d_B;
-      info.mtl_data.buffer_offset_B = offset_B;
-      info.mtl_data.options = src_options;
-      mtl_copy_from_texture_to_buffer(encoder, &info.mtl_data);
+   if (bulk_3d) {
+      info.mtl_data.buffer_offset_B = buffer_offset;
+      info.mtl_data.buffer_2d_image_size_B = layout.buffer_size_2d_B;
+      if (to_buffer) {
+         info.mtl_data.image = src_plane->mtl_handle;
+         info.mtl_data.image_size = src_size;
+         info.mtl_data.image_origin =
+            vk_offset_3d_to_mtl_origin(&region->srcOffset);
+         info.mtl_data.image_slice = 0;
+         info.mtl_data.image_level = region->srcSubresource.mipLevel;
+         info.mtl_data.options = src_options;
+         mtl_copy_from_texture_to_buffer(encoder, &info.mtl_data);
+      } else {
+         info.mtl_data.image = dst_plane->mtl_handle;
+         info.mtl_data.image_size = dst_size;
+         info.mtl_data.image_origin =
+            vk_offset_3d_to_mtl_origin(&region->dstOffset);
+         info.mtl_data.image_slice = 0;
+         info.mtl_data.image_level = region->dstSubresource.mipLevel;
+         info.mtl_data.options = dst_options;
+         mtl_copy_from_buffer_to_texture(encoder, &info.mtl_data);
+      }
+   } else {
+      /* A slice at a time, whatever it is of in either image */
+      src_size.z = dst_size.z = 1;
+      size_t offset_B = buffer_offset;
+      for (uint32_t i = 0; i < layout.region_slices; ++i) {
+         info.mtl_data.buffer_offset_B = offset_B;
+         if (to_buffer) {
+            info.mtl_data.image = src_plane->mtl_handle;
+            info.mtl_data.image_size = src_size;
+            info.mtl_data.image_origin =
+               vk_offset_3d_to_mtl_origin(&region->srcOffset);
+            info.mtl_data.image_origin.z += src_3d ? i : 0;
+            info.mtl_data.image_slice =
+               src_3d ? 0 : region->srcSubresource.baseArrayLayer + i;
+            info.mtl_data.image_level = region->srcSubresource.mipLevel;
+            info.mtl_data.buffer_2d_image_size_B =
+               src_plane->layout.depth_px == 1u ? 0u : layout.buffer_size_2d_B;
+            info.mtl_data.options = src_options;
+            mtl_copy_from_texture_to_buffer(encoder, &info.mtl_data);
+         } else {
+            info.mtl_data.image = dst_plane->mtl_handle;
+            info.mtl_data.image_size = dst_size;
+            info.mtl_data.image_origin =
+               vk_offset_3d_to_mtl_origin(&region->dstOffset);
+            info.mtl_data.image_origin.z += dst_3d ? i : 0;
+            info.mtl_data.image_slice =
+               dst_3d ? 0 : region->dstSubresource.baseArrayLayer + i;
+            info.mtl_data.image_level = region->dstSubresource.mipLevel;
+            info.mtl_data.buffer_2d_image_size_B =
+               dst_plane->layout.depth_px == 1u ? 0u : layout.buffer_size_2d_B;
+            info.mtl_data.options = dst_options;
+            mtl_copy_from_buffer_to_texture(encoder, &info.mtl_data);
+         }
 
-      mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT,
-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
-
-      info.mtl_data.image = dst_plane->mtl_handle;
-      info.mtl_data.image_size = dst_size;
-      info.mtl_data.image_origin =
-         vk_offset_3d_to_mtl_origin(&region->dstOffset);
-      info.mtl_data.image_origin.z += dst_3d ? i : 0;
-      info.mtl_data.image_slice =
-         dst_3d ? 0 : region->dstSubresource.baseArrayLayer + i;
-      info.mtl_data.image_level = region->dstSubresource.mipLevel;
-      info.mtl_data.buffer_2d_image_size_B =
-         dst_plane->layout.depth_px == 1u ? 0u : buffer_size_2d_B;
-      info.mtl_data.options = dst_options;
-      mtl_copy_from_buffer_to_texture(encoder, &info.mtl_data);
-
-      offset_B += buffer_size_2d_B;
+         if (unlikely(kk_size_add_overflow(offset_B, layout.buffer_size_2d_B,
+                                           &offset_B))) {
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return buffer_offset;
+         }
+      }
    }
 
-   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_BLIT);
-
-   return buffer_offset +
-          copy_buffer_size(src_plane->layout.format.pipe, slices, region);
+   size_t next_offset = 0u;
+   if (unlikely(kk_size_add_overflow(buffer_offset, layout.region_bytes,
+                                     &next_offset))) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return buffer_offset;
+   }
+   return next_offset;
 }
 
 static bool
@@ -569,16 +664,26 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
       if (can_do_image_to_image_copy(src, src_index, dst, dst_index))
          copy_image(cmd, src, src_index, dst, dst_index, region);
       else {
-         buffer_size +=
-            copy_buffer_size(src->planes[src_index].layout.format.pipe,
-                             copy_slice_count(src, dst, region), region);
+         struct kk_image_plane *src_plane = &src->planes[src_index];
+         struct kk_copy_staging_layout layout;
+         if (unlikely(!kk_copy_image_staging_layout(src, src_plane, dst, region,
+                                                    &layout) ||
+                      kk_size_add_overflow(buffer_size, layout.region_bytes,
+                                           &buffer_size) ||
+                      buffer_size > UINT32_MAX)) {
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
       }
    }
 
-   /* Copy source image to buffer then to the destination image for those
-    * regions that image to image was not possible. */
+   /* Copy source images to disjoint slices of the staging buffer, emit a
+    * single BLIT->BLIT barrier, then copy all slices to their destinations.
+    * Vulkan guarantees non-overlapping src/dst unions (VUID-00124). */
    if (buffer_size) {
-      struct kk_ptr buf = kk_pool_alloc(cmd, buffer_size, KK_COPY_ALIGN_B);
+      struct kk_ptr buf =
+         kk_pool_alloc(cmd, (uint32_t)buffer_size, KK_COPY_ALIGN_B);
       if (unlikely(!buf.gpu))
          return;
 
@@ -590,9 +695,28 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
          uint8_t dst_index =
             kk_image_aspects_to_plane(dst, region->dstSubresource.aspectMask);
          if (!can_do_image_to_image_copy(src, src_index, dst, dst_index))
-            buffer_offset =
-               copy_through_buffer(cmd, src, src_index, dst, dst_index,
-                                   buf.buffer, buffer_offset, region);
+            buffer_offset = copy_through_buffer_phase(
+               cmd, src, src_index, dst, dst_index, buf.buffer, buffer_offset,
+               region, true);
       }
+      assert(buffer_offset == (size_t)buf.offset + buffer_size);
+
+      mtl_compute_encoder *encoder = cs_get_compute(cmd);
+      mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+      buffer_offset = buf.offset;
+      for (uint32_t i = 0u; i < pCopyImageInfo->regionCount; ++i) {
+         const VkImageCopy2 *region = &pCopyImageInfo->pRegions[i];
+         uint8_t src_index =
+            kk_image_aspects_to_plane(src, region->srcSubresource.aspectMask);
+         uint8_t dst_index =
+            kk_image_aspects_to_plane(dst, region->dstSubresource.aspectMask);
+         if (!can_do_image_to_image_copy(src, src_index, dst, dst_index))
+            buffer_offset = copy_through_buffer_phase(
+               cmd, src, src_index, dst, dst_index, buf.buffer, buffer_offset,
+               region, false);
+      }
+      assert(buffer_offset == (size_t)buf.offset + buffer_size);
    }
 }

@@ -69,6 +69,7 @@ kk_attachment_init(struct kk_attachment *att,
       .flags = vk_get_rendering_attachment_flags(info),
       .vk_format = iview->vk.format,
       .iview = iview,
+      .image_layout = info->imageLayout,
    };
 
    if (info->resolveMode != VK_RESOLVE_MODE_NONE) {
@@ -257,70 +258,147 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
    }
 }
 
-/* Restrict the experiment to simple legacy passes. Image usage rules out
- * sampling, storage and input attachments. Match the VkImage itself, never
- * just its memory or the address of a transient framebuffer. */
 static enum kk_pass_boundary
-merge_shape(const struct kk_cmd_buffer *cmd)
+kk_merge_init_att(const struct kk_attachment *att, VkImageAspectFlags aspect,
+                  bool whole_fb, struct kk_merge_att *out)
+{
+   if (att->flags || kk_attachment_do_renderpass_resolve(att, whole_fb, aspect))
+      return KK_PASS_cut_state;
+
+   const struct kk_image_view *iview = att->iview;
+   if (iview->plane_count != 1)
+      return KK_PASS_cut_format;
+
+   const struct vk_image *image = iview->vk.image;
+   const VkImageCreateFlags unsafe_flags =
+      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   if (image->external_handle_types || (image->create_flags & unsafe_flags))
+      return KK_PASS_cut_usage;
+
+   bool read_only = false;
+   if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+      if (att->image_layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+          att->image_layout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL)
+         return KK_PASS_cut_layout;
+   } else if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+      switch (att->image_layout) {
+      case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+      case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+      case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+      case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+         read_only = false;
+         break;
+      case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+      case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+      case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+      case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+         read_only = true;
+         break;
+      default:
+         return KK_PASS_cut_layout;
+      }
+   } else {
+      switch (att->image_layout) {
+      case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+      case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+      case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+      case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+         read_only = false;
+         break;
+      case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+      case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+      case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+      case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+         read_only = true;
+         break;
+      default:
+         return KK_PASS_cut_layout;
+      }
+   }
+
+   const bool is_view = iview->planes[0].render_is_view;
+   *out = (struct kk_merge_att){
+      .image = image,
+      .mtl_tex = iview->planes[0].mtl_handle_render,
+      .vk_format = att->vk_format,
+      .level = is_view ? 0u : iview->vk.base_mip_level,
+      .slice = is_view ? 0u : iview->vk.base_array_layer,
+      .store_action = MTL_STORE_ACTION_UNKNOWN,
+      .present = true,
+      .read_only = read_only,
+      .wrote = !read_only &&
+               !(att->store_op == VK_ATTACHMENT_STORE_OP_NONE &&
+                 (att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                  att->load_op == VK_ATTACHMENT_LOAD_OP_NONE)),
+   };
+   return KK_PASS_possible;
+}
+
+/* Build a render-pass join signature for single-target, depth-only, MRT, and
+ * MSAA passes (dynamic rendering or legacy render passes). Rejects aliased,
+ * external, sparse, feedback-loop/GENERAL layouts, input-attachment subpasses,
+ * and renderpass-resolved attachments. */
+static enum kk_pass_boundary
+kk_build_merge_sig(const struct kk_cmd_buffer *cmd, struct kk_merge_sig *sig)
 {
    const struct vk_render_pass *pass = cmd->vk.render_pass;
    const struct kk_rendering_state *r = &cmd->state.gfx.render;
-   if (r->depth_att.iview || r->stencil_att.iview)
-      return KK_PASS_cut_depth;
-   if (r->color_att_count != 1 || r->samples != 1 ||
-       r->view_mask || r->layer_count != 1)
-      return KK_PASS_cut_multi;
-   if (!pass || pass->subpass_count != 1 || pass->attachment_count != 1 ||
-       cmd->in_meta)
+   memset(sig, 0, sizeof(*sig));
+
+   if (cmd->in_meta)
+      return KK_PASS_cut_scope;
+   if (pass && cmd->vk.subpass_idx < pass->subpass_count &&
+       pass->subpasses[cmd->vk.subpass_idx].input_count != 0)
       return KK_PASS_cut_scope;
    if (cmd->vk.labels.size ||
        cmd->state.gfx.occlusion.mode != MTL_VISIBILITY_RESULT_MODE_DISABLED ||
        (r->flags & ~VK_RENDERING_LOCAL_READ_CONCURRENT_ACCESS_CONTROL_BIT_KHR) ||
        !r->rendering_to_whole_framebuffer || r->sample_locations_enable ||
-       r->fsr_att.iview || r->color_map[0] != 0)
+       r->ms_bresenham_lines || r->fsr_att.iview)
       return KK_PASS_cut_state;
 
-   const struct kk_attachment *a = &r->color_att[0];
-   if (!a->iview || a->flags || a->resolve_mode || a->resolve_iview ||
-       a->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
-       (a->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-        a->load_op != VK_ATTACHMENT_LOAD_OP_LOAD) ||
-       a->iview->vk.view_type != VK_IMAGE_VIEW_TYPE_2D ||
-       a->iview->planes[0].render_is_view)
-      return KK_PASS_cut_state;
+   sig->area = r->area;
+   sig->layer_count = r->layer_count;
+   sig->view_mask = r->view_mask;
+   sig->samples = r->samples;
 
-   const struct vk_image *image = a->iview->vk.image;
-   const struct kk_image *target = container_of(image, struct kk_image, vk);
-   if (!target->color_transfer_only || target->wsi || target->scanout ||
-       image->create_flags || image->external_handle_types)
-      return KK_PASS_cut_usage;
-   if (image->format != VK_FORMAT_R8G8B8A8_UNORM ||
-       image->image_type != VK_IMAGE_TYPE_2D || image->array_layers != 1 ||
-       image->mip_levels != 1 || image->tiling != VK_IMAGE_TILING_OPTIMAL)
-      return KK_PASS_cut_format;
-
-   const struct vk_render_pass_attachment *att = &pass->attachments[0];
-   const struct vk_subpass *subpass = &pass->subpasses[0];
-   if (subpass->attachment_count != 1 || subpass->color_count != 1 ||
-       subpass->color_attachments[0].layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
-       att->final_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
-       (att->initial_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
-        !(a->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-          att->initial_layout == VK_IMAGE_LAYOUT_UNDEFINED)))
-      return KK_PASS_cut_layout;
-
-   const VkPipelineStageFlags2 stages =
-      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-   const VkAccessFlags2 access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-                                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-                                 VK_ACCESS_2_TRANSFER_READ_BIT;
-   for (unsigned i = 0; i < pass->dependency_count; i++) {
-      const struct vk_subpass_dependency *dep = &pass->dependencies[i];
-      if (dep->flags || dep->src_subpass == dep->dst_subpass ||
-          ((dep->src_stage_mask | dep->dst_stage_mask) & ~stages) ||
-          ((dep->src_access_mask | dep->dst_access_mask) & ~access))
-         return KK_PASS_cut_deps;
+   for (uint32_t i = 0; i < r->color_att_count; i++) {
+      const struct kk_attachment *a = &r->color_att[i];
+      uint8_t logical = r->color_map[i];
+      if (!a->iview || logical == MESA_VK_ATTACHMENT_UNUSED)
+         continue;
+      enum kk_pass_boundary res = kk_merge_init_att(
+         a, VK_IMAGE_ASPECT_COLOR_BIT, r->rendering_to_whole_framebuffer,
+         &sig->color[logical]);
+      if (res != KK_PASS_possible)
+         return res;
+      sig->color_mask |= BITFIELD_BIT(logical);
+      sig->has_any_attachment = true;
    }
+
+   if (r->depth_att.iview) {
+      enum kk_pass_boundary res = kk_merge_init_att(
+         &r->depth_att, VK_IMAGE_ASPECT_DEPTH_BIT,
+         r->rendering_to_whole_framebuffer, &sig->depth);
+      if (res != KK_PASS_possible)
+         return res;
+      sig->has_any_attachment = true;
+   }
+
+   if (r->stencil_att.iview) {
+      enum kk_pass_boundary res = kk_merge_init_att(
+         &r->stencil_att, VK_IMAGE_ASPECT_STENCIL_BIT,
+         r->rendering_to_whole_framebuffer, &sig->stencil);
+      if (res != KK_PASS_possible)
+         return res;
+      sig->has_any_attachment = true;
+   }
+
+   if (!sig->has_any_attachment)
+      return KK_PASS_cut_state;
+
    return KK_PASS_possible;
 }
 
@@ -414,24 +492,42 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    VkExtent2D framebuffer_extent = {.width = 0u, .height = 0u};
    bool does_any_attachment_clear = false;
+   bool does_any_attachment_clear_store = false;
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       kk_attachment_init(&render->color_att[i],
                          &pRenderingInfo->pColorAttachments[i]);
       kk_merge_render_iview(&framebuffer_extent, render->color_att[i].iview);
-      does_any_attachment_clear |=
-         (pRenderingInfo->pColorAttachments[i].loadOp ==
-          VK_ATTACHMENT_LOAD_OP_CLEAR);
+      if (render->color_att[i].iview &&
+          pRenderingInfo->pColorAttachments[i].loadOp ==
+             VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         does_any_attachment_clear = true;
+         if (render->color_att[i].store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+             (render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE &&
+              render->color_att[i].resolve_iview != NULL))
+            does_any_attachment_clear_store = true;
+      }
    }
-   if (pRenderingInfo->pDepthAttachment)
-      does_any_attachment_clear |= (pRenderingInfo->pDepthAttachment->loadOp ==
-                                    VK_ATTACHMENT_LOAD_OP_CLEAR);
-   if (pRenderingInfo->pStencilAttachment)
-      does_any_attachment_clear |=
-         (pRenderingInfo->pStencilAttachment->loadOp ==
-          VK_ATTACHMENT_LOAD_OP_CLEAR);
 
    kk_attachment_init(&render->depth_att, pRenderingInfo->pDepthAttachment);
    kk_attachment_init(&render->stencil_att, pRenderingInfo->pStencilAttachment);
+   if (render->depth_att.iview &&
+       pRenderingInfo->pDepthAttachment->loadOp ==
+          VK_ATTACHMENT_LOAD_OP_CLEAR) {
+      does_any_attachment_clear = true;
+      if (render->depth_att.store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+          (render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE &&
+           render->depth_att.resolve_iview != NULL))
+         does_any_attachment_clear_store = true;
+   }
+   if (render->stencil_att.iview &&
+       pRenderingInfo->pStencilAttachment->loadOp ==
+          VK_ATTACHMENT_LOAD_OP_CLEAR) {
+      does_any_attachment_clear = true;
+      if (render->stencil_att.store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+          (render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE &&
+           render->stencil_att.resolve_iview != NULL))
+         does_any_attachment_clear_store = true;
+   }
    kk_merge_render_iview(&framebuffer_extent,
                          render->depth_att.iview ?: render->stencil_att.iview);
 
@@ -505,13 +601,15 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    /* Check if we are rendering to the whole framebuffer. Required to understand
     * if we need to load to avoid clearing all attachment when loading.
+    * Framebufferless passes have no attachments to clobber outside renderArea.
     */
    bool is_whole_framebuffer =
-      framebuffer_extent.width == render->area.extent.width &&
-      framebuffer_extent.height == render->area.extent.height &&
-      render->area.offset.x == 0u && render->area.offset.y == 0u &&
-      (render->view_mask == 0u ||
-       render->view_mask == BITFIELD64_MASK(render->layer_count));
+      no_framebuffer ||
+      (framebuffer_extent.width == render->area.extent.width &&
+       framebuffer_extent.height == render->area.extent.height &&
+       render->area.offset.x == 0u && render->area.offset.y == 0u &&
+       (render->view_mask == 0u ||
+        render->view_mask == BITFIELD64_MASK(render->layer_count)));
 
    render->rendering_to_whole_framebuffer = is_whole_framebuffer;
 
@@ -521,8 +619,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
        * Metal does not.
        * The render pass can also overlap with other work if that's outside
        * the render area so we need a barrier for all stages unfortunately. */
-      cmd->barrier.pending.after |= MTL_STAGE_ALL;
-      cmd->barrier.pending.before |= MTL_STAGE_FRAGMENT;
+      kk_cmd_add_pending_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_FRAGMENT);
    }
 
    /* renderTargetWidth/Height doesn't seem to guarantee
@@ -605,18 +702,28 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    /* Rendering with no attachments requires pushing the start of the render
     * pass to first pipeline binding to know sample count. */
    cmd->state.gfx.render_pass_descriptor = pass_descriptor;
-   const struct vk_image *candidate = NULL;
+   struct kk_merge_sig candidate_sig;
+   const struct kk_merge_sig *candidate = NULL;
    if (cmd->merge.enabled || cmd->profile) {
-      enum kk_pass_boundary shape = merge_shape(cmd);
+      enum kk_pass_boundary shape = kk_build_merge_sig(cmd, &candidate_sig);
       if (cmd->profile)
          profile_section(cmd, shape);
       if (cmd->merge.enabled && shape == KK_PASS_possible)
-         candidate = render->color_att[0].iview->vk.image;
+         candidate = &candidate_sig;
    }
-   if (!no_framebuffer)
+   if (!no_framebuffer) {
       cs_begin_render_pass(cmd, candidate);
-   else
+      /* Hardware LOAD_OP_CLEAR with STORE/RESOLVE executes MTL_STAGE_FRAGMENT
+       * work even when no draw follows (e.g. vkCmdClearColor/DepthStencilImage),
+       * satisfying any pending FRAGMENT dependency chain. Partial renderArea
+       * passes use force_attachment_load + kk_CmdClearAttachments instead, so
+       * leave the chain intact until the clear draw runs. */
+      if (is_whole_framebuffer && does_any_attachment_clear_store &&
+          !(render->flags & VK_RENDERING_RESUMING_BIT))
+         kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
+   } else {
       kk_break_render_chain(cmd);
+   }
    if (cmd->profile)
       cmd->profile->watching = true;
 
@@ -810,33 +917,69 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       .pStencilAttachment = &vk_stencil_att,
    };
 
-   bool can_park = (cmd->merge.image || cmd->profile) && cmd->metal.render &&
+   struct kk_instance *instance = kk_physical_device_instance(
+      (struct kk_physical_device *)dev->vk.physical);
+   const bool sync_render_passes = instance->drirc.misc.sync_render_passes;
+   const bool effective_meta_resolve =
+      need_meta_resolve &&
+      !(render->flags &
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT));
+
+   bool can_park = (cmd->merge.active || cmd->profile) && cmd->metal.render &&
                    !need_meta_resolve && !cmd->post_render_writes.size &&
                    !cmd->ts_resolves.size && !cmd->ts_stage_map.size &&
+                   !render->write_available &&
                    !render->storage_write_available &&
                    !render->ds_write_available &&
+                   !render->sample_locations_enable &&
+                   !render->ms_bresenham_lines &&
                    !render->force_attachment_store &&
-                   !(render->flags & VK_RENDERING_SUSPENDING_BIT);
+                   !cmd->barrier.encoder_producer.after &&
+                   !sync_render_passes &&
+                   !(render->flags & (VK_RENDERING_SUSPENDING_BIT |
+                                      VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT));
    if (cmd->profile) {
       if (!can_park && cmd->profile->shape == KK_PASS_possible)
          kk_pass_interrupt(cmd->profile, KK_PASS_cut_state);
       cmd->profile->watching = false;
    }
-   if (cmd->merge.image && can_park) {
-      /* Only STORE on color 0 is eligible. Emit it once at the real end. */
+   bool partial_handled_on_encoder = false;
+   bool sync_handled_on_encoder = false;
+   if (cmd->merge.active && can_park) {
+      /* Compute and save exact per-attachment store actions in case this
+       * parked encoder is later flushed without a joining pass. */
+      enum mtl_store_action color_actions[KK_MAX_RTS];
+      enum mtl_store_action depth_action, stencil_action;
+      kk_compute_attachment_store_ops(render, false, color_actions,
+                                      &depth_action, &stencil_action);
+      u_foreach_bit(l, cmd->merge.sig.color_mask)
+         cmd->merge.sig.color[l].store_action = color_actions[l];
+      if (cmd->merge.sig.depth.present)
+         cmd->merge.sig.depth.store_action = depth_action;
+      if (cmd->merge.sig.stencil.present)
+         cmd->merge.sig.stencil.store_action = stencil_action;
+
       cmd->merge.pending = cmd->metal.render;
       cmd->metal.render = NULL;
    } else {
       kk_apply_attachment_store_ops(cmd, false);
 
-      if (render->flags & VK_RENDERING_SUSPENDING_BIT) {
-         /* We assume suspending render passes are at the end of the command buffer
-          * so avoid adding pending stages which would force us to create a compute
-          * encoder. Hopefully we'll be able to properly support suspend+resume at
-          * some point which will make this barrier obsolete. */
-         mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
-                                  MTL_STAGE_FRAGMENT,
-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      if (cmd->metal.render) {
+         if (render->flags & VK_RENDERING_SUSPENDING_BIT) {
+            kk_cmd_add_encoder_producer_barrier(cmd, MTL_STAGE_FRAGMENT,
+                                                MTL_STAGE_FRAGMENT);
+         }
+         if (!render->rendering_to_whole_framebuffer &&
+             !effective_meta_resolve) {
+            kk_cmd_add_encoder_producer_barrier(cmd, MTL_STAGE_FRAGMENT,
+                                                MTL_STAGE_ALL);
+            partial_handled_on_encoder = true;
+         }
+         if (sync_render_passes && !effective_meta_resolve) {
+            kk_cmd_add_encoder_producer_barrier(cmd, MTL_STAGE_FRAGMENT,
+                                                MTL_STAGE_FRAGMENT);
+            sync_handled_on_encoder = true;
+         }
       }
 
       /* Clean up previous encoder */
@@ -858,14 +1001,11 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 #endif
    cmd->state.gfx.render_pass_descriptor = NULL;
 
-   if (render->flags &
-       (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT))
-      need_meta_resolve = false;
+   need_meta_resolve = effective_meta_resolve;
 
    if (need_meta_resolve ||
        (render->flags & VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT)) {
-      cmd->barrier.pending.after |= MTL_STAGE_FRAGMENT;
-      cmd->barrier.pending.before |= MTL_STAGE_FRAGMENT;
+      kk_cmd_add_pending_barrier(cmd, MTL_STAGE_FRAGMENT, MTL_STAGE_FRAGMENT);
    }
 
    bool rendering_to_whole_framebuffer = render->rendering_to_whole_framebuffer;
@@ -875,19 +1015,15 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       kk_meta_resolve_rendering(cmd, &vk_render);
    }
 
-   if (!rendering_to_whole_framebuffer) {
+   if (!rendering_to_whole_framebuffer && !partial_handled_on_encoder) {
       /* The render pass could overlap with other work as long as the render
        * area doesn't overlap with read/writes from that work.
        * We need a barrier in Metal. */
-      cmd->barrier.pending.after |= MTL_STAGE_FRAGMENT;
-      cmd->barrier.pending.before |= MTL_STAGE_ALL;
+      kk_cmd_add_pending_barrier(cmd, MTL_STAGE_FRAGMENT, MTL_STAGE_ALL);
    }
 
-   struct kk_instance *instance = kk_physical_device_instance(
-      (struct kk_physical_device *)dev->vk.physical);
-   if (instance->drirc.misc.sync_render_passes) {
-      cmd->barrier.pending.after |= MTL_STAGE_FRAGMENT;
-      cmd->barrier.pending.before |= MTL_STAGE_FRAGMENT;
+   if (sync_render_passes && !sync_handled_on_encoder) {
+      kk_cmd_add_pending_barrier(cmd, MTL_STAGE_FRAGMENT, MTL_STAGE_FRAGMENT);
    }
 }
 
@@ -984,9 +1120,11 @@ kk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
          pBindingInfos[i].addressRange;
       struct kk_addr_range *vb_range =
          &cmd->state.gfx.vb.addr_range[firstBinding + i];
-      vb_range->addr = range.address;
-      vb_range->range = range.size;
-      cmd->state.gfx.dirty |= KK_DIRTY_VB;
+      if (vb_range->addr != range.address || vb_range->range != range.size) {
+         vb_range->addr = range.address;
+         vb_range->range = range.size;
+         cmd->state.gfx.dirty |= KK_DIRTY_VB;
+      }
    }
 }
 
@@ -1265,9 +1403,8 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
          kk_apply_attachment_store_ops(cmd, true);
       }
 
-      mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
-                               MTL_STAGE_FRAGMENT,
-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      kk_cmd_add_encoder_producer_barrier(cmd, MTL_STAGE_FRAGMENT,
+                                          MTL_STAGE_FRAGMENT);
       cs_end(cmd);
       kk_cmd_buffer_dirty_all_gfx(cmd);
       cmd->state.gfx.need_to_start_render_pass = true;
@@ -1408,9 +1545,8 @@ kk_heap(struct kk_cmd_buffer *cmd)
                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
       /* Ensure heap is set to 0 before we allocate anything. */
-      mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
-                               MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX,
-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      kk_cmd_add_encoder_producer_barrier(
+         cmd, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX);
 
       cmd->uses_heap = true;
    }
@@ -1672,7 +1808,7 @@ kk_dispatch_xfb_kernel(struct kk_cmd_buffer *cmd, enum kk_xfb_kernel kernel,
       return;
    }
 
-   struct kk_ptr data = kk_pool_upload(cmd, args, args_size, 8u);
+   struct kk_ptr data = kk_pool_upload(cmd, args, args_size, 16u);
    if (unlikely(!data.gpu))
       return;
 
@@ -1692,8 +1828,9 @@ kk_dispatch_xfb_kernel(struct kk_cmd_buffer *cmd, enum kk_xfb_kernel kernel,
                                     MTL_STAGE_DISPATCH,
                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
-   /* Rebind the existing root. */
-   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
+   /* Rebind the existing root when one was bound. */
+   if (cmd->state.root_addr)
+      mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
 }
 
 static uint64_t
@@ -1802,9 +1939,12 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
 
    if (cmd->state.shaders[MESA_SHADER_VERTEX] && IS_DIRTY(VI_BINDING_STRIDES)) {
       u_foreach_bit(ndx, dyn->vi->bindings_valid) {
-         desc->root.draw.buffer_strides[ndx] = dyn->vi_binding_strides[ndx];
+         if (desc->root.draw.buffer_strides[ndx] !=
+             dyn->vi_binding_strides[ndx]) {
+            desc->root.draw.buffer_strides[ndx] = dyn->vi_binding_strides[ndx];
+            desc->root_dirty = true;
+         }
       }
-      desc->root_dirty = true;
    }
 
    if (IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE)) {
@@ -1817,6 +1957,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
    }
 
    if (IS_DIRTY(RS_CULL_MODE) || kk_rast_prim_dirty(cmd)) {
+      bool was_cull_front_and_back = gfx->is_cull_front_and_back;
       /* Only disable rendering if primitive type is culled. */
       gfx->is_cull_front_and_back =
          dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK &&
@@ -1826,8 +1967,10 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       } else {
          mtl_set_cull_mode(enc,
                            vk_front_face_to_mtl_cull_mode(dyn->rs.cull_mode));
-         /* A topology transition can also change the line bias. */
-         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
+         /* Re-emit viewport/scissor only when leaving empty scissor or when a
+          * topology transition can change the line bias. */
+         if (was_cull_front_and_back || kk_rast_prim_dirty(cmd))
+            BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
       }
    }
 
@@ -1872,9 +2015,11 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
    }
 
    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
-      desc->root.draw.clip_z_coeff =
-         dyn->vp.depth_clip_negative_one_to_one ? 0.5f : 0.0f;
-      desc->root_dirty = true;
+      float clip_z_coeff = dyn->vp.depth_clip_negative_one_to_one ? 0.5f : 0.0f;
+      if (desc->root.draw.clip_z_coeff != clip_z_coeff) {
+         desc->root.draw.clip_z_coeff = clip_z_coeff;
+         desc->root_dirty = true;
+      }
    }
 
    if (IS_DIRTY(RS_FRONT_FACE) || IS_DIRTY(TS_DOMAIN_ORIGIN) ||
@@ -1953,35 +2098,47 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
          clip ? MTL_DEPTH_CLIP_MODE_CLIP : MTL_DEPTH_CLIP_MODE_CLAMP;
       mtl_set_depth_clip_mode(enc, mode);
 
-      desc->root.draw.emulate_depth_clamp = clamp && clip;
-      desc->root.draw.emulate_viewport_z = !clamp && !clip;
-      if (desc->root.draw.emulate_depth_clamp ||
-          desc->root.draw.emulate_viewport_z) {
-         /* Ensure viewport depth ranges are up to date now, since we are
-          * dirtying root anyway. */
+      bool emulate_depth_clamp = clamp && clip;
+      bool emulate_viewport_z = !clamp && !clip;
+      if (desc->root.draw.emulate_depth_clamp != emulate_depth_clamp) {
+         desc->root.draw.emulate_depth_clamp = emulate_depth_clamp;
+         desc->root_dirty = true;
+      }
+      if (desc->root.draw.emulate_viewport_z != emulate_viewport_z) {
+         desc->root.draw.emulate_viewport_z = emulate_viewport_z;
+         desc->root_dirty = true;
+      }
+      if (emulate_depth_clamp || emulate_viewport_z) {
          for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
             const VkViewport *vp = &dyn->vp.viewports[i];
+            float z_range[2];
 
             /* These are mutually exclusive. Clamp expects the actual minimum
              * and maximum values, viewport transform supports inverted depth */
-            if (desc->root.draw.emulate_depth_clamp) {
-               desc->root.draw.viewport_z_range[i * 2] =
-                  MIN2(vp->minDepth, vp->maxDepth);
-               desc->root.draw.viewport_z_range[i * 2 + 1] =
-                  MAX2(vp->minDepth, vp->maxDepth);
+            if (emulate_depth_clamp) {
+               z_range[0] = MIN2(vp->minDepth, vp->maxDepth);
+               z_range[1] = MAX2(vp->minDepth, vp->maxDepth);
             } else {
-               desc->root.draw.viewport_z_range[i * 2] = vp->minDepth;
-               desc->root.draw.viewport_z_range[i * 2 + 1] = vp->maxDepth;
+               z_range[0] = vp->minDepth;
+               z_range[1] = vp->maxDepth;
+            }
+            if (memcmp(&desc->root.draw.viewport_z_range[i * 2], z_range,
+                       sizeof(z_range)) != 0) {
+               memcpy(&desc->root.draw.viewport_z_range[i * 2], z_range,
+                      sizeof(z_range));
+               desc->root_dirty = true;
             }
          }
       }
-      if (conservative == 2) { /* the fragment shader has the depth */
-         for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
-            desc->root.draw.viewport_z_range[i * 2] = dyn->vp.viewports[i].minDepth;
-            desc->root.draw.viewport_z_range[i * 2 + 1] = dyn->vp.viewports[i].maxDepth;
+      if (conservative) {
+         if (conservative == 2) { /* the fragment shader has the depth */
+            for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
+               desc->root.draw.viewport_z_range[i * 2] = dyn->vp.viewports[i].minDepth;
+               desc->root.draw.viewport_z_range[i * 2 + 1] = dyn->vp.viewports[i].maxDepth;
+            }
          }
+         desc->root_dirty = true;
       }
-      desc->root_dirty = true;
    }
 
    if ((IS_DIRTY(DS_DEPTH_BOUNDS_TEST_ENABLE) ||
@@ -2005,9 +2162,12 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
                        sizeof(dyn->cb.blend_constants),
                     "common size");
 
-      memcpy(desc->root.draw.blend_constant, dyn->cb.blend_constants,
-             sizeof(dyn->cb.blend_constants));
-      desc->root_dirty = true;
+      if (memcmp(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+                 sizeof(dyn->cb.blend_constants)) != 0) {
+         memcpy(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+                sizeof(dyn->cb.blend_constants));
+         desc->root_dirty = true;
+      }
    }
 
    if (cmd->state.shaders[MESA_SHADER_VERTEX] &&
@@ -2019,17 +2179,22 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
          if (dyn->vi->attributes_valid & BITFIELD_BIT(i)) {
             struct vk_vertex_attribute_state attr = dyn->vi->attributes[i];
             struct kk_addr_range vb = gfx->vb.addr_range[attr.binding];
-
-            desc->root.draw.attrib_clamps[slot] = kk_calculate_vbo_clamp(
+            uint64_t new_base = 0;
+            uint32_t new_clamp = kk_calculate_vbo_clamp(
                vb.addr, 0, vk_format_to_pipe_format(attr.format), vb.range,
-               dyn->vi_binding_strides[attr.binding], attr.offset,
-               &desc->root.draw.attrib_base[slot]);
-            desc->root.draw.buffer_strides[attr.binding] =
-               dyn->vi_binding_strides[attr.binding];
+               dyn->vi_binding_strides[attr.binding], attr.offset, &new_base);
+            uint32_t new_stride = dyn->vi_binding_strides[attr.binding];
+            if (desc->root.draw.attrib_clamps[slot] != new_clamp ||
+                desc->root.draw.attrib_base[slot] != new_base ||
+                desc->root.draw.buffer_strides[attr.binding] != new_stride) {
+               desc->root.draw.attrib_clamps[slot] = new_clamp;
+               desc->root.draw.attrib_base[slot] = new_base;
+               desc->root.draw.buffer_strides[attr.binding] = new_stride;
+               desc->root_dirty = true;
+            }
          }
          slot++;
       }
-      desc->root_dirty = true;
    }
 
    if (kk_root_needs_upload(cmd, desc))
@@ -2959,8 +3124,10 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
       gfx->per_draw_data.stat_sink = gfx->xfb.sink;
    }
 
+   /* 16-byte alignment keeps consecutive per-draw uploads (sizeof == 136)
+    * eligible for 1-word KOSM_OP_S_ADDR_DELTA encoding on binding 2. */
    struct kk_ptr shader_data_gpu =
-      kk_pool_upload(cmd, &gfx->per_draw_data, sizeof(gfx->per_draw_data), 8u);
+      kk_pool_upload(cmd, &gfx->per_draw_data, sizeof(gfx->per_draw_data), 16u);
    if (unlikely(!shader_data_gpu.gpu))
       return 0;
 
@@ -3404,6 +3571,49 @@ kk_count_draw(struct kk_cmd_buffer *cmd, const struct kk_draw_command *data,
                           &a, sizeof(a));
 }
 
+static bool
+kk_draw_executes_fragment(const struct kk_cmd_buffer *cmd)
+{
+   if (cmd->state.shaders[MESA_SHADER_FRAGMENT] != NULL)
+      return true;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   const struct kk_rendering_state *render = &cmd->state.gfx.render;
+   if (dyn->rs.rasterizer_discard_enable || cmd->state.gfx.is_cull_front_and_back)
+      return false;
+   /* Per Vulkan, depth writes are disabled when depthTestEnable is false. */
+   if ((render->depth_att.iview && dyn->ds.depth.test_enable) ||
+       (render->stencil_att.iview && dyn->ds.stencil.test_enable))
+      return true;
+   return false;
+}
+
+static bool
+kk_try_small_draw_unroll(struct kk_cmd_buffer *cmd,
+                         struct kk_draw_command *data,
+                         enum kk_unroll_reason reason, bool *ok_out)
+{
+   if (reason == KK_UNROLL_NONE || !cmd->small_draw_limit ||
+       data->indexed || data->indirect)
+      return false;
+
+   const bool multi = data->draw_count > 1;
+   const unsigned limit =
+      multi && !cmd->multi_draws ? 0 : cmd->small_draw_limit;
+   if (!limit)
+      return false;
+
+   const unsigned longest = direct_triangle_vertices(data, reason, limit);
+   if (!longest || longest > limit)
+      return false;
+
+   bool ok = small_draw_indices(cmd, data, longest);
+   if (ok && cmd->profile)
+      cmd->profile->counts.fast_draws += data->draw_count;
+   *ok_out = ok;
+   return true;
+}
+
 #if KK_REMOTE
 static bool
 kk_has_active_stats(struct kk_cmd_buffer *cmd)
@@ -3482,7 +3692,7 @@ kk_try_kosm_multi_indirect(struct kk_cmd_buffer *cmd,
          return false;
    }
 
-   if (cmd->state.shaders[MESA_SHADER_FRAGMENT])
+   if (kk_draw_executes_fragment(cmd))
       kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_VERTEX);
    return true;
@@ -3528,10 +3738,20 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
 
    bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
    bool geom = kk_gs_info(cmd) != NULL;
-   bool fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
 
    enum kk_unroll_reason reason = unroll_reason(cmd, data);
    bool draw_requires_unroll = reason != KK_UNROLL_NONE;
+   if (draw_requires_unroll) {
+      /* Resolve CPU small-draw prefix indices before cs_get_compute() so
+       * eligible draws stay inside the active render pass with zero split. */
+      bool ok = false;
+      if (kk_try_small_draw_unroll(cmd, data, reason, &ok)) {
+         if (!ok)
+            return;
+         draw_requires_unroll = false;
+      }
+   }
+
    if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) || tess ||
        geom) {
       /* Do a barrier here because the vertex shader is now executed as a
@@ -3550,10 +3770,17 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
                           cmd->profile->counts.split_compute - cuts);
 
       enum mtl_stages stages =
-         MTL_STAGE_VERTEX |
-         cmd->barrier.chained_stages[mtl_stage_to_index(MTL_STAGE_VERTEX)];
-      mtl_barrier_after_queue_stages(enc, stages, MTL_STAGE_DISPATCH,
-                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         (MTL_STAGE_VERTEX |
+          cmd->barrier.chained_stages[mtl_stage_to_index(MTL_STAGE_VERTEX)]) &
+         kk_enabled_stages(dev);
+      unsigned disp_idx = mtl_stage_to_index(MTL_STAGE_DISPATCH);
+      enum mtl_stages queue_stages =
+         stages & cmd->barrier.needs_consumer_barrier[disp_idx];
+      if (queue_stages != 0u) {
+         mtl_barrier_after_queue_stages(enc, queue_stages, MTL_STAGE_DISPATCH,
+                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         cmd->barrier.needs_consumer_barrier[disp_idx] &= ~queue_stages;
+      }
 
       enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
       if (stages & used_stages) {
@@ -3581,28 +3808,30 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    if (adjacency && !kk_unroll_adjacency(cmd, data))
       return;
 
-   if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) ||
-       draw_was_predicated) {
-      /* Make the unrolled geometry or the indirect command visible to the
-       * vertex stage. Do this even when TESS/GS is active because that might
-       * execute as a Metal VS. */
-      struct mtl_compute_encoder *enc = cs_get_compute(cmd);
-      mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
-                               MTL_STAGE_VERTEX | MTL_STAGE_DISPATCH,
-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
-      /* There might be more compute work because of tess or geometry shaders. */
-      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
-                                       MTL_STAGE_DISPATCH,
-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
-   }
-
    /* Patch lists do not restart, so only a GS fed by the input assembly needs
     * its restarts unrolled. The unroll kernel reads an indirect draw. */
    bool gs_restart = geom && !tess && data->restart && data->indexed;
    if (gs_restart && !kk_convert_to_indirect_draw(cmd, data))
       return;
 
-   if (fs)
+   if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) ||
+       draw_was_predicated) {
+      /* Make the unrolled geometry or the indirect command visible to the
+       * vertex stage. Do this even when TESS/GS is active because that might
+       * execute as a Metal VS. */
+      struct mtl_compute_encoder *enc = cs_get_compute(cmd);
+      kk_cmd_add_encoder_producer_barrier(
+         cmd, MTL_STAGE_DISPATCH, MTL_STAGE_VERTEX | MTL_STAGE_DISPATCH);
+      /* Only emit intra-encoder DISPATCH->DISPATCH if more compute work will
+       * run on this encoder (tess, geom, or gs_restart). */
+      if (tess || geom || gs_restart) {
+         mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                          MTL_STAGE_DISPATCH,
+                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      }
+   }
+
+   if (kk_draw_executes_fragment(cmd))
       kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
 
    /* Only clear VERTEX chain stages after unroll and emulated stage barrier.
@@ -3641,10 +3870,9 @@ kk_draw_with_ids(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
       }
 
       if (tess || geom) {
-         mtl_compute_encoder *enc = cs_get_compute(cmd);
-         mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
-                                  kk_enabled_stages(dev),
-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         (void)cs_get_compute(cmd);
+         kk_cmd_add_encoder_producer_barrier(cmd, MTL_STAGE_DISPATCH,
+                                             kk_enabled_stages(dev));
       }
 
       /* TODO_KOSMICKRISP Remove this once unroll, tess and any compute does not
@@ -4188,7 +4416,7 @@ kk_mesh_flush_chained_to_compute(struct kk_cmd_buffer *cmd)
 static void
 kk_mesh_clear_stage_chains(struct kk_cmd_buffer *cmd)
 {
-   if (cmd->state.shaders[MESA_SHADER_FRAGMENT])
+   if (kk_draw_executes_fragment(cmd))
       kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_MESH);
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_OBJECTS);
@@ -4346,9 +4574,8 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
             return;
          if (stream) {
             if (cmd->metal.compute) {
-               mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
-                                        enabled_stages,
-                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+               kk_cmd_add_encoder_producer_barrier(cmd, MTL_STAGE_DISPATCH,
+                                                   enabled_stages);
             }
             cs_end(cmd);
             kosm_mesh_range(cmd->metal.cmd_buf, commands.gpu + 32);
@@ -4390,9 +4617,8 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
                /* Make batch indirect commands, per-draw batch/tile state, task
                 * records, and task SSBO/atomic writes visible to object/mesh
                 * and subsequent stages. */
-               mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
-                                        enabled_stages,
-                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+               kk_cmd_add_encoder_producer_barrier(cmd, MTL_STAGE_DISPATCH,
+                                                   enabled_stages);
             }
 
             kk_flush_gfx_state(cmd);
@@ -4412,8 +4638,7 @@ kk_draw_mesh_records(struct kk_cmd_buffer *cmd, const struct kk_shader *mesh,
                                        one, mesh->info.mesh_local_size);
             /* Order object/mesh/fragment readers of mesh_records and mesh_spill
              * before the next tile, batch, streamed replay, or draw reuses them. */
-            mtl_barrier_after_stages(render, render_stages, reuse_before,
-                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+            kk_cmd_add_encoder_producer_barrier(cmd, render_stages, reuse_before);
          }
       }
       if (stream) {
@@ -4472,9 +4697,8 @@ kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t ad
          mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
                                           MTL_STAGE_DISPATCH,
                                           MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
-         mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
-                                  kk_enabled_stages(dev),
-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         kk_cmd_add_encoder_producer_barrier(cmd, MTL_STAGE_DISPATCH,
+                                             kk_enabled_stages(dev));
       }
       address = patched.gpu;
       stride = size;
@@ -4526,9 +4750,8 @@ kk_draw_mesh_view(struct kk_cmd_buffer *cmd, const uint32_t grid[3], uint64_t ad
          };
          kk_dispatch_xfb_kernel(cmd, KK_KERNEL_PAIR_MESH_GRID, count, &args, sizeof(args));
          if (cmd->metal.compute) {
-            mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
-                                     kk_enabled_stages(dev),
-                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+            kk_cmd_add_encoder_producer_barrier(cmd, MTL_STAGE_DISPATCH,
+                                                kk_enabled_stages(dev));
          }
          address = tmp.gpu;
          stride = size;
@@ -4646,9 +4869,8 @@ kk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
       mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
                                        MTL_STAGE_DISPATCH,
                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
-      mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
-                               kk_enabled_stages(dev),
-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      kk_cmd_add_encoder_producer_barrier(cmd, MTL_STAGE_DISPATCH,
+                                          kk_enabled_stages(dev));
    }
    kk_draw_mesh(cmd, NULL, patched.gpu, size, info->maxDrawCount);
 }

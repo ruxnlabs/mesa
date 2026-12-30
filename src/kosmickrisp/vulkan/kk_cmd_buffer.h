@@ -193,6 +193,7 @@ struct kk_attachment {
    VkRenderingAttachmentFlagsKHR flags;
    VkFormat vk_format;
    struct kk_image_view *iview;
+   VkImageLayout image_layout;
 
    VkResolveModeFlagBits resolve_mode;
    struct kk_image_view *resolve_iview;
@@ -373,6 +374,29 @@ struct kk_ts_stage_entry {
    uint32_t index;
 };
 
+struct kk_merge_att {
+   const struct vk_image *image;
+   const mtl_texture *mtl_tex;
+   VkFormat vk_format;
+   uint32_t level;
+   uint32_t slice;
+   enum mtl_store_action store_action;
+   bool present;
+   bool read_only;
+   bool wrote;
+};
+
+struct kk_merge_sig {
+   VkRect2D area;
+   uint32_t layer_count;
+   uint32_t view_mask;
+   uint32_t samples;
+   uint32_t color_mask;
+   struct kk_merge_att color[KK_MAX_RTS];
+   struct kk_merge_att depth;
+   struct kk_merge_att stencil;
+   bool has_any_attachment;
+};
 struct kk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -463,11 +487,12 @@ struct kk_cmd_buffer {
     * Remote streams are reusable. */
    bool submitted;
 
-   /* Linux remote only. Keep the parked encoder outside metal.render
-    * until the next compatible Vulkan render pass starts. */
+   /* Keep a parked render encoder outside metal.render until the next
+    * compatible Vulkan render pass starts (color, depth-only, MRT, MSAA). */
    struct {
       bool enabled;
-      const struct vk_image *image;
+      bool active;
+      struct kk_merge_sig sig;
       mtl_render_encoder *pending;
       bool joined;
       unsigned starts, joins;
@@ -481,11 +506,18 @@ struct kk_cmd_buffer {
    uint64_t small_indices[4]; /* per recording, owned by the uploader */
 
    struct {
+      /* Per-before-stage mask of prior-encoder stages waiting to be flushed on
+       * the next encoder that executes that before-stage. */
+      enum mtl_stages pending_after[10];
+      /* Coalesced producer barrier emitted once at end_encoder() right before
+       * mtl_end_encoding() so host late_barrier() can hold it without extra
+       * sync compute encoders. */
       struct {
-         enum mtl_stages before;
          enum mtl_stages after;
-      } pending;
+         enum mtl_stages before;
+      } encoder_producer;
       enum mtl_stages needs_consumer_barrier[10];
+      enum mtl_stages render_needs_consumer[10];
       enum mtl_stages chained_stages[10];
    } barrier;
 };
@@ -530,7 +562,7 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
 
 void cs_start_render(struct kk_cmd_buffer *cmd);
 void cs_begin_render_pass(struct kk_cmd_buffer *cmd,
-                          const struct vk_image *candidate);
+                          const struct kk_merge_sig *candidate);
 mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
 /* Names who asked for the compute encoder, for the pass profile's count of
  * who cut a render pass. */
@@ -548,10 +580,21 @@ kk_break_render_chain(struct kk_cmd_buffer *cmd)
    kk_pass_interrupt(cmd->profile, KK_PASS_cut_other);
    if (cmd->merge.pending)
       cs_end(cmd);
-   cmd->merge.image = NULL;
+   cmd->merge.active = false;
 }
 void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
                                         uint64_t addr);
+
+void kk_cmd_add_pending_barrier(struct kk_cmd_buffer *cmd,
+                                enum mtl_stages after_stages,
+                                enum mtl_stages before_stages);
+
+void kk_cmd_add_encoder_producer_barrier(struct kk_cmd_buffer *cmd,
+                                         enum mtl_stages after_stages,
+                                         enum mtl_stages before_stages);
+
+bool kk_cmd_has_pending_barrier(const struct kk_cmd_buffer *cmd,
+                                enum mtl_stages before_mask);
 
 /**
  * Emits a simple pipeline barrier with Metal stage flags
@@ -588,6 +631,14 @@ mtl_stage_to_index(enum mtl_stages stage)
    return index;
 }
 
+static inline enum mtl_stages
+mtl_index_to_stage(unsigned index)
+{
+   assert(index < 10u);
+   unsigned bit = index >= 5u ? index + 21u : index;
+   return (enum mtl_stages)(1u << bit);
+}
+
 /**
  * There has been work for the given Metal stage.
  * Clear the mask of stages we'd otherwise have to wait for in the next barrier.
@@ -620,7 +671,8 @@ kk_cmd_buffer_dirty_all_gfx(struct kk_cmd_buffer *cmd)
    vk_dynamic_graphics_state_dirty_all(&cmd->vk.dynamic_graphics_state);
    cmd->state.dirty_shaders = ~0u;
    cmd->state.gfx.dirty = ~0u;
-   cmd->state.gfx.descriptors.root_dirty = true;
+   if (!cmd->state.gfx.descriptors.root.addr)
+      cmd->state.gfx.descriptors.root_dirty = true;
 
    /* We just flushed out the heap use. If we want to use it again, we'll need
     * to queue a free for it again.
@@ -659,6 +711,12 @@ uint64_t kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
 
 void kk_cmd_buffer_flush_push_descriptors(struct kk_cmd_buffer *cmd,
                                           struct kk_descriptor_state *desc);
+
+void kk_compute_attachment_store_ops(const struct kk_rendering_state *render,
+                                     bool force_store,
+                                     enum mtl_store_action color_out[KK_MAX_RTS],
+                                     enum mtl_store_action *depth_out,
+                                     enum mtl_store_action *stencil_out);
 
 void kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store);
 

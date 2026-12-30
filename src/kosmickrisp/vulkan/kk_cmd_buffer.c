@@ -44,6 +44,9 @@ kk_cmd_reset_pool_enabled(void)
    return debug_get_option_kk_cmd_reset_pool();
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_passes, "KK_KOSM_MERGE_PASSES", true)
+DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_stats, "KK_KOSM_MERGE_STATS", false)
+
 #if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
 /* Auto supplies defaults only. Explicit disables and limits still apply. */
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_auto_draws, "KK_KOSM_AUTO_DRAWS", false)
@@ -54,8 +57,6 @@ DEBUG_GET_ONCE_BOOL_OPTION(kosm_multi_draws, "KK_KOSM_MULTI_DRAWS",
 DEBUG_GET_ONCE_NUM_OPTION(kosm_draw_limit, "KK_KOSM_SMALL_DRAW_LIMIT",
                           debug_get_option_kosm_auto_draws() ? 256 : 16)
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_pass_profile, "KK_KOSM_PASS_PROFILE", false)
-DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_passes, "KK_KOSM_MERGE_PASSES", false)
-DEBUG_GET_ONCE_BOOL_OPTION(kosm_merge_stats, "KK_KOSM_MERGE_STATS", false)
 /* kk_queue_submit_now resubmits the remote stream directly. Secondary
  * buffers still need their queue for vkCmdExecuteCommands. */
 DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", false)
@@ -76,11 +77,7 @@ kk_pass_profile_enabled(void)
 bool
 kk_pass_merge_enabled(void)
 {
-#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    return debug_get_option_kosm_merge_passes();
-#else
-   return false;
-#endif
 }
 
 #define KK_CMD_DYNARRAY_MAX_CAP (64u * 1024u)
@@ -256,37 +253,46 @@ end_recording(struct kk_cmd_buffer *cmd)
 
    enum mtl_stages enabled_stages = kk_enabled_stages(dev);
    chained_stages_after &= enabled_stages;
-   if (chained_stages_after != 0u) {
-      if (cmd->metal.compute != NULL) {
-         mtl_barrier_after_stages(cmd->metal.compute, chained_stages_after,
-                                  enabled_stages,
-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
-      } else if (cmd->metal.render != NULL) {
-         mtl_barrier_after_stages(cmd->metal.render, chained_stages_after,
-                                  enabled_stages,
-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   if (chained_stages_after != 0u)
+      kk_cmd_add_pending_barrier(cmd, chained_stages_after, enabled_stages);
+
+   /* Collect any pending barriers that have not been consumed by a matching
+    * encoder in this command buffer so they propagate across CB boundaries. */
+   enum mtl_stages cross_after = 0u;
+   enum mtl_stages cross_before = 0u;
+   for (unsigned i = 0u; i < ARRAY_SIZE(cmd->barrier.pending_after); i++) {
+      enum mtl_stages after = cmd->barrier.pending_after[i] & enabled_stages;
+      if (after != 0u) {
+         cross_after |= after;
+         cross_before |= mtl_index_to_stage(i);
+      }
+   }
+   cross_before &= enabled_stages;
+   memset(cmd->barrier.pending_after, 0, sizeof(cmd->barrier.pending_after));
+
+   if (cross_after != 0u && cross_before != 0u) {
+      if (cmd->metal.compute != NULL || cmd->metal.render != NULL ||
+          cmd->merge.pending != NULL) {
+         /* Fold into the active or parked encoder's single trailing producer
+          * barrier (emitted right before S_END_ENCODER in end_encoder()),
+          * avoiding a spurious empty compute encoder and letting the host's
+          * late_barrier() capture it cleanly. */
+         kk_cmd_add_encoder_producer_barrier(cmd, cross_after, cross_before);
       } else {
-         cmd->barrier.pending.after |= chained_stages_after;
-         cmd->barrier.pending.before |= enabled_stages;
+         /* No open or parked encoder exists in this CB; open one compute
+          * encoder and emit a single trailing producer barrier covering all
+          * remaining stages (both compute and render consumers) so subsequent
+          * CBs synchronize without double-emitting barriers. */
+         cs_get_compute(cmd);
+         kk_cmd_add_encoder_producer_barrier(cmd, cross_after, cross_before);
       }
    }
 
-   if (cmd->metal.compute == NULL && cmd->metal.render == NULL &&
-       (cmd->barrier.pending.after & enabled_stages) != 0u &&
-       (cmd->barrier.pending.before & enabled_stages) != 0u) {
-      /* Start a new compute encoder which will flush the pending barrier. */
-      cs_get_compute(cmd);
-   }
-   cmd->barrier.pending.after = 0u;
-   cmd->barrier.pending.before = 0u;
-
    cs_end(cmd);
    mtl_end_command_buffer(cmd->metal.cmd_buf);
-#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    if (cmd->merge.starts && debug_get_option_kosm_merge_stats())
       fprintf(stderr, "kosm-merge starts=%u joined=%u\n",
               cmd->merge.starts, cmd->merge.joins);
-#endif
    kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd), cmd->metal.allocator);
    cmd->metal.allocator = NULL;
 }
@@ -308,8 +314,7 @@ kk_cmd_buffer_cut(struct kk_cmd_buffer *cmd)
 
    /* The next encoder waits for all work on the queue. */
    const enum mtl_stages all = kk_enabled_stages(kk_cmd_buffer_device(cmd));
-   cmd->barrier.pending.after = all;
-   cmd->barrier.pending.before = all;
+   kk_cmd_add_pending_barrier(cmd, all, all);
    return before;
 }
 
@@ -474,11 +479,21 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd, bool release_resources)
    memset(cmd->small_capacity, 0, sizeof(cmd->small_capacity));
    memset(cmd->small_indices, 0, sizeof(cmd->small_indices));
 
-   cmd->barrier.pending.after = 0u;
-   cmd->barrier.pending.before = 0u;
+   cmd->merge.active = false;
+   cmd->merge.joined = false;
+   cmd->merge.pending = NULL;
+   cmd->merge.starts = 0;
+   cmd->merge.joins = 0;
+   memset(&cmd->merge.sig, 0, sizeof(cmd->merge.sig));
+
+   memset(cmd->barrier.pending_after, 0, sizeof(cmd->barrier.pending_after));
+   cmd->barrier.encoder_producer.after = 0u;
+   cmd->barrier.encoder_producer.before = 0u;
    memset(cmd->barrier.chained_stages, 0, sizeof(cmd->barrier.chained_stages));
    memset(cmd->barrier.needs_consumer_barrier, 0,
           sizeof(cmd->barrier.needs_consumer_barrier));
+   memset(cmd->barrier.render_needs_consumer, 0,
+          sizeof(cmd->barrier.render_needs_consumer));
 }
 
 static void
@@ -530,12 +545,14 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    }
 
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
-#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    cmd->merge.enabled = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
                         kk_pass_merge_enabled();
+   cmd->merge.active = false;
+   cmd->merge.joined = false;
+   cmd->merge.starts = cmd->merge.joins = 0;
+#if KK_REMOTE && (defined(__linux__) || defined(_WIN32))
    if (cmd->profile)
       *cmd->profile = (struct kk_pass_profile){0};
-   cmd->merge.starts = cmd->merge.joins = 0;
    cmd->small_draw_limit = 0;
    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
        debug_get_option_kosm_small_draws()) {
@@ -597,32 +614,206 @@ kk_encoder_update_debug(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
       mtl_encoder_push_debug_group(encoder, label->pLabelName);
 }
 
-static void
-kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
-                              mtl_command_encoder *encoder)
+void
+kk_cmd_add_pending_barrier(struct kk_cmd_buffer *cmd,
+                           enum mtl_stages after_stages,
+                           enum mtl_stages before_stages)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    enum mtl_stages enabled_stages = kk_enabled_stages(dev);
 
-   cmd->barrier.pending.after &= enabled_stages;
-   cmd->barrier.pending.before &= enabled_stages;
+   after_stages &= enabled_stages;
+   before_stages &= enabled_stages;
+   if (after_stages == 0u || before_stages == 0u)
+      return;
 
-   if (cmd->barrier.pending.before != 0u && cmd->barrier.pending.after != 0u) {
-      mtl_barrier_after_queue_stages(encoder, cmd->barrier.pending.after,
-                                     cmd->barrier.pending.before,
-                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   u_foreach_bit(i, (uint32_t)before_stages) {
+      enum mtl_stages stage = (enum mtl_stages)(1u << i);
+      cmd->barrier.pending_after[mtl_stage_to_index(stage)] |= after_stages;
+   }
+}
 
-      u_foreach_bit(i, (uint32_t)cmd->barrier.pending.before) {
-         /* We won't need consumer barriers for these stages in the future. */
-         enum mtl_stages stage = (enum mtl_stages)(1u << i);
-         unsigned index = mtl_stage_to_index(stage);
-         cmd->barrier.needs_consumer_barrier[index] &=
-            ~cmd->barrier.pending.after;
+void
+kk_cmd_add_encoder_producer_barrier(struct kk_cmd_buffer *cmd,
+                                    enum mtl_stages after_stages,
+                                    enum mtl_stages before_stages)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+
+   after_stages &= enabled_stages;
+   before_stages &= enabled_stages;
+   if (after_stages == 0u || before_stages == 0u)
+      return;
+
+   cmd->barrier.encoder_producer.after |= after_stages;
+   cmd->barrier.encoder_producer.before |= before_stages;
+}
+
+bool
+kk_cmd_has_pending_barrier(const struct kk_cmd_buffer *cmd,
+                           enum mtl_stages before_mask)
+{
+   u_foreach_bit(i, (uint32_t)before_mask) {
+      enum mtl_stages stage = (enum mtl_stages)(1u << i);
+      if (cmd->barrier.pending_after[mtl_stage_to_index(stage)] != 0u)
+         return true;
+   }
+   return false;
+}
+
+static void
+kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
+                              mtl_command_encoder *encoder, bool is_render)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+   enum mtl_stages mine =
+      (is_render ? MTL_STAGES_ALL_RENDER_ENCODER
+                 : MTL_STAGES_ALL_COMPUTE_ENCODER) &
+      enabled_stages;
+   enum mtl_stages *needs = is_render ? cmd->barrier.render_needs_consumer
+                                      : cmd->barrier.needs_consumer_barrier;
+
+   enum mtl_stages stage_need[10] = {0};
+   enum mtl_stages pending_before = 0u;
+   u_foreach_bit(i, (uint32_t)mine) {
+      enum mtl_stages stage = (enum mtl_stages)(1u << i);
+      unsigned idx = mtl_stage_to_index(stage);
+      enum mtl_stages after = cmd->barrier.pending_after[idx] & enabled_stages;
+      cmd->barrier.pending_after[idx] = 0u;
+      enum mtl_stages need = after & needs[idx];
+      if (need != 0u) {
+         stage_need[idx] = need;
+         pending_before |= stage;
+         needs[idx] &= ~need;
       }
    }
 
-   cmd->barrier.pending.before = 0u;
-   cmd->barrier.pending.after = 0u;
+   /* Group before-stages that share the exact same required after-stage mask
+    * into a single barrierAfterQueueStages call without forming false
+    * Cartesian products across unrelated stages. */
+   while (pending_before != 0u) {
+      unsigned first_bit = ffs((uint32_t)pending_before) - 1u;
+      enum mtl_stages first_stage = (enum mtl_stages)(1u << first_bit);
+      enum mtl_stages target_after =
+         stage_need[mtl_stage_to_index(first_stage)];
+      enum mtl_stages group_before = 0u;
+
+      u_foreach_bit(i, (uint32_t)pending_before) {
+         enum mtl_stages stage = (enum mtl_stages)(1u << i);
+         if (stage_need[mtl_stage_to_index(stage)] == target_after)
+            group_before |= stage;
+      }
+
+      mtl_barrier_after_queue_stages(encoder, target_after, group_before,
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      pending_before &= ~group_before;
+   }
+}
+
+static bool
+kk_merge_att_compatible(const struct kk_merge_att *prev,
+                        const struct kk_merge_att *next,
+                        const struct kk_attachment *next_att, bool whole_fb,
+                        VkImageAspectFlags aspect, bool prev_waited_fragment)
+{
+   if (prev->present != next->present)
+      return false;
+   if (!prev->present)
+      return true;
+   if (prev->image != next->image || prev->mtl_tex != next->mtl_tex ||
+       prev->vk_format != next->vk_format || prev->level != next->level ||
+       prev->slice != next->slice || prev->read_only != next->read_only)
+      return false;
+   if (next_att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      return false;
+   if (kk_attachment_do_renderpass_resolve(next_att, whole_fb, aspect))
+      return false;
+   /* If Pass 1 did not write this attachment (read-only LOAD/NONE + NONE) and
+    * Pass 2 writes it, an earlier encoder before Pass 1 could have been
+    * reading the attachment concurrently with Pass 1. Require that Pass 1's
+    * encoder already waited on prior FRAGMENT stages so joining cannot cause a
+    * WAR hazard on tile store. */
+   if (!prev->wrote && next->wrote && !prev_waited_fragment)
+      return false;
+   return true;
+}
+
+static bool
+kk_merge_sig_compatible(const struct kk_cmd_buffer *cmd,
+                        const struct kk_merge_sig *prev,
+                        const struct kk_merge_sig *next,
+                        const struct kk_rendering_state *render)
+{
+   if (!prev->has_any_attachment || !next->has_any_attachment)
+      return false;
+   if (prev->area.offset.x != next->area.offset.x ||
+       prev->area.offset.y != next->area.offset.y ||
+       prev->area.extent.width != next->area.extent.width ||
+       prev->area.extent.height != next->area.extent.height ||
+       prev->layer_count != next->layer_count ||
+       prev->view_mask != next->view_mask || prev->samples != next->samples ||
+       prev->color_mask != next->color_mask)
+      return false;
+
+   const bool prev_waited_fragment =
+      (cmd->barrier.render_needs_consumer[mtl_stage_to_index(MTL_STAGE_FRAGMENT)] &
+       MTL_STAGE_FRAGMENT) == 0u;
+   const bool whole_fb = render->rendering_to_whole_framebuffer;
+
+   u_foreach_bit(logical, next->color_mask) {
+      const struct kk_attachment *next_att = NULL;
+      for (uint32_t i = 0; i < render->color_att_count; i++) {
+         if (render->color_att[i].iview && render->color_map[i] == logical) {
+            next_att = &render->color_att[i];
+            break;
+         }
+      }
+      if (!next_att ||
+          !kk_merge_att_compatible(&prev->color[logical], &next->color[logical],
+                                   next_att, whole_fb,
+                                   VK_IMAGE_ASPECT_COLOR_BIT,
+                                   prev_waited_fragment))
+         return false;
+   }
+
+   if (prev->depth.present || next->depth.present) {
+      if (!render->depth_att.iview ||
+          !kk_merge_att_compatible(&prev->depth, &next->depth,
+                                   &render->depth_att, whole_fb,
+                                   VK_IMAGE_ASPECT_DEPTH_BIT,
+                                   prev_waited_fragment))
+         return false;
+   }
+
+   if (prev->stencil.present || next->stencil.present) {
+      if (!render->stencil_att.iview ||
+          !kk_merge_att_compatible(&prev->stencil, &next->stencil,
+                                   &render->stencil_att, whole_fb,
+                                   VK_IMAGE_ASPECT_STENCIL_BIT,
+                                   prev_waited_fragment))
+         return false;
+   }
+
+   return true;
+}
+
+static void
+kk_emit_parked_store_ops(mtl_render_encoder *encoder,
+                         const struct kk_merge_sig *sig)
+{
+   u_foreach_bit(logical, sig->color_mask) {
+      if (sig->color[logical].store_action != MTL_STORE_ACTION_UNKNOWN)
+         mtl_render_set_color_store_action(
+            encoder, sig->color[logical].store_action, logical);
+   }
+   if (sig->depth.present &&
+       sig->depth.store_action != MTL_STORE_ACTION_UNKNOWN)
+      mtl_render_set_depth_store_action(encoder, sig->depth.store_action);
+   if (sig->stencil.present &&
+       sig->stencil.store_action != MTL_STORE_ACTION_UNKNOWN)
+      mtl_render_set_stencil_store_action(encoder, sig->stencil.store_action);
 }
 
 void
@@ -633,7 +824,8 @@ cs_start_render(struct kk_cmd_buffer *cmd)
 }
 
 void
-cs_begin_render_pass(struct kk_cmd_buffer *cmd, const struct vk_image *candidate)
+cs_begin_render_pass(struct kk_cmd_buffer *cmd,
+                     const struct kk_merge_sig *candidate)
 {
    struct kk_graphics_state *state = &cmd->state.gfx;
    uint32_t view_mask = state->render.view_mask;
@@ -642,8 +834,8 @@ cs_begin_render_pass(struct kk_cmd_buffer *cmd, const struct vk_image *candidate
    if (cmd->merge.enabled)
       cmd->merge.starts++;
 
-   if (cmd->merge.pending && candidate && candidate == cmd->merge.image &&
-       state->render.color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
+   if (cmd->merge.pending && candidate &&
+       kk_merge_sig_compatible(cmd, &cmd->merge.sig, candidate, &state->render)) {
       assert(!cmd->metal.render && !cmd->metal.compute);
       cmd->metal.render = cmd->merge.pending;
       cmd->merge.pending = NULL;
@@ -651,14 +843,15 @@ cs_begin_render_pass(struct kk_cmd_buffer *cmd, const struct vk_image *candidate
       if (cmd->profile)
          cmd->profile->counts.joined++;
       cmd->merge.joined = true;
-      /* Retain the encoder and its state cache. Order graphics stages
-       * before re-emitting dirty graphics state below. */
-      const enum mtl_stages stages =
-         (MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_OBJECTS |
-          MTL_STAGE_MESH) &
-         kk_enabled_stages(kk_cmd_buffer_device(cmd));
-      mtl_barrier_after_encoder_stages(cmd->metal.render, stages, stages,
-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      /* All between-pass barriers permitted while parked are strictly
+       * attachment-only (color/depth/stencil). Within a single Metal render
+       * encoder over identical attachments, tile hardware strictly orders
+       * attachment RAW/WAW/WAR in draw submission order, so neither an
+       * intra-encoder barrier nor a queue FRAGMENT->FRAGMENT barrier is needed.
+       * Clear only the attachment FRAGMENT->FRAGMENT bit; any other pending
+       * pre-Pass-1 stage is still filtered via render_needs_consumer below. */
+      cmd->barrier.pending_after[mtl_stage_to_index(MTL_STAGE_FRAGMENT)] &=
+         ~MTL_STAGE_FRAGMENT;
    } else {
       cs_end(cmd);
       cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
@@ -666,9 +859,25 @@ cs_begin_render_pass(struct kk_cmd_buffer *cmd, const struct vk_image *candidate
       if (cmd->profile)
          cmd->profile->counts.render++;
       kk_encoder_update_debug(cmd, cmd->metal.render);
+      for (unsigned i = 0u; i < ARRAY_SIZE(cmd->barrier.render_needs_consumer);
+           i++) {
+         cmd->barrier.render_needs_consumer[i] = MTL_STAGE_ALL;
+      }
    }
-   kk_cmd_flush_pending_barriers(cmd, cmd->metal.render);
-   cmd->merge.image = candidate;
+   kk_cmd_flush_pending_barriers(cmd, cmd->metal.render, true);
+   if (candidate) {
+      struct kk_merge_sig merged = *candidate;
+      if (cmd->merge.joined) {
+         u_foreach_bit(l, merged.color_mask)
+            merged.color[l].wrote |= cmd->merge.sig.color[l].wrote;
+         merged.depth.wrote |= cmd->merge.sig.depth.wrote;
+         merged.stencil.wrote |= cmd->merge.sig.stencil.wrote;
+      }
+      cmd->merge.sig = merged;
+      cmd->merge.active = true;
+   } else {
+      cmd->merge.active = false;
+   }
    /* Starting a new render pass means we already flushed and no barrier is
     * needed. */
    state->render.write_available = false;
@@ -708,8 +917,7 @@ cs_get_render(struct kk_cmd_buffer *cmd)
       cs_start_render(cmd);
    }
 
-   assert(cmd->barrier.pending.after == 0u);
-   assert(cmd->barrier.pending.before == 0u);
+   assert(!kk_cmd_has_pending_barrier(cmd, MTL_STAGES_ALL_RENDER_ENCODER));
 
    return cmd->metal.render;
 }
@@ -743,9 +951,8 @@ cs_suspend_render(struct kk_cmd_buffer *cmd)
       if (cmd->profile)
          profile_split(cmd);
       kk_apply_attachment_store_ops(cmd, true);
-      mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
-                               MTL_STAGE_FRAGMENT,
-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      kk_cmd_add_encoder_producer_barrier(cmd, MTL_STAGE_FRAGMENT,
+                                          MTL_STAGE_FRAGMENT);
       cs_end(cmd);
       kk_cmd_buffer_dirty_all_gfx(cmd);
       cmd->state.gfx.need_to_start_render_pass = true;
@@ -801,11 +1008,10 @@ cs_get_compute_from(struct kk_cmd_buffer *cmd, const char *who, int kernel)
          cmd->barrier.needs_consumer_barrier[i] = MTL_STAGE_ALL;
       }
 
-      kk_cmd_flush_pending_barriers(cmd, cmd->metal.compute);
+      kk_cmd_flush_pending_barriers(cmd, cmd->metal.compute, false);
    }
 
-   assert(cmd->barrier.pending.after == 0u);
-   assert(cmd->barrier.pending.before == 0u);
+   assert(!kk_cmd_has_pending_barrier(cmd, MTL_STAGES_ALL_COMPUTE_ENCODER));
 
    return cmd->metal.compute;
 }
@@ -814,11 +1020,35 @@ static void
 end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
 
-   /* Resolving the counter heap is part of MTL_STAGE_BLIT. */
-   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0u)
-      mtl_barrier_after_stages(encoder, kk_enabled_stages(dev), MTL_STAGE_BLIT,
+   enum mtl_stages after = cmd->barrier.encoder_producer.after & enabled_stages;
+   enum mtl_stages before =
+      cmd->barrier.encoder_producer.before & enabled_stages;
+
+   /* Resolving the counter heap is part of MTL_STAGE_BLIT. Fold it into the
+    * same trailing producer barrier so at most one S_BARRIER(STAGES) stands
+    * immediately before S_END_ENCODER. */
+   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0u) {
+      after |= enabled_stages;
+      before |= MTL_STAGE_BLIT & enabled_stages;
+   }
+
+   cmd->barrier.encoder_producer.after = 0u;
+   cmd->barrier.encoder_producer.before = 0u;
+
+   if (after != 0u && before != 0u) {
+      mtl_barrier_after_stages(encoder, after, before,
                                MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+      /* barrierAfterStages orders `after` from this and all prior encoders
+       * before `before` of all subsequent encoders, satisfying any matching
+       * pending consumer barrier bits already queued. */
+      u_foreach_bit(i, (uint32_t)before) {
+         enum mtl_stages stage = (enum mtl_stages)(1u << i);
+         cmd->barrier.pending_after[mtl_stage_to_index(stage)] &= ~after;
+      }
+   }
 
    mtl_end_encoding(encoder);
    mtl_release(encoder);
@@ -848,57 +1078,57 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
 
    if (cmd->metal.compute) {
       enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
+      enum mtl_stages compute_before =
+         before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER;
+      enum mtl_stages non_compute_before =
+         before_stages & ~MTL_STAGES_ALL_COMPUTE_ENCODER;
 
-      /* If we emit a producer barrier, we handle the stages of previous
-       * encoders there. That way we can hopefully omit the consumer barrier
-       * here more often. */
-      enum mtl_stages consumer_before_stages =
-         (used_stages & after_stages)
-            ? (before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER)
-            : before_stages;
-      enum mtl_stages producer_after_stages = (used_stages & after_stages)
-                                                 ? after_stages
-                                                 : (after_stages & used_stages);
-
-      enum mtl_stages consumer_after_stages = 0u;
-      u_foreach_bit(i, (uint32_t)consumer_before_stages) {
-         /* Look for stage->stage combinations for which we haven't emitted a
-          * consumer barrier in this encoder. */
-         enum mtl_stages stage = (enum mtl_stages)(1u << i);
-         unsigned index = mtl_stage_to_index(stage);
-         consumer_after_stages |=
-            after_stages & cmd->barrier.needs_consumer_barrier[index];
-         cmd->barrier.needs_consumer_barrier[index] &= ~after_stages;
+      if (compute_before != 0u) {
+         enum mtl_stages consumer_after = 0u;
+         enum mtl_stages consumer_before = 0u;
+         u_foreach_bit(i, (uint32_t)compute_before) {
+            /* Look for stage->stage combinations for which we haven't emitted a
+             * consumer barrier in this encoder. */
+            enum mtl_stages stage = (enum mtl_stages)(1u << i);
+            unsigned index = mtl_stage_to_index(stage);
+            enum mtl_stages need =
+               after_stages & cmd->barrier.needs_consumer_barrier[index];
+            if (need != 0u) {
+               consumer_after |= need;
+               consumer_before |= stage;
+               cmd->barrier.needs_consumer_barrier[index] &= ~after_stages;
+            }
+         }
+         if (consumer_after != 0u) {
+            /* Make work from previous encoders available for commands in this
+             * and subsequent encoders. */
+            mtl_barrier_after_queue_stages(
+               cmd->metal.compute, consumer_after, consumer_before,
+               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         }
       }
-      if (consumer_after_stages) {
-         /* Make work from previous encoders available for commands in this
-          * and subsequent encoders. */
-         mtl_barrier_after_queue_stages(
-            cmd->metal.compute, consumer_after_stages, consumer_before_stages,
-            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
-      }
 
-      if (producer_after_stages) {
+      if (used_stages & after_stages) {
          /* Make work from this and previous encoders available for subsequent
-          * encoders. */
-         mtl_barrier_after_stages(cmd->metal.compute, producer_after_stages,
-                                  before_stages,
-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+          * encoders via one coalesced trailing barrier at end_encoder(). */
+         kk_cmd_add_encoder_producer_barrier(cmd, after_stages, before_stages);
 
-         if (before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER) {
+         if (compute_before != 0u) {
             /* Make work from this encoder available for future commands in this
              * encoder. */
             mtl_barrier_after_encoder_stages(
-               cmd->metal.compute, after_stages & used_stages,
-               before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+               cmd->metal.compute, after_stages & used_stages, compute_before,
                MTL_VISIBILITY_OPTION_DEVICE);
          }
+      } else if (non_compute_before != 0u) {
+         /* Defer non-compute before-stages to the next matching encoder (or
+          * end_recording()) instead of stalling unrelated stages here. */
+         kk_cmd_add_pending_barrier(cmd, after_stages, non_compute_before);
       }
    } else {
-      /* Don't start a compute encoder for the barrier, let the next encoder
-       * flush it using a consumer barrier. */
-      cmd->barrier.pending.before |= before_stages;
-      cmd->barrier.pending.after |= after_stages;
+      /* Don't start a compute encoder for the barrier, let the next matching
+       * encoder flush it using a consumer barrier. */
+      kk_cmd_add_pending_barrier(cmd, after_stages, before_stages);
    }
 }
 
@@ -950,9 +1180,9 @@ flush_post_render_writes(struct kk_cmd_buffer *cmd)
                                    struct libkk_imm_write))
       return;
 
-   cmd->barrier.pending.after |=
-      MTL_STAGES_ALL_RENDER_ENCODER & kk_enabled_stages(dev);
-   cmd->barrier.pending.before |= MTL_STAGE_DISPATCH;
+   kk_cmd_add_pending_barrier(
+      cmd, MTL_STAGES_ALL_RENDER_ENCODER & kk_enabled_stages(dev),
+      MTL_STAGE_DISPATCH);
 
    util_dynarray_foreach(&cmd->post_render_writes, struct libkk_imm_write, w) {
       libkk_write_u32(cmd, kk_grid_1d(1), true, (uint64_t)w->address, w->value);
@@ -967,14 +1197,17 @@ cs_end(struct kk_cmd_buffer *cmd)
    assert(cmd);
 
    kk_pass_interrupt(cmd->profile, KK_PASS_cut_other);
-   cmd->merge.image = NULL;
+   cmd->merge.active = false;
    cmd->merge.joined = false;
    if (cmd->merge.pending) {
       assert(!cmd->metal.render && !cmd->metal.compute);
-      mtl_render_set_color_store_action(cmd->merge.pending,
-                                        MTL_STORE_ACTION_STORE, 0);
-      end_encoder(cmd, cmd->merge.pending);
+      kk_emit_parked_store_ops(cmd->merge.pending, &cmd->merge.sig);
+      cmd->metal.render = cmd->merge.pending;
       cmd->merge.pending = NULL;
+      kk_gpu_time_before_end(cmd, true);
+      end_encoder(cmd, cmd->metal.render);
+      cmd->metal.render = NULL;
+      kk_gpu_time_after_end(cmd, true);
    }
 
    /* Render first as it may open a compute encoder for post render writes. */
@@ -1000,6 +1233,8 @@ cs_end(struct kk_cmd_buffer *cmd)
 void
 kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd, uint64_t addr)
 {
+   if (cmd->state.root_addr == addr)
+      return;
    mtl_set_address(cmd->argument_table, addr, 0u);
    cmd->state.root_addr = addr;
 }
@@ -1007,20 +1242,19 @@ kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd, uint64_t addr)
 /* Returns true if a render pass split is required. The main cases are:
  * - Texture write -> barrier -> attachment read
  * - Attachment write -> barrier -> texture read
- * - Depth/stencil write -> barrier -> depth/stencil read (Metal limitation)
+ * - Depth/stencil or MSAA write -> barrier -> input attachment read (lowered
+ *   to texture reads by msl_nir_lower_input_attachments.c)
  *
- * For color attachment write -> barrier -> color attachment read there is no
- * need to split the render pass.
- *
- * TODO_KOSMICKRISP Potential improvement would be to track where the
- * attachments lie in memory and check against the buffers/images provided in
- * the barrier to avoid splitting a render pass that will never overlap the
- * attachment memory. Meaning there was no write to the attachment and therefore
- * no split is needed.
+ * For single-sample color attachment write -> barrier -> color attachment /
+ * input attachment read, regular MSAA color/depth blending, execution-only
+ * barriers, and pure pre-raster buffer barriers (VERTEX/OBJECTS/MESH ->
+ * VERTEX/FRAGMENT/OBJECTS/MESH without indirect/input/memory reads), there is
+ * no need to split the render pass.
  */
 static bool
 kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
-                                  const VkDependencyInfo *dep)
+                                  const VkDependencyInfo *dep,
+                                  enum mtl_stages after_stages)
 {
    const VkAccessFlags2 texture_read_access =
       VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
@@ -1036,9 +1270,14 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
    const VkAccessFlags2 storage_write_access =
       VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
       VK_ACCESS_2_MEMORY_WRITE_BIT;
+   const enum mtl_stages pre_raster =
+      MTL_STAGE_VERTEX | MTL_STAGE_OBJECTS | MTL_STAGE_MESH;
    struct kk_rendering_state *render = &cmd->state.gfx.render;
    const bool has_ds =
       render->depth_att.iview != NULL || render->stencil_att.iview != NULL;
+   const bool had_prior_write = render->write_available ||
+                                render->ds_write_available ||
+                                render->storage_write_available;
 
    VkAccessFlags2 src = 0, dst = 0;
    for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
@@ -1054,12 +1293,31 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
       dst |= dep->pImageMemoryBarriers[i].dstAccessMask;
    }
 
+   /* Pure pre-raster buffer barrier (e.g. VS/MS writes SSBO -> VS/FS reads
+    * SSBO) with no prior unsplit writes in this pass: Metal's
+    * barrierAfterEncoderStages(pre_raster, before, RESOURCE_ALIAS) orders
+    * device-memory buffer accesses in-encoder without flushing tile memory. */
+   const bool pure_preraster_buf =
+      !had_prior_write && dep->memoryBarrierCount == 0u &&
+      dep->imageMemoryBarrierCount == 0u &&
+      dep->bufferMemoryBarrierCount > 0u &&
+      (after_stages & pre_raster) != 0u &&
+      (after_stages & ~pre_raster) == 0u &&
+      !(src & (VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)) &&
+      !(dst & (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+               VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+               VK_ACCESS_2_MEMORY_READ_BIT));
+
    if (src & any_write_access)
       render->write_available = true;
    if (has_ds && (src & ds_write_access))
       render->ds_write_available = true;
    if (src & storage_write_access)
       render->storage_write_available = true;
+
+   if (pure_preraster_buf)
+      return false;
 
    if (render->write_available && (dst & texture_read_access))
       return true;
@@ -1071,7 +1329,8 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
       return true;
 #endif
 
-   return (render->ds_write_available || render->storage_write_available) &&
+   return ((render->samples > 1 && render->write_available) ||
+           render->ds_write_available || render->storage_write_available) &&
           (dst & VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
 }
 
@@ -1118,6 +1377,126 @@ kk_dependency_info_to_mtl(const VkDependencyInfo *pDependencyInfo,
          dst_stages, false, cond_rendering_ext_enabled);
 }
 
+static bool
+kk_merge_sig_lookup_image(const struct kk_merge_sig *sig,
+                          const struct vk_image *image, bool *is_writable_out)
+{
+   bool found = false;
+   bool writable = false;
+   u_foreach_bit(l, sig->color_mask) {
+      if (sig->color[l].image == image) {
+         found = true;
+         writable |= !sig->color[l].read_only;
+      }
+   }
+   if (sig->depth.present && sig->depth.image == image) {
+      found = true;
+      writable |= !sig->depth.read_only;
+   }
+   if (sig->stencil.present && sig->stencil.image == image) {
+      found = true;
+      writable |= !sig->stencil.read_only;
+   }
+   if (is_writable_out)
+      *is_writable_out = writable;
+   return found;
+}
+
+static bool
+kk_merge_layout_ok(VkImageLayout layout, bool is_writable,
+                   bool runtime_rp_barrier, bool is_old)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+      return true;
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+      return !is_writable;
+   case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+   case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
+      return runtime_rp_barrier;
+   case VK_IMAGE_LAYOUT_UNDEFINED:
+      return runtime_rp_barrier && is_old;
+   default:
+      return false;
+   }
+}
+
+static bool
+kk_barrier_compatible_with_merge(const struct kk_cmd_buffer *cmd,
+                                 const VkDependencyInfo *dep)
+{
+   if (!cmd->merge.pending || dep->bufferMemoryBarrierCount != 0u)
+      return false;
+
+   const bool rt_rp = cmd->vk.runtime_rp_barrier;
+   const VkPipelineStageFlags2 att_stages =
+      VK_PIPELINE_STAGE_2_NONE | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+      VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+   const VkAccessFlags2 att_access =
+      VK_ACCESS_2_NONE | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+   const VkPipelineStageFlags2 allowed_stages =
+      att_stages | (rt_rp ? VK_PIPELINE_STAGE_2_TRANSFER_BIT : 0ull);
+   const VkAccessFlags2 allowed_access =
+      att_access | (rt_rp ? VK_ACCESS_2_TRANSFER_READ_BIT : 0ull);
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      /* Implicit layout-transition subpass dependencies emitted by
+       * vk_render_pass.c pair ALL_COMMANDS on one side with NONE on the
+       * other and no shader access. */
+      if (rt_rp && b->srcStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT &&
+          b->dstStageMask == VK_PIPELINE_STAGE_2_NONE &&
+          b->dstAccessMask == VK_ACCESS_2_NONE &&
+          !(b->srcAccessMask & ~att_access))
+         continue;
+      if (rt_rp && b->srcStageMask == VK_PIPELINE_STAGE_2_NONE &&
+          b->dstStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT &&
+          b->srcAccessMask == VK_ACCESS_2_NONE &&
+          !(b->dstAccessMask &
+            ~(att_access | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT)))
+         continue;
+      if (((b->srcStageMask | b->dstStageMask) & ~allowed_stages) ||
+          ((b->srcAccessMask | b->dstAccessMask) & ~allowed_access))
+         return false;
+   }
+
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
+      const struct vk_image *img = vk_image_from_handle(bar->image);
+      bool is_writable = false;
+      if (!kk_merge_sig_lookup_image(&cmd->merge.sig, img, &is_writable))
+         return false;
+      if (bar->srcQueueFamilyIndex != bar->dstQueueFamilyIndex &&
+          bar->srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED &&
+          bar->dstQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED)
+         return false;
+      if (((bar->srcStageMask | bar->dstStageMask) & ~allowed_stages) ||
+          ((bar->srcAccessMask | bar->dstAccessMask) & ~allowed_access))
+         return false;
+      if (!kk_merge_layout_ok(bar->oldLayout, is_writable, rt_rp, true) ||
+          !kk_merge_layout_ok(bar->newLayout, is_writable, rt_rp, false))
+         return false;
+   }
+
+   return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
@@ -1137,56 +1516,46 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    after_stages |=
       kk_cmd_add_chained_barrier_stages(cmd, after_stages, before_stages);
 
-   /* Explicit Vulkan barriers always terminate the chain. Allow only
-    * runtime transitions of this single color attachment. */
    const struct kk_pass_profile *profile = cmd->profile;
-   if (cmd->merge.image || (profile && profile->watching)) {
-      const struct vk_image *image =
-         cmd->merge.image ? cmd->merge.image : profile->image;
-      bool compatible = cmd->vk.runtime_rp_barrier &&
-                        (cmd->merge.image ? cmd->merge.pending != NULL
-                                          : profile->between) &&
+   if (cmd->merge.active) {
+      if (!kk_barrier_compatible_with_merge(cmd, pDependencyInfo)) {
+         kk_pass_interrupt(cmd->profile, KK_PASS_cut_barrier);
+         kk_break_render_chain(cmd);
+      }
+   } else if (profile && profile->watching) {
+      const struct vk_image *image = profile->image;
+      bool compatible = cmd->vk.runtime_rp_barrier && profile->between &&
                         !pDependencyInfo->bufferMemoryBarrierCount;
       for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
-         const VkImageMemoryBarrier2 *bar = &pDependencyInfo->pImageMemoryBarriers[i];
+         const VkImageMemoryBarrier2 *bar =
+            &pDependencyInfo->pImageMemoryBarriers[i];
          compatible &= vk_image_from_handle(bar->image) == image &&
                        bar->srcQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED &&
                        bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED;
       }
-      if (!compatible) {
+      if (!compatible)
          kk_pass_interrupt(cmd->profile, KK_PASS_cut_barrier);
-         if (cmd->merge.image)
-            kk_break_render_chain(cmd);
-      }
    }
 
-   /* TODO_KOSMICKRISP Lighten barriers according to the actual requested
-    * barrier. To take advantage of this we need to remove the chaining of
-    * encoders. */
    if (cmd->metal.render) {
       after_stages &= MTL_STAGES_ALL_RENDER_ENCODER;
       before_stages &= MTL_STAGES_ALL_RENDER_ENCODER;
 
-      /* Multisample attachments require render pass split always. Then based on
-       * the barrier and if we are using depth/stencil or not, we may have to
-       * break the render pass. See comment in kk_barrier_requires_encoder_split
-       */
-      if (cmd->state.gfx.render.samples > 1 ||
-          kk_barrier_requires_encoder_split(cmd, pDependencyInfo)) {
+      if (kk_barrier_requires_encoder_split(cmd, pDependencyInfo,
+                                            after_stages)) {
          if (cmd->profile)
             cmd->profile->counts.split_barrier++;
          kk_apply_attachment_store_ops(cmd, true);
-         mtl_barrier_after_stages(cmd->metal.render,
-                                  after_stages | MTL_STAGE_FRAGMENT,
-                                  before_stages | MTL_STAGE_FRAGMENT,
-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         kk_cmd_add_encoder_producer_barrier(
+            cmd, after_stages | MTL_STAGE_FRAGMENT,
+            before_stages | MTL_STAGE_FRAGMENT);
          cs_end(cmd);
          cs_start_render(cmd);
       } else {
-         /* Metal doesn't require a barrier for framebuffer fetch.
-          * So if the barrier was just for that, we can drop it.
-          * Metal allows only the pre-raster stages for `afterStages` in
-          * an intra-render-encoder barrier. */
+         /* Metal doesn't require a barrier for framebuffer fetch or fixed-
+          * function color/depth/stencil attachment access (including MSAA).
+          * Metal allows only pre-raster stages for `afterStages` in an
+          * intra-render-encoder barrier. */
          after_stages &= MTL_STAGE_VERTEX | MTL_STAGE_OBJECTS | MTL_STAGE_MESH;
          if (after_stages != 0u && before_stages != 0u) {
             /* Barriers in Vulkan render passes only support stages related to
@@ -1226,6 +1595,7 @@ kk_bind_descriptor_sets(struct kk_descriptor_state *desc,
       pipeline_layout->dynamic_descriptor_offset[info->firstSet];
 
    uint32_t next_dyn_offset = 0;
+   bool changed = false;
    for (uint32_t i = 0; i < info->descriptorSetCount; ++i) {
       unsigned s = i + info->firstSet;
       VK_FROM_HANDLE(kk_descriptor_set, set, info->pDescriptorSets[i]);
@@ -1242,6 +1612,7 @@ kk_bind_descriptor_sets(struct kk_descriptor_state *desc,
 
          /* Binding descriptors invalidates push descriptors */
          desc->push_dirty &= ~BITFIELD_BIT(s);
+         changed = true;
       }
 
       if (pipeline_layout->set_layouts[s] != NULL) {
@@ -1253,7 +1624,12 @@ kk_bind_descriptor_sets(struct kk_descriptor_state *desc,
                  j++) {
                struct kk_buffer_address addr = set->dynamic_buffers[j];
                addr.base_addr += info->pDynamicOffsets[next_dyn_offset + j];
-               desc->root.dynamic_buffers[dyn_buffer_start + j] = addr;
+               struct kk_buffer_address *dst =
+                  &desc->root.dynamic_buffers[dyn_buffer_start + j];
+               if (dst->base_addr != addr.base_addr || dst->size != addr.size) {
+                  *dst = addr;
+                  changed = true;
+               }
             }
             next_dyn_offset += set->layout->vk.dynamic_descriptor_count;
          }
@@ -1266,7 +1642,8 @@ kk_bind_descriptor_sets(struct kk_descriptor_state *desc,
    assert(dyn_buffer_start <= KK_MAX_DYNAMIC_BUFFERS);
    assert(next_dyn_offset <= info->dynamicOffsetCount);
 
-   desc->root_dirty = true;
+   if (changed)
+      desc->root_dirty = true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1398,8 +1775,11 @@ kk_push_constants(UNUSED struct kk_cmd_buffer *cmd,
                   struct kk_descriptor_state *desc,
                   const VkPushConstantsInfoKHR *info)
 {
-   memcpy(desc->root.push + info->offset, info->pValues, info->size);
-   desc->root_dirty = true;
+   if (info->size &&
+       memcmp(desc->root.push + info->offset, info->pValues, info->size) != 0) {
+      memcpy(desc->root.push + info->offset, info->pValues, info->size);
+      desc->root_dirty = true;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1619,7 +1999,9 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
    }
 
    const uint32_t bytes = kk_root_bytes(cmd, bind_point);
-   struct kk_ptr root_ptr = kk_pool_alloc(cmd, bytes, 8u);
+   /* 16-byte alignment keeps consecutive root uploads eligible for 1-word
+    * KOSM_OP_S_ADDR_DELTA encoding on binding 0. */
+   struct kk_ptr root_ptr = kk_pool_alloc(cmd, bytes, 16u);
    if (unlikely(!root_ptr.gpu))
       return 0u;
 
@@ -1707,7 +2089,7 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
    struct kk_ptr hoisted = {0};
    if (cmd->metal.render && grid.mode == KK_GRID_DIRECT &&
        idx == LIBKK_PREDICATE_INDIRECT_GT_DRAW_ID) {
-      hoisted = kk_pool_upload(cmd, data, data_size, 8u);
+      hoisted = kk_pool_upload(cmd, data, data_size, 16u);
       if (unlikely(!hoisted.gpu))
          return;
       struct mtl_size local = {
@@ -1729,9 +2111,9 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
 #if KK_REMOTE
    /* Uploaded above for a hoist that was not taken. */
    struct kk_ptr data_gpu =
-      hoisted.gpu ? hoisted : kk_pool_upload(cmd, data, data_size, 8u);
+      hoisted.gpu ? hoisted : kk_pool_upload(cmd, data, data_size, 16u);
 #else
-   struct kk_ptr data_gpu = kk_pool_upload(cmd, data, data_size, 8u);
+   struct kk_ptr data_gpu = kk_pool_upload(cmd, data, data_size, 16u);
 #endif
    if (unlikely(!data_gpu.gpu))
       return;
@@ -1758,8 +2140,9 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
 
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 
-   /* Rebind the existing root. */
-   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
+   /* Rebind the existing root when one was bound. */
+   if (cmd->state.root_addr)
+      mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
 }
 
 void
@@ -1850,29 +2233,28 @@ kk_get_attachment_store_op(const struct kk_attachment *attachment,
 }
 
 void
-kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
+kk_compute_attachment_store_ops(const struct kk_rendering_state *render,
+                                bool force_store,
+                                enum mtl_store_action color_out[KK_MAX_RTS],
+                                enum mtl_store_action *depth_out,
+                                enum mtl_store_action *stencil_out)
 {
-   if (!cmd->metal.render)
-      return;
-
-   struct kk_rendering_state *render = &cmd->state.gfx.render;
-   mtl_render_encoder *encoder = cs_get_render(cmd);
-
    force_store |= render->force_attachment_store;
 
+   for (uint32_t i = 0; i < KK_MAX_RTS; i++)
+      color_out[i] = MTL_STORE_ACTION_UNKNOWN;
+
    for (uint32_t i = 0; i < render->color_att_count; i++) {
-      uint32_t logical_index = cmd->state.gfx.render.color_map[i];
+      uint32_t logical_index = render->color_map[i];
 
       if (render->color_att[i].iview &&
           logical_index != MESA_VK_ATTACHMENT_UNUSED) {
-         enum mtl_store_action store_action = kk_get_attachment_store_op(
+         color_out[logical_index] = kk_get_attachment_store_op(
             &render->color_att[i], force_store,
             render->rendering_to_whole_framebuffer, VK_IMAGE_ASPECT_COLOR_BIT);
-
-         mtl_render_set_color_store_action(encoder, store_action,
-                                           logical_index);
       }
    }
+
    enum mtl_store_action depth_store_action = MTL_STORE_ACTION_UNKNOWN;
    enum mtl_store_action stencil_store_action = MTL_STORE_ACTION_UNKNOWN;
    if (render->depth_att.iview) {
@@ -1896,20 +2278,47 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
     * whether it's the same texture or different ones. */
    bool ds_force_ms_store = ds_resolve_dont_care && ds_store;
 
-   if (render->depth_att.iview) {
-      if (depth_store_action == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE &&
-          ds_force_ms_store)
-         depth_store_action = MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
+   if (render->depth_att.iview &&
+       depth_store_action == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE &&
+       ds_force_ms_store)
+      depth_store_action = MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
+   if (render->stencil_att.iview &&
+       stencil_store_action == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE &&
+       ds_force_ms_store)
+      stencil_store_action = MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
 
+   *depth_out = depth_store_action;
+   *stencil_out = stencil_store_action;
+}
+
+void
+kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
+{
+   if (!cmd->metal.render)
+      return;
+
+   struct kk_rendering_state *render = &cmd->state.gfx.render;
+   mtl_render_encoder *encoder = cs_get_render(cmd);
+   enum mtl_store_action color_actions[KK_MAX_RTS];
+   enum mtl_store_action depth_store_action;
+   enum mtl_store_action stencil_store_action;
+
+   kk_compute_attachment_store_ops(render, force_store, color_actions,
+                                   &depth_store_action, &stencil_store_action);
+
+   for (uint32_t i = 0; i < render->color_att_count; i++) {
+      uint32_t logical_index = render->color_map[i];
+      if (render->color_att[i].iview &&
+          logical_index != MESA_VK_ATTACHMENT_UNUSED) {
+         mtl_render_set_color_store_action(encoder,
+                                           color_actions[logical_index],
+                                           logical_index);
+      }
+   }
+   if (render->depth_att.iview)
       mtl_render_set_depth_store_action(encoder, depth_store_action);
-   }
-   if (render->stencil_att.iview) {
-      if (stencil_store_action == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE &&
-          ds_force_ms_store)
-         stencil_store_action = MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
-
+   if (render->stencil_att.iview)
       mtl_render_set_stencil_store_action(encoder, stencil_store_action);
-   }
 }
 
 bool
@@ -2015,6 +2424,9 @@ kk_cmd_buffer_set_label(struct kk_cmd_buffer *cmd, const char *label)
 
    if (cmd->metal.render)
       mtl_encoder_set_label(cmd->metal.render, label);
+
+   if (cmd->merge.pending)
+      mtl_encoder_set_label(cmd->merge.pending, label);
 }
 
 /* VK_EXT_debug_utils */
