@@ -1370,7 +1370,7 @@ kk_init_heap(const void *data)
    };
 }
 
-static uint64_t
+uint64_t
 kk_heap(struct kk_cmd_buffer *cmd)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
@@ -1419,7 +1419,7 @@ kk_heap(struct kk_cmd_buffer *cmd)
 }
 
 /* GPU-generated indices are allocated from the heap, past its header */
-static struct kk_addr_range
+struct kk_addr_range
 kk_heap_indices(struct kk_cmd_buffer *cmd)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
@@ -2142,7 +2142,7 @@ kk_flush_occlusion_count(struct kk_cmd_buffer *cmd)
 }
 #endif
 
-static void
+void
 kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
 {
    struct kk_graphics_state *gfx = &cmd->state.gfx;
@@ -2663,6 +2663,30 @@ unroll_reason(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    if (requires_unroll_flatshade(cmd, data))
       return KK_UNROLL_FLAT;
    return KK_UNROLL_NONE;
+}
+
+/* Whether kernels run before an indirect draw with the bound state and indices,
+ * and take memory from the heap for it. */
+bool
+kk_indexed_draws_use_heap(struct kk_cmd_buffer *cmd)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   struct kk_draw_command data = {
+      .prim = vk_topology_to_mesa(dyn->ia.primitive_topology),
+      .index_buffer = cmd->state.gfx.index.gpu,
+      .index_buffer_el_size_B = cmd->state.gfx.index.bytes_per_index,
+      .indirect = true,
+      .indexed = true,
+      .restart = dyn->ia.primitive_restart_enable,
+      .restart_index = dyn->ia.primitive_restart_index,
+      .flatshade_first =
+         dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
+      .draw_count = 1,
+   };
+   return cmd->state.shaders[MESA_SHADER_TESS_EVAL] || kk_gs_info(cmd) ||
+          mesa_prim_has_adjacency(data.prim) ||
+          unroll_reason(cmd, &data) != KK_UNROLL_NONE;
 }
 
 /* A prefix of the same index table works for every shorter draw of

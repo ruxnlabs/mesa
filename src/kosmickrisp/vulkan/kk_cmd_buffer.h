@@ -94,11 +94,17 @@ struct kk_root_descriptor_table {
 #define KK_QUERY_SBT_OFFSET offsetof(struct kk_root_descriptor_table, query_sbt)
 static_assert(KK_QUERY_SBT_OFFSET != 0 && (KK_QUERY_SBT_OFFSET % 8) == 0,
               "query_sbt offset must be nonzero and 8-byte aligned");
+static_assert((offsetof(struct kk_root_descriptor_table, conservative) % 8) == 0,
+              "tables without the last part lie one behind the other");
 static_assert((offsetof(struct kk_root_descriptor_table, cs.rt_params) % 8) == 0,
               "rt_params offset must be 8-byte aligned");
 
 struct kk_descriptor_state {
    bool root_dirty;
+   /* While a sequence of device generated commands runs: the root table a
+    * kernel wrote for it. It is used instead of a new upload, which would not
+    * have the values the GPU put in. */
+   uint64_t root_override;
    struct kk_root_descriptor_table root;
 
    uint32_t set_sizes[KK_MAX_SETS];
@@ -437,6 +443,8 @@ struct kk_cmd_buffer {
 
    /* Does the command buffer use the geometry heap? */
    bool uses_heap;
+   /* What is in the heap now is for several draws, so none of them frees it. */
+   bool keeps_heap;
    /* True while inside kk_meta_begin .. kk_meta_end. */
    bool in_meta;
    /* Primary dispatch saves a second copy only for guest-side replay. */
@@ -611,7 +619,7 @@ kk_cmd_buffer_dirty_all_gfx(struct kk_cmd_buffer *cmd)
    /* We just flushed out the heap use. If we want to use it again, we'll need
     * to queue a free for it again.
     */
-   cmd->uses_heap = false;
+   cmd->uses_heap = cmd->keeps_heap;
 }
 
 void kk_cmd_release_dynamic_ds_state(struct kk_cmd_buffer *cmd);
@@ -647,6 +655,24 @@ void kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store);
 bool kk_attachment_do_renderpass_resolve(const struct kk_attachment *attachment,
                                          bool rendering_to_whole_framebuffer,
                                          VkImageAspectFlags aspect);
+
+/* How much of the root table a draw or dispatch has: what comes after is only
+ * for conservative rasterization. */
+static inline uint32_t
+kk_root_bytes(const struct kk_cmd_buffer *cmd, VkPipelineBindPoint bind_point)
+{
+   return bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.gfx.conservative
+             ? sizeof(struct kk_root_descriptor_table)
+             : offsetof(struct kk_root_descriptor_table, conservative);
+}
+
+void kk_flush_compute_state(struct kk_cmd_buffer *cmd);
+void kk_flush_gfx_state(struct kk_cmd_buffer *cmd);
+
+/* The heap kernels allocate from, and the index buffer it is to a draw */
+uint64_t kk_heap(struct kk_cmd_buffer *cmd);
+bool kk_indexed_draws_use_heap(struct kk_cmd_buffer *cmd);
+struct kk_addr_range kk_heap_indices(struct kk_cmd_buffer *cmd);
 
 enum kk_grid_mode {
    KK_GRID_DIRECT = 0u,

@@ -428,6 +428,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd, bool release_resources)
    cmd->cs_used = false;
    cmd->rt_used = false;
    cmd->uses_heap = false;
+   cmd->keeps_heap = false;
    cmd->in_meta = false;
 
    /* Always scrub KK_KOSM_AUTO_DRAWS small-draw cache (points into uploader BO). */
@@ -1553,9 +1554,13 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
 {
    struct kk_descriptor_state *desc = kk_get_descriptors_state(cmd, bind_point);
    struct kk_root_descriptor_table *root = &desc->root;
-   const uint32_t bytes = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.gfx.conservative
-                             ? sizeof(*root)
-                             : offsetof(struct kk_root_descriptor_table, conservative);
+   if (desc->root_override) {
+      root->addr = desc->root_override;
+      desc->root_dirty = false;
+      return root->addr;
+   }
+
+   const uint32_t bytes = kk_root_bytes(cmd, bind_point);
    struct kk_ptr root_ptr = kk_pool_alloc(cmd, bytes, 8u);
    if (unlikely(!root_ptr.gpu))
       return 0u;
