@@ -344,7 +344,7 @@ own_format_direct_compatible(const struct kosm_host *h, uint32_t format)
 {
    if (format == KH_SHOW_BGRA8 || format == KH_SHOW_FP16)
       return true;
-   if (format == KH_SHOW_BGR10 &&
+   if ((format == KH_SHOW_RGB10 || format == KH_SHOW_BGR10) &&
        (h->dp->caps.features &
         (KOSM_FEATURE_SURFACE_HDR10 | KOSM_FEATURE_SURFACE_HDR10_V2)))
       return true;

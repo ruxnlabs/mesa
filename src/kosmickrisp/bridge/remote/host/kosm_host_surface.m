@@ -241,6 +241,10 @@ scanout_iosurface_spec(uint32_t format, uint32_t *fourcc_out, uint32_t *bpp_out)
       *fourcc_out = 0x6c313072u; /* 'l10r' */
       *bpp_out = 4u;
       return true;
+   case MTLPixelFormatRGB10A2Unorm: /* what Windows' HDR10 swapchains hold */
+      *fourcc_out = 0x6c313062u; /* 'l10b' */
+      *bpp_out = 4u;
+      return true;
    default:
       return false;
    }

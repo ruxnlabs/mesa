@@ -4386,8 +4386,14 @@ att_check(struct kh_stream *s, const struct kosm_attachment *a, enum kh_att_kind
    const uint32_t load = (a->actions >> KOSM_ATT_LOAD_SHIFT) & 3;
    const uint32_t store = (a->actions >> KOSM_ATT_STORE_SHIFT) & 7;
    const bool resolve = a->actions & KOSM_ATT_RESOLVE;
-   if (load > MTL_LOAD_ACTION_CLEAR || (a->actions & 0x80) || !att_format_ok(kind, t))
+   if (load > MTL_LOAD_ACTION_CLEAR || (a->actions & 0x80))
       return KOSM_ERR_RANGE;
+   if (!att_format_ok(kind, t)) {
+      snprintf(s->why, sizeof(s->why), "%s attachment: texture %u of type %u, format %u%s",
+               kind == KH_ATT_COLOR ? "colour" : kind == KH_ATT_DEPTH ? "depth" : "stencil",
+               a->texture, t->type, t->format, t->target ? "" : ", no render target");
+      return KOSM_ERR_RANGE;
+   }
    if (!att_store_ok(kind, store, resolve)) {
       snprintf(s->why, sizeof(s->why), "%s attachment: store action %u %s a resolve texture",
                kind == KH_ATT_COLOR ? "colour" : kind == KH_ATT_DEPTH ? "depth" : "stencil",

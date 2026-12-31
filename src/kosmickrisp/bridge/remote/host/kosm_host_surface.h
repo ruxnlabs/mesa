@@ -86,7 +86,7 @@ kosm_host_surface_open_vdec(const struct kosm_k_region_new *rec,
                            char *why, size_t why_room);
 
 /* Allocates a scanout-compatible IOSurfaceRef (+1) for BGRA8 / RGBA16F /
- * BGR10A2 with exact bytesPerRow == pitch and allocSize >= size, or NULL. */
+ * BGR10A2 / RGB10A2 with exact bytesPerRow == pitch and allocSize >= size, or NULL. */
 void *kosm_host_surface_alloc_iosurface(uint32_t width, uint32_t height,
                                         uint32_t pitch, uint32_t format,
                                         uint64_t size);
