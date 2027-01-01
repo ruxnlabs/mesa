@@ -53,6 +53,16 @@ bool kosm_host_logic_supported(void);
 struct kosm_host_pipelines *
 kosm_host_pipelines_create(mtl_device *device, const char *archive_path);
 
+/* The same, and what the helper is to hear of goes to log(log_user, level,
+ * line) in place of stderr: a pipeline or a library that Metal refused
+ * (KOSM_HOST_LOG_WARN) and the store once it is open (KOSM_HOST_LOG_INFO).
+ * level is one of kosm_host.h's, the line has no newline at its end. Called on
+ * any thread, until kosm_host_pipelines_destroy() returns. */
+struct kosm_host_pipelines *
+kosm_host_pipelines_create_logged(mtl_device *device, const char *archive_path,
+                                  void (*log)(void *user, int level, const char *line),
+                                  void *log_user);
+
 /* Counts every pipeline Metal is done with, built or refused, in *builds. Called before the first
  * build; *builds must last until kosm_host_pipelines_destroy() returns. */
 void kosm_host_pipelines_count(struct kosm_host_pipelines *p, _Atomic uint64_t *builds);

@@ -41,6 +41,7 @@
 #endif
 
 #include "kosm_host_pipeline.h"
+#include "kosm_host.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -54,6 +55,7 @@
 #include <stdatomic.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -199,12 +201,14 @@ struct kosm_host_pipelines {
    _Atomic uint64_t generation;  /* bumps at each build end, for the save delay */
    _Atomic int pending;          /* builds and archiver builds not ended */
    _Atomic uint64_t *builds;     /* kosm_host_pipelines_count(), or NULL */
+   void (*log)(void *user, int level, const char *line); /* NULL: stderr */
+   void *log_user;
    struct {
       _Atomic uint64_t libraries, library_hits, library_refused, queued,
          built, refused, waits, wait_ns, wait_max_ns, saves, archive_bytes,
          hurried, build_ns, build_max_ns, archive_hits, archived, render_hits, compute_hits, again, raised, soon, saves_failed;
    } st;
-   uint64_t archive_open_ns;
+   _Atomic uint64_t archive_open_ns; /* 0 until the store is open */
    dispatch_source_t reporter;   /* GUESTHOUSE_KOSM_STATS_MS: a line of the counters */
    FILE *dump;                   /* GUESTHOUSE_KOSM_PIPELINE_DUMP: what was asked for */
    NSString *dump_dir;
@@ -245,6 +249,25 @@ static uint64_t
 now_ns(void)
 {
    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+/* For what the helper is to hear of, too. The rest is only for stderr. */
+__attribute__((format(printf, 3, 4))) static void
+say(struct kosm_host_pipelines *p, int level, const char *fmt, ...)
+{
+   /* as much as the helper's own lines have room for */
+   char line[512];
+   va_list ap;
+   va_start(ap, fmt);
+   vsnprintf(line, sizeof(line), fmt, ap);
+   va_end(ap);
+   /* Metal's reasons may have several lines */
+   for (char *c = line; (c = strchr(c, '\n'));)
+      *c = ' ';
+   if (p->log)
+      p->log(p->log_user, level, line);
+   else
+      fprintf(stderr, "kosm: %s\n", line);
 }
 
 static void
@@ -596,10 +619,11 @@ store_open(struct kosm_host_pipelines *p)
       p->options = opts;
    }
    os_unfair_lock_unlock(&p->archives_lock);
-   p->archive_open_ns = now_ns() - t0;
+   const uint64_t took = now_ns() - t0;
+   atomic_store(&p->archive_open_ns, took);
    p->st.archive_bytes = bytes;
-   fprintf(stderr, "kosm: pipeline store %s: %lu archives, %llu bytes, open after %.1f ms\n", p->store.path.UTF8String,
-           (unsigned long)out.count, (unsigned long long)bytes, p->archive_open_ns / 1e6);
+   say(p, KOSM_HOST_LOG_INFO, "pipeline store %s: %lu archives, %llu bytes, open after %.1f ms", p->store.path.UTF8String,
+       (unsigned long)out.count, (unsigned long long)bytes, took / 1e6);
 }
 
 static MTL4CompilerTaskOptions *
@@ -906,8 +930,18 @@ pipeline_bg_qos(void)
 struct kosm_host_pipelines *
 kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
 {
+   return kosm_host_pipelines_create_logged(device, archive_path, NULL, NULL);
+}
+
+struct kosm_host_pipelines *
+kosm_host_pipelines_create_logged(mtl_device *device, const char *archive_path,
+                                  void (*log)(void *user, int level, const char *line),
+                                  void *log_user)
+{
    @autoreleasepool {
       struct kosm_host_pipelines *p = calloc(1, sizeof(*p));
+      p->log = log;
+      p->log_user = log_user;
       p->device = (__bridge id<MTLDevice>)device;
       p->url = archive_url(archive_path);
       p->archives_lock = OS_UNFAIR_LOCK_INIT;
@@ -1108,8 +1142,8 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
       }
       if (!lib) {
          atomic_fetch_add(&p->st.library_refused, 1);
-         fprintf(stderr, "kosm: library %u (%u bytes, kind %u) refused: %s\n", rec->id, rec->size,
-                 kind, err ? err.localizedDescription.UTF8String : "unknown kind");
+         say(p, KOSM_HOST_LOG_WARN, "library %u (%u bytes, kind %u) refused: %s", rec->id, rec->size,
+             kind, err ? err.localizedDescription.UTF8String : "unknown kind");
          return NULL;
       }
       if (p->dump)
@@ -1368,11 +1402,10 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
    } else {
       atomic_fetch_add(&p->st.refused, 1);
       if (err)
-         fprintf(stderr, "kosm: %s pipeline refused: %s (%s:%ld)\n", what,
-                 err.localizedDescription.UTF8String, err.domain.UTF8String,
-                 (long)err.code);
+         say(p, KOSM_HOST_LOG_WARN, "%s pipeline refused: %s (%s:%ld)", what,
+             err.localizedDescription.UTF8String, err.domain.UTF8String, (long)err.code);
       else
-         fprintf(stderr, "kosm: %s pipeline refused: no function\n", what);
+         say(p, KOSM_HOST_LOG_WARN, "%s pipeline refused: no function", what);
       atomic_store_explicit(&pl->state, PL_REFUSED, memory_order_release);
    }
    if (p->builds)

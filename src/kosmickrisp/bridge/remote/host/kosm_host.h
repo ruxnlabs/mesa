@@ -343,6 +343,25 @@ struct kosm_host_refine_stats {
 void kosm_host_refine_stats(struct kosm_host *host,
                             struct kosm_host_refine_stats *out);
 
+/* What became of the pipelines the guest asked for, and what waiting for them
+ * cost, since kosm_host_start(). Optional symbol; any time, any thread, until
+ * kosm_host_stop() begins. */
+struct kosm_host_pipeline_counts {
+   uint64_t queued;             /* handed to the queue */
+   uint64_t built;
+   uint64_t refused;            /* by Metal: their draws are left out */
+   uint64_t libraries_refused;
+   uint64_t archive_hits;       /* built, and an opened archive had them */
+   uint64_t build_ns;           /* builds, from handed to Metal to ended, summed */
+   uint64_t build_max_ns;
+   uint64_t waits;              /* times something had to wait for a build */
+   uint64_t wait_ns;            /* those waits, summed */
+   uint64_t wait_max_ns;
+   uint64_t archive_open_ns;    /* checking and opening the store; 0 until done */
+};
+void kosm_host_pipeline_counts(struct kosm_host *host,
+                               struct kosm_host_pipeline_counts *out);
+
 /* Zero-copy video decode IOSurface binding (KOSM_FEATURE_VDEC_IOSURFACE).
  * FourCC matches DRM_FORMAT_NV12 ('NV12') and DRM_FORMAT_P010 ('P010'). */
 #define KOSM_VDEC_FMT_NV12 0x3231564eu
