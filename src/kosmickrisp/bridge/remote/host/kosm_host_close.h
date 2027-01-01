@@ -68,8 +68,6 @@ ctx_detach(struct kosm_host *h, struct kh_ctx *c)
       }
    c->close_begin = kh_now_ns();
    c->close_left = ctx_outstanding(c);
-   if (c->close_left)
-      lens_report(c, "close", 0, NULL);
    c->close_parts = atomic_load_explicit(&c->parts_done, memory_order_relaxed);
    c->close_deadline = c->close_begin + CLOSE_LIMIT_NS;
 }
@@ -219,7 +217,9 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
          q->show_event = NULL;
       }
    }
-   if (c->close_left)
+   /* Work that runs at a close is the rule. Only what the whole wait did
+    * not see done is worth the log. */
+   if (ctx_outstanding(c))
       lens_report(c, "close", 0, NULL);
    /* Even on timeout a callback that published a completion can still be
     * using the host outside compl_lock. Later callbacks only touch c. */

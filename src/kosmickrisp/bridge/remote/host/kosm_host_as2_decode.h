@@ -1101,6 +1101,8 @@ as2_build(struct kh_stream *s, const struct kosm_s_build_as2 *r, uint32_t arg)
    }
    free(g);
    struct kh_as2_table *t = NULL;
+   if (!err)
+      lens_work(s, top && r->count);  /* the check is a dispatch of the helper's */
    if (!err && !kh_x_as2_attach(a, s->q))
       err = KOSM_ERR_NO_MEMORY;
    if (!err && top) {
@@ -1186,6 +1188,7 @@ as2_copy(struct kh_stream *s, const struct kosm_s_copy_as *r, uint32_t arg)
    struct kh_grave *grave = as2_grave_new();
    if (!grave)
       return KOSM_ERR_NO_MEMORY;
+   lens_work(s, false);
    pthread_mutex_lock(&a->lock);
    if (!src->as2->built || !as2_role_ok(dst, src->as2->role)) {
       err = KOSM_ERR_ID;
@@ -1233,6 +1236,7 @@ as2_write_size(struct kh_stream *s, const struct kosm_s_write_as_size *r, uint32
       return err;
    if (!kh_x_as2_attach(a, s->q))
       return KOSM_ERR_NO_MEMORY;
+   lens_work(s, false);
    pthread_mutex_lock(&a->lock);
    if (!o->as2->built)
       err = KOSM_ERR_ID;

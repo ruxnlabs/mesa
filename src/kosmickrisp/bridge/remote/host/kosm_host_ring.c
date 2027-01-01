@@ -1496,8 +1496,7 @@ show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t arg,
       return;
    }
    h->show_seq = seq;
-   if (kh_lens_config(h))
-      lens_show(h, wait_rec, seq, mapping_id);
+   const uint64_t read = kh_lens_config(h) ? kh_now_ns() : 0;
    /* Owned surfaces already passed NEW's format-specific size and alignment
     * checks. Require the exact stored description. Mapper surfaces keep the
     * original BGRA8 record checks; the callee checks the mapper's layout. */
@@ -1526,6 +1525,8 @@ show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t arg,
       kosm_host_shown(h, seq, 0);
       return;
    }
+   if (read)
+      lens_show(h, wait_rec, seq, mapping_id, read);
    void *wait_event = NULL;
    uint64_t wait_value = 0;
    if (wait_rec && h->cfg.show_wait) {

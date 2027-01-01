@@ -248,13 +248,14 @@ lens_lost(void)
    for (uint32_t off = 0; off < 2; off++) {
       struct kh_ctx *c = ctx_open_at(62, 200ull << 20, 730 + off, 64u << 10);
       struct kh_queue *q = &c->q[0];
-      struct kh_lens_commit l[3] = {0};
+      struct kh_lens_commit *l = q->lens_slots = calloc(KH_WINDOW, sizeof(*l)); /* the close frees it */
+      atomic_store(&H->lens.reported, 0);
       q->handed = 3;
       kosm_host_lens_set(H, KOSM_HOST_LENS_LIGHT, 0);
-      for (uint32_t i = 0; i < 3; i++) {
-         l[i].no = i + 1;
+      for (uint32_t i = 1; l && i <= 3; i++) {
+         l[i].no = i;
          l[i].read = kh_now_ns();
-         q->fb[i + 1].lens = &l[i];
+         q->fb[i].lens = &l[i];
       }
       kh_lens_submit(q, 1, 3);
       if (off)
@@ -382,7 +383,7 @@ lens_deep(void)
       if (i == 3)
          lens_stream(c, 2, 2, false);
       if (i == 4)
-         lens_stream(c, KH_LENS_PASSES + 5, 0, false);
+         lens_stream(c, KH_LENS_PASSES + 5, 0, true);
       if (i == 5)
          lens_stream(c, 2, 1, true);
       parts_commit(c->index, i, 0);
@@ -415,20 +416,23 @@ lens_deep(void)
          continue;
       }
       const bool separate = i == 3 && !kh_rp_merge_enabled();
-      if (n != (separate ? 4 : 3) || commit.op ||
-          commit.b != ((separate ? 2ull : 1ull) << 32 | 2) ||
-          p[0].what != KOSM_HOST_LENS_COMPUTE || p[1].what != (256 | KOSM_HOST_LENS_COMPUTE) ||
-          p[2].what != (512 | KOSM_HOST_LENS_RENDER) || p[0].a != LENS_SHADER ||
-          p[1].a != LENS_SHADER || p[2].a != LENS_SHADER + 1 ||
-          p[2].b != (64ull << 48 | 64ull << 32 | (i == 3 && !separate ? 2 : 1)) ||
-          (separate && (p[3].b != p[2].b || p[3].a != p[2].a)))
-         fail("lens: pass counts, sizes or shader labels");
       if (i == 3) {
-         if (p[0].op != KOSM_HOST_LENS_PASS_OVERLAP || p[1].op != p[0].op ||
-             p[0].t[0] != p[1].t[0])
-            fail("lens: unseparated dispatches");
+         /* no barrier: one group of both */
+         if (n != (separate ? 3 : 2) || commit.op ||
+             commit.b != ((separate ? 2ull : 1ull) << 32 | 2) ||
+             p[0].what != KOSM_HOST_LENS_COMPUTE || p[0].a != LENS_SHADER || p[0].b != 2 ||
+             p[0].op || p[1].what != (256 | KOSM_HOST_LENS_RENDER) ||
+             p[1].b != (64ull << 48 | 64ull << 32 | (separate ? 1 : 2)) ||
+             (separate && (p[2].b != p[1].b || p[2].a != p[1].a)))
+            fail("lens: dispatches without a barrier or merged passes");
          continue;
       }
+      if (n != 3 || commit.op || commit.b != (1ull << 32 | 2) ||
+          p[0].what != KOSM_HOST_LENS_COMPUTE || p[1].what != (256 | KOSM_HOST_LENS_COMPUTE) ||
+          p[2].what != (512 | KOSM_HOST_LENS_RENDER) || p[0].a != LENS_SHADER ||
+          p[1].a != LENS_SHADER || p[0].b != 1 || p[1].b != 1 || p[2].a != LENS_SHADER + 1 ||
+          p[2].b != (64ull << 48 | 64ull << 32 | 1))
+         fail("lens: pass counts, sizes or shader labels");
       struct kh_gpu_interval spans[3];
       for (uint32_t j = 0; j < n; j++)
          spans[j] = (struct kh_gpu_interval){p[j].t[0], p[j].t[2]};
@@ -474,7 +478,7 @@ lens_deep(void)
       if (held[j])
          atomic_fetch_sub_explicit(&held[j]->refs, 1, memory_order_release);
    ctx_close_at(61, 721);
-   printf("PASS lens deep: pid, timestamps, overlap, render merge %u, cap and reuse\n",
+   printf("PASS lens deep: pid, timestamps, groups, render merge %u, cap and reuse\n",
           kh_rp_merge_enabled());
 }
 
@@ -501,21 +505,21 @@ test_lens_late(void)
    void *event = mtl_retain(kh_obj_get(c, 1, KH_SHARED_EVENT)->mtl);
    kosm_host_stop(H);
    if (!atomic_load(&kept_lines) || ld(&c->q[0].done_upto) || atomic_load(&lens_lines) != 16 ||
-       atomic_load(&lens_mask) != (0xffffu << (N - 15)) || atomic_load(&lens_described) != 16)
-      fail("lens late: expected descriptions of the last sixteen submissions");
+       atomic_load(&lens_mask) != (0xffffu << 1) || atomic_load(&lens_described) != 16)
+      fail("lens late: expected descriptions of the oldest sixteen submissions");
    kh_x_signal_event_cpu(event, 1);
    /* WAIT also kicks the host, which has already gone. */
    for (uint32_t i = 0; i < 1000 &&
         (ld(&c->q[0].done_upto) < N || atomic_load(&c->callbacks)); i++)
       usleep(10000);
    if (ld(&c->q[0].done_upto) != N || atomic_load(&c->callbacks) ||
-       c->lens_pending || !atomic_load(&c->gone))
+       c->lens_newest || c->lens_oldest || !atomic_load(&c->gone))
       fail("lens late: pending after late feedback");
    for (uint32_t i = 1; i <= N; i++)
       if (c->q[0].fb[i].lens)
          fail("lens late: held feedback slot");
    mtl_release(event);
-   puts("PASS lens late: last 16 of 20, deep feedback after host stop");
+   puts("PASS lens late: oldest 16 of 20, deep feedback after host stop");
    return 0;
 }
 

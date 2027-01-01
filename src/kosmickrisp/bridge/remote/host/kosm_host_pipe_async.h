@@ -40,7 +40,7 @@ static void
 pipe_emit(struct kosm_host *h, const struct kosm_host_lens_row *r)
 {
    if (kh_lens_config(h))
-      kh_lens_push(h, r);
+      kh_lens_push(h, r, 1);
 }
 
 static struct kosm_host_pipe_note *

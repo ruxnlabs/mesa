@@ -38,6 +38,12 @@
  *                                                     (all without an argument)
  *        kosm_host_fuzz lens                          host observations, GPU times and refusals
  *        kosm_host_fuzz lens-late                     close with deep measurements outstanding
+ *        kosm_host_fuzz lensx [points|own|builds|heaps|close|switch|whole|shows|window|streams|
+ *                              clear|shared|storm]
+ *                                                     what a PASS row covers, heaps Metal refuses,
+ *                                                     reports of a close, switches meanwhile
+ *                                                     (all without an argument)
+ *        kosm_host_fuzz lens-gpu [rounds]             GPU time of the same work, light against deep
  *        kosm_host_fuzz lens-cost [rounds [count [order]]]  one dispatch a commit (order 012
  *                                                     for off, light, deep). Run with -O2 and
  *                                                     without a sanitizer for timings.
@@ -2789,6 +2795,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 #include "kosm_host_alloc_tests.h"
 #include "kosm_host_rt_tests.h"
 #include "kosm_host_rt_pipeline_tests.h"
+#include "kosm_host_lensx_tests.h"
 #include "kosm_host_policy_tests.h"
 #include "kosm_host_heap_tests.h"
 #include "kosm_host_wait_tests.h"
@@ -3809,6 +3816,10 @@ main(int argc, char **argv)
       return test_tiles(argc - 2, argv + 2);
    if (!strcmp(argv[1], "lens-late"))
       return test_lens_late();
+   if (!strcmp(argv[1], "lensx"))
+      return test_lensx(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "lens-gpu"))
+      return test_lens_gpu(argc - 2, argv + 2);
    if (!strcmp(argv[1], "lens-cost"))
       return test_lens_cost(argc - 2, argv + 2);
    if (!strcmp(argv[1], "lens"))

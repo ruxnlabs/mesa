@@ -309,6 +309,9 @@ void kosm_host_stop(struct kosm_host *host);
 
 /* Optional Lens entry points (ABI 2). Any thread until stop begins. Changing
  * level leaves unread rows alone. Only pid gets deep measurements (0: all).
+ * A commit keeps the level it began to be encoded with: its PART, PASS and
+ * COMMIT rows come whole also after a switch to another level or pid, or off.
+ * (If deep ends before its first pass is encoded, it is a light one.)
  * Native Vulkan (Split-ICD) submits through a separate ICD. Its timeline
  * signals carry no Metal feedback, so it has no COMMIT or PASS rows here. */
 #define KOSM_HOST_LENS_OFF   0u
@@ -342,14 +345,23 @@ enum {
    KOSM_HOST_LENS_PIPE_WAIT = 1u << 9,
 };
 
-/* PASS counts physical render encoders (merged passes together, a new
- * encoder after resuming separately) and guest compute dispatches. At most
- * 256 per commit, 16 heaps in flight. Work without a heap counts as
- * unmeasured. No additional GPU barriers. Dispatches in one encoder
- * without an intervening dispatch barrier may overlap. They share the first
- * start, each has its own end marker and op has PASS_OVERLAP set. Raw
- * timestamp boundaries can differ from Metal feedback by one GPU tick. */
-#define KOSM_HOST_LENS_PASS_OVERLAP 1u
+/* One PASS row is a physical render encoder (merged passes together, a new
+ * encoder after resuming separately), or a group of guest dispatches: those
+ * of one compute encoder between two points where the guest orders them. The
+ * points are its begin, its end, and each of the guest's barriers in it
+ * (KOSM_BARRIER_ENCODER_STAGES) with dispatches on both sides. Dispatches of
+ * one group may have run side by side: nothing tells their times apart, and
+ * to measure each would put them in a row. Copies, fills and builds of the
+ * guest's between the same points are in the group's time, not in its count,
+ * also those a barrier keeps before its dispatches. At most 256 rows per
+ * commit, 16 heaps in flight. What has no row counts as unmeasured. No
+ * additional GPU barriers, but a point at a barrier costs the GPU 0.5 to
+ * 2.5 us, the most between very short dispatches. Raw timestamp boundaries
+ * can differ from Metal feedback by one GPU tick. Bits of a PASS row's op
+ * (1 is not used): */
+#define KOSM_HOST_LENS_PASS_MIXED  2u   /* dispatches with more than one shader */
+#define KOSM_HOST_LENS_PASS_HELPER 4u   /* the time includes dispatches the helper added
+                                           (multi draws, checks of instances) */
 
 /* 96 bytes. Times in ns on the mach_absolute_time clock, 0 if unknown.
  * Exactly one COMMIT per completed guest commit observed throughout. Its GPU
@@ -366,6 +378,7 @@ struct kosm_host_lens_row {
    uint64_t t[5];               /* COMMIT: read, encode, submit, GPU start, GPU end
                                    PART: [2..4] submit, GPU start, GPU end
                                    WAIT, SHOW: [0] read. SHOWN, SKIP: [0] when
+                                   (SHOW: only what was accepted)
                                    PIPE: queued, build start, build end, wait start, wait end
                                    PASS: [0] start, [1] vertex end (render), [2] end */
    uint64_t a, b;               /* COMMIT: error, render passes << 32 | dispatches
@@ -374,12 +387,15 @@ struct kosm_host_lens_row {
                                    SHOW, SHOWN: seq, mapping id (SHOW) or shown (SHOWN)
                                    SKIP: pipeline or library id if any, count
                                    PIPE: shader library hash, guest pipeline id
-                                   PASS: last shader library hash, width << 48 | height << 32 | draws */
+                                   PASS, render: last shader library hash, width << 48 | height << 32 | draws
+                                   PASS, compute: shader library hash of the dispatch with the most
+                                   threadgroups (indirect ones are not known and lose), dispatches */
    uint32_t what;               /* COMMIT: number of PARTs. PART: ordinal from 1
                                    SKIP: SKIP_*. PIPE: kind | PIPE_* bits
                                    PASS: kind | zero-based index in commit << 8 */
-   uint32_t op;                 /* SKIP: record op. COMMIT: deep passes not measured
-                                   PASS: PASS_OVERLAP or 0 */
+   uint32_t op;                 /* SKIP: record op. PASS: PASS_* bits
+                                   COMMIT: of the render passes and dispatches in b, those
+                                   in no PASS row though deep was to measure them */
    uint32_t pad[2];             /* 0 */
 };
 /* Takes up to most oldest rows in publication order. Concurrent readers

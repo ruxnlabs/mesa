@@ -237,18 +237,22 @@ struct kh_as2_grave {
 
 #define KH_LENS_PASSES 256u
 #define KH_LENS_HEAPS 16u
+#define KH_LENS_COUNTERS (3u * KH_LENS_PASSES)
 struct kh_lens_pass {
    uint64_t hash;
-   uint32_t draws;
-   uint16_t width, height, start;     /* start: counter index */
-   uint8_t kind;
-   bool overlap;
+   uint64_t groups;                   /* compute: of the dispatch hash is from */
+   uint32_t pipeline;                 /* and its pipeline */
+   uint32_t count;                    /* draws or dispatches */
+   uint16_t width, height;
+   uint16_t start, end;               /* counters; render: the vertex end is before end */
+   uint8_t kind, flags;               /* KOSM_HOST_LENS_PASS_* */
 };
 
 struct kh_lens_counters {
    _Atomic uint32_t refs;             /* host plus at most one commit */
    void *heap;
    uint32_t count;
+   uint32_t used;                     /* counters written */
    struct kh_lens_pass pass[KH_LENS_PASSES];
 };
 
@@ -260,7 +264,8 @@ struct kh_lens_summary {
 };
 
 struct kh_lens_pending {
-   struct kh_lens_pending *next, **link;
+   struct kh_lens_pending *older, *newer;
+   bool listed;
    struct kh_lens_summary summary;
 };
 
@@ -270,6 +275,7 @@ struct kh_lens_commit {
    uint64_t no, read, encode, submit;
    uint32_t renders, dispatches, parts, flags, streams, pipeline;
    bool deep;
+   bool asked;                         /* for counters, which may be NULL then */
    struct kh_lens_counters *counters;
    struct kh_lens_pending pending;     /* under the context's lens_lock */
 };
@@ -804,7 +810,7 @@ struct kh_ctx {
    struct kh_queue q[KOSM_MAX_QUEUES];
 
    os_unfair_lock lens_lock;           /* leaf, held only to link or copy submissions */
-   struct kh_lens_pending *lens_pending;
+   struct kh_lens_pending *lens_newest, *lens_oldest;
    bool lens_logged;
    pthread_mutex_t compl_lock;        /* completions, consumed, graves, pipe_jobs */
    _Atomic bool has_graves;           /* true while graves != NULL (updated under compl_lock) */
@@ -860,6 +866,9 @@ struct kh_lens {
    uint32_t head, count;
    uint64_t lost;
    struct kh_lens_counters *pool[KH_LENS_HEAPS];
+   uint32_t heap_wait;                /* commits until a heap is asked for again */
+   uint32_t heap_step;                /* and how many after the next refusal, 0: the first */
+   _Atomic uint64_t reported;         /* when the log last had a list of commits */
    struct kosm_host_lens_row shows[KH_LENS_SHOWS];
    struct kosm_host_lens_row rows[KH_LENS_ROWS];
 };
@@ -1034,7 +1043,7 @@ kh_lens_deep(uint64_t config, uint32_t pid)
 struct kh_lens_counters *kh_lens_take(struct kosm_host *h);
 void kh_x_lens_reset(void *heap, uint32_t count);
 bool kh_x_lens_resolve(void *heap, uint32_t count, uint64_t *ns);
-void kh_lens_push(struct kosm_host *h, const struct kosm_host_lens_row *row);
+void kh_lens_push(struct kosm_host *h, const struct kosm_host_lens_row *rows, uint32_t n);
 void kh_lens_skip(struct kh_ctx *c, uint32_t queue, uint64_t no, uint32_t op,
                   uint32_t reason, uint32_t id, uint32_t count);
 void kh_lens_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
