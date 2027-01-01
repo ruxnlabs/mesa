@@ -2541,6 +2541,7 @@ kosm_host_stop(struct kosm_host *h)
       ctx_let_go(h, open[i]);
    closer_stop(h);
    h->dp->helper_state = KOSM_HELPER_GONE;
+   lens_stop(h);
    kh_own_stop(h);
    kh_vk_host_fini(h);
    kosm_host_pipelines_destroy(h->pipelines);

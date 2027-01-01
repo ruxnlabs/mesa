@@ -31,6 +31,18 @@
 #include "../kosm_tiles.h"
 #include "../../mtl_types.h"
 
+/* Metal invokes the handler after submission. Its synchronization is
+ * invisible to TSan. Pair only the submission and its own callback data,
+ * so independent feedback handlers are still checked against each other. */
+#if __has_feature(thread_sanitizer)
+#include <sanitizer/tsan_interface.h>
+#define kh_metal_submit(data) __tsan_release(data)
+#define kh_metal_feedback(data) __tsan_acquire(data)
+#else
+#define kh_metal_submit(data) ((void)0)
+#define kh_metal_feedback(data) ((void)0)
+#endif
+
 struct kosm_host_pipelines;
 struct kosm_host_pipeline;
 struct kh_pipe_async;
@@ -223,11 +235,30 @@ struct kh_as2_grave {
    uint64_t commit_no;
 };
 
+#define KH_LENS_PASSES 256u
+#define KH_LENS_HEAPS 16u
+struct kh_lens_pass {
+   uint64_t hash;
+   uint32_t draws;
+   uint16_t width, height, start;     /* start: counter index */
+   uint8_t kind;
+   bool overlap;
+};
+
+struct kh_lens_counters {
+   _Atomic uint32_t refs;             /* host plus at most one commit */
+   void *heap;
+   uint32_t count;
+   struct kh_lens_pass pass[KH_LENS_PASSES];
+};
+
 /* Kept with the feedback slot through the last part. Only the encode
  * thread writes this, and feedback takes it before advancing done_upto. */
 struct kh_lens_commit {
    uint64_t no, read, encode, submit;
    uint32_t renders, dispatches, parts;
+   bool deep;
+   struct kh_lens_counters *counters;
 };
 
 struct kh_batch {
@@ -723,7 +754,8 @@ struct kh_ctx {
    _Atomic uint32_t regions_hi;          /* highest published buffer region id + 1 */
    uint32_t pending_free_seq;         /* highest free_seq answered */
    uint32_t announced_free_seq;       /* highest free_seq K_REGION_FREE named */
-   struct kh_map_job *maps, *maps_tail; /* ring thread until detach, then closer */
+   _Atomic(struct kh_map_job *) maps; /* ring thread until detach, then closer. Harness waits for NULL */
+   struct kh_map_job *maps_tail;
 
    uint64_t head_seen;                /* ring_head read in this pass */
    uint64_t tail;                     /* ring thread: our read position */
@@ -810,6 +842,7 @@ struct kh_lens {
    os_unfair_lock lock;               /* a leaf, never under compl_lock */
    uint32_t head, count;
    uint64_t lost;
+   struct kh_lens_counters *pool[KH_LENS_HEAPS];
    struct kosm_host_lens_row shows[KH_LENS_SHOWS];
    struct kosm_host_lens_row rows[KH_LENS_ROWS];
 };
@@ -975,6 +1008,15 @@ kh_lens_row(const struct kh_ctx *c, uint32_t queue, uint64_t no, uint32_t kind)
       .open_serial = c->open_serial, .commit_no = no};
 }
 
+static inline bool
+kh_lens_deep(uint64_t config, uint32_t pid)
+{
+   return (uint32_t)config == KOSM_HOST_LENS_DEEP && (!(config >> 32) || (config >> 32) == pid);
+}
+
+struct kh_lens_counters *kh_lens_take(struct kosm_host *h);
+void kh_x_lens_reset(void *heap, uint32_t count);
+bool kh_x_lens_resolve(void *heap, uint32_t count, uint64_t *ns);
 void kh_lens_push(struct kosm_host *h, const struct kosm_host_lens_row *row);
 void kh_lens_skip(struct kh_ctx *c, uint32_t queue, uint64_t no, uint32_t op,
                   uint32_t reason, uint32_t id, uint32_t count);

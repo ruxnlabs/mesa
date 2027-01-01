@@ -219,6 +219,8 @@ lens_display(struct kh_ctx *c)
    puts("PASS lens wait and show: producer and consumer identities");
 }
 
+static void lens_deep(void);
+
 static int
 test_lens(void)
 {
@@ -231,6 +233,268 @@ test_lens(void)
    lens_skipped(c);
    lens_display(c);
    ctx_close_at(60, 714);
+   lens_deep();
+   kosm_host_stop(H);
+   return 0;
+}
+
+#define LENS_SHADER UINT64_C(0x89abcdef1234deed)
+#define LENS_OUTPUT (1u << 20)
+#define LENS_LARGE (1u << 20)
+
+static void
+lens_objects(struct kh_ctx *c)
+{
+   uint32_t ctx = c->index;
+   struct kosm_create_argument_table table = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_ARGUMENT_TABLE, KOSM_WORDS(table), 0),
+      .id = 32, .max_buffers = 1};
+   rput(ctx, &table, sizeof(table));
+   pipe_submit_msl_hash(ctx, 32768, 33, 34, "cs",
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "kernel void cs(device atomic_uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {"
+      " uint x = tid + 1; for (int i = 0; i < 64; ++i) x = (x ^ (x >> 5)) * 0x9e3779b9u;"
+      " atomic_store_explicit(out + tid, x, memory_order_relaxed); }", LENS_SHADER);
+   pipe_submit_compute(ctx, 35, 34);
+   struct kosm_create_texture rt = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_TEXTURE, KOSM_WORDS(rt), 0),
+      .id = 36, .serial = 1, .type = MTL_TEXTURE_TYPE_2D, .pixel_format = KH_SHOW_BGRA8,
+      .width = 64, .height = 64, .depth = 1, .layers = 1, .levels = 1, .samples = 1,
+      .usage = 4, .memory = {KOSM_REGION_PRIVATE, 0}};
+   rput(ctx, &rt, sizeof(rt));
+   pipe_submit_msl(ctx, 36864, 37, 38, "vs",
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "vertex float4 vs(uint i [[vertex_id]]) {"
+      " return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }");
+   pipe_submit_msl_hash(ctx, 40960, 39, 40, "fs",
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "fragment float4 fs() { return float4(1,0,0,1); }", LENS_SHADER + 1);
+   pipe_submit_render(ctx, 41, 38, 40);
+   ctx_consumed(ctx);
+   if (ctx_dead(c))
+      fail("lens: GPU objects");
+}
+
+static void
+lens_stream(struct kh_ctx *c, uint32_t dispatches, uint32_t renders, bool barrier)
+{
+   uint32_t w[8192], n = 0;
+#define PUT(...) do { __VA_ARGS__; memcpy(w + n, &r, sizeof(r)); n += sizeof(r) / 4; } while (0)
+   PUT(struct kosm_s_begin r = {.hdr = KOSM_HDR(KOSM_OP_S_BEGIN, KOSM_WORDS(r), 0)});
+   PUT(uint32_t r = KOSM_HDR(KOSM_OP_S_COMPUTE_BEGIN, 1, 0));
+   PUT(struct kosm_s_addr r = {
+      .hdr = KOSM_HDR(KOSM_OP_S_ADDR, KOSM_WORDS(r), 0), .table = 32,
+      .address = kosm_u64_make(kh_region_get(c, 1)->gpu + LENS_OUTPUT)});
+   PUT(struct kosm_s_table r = {.hdr = KOSM_HDR(KOSM_OP_S_COMPUTE_TABLE, KOSM_WORDS(r), 0),
+                                 .table = 32});
+   PUT(uint32_t r = KOSM_HDR(KOSM_OP_S_COMPUTE_PIPELINE, 1, 35));
+   for (uint32_t i = 0; i < dispatches; i++) {
+      if (i && barrier)
+         PUT(struct kosm_s_barrier r = {
+            .hdr = KOSM_HDR(KOSM_OP_S_BARRIER, KOSM_WORDS(r), KOSM_BARRIER_ENCODER_STAGES),
+            .after = MTL_STAGE_DISPATCH, .before = MTL_STAGE_DISPATCH});
+      PUT(struct kosm_s_dispatch r = {
+         .hdr = KOSM_HDR(KOSM_OP_S_DISPATCH, KOSM_WORDS(r), 0),
+         .grid = {i && dispatches == 2 ? LENS_LARGE : 64, 1, 1}, .local = {64, 1, 1}});
+   }
+   PUT(uint32_t r = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0));
+   for (uint32_t i = 0; i < renders; i++) {
+      PUT(struct { struct kosm_s_render_begin begin; struct kosm_attachment att; } r = {
+         .begin = {.hdr = KOSM_HDR(KOSM_OP_S_RENDER_BEGIN, KOSM_WORDS(r), 1),
+                   .width = 64, .height = 64, .layers = 1, .samples = 1},
+         .att = {.texture = 36, .actions = (1u << KOSM_ATT_STORE_SHIFT) |
+                                          (i ? 1u << KOSM_ATT_LOAD_SHIFT : 0)}});
+      PUT(uint32_t r = KOSM_HDR(KOSM_OP_S_RENDER_PIPELINE, 1, 41));
+      PUT(struct kosm_s_draw_short r = {
+         .hdr = KOSM_HDR(KOSM_OP_S_DRAW_SHORT, KOSM_WORDS(r), MTL_PRIMITIVE_TYPE_TRIANGLE),
+         .vertex_count = 3});
+      PUT(uint32_t r = KOSM_HDR(KOSM_OP_S_END_ENCODER, 1, 0));
+   }
+   PUT(uint32_t r = KOSM_HDR(KOSM_OP_S_END, 1, 0));
+#undef PUT
+   region_write(c->index, 1, 0, w, n * 4);
+}
+
+static void
+lens_deep(void)
+{
+   struct kh_ctx *c = ctx_open_at(61, 160ull << 20, 721, 8u << 20);
+   kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, c->pid + 1);
+   lens_objects(c);
+   lens_stream(c, 2, 1, true);
+   struct kosm_host_lens_row r, p[KH_LENS_PASSES], commit;
+   uint32_t builds = 0, longer = 0;
+   for (uint32_t i = 1; i <= 8; i++) {
+      if (i == 2)
+         kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, c->pid);
+      if (i == 3)
+         lens_stream(c, 2, 2, false);
+      if (i == 4)
+         lens_stream(c, KH_LENS_PASSES + 5, 0, false);
+      if (i == 5)
+         lens_stream(c, 2, 1, true);
+      parts_commit(c->index, i, 0);
+      rflush_head(c->index);
+      lens_wait_done(c, i);
+      uint32_t n = 0, commits = 0;
+      while (kosm_host_lens_read(H, &r, 1, NULL)) {
+         if (r.kind == KOSM_HOST_LENS_PIPE && r.t[2] && r.a == LENS_SHADER)
+            builds++;
+         if (r.kind == KOSM_HOST_LENS_COMMIT) {
+            commit = r;
+            commits++;
+         }
+         if (r.kind != KOSM_HOST_LENS_PASS)
+            continue;
+         if (n >= KH_LENS_PASSES || (r.what >> 8) != n || r.commit_no != i || r.pid != c->pid)
+            fail("lens: pass owner or index");
+         p[n++] = r;
+      }
+      if (commits != 1 || commit.a || commit.commit_no != i || builds != 1)
+         fail("lens: commit or shader label");
+      if (i == 1) {
+         if (n || commit.op || commit.b != ((1ull << 32) | 2))
+            fail("lens: deep pid selection");
+         continue;
+      }
+      if (i == 4) {
+         if (n != KH_LENS_PASSES || commit.op != 5)
+            fail("lens: pass cap");
+         continue;
+      }
+      const bool separate = i == 3 && !kh_rp_merge_enabled();
+      if (n != (separate ? 4 : 3) || commit.op ||
+          commit.b != ((separate ? 2ull : 1ull) << 32 | 2) ||
+          p[0].what != KOSM_HOST_LENS_COMPUTE || p[1].what != (256 | KOSM_HOST_LENS_COMPUTE) ||
+          p[2].what != (512 | KOSM_HOST_LENS_RENDER) || p[0].a != LENS_SHADER ||
+          p[1].a != LENS_SHADER || p[2].a != LENS_SHADER + 1 ||
+          p[2].b != (64ull << 48 | 64ull << 32 | (i == 3 && !separate ? 2 : 1)) ||
+          (separate && (p[3].b != p[2].b || p[3].a != p[2].a)))
+         fail("lens: pass counts, sizes or shader labels");
+      if (i == 3) {
+         if (p[0].op != KOSM_HOST_LENS_PASS_OVERLAP || p[1].op != p[0].op ||
+             p[0].t[0] != p[1].t[0])
+            fail("lens: unseparated dispatches");
+         continue;
+      }
+      struct kh_gpu_interval spans[3];
+      for (uint32_t j = 0; j < n; j++)
+         spans[j] = (struct kh_gpu_interval){p[j].t[0], p[j].t[2]};
+      qsort(spans, n, sizeof(spans[0]), kh_gpu_by_start);
+      uint64_t busy = 0, through = 0;
+      for (uint32_t j = 0; j < n; j++) {
+         uint64_t start = spans[j].start, end = spans[j].end;
+         if (start > through)
+            through = start;
+         if (end > through) {
+            busy += end - through;
+            through = end;
+         }
+      }
+      uint64_t small = p[0].t[2] - p[0].t[0], large = p[1].t[2] - p[1].t[0];
+      printf("lens GPU ns: 64 threads %llu, %u threads %llu, render %llu, union %llu of %llu\n",
+             small, LENS_LARGE, large, p[2].t[2] - p[2].t[0], busy, commit.t[4] - commit.t[3]);
+      /* On the M6 the precise end is sometimes one tick later than
+       * GPUEndTime (41 or 42 ns at 24 MHz). Keep the original samples.
+       * The render encoder is independent and can run before either. */
+      uint64_t hz = H->dp->caps.timestamp_frequency;
+      uint64_t tick = (1000000000ull + hz - 1) / hz;
+      longer += large > small;
+      if (p[0].op || p[1].op || p[0].t[2] > p[1].t[0] || !small || !large ||
+          p[2].t[0] > p[2].t[1] || p[2].t[1] > p[2].t[2] ||
+          spans[0].start + tick < commit.t[3] || through > commit.t[4] + tick ||
+          busy > commit.t[4] - commit.t[3] + tick)
+         fail("lens: GPU intervals");
+   }
+   if (longer < 3)
+      fail("lens: larger dispatch did not usually take longer");
+   /* The heap limit cannot make a dispatch wait or fail. */
+   struct kh_lens_counters *held[KH_LENS_HEAPS];
+   for (unsigned j = 0; j < KH_LENS_HEAPS; j++)
+      held[j] = kh_lens_take(H);
+   parts_commit(c->index, 9, 0);
+   rflush_head(c->index);
+   lens_wait_done(c, 9);
+   if (!kosm_host_lens_read(H, &r, 1, NULL) || r.kind != KOSM_HOST_LENS_COMMIT ||
+       r.a || r.op != 3 || r.b != ((1ull << 32) | 2))
+      fail("lens: no heap fallback");
+   for (unsigned j = 0; j < KH_LENS_HEAPS; j++)
+      if (held[j])
+         atomic_fetch_sub_explicit(&held[j]->refs, 1, memory_order_release);
+   ctx_close_at(61, 721);
+   printf("PASS lens deep: pid, timestamps, overlap, render merge %u, cap and reuse\n",
+          kh_rp_merge_enabled());
+}
+
+/* One small dispatch per commit. Keep a supply of work ahead of the
+ * encoder, well inside the guest ring, and wait through final feedback.
+ * Time the whole path and process CPU separately. Results in ns/commit. */
+static uint64_t
+lens_cpu(void)
+{
+   struct rusage u;
+   getrusage(RUSAGE_SELF, &u);
+   return (u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000000000ull +
+          (u.ru_utime.tv_usec + u.ru_stime.tv_usec) * 1000ull;
+}
+
+static void
+lens_cost_run(struct kh_ctx *c, uint32_t count, uint32_t level, int round)
+{
+   const uint64_t before = ld(&c->q[0].done_upto);
+   kosm_host_lens_set(H, level, c->pid);
+   uint64_t lost, lost_before;
+   kosm_host_lens_read(H, NULL, 0, &lost_before);
+   uint64_t cpu = lens_cpu(), wall = now_ns();
+   for (uint32_t i = 0; i < count; i++) {
+      if (!(i % 128) && i >= 1024)
+         lens_wait_done(c, before + i - 896);
+      uint64_t no = before + i + 1;
+      uint32_t rec[6] = {KOSM_HDR(KOSM_OP_COMMIT, 6, 0), 0, (uint32_t)no, no >> 32, 1, 0};
+      rstage(c->index, rec, sizeof(rec));
+      if ((i + 1) % 128 == 0 || i + 1 == count)
+         rflush_head(c->index);
+   }
+   lens_wait_done(c, before + count);
+   wall = now_ns() - wall;
+   cpu = lens_cpu() - cpu;
+   /* Drain between measurements. Every row beyond the commit count
+    * represents one measured dispatch in this workload. */
+   struct kosm_host_lens_row rows[256];
+   uint32_t taken = 0, n;
+   while ((n = kosm_host_lens_read(H, rows, 256, &lost)))
+      taken += n;
+   uint64_t total = taken + lost - lost_before;
+   if (total < (level ? count : 0) || total > (uint64_t)level * count)
+      fail("lens cost: row count");
+   if (round >= 0) {
+      double load[3] = {0};
+      getloadavg(load, 3);
+      printf("lens cost: round %d level %u commits %u wall %.2f cpu %.2f load %.2f %.2f %.2f passes %llu\n",
+             round, level, count, (double)wall / count, (double)cpu / count,
+             load[0], load[1], load[2], total - (level ? count : 0));
+      fflush(stdout);
+   }
+}
+
+static int
+test_lens_cost(int argc, char **argv)
+{
+   int rounds = argc ? atoi(argv[0]) : 12;
+   int count = argc > 1 ? atoi(argv[1]) : 16384;
+   const char *order = argc > 2 ? argv[2] : "012";
+   if (rounds < 1 || count < 1 || !*order || strspn(order, "012") != strlen(order))
+      fail("lens-cost [rounds [count [order, e.g. 012 or 10]]]");
+   start_helper(true);
+   struct kh_ctx *c = ctx_open_at(61, 160ull << 20, 721, 8u << 20);
+   lens_objects(c);
+   lens_stream(c, 1, 0, false);
+   printf("lens cost: %s, coalesce %u, ahead %u, wall and CPU in ns/commit\n",
+          H->dp->caps.name, kh_commit_coalesce_max(), kh_ahead());
+   for (int i = -1; i < rounds; i++)
+      for (unsigned j = 0; order[j]; j++)
+         lens_cost_run(c, i < 0 ? 2048 : count, order[j] - '0', i);
+   ctx_close_at(61, 721);
    kosm_host_stop(H);
    return 0;
 }

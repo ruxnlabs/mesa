@@ -342,6 +342,15 @@ enum {
    KOSM_HOST_LENS_PIPE_WAIT = 1u << 9,
 };
 
+/* PASS counts physical render encoders (merged passes together, a new
+ * encoder after resuming separately) and guest compute dispatches. At most
+ * 256 per commit, 16 heaps in flight. Work without a heap counts as
+ * unmeasured. No additional GPU barriers. Dispatches in one encoder
+ * without an intervening dispatch barrier may overlap. They share the first
+ * start, each has its own end marker and op has PASS_OVERLAP set. Raw
+ * timestamp boundaries can differ from Metal feedback by one GPU tick. */
+#define KOSM_HOST_LENS_PASS_OVERLAP 1u
+
 /* 96 bytes. Times in ns on the mach_absolute_time clock, 0 if unknown.
  * Exactly one COMMIT per completed guest commit observed throughout. Its GPU
  * interval is the final Metal submission alone, shared by coalesced commits.
@@ -369,7 +378,8 @@ struct kosm_host_lens_row {
    uint32_t what;               /* COMMIT: number of PARTs. PART: ordinal from 1
                                    SKIP: SKIP_*. PIPE: kind | PIPE_* bits
                                    PASS: kind | zero-based index in commit << 8 */
-   uint32_t op;                 /* SKIP: record op. COMMIT: deep passes not measured */
+   uint32_t op;                 /* SKIP: record op. COMMIT: deep passes not measured
+                                   PASS: PASS_OVERLAP or 0 */
    uint32_t pad[2];             /* 0 */
 };
 /* Takes up to most oldest rows in publication order. Concurrent readers

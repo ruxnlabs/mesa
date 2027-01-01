@@ -31,7 +31,9 @@ map_cb(void *user, uint32_t ctx, uint32_t region, uint32_t kind, uint64_t where,
          nanosleep(&ts, NULL);
       }
    }
-   if (open_line && ctx == open_ctx && region == 0) {
+   /* Only the ring thread maps a context block. The async region
+    * mapper can run while kput prepares the next one. */
+   if (region == 0 && open_line && ctx == open_ctx) {
       memset(open_line, 0, KOSM_LINE);
       open_line = NULL;
    }

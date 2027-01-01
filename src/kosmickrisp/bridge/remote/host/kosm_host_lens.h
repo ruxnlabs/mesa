@@ -6,12 +6,38 @@
  */
 _Static_assert(sizeof(struct kosm_host_lens_row) == 96, "Lens row ABI");
 
+/* Each commit has a reference of its own until all its parts have
+ * completed, even after a timeout, a switch to light or host teardown. */
+static void
+lens_put_counters(struct kh_lens_counters *p)
+{
+   if (p && atomic_fetch_sub_explicit(&p->refs, 1, memory_order_acq_rel) == 1) {
+      if (p->heap)
+         mtl_release(p->heap);
+      free(p);
+   }
+}
+
+static void
+lens_stop(struct kosm_host *h)
+{
+   struct kh_lens_counters *pool[KH_LENS_HEAPS];
+   os_unfair_lock_lock(&h->lens.lock);
+   memcpy(pool, h->lens.pool, sizeof(pool));
+   memset(h->lens.pool, 0, sizeof(pool));
+   os_unfair_lock_unlock(&h->lens.lock);
+   for (unsigned i = 0; i < KH_LENS_HEAPS; i++)
+      lens_put_counters(pool[i]);
+}
+
 __attribute__((visibility("default"))) void
 kosm_host_lens_set(struct kosm_host *h, uint32_t level, uint32_t pid)
 {
    if (h) {
       uint64_t config = level && level <= KOSM_HOST_LENS_DEEP ? (uint64_t)pid << 32 | level : 0;
-      atomic_store_explicit(&h->lens.config, config, memory_order_relaxed);
+      uint64_t old = atomic_exchange_explicit(&h->lens.config, config, memory_order_relaxed);
+      if ((uint32_t)old == KOSM_HOST_LENS_DEEP && (uint32_t)config != KOSM_HOST_LENS_DEEP)
+         lens_stop(h);
    }
 }
 
@@ -152,6 +178,81 @@ kh_lens_submit(struct kh_queue *q, uint64_t first, uint32_t n)
    }
 }
 
+/* The M6 took only 32 heaps, even small ones. Leave room for guest
+ * queries. Never block a queue waiting for a heap: it might itself be
+ * keeping another queue from finishing. A slot Metal refused stays empty
+ * until the next deep run, so there is no storm of allocation attempts. */
+struct kh_lens_counters *
+kh_lens_take(struct kosm_host *h)
+{
+   struct kh_lens *l = &h->lens;
+   struct kh_lens_counters *p = NULL;
+   bool create = false;
+   os_unfair_lock_lock(&l->lock);
+   if ((uint32_t)kh_lens_config(h) == KOSM_HOST_LENS_DEEP) {
+      for (uint32_t i = 0; i < KH_LENS_HEAPS; i++) {
+         p = l->pool[i];
+         if (!p) {
+            p = l->pool[i] = calloc(1, sizeof(*p));
+            if (p) {
+               atomic_init(&p->refs, 2);
+               create = true;
+            }
+            break;
+         }
+         if (atomic_load_explicit(&p->refs, memory_order_acquire) == 1) {
+            atomic_fetch_add_explicit(&p->refs, 1, memory_order_relaxed);
+            break;
+         }
+         p = NULL;
+      }
+   }
+   os_unfair_lock_unlock(&l->lock);
+   if (!p)
+      return NULL;
+   if (create)
+      p->heap = kh_x_new_counter_heap(h->device, 3 * KH_LENS_PASSES);
+   if (!p->heap) {
+      lens_put_counters(p);
+      return NULL;
+   }
+   if (p->count)
+      kh_x_lens_reset(p->heap, 3 * p->count);
+   p->count = 0;
+   return p;
+}
+
+/* Only after the last callback, including prefixes and early parts.
+ * Resolve on the CPU and count missing measurements on the COMMIT. */
+static uint32_t
+lens_resolve(struct kosm_host *h, const struct kosm_host_lens_row *commit,
+             struct kh_lens_counters *p)
+{
+   uint64_t ns[3 * KH_LENS_PASSES];
+   if (!kh_x_lens_resolve(p->heap, 3 * p->count, ns))
+      return 0;
+   uint32_t measured = 0;
+   for (uint32_t i = 0; i < p->count; i++) {
+      const struct kh_lens_pass *pass = &p->pass[i];
+      struct kosm_host_lens_row r = *commit;
+      r.kind = KOSM_HOST_LENS_PASS;
+      r.what = i << 8 | pass->kind;
+      r.op = pass->overlap ? KOSM_HOST_LENS_PASS_OVERLAP : 0;
+      r.a = pass->hash;
+      r.b = (uint64_t)pass->width << 48 | (uint64_t)pass->height << 32 | pass->draws;
+      r.t[0] = ns[pass->start];
+      r.t[1] = pass->kind == KOSM_HOST_LENS_RENDER ? ns[3 * i + 1] : 0;
+      r.t[2] = ns[3 * i + 2];
+      if (!r.t[0] || r.t[2] < r.t[0])
+         continue;
+      if (r.t[1] < r.t[0] || r.t[1] > r.t[2])
+         r.t[1] = 0;
+      kh_lens_push(h, &r);
+      measured++;
+   }
+   return measured;
+}
+
 /* All parts are back. callbacks holds the closer, done_upto still holds the
  * feedback slots. No host lock or Metal call under compl_lock. A refused
  * queue may skip work arbitrarily far beyond the feedback window. */
@@ -160,9 +261,17 @@ lens_complete(struct kh_queue *q, uint64_t no, struct kh_lens_commit *l,
               bool gone, uint32_t error, double start, double end)
 {
    struct kh_ctx *c = q->ctx;
-   if (!gone && kh_lens_config(c->host)) {
+   uint64_t config = gone ? 0 : kh_lens_config(c->host);
+   struct kh_lens_counters *p = l ? l->counters : NULL;
+   if (config) {
       struct kosm_host_lens_row r = kh_lens_row(c, q->index, no, KOSM_HOST_LENS_COMMIT);
       if (l) {
+         if (l->deep) {
+            uint32_t measured = 0;
+            if (p && !error && kh_lens_deep(config, c->pid))
+               measured = lens_resolve(c->host, &r, p);
+            r.op = l->renders + l->dispatches - measured;
+         }
          r.t[0] = l->read;
          r.t[1] = l->encode;
          r.t[2] = l->submit;
@@ -174,6 +283,9 @@ lens_complete(struct kh_queue *q, uint64_t no, struct kh_lens_commit *l,
       r.a = error;
       kh_lens_push(c->host, &r);
    }
-   if (l)
+   lens_put_counters(p);
+   if (l) {
+      l->counters = NULL;
       l->read = 0;
+   }
 }

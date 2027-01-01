@@ -3226,6 +3226,7 @@ struct kh_stream {
    char why[96];                      /* the check that failed, if it says */
    /* encoder state */
    struct kh_batch *batch;
+   struct kh_lens_pass *lens_render, *lens_group;
    uint64_t commit_no;
    void *cmd;
    void *enc;
@@ -4039,6 +4040,79 @@ table_state(struct kh_stream *s, struct kh_obj *t)
 
 static void commit_part(struct kh_stream *s);
 
+/* Only the encode thread touches these until submission. A physical render
+ * encoder can span several guest begin/end pairs, or a suspended pass can
+ * continue in a later encoder. Sample at the actual encoder boundaries. */
+static struct kh_lens_pass *
+lens_pass(struct kh_stream *s, uint8_t kind)
+{
+   struct kh_lens_commit *l = s->batch->lens;
+   if (!l->counters && l->renders + l->dispatches == 1)
+      l->counters = kh_lens_take(s->c->host);
+   struct kh_lens_counters *p = l->counters;
+   if (!p || p->count == KH_LENS_PASSES)
+      return NULL;
+   struct kh_lens_pass *pass = &p->pass[p->count];
+   *pass = (struct kh_lens_pass){.kind = kind, .start = 3 * p->count++};
+   return pass;
+}
+
+static void
+lens_render_begin(struct kh_stream *s, uint32_t width, uint32_t height)
+{
+   struct kh_lens_pass *pass = lens_pass(s, KOSM_HOST_LENS_RENDER);
+   if (pass) {
+      s->lens_render = pass;
+      pass->width = width;
+      pass->height = height;
+      kh_x_render_timestamp(s->enc, 1, MTL_RENDER_STAGE_VERTEX,
+                            s->batch->lens->counters->heap, pass->start);
+   }
+}
+
+static inline void
+lens_draw(struct kh_stream *s)
+{
+   if (s->lens_render) {
+      s->lens_render->draws++;
+      s->lens_render->hash = s->render_pipeline->library_hash;
+   }
+}
+
+/* A precise timestamp orders prior work only. Dispatches without a guest
+ * barrier may already have started at the previous one's end. Give those
+ * the same lower bound and flag them, without serializing them. */
+static inline void *
+lens_dispatch_begin(struct kh_stream *s)
+{
+   struct kh_lens_commit *l = s->batch ? s->batch->lens : NULL;
+   if (!l)
+      return NULL;
+   l->dispatches++;
+   if (!l->deep)
+      return NULL;
+   struct kh_lens_pass *pass = lens_pass(s, KOSM_HOST_LENS_COMPUTE);
+   if (!pass)
+      return NULL;
+   pass->hash = s->compute_pipeline->library_hash;
+   void *heap = l->counters->heap;
+   if (s->lens_group) {
+      pass->start = s->lens_group->start;
+      s->lens_group->overlap = pass->overlap = true;
+   } else {
+      s->lens_group = pass;
+      kh_x_compute_timestamp(s->enc, 1, heap, pass->start);
+   }
+   return heap;
+}
+
+static inline void
+lens_dispatch_end(struct kh_stream *s, void *heap)
+{
+   if (heap)
+      kh_x_compute_timestamp(s->enc, 1, heap, 3 * s->batch->lens->counters->count - 1);
+}
+
 static void
 end_encoder(struct kh_stream *s)
 {
@@ -4065,6 +4139,14 @@ end_encoder(struct kh_stream *s)
              s->rp_sig.stencil.eff_store != MTL_STORE_ACTION_UNKNOWN)
             kh_x_stencil_store(s->enc, s->rp_sig.stencil.eff_store);
       }
+      if (s->lens_render) {
+         void *heap = s->batch->lens->counters->heap;
+         uint32_t start = s->lens_render->start;
+         kh_x_render_timestamp(s->enc, 1, MTL_RENDER_STAGE_VERTEX, heap, start + 1);
+         kh_x_render_timestamp(s->enc, 1, MTL_RENDER_STAGE_FRAGMENT, heap, start + 2);
+         s->lens_render = NULL;
+      }
+      s->lens_group = NULL;
       const struct kh_common_enc_imps *ci = stream_common_imps(s);
       if (__builtin_expect(ci && ci->end_encoding, 1))
          ci->end_encoding(s->enc, ci->sel_end_encoding);
@@ -4871,8 +4953,11 @@ render_begin(struct kh_stream *s)
          err = KOSM_ERR_RANGE;
       } else {
          s->enc_kind = 1;
-         if (s->batch && s->batch->lens)
+         if (s->batch && s->batch->lens) {
             s->batch->lens->renders++;
+            if (s->batch->lens->deep)
+               lens_render_begin(s, b->width, b->height);
+         }
          atomic_fetch_add_explicit(&s->c->render_passes_made, 1, memory_order_relaxed);
          if (s->batch)
             s->batch->encoders++;
@@ -5270,6 +5355,8 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_RANGE;
       }
       const uint32_t after = as_stages(s, b->after), before = as_stages(s, b->before);
+      if (after & before & MTL_STAGE_DISPATCH)
+         s->lens_group = NULL;
       if (arg == KOSM_BARRIER_STAGES && late_barrier() && s->q) {
          s->held_after = after;
          s->held_before = before;
@@ -5677,6 +5764,7 @@ stream_record(struct kh_stream *s, bool *end)
          return arg & ~7u ? KOSM_ERR_OP : KOSM_ERR_RANGE;
       const struct kosm_s_draw *d = (const void *)rec;
       if (draw_ready(s, &draw_err) && d->instance_count) { /* Metal takes no draw of none */
+         lens_draw(s);
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->draw_primitives, 1))
             ri->draw_primitives(s->enc, ri->sel_draw_primitives, arg,
@@ -5695,6 +5783,7 @@ stream_record(struct kh_stream *s, bool *end)
          return arg & ~7u ? KOSM_ERR_OP : KOSM_ERR_RANGE;
       const struct kosm_s_draw_short *d = (const void *)rec;
       if (draw_ready(s, &draw_err)) {
+         lens_draw(s);
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->draw_primitives, 1))
             ri->draw_primitives(s->enc, ri->sel_draw_primitives, arg,
@@ -5721,6 +5810,7 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_RANGE;
       const struct kosm_s_draw_indexed *d = (const void *)rec;
       if (draw_ready(s, &draw_err) && d->instance_count) {
+         lens_draw(s);
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->draw_indexed, 1))
             ri->draw_indexed(s->enc, ri->sel_draw_indexed, arg & 7,
@@ -5750,6 +5840,7 @@ stream_record(struct kh_stream *s, bool *end)
       if (d->first_byte > s->index_len[slot])
          return KOSM_ERR_RANGE;
       if (draw_ready(s, &draw_err)) {
+         lens_draw(s);
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->draw_indexed, 1))
             ri->draw_indexed(s->enc, ri->sel_draw_indexed, arg & 7,
@@ -5782,13 +5873,13 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_NONE;         /* nothing to do, and Metal takes none of it */
       const struct mtl_size grid = {d->grid[0], d->grid[1], d->grid[2]};
       const struct mtl_size lsz = {d->local[0], d->local[1], d->local[2]};
+      void *lens_heap = lens_dispatch_begin(s);
       const struct kh_compute_enc_imps *ci = s->compute_imps;
       if (__builtin_expect(ci && ci->dispatch_threads, 1))
          ci->dispatch_threads(s->enc, ci->sel_dispatch_threads, grid, lsz);
       else
          mtl_dispatch_threads(s->enc, grid, lsz);
-      if (s->batch && s->batch->lens)
-         s->batch->lens->dispatches++;
+      lens_dispatch_end(s, lens_heap);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_COPY_BUFFER: {
@@ -5926,6 +6017,7 @@ stream_record(struct kh_stream *s, bool *end)
       if (err)
          return err;
       if (draw_ready(s, &draw_err)) {
+         lens_draw(s);
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->draw_indirect, 1))
             ri->draw_indirect(s->enc, ri->sel_draw_indirect, arg, ind);
@@ -5945,6 +6037,7 @@ stream_record(struct kh_stream *s, bool *end)
       if (err)
          return err;
       if (draw_ready(s, &draw_err)) {
+         lens_draw(s);
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->draw_indexed_indirect, 1))
             ri->draw_indexed_indirect(s->enc, ri->sel_draw_indexed_indirect,
@@ -5982,6 +6075,7 @@ stream_record(struct kh_stream *s, bool *end)
          return err;
       if (!compute_ready(s, groups ? (uint64_t)d->local[0] * d->local[1] * d->local[2] : 0, &err))
          return err;
+      void *lens_heap = lens_dispatch_begin(s);
       const struct kh_compute_enc_imps *ci = s->compute_imps;
       if (groups) {
          const struct mtl_size lsz = {d->local[0], d->local[1], d->local[2]};
@@ -5993,8 +6087,7 @@ stream_record(struct kh_stream *s, bool *end)
       } else {
          mtl_dispatch_threads_with_indirect_buffer(s->enc, ind);
       }
-      if (s->batch && s->batch->lens)
-         s->batch->lens->dispatches++;
+      lens_dispatch_end(s, lens_heap);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_VISIBILITY_MODE: { /* 1.3 */
@@ -6245,6 +6338,7 @@ stream_record(struct kh_stream *s, bool *end)
          return err;
       if (!d->grid[0] || !d->grid[1] || !d->grid[2])
          return KOSM_ERR_NONE;         /* nothing to do, and Metal takes none of it */
+      void *lens_heap = lens_dispatch_begin(s);
       const struct kh_compute_enc_imps *ci = s->compute_imps;
       if (__builtin_expect(ci && ci->dispatch_groups, 1))
          ci->dispatch_groups(s->enc, ci->sel_dispatch_groups,
@@ -6253,8 +6347,7 @@ stream_record(struct kh_stream *s, bool *end)
       else
          kh_x_dispatch_groups(s->enc, d->grid[0], d->grid[1], d->grid[2],
                               d->local[0], d->local[1], d->local[2]);
-      if (s->batch && s->batch->lens)
-         s->batch->lens->dispatches++;
+      lens_dispatch_end(s, lens_heap);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_FILL_MODE: { /* 1.4 */
@@ -6281,8 +6374,10 @@ stream_record(struct kh_stream *s, bool *end)
       if (otg > GROUP_MOST || !mtg || mtg > GROUP_MOST)
          return KOSM_ERR_RANGE;
       if (mesh_ready(s, otg, mtg, &draw_err) &&
-          d->grid[0] && d->grid[1] && d->grid[2])
+          d->grid[0] && d->grid[1] && d->grid[2]) {
+         lens_draw(s);
          kh_x_draw_mesh(s->enc, d->grid, d->object_tg, d->mesh_tg);
+      }
       return draw_err;
    }
    case KOSM_OP_S_DRAW_MESH_INDIRECT: { /* 1.10 */
@@ -6299,8 +6394,10 @@ stream_record(struct kh_stream *s, bool *end)
       uint32_t err = addr_check(s, ind, 12);
       if (err)
          return err;
-      if (mesh_ready(s, otg, mtg, &draw_err))
+      if (mesh_ready(s, otg, mtg, &draw_err)) {
+         lens_draw(s);
          kh_x_draw_mesh_indirect(s->enc, ind, d->object_tg, d->mesh_tg);
+      }
       return draw_err;
    }
    case KOSM_OP_S_MULTI_PREPARE: {
@@ -6353,6 +6450,8 @@ stream_record(struct kh_stream *s, bool *end)
       const bool whole = draw && kosm_host_pipeline_multi(s->render_pipeline->pl);
       const uint32_t err =
          kh_multi_draw(s->q, s->commit_no, s->enc, arg, draw, whole, &drawn);
+      if (!err && drawn && draw)
+         lens_draw(s);
       if (!err && !drawn) {
          atomic_fetch_add(&c->host->st.refusals, 1);
          kh_lens_skip(c, s->q->index, s->commit_no, op, KOSM_HOST_LENS_SKIP_MULTI,
@@ -6634,6 +6733,7 @@ commit_drop(struct kh_queue *q, const struct kh_work *w)
 static void
 part_feedback(struct mtl_feedback_data *d)
 {
+   kh_metal_feedback(d->user_data);
    struct kh_allocator *a = d->user_data;
    struct kh_parts *p = a->parts;
    dispatch_group_t early = p->early;
@@ -6706,6 +6806,7 @@ commit_part(struct kh_stream *s)
    mtl_end_command_buffer(s->cmd);
    q->cur_alloc->lens_part = b->lens ? ++b->lens->parts : 0;
    q->cur_alloc->lens_submit = b->lens ? kh_now_ns() : 0;
+   kh_metal_submit(q->cur_alloc);
    mtl_command_queue_commit(q->mtl_queue, b->cmds, b->count, opt);
    mtl_release(opt);
    /* a committed command buffer may begin again at once, its allocator only
@@ -6722,6 +6823,7 @@ commit_part(struct kh_stream *s)
 static void
 feedback(struct mtl_feedback_data *d)
 {
+   kh_metal_feedback(d->user_data);
    struct kh_feedback *f0 = d->user_data;
    struct kh_ctx *ctx = f0->ctx;
    const uint32_t queue = f0->queue;
@@ -6921,6 +7023,7 @@ kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
    mtl_commit_options *opt = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(opt, feedback, f0);
    kh_lens_submit(q, first_no, n);
+   kh_metal_submit(f0);
    mtl_command_queue_commit(q->mtl_queue, q->coalesce.cmds, cmd_count, opt);
    if (q->show_event) {
       mtl_signal_event(q->mtl_queue, q->show_event, last_no);
@@ -6942,10 +7045,14 @@ kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
 static inline struct kh_lens_commit *
 lens_begin(struct kh_queue *q, const struct kh_work *w, uint64_t encode)
 {
-   if (!w->lens_read || !kh_lens_config(q->ctx->host))
+   if (!w->lens_read)
+      return NULL;
+   uint64_t config = kh_lens_config(q->ctx->host);
+   if (!config)
       return NULL;
    struct kh_lens_commit *l = &q->fb[w->commit_no % KH_WINDOW].lens;
-   *l = (struct kh_lens_commit){.no = w->commit_no, .read = w->lens_read, .encode = encode};
+   *l = (struct kh_lens_commit){.no = w->commit_no, .read = w->lens_read, .encode = encode,
+                                .deep = !kh_no_gpu && kh_lens_deep(config, q->ctx->pid)};
    return l;
 }
 
@@ -7295,6 +7402,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    mtl_commit_options *opt = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(opt, feedback, f);
    kh_lens_submit(q, w->commit_no, 1);
+   kh_metal_submit(f);
    mtl_command_queue_commit(q->mtl_queue, batch.cmds, batch.count, opt);
    if (q->show_event) {
       mtl_signal_event(q->mtl_queue, q->show_event, w->commit_no);

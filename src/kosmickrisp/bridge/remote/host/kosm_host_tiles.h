@@ -242,6 +242,7 @@ tiles_submit(struct kh_queue *q, const struct kh_work *w, bool (^update)(id<MTL4
    uint64_t no = w->commit_no;
    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
       (void)cb; (void)alloc; (void)event;
+      kh_metal_feedback(&ctx->q[index].fb[no % KH_WINDOW]);
       kh_commit_complete(ctx, index, no, flags, (uint32_t)result.error.code,
                          result.GPUStartTime, result.GPUEndTime,
                          result.GPUStartTime, result.GPUEndTime);
@@ -257,6 +258,7 @@ tiles_submit(struct kh_queue *q, const struct kh_work *w, bool (^update)(id<MTL4
    [queue signalEvent:event value:++passed];
    [queue waitForEvent:event value:passed];
    kh_lens_submit(q, no, 1);
+   kh_metal_submit(&q->fb[no % KH_WINDOW]);
    [queue commit:&cb count:1 options:opts];
    if (q->show_event) {
       [queue signalEvent:(id<MTLEvent>)q->show_event value:w->commit_no];
