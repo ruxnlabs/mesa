@@ -68,6 +68,8 @@ ctx_detach(struct kosm_host *h, struct kh_ctx *c)
       }
    c->close_begin = kh_now_ns();
    c->close_left = ctx_outstanding(c);
+   if (c->close_left)
+      lens_report(c, "close", 0, NULL);
    c->close_parts = atomic_load_explicit(&c->parts_done, memory_order_relaxed);
    c->close_deadline = c->close_begin + CLOSE_LIMIT_NS;
 }
@@ -217,6 +219,8 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
          q->show_event = NULL;
       }
    }
+   if (c->close_left)
+      lens_report(c, "close", 0, NULL);
    /* Even on timeout a callback that published a completion can still be
     * using the host outside compl_lock. Later callbacks only touch c. */
    ctx_mark_gone(c);
@@ -323,9 +327,11 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
              (unsigned long long)c->range_buffer_bytes_made, c->ranges_made,
              (unsigned long long)c->range_bytes_made);
    }
-   if (done)
+   if (done) {
+      for (uint32_t i = 0; i < c->queues; i++)
+         free(c->q[i].lens_slots);
       free(c);
-   else
+   } else
       kh_log(h, KOSM_HOST_LOG_WARN,
              "ctx %u (pid %u): commits still running %.1f s after its close; "
              "its %zu bytes are kept for their completions",

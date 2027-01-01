@@ -486,6 +486,7 @@ kh_refuse_text(struct kh_ctx *c, uint32_t err, uint64_t pos, uint32_t op,
       if (c->q[i].done_waiting)
          pthread_cond_signal(&c->q[i].done_cond);
    pthread_mutex_unlock(&c->compl_lock);
+   lens_report(c, "refused", err, NULL);
    kh_ctx_compile_wake(c);
    kh_vk_ctx_wake(c);
    /* Wake started encode threads (and unblock any unstarted queue's show_event)
@@ -675,8 +676,8 @@ kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
       const uint64_t no = first_no + m;
       if (no <= q->done_upto)
          continue;
-      struct kh_lens_commit *l = no - q->done_upto <= KH_WINDOW ? &q->fb[no % KH_WINDOW].lens : NULL;
-      if (__builtin_expect((l && l->read) || error, 0)) {
+      struct kh_lens_commit *l = no - q->done_upto <= KH_WINDOW ? q->fb[no % KH_WINDOW].lens : NULL;
+      if (__builtin_expect(l || error, 0)) {
          bool gone = atomic_load_explicit(&c->gone, memory_order_relaxed);
          /* The first incomplete number holds back done_upto and slot
           * reuse for this whole batch. Drop the lock only once. */
@@ -684,9 +685,9 @@ kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
          pthread_mutex_unlock(&c->compl_lock);
          for (; m < count; m++) {
             uint64_t at = first_no + m;
-            l = at - done <= KH_WINDOW ? &q->fb[at % KH_WINDOW].lens : NULL;
-            if ((l && l->read) || error)
-               lens_complete(q, at, l && l->read ? l : NULL, gone, error, gpu_start, gpu_end);
+            l = at - done <= KH_WINDOW ? q->fb[at % KH_WINDOW].lens : NULL;
+            if (l || error)
+               lens_complete(q, at, l, gone, error, gpu_start, gpu_end);
          }
          pthread_mutex_lock(&c->compl_lock);
          break;

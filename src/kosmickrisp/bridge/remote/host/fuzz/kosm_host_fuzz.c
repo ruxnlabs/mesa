@@ -37,6 +37,7 @@
  *                                                     model, their heaps' lives, two queues, refusals
  *                                                     (all without an argument)
  *        kosm_host_fuzz lens                          host observations, GPU times and refusals
+ *        kosm_host_fuzz lens-late                     close with deep measurements outstanding
  *        kosm_host_fuzz lens-cost [rounds [count [order]]]  one dispatch a commit (order 012
  *                                                     for off, light, deep). Run with -O2 and
  *                                                     without a sanitizer for timings.
@@ -632,6 +633,7 @@ static void region_rec(struct kosm_k_region_new *r, uint32_t index, uint32_t id,
 
 static _Atomic uint64_t fuzz_ctx_unmaps[KOSM_MAX_CONTEXTS];
 static int fuzz_doorbell_fd = -1;
+static kosm_host_show_wait_fn test_show_wait;
 
 static void
 unmap_cb(void *user, uint32_t ctx, uint32_t region, void *ptr, uint64_t size)
@@ -688,6 +690,7 @@ start_helper(bool gpu)
    cfg.log_level = log_level;
    cfg.archive_path = "";
    cfg.show = show_cb;
+   cfg.show_wait = test_show_wait;
    cfg.display = display_cb;
    H = kosm_host_start(&cfg);
    if (!H)
@@ -3804,6 +3807,8 @@ main(int argc, char **argv)
       return test_multi(argc - 2, argv + 2);
    if (!strcmp(argv[1], "tiles"))
       return test_tiles(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "lens-late"))
+      return test_lens_late();
    if (!strcmp(argv[1], "lens-cost"))
       return test_lens_cost(argc - 2, argv + 2);
    if (!strcmp(argv[1], "lens"))

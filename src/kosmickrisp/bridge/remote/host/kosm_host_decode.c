@@ -5541,6 +5541,8 @@ stream_record(struct kh_stream *s, bool *end)
       if (!p)
          return KOSM_ERR_ID;
       (void)stream_obj_wait(s, p);
+      if (s->batch && s->batch->lens)
+         s->batch->lens->pipeline = id;
       if (p != s->render_pipeline || !s->render_pipeline_set) {
          s->render_pipeline = p;
          s->render_pipeline_set = false;
@@ -5556,6 +5558,8 @@ stream_record(struct kh_stream *s, bool *end)
       if (!p)
          return KOSM_ERR_ID;
       (void)stream_obj_wait(s, p);
+      if (s->batch && s->batch->lens)
+         s->batch->lens->pipeline = id;
       s->compute_pipeline = p;
       s->compute_pipeline_set = false;
       return KOSM_ERR_NONE;
@@ -6806,6 +6810,8 @@ commit_part(struct kh_stream *s)
    mtl_end_command_buffer(s->cmd);
    q->cur_alloc->lens_part = b->lens ? ++b->lens->parts : 0;
    q->cur_alloc->lens_submit = b->lens ? kh_now_ns() : 0;
+   if (b->lens)
+      kh_lens_prefix(q, b->lens, q->cur_alloc->lens_submit);
    kh_metal_submit(q->cur_alloc);
    mtl_command_queue_commit(q->mtl_queue, b->cmds, b->count, opt);
    mtl_release(opt);
@@ -7050,8 +7056,15 @@ lens_begin(struct kh_queue *q, const struct kh_work *w, uint64_t encode)
    uint64_t config = kh_lens_config(q->ctx->host);
    if (!config)
       return NULL;
-   struct kh_lens_commit *l = &q->fb[w->commit_no % KH_WINDOW].lens;
+   if (!q->lens_slots) {
+      q->lens_slots = calloc(KH_WINDOW, sizeof(*q->lens_slots));
+      if (!q->lens_slots)
+         return NULL;
+   }
+   uint32_t slot = w->commit_no % KH_WINDOW;
+   struct kh_lens_commit *l = q->fb[slot].lens = &q->lens_slots[slot];
    *l = (struct kh_lens_commit){.no = w->commit_no, .read = w->lens_read, .encode = encode,
+                                .flags = w->flags, .streams = w->count,
                                 .deep = !kh_no_gpu && kh_lens_deep(config, q->ctx->pid)};
    return l;
 }

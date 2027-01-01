@@ -1088,6 +1088,7 @@ kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch, bool reset)
    if (lens) {
       lens->parts++;
       submit = kh_now_ns();
+      kh_lens_prefix(q, lens, submit);
    }
    kh_metal_submit(batch);
    [queue commit:(id<MTL4CommandBuffer> *)batch->cmds count:batch->count options:opts];

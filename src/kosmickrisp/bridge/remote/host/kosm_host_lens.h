@@ -147,6 +147,77 @@ lens_ns(double seconds)
    return seconds > 0 && seconds < 0x1p64 / 1e9 ? (uint64_t)(seconds * 1e9) : 0;
 }
 
+/* Newest submissions first, across all queues of one context. A commit
+ * submitted in parts has one entry which moves up with each part. Only
+ * the snapshot is shared. No lock is held across Metal or the log hook. */
+static void
+lens_unlink(struct kh_lens_pending *p)
+{
+   if (p->link) {
+      *p->link = p->next;
+      if (p->next)
+         p->next->link = p->link;
+      p->link = NULL;
+   }
+}
+
+static void
+lens_track(struct kh_queue *q, struct kh_lens_commit *l, uint64_t submit)
+{
+   struct kh_lens_pending *p = &l->pending;
+   lens_unlink(p);
+   p->summary = (struct kh_lens_summary){
+      .no = l->no, .submit = submit, .queue = q->index, .flags = l->flags,
+      .streams = l->streams, .pipeline = l->pipeline, .renders = l->renders,
+      .dispatches = l->dispatches, .parts = l->parts,
+   };
+   p->link = &q->ctx->lens_pending;
+   p->next = *p->link;
+   if (p->next)
+      p->next->link = &p->next;
+   *p->link = p;
+}
+
+void
+kh_lens_prefix(struct kh_queue *q, struct kh_lens_commit *l, uint64_t submit)
+{
+   os_unfair_lock_lock(&q->ctx->lens_lock);
+   lens_track(q, l, submit);
+   os_unfair_lock_unlock(&q->ctx->lens_lock);
+}
+
+/* Once per context. Include the failing submission even if another queue
+ * has more than sixteen newer ones. The caller owns the context or holds
+ * callbacks and checked gone before leaving compl_lock. */
+static void
+lens_report(struct kh_ctx *c, const char *reason, uint32_t error,
+            const struct kh_lens_pending *failed)
+{
+   if (!kh_lens_config(c->host))
+      return;
+   struct kh_lens_summary last[16];
+   uint32_t n = 0;
+   os_unfair_lock_lock(&c->lens_lock);
+   if (!c->lens_logged) {
+      if (failed && failed->link)
+         last[n++] = failed->summary;
+      for (struct kh_lens_pending *p = c->lens_pending; p && n < 16; p = p->next)
+         if (p != failed)
+            last[n++] = p->summary;
+      c->lens_logged = n != 0;
+   }
+   os_unfair_lock_unlock(&c->lens_lock);
+   for (uint32_t i = 0; i < n; i++) {
+      const struct kh_lens_summary *s = &last[i];
+      kh_log(c->host, KOSM_HOST_LOG_WARN,
+             "lens: %s error=%u ctx=%u serial=%u pid=%u queue=%u commit=%llu "
+             "submit_ns=%llu flags=%#x streams=%u parts=%u renders=%u dispatches=%u pipeline=%u",
+             reason, error, c->index, c->open_serial, c->pid, s->queue,
+             (unsigned long long)s->no, (unsigned long long)s->submit,
+             s->flags, s->streams, s->parts, s->renders, s->dispatches, s->pipeline);
+   }
+}
+
 /* Parts can complete in any order, even while the next one is encoded.
  * Their callbacks carry their own immutable ordinal and submission time. */
 void
@@ -155,6 +226,8 @@ kh_lens_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
 {
    if (!submit || !kh_lens_config(q->ctx->host))
       return;
+   if (error)
+      lens_report(q->ctx, "part", error, &q->fb[no % KH_WINDOW].lens->pending);
    struct kosm_host_lens_row r = kh_lens_row(q->ctx, q->index, no, KOSM_HOST_LENS_PART);
    r.t[2] = submit;
    r.t[3] = lens_ns(start);
@@ -167,15 +240,18 @@ kh_lens_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
 void
 kh_lens_submit(struct kh_queue *q, uint64_t first, uint32_t n)
 {
-   uint64_t now = 0;
+   if (!kh_lens_config(q->ctx->host))
+      return;
+   uint64_t now = kh_now_ns();
+   os_unfair_lock_lock(&q->ctx->lens_lock);
    for (uint32_t i = 0; i < n; i++) {
-      struct kh_lens_commit *l = &q->fb[(first + i) % KH_WINDOW].lens;
-      if (l->read) {
-         if (!now)
-            now = kh_now_ns();
+      struct kh_lens_commit *l = q->fb[(first + i) % KH_WINDOW].lens;
+      if (l) {
          l->submit = now;
+         lens_track(q, l, now);
       }
    }
+   os_unfair_lock_unlock(&q->ctx->lens_lock);
 }
 
 /* The M6 took only 32 heaps, even small ones. Leave room for guest
@@ -263,6 +339,13 @@ lens_complete(struct kh_queue *q, uint64_t no, struct kh_lens_commit *l,
    struct kh_ctx *c = q->ctx;
    uint64_t config = gone ? 0 : kh_lens_config(c->host);
    struct kh_lens_counters *p = l ? l->counters : NULL;
+   if (config && error)
+      lens_report(c, "feedback", error, l ? &l->pending : NULL);
+   if (l) {
+      os_unfair_lock_lock(&c->lens_lock);
+      lens_unlink(&l->pending);
+      os_unfair_lock_unlock(&c->lens_lock);
+   }
    if (config) {
       struct kosm_host_lens_row r = kh_lens_row(c, q->index, no, KOSM_HOST_LENS_COMMIT);
       if (l) {
@@ -284,8 +367,6 @@ lens_complete(struct kh_queue *q, uint64_t no, struct kh_lens_commit *l,
       kh_lens_push(c->host, &r);
    }
    lens_put_counters(p);
-   if (l) {
-      l->counters = NULL;
-      l->read = 0;
-   }
+   if (l)
+      q->fb[no % KH_WINDOW].lens = NULL;
 }

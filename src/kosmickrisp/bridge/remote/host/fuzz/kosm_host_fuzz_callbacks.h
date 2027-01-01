@@ -66,12 +66,22 @@ irq_cb(void *user)
 }
 
 static int log_level = KOSM_HOST_LOG_WARN;
+static _Atomic uint32_t lens_lines, lens_mask, lens_described;
 static _Atomic uint32_t kept_lines;     /* "kept for their completions" */
 
 static void
 log_cb(void *user, int level, const char *line)
 {
    (void)user;
+   if (!strncmp(line, "lens: ", 6)) {
+      atomic_fetch_add(&lens_lines, 1);
+      const char *number = strstr(line, " commit=");
+      uint32_t no = number ? strtoul(number + 8, NULL, 10) : 0;
+      if (level == KOSM_HOST_LOG_WARN && no < 32)
+         atomic_fetch_or(&lens_mask, 1u << no);
+      if (strstr(line, "streams=1 parts=0 renders=1 dispatches=1 pipeline=41"))
+         atomic_fetch_add(&lens_described, 1);
+   }
    if (strstr(line, "while its ring was decoded"))
       atomic_fetch_add(&nested_lines, 1);
    if (strstr(line, "kept for their completions"))

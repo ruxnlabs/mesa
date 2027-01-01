@@ -252,13 +252,26 @@ struct kh_lens_counters {
    struct kh_lens_pass pass[KH_LENS_PASSES];
 };
 
+/* Snapshot at submission. Another queue may fail or the context close
+ * while the encoder is already working on a later part of this commit. */
+struct kh_lens_summary {
+   uint64_t no, submit;
+   uint32_t queue, flags, streams, pipeline, renders, dispatches, parts;
+};
+
+struct kh_lens_pending {
+   struct kh_lens_pending *next, **link;
+   struct kh_lens_summary summary;
+};
+
 /* Kept with the feedback slot through the last part. Only the encode
  * thread writes this, and feedback takes it before advancing done_upto. */
 struct kh_lens_commit {
    uint64_t no, read, encode, submit;
-   uint32_t renders, dispatches, parts;
+   uint32_t renders, dispatches, parts, flags, streams, pipeline;
    bool deep;
    struct kh_lens_counters *counters;
+   struct kh_lens_pending pending;     /* under the context's lens_lock */
 };
 
 struct kh_batch {
@@ -533,7 +546,7 @@ struct kh_allocator {
 };
 
 struct kh_feedback {
-   struct kh_lens_commit lens;
+   struct kh_lens_commit *lens;
    struct kh_ctx *ctx;
    struct kh_allocator *allocator;
    struct kh_parts *parts;            /* of the batch's first commit, or NULL */
@@ -652,6 +665,7 @@ struct kh_queue {
    uint32_t done_error[KH_WINDOW];
    uint64_t done_start[KH_WINDOW], done_end[KH_WINDOW];
    struct kh_late_done *late, *late_tail; /* skipped commits past the window, in order */
+   struct kh_lens_commit *lens_slots; /* allocated by the encoder on first use */
    struct kh_feedback fb[KH_WINDOW];  /* fixed per-in-flight feedback slots (commit_no % KH_WINDOW) */
    struct kh_as2_taken *taken, **taken_tail; /* RT v2 builds of commits not completed (ctx->compl_lock) */
 };
@@ -789,6 +803,9 @@ struct kh_ctx {
    void *residency;
    struct kh_queue q[KOSM_MAX_QUEUES];
 
+   os_unfair_lock lens_lock;           /* leaf, held only to link or copy submissions */
+   struct kh_lens_pending *lens_pending;
+   bool lens_logged;
    pthread_mutex_t compl_lock;        /* completions, consumed, graves, pipe_jobs */
    _Atomic bool has_graves;           /* true while graves != NULL (updated under compl_lock) */
    _Atomic uint64_t reap_seq;         /* bumped under compl_lock on bury / done_upto / encoded_pos */
@@ -1022,6 +1039,7 @@ void kh_lens_skip(struct kh_ctx *c, uint32_t queue, uint64_t no, uint32_t op,
                   uint32_t reason, uint32_t id, uint32_t count);
 void kh_lens_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
                   uint32_t error, double start, double end);
+void kh_lens_prefix(struct kh_queue *q, struct kh_lens_commit *l, uint64_t submit);
 void kh_lens_submit(struct kh_queue *q, uint64_t first, uint32_t n);
 void kh_raise_irq(struct kosm_host *h);
 void kh_maybe_irq_index(struct kosm_host *h, uint32_t index, uint32_t bits);

@@ -182,6 +182,20 @@ lens_skipped(struct kh_ctx *c)
    puts("PASS lens skip: refused library, pipeline and omitted dispatch");
 }
 
+/* Let the producer close between the request and its answer. The display
+ * owns the event, and Lens must retain only numbers about its producer. */
+static _Atomic uint64_t lens_display_seq;
+
+static void
+lens_show_wait(void *user, uint32_t mapping, uint32_t width, uint32_t height,
+               uint32_t pitch, uint32_t format, uint64_t seq, void *event, uint64_t value)
+{
+   if (!event || value != 18 || mapping != 7)
+      fail("lens: missing show wait");
+   mtl_release(event);
+   atomic_store(&lens_display_seq, seq);
+}
+
 static void
 lens_display(struct kh_ctx *c)
 {
@@ -202,21 +216,58 @@ lens_display(struct kh_ctx *c)
    kput_raw(&show, sizeof(show));
    kh_x_signal_event_cpu(kh_obj_get(c, 1, KH_SHARED_EVENT)->mtl, 1);
    lens_wait_done(c, 18);
+   uint32_t pid = c->pid, serial = c->open_serial;
+   if (atomic_load(&lens_display_seq) != show_seq)
+      fail("lens: missed show callback");
+   ctx_close_at(ctx, serial);
+   kosm_host_shown(H, show_seq, 1);
    struct kosm_host_lens_row r;
    unsigned waits = 0, shows = 0, answers = 0;
    while (kosm_host_lens_read(H, &r, 1, NULL)) {
       if (r.kind == KOSM_HOST_LENS_WAIT && r.pid == other->pid &&
-          r.commit_no == 1 && r.a == ((uint64_t)ctx << 48 | c->open_serial) && r.b == 18)
+          r.commit_no == 1 && r.a == ((uint64_t)ctx << 48 | serial) && r.b == 18)
          waits++;
-      if (r.pid == c->pid && r.commit_no == 18 && r.a == show_seq) {
+      if (r.pid == pid && r.ctx == ctx && r.open_serial == serial &&
+          r.commit_no == 18 && r.a == show_seq) {
          shows += r.kind == KOSM_HOST_LENS_SHOW && r.b == 7;
-         answers += r.kind == KOSM_HOST_LENS_SHOWN;
+         answers += r.kind == KOSM_HOST_LENS_SHOWN && r.b == 1;
       }
    }
    if (waits != 1 || shows != 1 || answers != 1)
       fail("lens: wait or show attribution");
    ctx_close_at(59, 715);
    puts("PASS lens wait and show: producer and consumer identities");
+}
+
+/* Complete synthetic submissions out of order. An error that loses the
+ * context reports only the uncompleted ones, including the failing one.
+ * Disabling Lens while those same commits run must silence the report. */
+static void
+lens_lost(void)
+{
+   for (uint32_t off = 0; off < 2; off++) {
+      struct kh_ctx *c = ctx_open_at(62, 200ull << 20, 730 + off, 64u << 10);
+      struct kh_queue *q = &c->q[0];
+      struct kh_lens_commit l[3] = {0};
+      q->handed = 3;
+      kosm_host_lens_set(H, KOSM_HOST_LENS_LIGHT, 0);
+      for (uint32_t i = 0; i < 3; i++) {
+         l[i].no = i + 1;
+         l[i].read = kh_now_ns();
+         q->fb[i + 1].lens = &l[i];
+      }
+      kh_lens_submit(q, 1, 3);
+      if (off)
+         kosm_host_lens_set(H, KOSM_HOST_LENS_OFF, 0);
+      kh_commit_done(c, 0, 2, 0, 0, 0, 0);
+      kh_commit_done(c, 0, 1, 0, MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED, 0, 0);
+      kh_commit_done(c, 0, 3, 0, 0, 0, 0);
+      if (ld32(&c->hdr->state) != KOSM_STATE_LOST || atomic_load(&lens_lines) != 2 ||
+          atomic_load(&lens_mask) != ((1u << 1) | (1u << 3)))
+         fail("lens: wrong outstanding commits after error");
+      ctx_close_at(62, 730 + off);
+   }
+   puts("PASS lens lost: error, out-of-order completion and off");
 }
 
 static void lens_deep(void);
@@ -226,14 +277,15 @@ test_lens(void)
 {
    setenv("GUESTHOUSE_KOSM_COALESCE", "4", 1);
    setenv("GUESTHOUSE_KOSM_SPLIT_ENCODERS", "32", 1);
+   test_show_wait = lens_show_wait;
    start_helper(true);
    struct kh_ctx *c = ctx_open_at(60, 64ull << 20, 714, PARTS_BYTES);
    lens_ring(c);
    lens_parts(c);
    lens_skipped(c);
    lens_display(c);
-   ctx_close_at(60, 714);
    lens_deep();
+   lens_lost();
    kosm_host_stop(H);
    return 0;
 }
@@ -424,6 +476,47 @@ lens_deep(void)
    ctx_close_at(61, 721);
    printf("PASS lens deep: pid, timestamps, overlap, render merge %u, cap and reuse\n",
           kh_rp_merge_enabled());
+}
+
+/* Keep more than sixteen commits, including real counter heaps, behind
+ * an event across host teardown. Their late callbacks must touch no host. */
+static int
+test_lens_late(void)
+{
+   enum { N = 20 };
+   setenv("GUESTHOUSE_KOSM_AHEAD", "128", 1);
+   start_helper(true);
+   struct kh_ctx *c = ctx_open_at(61, 160ull << 20, 733, 8u << 20);
+   lens_objects(c);
+   lens_stream(c, 1, 1, false);
+   parts_event(c->index);
+   parts_wait_event(c->index, 1);
+   kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, c->pid);
+   for (uint32_t i = 1; i <= N; i++)
+      parts_commit(c->index, i, 0);
+   rflush_head(c->index);
+   ctx_consumed(c->index);
+   if (ctx_dead(c) || ld(&c->q[0].done_upto))
+      fail("lens late: work did not wait");
+   void *event = mtl_retain(kh_obj_get(c, 1, KH_SHARED_EVENT)->mtl);
+   kosm_host_stop(H);
+   if (!atomic_load(&kept_lines) || ld(&c->q[0].done_upto) || atomic_load(&lens_lines) != 16 ||
+       atomic_load(&lens_mask) != (0xffffu << (N - 15)) || atomic_load(&lens_described) != 16)
+      fail("lens late: expected descriptions of the last sixteen submissions");
+   kh_x_signal_event_cpu(event, 1);
+   /* WAIT also kicks the host, which has already gone. */
+   for (uint32_t i = 0; i < 1000 &&
+        (ld(&c->q[0].done_upto) < N || atomic_load(&c->callbacks)); i++)
+      usleep(10000);
+   if (ld(&c->q[0].done_upto) != N || atomic_load(&c->callbacks) ||
+       c->lens_pending || !atomic_load(&c->gone))
+      fail("lens late: pending after late feedback");
+   for (uint32_t i = 1; i <= N; i++)
+      if (c->q[0].fb[i].lens)
+         fail("lens late: held feedback slot");
+   mtl_release(event);
+   puts("PASS lens late: last 16 of 20, deep feedback after host stop");
+   return 0;
 }
 
 /* One small dispatch per commit. Keep a supply of work ahead of the
