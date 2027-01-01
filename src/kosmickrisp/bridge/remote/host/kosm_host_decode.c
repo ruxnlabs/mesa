@@ -6458,6 +6458,11 @@ allocator_give(struct kh_allocator *a)
  * 2's command buffer of 122 encoders stood still for 0.45 to 0.7 ms before
  * its 82nd, whichever pass that was, in every image.
  *
+ * In parts of 32 the GPU still paused for about 0.47 ms before the last
+ * submissions of nearly every frame, in parts of 16 in one of six. That gave
+ * 262 instead of 257 frames a second at 720p, and 214 instead of 207 at
+ * 1080p. 8, 12 and 20 were about as good. A part costs the CPU about 22 us.
+ *
  * The parts are command buffers of one queue in the same order, so the
  * encoders' barriers hold across them. For the guest there is still one
  * commit: it completes when its last part and all before have, with the

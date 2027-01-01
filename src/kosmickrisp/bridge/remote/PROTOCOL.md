@@ -992,7 +992,7 @@ its pipeline's `maxTotalThreadsPerThreadgroup` is skipped and counted in `refusa
 encode thread waits for is built first at user-initiated QoS. A refused context's handed commits
 that were not yet submitted complete with `NOT_PERMITTED` without running, so its frees and close are
 answered. A long commit is submitted in parts while it is encoded (`GUESTHOUSE_KOSM_SPLIT_ENCODERS`
-encoders each, 32 by default, 0 for whole commits): one refused on the way has run up to its last
+encoders each, 16 by default, 0 for whole commits): one refused on the way has run up to its last
 submitted part, and completes, with an error, only when those parts have. A pass's raster
 sample count is its attachments'; a draw whose pipeline's sample count differs is skipped (a pass
 count of 1 under 4-sample pipelines restarted the Mac's GPU in the CTS's renderpass group). A draw
