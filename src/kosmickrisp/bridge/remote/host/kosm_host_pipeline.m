@@ -218,6 +218,7 @@ struct kosm_host_pipelines {
 };
 
 struct kosm_host_pipeline {
+   struct kosm_host_pipe_note *note;
    _Atomic int refs;
    _Atomic int state;
    void *object;                  /* +1, CFBridgingRetain'd */
@@ -1422,6 +1423,16 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
       dispatch_semaphore_signal(p->slots);
    large_ended(p, pl);
    uint64_t took = now_ns() - pl->start_ns;
+   if (pl->note) {
+      struct kosm_host_pipe_note *n = pl->note;
+      n->row.t[1] = pl->start_ns;
+      n->row.t[2] = pl->start_ns + took;
+      if (!object)
+         n->row.what |= KOSM_HOST_LENS_PIPE_FAILED;
+      n->emit(n->host, &n->row);
+      free(n);
+      pl->note = NULL;
+   }
    atomic_fetch_add(&p->st.build_ns, took);
    max_store(&p->st.build_max_ns, took);
    trace_record_built(p, pl, what, took);
@@ -1710,6 +1721,14 @@ struct kosm_host_pipeline *
 kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_create_render_pipeline *rec,
                          mtl_function_descriptor *vertex, mtl_function_descriptor *fragment)
 {
+   return kosm_host_pipeline_render_note(p, rec, vertex, fragment, NULL);
+}
+
+struct kosm_host_pipeline *
+kosm_host_pipeline_render_note(struct kosm_host_pipelines *p, const struct kosm_create_render_pipeline *rec,
+                               mtl_function_descriptor *vertex, mtl_function_descriptor *fragment,
+                               struct kosm_host_pipe_note *note)
+{
    struct kosm_create_render_pipeline r = *rec;
    MTL4FunctionDescriptor *vs = (__bridge MTL4FunctionDescriptor *)vertex;
    MTL4FunctionDescriptor *fs = (__bridge MTL4FunctionDescriptor *)fragment;
@@ -1725,10 +1744,12 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
          kosm_host_pipeline_retain(hit);
          os_unfair_lock_unlock(&p->recent_lock);
          atomic_fetch_add(&p->st.render_hits, 1);
+         free(note);
          return hit;
       }
    }
    struct kosm_host_pipeline *pl = pipeline_new(p);
+   pl->note = note;
    trace_init(p, pl, r.id, "render", r.vertex, r.fragment, 0, vs, fs, nil);
    pl->start = ^{
       @autoreleasepool {
@@ -1800,7 +1821,17 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
                        mtl_function_descriptor *object_fn, mtl_function_descriptor *mesh_fn,
                        mtl_function_descriptor *fragment_fn)
 {
+   return kosm_host_pipeline_mesh_note(p, rec, object_fn, mesh_fn, fragment_fn, NULL);
+}
+
+struct kosm_host_pipeline *
+kosm_host_pipeline_mesh_note(struct kosm_host_pipelines *p, const struct kosm_create_mesh_pipeline *rec,
+                             mtl_function_descriptor *object_fn, mtl_function_descriptor *mesh_fn,
+                             mtl_function_descriptor *fragment_fn,
+                             struct kosm_host_pipe_note *note)
+{
    struct kosm_host_pipeline *pl = pipeline_new(p);
+   pl->note = note;
    struct kosm_create_mesh_pipeline r = *rec;
    MTL4FunctionDescriptor *os = (__bridge MTL4FunctionDescriptor *)object_fn;
    MTL4FunctionDescriptor *ms = (__bridge MTL4FunctionDescriptor *)mesh_fn;
@@ -1950,6 +1981,14 @@ struct kosm_host_pipeline *
 kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_create_compute_pipeline *rec,
                           mtl_function_descriptor *function)
 {
+   return kosm_host_pipeline_compute_note(p, rec, function, NULL);
+}
+
+struct kosm_host_pipeline *
+kosm_host_pipeline_compute_note(struct kosm_host_pipelines *p, const struct kosm_create_compute_pipeline *rec,
+                                mtl_function_descriptor *function,
+                                struct kosm_host_pipe_note *note)
+{
    uint32_t max_threads = rec->max_threads;
    MTL4FunctionDescriptor *fn = (__bridge MTL4FunctionDescriptor *)function;
    if (p->dump)
@@ -1963,10 +2002,12 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
          kosm_host_pipeline_retain(hit);
          os_unfair_lock_unlock(&p->recent_lock);
          atomic_fetch_add(&p->st.compute_hits, 1);
+         free(note);
          return hit;
       }
    }
    struct kosm_host_pipeline *pl = pipeline_new(p);
+   pl->note = note;
    trace_init(p, pl, rec->id, "compute", rec->function, 0, 0, fn, nil, nil);
    pl->large_bytes = library_large(fn);
    /* A guest that wants to be told waits itself, where no encode thread shows it. */

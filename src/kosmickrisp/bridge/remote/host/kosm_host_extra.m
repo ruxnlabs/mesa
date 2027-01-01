@@ -1040,8 +1040,13 @@ kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch, bool reset)
       return false;
    }
    __block bool ok = false;
+   __block uint64_t submit = 0;
+   struct kh_lens_commit *lens = batch->lens;
    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
       ok = result.error == nil;
+      if (lens)
+         kh_lens_part(q, lens->no, lens->parts, submit, (uint32_t)result.error.code,
+                      result.GPUStartTime, result.GPUEndTime);
       kh_gpu_record(&q->ctx->host->gpu_history, result.GPUStartTime, result.GPUEndTime);
       if (!batch->gpu_start)
          batch->gpu_start = result.GPUStartTime;
@@ -1050,6 +1055,10 @@ kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch, bool reset)
    }];
    id<MTL4CommandBuffer> cb = batch->cmds[batch->count - 1];
    [cb endCommandBuffer];
+   if (lens) {
+      lens->parts++;
+      submit = kh_now_ns();
+   }
    [queue commit:(id<MTL4CommandBuffer> *)batch->cmds count:batch->count options:opts];
    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
    dispatch_release(done);

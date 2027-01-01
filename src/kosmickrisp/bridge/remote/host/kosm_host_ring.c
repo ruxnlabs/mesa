@@ -34,6 +34,7 @@
 #include "mtl_device.h"
 #include "mtl_residency_set.h"
 #include "mtl_sync.h"
+#include "kosm_host_lens.h"
 #include "kosm_host_close.h"
 
 #define CTX_MAX_BLOCK   (64u << 20)
@@ -577,16 +578,18 @@ kh_update_consumed_locked(struct kh_ctx *c)
  * counted done. Hold callbacks while recording outside compl_lock so
  * gpu_history.lock never nests under compl_lock. */
 void
-kh_commit_gpu_time(struct kh_ctx *c, double start, double end)
+kh_commit_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
+               uint32_t error, double start, double end)
 {
-   if (!(isfinite(start) && isfinite(end) && start > 0 && end > start))
-      return;
+   struct kh_ctx *c = q->ctx;
    atomic_fetch_add_explicit(&c->callbacks, 1, memory_order_relaxed);
    pthread_mutex_lock(&c->compl_lock);
    const bool gone = atomic_load_explicit(&c->gone, memory_order_relaxed);
    pthread_mutex_unlock(&c->compl_lock);
-   if (!gone)
+   if (!gone) {
       kh_gpu_record(&c->host->gpu_history, start, end);
+      kh_lens_part(q, no, part, submit, error, start, end);
+   }
    atomic_fetch_sub_explicit(&c->callbacks, 1, memory_order_release);
 }
 
@@ -666,6 +669,27 @@ kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
          pthread_mutex_unlock(&c->compl_lock);
          kh_as2_children(c, taken, error && !kh_no_gpu);
          pthread_mutex_lock(&c->compl_lock);
+      }
+   }
+   for (uint32_t m = 0; m < count; m++) {
+      const uint64_t no = first_no + m;
+      if (no <= q->done_upto)
+         continue;
+      struct kh_lens_commit *l = no - q->done_upto <= KH_WINDOW ? &q->fb[no % KH_WINDOW].lens : NULL;
+      if (__builtin_expect((l && l->read) || error, 0)) {
+         bool gone = atomic_load_explicit(&c->gone, memory_order_relaxed);
+         /* The first incomplete number holds back done_upto and slot
+          * reuse for this whole batch. Drop the lock only once. */
+         uint64_t done = q->done_upto;
+         pthread_mutex_unlock(&c->compl_lock);
+         for (; m < count; m++) {
+            uint64_t at = first_no + m;
+            l = at - done <= KH_WINDOW ? &q->fb[at % KH_WINDOW].lens : NULL;
+            if ((l && l->read) || error)
+               lens_complete(q, at, l && l->read ? l : NULL, gone, error, gpu_start, gpu_end);
+         }
+         pthread_mutex_lock(&c->compl_lock);
+         break;
       }
    }
    const bool gone = atomic_load_explicit(&c->gone, memory_order_relaxed);
@@ -1322,6 +1346,8 @@ kosm_host_shown(struct kosm_host *h, uint64_t seq, int shown)
 {
    if (!h)
       return;
+   if (kh_lens_config(h))
+      lens_shown(h, seq, shown != 0);
    _Atomic uint64_t *word = (_Atomic uint64_t *)&h->kb->shown_seq;
    if (!shown)
       atomic_fetch_add_explicit((_Atomic uint64_t *)&h->kb->show_refused, 1,
@@ -1469,6 +1495,8 @@ show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t arg,
       return;
    }
    h->show_seq = seq;
+   if (kh_lens_config(h))
+      lens_show(h, wait_rec, seq, mapping_id);
    /* Owned surfaces already passed NEW's format-specific size and alignment
     * checks. Require the exact stored description. Mapper surfaces keep the
     * original BGRA8 record checks; the callee checks the mapper's layout. */

@@ -219,9 +219,19 @@ struct kh_as2_ctx {
 struct kh_as2_grave {
    struct kh_as2_set *set, *table;
    struct kh_as2_cell size, check;
+   uint32_t queue;
+   uint64_t commit_no;
+};
+
+/* Kept with the feedback slot through the last part. Only the encode
+ * thread writes this, and feedback takes it before advancing done_upto. */
+struct kh_lens_commit {
+   uint64_t no, read, encode, submit;
+   uint32_t renders, dispatches, parts;
 };
 
 struct kh_batch {
+   struct kh_lens_commit *lens;
    void *cmds[16];
    uint32_t count;
    void *allocator;
@@ -241,6 +251,8 @@ struct kh_obj {
    void *mtl;                         /* retained Metal object, or NULL */
    struct kosm_host_pipeline *pl;      /* pipelines */
    struct kh_tell *tell;              /* compute pipelines with KOSM_CP_TELL, set before anyone sees them */
+   uint64_t library_hash;             /* guest label only, carried through functions to pipelines */
+   uint64_t pipe_queued;
    uint32_t fn_type;                  /* functions: KH_FN_*, 0 with no library */
    /* textures */
    uint32_t width, height, depth, layers;
@@ -342,7 +354,7 @@ struct kh_work {
    uint64_t as_seq;                   /* KOSM_COMMIT_AS: its number in ring order over all queues; or 0 */
    uint64_t ring_end;                 /* ring position after the record */
    uint64_t value;
-   uint64_t t_handed;                 /* mach time the ring thread handed it */
+   uint64_t lens_read;                /* ring read, ns, 0 while off */
    union {
       struct kh_obj *event;
       struct kh_obj *sparse_buffer;
@@ -482,12 +494,15 @@ struct kh_parts;
 struct kh_allocator {
    void *mtl;
    struct kh_parts *parts;            /* of the early part encoded with it */
+   uint64_t lens_submit;
+   uint32_t lens_part;
    _Atomic bool taken;                /* by the encode thread, until Metal's feedback */
    bool used;                         /* encoded with since its reset */
    uint64_t last;                     /* q->allocator_takes when last taken */
 };
 
 struct kh_feedback {
+   struct kh_lens_commit lens;
    struct kh_ctx *ctx;
    struct kh_allocator *allocator;
    struct kh_parts *parts;            /* of the batch's first commit, or NULL */
@@ -788,7 +803,19 @@ struct kh_raise {
    uint64_t logged_ns, changes, raises, lowers;
 };
 
+#define KH_LENS_ROWS 16384u
+#define KH_LENS_SHOWS 256u
+struct kh_lens {
+   _Atomic uint64_t config;           /* pid << 32 | level */
+   os_unfair_lock lock;               /* a leaf, never under compl_lock */
+   uint32_t head, count;
+   uint64_t lost;
+   struct kosm_host_lens_row shows[KH_LENS_SHOWS];
+   struct kosm_host_lens_row rows[KH_LENS_ROWS];
+};
+
 struct kosm_host {
+   struct kh_lens lens;
    struct kosm_host_config cfg;
    struct kh_gpu_history gpu_history;
    struct kosm_device_page *dp;
@@ -933,6 +960,27 @@ void kh_as_turn_wake(struct kh_ctx *c);
 /* wake encode threads parked in KOSM_OP_QUEUE_WAIT_GATE */
 void kh_gate_wake(struct kh_ctx *c);
 uint64_t kh_now_ns(void);
+
+static inline uint64_t
+kh_lens_config(const struct kosm_host *h)
+{
+   return atomic_load_explicit(&h->lens.config, memory_order_relaxed);
+}
+
+static inline struct kosm_host_lens_row
+kh_lens_row(const struct kh_ctx *c, uint32_t queue, uint64_t no, uint32_t kind)
+{
+   return (struct kosm_host_lens_row){
+      .kind = kind, .pid = c->pid, .ctx = c->index, .queue = queue,
+      .open_serial = c->open_serial, .commit_no = no};
+}
+
+void kh_lens_push(struct kosm_host *h, const struct kosm_host_lens_row *row);
+void kh_lens_skip(struct kh_ctx *c, uint32_t queue, uint64_t no, uint32_t op,
+                  uint32_t reason, uint32_t id, uint32_t count);
+void kh_lens_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
+                  uint32_t error, double start, double end);
+void kh_lens_submit(struct kh_queue *q, uint64_t first, uint32_t n);
 void kh_raise_irq(struct kosm_host *h);
 void kh_maybe_irq_index(struct kosm_host *h, uint32_t index, uint32_t bits);
 void kh_maybe_irq(struct kh_ctx *c, uint32_t bits);
@@ -1141,7 +1189,8 @@ void *kh_x_new_tiled_buffer(void *device, uint64_t size);
 void *kh_x_new_tiled_texture(void *device, const struct kosm_create_texture *t, uint64_t *layout);
 bool kh_x_tiles_own(void *device, void *own[2]);
 bool kh_x_tiles_commit(struct kh_queue *q, const struct kh_work *w);
-void kh_commit_gpu_time(struct kh_ctx *c, double start, double end);
+void kh_commit_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
+                    uint32_t error, double start, double end);
 void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                     uint32_t flags, uint32_t error, double start, double end);
 void kh_commit_complete(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,

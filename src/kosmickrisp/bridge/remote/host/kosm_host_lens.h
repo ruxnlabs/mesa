@@ -1,0 +1,179 @@
+/*
+ * Copyright 2027 the Guesthouse authors
+ * SPDX-License-Identifier: MIT
+ *
+ * Optional, host-only observations. Included by kosm_host_ring.c.
+ */
+_Static_assert(sizeof(struct kosm_host_lens_row) == 96, "Lens row ABI");
+
+__attribute__((visibility("default"))) void
+kosm_host_lens_set(struct kosm_host *h, uint32_t level, uint32_t pid)
+{
+   if (h) {
+      uint64_t config = level && level <= KOSM_HOST_LENS_DEEP ? (uint64_t)pid << 32 | level : 0;
+      atomic_store_explicit(&h->lens.config, config, memory_order_relaxed);
+   }
+}
+
+static void
+lens_put(struct kh_lens *l, const struct kosm_host_lens_row *row)
+{
+   l->rows[(l->head + l->count) % KH_LENS_ROWS] = *row;
+   if (l->count == KH_LENS_ROWS) {
+      l->head = (l->head + 1) % KH_LENS_ROWS;
+      l->lost++;
+   } else {
+      l->count++;
+   }
+}
+
+void
+kh_lens_push(struct kosm_host *h, const struct kosm_host_lens_row *row)
+{
+   os_unfair_lock_lock(&h->lens.lock);
+   lens_put(&h->lens, row);
+   os_unfair_lock_unlock(&h->lens.lock);
+}
+
+__attribute__((visibility("default"))) uint32_t
+kosm_host_lens_read(struct kosm_host *h, struct kosm_host_lens_row *rows,
+                    uint32_t most, uint64_t *lost)
+{
+   if (!h) {
+      if (lost)
+         *lost = 0;
+      return 0;
+   }
+   struct kh_lens *l = &h->lens;
+   os_unfair_lock_lock(&l->lock);
+   uint32_t n = !rows ? 0 : most < l->count ? most : l->count;
+   if (n) {
+      uint32_t first = KH_LENS_ROWS - l->head;
+      if (first > n)
+         first = n;
+      memcpy(rows, l->rows + l->head, first * sizeof(*rows));
+      if (n > first)
+         memcpy(rows + first, l->rows, (n - first) * sizeof(*rows));
+      l->head = (l->head + n) % KH_LENS_ROWS;
+      l->count -= n;
+   }
+   if (lost)
+      *lost = l->lost;
+   os_unfair_lock_unlock(&l->lock);
+   return n;
+}
+
+/* The ring thread owns the table. The answer may be on another thread
+ * long after the producer or even the context at its index has gone. */
+static void
+lens_show(struct kosm_host *h, const struct kosm_k_show_wait *w, uint64_t seq, uint32_t mapping)
+{
+   struct kosm_host_lens_row r = {.kind = KOSM_HOST_LENS_SHOW, .a = seq, .b = mapping};
+   r.t[0] = kh_now_ns();
+   if (w && w->wait_ctx < KOSM_MAX_CONTEXTS && w->wait_queue < KOSM_MAX_QUEUES) {
+      struct kh_ctx *c = h->ctx[w->wait_ctx];
+      r.ctx = w->wait_ctx;
+      r.queue = w->wait_queue;
+      r.open_serial = w->wait_open_serial;
+      r.commit_no = kosm_u64_get(w->wait_commit_no);
+      if (c && c->open_serial == r.open_serial)
+         r.pid = c->pid;
+   }
+   os_unfair_lock_lock(&h->lens.lock);
+   h->lens.shows[seq % KH_LENS_SHOWS] = r;
+   lens_put(&h->lens, &r);
+   os_unfair_lock_unlock(&h->lens.lock);
+}
+
+static void
+lens_shown(struct kosm_host *h, uint64_t seq, bool shown)
+{
+   uint64_t now = kh_now_ns();
+   os_unfair_lock_lock(&h->lens.lock);
+   struct kosm_host_lens_row r = h->lens.shows[seq % KH_LENS_SHOWS];
+   if (r.a != seq)
+      r = (struct kosm_host_lens_row){.a = seq};
+   r.kind = KOSM_HOST_LENS_SHOWN;
+   r.t[0] = now;
+   r.b = shown;
+   lens_put(&h->lens, &r);
+   os_unfair_lock_unlock(&h->lens.lock);
+}
+
+void
+kh_lens_skip(struct kh_ctx *c, uint32_t queue, uint64_t no, uint32_t op,
+             uint32_t reason, uint32_t id, uint32_t count)
+{
+   if (!kh_lens_config(c->host))
+      return;
+   struct kosm_host_lens_row r = kh_lens_row(c, queue, no, KOSM_HOST_LENS_SKIP);
+   r.t[0] = kh_now_ns();
+   r.what = reason;
+   r.op = op;
+   r.a = id;
+   r.b = count;
+   kh_lens_push(c->host, &r);
+}
+
+static uint64_t
+lens_ns(double seconds)
+{
+   return seconds > 0 && seconds < 0x1p64 / 1e9 ? (uint64_t)(seconds * 1e9) : 0;
+}
+
+/* Parts can complete in any order, even while the next one is encoded.
+ * Their callbacks carry their own immutable ordinal and submission time. */
+void
+kh_lens_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
+             uint32_t error, double start, double end)
+{
+   if (!submit || !kh_lens_config(q->ctx->host))
+      return;
+   struct kosm_host_lens_row r = kh_lens_row(q->ctx, q->index, no, KOSM_HOST_LENS_PART);
+   r.t[2] = submit;
+   r.t[3] = lens_ns(start);
+   r.t[4] = lens_ns(end);
+   r.what = part;
+   r.a = error;
+   kh_lens_push(q->ctx->host, &r);
+}
+
+void
+kh_lens_submit(struct kh_queue *q, uint64_t first, uint32_t n)
+{
+   uint64_t now = 0;
+   for (uint32_t i = 0; i < n; i++) {
+      struct kh_lens_commit *l = &q->fb[(first + i) % KH_WINDOW].lens;
+      if (l->read) {
+         if (!now)
+            now = kh_now_ns();
+         l->submit = now;
+      }
+   }
+}
+
+/* All parts are back. callbacks holds the closer, done_upto still holds the
+ * feedback slots. No host lock or Metal call under compl_lock. A refused
+ * queue may skip work arbitrarily far beyond the feedback window. */
+static void
+lens_complete(struct kh_queue *q, uint64_t no, struct kh_lens_commit *l,
+              bool gone, uint32_t error, double start, double end)
+{
+   struct kh_ctx *c = q->ctx;
+   if (!gone && kh_lens_config(c->host)) {
+      struct kosm_host_lens_row r = kh_lens_row(c, q->index, no, KOSM_HOST_LENS_COMMIT);
+      if (l) {
+         r.t[0] = l->read;
+         r.t[1] = l->encode;
+         r.t[2] = l->submit;
+         r.what = l->parts;
+         r.b = (uint64_t)l->renders << 32 | l->dispatches;
+      }
+      r.t[3] = lens_ns(start);
+      r.t[4] = lens_ns(end);
+      r.a = error;
+      kh_lens_push(c->host, &r);
+   }
+   if (l)
+      l->read = 0;
+}

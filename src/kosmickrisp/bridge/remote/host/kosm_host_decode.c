@@ -1908,6 +1908,7 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
       return KOSM_ERR_RANGE;
    }
    struct kosm_create_library rec = *l;
+   o->library_hash = (uint64_t)rec.hash_hi << 32 | rec.hash_lo;
    struct kh_pipe_async *pa = c->host->pipe_async;
    /* Fast hit stays synchronous on the ring thread. */
    o->mtl = kosm_host_library_lookup(c->host->pipelines, &rec, copy);
@@ -1944,8 +1945,10 @@ create_library(struct kh_ctx *c, const struct kosm_create_library *l,
    o->mtl = kosm_host_library_get(c->host->pipelines, &rec, copy);
    build_done(c->host);
    free(copy);
-   if (!o->mtl)
+   if (!o->mtl) {
       atomic_fetch_add(&c->host->st.refusals, 1);
+      kh_lens_skip(c, 0, 0, KOSM_OP_CREATE_LIBRARY, KOSM_HOST_LENS_SKIP_LIBRARY, o->id, 1);
+   }
    return publish(c, o);
 }
 
@@ -1980,6 +1983,7 @@ create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint64_t 
          return KOSM_ERR_NO_MEMORY;
       }
       atomic_store_explicit(&o->state, KH_OBJ_PENDING, memory_order_relaxed);
+      o->library_hash = lib->library_hash;
       err = publish(c, o);
       if (err) {
          free(j);
@@ -2009,6 +2013,7 @@ create_function(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint64_t 
    uint32_t err = new_obj(c, f->id, KH_FUNCTION, &o);
    if (err)
       return err;
+   o->library_hash = lib->library_hash;
    o->fn_type = type;
    if (lib->mtl)
       o->mtl = mtl_new_library_function_descriptor(lib->mtl, name);
@@ -2118,6 +2123,9 @@ create_render_pipeline(struct kh_ctx *c,
    if (err)
       return err;
    struct kosm_create_render_pipeline rec = *p;
+   o->library_hash = (fs ? fs : vs)->library_hash;
+   if (kh_lens_config(c->host))
+      o->pipe_queued = kh_now_ns();
    o->multi_draw = multi;
    /* the raster sample count the pipeline is built with (checked
     * against the pass's at its first draw) */
@@ -2156,8 +2164,9 @@ create_render_pipeline(struct kh_ctx *c,
       pipe_enqueue(c, KH_PIPE_LANE_PSO, j);
       return KOSM_ERR_NONE;
    }
-   o->pl = kosm_host_pipeline_render(c->host->pipelines, &rec, vs->mtl,
-                                    fs ? fs->mtl : NULL);
+   o->pl = kosm_host_pipeline_render_note(c->host->pipelines, &rec,
+                                          vs->mtl, fs ? fs->mtl : NULL,
+                                          pipe_note(c, o));
    return publish(c, o);
 }
 
@@ -2208,6 +2217,9 @@ create_mesh_pipeline(struct kh_ctx *c,
    if (err)
       return err;
    struct kosm_create_mesh_pipeline rec = *p;
+   o->library_hash = (ff ? ff : mf)->library_hash;
+   if (kh_lens_config(c->host))
+      o->pipe_queued = kh_now_ns();
    o->samples = p->raster_samples ? p->raster_samples : 1;
    o->mesh = true;
    memcpy(o->color_format, p->color_format, sizeof(o->color_format));
@@ -2238,9 +2250,9 @@ create_mesh_pipeline(struct kh_ctx *c,
       pipe_enqueue(c, KH_PIPE_LANE_PSO, j);
       return KOSM_ERR_NONE;
    }
-   o->pl = kosm_host_pipeline_mesh(c->host->pipelines, &rec,
-                                   of ? of->mtl : NULL, mf->mtl,
-                                   ff ? ff->mtl : NULL);
+   o->pl = kosm_host_pipeline_mesh_note(c->host->pipelines, &rec,
+                                        of ? of->mtl : NULL, mf->mtl, ff ? ff->mtl : NULL,
+                                        pipe_note(c, o));
    return publish(c, o);
 }
 
@@ -2278,6 +2290,9 @@ create_compute_pipeline(struct kh_ctx *c,
       }
    }
    struct kosm_create_compute_pipeline rec = *p;
+   o->library_hash = fn->library_hash;
+   if (kh_lens_config(c->host))
+      o->pipe_queued = kh_now_ns();
    if (pending && c->host->pipe_async) {
       struct kh_pipe_job *j = calloc(1, sizeof(*j));
       if (!j) {
@@ -2300,7 +2315,8 @@ create_compute_pipeline(struct kh_ctx *c,
       pipe_enqueue(c, KH_PIPE_LANE_PSO, j);
       return KOSM_ERR_NONE;
    }
-   o->pl = kosm_host_pipeline_compute(c->host->pipelines, &rec, fn->mtl);
+   o->pl = kosm_host_pipeline_compute_note(c->host->pipelines, &rec,
+                                           fn->mtl, pipe_note(c, o));
    err = publish(c, o);
    if (!err)
       tell_when_ended(o);
@@ -2734,7 +2750,6 @@ hand(struct kh_ctx *c, uint32_t queue, struct kh_work *w)
       kh_work_free(w);
       return KOSM_ERR_NO_MEMORY;
    }
-   w->t_handed = mach_absolute_time();
    pthread_mutex_lock(&c->compl_lock);
    if (w->op == KOSM_OP_COMMIT)
       q->handed = w->commit_no;
@@ -2792,6 +2807,8 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
    w->count = count;
    w->flags = flags;
    w->commit_no = no;
+   if (kh_lens_config(c->host))
+      w->lens_read = kh_now_ns();
    w->ring_end = end;
    if (sparse) {
       memcpy(&w->bind, cm + 1, sizeof(w->bind));
@@ -2832,7 +2849,6 @@ commit(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg,
          free(w);
          return KOSM_ERR_NO_MEMORY;
       }
-      w->t_handed = mach_absolute_time();
       if (c->staged_tail)
          c->staged_tail->next = w;
       else
@@ -2904,6 +2920,7 @@ queue_wait_ctx(struct kh_ctx *c, const struct kosm_queue_wait_ctx *r,
    /* Metal queues are already FIFO in commit order: same context & queue needs no wait. */
    if (prod == c && r->producer_queue == arg)
       return KOSM_ERR_NONE;
+   uint64_t read = kh_lens_config(h) ? kh_now_ns() : 0;
    void *ev = kh_acquire_wait_event(h, r->producer_ctx, r->producer_queue,
                                     r->producer_open_serial, commit_no, false,
                                     c->index);
@@ -2922,7 +2939,17 @@ queue_wait_ctx(struct kh_ctx *c, const struct kosm_queue_wait_ctx *r,
    w->wait_event = ev;
    w->value = commit_no;
    w->ring_end = end;
-   return hand(c, arg, w);
+   uint64_t consumer = c->q[arg].handed + 1;
+   uint32_t err = hand(c, arg, w);
+   if (!err && read) {
+      struct kosm_host_lens_row row = kh_lens_row(c, arg, consumer, KOSM_HOST_LENS_WAIT);
+      row.t[0] = read;
+      row.a = (uint64_t)r->producer_ctx << 48 | (uint64_t)r->producer_queue << 32 |
+              r->producer_open_serial;
+      row.b = commit_no;
+      kh_lens_push(h, &row);
+   }
+   return err;
 }
 
 static uint32_t
@@ -3211,7 +3238,7 @@ struct kh_stream {
    uint32_t rt_samples;               /* the pass's raster sample count */
    struct kh_obj *render_pipeline, *compute_pipeline;
    bool render_pipeline_set, compute_pipeline_set;
-   bool skip_draws;
+   uint8_t skip_draws;                /* KOSM_HOST_LENS_SKIP_* or 0 */
    uint8_t raster_state;
    bool raster_set;
    uint32_t compute_max_threads;      /* the set pipeline's */
@@ -3503,6 +3530,21 @@ stream_common_imps(const struct kh_stream *s)
    return NULL;
 }
 
+/* A shared pipeline can have waiters in another process. Attribute the
+ * wait to this use, the build to its original requester. The encode thread
+ * can wait twice, once for a worker and once for Metal itself. */
+static void
+lens_pipe_wait(struct kh_stream *s, struct kh_obj *o, uint64_t start, bool ok)
+{
+   struct kosm_host_lens_row r = pipe_row(s->c, o);
+   r.queue = s->q ? s->q->index : 0;
+   r.commit_no = s->commit_no;
+   r.t[3] = start;
+   r.t[4] = kh_now_ns();
+   r.what |= KOSM_HOST_LENS_PIPE_WAIT | (ok ? 0 : KOSM_HOST_LENS_PIPE_FAILED);
+   pipe_emit(s->c->host, &r);
+}
+
 static inline bool
 stream_obj_wait(struct kh_stream *s, struct kh_obj *o)
 {
@@ -3513,7 +3555,11 @@ stream_obj_wait(struct kh_stream *s, struct kh_obj *o)
       return false;
    if (s->q && s->q->coalesce.commit_count > 0)
       kh_coalesce_flush(s->q, KH_FLUSH_COMPILE_WAIT);
-   return kh_obj_wait_slow(s->c, o);
+   uint64_t wait = kh_lens_config(s->c->host) ? kh_now_ns() : 0;
+   bool ready = kh_obj_wait_slow(s->c, o);
+   if (wait)
+      lens_pipe_wait(s, o, wait, ready);
+   return ready;
 }
 
 static inline void *
@@ -3521,10 +3567,17 @@ stream_pipeline_get(struct kh_stream *s, struct kh_obj *o)
 {
    if (!stream_obj_wait(s, o) || !o->pl)
       return NULL;
-   if (__builtin_expect(!kosm_host_pipeline_ready(o->pl), 0) &&
-       s->q && s->q->coalesce.commit_count > 0)
-      kh_coalesce_flush(s->q, KH_FLUSH_COMPILE_WAIT);
-   return kosm_host_pipeline_get_unless(o->pl, &s->c->refused);
+   uint64_t wait = 0;
+   if (__builtin_expect(!kosm_host_pipeline_ready(o->pl), 0)) {
+      if (s->q && s->q->coalesce.commit_count > 0)
+         kh_coalesce_flush(s->q, KH_FLUSH_COMPILE_WAIT);
+      if (kh_lens_config(s->c->host))
+         wait = kh_now_ns();
+   }
+   void *result = kosm_host_pipeline_get_unless(o->pl, &s->c->refused);
+   if (wait)
+      lens_pipe_wait(s, o, wait, result != NULL);
+   return result;
 }
 
 static inline void
@@ -4818,6 +4871,8 @@ render_begin(struct kh_stream *s)
          err = KOSM_ERR_RANGE;
       } else {
          s->enc_kind = 1;
+         if (s->batch && s->batch->lens)
+            s->batch->lens->renders++;
          atomic_fetch_add_explicit(&s->c->render_passes_made, 1, memory_order_relaxed);
          if (s->batch)
             s->batch->encoders++;
@@ -4847,8 +4902,11 @@ render_begin(struct kh_stream *s)
 /* A draw or dispatch left out: the helper's count, and the one the guest sees,
  * which the encode threads of all the context's queues write. */
 static void
-count_skipped(struct kh_stream *s)
+count_skipped(struct kh_stream *s, uint32_t reason)
 {
+   struct kh_obj *p = s->enc_kind == 1 ? s->render_pipeline : s->compute_pipeline;
+   kh_lens_skip(s->c, s->q ? s->q->index : 0, s->commit_no, kosm_hdr_op(s->rec[0]),
+                reason, p ? p->id : 0, 1);
    atomic_fetch_add(&s->c->host->st.refusals, 1);
    atomic_fetch_add((_Atomic uint64_t *)&s->c->hdr->refusals, 1);
 }
@@ -4859,7 +4917,7 @@ count_skipped(struct kh_stream *s)
 static uint32_t
 skip_dispatch(struct kh_stream *s, uint64_t local)
 {
-   count_skipped(s);
+   count_skipped(s, KOSM_HOST_LENS_SKIP_GROUP);
    const uint32_t n = atomic_fetch_add_explicit(&s->c->large_groups, 1, memory_order_relaxed) + 1;
    if (!(n & (n - 1)))
       kh_log(s->c->host, KOSM_HOST_LOG_WARN,
@@ -4937,7 +4995,7 @@ draw_ready(struct kh_stream *s, uint32_t *err)
        * never reaches the GPU (Metal's validation layer refuses it; the GPU
        * without it may fault) */
       if (!p || nothing || (rasterizes && s->render_pipeline->samples != s->rt_samples)) {
-         s->skip_draws = true;
+         s->skip_draws = p ? KOSM_HOST_LENS_SKIP_RENDER : KOSM_HOST_LENS_SKIP_PIPELINE;
       } else {
          const struct kh_render_enc_imps *ri = s->render_imps;
          if (__builtin_expect(ri && ri->set_pipeline, 1))
@@ -4953,7 +5011,7 @@ draw_ready(struct kh_stream *s, uint32_t *err)
    const uint32_t op = kosm_hdr_op(s->rec[0]);
    const bool mesh = op == KOSM_OP_S_DRAW_MESH || op == KOSM_OP_S_DRAW_MESH_INDIRECT;
    if (s->skip_draws || s->render_pipeline->mesh != mesh) {
-      count_skipped(s);
+      count_skipped(s, s->skip_draws ? s->skip_draws : KOSM_HOST_LENS_SKIP_RENDER);
       return false;
    }
    const uint32_t stages = mesh ? DRAW_MESH_STAGES : DRAW_STAGES;
@@ -4973,7 +5031,7 @@ mesh_ready(struct kh_stream *s, uint64_t object_threads, uint64_t mesh_threads, 
       return false;
    if (kosm_host_pipeline_mesh_groups(s->render_pipeline->pl, object_threads, mesh_threads))
       return true;
-   count_skipped(s);
+   count_skipped(s, KOSM_HOST_LENS_SKIP_GROUP);
    return false;
 }
 
@@ -5023,7 +5081,7 @@ compute_ready(struct kh_stream *s, uint64_t local, uint32_t *err_out)
          p ? kosm_host_pipeline_max_threads(s->compute_pipeline->pl) : 0;
    }
    if (s->skip_draws) {
-      count_skipped(s);
+      count_skipped(s, KOSM_HOST_LENS_SKIP_PIPELINE);
       return false;
    }
    if (local && local > s->compute_max_threads) {
@@ -5729,6 +5787,8 @@ stream_record(struct kh_stream *s, bool *end)
          ci->dispatch_threads(s->enc, ci->sel_dispatch_threads, grid, lsz);
       else
          mtl_dispatch_threads(s->enc, grid, lsz);
+      if (s->batch && s->batch->lens)
+         s->batch->lens->dispatches++;
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_COPY_BUFFER: {
@@ -5933,6 +5993,8 @@ stream_record(struct kh_stream *s, bool *end)
       } else {
          mtl_dispatch_threads_with_indirect_buffer(s->enc, ind);
       }
+      if (s->batch && s->batch->lens)
+         s->batch->lens->dispatches++;
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_VISIBILITY_MODE: { /* 1.3 */
@@ -6191,6 +6253,8 @@ stream_record(struct kh_stream *s, bool *end)
       else
          kh_x_dispatch_groups(s->enc, d->grid[0], d->grid[1], d->grid[2],
                               d->local[0], d->local[1], d->local[2]);
+      if (s->batch && s->batch->lens)
+         s->batch->lens->dispatches++;
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_FILL_MODE: { /* 1.4 */
@@ -6289,8 +6353,11 @@ stream_record(struct kh_stream *s, bool *end)
       const bool whole = draw && kosm_host_pipeline_multi(s->render_pipeline->pl);
       const uint32_t err =
          kh_multi_draw(s->q, s->commit_no, s->enc, arg, draw, whole, &drawn);
-      if (!err && !drawn)
+      if (!err && !drawn) {
          atomic_fetch_add(&c->host->st.refusals, 1);
+         kh_lens_skip(c, s->q->index, s->commit_no, op, KOSM_HOST_LENS_SKIP_MULTI,
+                      s->render_pipeline->id, 1);
+      }
       return err;
    }
    case KOSM_OP_S_RENDER_TIMESTAMP: { /* 1.10 */
@@ -6469,6 +6536,8 @@ struct kh_parts {
    os_unfair_lock lock;
    uint32_t left;                     /* parts not completed, the last one too */
    double start, end;
+   double suffix_start, suffix_end;
+   uint64_t lens_no;
    uint32_t error;
    /* what the last part's feedback says of the batch it ends */
    struct kh_ctx *ctx;
@@ -6528,7 +6597,7 @@ parts_done(struct kh_parts *p, uint32_t error, double start, double end)
       if (p->ends[i] < p->end)
          p->ends[i] = p->end;
    kh_commit_complete_batch(p->ctx, p->queue, p->first_no, p->count, p->flags,
-                            p->starts, p->ends, p->error, 0, 0); /* each part recorded its time */
+                            p->starts, p->ends, p->error, p->suffix_start, p->suffix_end);
    parts_free(p);
 }
 
@@ -6570,7 +6639,8 @@ part_feedback(struct mtl_feedback_data *d)
    dispatch_group_t early = p->early;
    dispatch_retain(early);
    /* the host may have gone while this part waited */
-   kh_commit_gpu_time(p->ctx, d->gpu_start, d->gpu_end);
+   kh_commit_part(&p->ctx->q[p->queue], p->lens_no, a->lens_part, a->lens_submit,
+                  d->error, d->gpu_start, d->gpu_end);
    atomic_fetch_add_explicit(&p->ctx->parts_done, 1, memory_order_relaxed);
    /* given back before it counts as back: commit_part relies on one being free */
    allocator_give(a);
@@ -6617,6 +6687,7 @@ commit_part(struct kh_stream *s)
       p->early = early;
       p->lock = OS_UNFAIR_LOCK_INIT;
       p->left = 1;
+      p->lens_no = s->commit_no;
       p->ctx = s->c;
       p->queue = q->index;
       q->parts = p;
@@ -6633,6 +6704,8 @@ commit_part(struct kh_stream *s)
    q->cur_alloc->parts = p;
    mtl_commit_options_add_feedback_handler(opt, part_feedback, q->cur_alloc);
    mtl_end_command_buffer(s->cmd);
+   q->cur_alloc->lens_part = b->lens ? ++b->lens->parts : 0;
+   q->cur_alloc->lens_submit = b->lens ? kh_now_ns() : 0;
    mtl_command_queue_commit(q->mtl_queue, b->cmds, b->count, opt);
    mtl_release(opt);
    /* a committed command buffer may begin again at once, its allocator only
@@ -6676,7 +6749,8 @@ feedback(struct mtl_feedback_data *d)
       memcpy(p->flags, flags, count * sizeof(flags[0]));
       memcpy(p->starts, starts, count * sizeof(starts[0]));
       memcpy(p->ends, ends, count * sizeof(ends[0]));
-      kh_commit_gpu_time(ctx, d->gpu_start, d->gpu_end);
+      p->suffix_start = d->gpu_start;
+      p->suffix_end = d->gpu_end;
       parts_done(p, d->error, starts[0], d->gpu_end);
       return;
    }
@@ -6846,6 +6920,7 @@ kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
     * undocumented drain behavior (no public reset API) and showed no speedup. */
    mtl_commit_options *opt = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(opt, feedback, f0);
+   kh_lens_submit(q, first_no, n);
    mtl_command_queue_commit(q->mtl_queue, q->coalesce.cmds, cmd_count, opt);
    if (q->show_event) {
       mtl_signal_event(q->mtl_queue, q->show_event, last_no);
@@ -6862,6 +6937,16 @@ kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
    if (last_no > atomic_load_explicit(&q->submitted_seq, memory_order_relaxed))
       atomic_store_explicit(&q->submitted_seq, last_no, memory_order_release);
    kh_mark_encoded(c, q, last_ring_end);
+}
+
+static inline struct kh_lens_commit *
+lens_begin(struct kh_queue *q, const struct kh_work *w, uint64_t encode)
+{
+   if (!w->lens_read || !kh_lens_config(q->ctx->host))
+      return NULL;
+   struct kh_lens_commit *l = &q->fb[w->commit_no % KH_WINDOW].lens;
+   *l = (struct kh_lens_commit){.no = w->commit_no, .read = w->lens_read, .encode = encode};
+   return l;
 }
 
 void
@@ -6947,6 +7032,7 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
    uint64_t commit_records = 0;
    const uint64_t enc_t0 = kh_now_ns();
    struct kh_batch batch = {.allocator = q->cur_alloc->mtl, .as = w->flags & KOSM_COMMIT_AS};
+   batch.lens = lens_begin(q, w, enc_t0);
    if (batch.as)
       as2_commit(q, true);
    struct kh_stream s;
@@ -7082,6 +7168,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       /* Linux submits sparse updates and blits on the same Vulkan queue.
        * Record these mappings here, in encode order, not while the ring
        * reads ahead of earlier copies. A failed submission loses the context. */
+      if (w->lens_read)
+         lens_begin(q, w, kh_now_ns());
       const bool tiles = w->flags & KOSM_COMMIT_TILES;
       for (uint32_t i = 0; !tiles && i < w->bind.page_count; ++i)
          atomic_store_explicit(&w->sparse_buffer->sparse_pages[w->bind.first_page + i],
@@ -7121,6 +7209,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    uint32_t err = KOSM_ERR_NONE;
    const uint64_t enc_t0 = kh_now_ns();
    struct kh_batch batch = {.allocator = q->cur_alloc->mtl, .as = w->flags & KOSM_COMMIT_AS};
+   batch.lens = lens_begin(q, w, enc_t0);
    if (batch.as)
       as2_commit(q, true);
    struct kh_stream s;
@@ -7205,6 +7294,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    /* Fresh per-commit MTL4CommitOptions (see kh_coalesce_flush comment). */
    mtl_commit_options *opt = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(opt, feedback, f);
+   kh_lens_submit(q, w->commit_no, 1);
    mtl_command_queue_commit(q->mtl_queue, batch.cmds, batch.count, opt);
    if (q->show_event) {
       mtl_signal_event(q->mtl_queue, q->show_event, w->commit_no);

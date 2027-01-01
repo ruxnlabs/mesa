@@ -36,6 +36,7 @@
  *                                                     tiled resources: what the GPU reads against a
  *                                                     model, their heaps' lives, two queues, refusals
  *                                                     (all without an argument)
+ *        kosm_host_fuzz lens                          host observations, GPU times and refusals
  *        kosm_host_fuzz parts [order|barrier|refused|closes|late|behind|behind-short|hang|slow|long|
  *                              multi|multi-late|multi-long|late-metal]
  *                                                     long commits submitted in parts (all but
@@ -2771,6 +2772,7 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 #include "kosm_host_tiles_tests.h"
 #include "kosm_host_tiles_orders.h"
 #include "kosm_host_parts_tests.h"
+#include "kosm_host_lens_tests.h"
 #include "kosm_host_alloc_tests.h"
 #include "kosm_host_rt_tests.h"
 #include "kosm_host_rt_pipeline_tests.h"
@@ -3792,6 +3794,8 @@ main(int argc, char **argv)
       return test_multi(argc - 2, argv + 2);
    if (!strcmp(argv[1], "tiles"))
       return test_tiles(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "lens"))
+      return test_lens();
    if (!strcmp(argv[1], "parts"))
       return test_parts(argc - 2, argv + 2);
    if (!strcmp(argv[1], "view-formats"))

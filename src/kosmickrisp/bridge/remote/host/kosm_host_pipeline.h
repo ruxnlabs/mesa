@@ -29,6 +29,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kosm_host.h"
 #include "../kosm_protocol.h"
 #include "../../mtl_types.h"
 
@@ -114,6 +115,30 @@ struct kosm_host_pipeline *
 kosm_host_pipeline_compute(struct kosm_host_pipelines *p,
                           const struct kosm_create_compute_pipeline *rec,
                           mtl_function_descriptor *function);
+
+/* A build may outlive the requesting context. The module takes the note,
+ * calls back once per actual build before destroy returns and frees it.
+ * A cache hit needs no new build. Standalone users need no host. */
+struct kosm_host_pipe_note {
+   void (*emit)(struct kosm_host *, const struct kosm_host_lens_row *);
+   struct kosm_host *host;
+   struct kosm_host_lens_row row;
+};
+
+struct kosm_host_pipeline *
+kosm_host_pipeline_render_note(struct kosm_host_pipelines *p,
+                               const struct kosm_create_render_pipeline *rec,
+                               mtl_function_descriptor *vertex, mtl_function_descriptor *fragment,
+                               struct kosm_host_pipe_note *note);
+struct kosm_host_pipeline *
+kosm_host_pipeline_mesh_note(struct kosm_host_pipelines *p,
+                             const struct kosm_create_mesh_pipeline *rec,
+                             mtl_function_descriptor *object_fn, mtl_function_descriptor *mesh_fn,
+                             mtl_function_descriptor *fragment_fn, struct kosm_host_pipe_note *note);
+struct kosm_host_pipeline *
+kosm_host_pipeline_compute_note(struct kosm_host_pipelines *p,
+                                const struct kosm_create_compute_pipeline *rec,
+                                mtl_function_descriptor *function, struct kosm_host_pipe_note *note);
 
 /* The Metal object (id<MTLRenderPipelineState> or
  * id<MTLComputePipelineState>), not retained for the caller: valid while the

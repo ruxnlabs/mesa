@@ -216,6 +216,8 @@ as2_grave_release(struct kh_ctx *c, struct kh_as2_grave *g, bool closing)
    kh_x_as2_cell_free(a, &g->size);
    pthread_mutex_unlock(&a->lock);
    if (bad && !closing) {
+      kh_lens_skip(c, g->queue, g->commit_no, KOSM_OP_S_BUILD_AS2,
+                   KOSM_HOST_LENS_SKIP_INSTANCE, 0, bad);
       atomic_fetch_add(&c->host->st.refusals, 1);
       atomic_fetch_add((_Atomic uint64_t *)&c->hdr->refusals, 1);
       /* the 1st, 2nd, 4th, 8th ... */
@@ -1119,6 +1121,8 @@ as2_build(struct kh_stream *s, const struct kosm_s_build_as2 *r, uint32_t arg)
    if (!t)
       pthread_mutex_lock(&a->lock);
    err = as2_build_check(s, dst, src, r->type, &shape, sizes[0]);
+   grave->as2->queue = s->q->index;
+   grave->as2->commit_no = s->commit_no;
    struct kh_as2_cell *check = &grave->as2->check;
    if (!err && top && !kh_x_as2_cell_new(h, a, check))
       err = KOSM_ERR_NO_MEMORY;
