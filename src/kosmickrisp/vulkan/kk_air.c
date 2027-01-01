@@ -17,6 +17,7 @@
 #include "kk_air.h"
 
 #include "kk_debug.h"
+#include "kk_shader_stats.h"
 
 #include "nir_to_air.h"
 
@@ -446,6 +447,7 @@ void *
 kk_air_build_library(nir_shader *nir, const struct air_options *options,
                      size_t *size)
 {
+   uint64_t start = kk_shader_time();
    struct kk_air_state state = {0};
    struct air_shader_info *info = calloc(1, sizeof(*info));
    char *error = NULL;
@@ -513,12 +515,18 @@ kk_air_build_library(nir_shader *nir, const struct air_options *options,
       info->bindings[info->num_bindings - 1].raster_order = true;
    }
 
-   if (!nir_to_air(nir, options, info, &bitcode, &bitcode_size, NULL,
-                   &error)) {
+   kk_shader_elapsed(&kk_stats.air_lower_ns, start);
+   start = kk_shader_time();
+   bool ok = nir_to_air(nir, options, info, &bitcode, &bitcode_size, NULL,
+                        &error);
+   kk_shader_elapsed(&kk_stats.nir_to_air_ns, start);
+   if (!ok) {
       fprintf(stderr, "kk: air: %s\n", error ? error : "translation failed");
       goto out;
    }
+   start = kk_shader_time();
    library = air_metallib(options, info, bitcode, bitcode_size, size);
+   kk_shader_elapsed(&kk_stats.metallib_ns, start);
    if (library == NULL || *size == 0 || *size > UINT32_MAX) {
       free(library);
       library = NULL;

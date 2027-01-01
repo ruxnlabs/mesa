@@ -4,6 +4,7 @@
 #include "kk_air.h"
 #include "kk_physical_device.h"
 #include "kk_shader.h"
+#include "kk_shader_stats.h"
 #include "kosmickrisp/compiler/nir_to_msl.h"
 #include "nir_builder.h"
 #include "nir_xfb_info.h"
@@ -415,9 +416,13 @@ test_disk(bool warm)
                                        1, false, warm ? KK_AIR_DISK_HIT : KK_AIR_COMPILED);
    struct msl_compile_data b = compile(NULL, make_shader(MESA_SHADER_FRAGMENT, 1),
                                        1, false, KK_AIR_COMPILED);
+   struct msl_compile_data c = compile(cache, make_shader(MESA_SHADER_FRAGMENT, 1),
+                                       1, false, KK_AIR_MEMORY_HIT);
    check_copy(a, b);
+   check_copy(a, c);
    free_data(a);
    free_data(b);
+   free_data(c);
    kk_air_cache_destroy(cache);
    disk_cache_destroy(disk);
    puts(warm ? "kk: disk hit matches uncached library" : "kk: cold disk cache passed");
@@ -426,15 +431,18 @@ test_disk(bool warm)
 int
 main(int argc, char **argv)
 {
-   test_linked_key();
-   puts("kk: linked shader keys passed");
+   kk_shader_stats_init();
    glsl_type_singleton_init_or_ref();
-   test_lowering();
-   test_stages();
-   test_concurrent();
-   puts("kk: stage keys, eviction and 8 callers sharing one compile passed");
-   if (argc > 1)
+   if (argc > 1) {
       test_disk(!strcmp(argv[1], "warm"));
+   } else {
+      test_linked_key();
+      puts("kk: linked shader keys passed");
+      test_lowering();
+      test_stages();
+      test_concurrent();
+      puts("kk: stage keys, eviction and 8 callers sharing one compile passed");
+   }
    glsl_type_singleton_decref();
    return 0;
 }

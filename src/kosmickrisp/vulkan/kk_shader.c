@@ -6,6 +6,7 @@
  */
 
 #include "kk_shader.h"
+#include "kk_shader_stats.h"
 #include "kosmickrisp/libkk/kk_conservative.h"
 
 #if KK_RAY_QUERY
@@ -186,6 +187,7 @@ static void
 kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                   UNUSED const struct vk_pipeline_robustness_state *rs)
 {
+   uint64_t start = kk_shader_time();
    struct kk_physical_device *pdev =
       container_of(vk_pdev, struct kk_physical_device, vk);
    struct kk_instance *instance = kk_physical_device_instance(pdev);
@@ -254,6 +256,10 @@ kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
    if (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, kk_lower_mesh_global_id,
                nir_metadata_control_flow, NULL);
+   if (unlikely(kk_shader_stats_enabled)) {
+      kk_shader_elapsed(&kk_stats.preprocess_ns, start);
+      kk_shader_stats_preprocess();
+   }
 }
 
 enum kk_provoking {
@@ -3202,6 +3208,7 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
                    const VkAllocationCallbacks *pAllocator,
                    struct vk_shader **shaders_out)
 {
+   uint64_t start = kk_shader_time();
    VkResult result = VK_SUCCESS;
    struct kk_device *dev = container_of(device, struct kk_device, vk);
    struct kk_physical_device *pdev = kk_device_physical(dev);
@@ -3332,6 +3339,9 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
          get_empty_nir(dev, MESA_SHADER_FRAGMENT, state, features);
       total_shaders += 1u;
    }
+
+   kk_shader_elapsed(&kk_stats.lower_ns, start);
+   start = kk_shader_time();
 
    /* KK_WORKAROUND_19 */
    bool apply_wa19 = false;
@@ -3522,6 +3532,9 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
    if (has_fs)
       kk_nir_gather_inputs_read(last_shader, fs_reads);
 
+   kk_shader_elapsed(&kk_stats.link_ns, start);
+   start = kk_shader_time();
+
    for (uint32_t o = 0; o < total_shaders; o++) {
       const uint32_t i = order[o];
       struct kk_shader *prev_stage = o > 0 ? shaders[order[o - 1]] : NULL;
@@ -3554,6 +3567,8 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       }
    }
 
+   kk_shader_elapsed(&kk_stats.stages_ns, start);
+
    /* Compile pipeline:
     * 1. Compute pipeline
     * 2. Graphics with all stages (since we don't support GPL nor shader
@@ -3564,9 +3579,11 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
       uint32_t local_size_threads = s->info.cs.local_size.x *
                                     s->info.cs.local_size.y *
                                     s->info.cs.local_size.z;
+      start = kk_shader_time();
       result =
          kk_compile_compute_pipeline(dev, &s->msl_data[MESA_SHADER_COMPUTE],
                                      local_size_threads, &s->pipeline.cs);
+      kk_shader_elapsed(&kk_stats.pso_ns, start);
    } else {
       struct kk_shader *owner = shaders[0];
       if (owner->info.stage == MESA_SHADER_TASK)
@@ -3591,7 +3608,9 @@ kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
             gather_graphics_pipeline_create_info(pdev, state, shaders, total_shaders, owner);
             owner->info.vs.passthrough_gs = xfb_stage != UINT32_MAX || conservative_gs;
             owner->info.vs.conservative = conservative;
+            start = kk_shader_time();
             result = kk_compile_graphics_pipeline(dev, owner);
+            kk_shader_elapsed(&kk_stats.pso_ns, start);
          }
       }
 
@@ -3798,6 +3817,7 @@ kk_deserialize_shader_now(struct vk_device *vk_dev, struct blob_reader *blob,
       }
    }
 
+   uint64_t start = kk_shader_time();
    if (info.stage == MESA_SHADER_COMPUTE) {
       uint32_t local_size_threads = shader->info.cs.local_size.x *
                                     shader->info.cs.local_size.y *
@@ -3809,6 +3829,7 @@ kk_deserialize_shader_now(struct vk_device *vk_dev, struct blob_reader *blob,
               info.stage == MESA_SHADER_MESH) {
       result = kk_compile_graphics_pipeline(dev, shader);
    }
+   kk_shader_elapsed(&kk_stats.pso_ns, start);
 
    if (result != VK_SUCCESS)
       goto fail;
@@ -4079,9 +4100,15 @@ kk_compile_shaders_timed(struct vk_device *device, uint32_t shader_count,
 #if KK_PVG
    uint64_t start = pvg_wait_start();
 #endif
+   uint64_t begin = kk_shader_time();
    VkResult result = kk_compile_shaders_now(device, shader_count, infos, state,
                                             enabled_features, pAllocator,
                                             shaders_out);
+   if (unlikely(kk_shader_stats_enabled)) {
+      kk_shader_elapsed(&kk_stats.linked_build_ns, begin);
+      if (result == VK_SUCCESS)
+         kk_shader_stats_linked();
+   }
 #if KK_PVG
    pvg_wait_end(PVG_WAIT_vk_compile, start);
 #endif
@@ -4097,8 +4124,14 @@ kk_deserialize_shader_timed(struct vk_device *vk_dev, struct blob_reader *blob,
 #if KK_PVG
    uint64_t start = pvg_wait_start();
 #endif
+   uint64_t begin = kk_shader_time();
    VkResult result = kk_deserialize_shader_now(vk_dev, blob, binary_version,
                                                pAllocator, shader_out);
+   if (unlikely(kk_shader_stats_enabled)) {
+      kk_shader_elapsed(&kk_stats.linked_load_ns, begin);
+      if (result == VK_SUCCESS)
+         p_atomic_inc(&kk_stats.linked_loads);
+   }
 #if KK_PVG
    pvg_wait_end(PVG_WAIT_vk_compile, start);
 #endif

@@ -4,6 +4,7 @@
  * can be shared across links, after varying, mesh and poly lowering. */
 #include "kk_air.h"
 #include "kk_cmd_buffer.h"
+#include "kk_shader_stats.h"
 #include "kosmickrisp/compiler/nir_to_msl.h"
 #include "nir_serialize.h"
 #include "nir_to_air.h"
@@ -125,6 +126,8 @@ acquire(struct kk_air_cache *cache, const struct kk_air_key *key, bool *build)
          cache->bytes -= entry->size;
       }
       entry->users++;
+      if (unlikely(kk_shader_stats_enabled) && entry->building)
+         p_atomic_inc(&kk_stats.waits);
       while (entry->building)
          cnd_wait(&entry->ready, &cache->lock);
       *build = false;
@@ -195,8 +198,10 @@ build_entry(struct disk_cache *disk, struct kk_air_entry *entry,
 {
    cache_key key;
    if (disk) {
+      uint64_t start = kk_shader_time();
       disk_cache_compute_key(disk, &entry->key, sizeof(entry->key), key);
       void *library = disk_cache_get(disk, key, &entry->size);
+      kk_shader_elapsed(&kk_stats.disk_get_ns, start);
       if (library && valid_library(library, entry->size)) {
          entry->library = library;
          return KK_AIR_DISK_HIT;
@@ -208,10 +213,12 @@ build_entry(struct disk_cache *disk, struct kk_air_entry *entry,
    if (!entry->library)
       return KK_AIR_FAILED;
    if (disk) {
+      uint64_t start = kk_shader_time();
       /* A file that is there is never written again, so one that could not be
        * read has to go first, or it would miss for ever. */
       disk_cache_remove(disk, key);
       disk_cache_put(disk, key, entry->library, entry->size, NULL);
+      kk_shader_elapsed(&kk_stats.disk_put_ns, start);
    }
    return KK_AIR_COMPILED;
 }
@@ -221,8 +228,10 @@ kk_compile_air(struct kk_air_cache *cache, nir_shader *nir,
                struct msl_compile_data *data, uint32_t max_mesh_workgroups,
                bool ray_query)
 {
+   struct air_timings timings = {0};
    const struct air_options options = {
       .function = "main_entrypoint",
+      .timings = unlikely(kk_shader_stats_enabled) ? &timings : NULL,
       .max_mesh_workgroups = max_mesh_workgroups,
       .ray_query = ray_query,
       .atomic64_locks_offset = kk_air_atomic64_lock_bytes()
@@ -234,8 +243,14 @@ kk_compile_air(struct kk_air_cache *cache, nir_shader *nir,
    struct kk_air_key key;
    struct kk_air_entry local = {0}, *entry = NULL;
    bool build = true;
-   if (cache && make_key(nir, &options, &key))
+   uint64_t start = kk_shader_time();
+   bool keyed = cache && make_key(nir, &options, &key);
+   kk_shader_elapsed(&kk_stats.key_ns, start);
+   if (keyed) {
+      start = kk_shader_time();
       entry = acquire(cache, &key, &build);
+      kk_shader_elapsed(&kk_stats.lookup_ns, start);
+   }
    if (!entry)
       entry = &local;
 
@@ -275,5 +290,30 @@ kk_compile_air(struct kk_air_cache *cache, nir_shader *nir,
       free(local.library);
    else
       release(cache, entry);
+   if (unlikely(kk_shader_stats_enabled)) {
+      bool fragment = nir->info.stage == MESA_SHADER_FRAGMENT;
+      switch (result) {
+      case KK_AIR_FAILED:
+         p_atomic_inc(&kk_stats.failed);
+         break;
+      case KK_AIR_COMPILED:
+         p_atomic_inc(&kk_stats.compiled);
+         if (fragment)
+            p_atomic_inc(&kk_stats.fs_compiled);
+         p_atomic_add(&kk_stats.optimize_ns, timings.optimize_ns);
+         p_atomic_add(&kk_stats.write_ns, timings.write_ns);
+         break;
+      case KK_AIR_MEMORY_HIT:
+         p_atomic_inc(&kk_stats.memory_hits);
+         if (fragment)
+            p_atomic_inc(&kk_stats.fs_memory_hits);
+         break;
+      case KK_AIR_DISK_HIT:
+         p_atomic_inc(&kk_stats.disk_hits);
+         if (fragment)
+            p_atomic_inc(&kk_stats.fs_disk_hits);
+         break;
+      }
+   }
    return result;
 }
