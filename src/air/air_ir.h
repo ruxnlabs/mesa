@@ -419,6 +419,7 @@ air_value_is_constant(const struct air_value *value)
 
 /* Whether a constant is all zeroes. */
 bool air_value_is_null(const struct air_value *value);
+uint32_t air_const_hash(const void *key);
 
 /* Constants. */
 struct air_value *air_const_int(struct air_type *type, uint64_t value);
