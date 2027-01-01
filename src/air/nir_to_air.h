@@ -154,6 +154,11 @@ struct air_slot {
 
 #define AIR_ATOMIC64_LOCK_COUNT 1024
 
+struct air_timings {
+   uint64_t optimize_ns;
+   uint64_t write_ns;
+};
+
 struct air_options {
    /* Nonzero: slot 0's root holds a device address of zero-initialized
     * uint locks here, shared across draws and dispatches on this device. */
@@ -195,6 +200,10 @@ struct air_options {
     * goes to the function's own memory, an alloca, in place of a choice
     * among its elements. 0 leaves every such array to the choice. */
    uint32_t scratch_threshold;
+
+   /* Optional output from nir_to_air. Writing includes pointer typing
+    * and validation. */
+   struct air_timings *timings;
 };
 
 /* The NIR options the back end wants spirv_to_nir and the passes to see. */

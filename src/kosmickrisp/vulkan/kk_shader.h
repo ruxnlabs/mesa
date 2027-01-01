@@ -20,6 +20,7 @@
 #include "vk_shader.h"
 
 struct kk_cmd_buffer;
+struct kk_physical_device;
 
 struct kk_tess_info {
    uint8_t mode;
@@ -225,6 +226,11 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
                                VK_OBJECT_TYPE_SHADER_EXT);
 
 extern const struct vk_device_shader_ops kk_device_shader_ops;
+
+void kk_lower_vs_vbo(nir_shader *nir, const struct vk_graphics_pipeline_state *state,
+                     const struct vk_pipeline_robustness_state *rs);
+void kk_lower_fs(const struct kk_physical_device *pdev, nir_shader *nir,
+                 const struct vk_graphics_pipeline_state *state);
 
 static inline nir_address_format
 kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)

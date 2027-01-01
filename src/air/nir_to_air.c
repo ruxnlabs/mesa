@@ -33,6 +33,7 @@
 #include <math.h>
 
 #include "util/half_float.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 #include "util/u_math.h"
 #include "util/u_string.h"
@@ -5563,7 +5564,6 @@ static bool
 write_module(struct air_module *m, void **bitcode, size_t *size, char **error)
 {
    char *complaint = NULL;
-   air_module_optimize(m);
    if (!air_module_type_pointers(m, &complaint)) {
       if (asprintf(error, "the pointers are not typed: %s", complaint) < 0)
          *error = NULL;
@@ -5711,8 +5711,19 @@ nir_to_air(nir_shader *nir, const struct air_options *options,
 
    emit_module_metadata(&ctx);
 
-   if (!ctx.error)
+   if (!ctx.error) {
+      struct air_timings *timings = options->timings;
+      uint64_t start = timings ? os_time_get_nano() : 0;
+      air_module_optimize(ctx.m);
+      if (timings) {
+         uint64_t now = os_time_get_nano();
+         timings->optimize_ns = now - start;
+         start = now;
+      }
       write_module(ctx.m, bitcode, size, &ctx.error);
+      if (timings)
+         timings->write_ns = os_time_get_nano() - start;
+   }
 
    free(ctx.queries);
    free(ctx.phis);

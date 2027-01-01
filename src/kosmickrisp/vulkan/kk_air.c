@@ -16,8 +16,8 @@
 
 #include "kk_air.h"
 
-#include "kk_cmd_buffer.h"
 #include "kk_debug.h"
+#include "kk_shader_stats.h"
 
 #include "nir_to_air.h"
 
@@ -75,15 +75,12 @@ constant_at(nir_builder *b, nir_shader *nir, unsigned offset,
 }
 
 /* KK_AIR_CONSTANTS=0: the switch back, read once. */
+DEBUG_GET_ONCE_OPTION(air_constants, "KK_AIR_CONSTANTS", "1")
+
 bool
 kk_air_constants_as_array(void)
 {
-   static int array = -1;
-   if (array < 0) {
-      const char *env = getenv("KK_AIR_CONSTANTS");
-      array = !(env && !strcmp(env, "0"));
-   }
-   return array;
+   return strcmp(debug_get_option_air_constants(), "0") != 0;
 }
 
 DEBUG_GET_ONCE_BOOL_OPTION(atomic64_locks, "KK_KOSM_ATOMIC64_LOCKS", false)
@@ -446,29 +443,20 @@ add_buffer(struct air_shader_info *info, unsigned slot, unsigned size,
    snprintf(binding->name, sizeof(binding->name), "%s", name);
 }
 
-bool
-kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
-               uint32_t max_mesh_workgroups, bool ray_query)
+void *
+kk_air_build_library(nir_shader *nir, const struct air_options *options,
+                     size_t *size)
 {
+   uint64_t start = kk_shader_time();
    struct kk_air_state state = {0};
    struct air_shader_info *info = calloc(1, sizeof(*info));
-   struct air_options options = {.function = "main_entrypoint",
-                                 .max_mesh_workgroups = max_mesh_workgroups,
-                                 .ray_query = ray_query};
-   if (kk_air_atomic64_lock_bytes())
-      options.atomic64_locks_offset =
-         offsetof(struct kk_root_descriptor_table, atomic_locks);
-   /* Defined by the guest once it populates the SBT directory pointer. */
-#ifdef KK_QUERY_SBT_OFFSET
-   options.query_sbt_offset = KK_QUERY_SBT_OFFSET;
-#endif
    char *error = NULL;
    void *bitcode = NULL;
    size_t bitcode_size = 0;
-   bool ok = false;
+   void *library = NULL;
 
    if (info == NULL)
-      return false;
+      return NULL;
 
    /* poly's lowering leaves a TCS a compute shader in all but its stage,
     * which nir_to_msl writes as a kernel; src/air takes it as one. */
@@ -501,11 +489,11 @@ kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
       nir_print_shader(nir, stderr);
    }
 
-   if (!air_lower_nir(nir, &options, info, &error)) {
+   if (!air_lower_nir(nir, options, info, &error)) {
       fprintf(stderr, "kk: air: %s\n", error ? error : "lowering failed");
       goto out;
    }
-   if (info->uses_query_sbt && !options.query_sbt_offset) {
+   if (info->uses_query_sbt && !options->query_sbt_offset) {
       fprintf(stderr, "kk: air: no instance SBT directory in the root table\n");
       goto out;
    }
@@ -527,32 +515,33 @@ kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
       info->bindings[info->num_bindings - 1].raster_order = true;
    }
 
-   if (!nir_to_air(nir, &options, info, &bitcode, &bitcode_size, NULL,
-                   &error)) {
+   kk_shader_elapsed(&kk_stats.air_lower_ns, start);
+   start = kk_shader_time();
+   bool ok = nir_to_air(nir, options, info, &bitcode, &bitcode_size, NULL,
+                        &error);
+   kk_shader_elapsed(&kk_stats.nir_to_air_ns, start);
+   if (!ok) {
       fprintf(stderr, "kk: air: %s\n", error ? error : "translation failed");
       goto out;
    }
-   size_t size = 0;
-   void *library = air_metallib(&options, info, bitcode, bitcode_size, &size);
-   if (library == NULL || size == 0) {
+   start = kk_shader_time();
+   library = air_metallib(options, info, bitcode, bitcode_size, size);
+   kk_shader_elapsed(&kk_stats.metallib_ns, start);
+   if (library == NULL || *size == 0 || *size > UINT32_MAX) {
       free(library);
+      library = NULL;
       goto out;
    }
-   data->code = ralloc_memdup(NULL, library, size);
-   data->code_size = size;
-   data->entrypoint_name = ralloc_strdup(NULL, info->function);
-   free(library);
    if (KK_DEBUG(MSL)) {
       char *json = air_shader_info_json(info);
       fprintf(stderr, "kk: air: a library of %zu bytes, %zu of bitcode\n%s\n",
-              size, bitcode_size, json ? json : "");
+              *size, bitcode_size, json ? json : "");
       free(json);
    }
-   ok = true;
 
 out:
    free(error);
    free(bitcode);
    free(info);
-   return ok;
+   return library;
 }

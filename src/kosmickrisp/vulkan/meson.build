@@ -145,6 +145,8 @@ kk_files = files(
   'kk_sampler.c',
   'kk_shader.h',
   'kk_shader.c',
+  'kk_shader_stats.h',
+  'kk_shader_stats.c',
   'kk_sync.h',
   'kk_sync.c',
   'kk_wsi.h',
@@ -163,7 +165,7 @@ if kk_ray_query and kk_air
                     'kk_rt_split.h', 'kk_rt_split.c')
 endif
 if kk_air
-  kk_files += files('kk_air.c', 'kk_air.h')
+  kk_files += files('kk_air.c', 'kk_air.h', 'kk_air_cache.c')
 endif
 if kk_remote
   kk_files += files('kk_tiled.c', 'kk_tiled.h')
@@ -296,3 +298,22 @@ kosmickrisp_icd = custom_target(
 )
 
 devenv.append('VK_DRIVER_FILES', kosmickrisp_icd.full_path())
+
+if kk_air
+  kk_shader_test = executable(
+    'kk_shader_test', files('tests/kk_shader_test.c'),
+    include_directories : [inc_include, inc_src],
+    dependencies : [idep_nir, idep_vulkan_runtime_headers,
+                    idep_vulkan_util_headers, idep_vulkan_wsi_headers],
+    link_with : libkk,
+    link_args : kk_link_args_undefined,
+    c_args : kk_c_args,
+    build_by_default : false,
+  )
+  test('kk_shader', kk_shader_test, suite : ['kosmickrisp'])
+  if with_shader_cache
+    test('kk_shader_disk', prog_python,
+         args : [files('tests/kk_shader_disk.py'), kk_shader_test],
+         suite : ['kosmickrisp'])
+  endif
+endif

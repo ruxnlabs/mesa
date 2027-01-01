@@ -6,6 +6,7 @@
  */
 
 #include "kk_device.h"
+#include "kk_shader_stats.h"
 
 #if KK_RAY_QUERY
 #include "kk_acceleration.h"
@@ -494,6 +495,9 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       &dispatch_table, &vk_common_device_entrypoints, false);
    vk_device_dispatch_table_from_entrypoints(&dispatch_table,
                                              &wsi_device_entrypoints, false);
+
+   kk_shader_stats_install(&dispatch_table);
+   kk_shader_stats_install(&dev->exposed_dispatch_table);
 
    result = vk_device_init(&dev->vk, &pdev->vk, &dispatch_table, pCreateInfo,
                            pAllocator);
