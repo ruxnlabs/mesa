@@ -398,35 +398,6 @@ fail(struct ctx *c, const char *format, ...)
    return false;
 }
 
-/* Constants are equal by what they hold: their kind, their type and their
- * bits, or the elements they are made of. */
-static uint32_t
-const_hash(const void *key)
-{
-   const struct air_value *v = key;
-   uint32_t h = v->kind * 0x9e3779b1u ^ (uint32_t)(uintptr_t)v->type;
-   switch (v->kind) {
-   case AIR_VALUE_CONST_INT:
-   case AIR_VALUE_CONST_FLOAT:
-      h ^= (uint32_t)v->integer * 0x85ebca6bu ^ (uint32_t)(v->integer >> 32);
-      break;
-   case AIR_VALUE_CONST_VECTOR:
-   case AIR_VALUE_CONST_AGGREGATE:
-      for (unsigned i = 0; i < v->aggregate.count; i++)
-         h = h * 31 + const_hash(v->aggregate.elements[i]);
-      break;
-   case AIR_VALUE_CONST_CAST:
-      h = h * 31 + v->cast.op;
-      h = h * 31 + (air_value_is_constant(v->cast.operand)
-                       ? const_hash(v->cast.operand)
-                       : (uint32_t)(uintptr_t)v->cast.operand);
-      break;
-   default:
-      break;
-   }
-   return h;
-}
-
 static bool
 const_equal(const void *ka, const void *kb)
 {
@@ -1402,7 +1373,7 @@ write_function(struct ctx *c, struct air_function *f, unsigned num_module_values
    for (unsigned i = 0; i < f->num_args; i++)
       f->args[i]->index = id++;
 
-   c->function_ids = _mesa_hash_table_create(c->mem, const_hash, const_equal);
+   c->function_ids = _mesa_hash_table_create(c->mem, air_const_hash, const_equal);
    util_dynarray_init(&c->function_constants, c->mem);
    unsigned num_blocks = 0;
    air_foreach_block(block, f) {
@@ -1517,7 +1488,7 @@ air_write_bitcode(const struct air_module *m, void **data, size_t *size,
    util_dynarray_init(&c.groups, c.mem);
    util_dynarray_init(&c.lists, c.mem);
    util_dynarray_init(&c.strtab, c.mem);
-   c.module_ids = _mesa_hash_table_create(c.mem, const_hash, const_equal);
+   c.module_ids = _mesa_hash_table_create(c.mem, air_const_hash, const_equal);
    c.md_ids = _mesa_hash_table_create(c.mem, _mesa_hash_pointer,
                                       _mesa_key_pointer_equal);
    c.function_offsets = _mesa_hash_table_create(c.mem, _mesa_hash_pointer,

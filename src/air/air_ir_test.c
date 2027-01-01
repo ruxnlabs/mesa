@@ -164,6 +164,70 @@ test_optimizer_regressions(void)
 }
 
 static void
+test_optimizer_uses(void)
+{
+   struct air_module *m = air_module_create("uses");
+   struct air_type *i1 = air_type_int(m, 1);
+   struct air_type *i32 = air_type_int(m, 32);
+   struct air_type *fn_t =
+      air_type_function(m, i32, (struct air_type *[]){i32, i1}, 2, false);
+   struct air_function *fn = air_add_function(m, "uses", fn_t);
+   struct air_value *arg = air_function_param(fn, 0);
+   struct air_block *entry = air_append_block(fn);
+   struct air_block *loop = air_append_block(fn);
+   struct air_block *latch = air_append_block(fn);
+   struct air_block *done = air_append_block(fn);
+   struct air_builder b = {.module = m};
+
+   air_position_at_end(&b, entry);
+   struct air_value *initial =
+      air_build_binop(&b, AIR_OP_ADD, arg, air_const_int(i32, 1));
+   air_build_br(&b, loop);
+   air_position_at_end(&b, loop);
+   struct air_value *phi = air_build_phi(&b, i32);
+   air_build_cond_br(&b, air_function_param(fn, 1), latch, done);
+
+   air_position_at_end(&b, latch);
+   /* CSE stays in this block even though entry has the same expression. */
+   struct air_value *first =
+      air_build_binop(&b, AIR_OP_ADD, arg, air_const_int(i32, 1));
+   struct air_value *sum = phi;
+   for (unsigned i = 0; i < 512; i++) {
+      struct air_value *dup =
+         air_build_binop(&b, AIR_OP_ADD, arg, air_const_int(i32, 1));
+      struct air_value *add = air_build_binop(&b, AIR_OP_ADD, sum, dup);
+      sum = air_build_binop(&b, AIR_OP_ADD, add, air_const_int(i32, 0));
+   }
+   /* A slot rewritten by folding must no longer follow its old value.
+    * Replacing the result updates the already visited loop header. */
+   struct air_value *sub = air_build_binop(&b, AIR_OP_SUB, sum, first);
+   struct air_value *neg =
+      air_build_binop(&b, AIR_OP_SUB, air_const_int(i32, 0), first);
+   struct air_value *next = air_build_binop(&b, AIR_OP_ADD, sum, neg);
+   air_build_br(&b, loop);
+   air_phi_add_incoming(phi, initial, entry);
+   air_phi_add_incoming(phi, next, latch);
+
+   air_position_at_end(&b, done);
+   air_build_ret(&b, phi);
+   char *error = NULL;
+   CHECK(air_module_check(m, &error));
+   air_module_optimize(m);
+   CHECK(air_module_check(m, &error));
+   CHECK(phi->instr.operands[0] == initial);
+   CHECK(phi->instr.operands[1] == sub);
+   CHECK(!instr_in_function(fn, next) && !instr_in_function(fn, neg));
+   CHECK(sub->instr.operands[1] == first);
+   sum = sub->instr.operands[0];
+   for (unsigned i = 0; i < 512; i++) {
+      CHECK(sum->instr.op == AIR_OP_ADD && sum->instr.operands[1] == first);
+      sum = sum->instr.operands[0];
+   }
+   CHECK(sum == phi);
+   air_module_destroy(m);
+}
+
+static void
 test_chained_identity_bitcast_phi(void)
 {
    /* P2 #9: Pass 1 in air_module_type_pointers() must peel chained identity
@@ -241,6 +305,7 @@ int
 main(int argc, char **argv)
 {
    test_optimizer_regressions();
+   test_optimizer_uses();
    test_chained_identity_bitcast_phi();
 
    struct air_module *m = air_module_create("test");

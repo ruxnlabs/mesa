@@ -18,6 +18,7 @@
 
 #include "util/half_float.h"
 #include "util/ralloc.h"
+#include "util/set.h"
 #include "util/u_dynarray.h"
 
 struct air_module *
@@ -1037,6 +1038,35 @@ air_module_check(const struct air_module *m, char **error)
  * Local IR optimizations (opaque-pointer form).
  */
 
+/* Constants are equal by what they hold: their kind, their type and their
+ * bits, or the elements they are made of. */
+uint32_t
+air_const_hash(const void *key)
+{
+   const struct air_value *v = key;
+   uint32_t h = v->kind * 0x9e3779b1u ^ (uint32_t)(uintptr_t)v->type;
+   switch (v->kind) {
+   case AIR_VALUE_CONST_INT:
+   case AIR_VALUE_CONST_FLOAT:
+      h ^= (uint32_t)v->integer * 0x85ebca6bu ^ (uint32_t)(v->integer >> 32);
+      break;
+   case AIR_VALUE_CONST_VECTOR:
+   case AIR_VALUE_CONST_AGGREGATE:
+      for (unsigned i = 0; i < v->aggregate.count; i++)
+         h = h * 31 + air_const_hash(v->aggregate.elements[i]);
+      break;
+   case AIR_VALUE_CONST_CAST:
+      h = h * 31 + v->cast.op;
+      h = h * 31 + (air_value_is_constant(v->cast.operand)
+                       ? air_const_hash(v->cast.operand)
+                       : (uint32_t)(uintptr_t)v->cast.operand);
+      break;
+   default:
+      break;
+   }
+   return h;
+}
+
 static bool
 opt_is_pure_instr(const struct air_value *v)
 {
@@ -1920,9 +1950,30 @@ opt_fold_instr(struct air_module *m, struct air_value *v, bool *rewrote)
    return NULL;
 }
 
-static bool
-opt_instr_cse_equal(const struct air_value *a, const struct air_value *b)
+/* Instructions in a block are visited in order. Only phis can have a
+ * forward reference in the block and those never enter the set. */
+static uint32_t
+opt_instr_cse_hash(const void *key)
 {
+   const struct air_value *v = key;
+   const struct air_instr *in = &v->instr;
+   uint32_t h = (uint32_t)(uintptr_t)v->type ^ (in->op * 0x9e3779b1u);
+   h = h * 31 + in->predicate;
+   h = h * 31 + in->fast_math;
+   for (unsigned i = 0; i < in->num_operands; i++) {
+      const struct air_value *op = in->operands[i];
+      h = h * 31 + (air_value_is_constant(op) ? air_const_hash(op)
+                                              : (uint32_t)(uintptr_t)op);
+   }
+   for (unsigned i = 0; i < in->num_indices; i++)
+      h = h * 31 + in->indices[i];
+   return h;
+}
+
+static bool
+opt_instr_cse_equal(const void *ka, const void *kb)
+{
+   const struct air_value *a = ka, *b = kb;
    const struct air_instr *ia = &a->instr, *ib = &b->instr;
    if (ia->op != ib->op || a->type != b->type ||
        ia->source_type != ib->source_type || ia->predicate != ib->predicate ||
@@ -1941,16 +1992,54 @@ opt_instr_cse_equal(const struct air_value *a, const struct air_value *b)
    return true;
 }
 
+/* Use the writer's scratch index as the head of a list of operand slots.
+ * The slots stay put even when the array grows or an instruction is
+ * unlinked. DCE takes the index back at the end of each pass. */
+struct opt_use {
+   struct air_value **slot;
+   unsigned next;
+};
+
 static void
-opt_rauw(struct air_function *f, struct air_value *old, struct air_value *repl)
+opt_add_uses(struct util_dynarray *uses, struct air_value *v)
 {
-   air_foreach_block(block, f) {
-      air_foreach_instr(v, block) {
-         struct air_instr *in = &v->instr;
-         for (unsigned i = 0; i < in->num_operands; i++) {
-            if (in->operands[i] == old)
-               in->operands[i] = repl;
-         }
+   for (unsigned i = 0; i < v->instr.num_operands; i++) {
+      struct air_value **slot = &v->instr.operands[i];
+      if ((*slot)->kind == AIR_VALUE_INSTR) {
+         struct opt_use use = {slot, (*slot)->index};
+         (*slot)->index = util_dynarray_num_elements(uses, struct opt_use);
+         util_dynarray_append(uses, use);
+      }
+   }
+}
+
+static void
+opt_rauw(struct air_function *f, struct util_dynarray *uses,
+         struct air_value *old, struct air_value *repl)
+{
+   /* Build the lists on the first replacement, including back edges. */
+   if (!uses->size) {
+      struct opt_use sentinel = {0};
+      util_dynarray_append(uses, sentinel);
+      air_foreach_block(block, f)
+         air_foreach_instr(v, block)
+            v->index = 0;
+      air_foreach_block(block, f)
+         air_foreach_instr(v, block)
+            opt_add_uses(uses, v);
+   }
+
+   for (unsigned i = old->index; i;) {
+      struct opt_use *use = util_dynarray_element(uses, struct opt_use, i);
+      unsigned here = i;
+      i = use->next;
+      /* Folding can already have rewritten this slot in place. */
+      if (*use->slot != old)
+         continue;
+      *use->slot = repl;
+      if (repl->kind == AIR_VALUE_INSTR) {
+         use->next = repl->index;
+         repl->index = here;
       }
    }
 }
@@ -2015,44 +2104,39 @@ void
 air_module_optimize(struct air_module *m)
 {
    void *mem = ralloc_context(NULL);
-   struct util_dynarray seen;
-   util_dynarray_init(&seen, mem);
+   struct util_dynarray uses;
+   util_dynarray_init(&uses, mem);
 
    list_for_each_entry(struct air_function, f, &m->functions, link) {
       if (air_function_is_declaration(f))
          continue;
       for (unsigned iter = 0; iter < 8; iter++) {
          bool changed = false;
+         util_dynarray_clear(&uses);
          air_foreach_block(block, f) {
-            util_dynarray_clear(&seen);
+            struct set seen;
+            _mesa_set_init(&seen, mem, opt_instr_cse_hash, opt_instr_cse_equal);
             air_foreach_instr_safe(v, block) {
                bool rewrote = false;
                struct air_value *repl = opt_fold_instr(m, v, &rewrote);
+               if (rewrote) {
+                  changed = true;
+                  if (uses.size)
+                     opt_add_uses(&uses, v);
+               }
+               if (!repl && opt_is_pure_instr(v)) {
+                  bool found;
+                  struct set_entry *e = _mesa_set_search_or_add(&seen, v, &found);
+                  if (e && found)
+                     repl = (struct air_value *)e->key;
+               }
                if (repl) {
-                  opt_rauw(f, v, repl);
+                  opt_rauw(f, &uses, v, repl);
                   list_del(&v->instr.link);
                   changed = true;
-                  continue;
-               }
-               if (rewrote)
-                  changed = true;
-               if (!opt_is_pure_instr(v))
-                  continue;
-               struct air_value *dup = NULL;
-               util_dynarray_foreach(&seen, struct air_value *, p) {
-                  if (opt_instr_cse_equal(*p, v)) {
-                     dup = *p;
-                     break;
-                  }
-               }
-               if (dup) {
-                  opt_rauw(f, v, dup);
-                  list_del(&v->instr.link);
-                  changed = true;
-               } else {
-                  util_dynarray_append_typed(&seen, struct air_value *, v);
                }
             }
+            _mesa_set_fini(&seen, NULL);
          }
          changed |= opt_dce_function(f, mem);
          if (!changed)
