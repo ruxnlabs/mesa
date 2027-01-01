@@ -291,6 +291,22 @@ kk_is_conservative(const struct vk_graphics_pipeline_state *state)
 }
 
 static bool
+kk_conservative_dynamic_clip(const struct vk_graphics_pipeline_state *state)
+{
+   return BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE) ||
+          BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) ||
+          BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE);
+}
+
+static bool
+kk_is_possible_both_depth_clip_clamp(
+   const struct vk_graphics_pipeline_state *state, bool enabled);
+
+static bool
+kk_may_write_ds_input(const struct vk_graphics_pipeline_state *state,
+                      uint32_t *depth_att, uint32_t *stencil_att);
+
+static bool
 has_static_depth_stencil_state(const struct vk_graphics_pipeline_state *state)
 {
    if (!state->ds)
@@ -369,24 +385,26 @@ kk_hash_graphics_state(struct vk_physical_device *device,
    KK_HASH(c, (uint32_t)stages);
 
    if (state != NULL) {
-      KK_HASH(c, state->ia != NULL);
-      if (state->ia)
+      /* Mesh pipelines take their inputs and topology from the shader. */
+      const bool mesh = stages & VK_SHADER_STAGE_MESH_BIT_EXT;
+      KK_HASH(c, !mesh && state->ia != NULL);
+      if (!mesh && state->ia)
          KK_HASH(c, (uint32_t)state->ia->primitive_topology);
 
-      KK_HASH(c, state->vi != NULL);
-      if (state->vi) {
+      KK_HASH(c, !mesh && state->vi != NULL);
+      if (!mesh && state->vi) {
+         /* kk_lower_vs_vbo uses the bindings of the attributes. The draw
+          * supplies their base addresses (including offsets) and strides. */
          const struct vk_vertex_input_state *vi = state->vi;
-         KK_HASH(c, vi->bindings_valid);
          KK_HASH(c, vi->attributes_valid);
-         u_foreach_bit(b, vi->bindings_valid) {
-            KK_HASH(c, vi->bindings[b].stride);
-            KK_HASH(c, vi->bindings[b].input_rate);
-            KK_HASH(c, vi->bindings[b].divisor);
-         }
          u_foreach_bit(a, vi->attributes_valid) {
-            KK_HASH(c, vi->attributes[a].binding);
-            KK_HASH(c, (uint32_t)vi->attributes[a].format);
-            KK_HASH(c, vi->attributes[a].offset);
+            const struct vk_vertex_attribute_state *attr = &vi->attributes[a];
+            const struct vk_vertex_binding_state *binding = &vi->bindings[attr->binding];
+            KK_HASH(c, attr->binding);
+            KK_HASH(c, (uint32_t)attr->format);
+            KK_HASH(c, binding->input_rate);
+            if (binding->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE)
+               KK_HASH(c, binding->divisor);
          }
       }
 
@@ -408,35 +426,52 @@ kk_hash_graphics_state(struct vk_physical_device *device,
 
       KK_HASH(c, state->ial != NULL);
       if (state->ial) {
-         for (uint32_t i = 0; i < MESA_VK_MAX_COLOR_ATTACHMENTS; i++)
-            KK_HASH(c, state->ial->color_map[i]);
          KK_HASH(c, state->ial->color_attachment_count);
+         /* The count can be MESA_VK_COLOR_ATTACHMENT_COUNT_UNKNOWN. */
+         const unsigned count = MIN2(state->ial->color_attachment_count,
+                                     MESA_VK_MAX_COLOR_ATTACHMENTS);
+         for (uint32_t i = 0; i < count; i++)
+            KK_HASH(c, state->ial->color_map[i]);
          KK_HASH(c, state->ial->depth_att);
          KK_HASH(c, state->ial->stencil_att);
       }
-      KK_HASH(c, (bool)BITSET_TEST(state->dynamic,
-                                   MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP));
+      /* Stencil write_enable and the dynamic input map flag only affect
+       * the forced depth write. Metal uses the face ops and masks. */
+      uint32_t depth_att, stencil_att;
+      const bool writes_input = kk_may_write_ds_input(state, &depth_att, &stencil_att);
+      KK_HASH(c, writes_input);
+      if (writes_input)
+         KK_HASH(c, (bool)BITSET_TEST(state->dynamic,
+                                      MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP));
 
+      /* With any dynamic part the draw builds the whole depth/stencil
+       * descriptor and the FS assumes writes are possible. Depth bounds
+       * are always set separately on the encoder. */
       const bool static_ds = has_static_depth_stencil_state(state);
       KK_HASH(c, static_ds);
-      KK_HASH(c, state->ds != NULL);
-      if (state->ds) {
+      if (static_ds) {
          const struct vk_depth_stencil_state *ds = state->ds;
-         KK_HASH(c, ds->depth.test_enable);
-         KK_HASH(c, ds->depth.write_enable);
-         KK_HASH(c, (uint32_t)ds->depth.compare_op);
-         KK_HASH(c, ds->depth.bounds_test.enable);
-         KK_HASH(c, ds->stencil.test_enable);
-         KK_HASH(c, ds->stencil.write_enable);
-         const struct vk_stencil_test_face_state *faces[2] = {
-            &ds->stencil.front, &ds->stencil.back};
-         for (uint32_t f = 0; f < 2; f++) {
-            KK_HASH(c, faces[f]->op.fail);
-            KK_HASH(c, faces[f]->op.pass);
-            KK_HASH(c, faces[f]->op.depth_fail);
-            KK_HASH(c, faces[f]->op.compare);
-            KK_HASH(c, faces[f]->compare_mask);
-            KK_HASH(c, faces[f]->write_mask);
+         const bool depth = ds->depth.test_enable &&
+            (!state->rp || state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED);
+         const bool stencil = ds->stencil.test_enable &&
+            (!state->rp || state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED);
+         KK_HASH(c, depth);
+         if (depth) {
+            KK_HASH(c, ds->depth.write_enable);
+            KK_HASH(c, (uint32_t)ds->depth.compare_op);
+         }
+         KK_HASH(c, stencil);
+         if (stencil) {
+            const struct vk_stencil_test_face_state *faces[2] = {
+               &ds->stencil.front, &ds->stencil.back};
+            for (uint32_t f = 0; f < 2; f++) {
+               KK_HASH(c, faces[f]->op.fail);
+               KK_HASH(c, faces[f]->op.pass);
+               KK_HASH(c, faces[f]->op.depth_fail);
+               KK_HASH(c, faces[f]->op.compare);
+               KK_HASH(c, faces[f]->compare_mask);
+               KK_HASH(c, faces[f]->write_mask);
+            }
          }
       }
 
@@ -444,27 +479,32 @@ kk_hash_graphics_state(struct vk_physical_device *device,
       if (state->cb) {
          const struct vk_color_blend_state *cb = state->cb;
          KK_HASH(c, cb->logic_op_enable);
-         KK_HASH(c, cb->logic_op);
+         if (cb->logic_op_enable)
+            KK_HASH(c, cb->logic_op);
          KK_HASH(c, cb->attachment_count);
-         KK_HASH(c, cb->color_write_enables);
+         /* Both kk_lower_fs_blend and the Metal descriptor use write_mask.
+          * The draw supplies the blend constants in the root table. */
          for (uint32_t i = 0; i < cb->attachment_count; i++) {
             const struct vk_color_blend_attachment_state *att =
                &cb->attachments[i];
             KK_HASH(c, att->blend_enable);
-            KK_HASH(c, att->src_color_blend_factor);
-            KK_HASH(c, att->dst_color_blend_factor);
-            KK_HASH(c, att->src_alpha_blend_factor);
-            KK_HASH(c, att->dst_alpha_blend_factor);
             KK_HASH(c, att->write_mask);
+            if (!att->blend_enable)
+               continue;
             KK_HASH(c, (uint32_t)att->color_blend_op);
-            KK_HASH(c, (uint32_t)att->alpha_blend_op);
-            KK_HASH(c, att->src_premultiplied);
-            KK_HASH(c, att->dst_premultiplied);
-            KK_HASH(c, (uint32_t)att->blend_overlap);
-            KK_HASH(c, att->clamp_results);
+            if (att->color_blend_op >= VK_BLEND_OP_ZERO_EXT) {
+               KK_HASH(c, att->src_premultiplied);
+               KK_HASH(c, att->dst_premultiplied);
+               KK_HASH(c, (uint32_t)att->blend_overlap);
+               KK_HASH(c, att->clamp_results);
+            } else {
+               KK_HASH(c, att->src_color_blend_factor);
+               KK_HASH(c, att->dst_color_blend_factor);
+               KK_HASH(c, att->src_alpha_blend_factor);
+               KK_HASH(c, att->dst_alpha_blend_factor);
+               KK_HASH(c, (uint32_t)att->alpha_blend_op);
+            }
          }
-         for (uint32_t i = 0; i < 4; i++)
-            KK_HASH(c, cb->blend_constants[i]);
       }
 
       KK_HASH(c, state->ms != NULL);
@@ -472,29 +512,26 @@ kk_hash_graphics_state(struct vk_physical_device *device,
          const struct vk_multisample_state *ms = state->ms;
          KK_HASH(c, ms->rasterization_samples);
          KK_HASH(c, ms->sample_shading_enable);
-         KK_HASH(c, ms->min_sample_shading);
          KK_HASH(c, ms->sample_mask);
          KK_HASH(c, ms->alpha_to_coverage_enable);
          KK_HASH(c, ms->alpha_to_one_enable);
       }
 
-      KK_HASH(c, state->rs != NULL);
-      if (state->rs) {
-         KK_HASH(c, state->rs->depth_clamp_enable);
-         KK_HASH(c, (uint32_t)state->rs->depth_clip_enable);
-         KK_HASH(c, (uint32_t)state->rs->conservative_mode);
-         if (state->rs->conservative_mode == VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT) {
-            KK_HASH(c, (uint32_t)state->rs->polygon_mode);
-            KK_HASH(c, (uint32_t)kk_provoking_vertex(state));
+      /* The VS and FS each need one decision about clip and clamp.
+       * Conservative rasterization can also bake the clip planes into a GS. */
+      if (!mesh)
+         KK_HASH(c, kk_is_possible_both_depth_clip_clamp(state, false));
+      KK_HASH(c, kk_is_possible_both_depth_clip_clamp(state, true));
+      KK_HASH(c, kk_is_conservative(state));
+      if (kk_is_conservative(state)) {
+         KK_HASH(c, kk_provoking_vertex(state) == KK_PROVOKING_LAST);
+         KK_HASH(c, (bool)BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE));
+         KK_HASH(c, kk_conservative_dynamic_clip(state));
+         if (!kk_conservative_dynamic_clip(state)) {
+            KK_HASH(c, vk_rasterization_state_depth_clip_enable(state->rs));
             KK_HASH(c, state->vp != NULL && state->vp->depth_clip_negative_one_to_one);
-            KK_HASH(c, (bool)BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE));
-            KK_HASH(c, (bool)BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE));
          }
       }
-      KK_HASH(c, (bool)BITSET_TEST(state->dynamic,
-                                   MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE));
-      KK_HASH(c, (bool)BITSET_TEST(state->dynamic,
-                                   MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE));
 
       KK_HASH(c, state->mv != NULL);
       if (state->mv)
@@ -502,7 +539,7 @@ kk_hash_graphics_state(struct vk_physical_device *device,
 
       /* A mesh shader writes its indices in the provoking vertex's order
        * (kk_lower_mesh_provoking). The other stages leave it to the draw. */
-      if (stages & VK_SHADER_STAGE_MESH_BIT_EXT)
+      if (mesh)
          KK_HASH(c, (uint32_t)kk_provoking_vertex(state));
    }
 
@@ -1053,11 +1090,11 @@ kk_fs_reads_ds_input_attachment(const nir_shader *nir, uint32_t depth_att,
 }
 
 static bool
-kk_fs_needs_forced_depth_write(const nir_shader *nir,
-                               const struct vk_graphics_pipeline_state *state)
+kk_may_write_ds_input(const struct vk_graphics_pipeline_state *state,
+                      uint32_t *depth_att, uint32_t *stencil_att)
 {
    const struct vk_input_attachment_location_state *ial = state->ial;
-   if (ial == NULL)
+   if (!ial || !state->rp)
       return false;
 
    const bool has_depth_ia =
@@ -1084,10 +1121,18 @@ kk_fs_needs_forced_depth_write(const nir_shader *nir,
          return false;
    }
 
-   const uint32_t depth_att =
-      has_depth_ia ? ial->depth_att : NIR_VARIABLE_NO_INDEX;
-   const uint32_t stencil_att =
-      has_stencil_ia ? ial->stencil_att : NIR_VARIABLE_NO_INDEX;
+   *depth_att = has_depth_ia ? ial->depth_att : NIR_VARIABLE_NO_INDEX;
+   *stencil_att = has_stencil_ia ? ial->stencil_att : NIR_VARIABLE_NO_INDEX;
+   return true;
+}
+
+static bool
+kk_fs_needs_forced_depth_write(const nir_shader *nir,
+                               const struct vk_graphics_pipeline_state *state)
+{
+   uint32_t depth_att, stencil_att;
+   if (!kk_may_write_ds_input(state, &depth_att, &stencil_att))
+      return false;
 
    const bool indices_known =
       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP);
@@ -3137,9 +3182,7 @@ kk_add_conservative(struct kk_device *dev, const struct vk_graphics_pipeline_sta
       *added = true;
    }
    const bool negative = state->vp && state->vp->depth_clip_negative_one_to_one;
-   const bool dynamic = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE) ||
-                        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) ||
-                        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE);
+   const bool dynamic = kk_conservative_dynamic_clip(state);
    *conservative = state->ms && state->ms->rasterization_samples > 1 ? 2 : 1;
    const uint32_t flags = (vk_rasterization_state_depth_clip_enable(state->rs) ? KK_CONSERVATIVE_CLIP : 0) |
                           (negative ? KK_CONSERVATIVE_NEGATIVE_ONE : 0) |

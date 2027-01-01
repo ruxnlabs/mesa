@@ -296,3 +296,17 @@ kosmickrisp_icd = custom_target(
 )
 
 devenv.append('VK_DRIVER_FILES', kosmickrisp_icd.full_path())
+
+if kk_air
+  kk_shader_test = executable(
+    'kk_shader_test', files('tests/kk_shader_test.c'),
+    include_directories : [inc_include, inc_src],
+    dependencies : [idep_nir, idep_vulkan_runtime_headers,
+                    idep_vulkan_util_headers, idep_vulkan_wsi_headers],
+    link_with : libkk,
+    link_args : kk_link_args_undefined,
+    c_args : kk_c_args,
+    build_by_default : false,
+  )
+  test('kk_shader', kk_shader_test, suite : ['kosmickrisp'])
+endif
