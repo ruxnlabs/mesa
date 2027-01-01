@@ -63,6 +63,12 @@ kh_log(struct kosm_host *h, int level, const char *fmt, ...)
       fprintf(stderr, "kosm_host: %s\n", line);
 }
 
+static void
+pipelines_log(void *user, int level, const char *line)
+{
+   kh_log(user, level, "%s", line);
+}
+
 static uint64_t
 thread_cpu_ns(mach_port_t t)
 {
@@ -2342,7 +2348,8 @@ kosm_host_start(const struct kosm_host_config *config)
       free(h);
       return NULL;
    }
-   h->pipelines = kosm_host_pipelines_create(h->device, config->archive_path);
+   h->pipelines = kosm_host_pipelines_create_logged(h->device, config->archive_path,
+                                                    pipelines_log, h);
    if (h->pipelines)
       kosm_host_pipelines_count(h->pipelines, (_Atomic uint64_t *)&h->dp->builds_done);
    if (!h->pipelines) {
@@ -2589,6 +2596,27 @@ kosm_host_refine_stats(struct kosm_host *h, struct kosm_host_refine_stats *out)
       atomic_load_explicit(&h->st.adaptive_max_batch, memory_order_relaxed);
    out->rp_total = atomic_load_explicit(&h->st.rp_total, memory_order_relaxed);
    out->rp_merged = atomic_load_explicit(&h->st.rp_merged, memory_order_relaxed);
+}
+
+__attribute__((visibility("default"))) void
+kosm_host_pipeline_counts(struct kosm_host *h, struct kosm_host_pipeline_counts *out)
+{
+   memset(out, 0, sizeof(*out));
+   if (!h)
+      return;
+   struct kosm_host_pipeline_stats st;
+   kosm_host_pipelines_stats(h->pipelines, &st);
+   out->queued = st.queued;
+   out->built = st.built;
+   out->refused = st.refused;
+   out->libraries_refused = st.library_refused;
+   out->archive_hits = st.archive_hits;
+   out->build_ns = st.build_ns;
+   out->build_max_ns = st.build_max_ns;
+   out->waits = st.waits;
+   out->wait_ns = st.wait_ns;
+   out->wait_max_ns = st.wait_max_ns;
+   out->archive_open_ns = st.archive_open_ns;
 }
 
 __attribute__((visibility("default"))) void
