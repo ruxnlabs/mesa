@@ -244,11 +244,13 @@ struct kh_as2_grave {
 struct kh_lens_pass {
    uint64_t hash;
    uint64_t groups;                   /* compute: of the dispatch hash is from */
+   uint64_t submit;                   /* when Metal got it, with its part or the rest */
    uint32_t pipeline;                 /* and its pipeline */
    uint32_t count;                    /* draws or dispatches */
    uint16_t width, height;
    uint16_t start, end;               /* counters; render: the vertex end is before end */
    uint8_t kind, flags;               /* KOSM_HOST_LENS_PASS_* */
+   bool follows;                      /* compute: only a point between it and the one before */
 };
 
 struct kh_lens_heap {
@@ -286,6 +288,7 @@ struct kh_lens_commit {
    bool deep;
    bool asked;                         /* for counters, which may be NULL then */
    uint32_t first_pass;                /* of what is not submitted yet, in counters */
+   _Atomic uint64_t ended;             /* the latest GPU end of its parts, ns */
    struct kh_lens_counters *counters;
    struct kh_lens_pending pending;     /* under the context's lens_lock */
 };
@@ -1058,7 +1061,6 @@ struct kh_lens_counters *kh_lens_take(struct kosm_host *h);
 void kh_lens_put(struct kh_lens_counters *p);
 /* a counter heap of the guest's: Lens' idle ones make room for it */
 void *kh_lens_guest_heap(struct kosm_host *h, uint32_t count);
-void kh_x_lens_reset(void *heap, uint32_t first, uint32_t count);
 bool kh_x_lens_resolve(void *heap, uint32_t first, uint32_t count, uint64_t *ns);
 void kh_lens_push(struct kosm_host *h, const struct kosm_host_lens_row *rows, uint32_t n);
 void kh_lens_skip(struct kh_ctx *c, uint32_t queue, uint64_t no, uint32_t op,

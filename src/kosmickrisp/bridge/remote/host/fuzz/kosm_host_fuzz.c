@@ -38,7 +38,7 @@
  *                                                     (all without an argument)
  *        kosm_host_fuzz lens                          host observations, GPU times and refusals
  *        kosm_host_fuzz lens-late                     close with deep measurements outstanding
- *        kosm_host_fuzz lensx [points|own|builds|heaps|crowd|close|switch|whole|shows|window|streams|
+ *        kosm_host_fuzz lensx [points|reuse|own|builds|heaps|crowd|close|switch|whole|shows|window|streams|
  *                              clear|shared|storm|order|stamps|limit|refusal|begins|
  *                              begins-parts]
  *                                                     what a PASS row covers, heaps Metal refuses,

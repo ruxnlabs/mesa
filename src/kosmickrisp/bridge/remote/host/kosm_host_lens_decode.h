@@ -32,6 +32,8 @@
  *    render encoder or another such one: both run side by side. Beside one
  *    of the same stages for the device's memory it holds, in every pair of
  *    encoders tried (lens_second). Relaxed samples do no harm.
+ *  - a relaxed one right behind a precise one costs nothing more between
+ *    dispatches of 48 us (772.5 us for 16 with and without).
  *  - of two samples with no work between them in one encoder the second may
  *    never be written, whatever their heaps. A precise one of ours is
  *    therefore followed by a dispatch at once, never by one of the guest's: it
@@ -181,20 +183,26 @@ lens_sample(struct kh_stream *s, struct kh_lens_counters *p, bool precise)
 }
 
 /* A point between the work so far and what comes. The group or the helper's
- * dispatches since the last one kept a counter for it. */
+ * dispatches since the last one kept a counter for it. If all it may end are
+ * indirect dispatches without groups, Metal leaves it out, and what comes
+ * starts with a sample of its own. */
 static void
 lens_cut(struct kh_stream *s, bool precise)
 {
+   struct kh_lens_pass *pass = s->lens_group;
    lens_sample(s, s->lens->counters, precise);
-   if (s->lens_group)
-      s->lens_group->end = s->lens_point;
+   if (pass)
+      pass->end = s->lens_point;
+   s->lens_begun = !pass || pass->groups || (pass->flags & KOSM_HOST_LENS_PASS_HELPER);
+   s->lens_follows = pass != NULL;
    s->lens_group = NULL;
    s->lens_helper = s->lens_due = false;
 }
 
-/* A point for the work that comes now to start from, the last one or the
- * encoder's begin, and one counter left for its end. A relaxed sample gives
- * the encoder's begin also behind copies, but not behind a dispatch. */
+/* A point for the work that comes now to start from, the last one or one
+ * here, and one counter left for its end. A relaxed sample gives the begin of
+ * the encoder or of what follows a precise one, also behind copies, but not
+ * behind a dispatch. */
 static bool
 lens_start(struct kh_stream *s, struct kh_lens_counters *p)
 {
@@ -225,6 +233,7 @@ lens_dispatch(struct kh_stream *s, uint64_t groups)
          return;
       pass = s->lens_group = lens_pass(p, KOSM_HOST_LENS_COMPUTE);
       pass->start = s->lens_point;
+      pass->follows = s->lens_follows;
       pass->flags = s->lens_helper ? KOSM_HOST_LENS_PASS_HELPER : 0;
       pass->hash = o->library_hash;
       pass->pipeline = o->id;
@@ -302,5 +311,5 @@ lens_encoder_end(struct kh_stream *s)
    if (s->lens_group)
       lens_cut(s, false);
    s->lens_render = NULL;
-   s->lens_begun = s->lens_helper = s->lens_due = false;
+   s->lens_begun = s->lens_helper = s->lens_due = s->lens_follows = false;
 }

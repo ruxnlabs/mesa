@@ -193,6 +193,15 @@ struct lx_rows {
    uint32_t passes, commits, parts;
 };
 
+/* Whether a commit's rows lie in its submission, when it has no parts. */
+static bool
+lx_inside(const struct kosm_host_lens_row *pass, const struct kosm_host_lens_row *commit)
+{
+   return commit->what & 0xffff ||
+          (pass->t[0] + 42 >= commit->t[2] && pass->t[2] >= pass->t[0] && pass->t[2] <= commit->t[4] + 42 &&
+           (!pass->t[1] || (pass->t[1] >= pass->t[0] && pass->t[1] <= pass->t[2])));
+}
+
 /* Every row there is, of one commit at most. */
 static struct lx_rows *
 lx_read(void)
@@ -202,12 +211,16 @@ lx_read(void)
    struct kosm_host_lens_row row;
    while (kosm_host_lens_read(H, &row, 1, NULL)) {
       if (row.kind == KOSM_HOST_LENS_PASS) {
-         if (r.commits || r.passes == KH_LENS_PASSES || row.what >> 8 != r.passes)
+         if (r.commits || r.passes == KH_LENS_PASSES ||
+             (r.passes && row.what >> 8 <= r.pass[r.passes - 1].what >> 8))
             fail("lensx: a PASS row out of order");
          r.pass[r.passes++] = row;
       } else if (row.kind == KOSM_HOST_LENS_COMMIT) {
          r.commit = row;
          r.commits++;
+         for (uint32_t i = 0; i < r.passes; i++)
+            if (!lx_inside(&r.pass[i], &row))
+               fail("lensx: a PASS row outside its commit");
       } else if (row.kind == KOSM_HOST_LENS_PART) {
          r.parts++;
       }
@@ -387,6 +400,131 @@ lx_points(void)
          fail("lensx: a timestamp for copies alone");
    ctx_close_at(LX_CTX, 741);
    puts("PASS lensx points: groups, barriers of every kind, shaders and copies");
+}
+
+/* As lx_indirect(), but there are no groups: Metal writes no sample behind it. */
+static void
+lx_nothing(struct kh_ctx *c, uint32_t pipeline)
+{
+   const uint32_t groups[3] = {0, 1, 1};
+   region_write(c->index, 1, LX_ARGS + 64, groups, sizeof(groups));
+   const struct kosm_s_dispatch_indirect d = {
+      .hdr = KOSM_HDR(KOSM_OP_S_DISPATCH_INDIRECT, KOSM_WORDS(d), 0),
+      .indirect = kosm_u64_make(kh_region_get(c, 1)->gpu + LX_ARGS + 64), .local = {64, 1, 1}};
+   lx_word(KOSM_OP_S_COMPUTE_PIPELINE, pipeline);
+   lx_put(&d, sizeof(d));
+}
+
+/* Letters: a and s dispatches of two kernels, n and N indirect ones of theirs
+ * without groups, | a new encoder. A barrier before each but an encoder's first. */
+static void
+lx_chain(struct kh_ctx *c, const char *p, uint32_t times)
+{
+   lx_begin();
+   lx_compute(c);
+   for (bool first = true; times--;)
+      for (const char *l = p; *l; l++) {
+         if (*l == '|') {
+            lx_encoder_end();
+            lx_compute(c);
+            first = true;
+            continue;
+         }
+         if (!first)
+            lx_order();
+         first = false;
+         switch (*l) {
+         case 'a': lx_dispatch(35, 1); break;
+         case 's': lx_dispatch(45, 1); break;
+         case 'n': lx_nothing(c, 35); break;
+         case 'N': lx_nothing(c, 45); break;
+         }
+      }
+   lx_encoder_end();
+}
+
+/* The slots of commits before are used again by commits where Metal leaves
+ * samples out: none of the old times may turn up, no work may be lost. */
+static void
+lx_reuse(void)
+{
+   struct kh_ctx *c = lx_open(LX_CTX, 160ull << 20, 780);
+   kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, c->pid);
+   uint64_t no = 0;
+   uint32_t rows = 0;
+   for (uint32_t round = 0; round < 12; round++) {
+      /* many in flight: every slot there is has every counter written */
+      for (uint32_t kind = 0; kind < 2; kind++) {
+         lx_chain(c, kind ? "an" : "a", kind ? 60 : 120);
+         lx_write(c, 0);
+         for (uint32_t i = 0; i < 48; i++)
+            parts_commit(LX_CTX, ++no, 0);
+         rflush_head(LX_CTX);
+         lens_wait_done(c, no);
+         static struct kosm_host_lens_row pass[KH_LENS_PASSES];
+         uint32_t n = 0, sum = 0, commits = 0;
+         struct kosm_host_lens_row r;
+         while (kosm_host_lens_read(H, &r, 1, NULL)) {
+            if (r.kind == KOSM_HOST_LENS_PASS) {
+               if (n == KH_LENS_PASSES)
+                  fail("lensx: too many rows");
+               sum += (uint32_t)r.b;
+               pass[n++] = r;
+            } else if (r.kind == KOSM_HOST_LENS_COMMIT) {
+               for (uint32_t i = 0; i < n; i++)
+                  if (!lx_inside(&pass[i], &r) || (i && pass[i].t[0] < pass[i - 1].t[2])) {
+                     fprintf(stderr, "lensx: commit %llu, row %u: %lld..%lld us from its submission\n",
+                             r.commit_no, i, (int64_t)(pass[i].t[0] - r.t[2]) / 1000,
+                             (int64_t)(pass[i].t[2] - r.t[2]) / 1000);
+                     fail("lensx: a time of an earlier commit");
+                  }
+               /* all of them, or no slot for the commit */
+               if (sum + r.op != 120 || (r.op && n) || (n && n != (kind ? 60 : 120))) {
+                  fprintf(stderr, "lensx: %u rows of %u dispatches, %u not measured\n", n, sum, r.op);
+                  fail("lensx: groups beside a sample left out are lost");
+               }
+               rows += n;
+               commits++;
+               n = sum = 0;
+            }
+         }
+         if (commits != 48)
+            fail("lensx: commits without a row");
+      }
+   }
+   /* what is joined, and as what */
+   static const struct { const char *chain; uint32_t n, count[4], mixed, op; } cases[] = {
+      {"ss", 2, {1, 1}, 0, 0},
+      {"sns", 2, {1, 2}, 2, 0},
+      {"sNs", 2, {1, 2}, 0, 0},
+      {"sNNNs", 2, {1, 4}, 0, 0},
+      {"Ns", 1, {2}, 0, 0},
+      {"sN", 1, {2}, 0, 0},                   /* the encoder's end is left out */
+      {"snNN", 1, {4}, 1, 0},
+      {"sNsNs", 3, {1, 2, 2}, 0, 0},
+      {"s|Ns|s", 3, {1, 2, 1}, 0, 0},         /* and never across encoders */
+      {"sN|s", 2, {2, 1}, 0, 0},
+      {"N", 0, {0}, 0, 1},                    /* nothing ran at all */
+      {"s|N|s", 2, {1, 1}, 0, 1},
+   };
+   for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      lx_chain(c, cases[i].chain, 1);
+      const struct lx_rows *r = lx_run(c);
+      bool ok = r->passes == cases[i].n && r->commit.op == cases[i].op;
+      for (uint32_t k = 0; ok && k < r->passes; k++)
+         ok = r->pass[k].b == cases[i].count[k] && r->pass[k].a == LX_SLOW &&
+              r->pass[k].op == (cases[i].mixed >> k & 1 ? KOSM_HOST_LENS_PASS_MIXED : 0) &&
+              r->pass[k].t[2] - r->pass[k].t[0] > 1000;
+      if (ok)
+         continue;
+      fprintf(stderr, "lensx: %s: %u rows, %u not measured\n", cases[i].chain, r->passes, r->commit.op);
+      for (uint32_t k = 0; k < r->passes; k++)
+         fprintf(stderr, "  %#x: %llu dispatches, op %u, shader %llx, %llu ns\n", r->pass[k].what,
+                 r->pass[k].b, r->pass[k].op, r->pass[k].a, r->pass[k].t[2] - r->pass[k].t[0]);
+      fail("lensx: groups beside a sample left out");
+   }
+   ctx_close_at(LX_CTX, 780);
+   printf("PASS lensx reuse: %llu commits over the same slots, %u rows, each in its own\n", no, rows);
 }
 
 /* The helper's own dispatches are in no group, or the row says so. */
@@ -1133,7 +1271,8 @@ lx_compute_behind(struct kh_ctx *c)
               MTL_STAGE_DISPATCH | MTL_STAGE_BLIT);
 }
 
-/* A letter each: E e an encoder, D a slow dispatch, b a barrier, B one for
+/* A letter each: E e an encoder, D a slow dispatch, i an indirect one, n one
+ * without groups, b a barrier, B one for
  * copies too, C a copy, m a prepare, g the guest's precise sample, h its
  * relaxed one, c one of the command buffer's, ( T ) a render pass with a
  * draw, [ the same behind all there was, F its sample. Returns the number of
@@ -1149,6 +1288,8 @@ lx_program(struct kh_ctx *c, const char *p)
       case 'E': lx_compute_behind(c); break;
       case 'e': lx_encoder_end(); break;
       case 'D': lx_dispatch(45, 1); break;
+      case 'n': lx_nothing(c, 45); break;
+      case 'i': lx_indirect(c, 45); break;
       case 'b': lx_order(); break;
       case 'B': lx_barrier(KOSM_BARRIER_ENCODER_STAGES, all, all); break;
       case 'C': lx_copy(); break;
@@ -1394,7 +1535,8 @@ lx_stamps(void)
       "EgDbmbDge", "EgBCBge", "EgDBCBDge", "EgDBCge", "EhDhe", "EhDbhDhe", "EhDbDhDbDhe",
       "EDbDhDbDbDe", "EhDbgDbhDe", "cEDecEDec", "cEDbDecEgDbgDec", "cEecEDec", "[FTF)", "[FTF)EgDge[FTF)c",
       "c[T)c[T)c", "EgDge[T)EgDge", "[T)EgDge[T)EgDge", "[T)EgDgbgDge", "EgDgeEgDge", "EDgDeEDgDe",
-      "cEDecEDgDec", "[FTF)EDbDgDe",
+      "cEDecEDgDec", "[FTF)EDbDgDe", "EngDge", "EgngDge", "EDgngDge", "EDngDge", "EgnbDge", "EgDbnge",
+      "EibngbDge", "EgibibngiDge", "EngnbDbngDngne", "EnbngeEgibnbDge",
    };
    /* the first sample ends the precise ones of ours, which may still run */
    kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, c->pid);
@@ -1429,7 +1571,7 @@ lx_stamps(void)
          }
          p[n++] = 'E';
          for (uint32_t k = 1 + below(&seed, 9); k--;)
-            p[n++] = "DDDbbgggBCm"[below(&seed, H->dp->caps.features & KOSM_FEATURE_MULTI_DRAW ? 11 : 10)];
+            p[n++] = "DDDbbgggBCnnim"[below(&seed, H->dp->caps.features & KOSM_FEATURE_MULTI_DRAW ? 14 : 13)];
          p[n++] = 'e';
       }
       p[n] = 0;
@@ -1737,6 +1879,48 @@ lx_begins_parts(void)
       if (lx_history(&last) != had + 2)
          fail("lensx: the busy history of a commit in parts");
    }
+   /* And the other way round: the part is long done when the rest is submitted,
+    * which waits for a pipeline. Its passes lie in its own submission. */
+   lx_begin();
+   for (uint32_t i = 0; i < 33; i++) {
+      lx_compute_behind(c);
+      lx_dispatch(45, 1);
+      if (i == 32)
+         lx_dispatch(90, 1);
+      lx_encoder_end();
+   }
+   lx_write(c, 0);
+   kosm_host_pipeline_test_hold_ms = 100;
+   pipe_submit_compute(LX_CTX, 90, 34);
+   parts_commit(LX_CTX, 7, 0);
+   rflush_head(LX_CTX);
+   lens_wait_done(c, 7);
+   kosm_host_pipeline_test_hold_ms = 0;
+   uint32_t dispatches = 0, earlier = 0;
+   uint64_t first = 0, given = 0, part_end = 0;
+   static struct kosm_host_lens_row pass[KH_LENS_PASSES];
+   uint32_t n = 0;
+   while (kosm_host_lens_read(H, &r, 1, NULL)) {
+      if (r.kind == KOSM_HOST_LENS_PART) {
+         first = r.t[2];
+         part_end = r.t[4];
+      }
+      if (r.kind == KOSM_HOST_LENS_PASS)
+         pass[n++] = r;
+      if (r.kind == KOSM_HOST_LENS_COMMIT) {
+         given = r.t[2];
+         if (r.op)
+            fail("lensx: passes of a part are lost");
+      }
+   }
+   for (uint32_t i = 0; i < n; i++) {
+      dispatches += (uint32_t)pass[i].b;
+      earlier += pass[i].t[2] < given;
+      if (pass[i].t[0] < first)
+         fail("lensx: a pass before its part");
+   }
+   if (!given || part_end >= given || earlier != 32 || dispatches != 34)
+      fail("lensx: the passes of a part long done");
    ctx_close_at(LX_CTX, 776);
    puts("PASS lensx begins-parts: a part without a start, and the rest without one");
 }
@@ -1842,7 +2026,7 @@ static int
 test_lensx(int argc, char **argv)
 {
    static const struct { const char *name; void (*run)(void); } cases[] = {
-      {"points", lx_points}, {"own", lx_own}, {"builds", lx_builds}, {"heaps", lx_heaps}, {"crowd", lx_crowd},
+      {"points", lx_points}, {"reuse", lx_reuse}, {"own", lx_own}, {"builds", lx_builds}, {"heaps", lx_heaps}, {"crowd", lx_crowd},
       {"close", lx_close}, {"switch", lx_switch}, {"whole", lx_whole}, {"shows", lx_shows},
       {"window", lx_window}, {"streams", lx_streams}, {"clear", lx_clear}, {"shared", lx_shared},
       {"storm", lx_storm}, {"order", lx_order_data}, {"stamps", lx_stamps}, {"limit", lx_limit}, {"refusal", lx_refusal}, {"begins", lx_begins},
@@ -1878,7 +2062,7 @@ test_lensx(int argc, char **argv)
          kosm_host_stop(H);
          return 0;
       }
-   fail("lensx points|own|builds|heaps|crowd|close|switch|whole|shows|window|streams|clear|shared|storm|"
+   fail("lensx points|reuse|own|builds|heaps|crowd|close|switch|whole|shows|window|streams|clear|shared|storm|"
         "order|stamps|limit|refusal|begins|begins-parts");
    return 1;
 }

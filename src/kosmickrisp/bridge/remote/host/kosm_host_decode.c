@@ -3236,6 +3236,7 @@ struct kh_stream {
    bool lens_begun;
    bool lens_helper;                  /* dispatches of the helper's own since */
    bool lens_due;                     /* and a barrier of the guest's: a point comes next */
+   bool lens_follows;                 /* the last point ended a group */
    uint64_t commit_no;
    void *cmd;
    void *enc;

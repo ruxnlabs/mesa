@@ -809,14 +809,11 @@ kh_x_new_counter_heap(void *device, uint32_t count)
    }
 }
 
-/* All the submissions that used this heap have reported back. Lens has
- * its own heaps, independent of guest queries and their resolve commands. */
-void
-kh_x_lens_reset(void *heap, uint32_t first, uint32_t count)
-{
-   [(id<MTL4CounterHeap>)heap invalidateCounterRange:NSMakeRange(first, count)];
-}
-
+/* All the submissions that wrote these counters have reported back. Nothing
+ * clears them before: invalidateCounterRange: takes no notice of where its
+ * range begins (M6, macOS 27.3.1). It clears as many counters from the heap's
+ * first on, which here are another commit's, and leaves those it was asked
+ * for. What was not written is known by its time. */
 bool
 kh_x_lens_resolve(void *heap, uint32_t first, uint32_t count, uint64_t *ns)
 {

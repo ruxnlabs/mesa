@@ -369,8 +369,13 @@ enum {
  * queue barriers in a compute encoder gets a second of the same stages, which
  * its order needs then and which adds none. A point at a barrier costs the GPU
  * 0.5 to 5 us, the most between very short dispatches. Raw timestamp
- * boundaries can differ from Metal feedback by one GPU tick. Bits of a PASS
- * row's op (1 is not used): */
+ * boundaries can differ from Metal feedback by one GPU tick.
+ * A group in which nothing ran, as of indirect dispatches without threadgroups,
+ * has no time. It counts in the row of the next group of its encoder that has
+ * one, or of the last, so indices may skip and MIXED may tell of a shader that
+ * did nothing. In an encoder where nothing ran at all it counts as unmeasured.
+ * No time of a row lies outside the submission its pass was in.
+ * Bits of a PASS row's op (1 is not used): */
 #define KOSM_HOST_LENS_PASS_MIXED  2u   /* dispatches with more than one shader */
 #define KOSM_HOST_LENS_PASS_HELPER 4u   /* the time includes dispatches the helper added
                                            (multi draws, checks of instances) */

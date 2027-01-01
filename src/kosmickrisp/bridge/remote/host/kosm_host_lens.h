@@ -9,6 +9,7 @@ _Static_assert(sizeof(struct kosm_host_lens_row) == 96, "Lens row ABI");
 #define KH_LENS_REPORT_NS      1000000000ull
 #define KH_LENS_HEAP_WAIT      16u
 #define KH_LENS_HEAP_WAIT_MOST 4096u
+#define KH_LENS_TICK_NS        42u     /* of the GPU's clock, 24 MHz */
 
 /* Heaps of Lens' that Metal counts. A late completion lets go of one after
  * its host is gone. */
@@ -221,13 +222,21 @@ lens_track(struct kh_queue *q, struct kh_lens_commit *l, uint64_t submit)
    p->listed = true;
 }
 
+static void
+lens_passes_given(struct kh_lens_commit *l, uint64_t submit)
+{
+   struct kh_lens_counters *p = l->counters;
+   for (; p && l->first_pass < p->count; l->first_pass++)
+      p->pass[l->first_pass].submit = submit;
+}
+
 void
 kh_lens_prefix(struct kh_queue *q, struct kh_lens_commit *l, uint64_t submit)
 {
    os_unfair_lock_lock(&q->ctx->lens_lock);
    lens_track(q, l, submit);
    os_unfair_lock_unlock(&q->ctx->lens_lock);
-   l->first_pass = l->counters ? l->counters->count : 0;
+   lens_passes_given(l, submit);
 }
 
 /* One list a second for the log, over all contexts. */
@@ -315,8 +324,15 @@ kh_lens_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
 {
    bool estimated;
    start = lens_start(q, submit, start, end, &estimated);
+   struct kh_lens_commit *l = q->fb[no % KH_WINDOW].lens;
+   const uint64_t ended = lens_ns(end);
+   uint64_t before = atomic_load_explicit(&l->ended, memory_order_relaxed);
+   while (ended > before &&
+          !atomic_compare_exchange_weak_explicit(&l->ended, &before, ended,
+                                                 memory_order_relaxed, memory_order_relaxed))
+      ;
    if (error)
-      lens_report(q->ctx, "part", error, &q->fb[no % KH_WINDOW].lens->pending);
+      lens_report(q->ctx, "part", error, &l->pending);
    struct kosm_host_lens_row r = kh_lens_row(q->ctx, q->index, no, KOSM_HOST_LENS_PART);
    r.t[2] = submit;
    r.t[3] = lens_ns(start);
@@ -343,6 +359,7 @@ kh_lens_submit(struct kh_queue *q, uint64_t first, uint32_t n)
       if (l) {
          l->submit = now;
          lens_track(q, l, now);
+         lens_passes_given(l, now);
       }
    }
    os_unfair_lock_unlock(&q->ctx->lens_lock);
@@ -404,7 +421,6 @@ lens_slot(struct kosm_host *h, bool make, uint32_t *slot)
    if (heap) {
       atomic_fetch_add_explicit(&heap->refs, 1, memory_order_relaxed);
       p->heap = heap;
-      p->used = KH_LENS_COUNTERS;      /* whatever had it before */
    }
    l->pool[at] = p;
    *slot = at;
@@ -470,10 +486,17 @@ kh_lens_take(struct kosm_host *h)
       if (!(p = lens_slot(h, false, &slot)))
          return NULL;
    }
-   if (p->used)
-      kh_x_lens_reset(p->heap->mtl, p->base, p->used);
    p->count = p->used = 0;
    return p;
+}
+
+/* A counter Metal did not write still has what an earlier commit left there.
+ * A slot is handed on only when that has completed, so its time is before this
+ * one was given to Metal, and nothing of this one's is. 0: not written. */
+static uint64_t
+lens_within(uint64_t t, uint64_t submit, uint64_t ended)
+{
+   return t && t + KH_LENS_TICK_NS >= submit && t <= ended + KH_LENS_TICK_NS ? t : 0;
 }
 
 /* The start of a submission with its commits from first on, in seconds. If
@@ -498,46 +521,109 @@ lens_batch_start(struct kh_queue *q, uint64_t first, uint32_t count, double *kno
       if (!p || !p->used || !kh_x_lens_resolve(p->heap->mtl, p->base, p->used, ns))
          continue;
       /* not those of its parts, which may run after this was submitted */
-      for (uint32_t k = l->first_pass; k < p->count; k++) {
-         const uint64_t t = ns[p->pass[k].start];
-         if (t >= l->submit && t < lens_ns(end) && (!at || t < at))
+      for (uint32_t k = 0; k < p->count; k++) {
+         if (p->pass[k].submit != l->submit)
+            continue;
+         const uint64_t t = lens_within(ns[p->pass[k].start], l->submit, lens_ns(end));
+         if (t && (!at || t < at))
             at = t;
       }
    }
    return at ? (*known = at / 1e9) : start;
 }
 
+/* The groups of from are in the row of to as well. */
+static void
+lens_join(struct kh_lens_pass *to, const struct kh_lens_pass *from)
+{
+   to->flags |= from->flags;
+   if (from->hash != to->hash || (!to->hash && from->pipeline != to->pipeline))
+      to->flags |= KOSM_HOST_LENS_PASS_MIXED;
+   if (from->groups > to->groups) {
+      to->hash = from->hash;
+      to->pipeline = from->pipeline;
+      to->groups = from->groups;
+   }
+   to->count += from->count;
+}
+
+static void
+lens_row(struct kosm_host_lens_row *r, const struct kh_lens_pass *pass)
+{
+   r->a = pass->hash;
+   r->b = (uint64_t)pass->width << 48 | (uint64_t)pass->height << 32 | pass->count;
+   r->op = pass->flags;
+}
+
 /* Only after the last callback, including prefixes and early parts.
  * Resolve on the CPU, publish in one go and count what is not in a row on
- * the COMMIT, which comes last. */
+ * the COMMIT, which comes last.
+ *
+ * Metal leaves out a sample when nothing ran since the one before. A group of
+ * dispatches without its end has done nothing then, and is in the row of the
+ * next one in its encoder that has, or of the last one. */
 static void
 lens_resolve(struct kosm_host *h, struct kosm_host_lens_row *commit,
-             const struct kh_lens_counters *p)
+             const struct kh_lens_commit *l, uint64_t end)
 {
+   const struct kh_lens_counters *p = l->counters;
    uint64_t ns[KH_LENS_COUNTERS];
    struct kosm_host_lens_row rows[KH_LENS_PASSES + 1];
+   struct kh_lens_pass last = {0}, idle = {0}; /* count 0: none in this encoder */
+   uint64_t idle_from = 0;
    uint32_t n = 0;
+   const uint64_t parts = atomic_load_explicit(&l->ended, memory_order_relaxed);
+   if (parts > end)
+      end = parts;
    const uint32_t passes = p->used && kh_x_lens_resolve(p->heap->mtl, p->base, p->used, ns) ? p->count : 0;
-   for (uint32_t i = 0; i < passes; i++) {
-      const struct kh_lens_pass *pass = &p->pass[i];
-      const bool render = pass->kind == KOSM_HOST_LENS_RENDER;
-      struct kosm_host_lens_row *r = &rows[n];
-      *r = (struct kosm_host_lens_row){
+   for (uint32_t i = 0; i <= passes; i++) {
+      struct kh_lens_pass w = {0};
+      if (i < passes)
+         w = p->pass[i];
+      if (!w.follows) {
+         if (idle.count && last.count) {
+            lens_join(&last, &idle);
+            lens_row(&rows[n - 1], &last);
+         }
+         idle.count = last.count = 0;
+      }
+      if (i == passes)
+         break;
+      const bool render = w.kind == KOSM_HOST_LENS_RENDER;
+      uint64_t from = lens_within(ns[w.start], w.submit, end);
+      const uint64_t to = lens_within(ns[w.end], w.submit, end);
+      if (!render && !to) {
+         if (idle.count) {
+            lens_join(&idle, &w);
+         } else {
+            idle = w;
+            idle_from = from;
+         }
+         continue;
+      }
+      if (idle.count) {
+         /* Its time is in here, should it have any after all. */
+         if (!from || idle.groups)
+            from = idle_from;
+         lens_join(&w, &idle);
+         idle.count = 0;
+      }
+      if (!from || to < from)
+         continue;
+      const uint64_t vertex = render ? lens_within(ns[w.end - 1], w.submit, end) : 0;
+      rows[n] = (struct kosm_host_lens_row){
          .kind = KOSM_HOST_LENS_PASS, .pid = commit->pid, .ctx = commit->ctx,
          .queue = commit->queue, .open_serial = commit->open_serial,
          .commit_no = commit->commit_no,
-         .t = {ns[pass->start], render ? ns[pass->end - 1] : 0, ns[pass->end]},
-         .a = pass->hash,
-         .b = (uint64_t)pass->width << 48 | (uint64_t)pass->height << 32 | pass->count,
-         .what = i << 8 | pass->kind, .op = pass->flags,
+         .t = {from, vertex >= from && vertex <= to ? vertex : 0, to},
+         .what = i << 8 | w.kind,
       };
-      if (!r->t[0] || r->t[2] < r->t[0])
-         continue;
-      if (r->t[1] < r->t[0] || r->t[1] > r->t[2])
-         r->t[1] = 0;
-      commit->op -= render ? 1 : pass->count;
-      n++;
+      lens_row(&rows[n++], &w);
+      if (!render)
+         last = w;
    }
+   for (uint32_t i = 0; i < n; i++)
+      commit->op -= (rows[i].what & 0xff) == KOSM_HOST_LENS_RENDER ? 1 : (uint32_t)rows[i].b;
    rows[n++] = *commit;
    kh_lens_push(h, rows, n);
 }
@@ -575,7 +661,7 @@ lens_complete(struct kh_queue *q, uint64_t no, struct kh_lens_commit *l,
       if (estimated)
          r.what |= KOSM_HOST_LENS_START_ESTIMATED;
       if (p && !error)
-         lens_resolve(c->host, &r, p);
+         lens_resolve(c->host, &r, l, lens_ns(end));
       else
          kh_lens_push(c->host, &r, 1);
    }
