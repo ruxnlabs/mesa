@@ -422,7 +422,7 @@ kh_work_free(struct kh_work *w)
 #define KH_SHOW_RGB10 90u
 #define KH_SHOW_BGR10 94u
 #define KH_SHOW_FP16 115u             /* MTLPixelFormatRGBA16Float */
-#define KH_SPLIT_ENCODERS 32           /* encoders to a part of a commit (split_encoders()) */
+#define KH_SPLIT_ENCODERS 16           /* encoders to a part of a commit (split_encoders()) */
 #define KH_AHEAD 128u                 /* commits in flight a queue, at most */
 #define KH_WINDOW 256u                /* completions held out of order, > AHEAD */
 #define KH_PART_ALLOCATORS 32u        /* early parts in flight a queue, at most */
