@@ -223,12 +223,17 @@ check_copy(struct msl_compile_data a, struct msl_compile_data b)
    CHECK(!strcmp(a.entrypoint_name, b.entrypoint_name));
 }
 
+static void
+check_different(struct msl_compile_data a, struct msl_compile_data b)
+{
+   CHECK(a.code_size != b.code_size || memcmp(a.code, b.code, a.code_size));
+}
+
 static struct msl_compile_data
-lower_fs(struct kk_air_cache *cache, const struct vk_graphics_pipeline_state *state,
-         enum kk_air_result expected)
+compile_fs(struct kk_air_cache *cache, const struct vk_graphics_pipeline_state *state,
+           nir_shader *fs, enum kk_air_result expected)
 {
    const struct kk_physical_device pdev = {0};
-   nir_shader *fs = make_shader(MESA_SHADER_FRAGMENT, 1);
    kk_lower_fs(&pdev, fs, state);
    const struct vk_pipeline_robustness_state rs = {
       .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED,
@@ -236,6 +241,13 @@ lower_fs(struct kk_air_cache *cache, const struct vk_graphics_pipeline_state *st
    };
    kk_nir_lower_descriptors(fs, &rs, 0, NULL, false, NULL);
    return compile(cache, fs, 1, false, expected);
+}
+
+static struct msl_compile_data
+lower_fs(struct kk_air_cache *cache, const struct vk_graphics_pipeline_state *state,
+         enum kk_air_result expected)
+{
+   return compile_fs(cache, state, make_shader(MESA_SHADER_FRAGMENT, 1), expected);
 }
 
 static struct msl_compile_data
@@ -285,9 +297,12 @@ test_lowering(void)
    };
    struct msl_compile_data vs = lower_vs(cache, &state, KK_AIR_COMPILED);
    struct msl_compile_data fs = lower_fs(cache, &state, KK_AIR_COMPILED);
+   s.vi.attributes[0].offset = 8;
+   s.vi.bindings[0].stride = 32;
+   free_data(lower_vs(cache, &state, KK_AIR_MEMORY_HIT));
    s.vi.attributes[0].format = VK_FORMAT_R8G8B8A8_UNORM;
    struct msl_compile_data other_vs = lower_vs(cache, &state, KK_AIR_COMPILED);
-   CHECK(vs.code_size != other_vs.code_size || memcmp(vs.code, other_vs.code, vs.code_size));
+   check_different(vs, other_vs);
    free_data(other_vs);
    free_data(vs);
 
@@ -297,15 +312,97 @@ test_lowering(void)
    struct msl_compile_data other_fs = lower_fs(cache, &state, KK_AIR_MEMORY_HIT);
    check_copy(fs, other_fs);
    free_data(other_fs);
+   /* Two native formats give the same code. The packed format swaps
+    * red and blue in kk_nir_swizzle_fragment_output. */
+   s.rp.color_attachment_formats[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
+   free_data(lower_fs(cache, &state, KK_AIR_MEMORY_HIT));
+   s.rp.color_attachment_formats[0] = VK_FORMAT_B4G4R4A4_UNORM_PACK16;
+   other_fs = lower_fs(cache, &state, KK_AIR_COMPILED);
+   check_different(fs, other_fs);
+   free_data(other_fs);
+   s.rp.color_attachment_formats[0] = VK_FORMAT_R8G8B8A8_UNORM;
    s.cb.attachments[0].src_color_blend_factor = VK_BLEND_FACTOR_CONSTANT_COLOR;
    other_fs = lower_fs(cache, &state, KK_AIR_COMPILED);
-   CHECK(fs.code_size != other_fs.code_size || memcmp(fs.code, other_fs.code, fs.code_size));
+   check_different(fs, other_fs);
    free_data(other_fs);
    s.cb.blend_constants[0] = 0.75f;
    free_data(lower_fs(cache, &state, KK_AIR_MEMORY_HIT));
    s.ms.sample_mask = 1;
    free_data(lower_fs(cache, &state, KK_AIR_COMPILED));
    free_data(fs);
+   kk_air_cache_destroy(cache);
+}
+
+static void
+test_interfaces(void)
+{
+   struct kk_air_cache *cache = kk_air_cache_create(NULL, 1 << 20);
+   CHECK(cache);
+   struct vk_graphics_pipeline_all_state s = {
+      .rp.color_attachment_count = 2,
+      .rp.color_attachment_formats = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM},
+      .ial.color_attachment_count = 2,
+      .ial.depth_att = MESA_VK_ATTACHMENT_NO_INDEX,
+      .ial.stencil_att = MESA_VK_ATTACHMENT_NO_INDEX,
+      .ms.sample_mask = UINT16_MAX,
+   };
+   struct vk_graphics_pipeline_state state = {
+      .rp = &s.rp, .ial = &s.ial, .ms = &s.ms,
+   };
+   struct msl_compile_data fetch[2], write[2], mesh[2];
+   for (unsigned i = 0; i < 2; i++) {
+      /* Map the same subpass input to two different color slots. */
+      s.ial.color_map[0] = i;
+      s.ial.color_map[1] = 1 - i;
+      s.ms.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                      &kk_nir_options, "fetch");
+      const struct glsl_type *type =
+         glsl_image_type(GLSL_SAMPLER_DIM_SUBPASS, false, GLSL_TYPE_FLOAT);
+      nir_variable *var = nir_variable_create(b.shader, nir_var_image, type, "input");
+      nir_def *input = nir_image_deref_input_attachment_load(
+         &b, 4, 32, &nir_build_deref_var(&b, var)->def, nir_imm_ivec2(&b, 0, 0),
+         nir_imm_int(&b, 0), nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_SUBPASS,
+         .dest_type = nir_type_float32, .range = 1);
+      nir_store_output(&b, input, nir_imm_int(&b, 0),
+                       .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+                       .src_type = nir_type_float32, .write_mask = 0xf);
+      b.shader->info.io_lowered = true;
+      msl_nir_lower_input_attachments(b.shader, &s.ial, NULL);
+      nir_shader_gather_info(b.shader, b.impl);
+      fetch[i] = compile_fs(cache, &state, b.shader, KK_AIR_COMPILED);
+
+      /* Multisampling guards a global store to write once per pixel. */
+      s.ms.rasterization_samples = i ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
+      nir_shader *fs = make_shader(MESA_SHADER_FRAGMENT, 1);
+      b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(fs)));
+      nir_def *root = nir_load_buffer_ptr_kk(&b, 1, 64, .binding = 0);
+      nir_def *out = nir_load_global_constant(&b, 1, 64, root, .align_mul = 8);
+      nir_store_global(&b, nir_imm_int(&b, 1), out, .align_mul = 4, .write_mask = 1);
+      nir_shader_gather_info(fs, b.impl);
+      write[i] = compile_fs(cache, &state, fs, KK_AIR_COMPILED);
+
+      /* Changing only the maximum vertex count changes AIR mesh metadata. */
+      b = nir_builder_init_simple_shader(MESA_SHADER_MESH, &kk_nir_options, "mesh");
+      b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+      b.shader->info.mesh.max_vertices_out = 3 + i;
+      b.shader->info.mesh.max_primitives_out = 1;
+      for (unsigned j = 0; j < 3; j++)
+         b.shader->info.workgroup_size[j] = 1;
+      nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                         nir_undef(&b, 1, 32));
+      b.shader->info.io_lowered = true;
+      nir_shader_gather_info(b.shader, b.impl);
+      mesh[i] = compile(cache, b.shader, 1, false, KK_AIR_COMPILED);
+   }
+   check_different(fetch[0], fetch[1]);
+   check_different(write[0], write[1]);
+   check_different(mesh[0], mesh[1]);
+   for (unsigned i = 0; i < 2; i++) {
+      free_data(fetch[i]);
+      free_data(write[i]);
+      free_data(mesh[i]);
+   }
    kk_air_cache_destroy(cache);
 }
 
@@ -322,7 +419,7 @@ test_stages(void)
    free_data(a);
    struct msl_compile_data c = compile(cache, make_shader(MESA_SHADER_FRAGMENT, 2),
                                        1, false, KK_AIR_COMPILED);
-   CHECK(b.code_size != c.code_size || memcmp(b.code, c.code, b.code_size));
+   check_different(b, c);
    free_data(c);
    free_data(compile(cache, make_shader(MESA_SHADER_FRAGMENT, 1), 2, false, KK_AIR_COMPILED));
    free_data(compile(cache, make_shader(MESA_SHADER_FRAGMENT, 1), 1, true, KK_AIR_COMPILED));
@@ -439,6 +536,8 @@ main(int argc, char **argv)
       test_linked_key();
       puts("kk: linked shader keys passed");
       test_lowering();
+      test_interfaces();
+      puts("kk: vertex, blend, format, fetch, multisample and mesh library checks passed");
       test_stages();
       test_concurrent();
       puts("kk: stage keys, eviction and 8 callers sharing one compile passed");
