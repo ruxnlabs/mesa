@@ -312,6 +312,14 @@ void kosm_host_stop(struct kosm_host *host);
  * A commit keeps the level it began to be encoded with: its PART, PASS and
  * COMMIT rows come whole also after a switch to another level or pid, or off.
  * (If deep ends before its first pass is encoded, it is a light one.)
+ * Off and light change nothing in what the GPU gets, with one exception: as
+ * long as a commit with deep's samples runs, later ones of its queue get the
+ * second barriers named below, whatever the level is by then.
+ * Deep has up to 4 of the 32 counter heaps there are for the whole Mac. When
+ * the guest is refused one, they go back, and deep measures no pass until it
+ * is switched on anew. Those of commits that still run cannot: a guest that
+ * wants the last 4 heaps in that moment is refused, and its context ends, as
+ * without Lens with 32 taken.
  * Native Vulkan (Split-ICD) submits through a separate ICD. Its timeline
  * signals carry no Metal feedback, so it has no COMMIT or PASS rows here. */
 #define KOSM_HOST_LENS_OFF   0u
@@ -350,26 +358,28 @@ enum {
  * of one compute encoder between two points where the guest orders them. The
  * points are its begin, its end, each of the guest's barriers in it
  * (KOSM_BARRIER_ENCODER_STAGES) with dispatches on both sides, and each
- * precise timestamp of the guest's own. (From a context's first timestamp in
- * a compute encoder on, its barriers give none: ours there would change what
- * it measures.) Dispatches of one
- * group may have run side by side: nothing tells their times apart, and to
- * measure each would put them in a row. Copies, fills and builds of the
- * guest's between the same points are in the group's time, not in its count,
- * also those a barrier keeps before its dispatches. At most 256 rows per
- * commit, 20 commits in flight. What has no row counts as unmeasured. No
- * additional GPU barriers, but a point at a barrier costs the GPU 0.5 to
- * 3 us, the most between very short dispatches. Raw timestamp boundaries can
- * differ from Metal feedback by one GPU tick. Bits of a PASS row's op (1 is
- * not used): */
+ * precise timestamp of the guest's own. (From a context's first commit with a
+ * timestamp in a compute encoder on, its barriers give none: ours there would
+ * change what it measures.) Dispatches of one group may have run side by side:
+ * nothing tells their times apart, and to measure each would put them in a
+ * row. Copies, fills and builds of the guest's between the same points are in
+ * the group's time, not in its count, also those a barrier keeps before its
+ * dispatches. At most 256 rows per commit, 20 commits in flight. What has no
+ * row counts as unmeasured. Where barriers are points, each of the guest's
+ * queue barriers in a compute encoder gets a second of the same stages, which
+ * its order needs then and which adds none. A point at a barrier costs the GPU
+ * 0.5 to 3 us, the most between very short dispatches. Raw timestamp
+ * boundaries can differ from Metal feedback by one GPU tick. Bits of a PASS
+ * row's op (1 is not used): */
 #define KOSM_HOST_LENS_PASS_MIXED  2u   /* dispatches with more than one shader */
 #define KOSM_HOST_LENS_PASS_HELPER 4u   /* the time includes dispatches the helper added
                                            (multi draws, checks of instances) */
 
 /* In what of a COMMIT and of a PART: Metal gave the GPU's end but no start.
  * t[3] is the best that is known: in deep the start of the submission's first
- * pass (COMMIT only), else the later of t[2] and the end of the queue's work
- * before it. */
+ * pass (COMMIT only), else the later of t[2] and the end of the queue's
+ * watched work before it. That one may include a wait for an event, so
+ * kosm_host_gpu_busy_percent() goes without it. */
 #define KOSM_HOST_LENS_START_ESTIMATED (1u << 31)
 
 /* 96 bytes. Times in ns on the mach_absolute_time clock, 0 if unknown.

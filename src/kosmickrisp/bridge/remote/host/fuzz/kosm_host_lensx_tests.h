@@ -297,7 +297,17 @@ lx_points(void)
    for (uint32_t i = 0; i < 2; i++)
       if (r->pass[i].t[2] != r->pass[i + 1].t[0])
          fail("lensx: two groups do not share their point");
-   if (r->pass[1].t[2] - r->pass[1].t[0] >= 2 * (r->pass[0].t[2] - r->pass[0].t[0]))
+   /* now and then somebody else's work on the GPU falls into one of them */
+   uint32_t behind = 0;
+   for (uint32_t i = 0; i < 9; i++) {
+      const uint32_t words = lx_n - 1;
+      behind += r->pass[1].t[2] - r->pass[1].t[0] >= 2 * (r->pass[0].t[2] - r->pass[0].t[0]);
+      lx_n = words;
+      r = lx_run(c);
+      if (r->passes != 3)
+         fail("lensx: not the same groups again");
+   }
+   if (behind > 4)
       fail("lensx: two dispatches with nothing between them ran one after the other");
 
    lx_begin();
@@ -349,9 +359,15 @@ lx_points(void)
                     MTL_STAGE_DISPATCH | MTL_STAGE_BLIT);
       lx_dispatch(35, 1);
       lx_encoder_end();
-      r = lx_run(c);
-      LX_EXPECT(r, "a copy before a dispatch", 0, 1);
-      if (r->pass[0].t[2] - r->pass[0].t[0] < (r->commit.t[4] - r->commit.t[3]) / 2)
+      const uint32_t words = lx_n;
+      uint32_t without = 0;
+      for (uint32_t i = 0; i < 9; i++) {
+         lx_n = words;
+         r = lx_run(c);
+         LX_EXPECT(r, "a copy before a dispatch", 0, 1);
+         without += r->pass[0].t[2] - r->pass[0].t[0] < (r->commit.t[4] - r->commit.t[3]) / 2;
+      }
+      if (without > 4)
          fail("lensx: a copy's time is missing");
    }
    lx_begin();
@@ -502,6 +518,8 @@ lx_heaps(void)
    const struct lx_rows *r = lx_run(c);
    if (r->passes || r->commit.op != 1)
       fail("lensx: a heap although Metal has none");
+   if (H->lens.heap_wait != 16)
+      fail("lensx: not sixteen commits to the next attempt");
    /* its time has not come, then it has */
    for (uint32_t i = 0; i < 2000; i++)
       if (kh_lens_take(H))
@@ -543,6 +561,83 @@ lx_heaps(void)
       lx_put_back(p[i]);
    ctx_close_at(LX_CTX, 744);
    printf("PASS lensx heaps: refused ones asked for again (after %u), idle ones found\n", takes);
+}
+
+/* Many threads at once, each with a commit: never more than four heaps, also
+ * with those a deep before still has, and no counter twice. */
+enum { LX_CROWD = 24 };
+static pthread_mutex_t lx_gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t lx_opened = PTHREAD_COND_INITIALIZER;
+static bool lx_go;
+
+static void *
+lx_taker(void *out)
+{
+   pthread_mutex_lock(&lx_gate);
+   while (!lx_go)
+      pthread_cond_wait(&lx_opened, &lx_gate);
+   pthread_mutex_unlock(&lx_gate);
+   *(struct kh_lens_counters **)out = kh_lens_take(H);
+   return NULL;
+}
+
+static uint32_t
+lx_rush(struct kh_lens_counters **got)
+{
+   pthread_t t[LX_CROWD];
+   lx_go = false;
+   for (uint32_t i = 0; i < LX_CROWD; i++)
+      if (pthread_create(&t[i], NULL, lx_taker, &got[i]))
+         fail("lensx: threads");
+   usleep(1000);
+   pthread_mutex_lock(&lx_gate);
+   lx_go = true;
+   pthread_cond_broadcast(&lx_opened);
+   pthread_mutex_unlock(&lx_gate);
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < LX_CROWD; i++) {
+      pthread_join(t[i], NULL);
+      n += got[i] != NULL;
+   }
+   return n;
+}
+
+static void
+lx_crowd(void)
+{
+   uint32_t most = 0, taken = 0;
+   for (uint32_t round = 0; round < 50; round++) {
+      struct kh_lens_counters *got[2 * LX_CROWD] = {0};
+      struct kh_lens_heap *heaps[2 * LX_CROWD];
+      uint32_t n = 0;
+      kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, 0);
+      taken += lx_rush(got);
+      kosm_host_lens_set(H, KOSM_HOST_LENS_OFF, 0);
+      kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, 0);
+      taken += lx_rush(got + LX_CROWD);
+      for (uint32_t i = 0; i < 2 * LX_CROWD; i++) {
+         if (!got[i])
+            continue;
+         uint32_t k = 0;
+         while (k < n && heaps[k] != got[i]->heap)
+            k++;
+         if (k == n)
+            heaps[n++] = got[i]->heap;
+         for (uint32_t j = 0; j < i; j++)
+            if (got[j] && got[j]->heap == got[i]->heap && got[j]->base == got[i]->base)
+               fail("lensx: two commits with the same counters");
+      }
+      if (n > most)
+         most = n;
+      if (n > 4)
+         fail("lensx: more than four heaps");
+      for (uint32_t i = 0; i < 2 * LX_CROWD; i++)
+         kh_lens_put(got[i]);
+      kosm_host_lens_set(H, KOSM_HOST_LENS_OFF, 0);
+   }
+   if (!most || taken < 50)
+      fail("lensx: no heaps");
+   printf("PASS lensx crowd: %u threads at once, at most %u heaps\n", LX_CROWD, most);
 }
 
 static void
@@ -1089,6 +1184,8 @@ lx_times(struct kh_ctx *c, uint32_t level, uint32_t n, int64_t (*out)[LX_TIMED],
    const uint32_t words = lx_n;
    kosm_host_lens_set(H, level, c->pid);
    for (uint32_t i = 0; i < LX_TIMED; i++) {
+      /* each run is the first its context samples in */
+      atomic_store(&c->samples, false);
       const uint64_t no = ld(&c->q[0].done_upto) + 1, since = mach_absolute_time();
       if (level) {
          *rows = *lx_run(c);
@@ -1161,6 +1258,19 @@ lx_same(struct kh_ctx *c, const char *program)
  * dispatch by one in the encoder, so the word at the end is known. */
 #define LX_WORD (LENS_OUTPUT + 8192)
 
+static void *
+lx_sampler(void *ctx)
+{
+   struct kh_ctx *c = ctx;
+   while (!atomic_load(&lx_stop)) {
+      atomic_store(&c->samples, true);
+      usleep(5);
+      atomic_store(&c->samples, false);
+      usleep(5);
+   }
+   return NULL;
+}
+
 static void
 lx_order_data(void)
 {
@@ -1188,7 +1298,12 @@ lx_order_data(void)
    ctx_consumed(LX_CTX);
    uint64_t seed = 11, no = 0;
    uint32_t rows = 0, steps = 0;
-   for (uint32_t i = 0; i < most; i++) {
+   pthread_t other;
+   for (uint32_t i = 0; i < 2 * most; i++) {
+      /* then also while another queue finds out about the guest's samples, more
+       * often than one can: each command buffer must be of one mind */
+      if (i == most && pthread_create(&other, NULL, lx_sampler, c))
+         fail("lensx: threads");
       const uint32_t level = i % 4 ? KOSM_HOST_LENS_DEEP : KOSM_HOST_LENS_LIGHT;
       uint32_t want = *word = i;
       kosm_host_lens_set(H, level, c->pid);
@@ -1231,6 +1346,8 @@ lx_order_data(void)
          fail("lensx: the work did not run in the guest's order");
       }
    }
+   atomic_store(&lx_stop, true);
+   pthread_join(other, NULL);
    if (rows < steps / 2)
       fail("lensx: the order was not measured beside");
    /* a light commit with the guest's first sample, while a deep one runs */
@@ -1323,8 +1440,8 @@ lx_stamps(void)
           (uint32_t)(sizeof(programs) / sizeof(programs[0])) + most, lx_measured);
 }
 
-/* The guest gets as many counter heaps as without Lens, also while commits
- * with Lens' run. Its own work with them, then, is not measured. */
+/* The guest gets as many counter heaps as without Lens when Lens' are idle,
+ * and deep makes none then until it begins again. */
 static void
 lx_limit(void)
 {
@@ -1336,54 +1453,115 @@ lx_limit(void)
       n++;
    for (uint32_t i = 0; i < n; i++)
       mtl_release(all[i]);
-   if (!n || n == MOST) {
-      printf("SKIP lensx limit: Metal refused none of %u\n", n);
+   if (n < 8 || n == MOST) {
+      printf("SKIP lensx limit: Metal has %u counter heaps\n", n);
       ctx_close_at(LX_CTX, 774);
       return;
    }
    kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, c->pid);
+   struct kh_lens_counters *p[KH_LENS_SLOTS];
+   for (uint32_t i = 0; i < KH_LENS_SLOTS; i++)
+      if (!(p[i] = kh_lens_take(H)))
+         fail("lensx: Lens lacks a heap");
+   for (uint32_t i = 0; i < KH_LENS_SLOTS; i++)
+      lx_put_back(p[i]);
    lx_begin();
    lx_compute(c);
-   for (uint32_t i = 0; i < 64; i++) {
-      lx_dispatch(45, 1);
-      lx_order();
-   }
+   lx_dispatch(45, 1);
    lx_encoder_end();
-   lx_write(c, 0);
-   /* more in flight than one heap has slots, and heaps asked for meanwhile */
-   uint32_t no = 0;
-   for (uint32_t i = 0; i < n; i++) {
-      for (uint32_t k = 0; k < 2; k++)
-         parts_commit(LX_CTX, ++no, 0);
-      rflush_head(LX_CTX);
-      if (i == n / 2)
-         WAIT("lensx: heaps of Lens'", atomic_load(&c->q[0].submitted_seq) == no);
+   if (lx_run(c)->passes != 1)
+      fail("lensx: deep does not measure");
+   for (uint32_t i = 0; i < n; i++)
       lx_heap(LX_CTX, FIRST + i, 8);
-   }
    ctx_consumed(LX_CTX);
    if (ctx_dead(c))
       fail("lensx: the guest was refused a counter heap");
-   lens_wait_done(c, no);
-   uint32_t passes = 0, unmeasured = 0;
-   struct kosm_host_lens_row r;
-   while (kosm_host_lens_read(H, &r, 1, NULL)) {
-      passes += r.kind == KOSM_HOST_LENS_PASS;
-      unmeasured += r.kind == KOSM_HOST_LENS_COMMIT ? r.op : 0;
-   }
-   if (!passes || passes + unmeasured != 64 * no)
-      fail("lensx: the rows beside the guest's heaps");
-   /* its stamps work in the last one too */
+   /* its last one works */
    lx_begin();
    lx_compute(c);
    lx_stamp(KOSM_OP_S_COMPUTE_TIMESTAMP, 1u << 8, 0);
    lx_w[lx_n - 2] = FIRST + n - 1;
    lx_dispatch(45, 1);
    lx_encoder_end();
-   if (lx_run(c)->commit.b != 1)
-      fail("lensx: the guest's last heap");
+   const struct lx_rows *r = lx_run(c);
+   if (r->passes || r->commit.op != 1)
+      fail("lensx: a measurement without a heap");
+   for (uint32_t i = 0; i < n; i++) {
+      const uint32_t rec[2] = {KOSM_HDR(KOSM_OP_DESTROY, 2, 1), FIRST + i};
+      rput(LX_CTX, rec, sizeof(rec));
+   }
+   ctx_consumed(LX_CTX);
+   WAIT("lensx heaps back", (all[0] = kh_x_new_counter_heap(H->device, 8)) != NULL);
+   mtl_release(all[0]);
+   for (uint32_t i = 0; i < 5000; i++)
+      if (kh_lens_take(H))
+         fail("lensx: a new heap before deep begins again");
+   kosm_host_lens_set(H, KOSM_HOST_LENS_LIGHT, c->pid);
+   kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, c->pid);
+   lx_begin();
+   lx_compute(c);
+   lx_dispatch(45, 1);
+   lx_encoder_end();
+   if (lx_run(c)->passes != 1)
+      fail("lensx: deep does not begin again");
    ctx_close_at(LX_CTX, 774);
-   printf("PASS lensx limit: all %u counter heaps for the guest, %u of %u dispatches measured beside\n",
-          n, passes, 64 * no);
+   printf("PASS lensx limit: all %u counter heaps for the guest\n", n);
+}
+
+/* Lens' heap is in a commit that waits for what the guest writes behind the
+ * heap it asks for. The ring thread must not wait for that commit: the guest
+ * hears Metal's no at once, and everybody else is served. Off, Lens does
+ * nothing about a refusal. */
+static void
+lx_refusal(void)
+{
+   enum { MOST = 64, FIRST = 100 };
+   struct kh_ctx *c = lx_open(LX_CTX, 160ull << 20, 778), *b = ctx_open_at(LX_CTX + 1, 192ull << 20, 778, 8u << 20);
+   void *event = lx_event(c, 1);
+   kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, c->pid);
+   lx_begin();
+   lx_compute(c);
+   lx_dispatch(45, 1);
+   lx_encoder_end();
+   lx_write(c, 0);
+   parts_wait_event(LX_CTX, 1);
+   parts_commit(LX_CTX, 1, 0);
+   rflush_head(LX_CTX);
+   WAIT("lensx submitted", atomic_load(&c->q[0].submitted_seq) == 1);
+   void *all[MOST];
+   uint32_t n = 0;
+   while (n < MOST && (all[n] = kh_x_new_counter_heap(H->device, 8)))
+      n++;
+   if (n == MOST) {
+      puts("SKIP lensx refusal: Metal refuses no counter heap");
+      kosm_host_lens_set(H, KOSM_HOST_LENS_OFF, 0);
+   } else {
+      const uint64_t t0 = now_ns();
+      lx_heap(LX_CTX + 1, FIRST, 8);
+      WAIT("lensx refused", ctx_dead(b));
+      if (!sentinel_ok())
+         fail("lensx: the sentinel");
+      const double ms = (now_ns() - t0) / 1e6;
+      if (ms > 250)
+         fail("lensx: a refused counter heap holds up the ring thread");
+      if (H->lens.heap_wait != KH_LENS_HEAP_NEVER)
+         fail("lensx: deep goes on asking for heaps");
+      kosm_host_lens_set(H, KOSM_HOST_LENS_OFF, 0);
+      ctx_close_at(LX_CTX + 1, 778);
+      b = ctx_open_at(LX_CTX + 1, 192ull << 20, 779, 8u << 20);
+      lx_heap(LX_CTX + 1, FIRST, 8);
+      WAIT("lensx refused", ctx_dead(b));
+      if (H->lens.heap_wait)
+         fail("lensx: something happened with Lens off");
+      printf("PASS lensx refusal: %.1f ms to the answer and a commit of another context\n", ms);
+   }
+   while (n)
+      mtl_release(all[--n]);
+   kh_x_signal_event_cpu(event, 1);
+   lens_wait_done(c, 1);
+   mtl_release(event);
+   ctx_close_at(LX_CTX, 778);
+   ctx_close_at(LX_CTX + 1, b->open_serial);
 }
 
 /* A command buffer with nothing but a compute encoder without work and a
@@ -1448,13 +1626,36 @@ lx_begins(void)
          submissions += r.t[4] != end;
          end = r.t[4];
       }
-      const size_t after = lx_history(&last);
-      if (commits != (level ? n : 0) || after == before || (level && after - before != submissions) ||
-          !(last.start > 0 && last.end > last.start && last.end - last.start < 0.05))
-         fail("lensx: the busy history lacks a commit");
+      /* the busy history takes a pass' start, and no guess */
+      const size_t added = lx_history(&last) - before;
+      if (commits != (level ? n : 0) || added != (level == KOSM_HOST_LENS_DEEP ? submissions : 0) ||
+          (added && !(last.start > 0 && last.end > last.start && last.end - last.start < 0.05)))
+         fail("lensx: the busy history");
    }
+   /* An event holds such a commit up for a while. */
+   void *event = lx_event(c, 1);
+   for (uint32_t deep = 0; deep < 2; deep++) {
+      kosm_host_lens_set(H, deep ? KOSM_HOST_LENS_DEEP : KOSM_HOST_LENS_LIGHT, c->pid);
+      const size_t before = lx_history(NULL);
+      parts_wait_event(LX_CTX, 1 + deep);
+      lx_commit_two(++no);
+      rflush_head(LX_CTX);
+      WAIT("lensx submitted", atomic_load(&c->q[0].submitted_seq) == no);
+      usleep(300000);
+      kh_x_signal_event_cpu(event, 1 + deep);
+      lens_wait_done(c, no);
+      WAIT("lensx feedback", !atomic_load(&c->callbacks));
+      const size_t added = lx_history(&last) - before;
+      if (added != deep || (deep && last.end - last.start > 0.1))
+         fail("lensx: a wait for an event counts as work");
+      const struct lx_rows *w = lx_read();
+      if (w->commits != 1 || !(w->commit.what & KOSM_HOST_LENS_START_ESTIMATED) ||
+          (w->commit.t[4] - w->commit.t[3] > 100000000) == deep)
+         fail("lensx: the row of a commit behind an event");
+   }
+   mtl_release(event);
    ctx_close_at(LX_CTX, 775);
-   puts("PASS lensx begins: starts Metal does not give, estimated, marked and in the history");
+   puts("PASS lensx begins: starts Metal does not give, estimated and marked, no guess in the history");
 }
 
 /* The same for an early part, whose first command buffer is such a one. */
@@ -1492,10 +1693,52 @@ lx_begins_parts(void)
       }
    }
    WAIT("lensx feedback", !atomic_load(&c->callbacks));
-   if (parts != 1 || commits != 1 || lx_history(NULL) != before + 2)
+   if (parts != 1 || commits != 1 || lx_history(NULL) != before + 1)
       fail("lensx: the rows of a commit in parts");
+   /* Now the rest has no start. It is submitted while its part still runs,
+    * and must not begin with the part's first pass, also in deep. */
+   kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, c->pid);
+   lx_begin();
+   for (uint32_t i = 0; i < 40; i++) {
+      lx_compute_behind(c);
+      for (uint32_t k = 0; k < 4; k++) {
+         if (k)
+            lx_order();
+         lx_dispatch(45, 1);
+      }
+      lx_encoder_end();
+   }
+   lx_write(c, 0);
+   lx_program(c, "Eec");
+   lx_write(c, 65536);
+   for (uint32_t no = 2; no < 7; no++) {
+      const size_t had = lx_history(NULL);
+      lx_commit_two(no);
+      rflush_head(LX_CTX);
+      lens_wait_done(c, no);
+      WAIT("lensx feedback", !atomic_load(&c->callbacks));
+      uint64_t first = 0, part = 0, start = 0, submit = 0, what = 0;
+      while (kosm_host_lens_read(H, &r, 1, NULL)) {
+         if (r.kind == KOSM_HOST_LENS_PART)
+            part = r.t[4];
+         if (r.kind == KOSM_HOST_LENS_PASS && !first)
+            first = r.t[0];
+         if (r.kind == KOSM_HOST_LENS_COMMIT) {
+            submit = r.t[2];
+            start = r.t[3];
+            what = r.what;
+         }
+      }
+      if (!part || submit >= part || first >= part)
+         fail("lensx: the part did not run beside the encoder");
+      if (what != (KOSM_HOST_LENS_START_ESTIMATED | 1) || start + 1000 < part)
+         fail("lensx: the rest of a commit begins with its part");
+      struct kh_gpu_interval last;
+      if (lx_history(&last) != had + 2)
+         fail("lensx: the busy history of a commit in parts");
+   }
    ctx_close_at(LX_CTX, 776);
-   puts("PASS lensx begins-parts: a part without a start");
+   puts("PASS lensx begins-parts: a part without a start, and the rest without one");
 }
 
 static void *
@@ -1599,10 +1842,10 @@ static int
 test_lensx(int argc, char **argv)
 {
    static const struct { const char *name; void (*run)(void); } cases[] = {
-      {"points", lx_points}, {"own", lx_own}, {"builds", lx_builds}, {"heaps", lx_heaps},
+      {"points", lx_points}, {"own", lx_own}, {"builds", lx_builds}, {"heaps", lx_heaps}, {"crowd", lx_crowd},
       {"close", lx_close}, {"switch", lx_switch}, {"whole", lx_whole}, {"shows", lx_shows},
       {"window", lx_window}, {"streams", lx_streams}, {"clear", lx_clear}, {"shared", lx_shared},
-      {"storm", lx_storm}, {"order", lx_order_data}, {"stamps", lx_stamps}, {"limit", lx_limit}, {"begins", lx_begins},
+      {"storm", lx_storm}, {"order", lx_order_data}, {"stamps", lx_stamps}, {"limit", lx_limit}, {"refusal", lx_refusal}, {"begins", lx_begins},
       {"begins-parts", lx_begins_parts},
    };
    if (argc == 0) {
@@ -1635,8 +1878,8 @@ test_lensx(int argc, char **argv)
          kosm_host_stop(H);
          return 0;
       }
-   fail("lensx points|own|builds|heaps|close|switch|whole|shows|window|streams|clear|shared|storm|"
-        "order|stamps|limit|begins|begins-parts");
+   fail("lensx points|own|builds|heaps|crowd|close|switch|whole|shows|window|streams|clear|shared|storm|"
+        "order|stamps|limit|refusal|begins|begins-parts");
    return 1;
 }
 

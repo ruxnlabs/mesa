@@ -9,7 +9,6 @@ _Static_assert(sizeof(struct kosm_host_lens_row) == 96, "Lens row ABI");
 #define KH_LENS_REPORT_NS      1000000000ull
 #define KH_LENS_HEAP_WAIT      16u
 #define KH_LENS_HEAP_WAIT_MOST 4096u
-#define KH_LENS_YIELD_NS       1000000000ull
 
 /* Heaps of Lens' that Metal counts. A late completion lets go of one after
  * its host is gone. */
@@ -27,8 +26,8 @@ lens_put_heap(struct kh_lens_heap *heap)
 
 /* Each commit has a reference of its own until all its parts have
  * completed, even after a timeout, a switch to light or host teardown. */
-static void
-lens_put_counters(struct kh_lens_counters *p)
+void
+kh_lens_put(struct kh_lens_counters *p)
 {
    if (p && atomic_fetch_sub_explicit(&p->refs, 1, memory_order_acq_rel) == 1) {
       lens_put_heap(p->heap);
@@ -46,7 +45,7 @@ lens_drop(struct kosm_host *h, uint32_t wait)
    h->lens.heap_wait = h->lens.heap_step = wait;
    os_unfair_lock_unlock(&h->lens.lock);
    for (unsigned i = 0; i < KH_LENS_SLOTS; i++)
-      lens_put_counters(pool[i]);
+      kh_lens_put(pool[i]);
 }
 
 static void
@@ -55,32 +54,19 @@ lens_stop(struct kosm_host *h)
    lens_drop(h, 0);
 }
 
-/* Metal has 32 counter heaps for the whole Mac. The guest must get what it
- * would have without Lens: refused one, it gets ours, those of commits that
- * run as soon as they end. Lens asks for none for a good while then. Work
- * that does not end in a second may wait for what this very thread would
- * read next, and the guest hears of the refusal after all. */
+/* Metal has 32 counter heaps for the whole Mac. When it refuses the guest one
+ * in deep, Lens lets go of its own and has none made until deep begins again.
+ * The idle ones are free at once, those of commits that run only when they
+ * end. This is the ring thread, which must not wait for that: what they wait
+ * for may be in the ring behind this record. */
 void *
 kh_lens_guest_heap(struct kosm_host *h, uint32_t count)
 {
-   uint32_t ours = atomic_load_explicit(&lens_heaps, memory_order_acquire);
    void *heap = kh_x_new_counter_heap(h->device, count);
-   if (heap || !ours)
+   if (heap || (uint32_t)kh_lens_config(h) != KOSM_HOST_LENS_DEEP)
       return heap;
-   const uint64_t until = kh_now_ns() + KH_LENS_YIELD_NS;
-   while (!heap && ours) {
-      lens_drop(h, KH_LENS_HEAP_WAIT_MOST);
-      uint32_t left;
-      while ((left = atomic_load_explicit(&lens_heaps, memory_order_acquire)) >= ours) {
-         if (kh_now_ns() >= until)
-            return NULL;
-         struct timespec ts = {0, 50000};
-         nanosleep(&ts, NULL);
-      }
-      ours = left;
-      heap = kh_x_new_counter_heap(h->device, count);
-   }
-   return heap;
+   lens_drop(h, KH_LENS_HEAP_NEVER);
+   return kh_x_new_counter_heap(h->device, count);
 }
 
 __attribute__((visibility("default"))) void
@@ -241,6 +227,7 @@ kh_lens_prefix(struct kh_queue *q, struct kh_lens_commit *l, uint64_t submit)
    os_unfair_lock_lock(&q->ctx->lens_lock);
    lens_track(q, l, submit);
    os_unfair_lock_unlock(&q->ctx->lens_lock);
+   l->first_pass = l->counters ? l->counters->count : 0;
 }
 
 /* One list a second for the log, over all contexts. */
@@ -249,7 +236,8 @@ lens_may_report(struct kosm_host *h)
 {
    const uint64_t now = kh_now_ns();
    uint64_t last = atomic_load_explicit(&h->lens.reported, memory_order_relaxed);
-   return (!last || now - last >= KH_LENS_REPORT_NS) &&
+   /* another thread's may be later than now */
+   return (!last || (now > last && now - last >= KH_LENS_REPORT_NS)) &&
           atomic_compare_exchange_strong_explicit(&h->lens.reported, &last, now,
                                                   memory_order_relaxed, memory_order_relaxed);
 }
@@ -295,12 +283,38 @@ lens_report(struct kh_ctx *c, const char *reason, uint32_t error,
    }
 }
 
+/* When GPU work of this queue that ended at end began, in seconds. Metal 4
+ * gives GPUStartTime 0 for a whole commit when one of its command buffers has
+ * nothing but a compute encoder with a queue barrier and no work, and a
+ * timestamp behind it (M6, macOS 27.3.1). The Windows driver writes a query's
+ * that way. The work began after Metal got it, and as a rule after the queue's
+ * work before it ended. It may have waited for an event after both, so this is
+ * for a row that says what it is, and never for the busy history. Once for
+ * each work, watched ones only. */
+static double
+lens_start(struct kh_queue *q, uint64_t submit, double start, double end, bool *estimated)
+{
+   *estimated = false;
+   const uint64_t ended = lens_ns(end);
+   uint64_t before = atomic_load_explicit(&q->lens_last, memory_order_relaxed);
+   while (ended > before &&
+          !atomic_compare_exchange_weak_explicit(&q->lens_last, &before, ended,
+                                                 memory_order_relaxed, memory_order_relaxed))
+      ;
+   if (start > 0 || submit >= ended)
+      return start;
+   *estimated = true;
+   return (before > submit && before < ended ? before : submit) / 1e9;
+}
+
 /* Parts can complete in any order, even while the next one is encoded.
  * Their callbacks carry their own immutable ordinal and submission time. */
 void
 kh_lens_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
-             uint32_t error, double start, double end, bool estimated)
+             uint32_t error, double start, double end)
 {
+   bool estimated;
+   start = lens_start(q, submit, start, end, &estimated);
    if (error)
       lens_report(q->ctx, "part", error, &q->fb[no % KH_WINDOW].lens->pending);
    struct kosm_host_lens_row r = kh_lens_row(q->ctx, q->index, no, KOSM_HOST_LENS_PART);
@@ -323,7 +337,6 @@ kh_lens_submit(struct kh_queue *q, uint64_t first, uint32_t n)
    if (!l)
       return;
    uint64_t now = kh_now_ns();
-   q->fb[first % KH_WINDOW].given = now;
    os_unfair_lock_lock(&q->ctx->lens_lock);
    for (uint32_t i = 0; i < n; i++) {
       l = q->fb[(first + i) % KH_WINDOW].lens;
@@ -335,14 +348,16 @@ kh_lens_submit(struct kh_queue *q, uint64_t first, uint32_t n)
    os_unfair_lock_unlock(&q->ctx->lens_lock);
 }
 
-/* An idle slot, a new one in a heap there is, or one to make a heap for. */
+/* An idle slot, or with make a new one: in a heap there is, or the first of a
+ * group whose heap is still to be made. While one thread makes a group's heap
+ * nobody else takes a slot of that group. */
 static struct kh_lens_counters *
-lens_slot(struct kosm_host *h, uint32_t *slot)
+lens_slot(struct kosm_host *h, bool make, uint32_t *slot)
 {
    struct kh_lens *l = &h->lens;
    struct kh_lens_counters *p = NULL;
    struct kh_lens_heap *heap = NULL;
-   uint32_t empty = KH_LENS_SLOTS;
+   uint32_t at = KH_LENS_SLOTS;
    os_unfair_lock_lock(&l->lock);
    if ((uint32_t)kh_lens_config(h) != KOSM_HOST_LENS_DEEP)
       goto out;
@@ -354,47 +369,60 @@ lens_slot(struct kosm_host *h, uint32_t *slot)
       }
    }
    p = NULL;
-   for (uint32_t i = 0; i < KH_LENS_SLOTS && !heap; i++) {
-      if (l->pool[i])
-         continue;
-      if (empty == KH_LENS_SLOTS)
-         empty = i;
-      const uint32_t first = i - i % KH_LENS_HEAP_SLOTS;
-      for (uint32_t j = first; j < first + KH_LENS_HEAP_SLOTS && !heap; j++)
-         if (l->pool[j] && (heap = l->pool[j]->heap))
-            empty = i;
+   if (!make)
+      goto out;
+   for (uint32_t i = 0; i < KH_LENS_SLOTS && !heap; i += KH_LENS_HEAP_SLOTS) {
+      struct kh_lens_heap *has = NULL;
+      uint32_t taken = 0, empty = 0;
+      for (uint32_t j = i; j < i + KH_LENS_HEAP_SLOTS; j++) {
+         if (!l->pool[j]) {
+            empty = j;
+         } else {
+            taken++;
+            if (l->pool[j]->heap)
+               has = l->pool[j]->heap;
+         }
+      }
+      if (has && taken < KH_LENS_HEAP_SLOTS) {
+         heap = has;
+         at = empty;
+      } else if (!taken && at == KH_LENS_SLOTS) {
+         at = i;
+      }
    }
-   if (empty == KH_LENS_SLOTS)
+   if (at == KH_LENS_SLOTS)
       goto out;
    if (!heap && l->heap_wait) {
-      l->heap_wait--;
+      if (l->heap_wait != KH_LENS_HEAP_NEVER)
+         l->heap_wait--;
       goto out;
    }
    if (!(p = calloc(1, sizeof(*p))))
       goto out;
    atomic_init(&p->refs, 2);
-   p->base = empty % KH_LENS_HEAP_SLOTS * KH_LENS_COUNTERS;
+   p->base = at % KH_LENS_HEAP_SLOTS * KH_LENS_COUNTERS;
    if (heap) {
       atomic_fetch_add_explicit(&heap->refs, 1, memory_order_relaxed);
       p->heap = heap;
       p->used = KH_LENS_COUNTERS;      /* whatever had it before */
    }
-   l->pool[empty] = p;
-   *slot = empty;
+   l->pool[at] = p;
+   *slot = at;
 out:
    os_unfair_lock_unlock(&l->lock);
    return p;
 }
 
+/* Never more than KH_LENS_HEAPS, with those that commits of a deep before
+ * this one still have. */
 static struct kh_lens_heap *
 lens_new_heap(struct kosm_host *h)
 {
    struct kh_lens_heap *heap = calloc(1, sizeof(*heap));
    if (!heap)
       return NULL;
-   /* counted first, so that a guest refused meanwhile waits for it */
-   atomic_fetch_add_explicit(&lens_heaps, 1, memory_order_release);
-   heap->mtl = kh_x_new_counter_heap(h->device, KH_LENS_HEAP_SLOTS * KH_LENS_COUNTERS);
+   if (atomic_fetch_add_explicit(&lens_heaps, 1, memory_order_acq_rel) < KH_LENS_HEAPS)
+      heap->mtl = kh_x_new_counter_heap(h->device, KH_LENS_HEAP_SLOTS * KH_LENS_COUNTERS);
    if (!heap->mtl) {
       atomic_fetch_sub_explicit(&lens_heaps, 1, memory_order_release);
       free(heap);
@@ -405,28 +433,21 @@ lens_new_heap(struct kosm_host *h)
 }
 
 /* Never block a queue waiting for a heap: it might itself be keeping another
- * queue from finishing. A slot Metal refused a heap for is empty again, so
- * the heaps there are go on being used. It is asked again after 16 commits
- * that found none idle, then 32, and so on to 4096: whoever has the others
- * may let go of them, and each refusal costs time and a line. */
+ * queue from finishing. A slot no heap could be made for is empty again, so
+ * the heaps there are go on being used. One is asked for again after 16
+ * commits that found none idle, then 32, and so on to 4096: whoever has the
+ * others may let go of them, and each refusal costs time and a line. */
 struct kh_lens_counters *
 kh_lens_take(struct kosm_host *h)
 {
    struct kh_lens *l = &h->lens;
-   /* once more after a refusal: one may have become idle meanwhile */
-   for (uint32_t i = 0; i < 2; i++) {
-      uint32_t slot = KH_LENS_SLOTS;
-      struct kh_lens_counters *p = lens_slot(h, &slot);
-      if (!p)
-         return NULL;
-      /* An idle one's heap is there to see. One made here without a heap is
-       * nobody else's yet. */
-      if (p->heap) {
-         if (p->used)
-            kh_x_lens_reset(p->heap->mtl, p->base, p->used);
-         p->count = p->used = 0;
-         return p;
-      }
+   uint32_t slot = KH_LENS_SLOTS;
+   struct kh_lens_counters *p = lens_slot(h, true, &slot);
+   if (!p)
+      return NULL;
+   /* An idle one's heap is there to see. One made here without a heap is
+    * nobody else's yet. */
+   if (!p->heap) {
       struct kh_lens_heap *heap = lens_new_heap(h);
       os_unfair_lock_lock(&l->lock);
       p->heap = heap;
@@ -443,31 +464,47 @@ kh_lens_take(struct kosm_host *h)
       if (heap)
          return p;
       if (there)
-         lens_put_counters(p);
-      lens_put_counters(p);
+         kh_lens_put(p);
+      kh_lens_put(p);
+      /* one may have become idle meanwhile */
+      if (!(p = lens_slot(h, false, &slot)))
+         return NULL;
    }
-   return NULL;
+   if (p->used)
+      kh_x_lens_reset(p->heap->mtl, p->base, p->used);
+   p->count = p->used = 0;
+   return p;
 }
 
-/* A start that had to be estimated, in seconds: that of the first pass
- * measured in this submission if there is one. All of its commits share it. */
+/* The start of a submission with its commits from first on, in seconds. If
+ * Metal gives none, that of the first pass measured in it is one, for the
+ * busy history in *known too. Otherwise it is an estimate for the rows. */
 static double
-lens_first_pass(struct kh_queue *q, uint64_t first, uint32_t count, double start, double end)
+lens_batch_start(struct kh_queue *q, uint64_t first, uint32_t count, double *known, double end,
+                 bool *estimated)
 {
+   const struct kh_lens_commit *l = NULL;
+   for (uint32_t i = 0; i < count && !l; i++)
+      l = q->fb[(first + i) % KH_WINDOW].lens;
+   if (!l)
+      return *known;
+   double start = lens_start(q, l->submit, *known, end, estimated);
+   if (!*estimated)
+      return start;
    uint64_t ns[KH_LENS_COUNTERS], at = 0;
    for (uint32_t i = 0; i < count; i++) {
-      const struct kh_lens_commit *l = q->fb[(first + i) % KH_WINDOW].lens;
+      l = q->fb[(first + i) % KH_WINDOW].lens;
       const struct kh_lens_counters *p = l ? l->counters : NULL;
       if (!p || !p->used || !kh_x_lens_resolve(p->heap->mtl, p->base, p->used, ns))
          continue;
-      /* not those of parts that were submitted before */
-      for (uint32_t k = 0; k < p->count; k++) {
+      /* not those of its parts, which may run after this was submitted */
+      for (uint32_t k = l->first_pass; k < p->count; k++) {
          const uint64_t t = ns[p->pass[k].start];
-         if (t >= l->submit && t < (uint64_t)(end * 1e9) && (!at || t < at))
+         if (t >= l->submit && t < lens_ns(end) && (!at || t < at))
             at = t;
       }
    }
-   return at ? at / 1e9 : start;
+   return at ? (*known = at / 1e9) : start;
 }
 
 /* Only after the last callback, including prefixes and early parts.
@@ -542,7 +579,7 @@ lens_complete(struct kh_queue *q, uint64_t no, struct kh_lens_commit *l,
       else
          kh_lens_push(c->host, &r, 1);
    }
-   lens_put_counters(p);
+   kh_lens_put(p);
    if (l)
       q->fb[no % KH_WINDOW].lens = NULL;
 }

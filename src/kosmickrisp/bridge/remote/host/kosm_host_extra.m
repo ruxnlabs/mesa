@@ -1074,13 +1074,10 @@ kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch, bool reset)
    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
       kh_metal_feedback(batch);
       ok = result.error == nil;
-      bool estimated;
-      const double start = kh_gpu_start(q, submit, result.GPUStartTime, result.GPUEndTime,
-                                        &estimated);
       if (lens)
          kh_lens_part(q, lens->no, lens->parts, submit, (uint32_t)result.error.code,
-                      start, result.GPUEndTime, estimated);
-      kh_gpu_record(&q->ctx->host->gpu_history, start, result.GPUEndTime);
+                      result.GPUStartTime, result.GPUEndTime);
+      kh_gpu_record(&q->ctx->host->gpu_history, result.GPUStartTime, result.GPUEndTime);
       if (!batch->gpu_start)
          batch->gpu_start = result.GPUStartTime;
       batch->gpu_end = result.GPUEndTime;
@@ -1088,9 +1085,9 @@ kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch, bool reset)
    }];
    id<MTL4CommandBuffer> cb = batch->cmds[batch->count - 1];
    [cb endCommandBuffer];
-   submit = kh_now_ns();
    if (lens) {
       lens->parts++;
+      submit = kh_now_ns();
       kh_lens_prefix(q, lens, submit);
    }
    kh_metal_submit(batch);

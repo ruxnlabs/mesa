@@ -31,7 +31,7 @@
  *    hold a compute encoder that has a precise sample anywhere, behind a
  *    render encoder or another such one: both run side by side. Beside one
  *    of the same stages for the device's memory it holds, in every pair of
- *    encoders tried (lens_queue_barrier). Relaxed samples do no harm.
+ *    encoders tried (lens_second). Relaxed samples do no harm.
  *  - of two samples with no work between them in one encoder the second may
  *    never be written, whatever their heaps. A precise one of ours is
  *    therefore followed by a dispatch at once, never by one of the guest's: it
@@ -41,16 +41,19 @@
  *
  * A guest that samples compute encoders itself has that trouble with its own
  * barriers, with and without Lens. What it measures must stay what it is, so
- * from its first sample on its context gets neither precise samples nor second
- * barriers. Its own samples are the points then.
+ * from the first commit with such a sample on its context gets neither precise
+ * samples nor second barriers. Its own samples are the points then.
  */
+
+/* What the places in the decoder ask first. Off it is one load and a branch. */
+#define LENS(s) __builtin_expect((s)->lens != NULL, 0)
 
 /* This commit's counters, in deep only. Asked for once: with its first pass. */
 static struct kh_lens_counters *
 lens_counters(struct kh_stream *s)
 {
-   struct kh_lens_commit *l = s->batch ? s->batch->lens : NULL;
-   if (!l || !l->deep)
+   struct kh_lens_commit *l = s->lens;
+   if (!l->deep)
       return NULL;
    if (!l->asked) {
       l->asked = true;
@@ -99,24 +102,73 @@ lens_draw(struct kh_stream *s)
    }
 }
 
-static inline bool
-lens_guest_samples(const struct kh_stream *s)
+/* Whether a command buffer has a compute encoder's timestamp of the guest's,
+ * by its headers alone. Its encoding checks it, and whatever is wrong with it
+ * ends this look. */
+static bool
+lens_has_sample(struct kh_stream *s, struct kosm_ref at)
 {
-   return atomic_load_explicit(&s->c->samples, memory_order_relaxed);
+   while (!stream_at(s, at)) {
+      for (;;) {
+         const struct kh_region *r = s->r;
+         if (s->pos + 4 > r->size)
+            return false;
+         const uint32_t h0 = *(const volatile uint32_t *)(r->ptr + s->pos);
+         const uint32_t op = kosm_hdr_op(h0), words = kosm_hdr_words(h0);
+         if (op == KOSM_OP_S_COMPUTE_TIMESTAMP)
+            return true;
+         if (op == KOSM_OP_S_END || !words || s->pos + words * 4ull > r->size)
+            return false;
+         if (op == KOSM_OP_S_JUMP) {
+            struct kosm_s_jump j;
+            if (words != KOSM_WORDS(j))
+               return false;
+            memcpy(&j, r->ptr + s->pos, sizeof(j));
+            at = j.next;
+            break;
+         }
+         s->pos += words * 4u;
+      }
+   }
+   return false;
 }
 
-/* Beside a queue barrier of the guest's in a compute encoder, of the same
- * stages, where a precise sample would undo it: one of ours that may come in
- * this encoder, or one of the guest's while a commit with ours runs. */
+/* Before a deep commit is encoded: its first barrier comes before its first
+ * sample, and must already be as it is without Lens. Only a guest that has a
+ * counter heap can sample, and once it is known to there is no more to look. */
 static void
-lens_queue_barrier(const struct kh_stream *s, uint32_t after, uint32_t before)
+lens_look_ahead(struct kh_queue *q, const struct kh_work *w)
 {
-   const struct kh_lens_commit *l = s->batch ? s->batch->lens : NULL;
-   if ((l && l->deep && !lens_guest_samples(s)) ||
-       (s->q && s->q->lens_split &&
-        s->q->lens_split > atomic_load_explicit((_Atomic uint64_t *)&s->q->done_upto,
-                                                memory_order_acquire)))
-      mtl_barrier_after_queue_stages(s->enc, after, before, MTL_VISIBILITY_OPTION_DEVICE);
+   struct kh_ctx *c = q->ctx;
+   if (!atomic_load_explicit(&c->counter_heaps, memory_order_relaxed) ||
+       atomic_load_explicit(&c->samples, memory_order_relaxed))
+      return;
+   for (uint32_t i = 0; i < w->count; i++) {
+      struct kh_stream s = {.c = c, .q = q};
+      if (lens_has_sample(&s, w->chunk[i])) {
+         atomic_store_explicit(&c->samples, true, memory_order_relaxed);
+         return;
+      }
+   }
+}
+
+/* At the begin of a command buffer, watched or behind precise samples of
+ * ours. Points and second barriers are decided here once: a precise sample
+ * without the barrier would undo the guest's order, whatever another queue
+ * finds out meanwhile. A queue barrier also gets the second, whatever the
+ * level is by then, while a commit with such samples still runs: the guest
+ * may have one of its own behind it. */
+static void
+lens_stream(struct kh_stream *s)
+{
+   struct kh_queue *q = s->q;
+   s->lens = s->batch->lens;
+   s->lens_points = s->lens && s->lens->deep &&
+                    !atomic_load_explicit(&s->c->samples, memory_order_relaxed);
+   if (q->lens_split && q->lens_split <= atomic_load_explicit((_Atomic uint64_t *)&q->done_upto,
+                                                              memory_order_acquire))
+      q->lens_split = 0;
+   s->lens_second = s->lens_points || q->lens_split;
 }
 
 static void
@@ -133,7 +185,7 @@ lens_sample(struct kh_stream *s, struct kh_lens_counters *p, bool precise)
 static void
 lens_cut(struct kh_stream *s, bool precise)
 {
-   lens_sample(s, s->batch->lens->counters, precise);
+   lens_sample(s, s->lens->counters, precise);
    if (s->lens_group)
       s->lens_group->end = s->lens_point;
    s->lens_group = NULL;
@@ -156,12 +208,10 @@ lens_start(struct kh_stream *s, struct kh_lens_counters *p)
 
 /* A guest's dispatch is about to be encoded. groups: its threadgroups, 0 if
  * only the GPU knows. */
-static inline void
+static void
 lens_dispatch(struct kh_stream *s, uint64_t groups)
 {
-   struct kh_lens_commit *l = s->batch ? s->batch->lens : NULL;
-   if (!l)
-      return;
+   struct kh_lens_commit *l = s->lens;
    l->dispatches++;
    if (!l->deep)
       return;
@@ -193,7 +243,9 @@ lens_dispatch(struct kh_stream *s, uint64_t groups)
 /* Other work in a compute encoder that may run as a dispatch does: a build
  * of the guest's, or with own the helper's dispatches. Those are in no row
  * of their own. Where no point of the guest's keeps them apart from its
- * dispatches, the row says so. */
+ * dispatches, the row says so. An encoder without any dispatch of the guest's
+ * gets a sample at its begin all the same: only behind this can one turn up,
+ * and then it is too late for that. */
 static void
 lens_work(struct kh_stream *s, bool own)
 {
@@ -217,10 +269,10 @@ lens_work(struct kh_stream *s, bool own)
  * the last point there is nothing to end. Copies since then get no point
  * either: a sample behind them does not wait for them, but gives the time
  * before. */
-static inline void
+static void
 lens_barrier(struct kh_stream *s)
 {
-   if ((s->lens_group || s->lens_helper) && !lens_guest_samples(s))
+   if (s->lens_points && (s->lens_group || s->lens_helper))
       s->lens_due = true;
 }
 
@@ -228,12 +280,11 @@ lens_barrier(struct kh_stream *s)
  * work before it, so it is a point, and a relaxed one of ours just before it
  * gets its very time. A relaxed one gives the end of what the encoder is
  * split into, and is none. */
-static inline void
+static void
 lens_guest_sample(struct kh_stream *s, bool precise)
 {
-   if (!lens_guest_samples(s))
-      atomic_store_explicit(&s->c->samples, true, memory_order_relaxed);
-   s->lens_due = false;
+   /* known since the look ahead, unless the guest wrote it since */
+   s->lens_points = s->lens_due = false;
    if (precise && (s->lens_group || s->lens_helper))
       lens_cut(s, false);
 }
@@ -242,7 +293,7 @@ static void
 lens_encoder_end(struct kh_stream *s)
 {
    if (s->lens_render) {
-      const struct kh_lens_counters *p = s->batch->lens->counters;
+      const struct kh_lens_counters *p = s->lens->counters;
       void *heap = p->heap->mtl;
       const uint32_t end = p->base + s->lens_render->end;
       kh_x_render_timestamp(s->enc, 1, MTL_RENDER_STAGE_VERTEX, heap, end - 1);

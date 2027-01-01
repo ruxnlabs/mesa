@@ -2687,6 +2687,7 @@ create_counter_heap(struct kh_ctx *c, const struct kosm_create_counter_heap *p,
       return KOSM_ERR_NO_MEMORY;
    }
    o->width = p->count;
+   atomic_store_explicit(&c->counter_heaps, true, memory_order_relaxed);
    return publish(c, o);
 }
 
@@ -3226,6 +3227,10 @@ struct kh_stream {
    char why[96];                      /* the check that failed, if it says */
    /* encoder state */
    struct kh_batch *batch;
+   /* Lens. Off, each place that asks loads one of the first two, no more. */
+   struct kh_lens_commit *lens;       /* NULL: not watched */
+   bool lens_second;                  /* queue barriers of compute encoders get a second */
+   bool lens_points;                  /* barriers in compute encoders are points */
    struct kh_lens_pass *lens_render, *lens_group;
    uint16_t lens_point;               /* this encoder's last, if lens_begun */
    bool lens_begun;
@@ -3730,8 +3735,6 @@ as_stages(const struct kh_stream *s, uint32_t stages)
    return stages;
 }
 
-static void lens_queue_barrier(const struct kh_stream *s, uint32_t after, uint32_t before);
-
 /* kind: 1 a render encoder, 2 a compute encoder (as s->enc_kind) */
 static void
 pend_take(struct kh_stream *s, uint32_t kind)
@@ -3747,8 +3750,8 @@ pend_take(struct kh_stream *s, uint32_t kind)
       }
       if (kh_pend_split(&s->q->pend_after, &s->q->pend_before, all, mine, &after, &before)) {
          imp_barrier_after_queue_stages(s, after, before);
-         if (kind == 2)
-            lens_queue_barrier(s, after, before);
+         if (__builtin_expect(s->lens_second, 0) && kind == 2)
+            mtl_barrier_after_queue_stages(s->enc, after, before, MTL_VISIBILITY_OPTION_DEVICE);
       }
    }
 }
@@ -3953,6 +3956,8 @@ addr_check(struct kh_stream *s, uint64_t addr, uint64_t bytes)
    return addr_resolve(s, addr, bytes, NULL);
 }
 
+static uint32_t stream_at(struct kh_stream *s, struct kosm_ref ref);
+
 #include "kosm_host_lens_decode.h"
 #include "kosm_host_as2_decode.h"
 
@@ -4076,7 +4081,8 @@ end_encoder(struct kh_stream *s)
              s->rp_sig.stencil.eff_store != MTL_STORE_ACTION_UNKNOWN)
             kh_x_stencil_store(s->enc, s->rp_sig.stencil.eff_store);
       }
-      lens_encoder_end(s);
+      if (LENS(s))
+         lens_encoder_end(s);
       const struct kh_common_enc_imps *ci = stream_common_imps(s);
       if (__builtin_expect(ci && ci->end_encoding, 1))
          ci->end_encoding(s->enc, ci->sel_end_encoding);
@@ -4883,8 +4889,8 @@ render_begin(struct kh_stream *s)
          err = KOSM_ERR_RANGE;
       } else {
          s->enc_kind = 1;
-         if (s->batch && s->batch->lens) {
-            s->batch->lens->renders++;
+         if (LENS(s)) {
+            s->lens->renders++;
             lens_render_begin(s, b->width, b->height);
          }
          atomic_fetch_add_explicit(&s->c->render_passes_made, 1, memory_order_relaxed);
@@ -5291,13 +5297,13 @@ stream_record(struct kh_stream *s, bool *end)
          imp_barrier_after_stages(s, after, before);
       else if (arg == KOSM_BARRIER_ENCODER_STAGES) {
          /* the only kind that orders dispatches of one encoder */
-         if (s->enc_kind == 2 && (after & before & MTL_STAGE_DISPATCH))
+         if (LENS(s) && s->enc_kind == 2 && (after & before & MTL_STAGE_DISPATCH))
             lens_barrier(s);
          imp_barrier_after_encoder_stages(s, after, before);
       } else {
          imp_barrier_after_queue_stages(s, after, before);
-         if (s->enc_kind == 2)
-            lens_queue_barrier(s, after, before);
+         if (__builtin_expect(s->lens_second, 0) && s->enc_kind == 2)
+            mtl_barrier_after_queue_stages(s->enc, after, before, MTL_VISIBILITY_OPTION_DEVICE);
       }
       return KOSM_ERR_NONE;
    }
@@ -5474,8 +5480,8 @@ stream_record(struct kh_stream *s, bool *end)
       if (!p)
          return KOSM_ERR_ID;
       (void)stream_obj_wait(s, p);
-      if (s->batch && s->batch->lens)
-         s->batch->lens->pipeline = id;
+      if (LENS(s))
+         s->lens->pipeline = id;
       if (p != s->render_pipeline || !s->render_pipeline_set) {
          s->render_pipeline = p;
          s->render_pipeline_set = false;
@@ -5491,8 +5497,8 @@ stream_record(struct kh_stream *s, bool *end)
       if (!p)
          return KOSM_ERR_ID;
       (void)stream_obj_wait(s, p);
-      if (s->batch && s->batch->lens)
-         s->batch->lens->pipeline = id;
+      if (LENS(s))
+         s->lens->pipeline = id;
       s->compute_pipeline = p;
       s->compute_pipeline_set = false;
       return KOSM_ERR_NONE;
@@ -5810,9 +5816,10 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_NONE;         /* nothing to do, and Metal takes none of it */
       const struct mtl_size grid = {d->grid[0], d->grid[1], d->grid[2]};
       const struct mtl_size lsz = {d->local[0], d->local[1], d->local[2]};
-      lens_dispatch(s, (((uint64_t)d->grid[0] + d->local[0] - 1) / d->local[0]) *
-                       (((uint64_t)d->grid[1] + d->local[1] - 1) / d->local[1]) *
-                       (((uint64_t)d->grid[2] + d->local[2] - 1) / d->local[2]));
+      if (LENS(s))
+         lens_dispatch(s, (((uint64_t)d->grid[0] + d->local[0] - 1) / d->local[0]) *
+                          (((uint64_t)d->grid[1] + d->local[1] - 1) / d->local[1]) *
+                          (((uint64_t)d->grid[2] + d->local[2] - 1) / d->local[2]));
       const struct kh_compute_enc_imps *ci = s->compute_imps;
       if (__builtin_expect(ci && ci->dispatch_threads, 1))
          ci->dispatch_threads(s->enc, ci->sel_dispatch_threads, grid, lsz);
@@ -6013,7 +6020,8 @@ stream_record(struct kh_stream *s, bool *end)
          return err;
       if (!compute_ready(s, groups ? (uint64_t)d->local[0] * d->local[1] * d->local[2] : 0, &err))
          return err;
-      lens_dispatch(s, 0);
+      if (LENS(s))
+         lens_dispatch(s, 0);
       const struct kh_compute_enc_imps *ci = s->compute_imps;
       if (groups) {
          const struct mtl_size lsz = {d->local[0], d->local[1], d->local[2]};
@@ -6275,7 +6283,8 @@ stream_record(struct kh_stream *s, bool *end)
          return err;
       if (!d->grid[0] || !d->grid[1] || !d->grid[2])
          return KOSM_ERR_NONE;         /* nothing to do, and Metal takes none of it */
-      lens_dispatch(s, (uint64_t)d->grid[0] * d->grid[1] * d->grid[2]);
+      if (LENS(s))
+         lens_dispatch(s, (uint64_t)d->grid[0] * d->grid[1] * d->grid[2]);
       const struct kh_compute_enc_imps *ci = s->compute_imps;
       if (__builtin_expect(ci && ci->dispatch_groups, 1))
          ci->dispatch_groups(s->enc, ci->sel_dispatch_groups,
@@ -6364,7 +6373,8 @@ stream_record(struct kh_stream *s, bool *end)
          err = addr_check(s, index & ~3ull, index_bytes + (index & 3u));
       if (err)
          return err;
-      lens_work(s, true);
+      if (LENS(s))
+         lens_work(s, true);
       err = kh_multi_prepare(s->q, s->commit_no, s->enc, s->compute_table, arg, m);
       s->compute_pipeline = NULL;
       s->compute_pipeline_set = false;
@@ -6425,7 +6435,8 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_ID;
       if (ts->index >= ch->width)
          return KOSM_ERR_RANGE;
-      lens_guest_sample(s, (arg >> 8) & 1u);
+      if (LENS(s))
+         lens_guest_sample(s, (arg >> 8) & 1u);
       kh_x_compute_timestamp(s->enc, (arg >> 8) & 1u, ch->mtl, ts->index);
       return KOSM_ERR_NONE;
    }
@@ -6677,7 +6688,7 @@ part_feedback(struct mtl_feedback_data *d)
    dispatch_group_t early = p->early;
    dispatch_retain(early);
    /* the host may have gone while this part waited */
-   kh_commit_part(&p->ctx->q[p->queue], p->lens_no, a->lens_part, a->given,
+   kh_commit_part(&p->ctx->q[p->queue], p->lens_no, a->lens_part, a->lens_submit,
                   d->error, d->gpu_start, d->gpu_end);
    atomic_fetch_add_explicit(&p->ctx->parts_done, 1, memory_order_relaxed);
    /* given back before it counts as back: commit_part relies on one being free */
@@ -6743,9 +6754,9 @@ commit_part(struct kh_stream *s)
    mtl_commit_options_add_feedback_handler(opt, part_feedback, q->cur_alloc);
    mtl_end_command_buffer(s->cmd);
    q->cur_alloc->lens_part = b->lens ? ++b->lens->parts : 0;
-   q->cur_alloc->given = kh_now_ns();
+   q->cur_alloc->lens_submit = b->lens ? kh_now_ns() : 0;
    if (b->lens)
-      kh_lens_prefix(q, b->lens, q->cur_alloc->given);
+      kh_lens_prefix(q, b->lens, q->cur_alloc->lens_submit);
    kh_metal_submit(q->cur_alloc);
    mtl_command_queue_commit(q->mtl_queue, b->cmds, b->count, opt);
    mtl_release(opt);
@@ -6955,7 +6966,6 @@ kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
       fi->prefix_end = q->coalesce.commits[i].prefix_end;
    }
    struct kh_feedback *f0 = &q->fb[first_no % KH_WINDOW];
-   f0->given = q->coalesce.encoded;
    /* Allocate fresh MTL4CommitOptions per submission: on Metal 4 (verified on
     * Apple M6, macOS 27.3.1), commit:count:options: consumes/drains registered
     * feedback handlers on the first commit so reusing an options object without
@@ -7004,6 +7014,8 @@ lens_begin(struct kh_queue *q, const struct kh_work *w, uint64_t encode)
    *l = (struct kh_lens_commit){.no = w->commit_no, .read = w->lens_read, .encode = encode,
                                 .flags = w->flags, .streams = w->count,
                                 .deep = !kh_no_gpu && kh_lens_deep(config, q->ctx->pid)};
+   if (l->deep && !(w->flags & KH_COMMIT_BINDS))
+      lens_look_ahead(q, w);
    return l;
 }
 
@@ -7116,6 +7128,8 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
          mtl_begin_command_buffer(s.cmd, batch.allocator);
       s.batch = &batch;
       s.commit_no = w->commit_no;
+      if (__builtin_expect(batch.lens || q->lens_split, 0))
+         lens_stream(&s);
       batch.cmds[batch.count++] = s.cmd;
       err = encode_stream(&s, w->chunk[i]);
       if (err)
@@ -7131,8 +7145,7 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       as2_commit(q, false);
       kh_as_turn_over(c, w->as_seq);   /* whether it is submitted, waits or is refused now */
    }
-   q->coalesce.encoded = kh_now_ns();
-   atomic_fetch_add_explicit(&c->encode_ns_total, q->coalesce.encoded - enc_t0,
+   atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
                              memory_order_relaxed);
    q->coalesce.encoding = false;
    kh_x_pool_drain(&pool);
@@ -7227,7 +7240,6 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       /* Linux submits sparse updates and blits on the same Vulkan queue.
        * Record these mappings here, in encode order, not while the ring
        * reads ahead of earlier copies. A failed submission loses the context. */
-      q->fb[w->commit_no % KH_WINDOW].given = 0;
       if (w->lens_read)
          lens_begin(q, w, kh_now_ns());
       const bool tiles = w->flags & KOSM_COMMIT_TILES;
@@ -7290,6 +7302,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          mtl_begin_command_buffer(s.cmd, batch.allocator);
       s.batch = &batch;
       s.commit_no = w->commit_no;
+      if (__builtin_expect(batch.lens || q->lens_split, 0))
+         lens_stream(&s);
       batch.cmds[batch.count++] = s.cmd;
       err = encode_stream(&s, w->chunk[i]);
       if (err)
@@ -7304,8 +7318,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       as2_commit(q, false);
       kh_as_turn_over(c, w->as_seq);   /* whether it is submitted, waits or is refused now */
    }
-   const uint64_t encoded = kh_now_ns();
-   atomic_fetch_add_explicit(&c->encode_ns_total, encoded - enc_t0,
+   atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
                              memory_order_relaxed);
    if (err) {
       /* the stream record's words in the line (this thread's own
@@ -7352,7 +7365,6 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    f->commit_no = w->commit_no;
    f->prefix_start = batch.gpu_start;
    f->prefix_end = batch.gpu_end;
-   f->given = encoded;
    /* Fresh per-commit MTL4CommitOptions (see kh_coalesce_flush comment). */
    mtl_commit_options *opt = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(opt, feedback, f);

@@ -245,11 +245,13 @@ lens_display(struct kh_ctx *c)
 static void
 lens_lost(void)
 {
-   for (uint32_t off = 0; off < 2; off++) {
+   for (uint32_t off = 0; off < 3; off++) {
       struct kh_ctx *c = ctx_open_at(62, 200ull << 20, 730 + off, 64u << 10);
       struct kh_queue *q = &c->q[0];
       struct kh_lens_commit *l = q->lens_slots = calloc(KH_WINDOW, sizeof(*l)); /* the close frees it */
-      atomic_store(&H->lens.reported, 0);
+      /* the last time as if another thread had logged since this one looked */
+      const uint64_t later = off == 2 ? kh_now_ns() + 500000000 : 0;
+      atomic_store(&H->lens.reported, later);
       q->handed = 3;
       kosm_host_lens_set(H, KOSM_HOST_LENS_LIGHT, 0);
       for (uint32_t i = 1; l && i <= 3; i++) {
@@ -258,7 +260,7 @@ lens_lost(void)
          q->fb[i].lens = &l[i];
       }
       kh_lens_submit(q, 1, 3);
-      if (off)
+      if (off == 1)
          kosm_host_lens_set(H, KOSM_HOST_LENS_OFF, 0);
       kh_commit_done(c, 0, 2, 0, 0, 0, 0);
       kh_commit_done(c, 0, 1, 0, MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED, 0, 0);
@@ -266,6 +268,8 @@ lens_lost(void)
       if (ld32(&c->hdr->state) != KOSM_STATE_LOST || atomic_load(&lens_lines) != 2 ||
           atomic_load(&lens_mask) != ((1u << 1) | (1u << 3)))
          fail("lens: wrong outstanding commits after error");
+      if (later && atomic_load(&H->lens.reported) != later)
+         fail("lens: the time of the last report went back");
       ctx_close_at(62, 730 + off);
    }
    puts("PASS lens lost: error, out-of-order completion and off");
