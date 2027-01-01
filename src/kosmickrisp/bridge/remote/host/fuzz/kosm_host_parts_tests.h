@@ -808,10 +808,12 @@ parts_multi_late(void)
       fail("parts multi-late: the close freed commands that wait for the GPU");
    kosm_host_stop(H);
    kh_x_signal_event_cpu(ev, 1);
-   for (uint32_t i = 0; i < 1000 && ld(&q->done_upto) < most; i++)
+   for (uint32_t i = 0; i < 1000 &&
+        (ld(&q->done_upto) < most || atomic_load_explicit(&a->callbacks, memory_order_acquire));
+        i++)
       usleep(10000);
-   usleep(50000);
-   if (ld(&q->done_upto) != most || q->done_error[most % KH_WINDOW])
+   if (ld(&q->done_upto) != most || atomic_load_explicit(&a->callbacks, memory_order_acquire) ||
+       q->done_error[most % KH_WINDOW])
       fail("parts multi-late: the commit failed or never completed");
    if (q->multi)
       fail("parts multi-late: the last completion left the slabs");
@@ -885,15 +887,71 @@ parts_multi_long(void)
    printf("PASS parts multi-long: a stop after %.2f s leaves a draw its commands\n", s);
 }
 
-/* parts [order|barrier|refused|closes|late|behind|behind-short|hang|slow|long|multi|multi-late|multi-long|late-metal]:
+/* Hitting KH_PART_ALLOCATORS early parts in flight on one queue: later
+ * encoders stay undivided without blocking or refusing, and splitting
+ * resumes once earlier parts complete. */
+static void
+parts_cap(void)
+{
+   const uint32_t each = pm_each();
+   const uint32_t per = each ? (PARTS_ENCODERS - 1) / each : 0;
+   if (!per) {
+      puts("SKIP parts cap: stream does not split");
+      return;
+   }
+   const uint32_t burst = KH_PART_ALLOCATORS / per + 3;
+   const uint32_t C = 63;
+   struct kh_ctx *c = ctx_open_at(C, 64ull << 20, 709, PARTS_BYTES);
+   struct kh_region *r = kh_region_get(c, 1);
+   if (!r || !r->ptr)
+      fail("parts cap: missing region 1");
+   parts_empty_stream(C, 0, false);
+   parts_stream(C, 32768, false);
+   parts_event(C);
+   parts_wait_event(C, 1);
+   const uint64_t before = atomic_load(&H->st.parts);
+   for (uint32_t i = 1; i <= burst; i++)
+      parts_commit(C, i, 0);
+   rflush_head(C);
+   ctx_consumed(C);
+   if (ctx_dead(c))
+      fail("parts cap: context refused at KH_PART_ALLOCATORS");
+   if (atomic_load(&c->q[0].parts_out) != KH_PART_ALLOCATORS ||
+       atomic_load(&H->st.parts) - before != KH_PART_ALLOCATORS)
+      fail("parts cap: expected KH_PART_ALLOCATORS early parts in flight");
+   kh_x_signal_event_cpu(kh_obj_get(c, 1, KH_SHARED_EVENT)->mtl, 1);
+   WAIT("parts cap burst completed", ctx_dead(c) || ld(&c->hdr->completed[0]) >= burst);
+   if (ctx_dead(c) || atomic_load(&c->q[0].parts_out) != 0)
+      fail("parts cap: early parts did not drain");
+   /* Splitting resumes immediately on the next long commit. */
+   uint8_t *data = r->ptr + PARTS_DATA;
+   uint8_t *want = malloc(PARTS_BLOCK);
+   for (uint32_t i = 0; i < PARTS_BLOCK; i++)
+      want[i] = (uint8_t)(i * 13 + 5);
+   memcpy(data, want, PARTS_BLOCK);
+   const uint64_t after_burst = atomic_load(&H->st.parts);
+   parts_commit(C, burst + 1, 32768);
+   rflush_head(C);
+   WAIT("parts cap recovery completed", ctx_dead(c) || ld(&c->hdr->completed[0]) >= burst + 1);
+   if (ctx_dead(c) || memcmp(data + PARTS_ENCODERS * (size_t)PARTS_BLOCK, want, PARTS_BLOCK))
+      fail("parts cap: recovery commit order broken");
+   if (atomic_load(&H->st.parts) - after_burst != per)
+      fail("parts cap: splitting did not resume after parts drained");
+   free(want);
+   ctx_close_at(C, 709);
+   printf("PASS parts cap: %u commits hit %u early parts in flight, overflowed cleanly, resumed (%u parts)\n",
+          burst, KH_PART_ALLOCATORS, per);
+}
+
+/* parts [order|barrier|refused|closes|late|behind|behind-short|hang|cap|slow|long|multi|multi-late|multi-long|late-metal]:
  * all but the last without one, each in a helper of its own, side by side but
  * for those that keep the GPU busy */
 static int
 test_parts(int argc, char **argv)
 {
    static const char *const names[] = {
-      "order", "barrier", "refused", "closes", "late", "behind", "behind-short", "hang", "multi", "multi-late",
-      "slow", "long", "multi-long",
+      "order", "barrier", "refused", "closes", "late", "behind", "behind-short", "hang", "cap",
+      "multi", "multi-late", "slow", "long", "multi-long",
    };
    enum { N = sizeof(names) / sizeof(names[0]), HEAVY = 3 };
    if (argc == 0) {
@@ -939,6 +997,8 @@ test_parts(int argc, char **argv)
       parts_behind(argv[0][6] == 0);
    else if (!strcmp(argv[0], "hang"))
       parts_hang();
+   else if (!strcmp(argv[0], "cap"))
+      parts_cap();
    else if (!strcmp(argv[0], "slow"))
       parts_slow();
    else if (!strcmp(argv[0], "long"))
@@ -950,6 +1010,6 @@ test_parts(int argc, char **argv)
    else if (!strcmp(argv[0], "multi-long"))
       parts_multi_long();
    else
-      fail("parts order|barrier|refused|closes|late|behind|behind-short|hang|slow|long|multi|multi-late|multi-long|late-metal");
+      fail("parts order|barrier|refused|closes|late|behind|behind-short|hang|cap|slow|long|multi|multi-late|multi-long|late-metal");
    return 0;
 }
