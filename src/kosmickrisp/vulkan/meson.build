@@ -163,7 +163,7 @@ if kk_ray_query and kk_air
                     'kk_rt_split.h', 'kk_rt_split.c')
 endif
 if kk_air
-  kk_files += files('kk_air.c', 'kk_air.h')
+  kk_files += files('kk_air.c', 'kk_air.h', 'kk_air_cache.c')
 endif
 if kk_remote
   kk_files += files('kk_tiled.c', 'kk_tiled.h')
@@ -309,4 +309,9 @@ if kk_air
     build_by_default : false,
   )
   test('kk_shader', kk_shader_test, suite : ['kosmickrisp'])
+  if with_shader_cache
+    test('kk_shader_disk', prog_python,
+         args : [files('tests/kk_shader_disk.py'), kk_shader_test],
+         suite : ['kosmickrisp'])
+  endif
 endif

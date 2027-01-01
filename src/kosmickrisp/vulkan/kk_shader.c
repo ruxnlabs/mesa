@@ -683,7 +683,7 @@ kk_is_possible_both_depth_clip_clamp(
    return (dyn_clamp || static_clamp_match) && (dyn_clip || static_clip_match);
 }
 
-static void
+void
 kk_lower_vs_vbo(nir_shader *nir, const struct vk_graphics_pipeline_state *state,
                 const struct vk_pipeline_robustness_state *rs)
 {
@@ -938,12 +938,10 @@ kk_fs_reads_coverage(const nir_shader *nir)
    return false;
 }
 
-static void
-kk_lower_fs(struct kk_device *dev, nir_shader *nir,
+void
+kk_lower_fs(const struct kk_physical_device *pdev, nir_shader *nir,
             const struct vk_graphics_pipeline_state *state)
 {
-   struct kk_physical_device *pdev = kk_device_physical(dev);
-
    nir->info.fs.uses_sample_shading |=
       state->ms && state->ms->sample_shading_enable;
 
@@ -1022,8 +1020,6 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
     * explanation on why we need this. */
    else if (nir->info.fs.needs_full_quad_helper_invocations ||
             nir->info.fs.needs_coarse_quad_helper_invocations) {
-      struct kk_physical_device *pdev = kk_device_physical(dev);
-
       /* Metal by default merges triangles which results in incorrect edges, see
        * mentioned issue above. The issue is that if we disable them through
        * writing to the sample mask, then derivatives are broken for multisample
@@ -1537,7 +1533,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
             : state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
       kk_lower_hw_vs(nir, state, is_point);
    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      kk_lower_fs(dev, nir, state);
+      kk_lower_fs(pdev, nir, state);
    }
 
    if (features & KK_FEAT_CUSTOM_BORDER)
@@ -1933,7 +1929,7 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
 #else
    const bool ray_query = false;
 #endif
-   bool ok = kk_compile_air(nir, data, mesh_groups, ray_query);
+   bool ok = kk_compile_air(pdev->air_cache, nir, data, mesh_groups, ray_query) != KK_AIR_FAILED;
    if (!ok) {
       data->code = NULL;
       data->code_size = 0;
@@ -2041,7 +2037,8 @@ strip_unused_mesh_task_payload(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 static bool
-kk_build_mesh_dispatch_object(struct kk_shader *mesh, nir_shader *nir)
+kk_build_mesh_dispatch_object(struct kk_air_cache *cache, struct kk_shader *mesh,
+                              nir_shader *nir)
 {
    /* A mesh-only pipeline has no task stage, so any declared taskPayloadEXT
     * variable is undefined. Strip it before emitting dispatch_mesh so its
@@ -2068,7 +2065,8 @@ kk_build_mesh_dispatch_object(struct kk_shader *mesh, nir_shader *nir)
    }
    nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1),
                               .range = b.shader->info.task_payload_size);
-   bool ok = kk_compile_air(b.shader, &mesh->msl_data[MESA_SHADER_TASK], 1, false);
+   bool ok = kk_compile_air(cache, b.shader, &mesh->msl_data[MESA_SHADER_TASK],
+                            1, false) != KK_AIR_FAILED;
    ralloc_free(b.shader);
    if (ok)
       mesh->info.vs.additional_stages_bits |= BITFIELD_BIT(MESA_SHADER_TASK);
@@ -2115,7 +2113,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
    }
 #if KK_REMOTE && KK_AIR
    if (stage == MESA_SHADER_MESH && !prev_stage &&
-       !kk_build_mesh_dispatch_object(shader, nir)) {
+       !kk_build_mesh_dispatch_object(pdev->air_cache, shader, nir)) {
       ralloc_free(nir);
       kk_shader_destroy(&dev->vk, shader, pAllocator);
       return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
@@ -3944,7 +3942,8 @@ kk_compile_nir_compute_pso(struct kk_device *dev, nir_shader *nir,
    }
 
    struct msl_compile_data data = {0};
-   bool ok = kk_compile_air(nir, &data, 0u, ray_query);
+   bool ok = kk_compile_air(kk_device_physical(dev)->air_cache, nir, &data,
+                            0u, ray_query) != KK_AIR_FAILED;
    ralloc_free(nir);
    if (!ok) {
       kk_msl_free(&data);

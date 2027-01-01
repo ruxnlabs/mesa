@@ -10,10 +10,29 @@
 
 #include "nir.h"
 
-/* Writes the NIR as a Metal library of one function into data, through
- * src/air. Consumes nothing; false if src/air can't take the shader. */
-bool kk_compile_air(nir_shader *nir, struct msl_compile_data *data,
-               uint32_t max_mesh_workgroups, bool ray_query);
+struct air_options;
+struct disk_cache;
+struct kk_air_cache;
+
+struct kk_air_cache *kk_air_cache_create(struct disk_cache *disk, size_t max_bytes);
+void kk_air_cache_destroy(struct kk_air_cache *cache);
+
+enum kk_air_result {
+   KK_AIR_FAILED,
+   KK_AIR_COMPILED,
+   KK_AIR_MEMORY_HIT,
+   KK_AIR_DISK_HIT,
+};
+
+/* A miss changes nir in place. The caller owns nir and both allocations
+ * in data on a hit as well as a miss. */
+enum kk_air_result kk_compile_air(struct kk_air_cache *cache, nir_shader *nir,
+                                  struct msl_compile_data *data,
+                                  uint32_t max_mesh_workgroups, bool ray_query);
+
+/* Returns a malloc'ed Metal library or NULL. */
+void *kk_air_build_library(nir_shader *nir, const struct air_options *options,
+                           size_t *size);
 
 /* Whether a load of constant data at a place the shader computes reads an
  * array in the module (true), or is a choice among immediates as before

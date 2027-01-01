@@ -1377,7 +1377,6 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    memcpy(pdev->vk.properties.pipelineCacheUUID, blake3, VK_UUID_SIZE);
    memcpy(pdev->vk.properties.shaderBinaryUUID, blake3, VK_UUID_SIZE);
 
-#ifdef ENABLE_SHADER_CACHE
    /* Shaders kept on disk, as nvk_physical_device.c keeps them: the common
     * pipeline cache puts what kk_shader.c serializes there and looks there
     * for what it does not hold. The driver's build id is in the key, and
@@ -1389,16 +1388,23 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    if (KK_DEBUG(NIR) || KK_DEBUG(MSL))
       return;
 
+#ifdef ENABLE_SHADER_CACHE
    char driver_id[BLAKE3_HEX_LEN];
    _mesa_blake3_format(driver_id, blake3);
 
    pdev->vk.disk_cache = disk_cache_create("kosmickrisp", driver_id, 0);
 #endif
+#if KK_AIR
+   pdev->air_cache = kk_air_cache_create(pdev->vk.disk_cache, 64u << 20);
+#endif
 }
 
 static void
-kk_physical_device_free_disk_cache(struct kk_physical_device *pdev)
+kk_physical_device_free_pipeline_cache(struct kk_physical_device *pdev)
 {
+#if KK_AIR
+   kk_air_cache_destroy(pdev->air_cache);
+#endif
 #ifdef ENABLE_SHADER_CACHE
    if (pdev->vk.disk_cache) {
       disk_cache_destroy(pdev->vk.disk_cache);
@@ -2063,6 +2069,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    return VK_SUCCESS;
 
 fail_disk_cache:
+   kk_physical_device_free_pipeline_cache(pdev);
 #ifndef _WIN32
    if (pdev->master_fd >= 0)
       close(pdev->master_fd);
@@ -2089,7 +2096,7 @@ kk_physical_device_destroy(struct vk_physical_device *vk_pdev)
    if (pdev->master_fd >= 0)
       close(pdev->master_fd);
 #endif
-   kk_physical_device_free_disk_cache(pdev);
+   kk_physical_device_free_pipeline_cache(pdev);
    vk_physical_device_finish(&pdev->vk);
 #if KK_REMOTE
    simple_mtx_destroy(&pdev->mtl_lock);

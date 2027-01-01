@@ -68,6 +68,9 @@ struct kk_env_settings {
 
 struct kk_physical_device {
    struct vk_physical_device vk;
+#if KK_AIR
+   struct kk_air_cache *air_cache;
+#endif
    mtl_device *mtl_dev_handle;
 #if KK_REMOTE
    /* Protects the handle and its reference during context replacement. */
