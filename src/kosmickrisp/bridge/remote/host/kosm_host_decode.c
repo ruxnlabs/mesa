@@ -2681,7 +2681,7 @@ create_counter_heap(struct kh_ctx *c, const struct kosm_create_counter_heap *p,
    uint32_t err = new_obj(c, p->id, KH_COUNTER_HEAP, &o);
    if (err)
       return err;
-   o->mtl = kh_x_new_counter_heap(c->host->device, p->count);
+   o->mtl = kh_lens_guest_heap(c->host, p->count);
    if (!o->mtl) {
       kh_obj_release(o);
       return KOSM_ERR_NO_MEMORY;
@@ -3230,6 +3230,7 @@ struct kh_stream {
    uint16_t lens_point;               /* this encoder's last, if lens_begun */
    bool lens_begun;
    bool lens_helper;                  /* dispatches of the helper's own since */
+   bool lens_due;                     /* and a barrier of the guest's: a point comes next */
    uint64_t commit_no;
    void *cmd;
    void *enc;
@@ -3729,6 +3730,8 @@ as_stages(const struct kh_stream *s, uint32_t stages)
    return stages;
 }
 
+static void lens_queue_barrier(const struct kh_stream *s, uint32_t after, uint32_t before);
+
 /* kind: 1 a render encoder, 2 a compute encoder (as s->enc_kind) */
 static void
 pend_take(struct kh_stream *s, uint32_t kind)
@@ -3742,8 +3745,11 @@ pend_take(struct kh_stream *s, uint32_t kind)
          all = KH_STAGES_RENDER | compute;
          mine = kind == 1 ? KH_STAGES_RENDER : compute;
       }
-      if (kh_pend_split(&s->q->pend_after, &s->q->pend_before, all, mine, &after, &before))
+      if (kh_pend_split(&s->q->pend_after, &s->q->pend_before, all, mine, &after, &before)) {
          imp_barrier_after_queue_stages(s, after, before);
+         if (kind == 2)
+            lens_queue_barrier(s, after, before);
+      }
    }
 }
 
@@ -5288,8 +5294,11 @@ stream_record(struct kh_stream *s, bool *end)
          if (s->enc_kind == 2 && (after & before & MTL_STAGE_DISPATCH))
             lens_barrier(s);
          imp_barrier_after_encoder_stages(s, after, before);
-      } else
+      } else {
          imp_barrier_after_queue_stages(s, after, before);
+         if (s->enc_kind == 2)
+            lens_queue_barrier(s, after, before);
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_BUILD_AS: {
@@ -6416,6 +6425,7 @@ stream_record(struct kh_stream *s, bool *end)
          return KOSM_ERR_ID;
       if (ts->index >= ch->width)
          return KOSM_ERR_RANGE;
+      lens_guest_sample(s, (arg >> 8) & 1u);
       kh_x_compute_timestamp(s->enc, (arg >> 8) & 1u, ch->mtl, ts->index);
       return KOSM_ERR_NONE;
    }
@@ -6667,7 +6677,7 @@ part_feedback(struct mtl_feedback_data *d)
    dispatch_group_t early = p->early;
    dispatch_retain(early);
    /* the host may have gone while this part waited */
-   kh_commit_part(&p->ctx->q[p->queue], p->lens_no, a->lens_part, a->lens_submit,
+   kh_commit_part(&p->ctx->q[p->queue], p->lens_no, a->lens_part, a->given,
                   d->error, d->gpu_start, d->gpu_end);
    atomic_fetch_add_explicit(&p->ctx->parts_done, 1, memory_order_relaxed);
    /* given back before it counts as back: commit_part relies on one being free */
@@ -6733,9 +6743,9 @@ commit_part(struct kh_stream *s)
    mtl_commit_options_add_feedback_handler(opt, part_feedback, q->cur_alloc);
    mtl_end_command_buffer(s->cmd);
    q->cur_alloc->lens_part = b->lens ? ++b->lens->parts : 0;
-   q->cur_alloc->lens_submit = b->lens ? kh_now_ns() : 0;
+   q->cur_alloc->given = kh_now_ns();
    if (b->lens)
-      kh_lens_prefix(q, b->lens, q->cur_alloc->lens_submit);
+      kh_lens_prefix(q, b->lens, q->cur_alloc->given);
    kh_metal_submit(q->cur_alloc);
    mtl_command_queue_commit(q->mtl_queue, b->cmds, b->count, opt);
    mtl_release(opt);
@@ -6945,6 +6955,7 @@ kh_coalesce_flush(struct kh_queue *q, enum kh_flush_reason reason)
       fi->prefix_end = q->coalesce.commits[i].prefix_end;
    }
    struct kh_feedback *f0 = &q->fb[first_no % KH_WINDOW];
+   f0->given = q->coalesce.encoded;
    /* Allocate fresh MTL4CommitOptions per submission: on Metal 4 (verified on
     * Apple M6, macOS 27.3.1), commit:count:options: consumes/drains registered
     * feedback handlers on the first commit so reusing an options object without
@@ -7120,7 +7131,8 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       as2_commit(q, false);
       kh_as_turn_over(c, w->as_seq);   /* whether it is submitted, waits or is refused now */
    }
-   atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
+   q->coalesce.encoded = kh_now_ns();
+   atomic_fetch_add_explicit(&c->encode_ns_total, q->coalesce.encoded - enc_t0,
                              memory_order_relaxed);
    q->coalesce.encoding = false;
    kh_x_pool_drain(&pool);
@@ -7215,6 +7227,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       /* Linux submits sparse updates and blits on the same Vulkan queue.
        * Record these mappings here, in encode order, not while the ring
        * reads ahead of earlier copies. A failed submission loses the context. */
+      q->fb[w->commit_no % KH_WINDOW].given = 0;
       if (w->lens_read)
          lens_begin(q, w, kh_now_ns());
       const bool tiles = w->flags & KOSM_COMMIT_TILES;
@@ -7291,7 +7304,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
       as2_commit(q, false);
       kh_as_turn_over(c, w->as_seq);   /* whether it is submitted, waits or is refused now */
    }
-   atomic_fetch_add_explicit(&c->encode_ns_total, kh_now_ns() - enc_t0,
+   const uint64_t encoded = kh_now_ns();
+   atomic_fetch_add_explicit(&c->encode_ns_total, encoded - enc_t0,
                              memory_order_relaxed);
    if (err) {
       /* the stream record's words in the line (this thread's own
@@ -7338,6 +7352,7 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
    f->commit_no = w->commit_no;
    f->prefix_start = batch.gpu_start;
    f->prefix_end = batch.gpu_end;
+   f->given = encoded;
    /* Fresh per-commit MTL4CommitOptions (see kh_coalesce_flush comment). */
    mtl_commit_options *opt = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(opt, feedback, f);

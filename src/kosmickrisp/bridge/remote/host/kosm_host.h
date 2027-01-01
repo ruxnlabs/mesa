@@ -348,20 +348,29 @@ enum {
 /* One PASS row is a physical render encoder (merged passes together, a new
  * encoder after resuming separately), or a group of guest dispatches: those
  * of one compute encoder between two points where the guest orders them. The
- * points are its begin, its end, and each of the guest's barriers in it
- * (KOSM_BARRIER_ENCODER_STAGES) with dispatches on both sides. Dispatches of
- * one group may have run side by side: nothing tells their times apart, and
- * to measure each would put them in a row. Copies, fills and builds of the
+ * points are its begin, its end, each of the guest's barriers in it
+ * (KOSM_BARRIER_ENCODER_STAGES) with dispatches on both sides, and each
+ * precise timestamp of the guest's own. (From a context's first timestamp in
+ * a compute encoder on, its barriers give none: ours there would change what
+ * it measures.) Dispatches of one
+ * group may have run side by side: nothing tells their times apart, and to
+ * measure each would put them in a row. Copies, fills and builds of the
  * guest's between the same points are in the group's time, not in its count,
  * also those a barrier keeps before its dispatches. At most 256 rows per
- * commit, 16 heaps in flight. What has no row counts as unmeasured. No
+ * commit, 20 commits in flight. What has no row counts as unmeasured. No
  * additional GPU barriers, but a point at a barrier costs the GPU 0.5 to
- * 2.5 us, the most between very short dispatches. Raw timestamp boundaries
- * can differ from Metal feedback by one GPU tick. Bits of a PASS row's op
- * (1 is not used): */
+ * 3 us, the most between very short dispatches. Raw timestamp boundaries can
+ * differ from Metal feedback by one GPU tick. Bits of a PASS row's op (1 is
+ * not used): */
 #define KOSM_HOST_LENS_PASS_MIXED  2u   /* dispatches with more than one shader */
 #define KOSM_HOST_LENS_PASS_HELPER 4u   /* the time includes dispatches the helper added
                                            (multi draws, checks of instances) */
+
+/* In what of a COMMIT and of a PART: Metal gave the GPU's end but no start.
+ * t[3] is the best that is known: in deep the start of the submission's first
+ * pass (COMMIT only), else the later of t[2] and the end of the queue's work
+ * before it. */
+#define KOSM_HOST_LENS_START_ESTIMATED (1u << 31)
 
 /* 96 bytes. Times in ns on the mach_absolute_time clock, 0 if unknown.
  * Exactly one COMMIT per completed guest commit observed throughout. Its GPU
@@ -391,6 +400,7 @@ struct kosm_host_lens_row {
                                    PASS, compute: shader library hash of the dispatch with the most
                                    threadgroups (indirect ones are not known and lose), dispatches */
    uint32_t what;               /* COMMIT: number of PARTs. PART: ordinal from 1
+                                   Both: | START_ESTIMATED
                                    SKIP: SKIP_*. PIPE: kind | PIPE_* bits
                                    PASS: kind | zero-based index in commit << 8 */
    uint32_t op;                 /* SKIP: record op. PASS: PASS_* bits

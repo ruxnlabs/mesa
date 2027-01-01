@@ -578,8 +578,32 @@ kh_update_consumed_locked(struct kh_ctx *c)
  * of the host goes, and c itself is alive here, since this commit is not yet
  * counted done. Hold callbacks while recording outside compl_lock so
  * gpu_history.lock never nests under compl_lock. */
+/* Metal 4 gives GPUStartTime 0 for a whole commit when one of its command
+ * buffers has nothing but a compute encoder with a queue barrier and no work,
+ * and a timestamp behind it (M6, macOS 27.3.1). The Windows driver writes a
+ * query's that way. The work began after Metal got it, and as a rule after
+ * the queue's work before it ended. */
+double
+kh_gpu_start(struct kh_queue *q, uint64_t given, double start, double end, bool *estimated)
+{
+   *estimated = false;
+   if (!(isfinite(end) && end > 0))
+      return start;
+   const uint64_t ended = (uint64_t)(end * 1e9);
+   uint64_t last = atomic_load_explicit(&q->gpu_last, memory_order_relaxed);
+   const uint64_t before = last;
+   while (ended > last &&
+          !atomic_compare_exchange_weak_explicit(&q->gpu_last, &last, ended,
+                                                 memory_order_relaxed, memory_order_relaxed))
+      ;
+   if (start > 0 || !given || given >= ended)
+      return start;
+   *estimated = true;
+   return (before > given && before < ended ? before : given) / 1e9;
+}
+
 void
-kh_commit_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
+kh_commit_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t given,
                uint32_t error, double start, double end)
 {
    struct kh_ctx *c = q->ctx;
@@ -588,8 +612,11 @@ kh_commit_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
    const bool gone = atomic_load_explicit(&c->gone, memory_order_relaxed);
    pthread_mutex_unlock(&c->compl_lock);
    if (!gone) {
+      bool estimated;
+      start = kh_gpu_start(q, given, start, end, &estimated);
       kh_gpu_record(&c->host->gpu_history, start, end);
-      kh_lens_part(q, no, part, submit, error, start, end);
+      if (part)
+         kh_lens_part(q, no, part, given, error, start, end, estimated);
    }
    atomic_fetch_sub_explicit(&c->callbacks, 1, memory_order_release);
 }
@@ -658,6 +685,12 @@ kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
    /* before done_upto can move: a closer that saw every commit done waits
     * for callbacks to reach 0 before it frees c */
    atomic_fetch_add_explicit(&c->callbacks, 1, memory_order_relaxed);
+   /* Only what ran has an end, and its slots stay until done_upto moves. */
+   bool estimated;
+   const uint64_t given = gpu_end > 0 ? q->fb[first_no % KH_WINDOW].given : 0;
+   gpu_start = kh_gpu_start(q, given, gpu_start, gpu_end, &estimated);
+   if (__builtin_expect(estimated, 0))
+      gpu_start = lens_first_pass(q, first_no, count, gpu_start, gpu_end);
    pthread_mutex_lock(&c->compl_lock);
    if (__builtin_expect(q->taken != NULL, 0) &&
        !atomic_load_explicit(&c->gone, memory_order_relaxed)) {
@@ -687,7 +720,7 @@ kh_commit_complete_batch(struct kh_ctx *c, uint32_t queue, uint64_t first_no,
             uint64_t at = first_no + m;
             l = at - done <= KH_WINDOW ? q->fb[at % KH_WINDOW].lens : NULL;
             if (l || error)
-               lens_complete(q, at, l, gone, error, gpu_start, gpu_end);
+               lens_complete(q, at, l, gone, error, gpu_start, gpu_end, estimated);
          }
          pthread_mutex_lock(&c->compl_lock);
          break;

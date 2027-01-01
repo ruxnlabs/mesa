@@ -465,8 +465,8 @@ lens_deep(void)
    if (longer < 3)
       fail("lens: larger dispatch did not usually take longer");
    /* The heap limit cannot make a dispatch wait or fail. */
-   struct kh_lens_counters *held[KH_LENS_HEAPS];
-   for (unsigned j = 0; j < KH_LENS_HEAPS; j++)
+   struct kh_lens_counters *held[KH_LENS_SLOTS];
+   for (unsigned j = 0; j < KH_LENS_SLOTS; j++)
       held[j] = kh_lens_take(H);
    parts_commit(c->index, 9, 0);
    rflush_head(c->index);
@@ -474,7 +474,7 @@ lens_deep(void)
    if (!kosm_host_lens_read(H, &r, 1, NULL) || r.kind != KOSM_HOST_LENS_COMMIT ||
        r.a || r.op != 3 || r.b != ((1ull << 32) | 2))
       fail("lens: no heap fallback");
-   for (unsigned j = 0; j < KH_LENS_HEAPS; j++)
+   for (unsigned j = 0; j < KH_LENS_SLOTS; j++)
       if (held[j])
          atomic_fetch_sub_explicit(&held[j]->refs, 1, memory_order_release);
    ctx_close_at(61, 721);

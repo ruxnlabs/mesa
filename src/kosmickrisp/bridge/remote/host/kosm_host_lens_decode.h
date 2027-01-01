@@ -6,26 +6,43 @@
  * kosm_host_decode.c. Only the encode thread is here, until the commit goes
  * to Metal.
  *
- * Deep must not change what the GPU runs side by side. In a compute encoder a
- * precise timestamp waits for all work before it, so it stands only where the
- * guest has that work waited for anyway: just before a barrier of its own in
- * the encoder with dispatches on both sides. The dispatches between two such
- * points are one PASS row. At the encoder's two ends the relaxed ones do.
+ * Deep must not change what the GPU runs side by side, nor what the guest's
+ * own samples give. In a compute encoder a precise timestamp waits for all
+ * work before it, so it stands only where the guest has that work waited for
+ * anyway: behind a barrier of its own in the encoder with dispatches on both
+ * sides. At the encoder's two ends relaxed ones do, and where the guest has a
+ * precise one itself. The dispatches between two such points are one PASS row.
  *
- * Measured 2027-01-01 on an M6, GPU time of a commit, medians of 60 to 80
- * with and without in turn:
+ * Measured 2027-01-01 on an M6 (macOS 27.3.1), GPU time of a commit, medians
+ * of 15 to 80 with and without in turn:
  *  - ends: 16 dispatches of 48 us with nothing between them take 48.5 us with
  *    and without (770.8 us with a precise one behind each). The relaxed
  *    samples give what precise ones do, also behind a queue barrier and with
- *    copies in the encoder, and cost nothing. Precise ones cost a short
- *    encoder up to 0.15 us.
- *  - at a barrier: 0.4 to 0.6 us each, whatever the dispatches take: 16 of
- *    48 us behind one another 762.8 -> 770.9 us, 64 empty ones 27.5 -> 64 us.
- *    In the harness (lens-gpu) 0.6 to 0.7 us, between empty ones up to 2.5 us.
- *    Behind the barrier instead of before it they cost more. Relaxed ones are
- *    free there and worthless: all of an encoder's give its end.
- *  - the order stays: a barrier between dispatches alone holds copies back as
- *    well on this GPU (1185.8 us without the sample, 1186.3 us with it).
+ *    copies in the encoder, and cost nothing.
+ *  - at a barrier: 0.5 us each, whatever the dispatches take: 16 of 48 us
+ *    behind one another 762.8 -> 770.9 us. In the harness (lens-gpu) up to
+ *    0.8 us, between empty ones up to 3 us. Relaxed ones are free there and
+ *    worthless: all of an encoder's give its end.
+ *  - the order within the encoder stays: a barrier between dispatches alone
+ *    holds copies back as well on this GPU (1185.8 us without the sample,
+ *    1186.3 us with it).
+ *  - the order of encoders does not by itself. A queue barrier with the
+ *    visibility of aliased resources, as the guest's are encoded, does not
+ *    hold a compute encoder that has a precise sample anywhere, behind a
+ *    render encoder or another such one: both run side by side. Beside one
+ *    of the same stages for the device's memory it holds, in every pair of
+ *    encoders tried (lens_queue_barrier). Relaxed samples do no harm.
+ *  - of two samples with no work between them in one encoder the second may
+ *    never be written, whatever their heaps. A precise one of ours is
+ *    therefore followed by a dispatch at once, never by one of the guest's: it
+ *    would read 0. A relaxed one just before a precise one is no such pair:
+ *    both give the same time. In render encoders every order gave the guest
+ *    the same times.
+ *
+ * A guest that samples compute encoders itself has that trouble with its own
+ * barriers, with and without Lens. What it measures must stay what it is, so
+ * from its first sample on its context gets neither precise samples nor second
+ * barriers. Its own samples are the points then.
  */
 
 /* This commit's counters, in deep only. Asked for once: with its first pass. */
@@ -69,7 +86,8 @@ lens_render_begin(struct kh_stream *s, uint32_t width, uint32_t height)
    pass->start = p->used;
    pass->end = p->used + 2;
    p->used += 3;
-   kh_x_render_timestamp(s->enc, 1, MTL_RENDER_STAGE_VERTEX, p->heap, pass->start);
+   kh_x_render_timestamp(s->enc, 1, MTL_RENDER_STAGE_VERTEX, p->heap->mtl,
+                         p->base + pass->start);
 }
 
 static inline void
@@ -81,23 +99,57 @@ lens_draw(struct kh_stream *s)
    }
 }
 
-static void
-lens_point(struct kh_stream *s, struct kh_lens_counters *p, bool precise)
+static inline bool
+lens_guest_samples(const struct kh_stream *s)
 {
-   kh_x_compute_timestamp(s->enc, precise, p->heap, p->used);
+   return atomic_load_explicit(&s->c->samples, memory_order_relaxed);
+}
+
+/* Beside a queue barrier of the guest's in a compute encoder, of the same
+ * stages, where a precise sample would undo it: one of ours that may come in
+ * this encoder, or one of the guest's while a commit with ours runs. */
+static void
+lens_queue_barrier(const struct kh_stream *s, uint32_t after, uint32_t before)
+{
+   const struct kh_lens_commit *l = s->batch ? s->batch->lens : NULL;
+   if ((l && l->deep && !lens_guest_samples(s)) ||
+       (s->q && s->q->lens_split &&
+        s->q->lens_split > atomic_load_explicit((_Atomic uint64_t *)&s->q->done_upto,
+                                                memory_order_acquire)))
+      mtl_barrier_after_queue_stages(s->enc, after, before, MTL_VISIBILITY_OPTION_DEVICE);
+}
+
+static void
+lens_sample(struct kh_stream *s, struct kh_lens_counters *p, bool precise)
+{
+   if (precise)
+      s->q->lens_split = s->commit_no;
+   kh_x_compute_timestamp(s->enc, precise, p->heap->mtl, p->base + p->used);
    s->lens_point = p->used++;
 }
 
-/* A point for the work that comes now to start from, the last barrier's or
- * the encoder's begin, and one counter left for its end. A relaxed sample
- * gives the encoder's begin also behind copies, but not behind a dispatch. */
+/* A point between the work so far and what comes. The group or the helper's
+ * dispatches since the last one kept a counter for it. */
+static void
+lens_cut(struct kh_stream *s, bool precise)
+{
+   lens_sample(s, s->batch->lens->counters, precise);
+   if (s->lens_group)
+      s->lens_group->end = s->lens_point;
+   s->lens_group = NULL;
+   s->lens_helper = s->lens_due = false;
+}
+
+/* A point for the work that comes now to start from, the last one or the
+ * encoder's begin, and one counter left for its end. A relaxed sample gives
+ * the encoder's begin also behind copies, but not behind a dispatch. */
 static bool
 lens_start(struct kh_stream *s, struct kh_lens_counters *p)
 {
    if (p->used + 1 + !s->lens_begun > KH_LENS_COUNTERS)
       return false;
    if (!s->lens_begun)
-      lens_point(s, p, false);
+      lens_sample(s, p, false);
    s->lens_begun = true;
    return true;
 }
@@ -113,6 +165,8 @@ lens_dispatch(struct kh_stream *s, uint64_t groups)
    l->dispatches++;
    if (!l->deep)
       return;
+   if (s->lens_due)
+      lens_cut(s, true);
    const struct kh_obj *o = s->compute_pipeline;
    struct kh_lens_pass *pass = s->lens_group;
    if (!pass) {
@@ -143,6 +197,8 @@ lens_dispatch(struct kh_stream *s, uint64_t groups)
 static void
 lens_work(struct kh_stream *s, bool own)
 {
+   if (s->lens_due)
+      lens_cut(s, true);
    if (!s->lens_group) {
       struct kh_lens_counters *p = lens_counters(s);
       if (!p || !lens_start(s, p))
@@ -156,35 +212,44 @@ lens_work(struct kh_stream *s, bool own)
       s->lens_helper = true;
 }
 
-/* Before a barrier of the guest's with dispatches on both sides. Without a
- * dispatch since the last point there is nothing to end. Copies since then
- * get no point either: a sample behind them does not wait for them, but
- * gives the time before. */
-static void
+/* A barrier of the guest's with dispatches on both sides. Its point is due
+ * just before the next dispatch, if there is one. Without a dispatch since
+ * the last point there is nothing to end. Copies since then get no point
+ * either: a sample behind them does not wait for them, but gives the time
+ * before. */
+static inline void
 lens_barrier(struct kh_stream *s)
 {
-   if (!s->lens_group && !s->lens_helper)
-      return;
-   lens_point(s, s->batch->lens->counters, true);
-   if (s->lens_group)
-      s->lens_group->end = s->lens_point;
-   s->lens_group = NULL;
-   s->lens_helper = false;
+   if ((s->lens_group || s->lens_helper) && !lens_guest_samples(s))
+      s->lens_due = true;
+}
+
+/* The guest is about to sample the time itself. A precise one waits for the
+ * work before it, so it is a point, and a relaxed one of ours just before it
+ * gets its very time. A relaxed one gives the end of what the encoder is
+ * split into, and is none. */
+static inline void
+lens_guest_sample(struct kh_stream *s, bool precise)
+{
+   if (!lens_guest_samples(s))
+      atomic_store_explicit(&s->c->samples, true, memory_order_relaxed);
+   s->lens_due = false;
+   if (precise && (s->lens_group || s->lens_helper))
+      lens_cut(s, false);
 }
 
 static void
 lens_encoder_end(struct kh_stream *s)
 {
    if (s->lens_render) {
-      void *heap = s->batch->lens->counters->heap;
-      const uint32_t end = s->lens_render->end;
+      const struct kh_lens_counters *p = s->batch->lens->counters;
+      void *heap = p->heap->mtl;
+      const uint32_t end = p->base + s->lens_render->end;
       kh_x_render_timestamp(s->enc, 1, MTL_RENDER_STAGE_VERTEX, heap, end - 1);
       kh_x_render_timestamp(s->enc, 1, MTL_RENDER_STAGE_FRAGMENT, heap, end);
    }
-   if (s->lens_group) {
-      lens_point(s, s->batch->lens->counters, false);
-      s->lens_group->end = s->lens_point;
-   }
-   s->lens_render = s->lens_group = NULL;
-   s->lens_begun = s->lens_helper = false;
+   if (s->lens_group)
+      lens_cut(s, false);
+   s->lens_render = NULL;
+   s->lens_begun = s->lens_helper = s->lens_due = false;
 }

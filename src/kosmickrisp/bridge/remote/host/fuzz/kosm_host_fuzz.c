@@ -39,9 +39,12 @@
  *        kosm_host_fuzz lens                          host observations, GPU times and refusals
  *        kosm_host_fuzz lens-late                     close with deep measurements outstanding
  *        kosm_host_fuzz lensx [points|own|builds|heaps|close|switch|whole|shows|window|streams|
- *                              clear|shared|storm]
+ *                              clear|shared|storm|order|stamps|limit|begins|
+ *                              begins-parts]
  *                                                     what a PASS row covers, heaps Metal refuses,
- *                                                     reports of a close, switches meanwhile
+ *                                                     reports of a close, switches meanwhile, the
+ *                                                     guest's order, its own timestamps and
+ *                                                     counter heaps
  *                                                     (all without an argument)
  *        kosm_host_fuzz lens-gpu [rounds]             GPU time of the same work, light against deep
  *        kosm_host_fuzz lens-cost [rounds [count [order]]]  one dispatch a commit (order 012
@@ -119,6 +122,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
+#include <mach/mach_time.h>
 #include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>

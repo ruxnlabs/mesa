@@ -236,8 +236,9 @@ struct kh_as2_grave {
 };
 
 #define KH_LENS_PASSES 256u
-#define KH_LENS_HEAPS 16u
 #define KH_LENS_COUNTERS (3u * KH_LENS_PASSES)
+#define KH_LENS_SLOTS 20u             /* commits measured at a time */
+#define KH_LENS_HEAP_SLOTS 5u         /* of them in one heap: the M6 takes 4096 counters */
 struct kh_lens_pass {
    uint64_t hash;
    uint64_t groups;                   /* compute: of the dispatch hash is from */
@@ -248,9 +249,15 @@ struct kh_lens_pass {
    uint8_t kind, flags;               /* KOSM_HOST_LENS_PASS_* */
 };
 
+struct kh_lens_heap {
+   _Atomic uint32_t refs;             /* slots */
+   void *mtl;
+};
+
 struct kh_lens_counters {
    _Atomic uint32_t refs;             /* host plus at most one commit */
-   void *heap;
+   struct kh_lens_heap *heap;
+   uint32_t base;                     /* the slot's first counter in it */
    uint32_t count;
    uint32_t used;                     /* counters written */
    struct kh_lens_pass pass[KH_LENS_PASSES];
@@ -544,8 +551,8 @@ struct kh_parts;
 struct kh_allocator {
    void *mtl;
    struct kh_parts *parts;            /* of the early part encoded with it */
-   uint64_t lens_submit;
-   uint32_t lens_part;
+   uint64_t given;                    /* when the part was given to Metal, ns */
+   uint32_t lens_part;                /* its number, 0 when it is not watched */
    _Atomic bool taken;                /* by the encode thread, until Metal's feedback */
    bool used;                         /* encoded with since its reset */
    uint64_t last;                     /* q->allocator_takes when last taken */
@@ -559,6 +566,8 @@ struct kh_feedback {
    uint32_t queue;
    uint32_t flags;
    uint32_t batch_count;              /* > 0 on batch head slot (1..KH_COALESCE_MAX_COMMITS) */
+   uint64_t given;                    /* head slot: when the batch was encoded or, watched,
+                                         given to Metal, ns; 0: not known */
    uint64_t commit_no;
    double prefix_start, prefix_end;
 };
@@ -579,6 +588,7 @@ struct kh_coalesce {
    bool encoding;                     /* true inside kh_encode_commit_coalesced */
    struct kh_coalesce_entry commits[KH_COALESCE_MAX_COMMITS];
    uint32_t commit_count;
+   uint64_t encoded;                  /* when the last of them was, ns */
    uint64_t stream_records;
 };
 
@@ -666,12 +676,14 @@ struct kh_queue {
    pthread_cond_t done_cond;          /* signaled under ctx->compl_lock when done_upto moves or refused */
    bool done_waiting;                 /* encode thread waiting on done_cond (under ctx->compl_lock) */
    uint64_t done_upto;
+   _Atomic uint64_t gpu_last;         /* the latest end of GPU work reported, ns */
    uint8_t done[KH_WINDOW];
    uint8_t done_flags[KH_WINDOW];
    uint32_t done_error[KH_WINDOW];
    uint64_t done_start[KH_WINDOW], done_end[KH_WINDOW];
    struct kh_late_done *late, *late_tail; /* skipped commits past the window, in order */
    struct kh_lens_commit *lens_slots; /* allocated by the encoder on first use */
+   uint64_t lens_split;               /* the last commit with a precise sample of Lens' */
    struct kh_feedback fb[KH_WINDOW];  /* fixed per-in-flight feedback slots (commit_no % KH_WINDOW) */
    struct kh_as2_taken *taken, **taken_tail; /* RT v2 builds of commits not completed (ctx->compl_lock) */
 };
@@ -812,6 +824,7 @@ struct kh_ctx {
    os_unfair_lock lens_lock;           /* leaf, held only to link or copy submissions */
    struct kh_lens_pending *lens_newest, *lens_oldest;
    bool lens_logged;
+   _Atomic bool samples;               /* the guest samples the time in compute encoders */
    pthread_mutex_t compl_lock;        /* completions, consumed, graves, pipe_jobs */
    _Atomic bool has_graves;           /* true while graves != NULL (updated under compl_lock) */
    _Atomic uint64_t reap_seq;         /* bumped under compl_lock on bury / done_upto / encoded_pos */
@@ -865,7 +878,7 @@ struct kh_lens {
    os_unfair_lock lock;               /* a leaf, never under compl_lock */
    uint32_t head, count;
    uint64_t lost;
-   struct kh_lens_counters *pool[KH_LENS_HEAPS];
+   struct kh_lens_counters *pool[KH_LENS_SLOTS];
    uint32_t heap_wait;                /* commits until a heap is asked for again */
    uint32_t heap_step;                /* and how many after the next refusal, 0: the first */
    _Atomic uint64_t reported;         /* when the log last had a list of commits */
@@ -1041,13 +1054,18 @@ kh_lens_deep(uint64_t config, uint32_t pid)
 }
 
 struct kh_lens_counters *kh_lens_take(struct kosm_host *h);
-void kh_x_lens_reset(void *heap, uint32_t count);
-bool kh_x_lens_resolve(void *heap, uint32_t count, uint64_t *ns);
+/* a counter heap of the guest's: Lens' own make room for it */
+void *kh_lens_guest_heap(struct kosm_host *h, uint32_t count);
+void kh_x_lens_reset(void *heap, uint32_t first, uint32_t count);
+bool kh_x_lens_resolve(void *heap, uint32_t first, uint32_t count, uint64_t *ns);
+/* The start of GPU work that ended at end, and whether it is an estimate
+ * since Metal gave none. given: when Metal got it, ns. Once for each work. */
+double kh_gpu_start(struct kh_queue *q, uint64_t given, double start, double end, bool *estimated);
 void kh_lens_push(struct kosm_host *h, const struct kosm_host_lens_row *rows, uint32_t n);
 void kh_lens_skip(struct kh_ctx *c, uint32_t queue, uint64_t no, uint32_t op,
                   uint32_t reason, uint32_t id, uint32_t count);
 void kh_lens_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
-                  uint32_t error, double start, double end);
+                  uint32_t error, double start, double end, bool estimated);
 void kh_lens_prefix(struct kh_queue *q, struct kh_lens_commit *l, uint64_t submit);
 void kh_lens_submit(struct kh_queue *q, uint64_t first, uint32_t n);
 void kh_raise_irq(struct kosm_host *h);
