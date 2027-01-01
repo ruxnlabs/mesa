@@ -1075,6 +1075,275 @@ lx_shows(void)
    puts("PASS lensx shows: four turned away without a SHOW row, one accepted");
 }
 
+/* Two contexts share one of the guest's own surfaces. Use the real kernel
+ * ring, region pins, texture creation, encoders and display callbacks. */
+static void
+lx_surface_new(uint32_t id)
+{
+   uint64_t table = (256ull + id) << 20;
+   const struct kosm_region_piece piece = {
+      .gpa = kosm_u64_make(table + KOSM_HOST_PAGE), .pages = 1,
+   };
+   memcpy(ram + table, &piece, sizeof(piece));
+   const struct kosm_k_surface_new s = {
+      .hdr = KOSM_HDR(KOSM_OP_K_SURFACE_NEW, KOSM_WORDS(s), 0),
+      .surface = id, .width = 64, .height = 64, .pitch = 256,
+      .format = KH_SHOW_BGRA8, .size = KOSM_HOST_PAGE,
+      .pieces = 1, .table = kosm_u64_make(table),
+   };
+   kput_raw(&s, sizeof(s));
+}
+
+static void
+lx_surface_texture(struct kh_ctx *c, uint32_t region, uint32_t id, bool imported)
+{
+   const struct kosm_k_region_new r = {
+      .hdr = KOSM_HDR(KOSM_OP_K_REGION_NEW, KOSM_WORDS(r), c->index),
+      .region = region, .serial = region, .kind = KOSM_REGION_SURFACE,
+      .flags = imported ? KOSM_REGION_IMPORTED : 0, .size = KOSM_HOST_PAGE,
+      .mapping_id = KOSM_SURFACE_OWN | id, .width = 64, .height = 64,
+      .pitch = 256, .format = KH_SHOW_BGRA8,
+   };
+   kput_raw(&r, sizeof(r));
+   if (!kh_region_get(c, region) || atomic_load(&c->regions_hi) <= region)
+      fail("lensx: surface region");
+   const struct kosm_create_texture t = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_TEXTURE, KOSM_WORDS(t), 0),
+      .id = region + 34, .serial = 1, .type = MTL_TEXTURE_TYPE_2D,
+      .pixel_format = KH_SHOW_BGRA8, .width = 64, .height = 64,
+      .depth = 1, .layers = 1, .levels = 1, .samples = 1,
+      /* Binding a sampleable import with ShaderWrite usage is still a read. */
+      .usage = imported ? 7 : 5, .memory = {region, 0},
+   };
+   rput(c->index, &t, sizeof(t));
+   ctx_consumed(c->index);
+   if (ctx_dead(c) || !kh_obj_get(c, t.id, KH_TEXTURE))
+      fail("lensx: surface texture");
+}
+
+static void
+lx_surface_show(uint32_t id, const struct kh_ctx *producer, uint64_t no,
+                const struct kh_ctx *wait_ctx, uint64_t wait_no)
+{
+   struct kosm_k_show_wait w = {
+      .show = {.hdr = KOSM_HDR(KOSM_OP_K_SHOW, KOSM_WORDS(w.show), 0),
+               .mapping_id = KOSM_SURFACE_OWN | id, .width = 64, .height = 64,
+               .pitch = 256, .format = KH_SHOW_BGRA8, .seq = kosm_u64_make(++show_seq)},
+   };
+   if (wait_ctx) {
+      w.show.hdr = KOSM_HDR(KOSM_OP_K_SHOW, KOSM_WORDS(w), KOSM_SHOW_WAIT_COMMIT);
+      w.wait_ctx = wait_ctx->index;
+      w.wait_open_serial = wait_ctx->open_serial;
+      w.wait_commit_no = kosm_u64_make(wait_no);
+   }
+   kput_raw(&w, wait_ctx ? sizeof(w) : sizeof(w.show));
+   WAIT("lensx surface shown", ld(&kb->shown_seq) == show_seq);
+   struct kosm_host_lens_row rows[3];
+   if (kosm_host_lens_read(H, rows, 3, NULL) != 2 ||
+       rows[0].kind != KOSM_HOST_LENS_SHOW || rows[0].b != w.show.mapping_id ||
+       rows[1].kind != KOSM_HOST_LENS_SHOWN || rows[1].b != 1)
+      fail("lensx: missing accepted surface show");
+   for (unsigned i = 0; i < 2; i++) {
+      const struct kosm_host_lens_row *r = &rows[i];
+      if (r->a != show_seq || r->commit_no != no || r->queue ||
+          r->pid != (producer ? producer->pid : 0) ||
+          r->ctx != (producer ? producer->index : 0) ||
+          r->open_serial != (producer ? producer->open_serial : 0))
+         fail("lensx: wrong surface producer on SHOW or SHOWN");
+   }
+}
+
+/* Submit the stream just built, check every SURF row and return its write
+ * generation. A second stream deliberately touches the same surfaces. */
+static uint64_t
+lx_surface_commit(struct kh_ctx *c, uint64_t no, uint32_t written, uint32_t write_flags,
+                  uint64_t read_gen, bool inferred, bool twice)
+{
+   lx_write(c, 0);
+   if (twice) {
+      const uint32_t rec[8] = {KOSM_HDR(KOSM_OP_COMMIT, 8, 1u << 4), 0, (uint32_t)no, 0,
+                               1, 0, 1, 0};
+      rput(c->index, rec, sizeof(rec));
+   } else {
+      send_commit(c->index, 0, no, true);
+   }
+   lens_wait_done(c, no);
+   struct kosm_host_lens_row r;
+   uint64_t gen = 0;
+   unsigned reads = 0, writes = 0;
+   while (kosm_host_lens_read(H, &r, 1, NULL)) {
+      if (!kh_lens_config(H))
+         fail("lensx: rows with Lens off");
+      if (r.kind != KOSM_HOST_LENS_SURF)
+         continue;
+      if (r.pid != c->pid || r.ctx != c->index || r.open_serial != c->open_serial ||
+          r.queue || r.commit_no != no || !r.t[0] || !r.b)
+         fail("lensx: SURF identity");
+      if (r.what == KOSM_HOST_LENS_SURF_WRITE) {
+         if (r.a != (KOSM_SURFACE_OWN | written) || r.op != write_flags)
+            fail("lensx: SURF write");
+         gen = r.b;
+         writes++;
+      } else if (r.what == KOSM_HOST_LENS_SURF_READ) {
+         if (r.a != (KOSM_SURFACE_OWN | 11) || r.b != read_gen ||
+             r.op != (KOSM_HOST_LENS_SURF_IMPORTED |
+                      (inferred ? KOSM_HOST_LENS_SURF_INFERRED : 0)))
+            fail("lensx: SURF read");
+         reads++;
+      } else {
+         fail("lensx: SURF kind");
+      }
+   }
+   if (writes != !!written || reads != !!read_gen)
+      fail("lensx: missing or repeated SURF row");
+   return gen;
+}
+
+static void
+lx_surfaces(void)
+{
+   struct kh_ctx *a = ctx_open_at(LX_CTX, 160ull << 20, 781, 8u << 20);
+   struct kh_ctx *b = ctx_open_at(LX_CTX + 1, 192ull << 20, 782, 8u << 20);
+   if (ld32(&H->dp->lens_level))
+      fail("lensx: initial level");
+   lx_surface_new(11);
+   lx_surface_new(12);
+   lx_surface_texture(a, 2, 11, false);
+   lx_surface_texture(b, 2, 12, false);
+   lx_surface_texture(b, 3, 11, true);
+   lx_surface_texture(b, 4, 11, true); /* another import of the same mapping */
+   const struct kosm_create_view view = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_VIEW, KOSM_WORDS(view), 0),
+      .id = 39, .serial = 1, .texture = 37, .view_type = VK_IMAGE_VIEW_TYPE_2D,
+      .pixel_format = KH_SHOW_BGRA8, .samples = 1, .num_levels = 1, .num_layers = 1,
+      .swizzle = {0, 1, 2, 3},
+   };
+   rput(b->index, &view, sizeof(view));
+   ctx_consumed(b->index);
+   if (ctx_dead(b) || !kh_obj_get(b, view.id, KH_TEXTURE))
+      fail("lensx: imported surface view");
+   lx_begin();
+   lx_render(false);
+   lx_surface_commit(a, 1, 0, 0, 0, false, false);
+   send_wait_ctx(b->index, 0, a->index, 0, a->open_serial, 1, 0, true);
+   ctx_read(b->index);
+   struct kosm_host_lens_row row;
+   if (H->lens.surf_gen || a->q[0].lens_slots || b->q[0].thread_started ||
+       kosm_host_lens_read(H, &row, 1, NULL))
+      fail("lensx: state or work with Lens off");
+
+   kosm_host_lens_set(H, KOSM_HOST_LENS_LIGHT, 0);
+   if (ld32(&H->dp->lens_level) != KOSM_HOST_LENS_LIGHT)
+      fail("lensx: light hint");
+   lx_begin();
+   lx_render(false);
+   lx_render(false);
+   lx_surface_commit(a, 2, 0, 0, 0, false, true);
+   if (H->lens.surf_gen != 1)
+      fail("lensx: light did not remember one write");
+   lx_surface_show(11, a, 2, NULL, 0);
+
+   kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, 0);
+   if (ld32(&H->dp->lens_level) != KOSM_HOST_LENS_DEEP)
+      fail("lensx: deep hint");
+   struct kh_region unmapped = {0};
+   struct kh_lens_commit empty = {.deep = true};
+   kh_lens_surface(&a->q[0], &empty, &unmapped, KOSM_HOST_LENS_SURF_WRITE, false);
+   if (empty.wrote_output || empty.access_count || H->lens.surf_gen != 1)
+      fail("lensx: zero mapping recorded as a writer");
+   send_wait_ctx(b->index, 0, a->index, 0, a->open_serial, 2, 0, true);
+   ctx_read(b->index);
+   if (b->q[0].thread_started || atomic_load(&a->q[0].show_wait_max) ||
+       !kosm_host_lens_read(H, &row, 1, NULL) || row.kind != KOSM_HOST_LENS_WAIT ||
+       row.a != ((uint64_t)a->index << 48 | a->open_serial) || row.b != 2 ||
+       row.ctx != b->index || row.pid != b->pid || row.open_serial != b->open_serial ||
+       row.commit_no != 1 || row.queue || !row.t[0] || kosm_host_lens_read(H, &row, 1, NULL))
+      fail("lensx: completed producer must give one WAIT and no Metal work");
+
+   const struct kosm_s_copy_texture copy = {
+      .hdr = KOSM_HDR(KOSM_OP_S_COPY_TEXTURE, KOSM_WORDS(copy), 0),
+      .src = 37, .dst = 36, .size = {64, 64, 1},
+   };
+   lx_begin();
+   lx_word(KOSM_OP_S_COMPUTE_BEGIN, 0);
+   lx_put(&copy, sizeof(copy));
+   lx_encoder_end();
+   if (lx_surface_commit(b, 1, 12, 0, 1, false, true) != 2)
+      fail("lensx: copy generation");
+   lx_surface_show(12, b, 1, NULL, 0);
+   lx_surface_show(12, b, 1, a, 0); /* a zero wait still needs the last writer */
+   lx_surface_show(12, a, 2, a, 2); /* the kernel's wait wins */
+   lx_begin();
+   lx_render(false);
+   lx_surface_commit(b, 2, 12, 0, 0, false, false); /* already read explicitly */
+
+   struct kosm_s_copy_buffer_texture upload = {
+      .hdr = KOSM_HDR(KOSM_OP_S_COPY_BUFFER_TEXTURE, KOSM_WORDS(upload), 0),
+      .buffer = {1, LX_COPY}, .stride = 256, .texture = 36, .size = {64, 64, 1},
+   };
+   lx_begin();
+   lx_word(KOSM_OP_S_COMPUTE_BEGIN, 0);
+   lx_put(&upload, sizeof(upload));
+   lx_encoder_end();
+   uint64_t gen = lx_surface_commit(a, 3, 11, 0, 0, false, false);
+   if (gen != 4)
+      fail("lensx: upload generation");
+   for (uint32_t i = 0; i < 2; i++) {
+      lx_begin();
+      lx_render(false);
+      lx_surface_commit(b, 3 + i, 12, 0, i == 0 ? gen : 0, true, false);
+   }
+
+   const struct kosm_create_argument_table table = {
+      .hdr = KOSM_HDR(KOSM_OP_CREATE_ARGUMENT_TABLE, KOSM_WORDS(table), 1),
+      .id = 32, .max_buffers = 1,
+   };
+   rput(b->index, &table, sizeof(table));
+   const struct kosm_s_texture bind = {
+      .hdr = KOSM_HDR(KOSM_OP_S_TEXTURE, KOSM_WORDS(bind), 0), .table = 32, .texture = view.id,
+   };
+   lx_begin();
+   lx_put(&bind, sizeof(bind));
+   lx_put(&bind, sizeof(bind));
+   lx_render(false);
+   lx_surface_commit(b, 5, 12, 0, gen, false, false); /* explicit reads may repeat */
+   upload.texture = 37;
+   lx_begin();
+   lx_word(KOSM_OP_S_COMPUTE_BEGIN, 0);
+   lx_put(&upload, sizeof(upload));
+   lx_encoder_end();
+   lx_surface_commit(b, 6, 11, KOSM_HOST_LENS_SURF_IMPORTED, 0, false, false);
+   lx_begin();
+   lx_put(&bind, sizeof(bind));
+   lx_render(false);
+   lx_surface_commit(b, 7, 12, 0, 0, false, false); /* own PID */
+
+   const struct kosm_k_unshow u = {
+      .hdr = KOSM_HDR(KOSM_OP_K_UNSHOW, KOSM_WORDS(u), 0), .mapping_id = KOSM_SURFACE_OWN | 12,
+   };
+   kput_raw(&u, sizeof(u));
+   lx_surface_show(12, NULL, 0, NULL, 0);
+   lx_surface_show(11, b, 6, NULL, 0);
+   ctx_close_at(a->index, 781);
+   ctx_close_at(b->index, 782);
+   const struct kosm_k_surface_free f = {
+      .hdr = KOSM_HDR(KOSM_OP_K_SURFACE_FREE, KOSM_WORDS(f), 0),
+      .surface = 11, .free_seq = kosm_u64_make(1),
+   };
+   kput_raw(&f, sizeof(f));
+   WAIT("lensx: surface released", ld(&H->ks->free_done) == 1);
+   lx_surface_new(11);
+   lx_surface_show(11, NULL, 0, NULL, 0); /* no writer across id reuse */
+   kosm_host_lens_set(H, KOSM_HOST_LENS_LIGHT, 1);
+   if (ld32(&H->dp->lens_level) != KOSM_HOST_LENS_LIGHT)
+      fail("lensx: deep to light");
+   kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP + 1, 1);
+   if (ld32(&H->dp->lens_level) || kh_lens_config(H))
+      fail("lensx: invalid level");
+   kosm_host_lens_set(H, KOSM_HOST_LENS_DEEP, 0);
+   puts("PASS lensx surfaces: hints, completed WAIT, writes, reads, inference, SHOW and reuse");
+}
+
 /* A context refused with more commits handed than the feedback window holds. */
 static void
 lx_window(void)
@@ -2030,7 +2299,7 @@ test_lensx(int argc, char **argv)
       {"close", lx_close}, {"switch", lx_switch}, {"whole", lx_whole}, {"shows", lx_shows},
       {"window", lx_window}, {"streams", lx_streams}, {"clear", lx_clear}, {"shared", lx_shared},
       {"storm", lx_storm}, {"order", lx_order_data}, {"stamps", lx_stamps}, {"limit", lx_limit}, {"refusal", lx_refusal}, {"begins", lx_begins},
-      {"begins-parts", lx_begins_parts},
+      {"begins-parts", lx_begins_parts}, {"surfaces", lx_surfaces},
    };
    if (argc == 0) {
       for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -2053,17 +2322,20 @@ test_lensx(int argc, char **argv)
             setenv("GUESTHOUSE_KOSM_REUSE_COMPUTE", "1", 1);
          if (!strcmp(argv[0], "begins-parts"))
             setenv("GUESTHOUSE_KOSM_SPLIT_ENCODERS", "32", 1);
-         if (!strcmp(argv[0], "shows"))
+         if (!strcmp(argv[0], "shows") || !strcmp(argv[0], "surfaces"))
             test_show_wait = lx_show_wait;
          start_helper(true);
          cases[i].run();
          if (!sentinel_ok())
             fail("lensx: the sentinel");
+         struct kosm_device_page *dp = H->dp;
          kosm_host_stop(H);
+         if (ld32(&dp->lens_level))
+            fail("lensx: level left on after stop");
          return 0;
       }
    fail("lensx points|reuse|own|builds|heaps|crowd|close|switch|whole|shows|window|streams|clear|shared|storm|"
-        "order|stamps|limit|refusal|begins|begins-parts");
+        "order|stamps|limit|refusal|begins|begins-parts|surfaces");
    return 1;
 }
 

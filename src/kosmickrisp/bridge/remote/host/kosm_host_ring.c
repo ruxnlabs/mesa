@@ -1386,12 +1386,15 @@ ctx_decode_one(struct kosm_host *h, struct kh_ctx *c)
  * GPU wait (K_SHOW with KOSM_SHOW_WAIT_COMMIT or KOSM_OP_QUEUE_WAIT_CTX).
  * Drains the producer's ring in a bounded loop if commit_no has not yet been
  * handed, and never returns an event for an unarrived, refused, closed, or
- * already-completed commit. */
+ * already-completed commit. Only the last case is a satisfied dependency. */
 void *
 kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
                       uint32_t prod_queue, uint32_t prod_serial,
-                      uint64_t commit_no, bool is_show, uint64_t seq_or_ctx)
+                      uint64_t commit_no, bool is_show, uint64_t seq_or_ctx,
+                      bool *completed)
 {
+   if (completed)
+      *completed = false;
    struct kh_ctx *prod = h->ctx[prod_ctx];
    if (!commit_no || !prod || prod->open_serial != prod_serial ||
        prod_queue >= prod->queues ||
@@ -1439,8 +1442,11 @@ kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
       return NULL;
    const uint64_t done = atomic_load_explicit(
       (_Atomic uint64_t *)&prod_q->done_upto, memory_order_acquire);
-   if (done >= commit_no)
+   if (done >= commit_no) {
+      if (completed)
+         *completed = !atomic_load_explicit(&prod->refused, memory_order_acquire);
       return NULL;
+   }
    const uint64_t handed = atomic_load_explicit(&prod_q->handed, memory_order_acquire);
    if (commit_no > handed) {
       if (is_show) {
@@ -1474,10 +1480,13 @@ kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
                                                  memory_order_relaxed))
       ;
    void *ret = NULL;
-   if (!atomic_load_explicit(&prod->refused, memory_order_seq_cst) &&
-       atomic_load_explicit((_Atomic uint64_t *)&prod_q->done_upto,
-                            memory_order_acquire) < commit_no)
-      ret = mtl_retain(ev);
+   if (!atomic_load_explicit(&prod->refused, memory_order_seq_cst)) {
+      if (atomic_load_explicit((_Atomic uint64_t *)&prod_q->done_upto,
+                               memory_order_acquire) < commit_no)
+         ret = mtl_retain(ev);
+      else if (completed)
+         *completed = true; /* finished while we acquired the queue lock */
+   }
    pthread_mutex_unlock(&prod_q->lock);
    return ret;
 }
@@ -1540,7 +1549,7 @@ show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t arg,
       wait_event = kh_acquire_wait_event(h, wait_rec->wait_ctx,
                                          wait_rec->wait_queue,
                                          wait_rec->wait_open_serial, commit_no,
-                                         true, seq);
+                                         true, seq, NULL);
       if (wait_event)
          wait_value = commit_no;
    }
@@ -1584,7 +1593,7 @@ display(struct kosm_host *h, uint32_t op, const uint32_t *rec, uint32_t words)
    struct kosm_host_display_event ev = {0};
    uint8_t *glyph = NULL;
 
-   if (!h->cfg.display)
+   if (!h->cfg.display && op != KOSM_OP_K_UNSHOW)
       return;
    switch (op) {
    case KOSM_OP_K_DISPLAY: {
@@ -1639,6 +1648,10 @@ display(struct kosm_host *h, uint32_t op, const uint32_t *rec, uint32_t words)
    case KOSM_OP_K_UNSHOW: {
       const struct kosm_k_unshow *u = (const void *)rec;
       if (words != KOSM_WORDS(*u) || !u->mapping_id)
+         return;
+      if (__builtin_expect(kh_lens_config(h) != 0, 0))
+         kh_lens_forget_surface(h, u->mapping_id);
+      if (!h->cfg.display)
          return;
       ev.kind = KOSM_HOST_DISPLAY_UNSHOW;
       ev.mapping_id = u->mapping_id;

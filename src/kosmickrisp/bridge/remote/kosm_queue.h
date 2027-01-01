@@ -63,7 +63,10 @@ void kosm_queue_submit_begin(mtl_command_queue *queue);
 void kosm_queue_submit_end(mtl_command_queue *queue);
 bool kosm_queue_wait_covered(mtl_command_queue *queue, mtl_shared_event *event,
                              uint64_t value);
-int kosm_queue_get_last_fence(mtl_command_queue *queue);
+bool kosm_device_lens_active(mtl_device *device);
+struct kosm_lens_present_entry;
+int kosm_queue_get_last_fence(mtl_command_queue *queue, mtl_heap *present_heap,
+                              struct kosm_lens_present_entry *entry);
 bool kosm_queue_add_fence_in(mtl_command_queue *queue, int fd);
 
 #endif /* KOSM_QUEUE_H */

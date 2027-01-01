@@ -950,6 +950,7 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
    r->ctx_index = c->index;
    atomic_init(&r->refs, 1);
    if (rn->kind == KOSM_REGION_SURFACE) {
+      r->mapping_id = rn->mapping_id;
       /* the mapper's IOSurface by mapping id (module checks the
        * record against it); no buffer, no GPU address */
       char why[160] = "";
@@ -965,7 +966,7 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
                status = KOSM_ERR_REGION;
                goto answer;
             }
-            atomic_store_explicit(&c->regions[id], r, memory_order_release);
+            region_publish(c, r);
             goto answer;
          }
          /* one of the helper's own keeping (1.9): either backed directly by a
@@ -998,7 +999,7 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
             mtl_residency_set_add_allocation(c->residency, r->over);
             c->residency_dirty = true;
          }
-         atomic_store_explicit(&c->regions[id], r, memory_order_release);
+         region_publish(c, r);
          goto answer;
       }
       if (!h->cfg.retain_surface ||
@@ -1009,7 +1010,7 @@ kh_region_new(struct kh_ctx *c, const struct kosm_k_region_new *rn)
          status = KOSM_ERR_REGION;
          goto answer;
       }
-      atomic_store_explicit(&c->regions[id], r, memory_order_release);
+      region_publish(c, r);
       goto answer;
    }
    if (h->mapper && rn->size >= KH_MAP_MIN && map_queue(c, rn, r))
@@ -1585,8 +1586,16 @@ create_view(struct kh_ctx *c, const struct kosm_create_view *v)
    o->is_view = 1;
    /* Not over a surface: that texture holds a region, and frees of regions are
     * answered in order. A view the guest forgot would keep all later ones. */
-   if (!p->surface_region)
+   if (p->surface_region) {
+      o->view_region = p->surface_region->id;
+      o->view_serial = p->surface_region->serial;
+   } else {
       lies_under(o, p);
+      if (p->is_view) {
+         o->view_region = p->view_region;
+         o->view_serial = p->view_serial;
+      }
+   }
    /* the view's level 0 is the parent's base_level (render targets
     * and copies are checked against a level's size) */
    o->width = minify(p->width, v->base_level);
@@ -2922,26 +2931,31 @@ queue_wait_ctx(struct kh_ctx *c, const struct kosm_queue_wait_ctx *r,
    if (prod == c && r->producer_queue == arg)
       return KOSM_ERR_NONE;
    uint64_t read = kh_lens_config(h) ? kh_now_ns() : 0;
+   bool completed;
    void *ev = kh_acquire_wait_event(h, r->producer_ctx, r->producer_queue,
                                     r->producer_open_serial, commit_no, false,
-                                    c->index);
-   if (!ev)
-      return KOSM_ERR_NONE;
-   if (atomic_load_explicit(&c->refused, memory_order_acquire)) {
-      mtl_release(ev);
+                                    c->index, &completed);
+   if ((!ev && !completed) || atomic_load_explicit(&c->refused, memory_order_acquire)) {
+      if (ev)
+         mtl_release(ev);
       return KOSM_ERR_NONE;
    }
-   struct kh_work *w = calloc(1, sizeof(*w));
-   if (!w) {
-      mtl_release(ev);
-      return KOSM_ERR_NO_MEMORY;
+   /* A completed producer needs no Metal wait. The dependency still
+    * belongs to the next commit, just as when we hand a wait to the GPU. */
+   uint64_t consumer = read ? c->q[arg].handed + 1 : 0;
+   uint32_t err = KOSM_ERR_NONE;
+   if (ev) {
+      struct kh_work *w = calloc(1, sizeof(*w));
+      if (!w) {
+         mtl_release(ev);
+         return KOSM_ERR_NO_MEMORY;
+      }
+      w->op = KOSM_OP_QUEUE_WAIT_CTX;
+      w->wait_event = ev;
+      w->value = commit_no;
+      w->ring_end = end;
+      err = hand(c, arg, w);
    }
-   w->op = KOSM_OP_QUEUE_WAIT_CTX;
-   w->wait_event = ev;
-   w->value = commit_no;
-   w->ring_end = end;
-   uint64_t consumer = c->q[arg].handed + 1;
-   uint32_t err = hand(c, arg, w);
    if (!err && read) {
       struct kosm_host_lens_row row = kh_lens_row(c, arg, consumer, KOSM_HOST_LENS_WAIT);
       row.t[0] = read;
@@ -4892,6 +4906,13 @@ render_begin(struct kh_stream *s)
          s->enc_kind = 1;
          if (LENS(s)) {
             s->lens->renders++;
+            for (uint32_t i = 0; i < __builtin_popcount(color_mask); i++) {
+               lens_texture(s, kh_obj_get(s->c, att[i].texture, KH_TEXTURE),
+                            KOSM_HOST_LENS_SURF_WRITE);
+               if (att[i].resolve_texture)
+                  lens_texture(s, kh_obj_get(s->c, att[i].resolve_texture, KH_TEXTURE),
+                               KOSM_HOST_LENS_SURF_WRITE);
+            }
             lens_render_begin(s, b->width, b->height);
          }
          atomic_fetch_add_explicit(&s->c->render_passes_made, 1, memory_order_relaxed);
@@ -5948,8 +5969,11 @@ stream_record(struct kh_stream *s, bool *end)
       }
       if (op == KOSM_OP_S_COPY_TEXTURE_BUFFER)
          mtl_copy_from_texture_to_buffer(s->enc, &d);
-      else
+      else {
          mtl_copy_from_buffer_to_texture(s->enc, &d);
+         if (LENS(s))
+            lens_texture(s, t, KOSM_HOST_LENS_SURF_WRITE);
+      }
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_DRAW_INDIRECT: { /* 1.3 */
@@ -6142,6 +6166,11 @@ stream_record(struct kh_stream *s, bool *end)
          sz = pl;
       if (dt->planes && tex_plane(dt, &dv, &dl, &pl))
          dz = pl;
+      if (LENS(s)) {
+         if (s->lens->deep)
+            lens_texture(s, st, KOSM_HOST_LENS_SURF_READ);
+         lens_texture(s, dt, KOSM_HOST_LENS_SURF_WRITE);
+      }
       mtl_copy_from_texture_to_texture(
          s->enc, st->mtl, sl, sv,
          (struct mtl_origin){cp->src_origin[0], cp->src_origin[1], sz},
@@ -6216,6 +6245,11 @@ stream_record(struct kh_stream *s, bool *end)
                          (struct kh_mtl_resource_id){tx->gpu_resource_id}, arg);
       else
          kh_x_set_texture(tb->mtl, tx->mtl, arg);
+      /* S_TEXTURE carries no shader access mode. A sampled image may also
+       * have been created with ShaderWrite. Compute and fragment storage
+       * writes need an explicit SURFACE_COMMIT / WAIT for attribution. */
+      if (LENS(s) && s->lens->deep)
+         lens_texture(s, tx, KOSM_HOST_LENS_SURF_READ);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_FILL_BUFFER: { /* 1.4 */
@@ -6253,6 +6287,8 @@ stream_record(struct kh_stream *s, bool *end)
       if (t->levels <= 1 || block_bytes(t->format) || !f || f->cls >= KH_FMT_DEPTH)
          return KOSM_ERR_RANGE;
       kh_x_generate_mipmaps(s->enc, t->mtl);
+      if (LENS(s))
+         lens_texture(s, t, KOSM_HOST_LENS_SURF_WRITE);
       return KOSM_ERR_NONE;
    }
    case KOSM_OP_S_BLEND_COLOR: { /* 1.4 */
@@ -7142,6 +7178,8 @@ kh_encode_commit_coalesced(struct kh_queue *q, struct kh_work *w)
       commit_records += s.records;
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
+   if (__builtin_expect(batch.lens != NULL, 0))
+      lens_surface_end(q, batch.lens, err);
    if (batch.as) {
       as2_commit(q, false);
       kh_as_turn_over(c, w->as_seq);   /* whether it is submitted, waits or is refused now */
@@ -7315,6 +7353,8 @@ kh_encode_commit(struct kh_queue *q, struct kh_work *w)
          mtl_end_command_buffer(s.cmd);
       atomic_fetch_add(&c->host->st.stream_records, s.records);
    }
+   if (__builtin_expect(batch.lens != NULL, 0))
+      lens_surface_end(q, batch.lens, err);
    if (batch.as) {
       as2_commit(q, false);
       kh_as_turn_over(c, w->as_seq);   /* whether it is submitted, waits or is refused now */

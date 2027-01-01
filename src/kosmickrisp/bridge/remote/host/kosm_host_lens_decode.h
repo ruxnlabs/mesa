@@ -50,6 +50,43 @@
 /* What the places in the decoder ask first. Off it is one load and a branch. */
 #define LENS(s) __builtin_expect((s)->lens != NULL, 0)
 
+/* A surface view must not keep a freed region alive. Verify its serial
+ * before using the context's current region at the same index. */
+static void
+lens_texture(struct kh_stream *s, const struct kh_obj *o, uint32_t kind)
+{
+   if (!o)
+      return;
+   struct kh_region *r = o->surface_region;
+   if (!r && o->view_region) {
+      r = kh_region_get(s->c, o->view_region);
+      if (!r || r->serial != o->view_serial)
+         return;
+   }
+   if (r)
+      kh_lens_surface(s->q, s->lens, r, kind, false);
+}
+
+/* The context's region table is the active set, even for imports made
+ * before Lens was enabled. kh_bury keeps a region seen here alive through
+ * encoding. Only scan it for a deep commit that wrote a surface output
+ * (including GBM-imported compositor scanout surfaces). */
+static void
+lens_surface_end(struct kh_queue *q, struct kh_lens_commit *l, uint32_t err)
+{
+   struct kh_ctx *c = q->ctx;
+   if (!err && l->deep && l->wrote_output && kh_lens_config(c->host)) {
+      const uint32_t hi = atomic_load_explicit(&c->regions_hi, memory_order_acquire);
+      for (uint32_t i = 1; i < hi; i++) {
+         struct kh_region *r = kh_region_get(c, i);
+         if (r && r->surface && (r->flags & KOSM_REGION_IMPORTED))
+            kh_lens_surface(q, l, r, KOSM_HOST_LENS_SURF_READ, true);
+      }
+   }
+   free(l->access);
+   l->access = NULL;
+}
+
 /* This commit's counters, in deep only. Asked for once: with its first pass. */
 static struct kh_lens_counters *
 lens_counters(struct kh_stream *s)

@@ -2067,6 +2067,7 @@ static int
 test_queue_wait_ctx(void)
 {
    start_helper(true);
+   kosm_host_lens_set(H, KOSM_HOST_LENS_LIGHT, 0);
    if (!(H->dp->caps.features & KOSM_FEATURE_QUEUE_WAIT_CTX))
       fail("KOSM_FEATURE_QUEUE_WAIT_CTX not advertised");
 
@@ -2202,6 +2203,22 @@ test_queue_wait_ctx(void)
    WAIT("C commit 10 done (closed producer)", ld(&cc->hdr->completed[0]) >= 10);
    if (ctx_dead(cc))
       fail("consumer C unexpectedly refused");
+
+   /* Only the two cross-context waits, the completed producer, the
+    * cross-queue wait and the wait issued before P2's refusal were valid. */
+   struct kosm_host_lens_row row;
+   uint32_t waits[2] = {0};
+   while (kosm_host_lens_read(H, &row, 1, NULL)) {
+      if (row.kind != KOSM_HOST_LENS_WAIT)
+         continue;
+      if (row.ctx != C || row.queue > 1 || row.commit_no > 10 ||
+          (waits[row.queue] & (1u << row.commit_no)))
+         fail("unexpected or repeated Lens WAIT");
+      waits[row.queue] |= 1u << row.commit_no;
+   }
+   if (waits[0] != ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 8)) ||
+       waits[1] != (1u << 1))
+      fail("Lens WAIT missing or emitted for invalid, refused or closed producer");
 
    /* 10. Nonzero pad refuses consumer context (zero rule). */
    struct kh_ctx *cbad = ctx_open_at(BAD, 256ull << 20, BADS, 64u << 10);

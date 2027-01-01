@@ -52,6 +52,8 @@ lens_drop(struct kosm_host *h, uint32_t wait)
 static void
 lens_stop(struct kosm_host *h)
 {
+   if (h->dp)
+      __atomic_store_n(&h->dp->lens_level, KOSM_HOST_LENS_OFF, __ATOMIC_RELAXED);
    lens_drop(h, 0);
 }
 
@@ -75,9 +77,15 @@ kosm_host_lens_set(struct kosm_host *h, uint32_t level, uint32_t pid)
 {
    if (h) {
       uint64_t config = level && level <= KOSM_HOST_LENS_DEEP ? (uint64_t)pid << 32 | level : 0;
+      os_unfair_lock_lock(&h->lens.lock);
       uint64_t old = atomic_exchange_explicit(&h->lens.config, config, memory_order_relaxed);
+      if (h->dp)
+         __atomic_store_n(&h->dp->lens_level, (uint32_t)config, __ATOMIC_RELAXED);
+      if (!config && old)
+         memset(h->lens.writers, 0, sizeof(h->lens.writers));
+      os_unfair_lock_unlock(&h->lens.lock);
       if ((uint32_t)old == KOSM_HOST_LENS_DEEP && (uint32_t)config != KOSM_HOST_LENS_DEEP)
-         lens_stop(h);
+         lens_drop(h, 0);
    }
 }
 
@@ -131,6 +139,118 @@ kosm_host_lens_read(struct kosm_host *h, struct kosm_host_lens_row *rows,
    return n;
 }
 
+/* Under lens.lock. Never keep a pointer to a producer or a surface here. */
+static struct kh_lens_writer *
+lens_writer(struct kh_lens *l, uint32_t mapping, bool create)
+{
+   if (!mapping)
+      return NULL;
+   struct kh_lens_writer *bucket = l->writers[(mapping * 2654435761u) >> 26];
+   struct kh_lens_writer *oldest = bucket;
+   for (unsigned i = 0; i < 8; i++) {
+      if (bucket[i].mapping == mapping)
+         return &bucket[i];
+      if (bucket[i].gen < oldest->gen)
+         oldest = &bucket[i];
+   }
+   return create ? oldest : NULL;
+}
+
+void
+kh_lens_forget_surface(struct kosm_host *h, uint32_t mapping)
+{
+   os_unfair_lock_lock(&h->lens.lock);
+   struct kh_lens_writer *w = lens_writer(&h->lens, mapping, false);
+   if (w)
+      *w = (struct kh_lens_writer){0};
+   os_unfair_lock_unlock(&h->lens.lock);
+}
+
+/* Per commit, not per encoder. Only a commit touching more than eight
+ * surfaces needs storage beyond its feedback slot. */
+static struct kh_lens_access *
+lens_access(struct kh_lens_commit *l, uint32_t mapping)
+{
+   struct kh_lens_access *a = l->access ? l->access : l->local;
+   for (uint32_t i = 0; i < l->access_count; i++)
+      if (a[i].mapping == mapping)
+         return &a[i];
+   if (l->access_count == (l->access ? l->capacity : 8)) {
+      uint32_t capacity = l->access_count * 2;
+      a = realloc(l->access, capacity * sizeof(*a));
+      if (!a)
+         return NULL;
+      if (!l->capacity)
+         memcpy(a, l->local, sizeof(l->local));
+      l->access = a;
+      l->capacity = capacity;
+   }
+   a[l->access_count] = (struct kh_lens_access){.mapping = mapping};
+   return &a[l->access_count++];
+}
+
+void
+kh_lens_surface(struct kh_queue *q, struct kh_lens_commit *l, struct kh_region *r,
+                uint32_t kind, bool inferred)
+{
+   if (!r->mapping_id)
+      return;
+   struct kh_ctx *c = q->ctx;
+   struct kosm_host *h = c->host;
+   const bool imported = r->flags & KOSM_REGION_IMPORTED;
+   const bool write = kind == KOSM_HOST_LENS_SURF_WRITE;
+   if (!write && (!l->deep || !imported))
+      return;
+   if (write)
+      l->wrote_output = true;
+   /* An unchanged import needs no slot and no search of this commit. */
+   struct kh_lens_access *a = inferred ? NULL : lens_access(l, r->mapping_id);
+   if (!inferred && (!a || (write ? a->written : a->read_gen)))
+      return;
+
+   os_unfair_lock_lock(&h->lens.lock);
+   if (!kh_lens_config(h))
+      goto out;
+   struct kh_lens_writer *w = lens_writer(&h->lens, r->mapping_id, write);
+   if (write) {
+      a->written = true;
+      if (!++h->lens.surf_gen)
+         ++h->lens.surf_gen;
+      *w = (struct kh_lens_writer){
+         .mapping = r->mapping_id, .pid = c->pid, .open_serial = c->open_serial,
+         .ctx = c->index, .queue = q->index, .commit_no = l->no, .gen = h->lens.surf_gen,
+      };
+      if (!l->deep)
+         goto out;
+   } else {
+      if (!w || !w->gen || w->pid == c->pid || (inferred && w->gen <= r->last_seen_gen))
+         goto out;
+      if (inferred) {
+         a = lens_access(l, r->mapping_id);
+         if (!a)
+            goto out;
+         /* Aliases must remember the generation actually read, even if a
+          * later write arrived between that read and the end of encoding. */
+         if (a->read_gen) {
+            if (r->last_seen_gen < a->read_gen)
+               r->last_seen_gen = a->read_gen;
+            goto out;
+         }
+      }
+      a->read_gen = r->last_seen_gen = w->gen;
+   }
+   struct kosm_host_lens_row row = kh_lens_row(c, q->index, l->no, KOSM_HOST_LENS_SURF);
+   row.t[0] = kh_now_ns();
+   row.a = w->mapping;
+   row.b = w->gen;
+   row.what = kind;
+   row.op = (imported ? KOSM_HOST_LENS_SURF_IMPORTED : 0) |
+            (inferred ? KOSM_HOST_LENS_SURF_INFERRED : 0);
+   lens_put(&h->lens, &row);
+out:
+   os_unfair_lock_unlock(&h->lens.lock);
+}
+
 /* A record that passed show()'s checks. The ring thread owns the table. The
  * answer may be on another thread long after the producer or even the context
  * at its index has gone. */
@@ -150,6 +270,16 @@ lens_show(struct kosm_host *h, const struct kosm_k_show_wait *w, uint64_t seq, u
          r.pid = c->pid;
    }
    os_unfair_lock_lock(&h->lens.lock);
+   if (!r.commit_no) {
+      const struct kh_lens_writer *last = lens_writer(&h->lens, mapping, false);
+      if (last && last->commit_no) {
+         r.pid = last->pid;
+         r.ctx = last->ctx;
+         r.queue = last->queue;
+         r.open_serial = last->open_serial;
+         r.commit_no = last->commit_no;
+      }
+   }
    h->lens.shows[seq % KH_LENS_SHOWS] = r;
    lens_put(&h->lens, &r);
    os_unfair_lock_unlock(&h->lens.lock);

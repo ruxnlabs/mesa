@@ -1104,6 +1104,7 @@ loopback_open(struct kosm_kernel *k, const char *dir)
    k->block_size = size;
    k->page = lb->page;
    k->loop = lb;
+   k->open_serial = 1;
    int ret = take_layout(k);
    if (ret)
       return ret;
@@ -1282,6 +1283,12 @@ kosm_kernel_open(struct kosm_kernel *k)
    ret = take_layout(k);
    if (ret)
       goto fail;
+   /* CTX_INFO is additive. A kernel predating it still supplies the
+    * context index in the block and leaves the serial unknown. */
+   struct drm_pvg_kosm_ctx_info info = {0};
+   if (!kosm_ioctl(k->fd, DRM_IOCTL_PVG_KOSM_CTX_INFO, &info) &&
+       info.ctx_index == k->ctx_index)
+      k->open_serial = info.open_serial;
    return 0;
 fail:
    close(k->fd);
@@ -1449,6 +1456,23 @@ kosm_kernel_fence(struct kosm_kernel *k, uint32_t queue, uint64_t commit_no)
    struct drm_pvg_bypass_fence f = {.queue = queue, .commit_no = commit_no};
    int ret = kosm_ioctl(k->fd, DRM_IOCTL_PVG_BYPASS_FENCE, &f);
    return ret ? ret : f.fd;
+}
+
+int
+kosm_kernel_surface_commit(struct kosm_kernel *k, uint32_t handle,
+                           uint32_t queue, uint64_t commit_no)
+{
+   if (k->loop || __atomic_load_n(&k->surface_commit_unavail, __ATOMIC_RELAXED))
+      return -EOPNOTSUPP;
+   if (!handle || queue >= k->queues || !commit_no)
+      return -EINVAL;
+   struct drm_pvg_kosm_surface_commit stamp = {
+      .handle = handle, .queue = queue, .commit_no = commit_no,
+   };
+   int ret = kosm_ioctl(k->fd, DRM_IOCTL_PVG_KOSM_SURFACE_COMMIT, &stamp);
+   if (ret == -ENOTTY || ret == -ENOSYS || ret == -EOPNOTSUPP)
+      __atomic_store_n(&k->surface_commit_unavail, 1, __ATOMIC_RELAXED);
+   return ret;
 }
 
 int

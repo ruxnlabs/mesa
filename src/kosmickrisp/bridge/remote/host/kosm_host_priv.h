@@ -280,12 +280,21 @@ struct kh_lens_pending {
    struct kh_lens_summary summary;
 };
 
+struct kh_lens_access {
+   uint32_t mapping;
+   bool written;
+   uint64_t read_gen;
+};
+
 /* Kept with the feedback slot through the last part. Only the encode
  * thread writes this, and feedback takes it before advancing done_upto. */
 struct kh_lens_commit {
    uint64_t no, read, encode, submit;
    uint32_t renders, dispatches, parts, flags, streams, pipeline;
    bool deep;
+   bool wrote_output;                 /* at least one surface (incl. GBM-imported scanout) */
+   uint32_t access_count, capacity;
+   struct kh_lens_access local[8], *access; /* shared by all streams of the commit */
    bool asked;                         /* for counters, which may be NULL then */
    uint32_t first_pass;                /* of what is not submitted yet, in counters */
    _Atomic uint64_t ended;             /* the latest GPU end of its parts, ns */
@@ -365,6 +374,7 @@ struct kh_obj {
    uint64_t as_bytes;                 /* of the context's budget, v1's too */
    /* textures over a SURFACE region hold it */
    struct kh_region *surface_region;
+   uint32_t view_region, view_serial; /* a view does not pin the region */
    struct kh_ctx *ctx;
 };
 
@@ -386,6 +396,8 @@ struct kh_region {
    uint32_t ctx_index;
    _Atomic uint32_t refs;             /* the table's + texture/vk pins */
    _Atomic bool buried;               /* true once queued in ctx->graves */
+   uint32_t mapping_id;               /* includes KOSM_SURFACE_OWN */
+   uint64_t last_seen_gen;            /* imported surface, under host->lens.lock */
 };
 
 /* Something released after commits complete. */
@@ -786,7 +798,7 @@ struct kh_ctx {
 
    _Atomic(_Atomic(struct kh_obj *) *) pages[KH_PAGES];
    _Atomic(struct kh_region *) *regions; /* regions_count entries */
-   _Atomic uint32_t regions_hi;          /* highest published buffer region id + 1 */
+   _Atomic uint32_t regions_hi;          /* highest published region id + 1 */
    uint32_t pending_free_seq;         /* highest free_seq answered */
    uint32_t announced_free_seq;       /* highest free_seq K_REGION_FREE named */
    _Atomic(struct kh_map_job *) maps; /* ring thread until detach, then closer. Harness waits for NULL */
@@ -877,6 +889,14 @@ struct kh_raise {
 
 #define KH_LENS_ROWS 16384u
 #define KH_LENS_SHOWS 256u
+
+/* An eight-way cache. The oldest generation in a full bucket gives way. */
+struct kh_lens_writer {
+   uint32_t mapping, pid, open_serial;
+   uint16_t ctx, queue;
+   uint64_t commit_no, gen;
+};
+
 struct kh_lens {
    _Atomic uint64_t config;           /* pid << 32 | level */
    os_unfair_lock lock;               /* a leaf, never under compl_lock */
@@ -886,6 +906,8 @@ struct kh_lens {
    uint32_t heap_wait;                /* commits until a heap is asked for again */
    uint32_t heap_step;                /* and how many after the next refusal, 0: the first */
    _Atomic uint64_t reported;         /* when the log last had a list of commits */
+   uint64_t surf_gen;
+   struct kh_lens_writer writers[64][8];
    struct kosm_host_lens_row shows[KH_LENS_SHOWS];
    struct kosm_host_lens_row rows[KH_LENS_ROWS];
 };
@@ -1062,6 +1084,9 @@ void kh_lens_put(struct kh_lens_counters *p);
 /* a counter heap of the guest's: Lens' idle ones make room for it */
 void *kh_lens_guest_heap(struct kosm_host *h, uint32_t count);
 bool kh_x_lens_resolve(void *heap, uint32_t first, uint32_t count, uint64_t *ns);
+void kh_lens_surface(struct kh_queue *q, struct kh_lens_commit *l,
+                     struct kh_region *r, uint32_t kind, bool inferred);
+void kh_lens_forget_surface(struct kosm_host *h, uint32_t mapping);
 void kh_lens_push(struct kosm_host *h, const struct kosm_host_lens_row *rows, uint32_t n);
 void kh_lens_skip(struct kh_ctx *c, uint32_t queue, uint64_t no, uint32_t op,
                   uint32_t reason, uint32_t id, uint32_t count);
@@ -1078,7 +1103,7 @@ bool kh_queue_start(struct kh_ctx *c, uint32_t index);
 void *kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
                             uint32_t prod_queue, uint32_t prod_serial,
                             uint64_t commit_no, bool is_show,
-                            uint64_t seq_or_ctx);
+                            uint64_t seq_or_ctx, bool *completed);
 bool kh_update_consumed_locked(struct kh_ctx *c);
 
 /* the record dump (kosm_host_dump.h), kosm_host_ring.c */

@@ -336,7 +336,15 @@ enum {
    KOSM_HOST_LENS_PIPE   = 6,
    KOSM_HOST_LENS_PASS   = 7,
    KOSM_HOST_LENS_PART   = 8,
+   KOSM_HOST_LENS_SURF   = 9,
 };
+enum {
+   KOSM_HOST_LENS_SURF_WRITE = 1,
+   KOSM_HOST_LENS_SURF_READ  = 2,
+};
+#define KOSM_HOST_LENS_SURF_IMPORTED (1u << 0)
+#define KOSM_HOST_LENS_SURF_INFERRED (1u << 1)
+
 enum {
    KOSM_HOST_LENS_SKIP_PIPELINE = 1,
    KOSM_HOST_LENS_SKIP_LIBRARY  = 2,
@@ -401,12 +409,14 @@ struct kosm_host_lens_row {
    uint64_t commit_no;          /* SHOW, SHOWN: producer if known. WAIT: next consumer */
    uint64_t t[5];               /* COMMIT: read, encode, submit, GPU start, GPU end
                                    PART: [2..4] submit, GPU start, GPU end
+                                   SURF: [0] encode
                                    WAIT, SHOW: [0] read. SHOWN, SKIP: [0] when
                                    (SHOW: only what was accepted)
                                    PIPE: queued, build start, build end, wait start, wait end
                                    PASS: [0] start, [1] vertex end (render), [2] end */
    uint64_t a, b;               /* COMMIT: error, render passes << 32 | dispatches
                                    PART: error, 0
+                                   SURF: mapping id, generation assigned at write
                                    WAIT: producer ctx << 48 | queue << 32 | open_serial, commit
                                    SHOW, SHOWN: seq, mapping id (SHOW) or shown (SHOWN)
                                    SKIP: pipeline or library id if any, count
@@ -416,9 +426,11 @@ struct kosm_host_lens_row {
                                    threadgroups (indirect ones are not known and lose), dispatches */
    uint32_t what;               /* COMMIT: number of PARTs. PART: ordinal from 1
                                    Both: | START_ESTIMATED
+                                   SURF: SURF_WRITE or SURF_READ
                                    SKIP: SKIP_*. PIPE: kind | PIPE_* bits
                                    PASS: kind | zero-based index in commit << 8 */
    uint32_t op;                 /* SKIP: record op. PASS: PASS_* bits
+                                   SURF: SURF_IMPORTED and SURF_INFERRED bits
                                    COMMIT: of the render passes and dispatches in b, those
                                    in no PASS row though deep was to measure them */
    uint32_t pad[2];             /* 0 */

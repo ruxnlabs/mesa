@@ -263,6 +263,8 @@ kh_own_free(struct kosm_host *h, const struct kosm_k_surface_free *rec)
       }
       pthread_mutex_unlock(&h->own_lock);
    }
+   if (__builtin_expect(kh_lens_config(h) != 0, 0) && id && id < KOSM_SURFACES_MOST)
+      kh_lens_forget_surface(h, id | KOSM_SURFACE_OWN);
    /* whoever shows the frames lets go of the texture it was handed */
    if (s && h->cfg.display) {
       const struct kosm_host_display_event ev = {

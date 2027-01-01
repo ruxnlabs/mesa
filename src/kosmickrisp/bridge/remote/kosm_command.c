@@ -7,6 +7,9 @@
  */
 #include "kosm_guest.h"
 #include "kosm_queue.h"
+#ifdef __linux__
+#include "kosm_lens_feed.h"
+#endif
 #include "kosm_sparse.h"
 
 #include <errno.h>
@@ -2880,8 +2883,16 @@ mtl_command_queue_signal_drawable(mtl_command_queue *queue, void *drawable)
 
 /* --- fences in and out (kosm_wsi.c) --------------------------------------- */
 
+bool
+kosm_device_lens_active(mtl_device *device)
+{
+   struct kosm_device *dev = device;
+   return __atomic_load_n(&dev->k.page->lens_level, __ATOMIC_RELAXED) != 0;
+}
+
 int
-kosm_queue_get_last_fence(mtl_command_queue *queue)
+kosm_queue_get_last_fence(mtl_command_queue *queue, mtl_heap *present_heap,
+                          struct kosm_lens_present_entry *entry)
 {
    struct kosm_queue *q = queue;
    struct kosm_device *dev = q->dev;
@@ -2889,7 +2900,23 @@ kosm_queue_get_last_fence(mtl_command_queue *queue)
    uint64_t no = dev->last_commit_no[q->index];
    pthread_mutex_unlock(&dev->queue_lock);
    kosm_publish(dev);
-   return kosm_wsi_last_fence(&dev->k, q->index, no);
+   int fd = kosm_wsi_last_fence(&dev->k, q->index, no);
+#ifdef __linux__
+   /* Only a Lens present supplies a heap. Use exactly the snapshot given
+    * to BYPASS_FENCE, which is exported regardless of Lens. WSI has submitted
+    * its overlay/blit by now, but cannot export this fd or show the image
+    * until we return. The stamp is optional on an older kernel. */
+   struct kosm_heap *heap = present_heap;
+   if (fd >= 0 && heap && heap->is_surface && heap->dev == dev)
+      kosm_kernel_surface_commit(&dev->k, heap->surface.handle, q->index, no);
+   if (entry) {
+      entry->ctx_index = dev->k.ctx_index;
+      entry->open_serial = dev->k.open_serial;
+      entry->queue_index = q->index;
+      entry->commit_no = fd >= 0 ? no : 0;
+   }
+#endif
+   return fd;
 }
 
 bool
@@ -2945,7 +2972,7 @@ mtl_device_get_last_fence(mtl_device *device)
    uint32_t qi = 0;
    struct kosm_queue *q = device_active_queue(dev, &qi);
    if (q) {
-      int fd = kosm_queue_get_last_fence(q);
+      int fd = kosm_queue_get_last_fence(q, NULL, NULL);
       mtl_release(q);
       return fd;
    }

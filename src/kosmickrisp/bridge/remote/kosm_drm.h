@@ -34,6 +34,8 @@
  *    value the kernel writes into it when the fence signals (acquire).
  *  - DRM_PVG_KOSM_FENCE_INFO inspects a sync_file for direct cross-context
  *    GPU waiting (KOSM_OP_QUEUE_WAIT_CTX) without a gate slot or callback.
+ *  - DRM_PVG_KOSM_CTX_INFO returns the context identity for this file.
+ *  - DRM_PVG_KOSM_SURFACE_COMMIT records a surface's last producer for K_SHOW.
  * Closing the file closes the context.
  *
  * All numbers are little-endian, as the guest's; the structures have no
@@ -58,6 +60,8 @@ extern "C" {
 #define DRM_PVG_BYPASS_FENCE		0x14
 #define DRM_PVG_BYPASS_GATE		0x15
 #define DRM_PVG_KOSM_FENCE_INFO		0x16
+#define DRM_PVG_KOSM_CTX_INFO		0x17
+#define DRM_PVG_KOSM_SURFACE_COMMIT	0x18
 
 /*
  * Every size and count in may be 0 for the kernel's choice; the kernel
@@ -162,6 +166,7 @@ struct drm_pvg_bypass_gate {
 /* drm_pvg_kosm_fence_info.flags (out) */
 #define PVG_KOSM_FENCE_SIGNALED		(1u << 0)
 #define PVG_KOSM_FENCE_CTX_WAIT		(1u << 1)
+#define PVG_KOSM_FENCE_HAS_PRODUCER	(1u << 2)
 
 /*
  * Inspect a sync_file (fd in) for direct cross-context GPU waiting without
@@ -170,6 +175,8 @@ struct drm_pvg_bypass_gate {
  *  - PVG_KOSM_FENCE_SIGNALED: all component fences are already signaled.
  *  - PVG_KOSM_FENCE_CTX_WAIT: producer (ctx_index, queue, open_serial,
  *    commit_no) may be waited on directly via KOSM_OP_QUEUE_WAIT_CTX.
+ *  - PVG_KOSM_FENCE_HAS_PRODUCER: the producer fields are valid, even
+ *    for an already signaled fence.
  *  - 0: fall back to DRM_IOCTL_PVG_BYPASS_GATE or CPU wait.
  */
 struct drm_pvg_kosm_fence_info {
@@ -180,6 +187,21 @@ struct drm_pvg_kosm_fence_info {
 	__u32 open_serial;	/* out */
 	__u32 pad;		/* in/out: 0 */
 	__u64 commit_no;	/* out */
+};
+
+struct drm_pvg_kosm_ctx_info {
+	__u32 flags;		/* in: 0; out: 0 */
+	__u32 ctx_index;	/* out: 0..KOSM_MAX_CONTEXTS-1 */
+	__u32 open_serial;	/* out: K_CTX_OPEN.open_serial */
+	__u32 helper_epoch;	/* out: helper epoch this context belongs to */
+};
+
+struct drm_pvg_kosm_surface_commit {
+	__u32 handle;		/* in: GEM handle of a PVG_BO_SURFACE */
+	__u32 queue;		/* in: queue index on caller's Kosmodrom context */
+	__u64 commit_no;	/* in: non-zero commit number that wrote the surface */
+	__u32 flags;		/* in: 0 */
+	__u32 pad;		/* in: 0 */
 };
 
 #define DRM_IOCTL_PVG_BYPASS_OPEN \
@@ -196,6 +218,10 @@ struct drm_pvg_kosm_fence_info {
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_BYPASS_GATE, struct drm_pvg_bypass_gate)
 #define DRM_IOCTL_PVG_KOSM_FENCE_INFO \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_KOSM_FENCE_INFO, struct drm_pvg_kosm_fence_info)
+#define DRM_IOCTL_PVG_KOSM_CTX_INFO \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_KOSM_CTX_INFO, struct drm_pvg_kosm_ctx_info)
+#define DRM_IOCTL_PVG_KOSM_SURFACE_COMMIT \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_PVG_KOSM_SURFACE_COMMIT, struct drm_pvg_kosm_surface_commit)
 
 #if defined(__cplusplus)
 }
