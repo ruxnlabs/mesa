@@ -83,7 +83,10 @@ static inline int
 kosm_lens_allocate_file(int fd, off_t len)
 {
 #if defined(__linux__)
-   int err = posix_fallocate(fd, 0, len);
+   int err;
+   do {
+      err = posix_fallocate(fd, 0, len);
+   } while (err == EINTR);
    if (err == 0)
       return 0;
    if (err == EOPNOTSUPP || err == EINVAL)
