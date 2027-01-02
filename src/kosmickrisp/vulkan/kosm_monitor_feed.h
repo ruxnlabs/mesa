@@ -233,9 +233,9 @@ static inline void kosm_feed_remove(struct kosm_feed_file *file)
 /*
  * Runs at exit() and at dlclose(). Other threads may still present then, so
  * the records stay mapped, and it takes no lock, which a thread fork() did not
- * copy could hold for ever. For an x86-64 program under FEX the x86-64 driver's
- * runs like any other. In FEX's own process (its Vulkan thunk) exit() runs no
- * destructor, nor atexit(): there it is the Vulkan loader's dlclose() or none.
+ * copy could hold for ever. Not at _exit() or a signal, nor where FEX's Vulkan
+ * thunk loads the driver into FEX itself: by FEX's source, the program's
+ * exit_group goes straight to the kernel there.
  */
 __attribute__((destructor)) static void kosm_feed_end(void)
 {
@@ -250,11 +250,7 @@ static inline void kosm_feed_keep(uint32_t pid, uint32_t api, const char *path, 
 {
 	struct kosm_feed_file *file = &kosm_feed_files[api];
 
-	if (__atomic_load_n(&file->pid, __ATOMIC_ACQUIRE) == pid) {
-		if (file->dev == is->st_dev && file->ino == is->st_ino)
-			return; /* a second device */
-		kosm_feed_remove(file);
-	}
+	kosm_feed_remove(file); /* one of this process's under another path: the environment changed */
 	file->dev = is->st_dev;
 	file->ino = is->st_ino;
 	snprintf(file->path, sizeof(file->path), "%s", path);
@@ -291,23 +287,23 @@ static inline struct kosm_feed *kosm_feed_map(uint32_t pid, uint32_t api)
 	mkdir(path, 0700);
 	if (snprintf(path, sizeof(path), "%s/kosmodrom/feed-%u-%u", dir, pid, api) >= (int)sizeof(path))
 		return NULL;
-	/* The file may be this process's own, made by an earlier open: then that record goes on. */
+	/*
+	 * A second device goes on with the record this driver opened for the first. What the file
+	 * itself says is no proof of that: a killed process of this number may have left it, with
+	 * the lock held.
+	 */
 	fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
 	if (fd >= 0) {
-		const struct kosm_feed *own;
+		const struct kosm_feed_file *own = &kosm_feed_files[api];
 
 		map = MAP_FAILED;
-		if (!fstat(fd, &is) && is.st_size == (off_t)sizeof(struct kosm_feed))
+		if (!fstat(fd, &is) && __atomic_load_n(&own->pid, __ATOMIC_ACQUIRE) == pid &&
+		    is.st_dev == own->dev && is.st_ino == own->ino && is.st_size == (off_t)sizeof(struct kosm_feed))
 			map = mmap(NULL, sizeof(struct kosm_feed), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 		close(fd);
-		own = (const struct kosm_feed *)map;
-		if (map != MAP_FAILED && own->magic == KOSM_FEED_MAGIC && own->pid == pid && own->api == api) {
-			kosm_feed_keep(pid, api, path, &is);
-			return (struct kosm_feed *)map;
-		}
 		if (map != MAP_FAILED)
-			munmap(map, sizeof(struct kosm_feed));
-		/* A process of this number left it behind: a new record in its place. */
+			return (struct kosm_feed *)map;
+		/* Somebody else's: a new record in its place. */
 		unlink(path);
 	}
 	fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
