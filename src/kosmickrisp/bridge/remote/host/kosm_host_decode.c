@@ -2156,8 +2156,9 @@ create_render_pipeline(struct kh_ctx *c,
       pipe_enqueue(c, KH_PIPE_LANE_PSO, j);
       return KOSM_ERR_NONE;
    }
-   o->pl = kosm_host_pipeline_render(c->host->pipelines, &rec, vs->mtl,
-                                    fs ? fs->mtl : NULL);
+   o->pl = kosm_host_pipeline_render_for(c->host->pipelines, &rec,
+                                         vs->mtl, fs ? fs->mtl : NULL,
+                                         kh_ctx_program(c));
    return publish(c, o);
 }
 
@@ -2238,9 +2239,9 @@ create_mesh_pipeline(struct kh_ctx *c,
       pipe_enqueue(c, KH_PIPE_LANE_PSO, j);
       return KOSM_ERR_NONE;
    }
-   o->pl = kosm_host_pipeline_mesh(c->host->pipelines, &rec,
-                                   of ? of->mtl : NULL, mf->mtl,
-                                   ff ? ff->mtl : NULL);
+   o->pl = kosm_host_pipeline_mesh_for(c->host->pipelines, &rec,
+                                       of ? of->mtl : NULL, mf->mtl, ff ? ff->mtl : NULL,
+                                       kh_ctx_program(c));
    return publish(c, o);
 }
 
@@ -2300,7 +2301,8 @@ create_compute_pipeline(struct kh_ctx *c,
       pipe_enqueue(c, KH_PIPE_LANE_PSO, j);
       return KOSM_ERR_NONE;
    }
-   o->pl = kosm_host_pipeline_compute(c->host->pipelines, &rec, fn->mtl);
+   o->pl = kosm_host_pipeline_compute_for(c->host->pipelines, &rec,
+                                          fn->mtl, kh_ctx_program(c));
    err = publish(c, o);
    if (!err)
       tell_when_ended(o);

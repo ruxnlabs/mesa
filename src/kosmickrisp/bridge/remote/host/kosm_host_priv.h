@@ -981,6 +981,13 @@ extern _Atomic uint32_t kh_pipe_async_test_hold_ms;
 /* How many bytes that is now, and the libraries the workers made (fuzz harness). */
 uint64_t kh_pipe_blob_bytes(struct kosm_host *h, uint64_t *jobs);
 
+/* Whose pipelines these are (kosm_host_pipeline_render_for): never 0. */
+static inline uint64_t
+kh_ctx_program(const struct kh_ctx *c)
+{
+   return (uint64_t)c->open_serial << 32 | (c->index + 1);
+}
+
 static inline bool
 kh_obj_wait(struct kh_ctx *c, struct kh_obj *o)
 {

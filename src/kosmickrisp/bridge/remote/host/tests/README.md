@@ -48,9 +48,10 @@ kernels at once must leave threads for the rest of the process. The store
 must get on while a program waits, also onto the disk, and when its queue
 is full still take large kernels, but not without a limit in bytes. What
 is ready must be on the disk soon also when only a long build goes on, and
-at once when the helper ends. No build may be overtaken by all that
-follow. A second argument (`raise`, `order`, `crowd`,
-`store`, `end` or `queue`) runs one part, so that they can run side by side. It only compiles. The command line tools are enough, no Xcode is needed. Run it
+at once when the helper ends. Who waits must have the next builds of the
+same program started as well, and no build may be overtaken by all that
+follow. A second argument (`raise`, `order`, `ahead`,
+`crowd`, `store`, `end` or `queue`) runs one part, so that they can run side by side. It only compiles. The command line tools are enough, no Xcode is needed. Run it
 with `-fsanitize=thread`, too:
 
 ```sh
