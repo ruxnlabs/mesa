@@ -36,6 +36,20 @@
  *                                                     tiled resources: what the GPU reads against a
  *                                                     model, their heaps' lives, two queues, refusals
  *                                                     (all without an argument)
+ *        kosm_host_fuzz lens                          host observations, GPU times and refusals
+ *        kosm_host_fuzz lens-late                     close with deep measurements outstanding
+ *        kosm_host_fuzz lensx [points|reuse|own|builds|heaps|crowd|close|switch|whole|shows|window|streams|
+ *                              clear|shared|storm|order|stamps|limit|refusal|begins|
+ *                              begins-parts]
+ *                                                     what a PASS row covers, heaps Metal refuses,
+ *                                                     reports of a close, switches meanwhile, the
+ *                                                     guest's order, its own timestamps and
+ *                                                     counter heaps
+ *                                                     (all without an argument)
+ *        kosm_host_fuzz lens-gpu [rounds]             GPU time of the same work, light against deep
+ *        kosm_host_fuzz lens-cost [rounds [count [order]]]  one dispatch a commit (order 012
+ *                                                     for off, light, deep). Run with -O2 and
+ *                                                     without a sanitizer for timings.
  *        kosm_host_fuzz parts [order|barrier|refused|closes|late|behind|behind-short|hang|slow|long|
  *                              multi|multi-late|multi-long|late-metal]
  *                                                     long commits submitted in parts (all but
@@ -108,6 +122,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
+#include <mach/mach_time.h>
 #include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -628,6 +643,7 @@ static void region_rec(struct kosm_k_region_new *r, uint32_t index, uint32_t id,
 
 static _Atomic uint64_t fuzz_ctx_unmaps[KOSM_MAX_CONTEXTS];
 static int fuzz_doorbell_fd = -1;
+static kosm_host_show_wait_fn test_show_wait;
 
 static void
 unmap_cb(void *user, uint32_t ctx, uint32_t region, void *ptr, uint64_t size)
@@ -684,6 +700,7 @@ start_helper(bool gpu)
    cfg.log_level = log_level;
    cfg.archive_path = "";
    cfg.show = show_cb;
+   cfg.show_wait = test_show_wait;
    cfg.display = display_cb;
    H = kosm_host_start(&cfg);
    if (!H)
@@ -721,7 +738,7 @@ play(const struct input *in, uint32_t from, uint32_t to)
           * into a region only once its slot says it is there */
          ctx_consumed(e->ctx);
          WAIT("regions mapped", ctx_dead(ctx_of(e->ctx)) ||
-                                !*(struct kh_map_job *volatile *)&ctx_of(e->ctx)->maps);
+                                !atomic_load_explicit(&ctx_of(e->ctx)->maps, memory_order_acquire));
          region_write(e->ctx, e->region, e->where, marks_resolve(e->ctx, e->p, e->bytes),
                       e->bytes);
          break;
@@ -2050,6 +2067,7 @@ static int
 test_queue_wait_ctx(void)
 {
    start_helper(true);
+   kosm_host_lens_set(H, KOSM_HOST_LENS_LIGHT, 0);
    if (!(H->dp->caps.features & KOSM_FEATURE_QUEUE_WAIT_CTX))
       fail("KOSM_FEATURE_QUEUE_WAIT_CTX not advertised");
 
@@ -2186,6 +2204,22 @@ test_queue_wait_ctx(void)
    if (ctx_dead(cc))
       fail("consumer C unexpectedly refused");
 
+   /* Only the two cross-context waits, the completed producer, the
+    * cross-queue wait and the wait issued before P2's refusal were valid. */
+   struct kosm_host_lens_row row;
+   uint32_t waits[2] = {0};
+   while (kosm_host_lens_read(H, &row, 1, NULL)) {
+      if (row.kind != KOSM_HOST_LENS_WAIT)
+         continue;
+      if (row.ctx != C || row.queue > 1 || row.commit_no > 10 ||
+          (waits[row.queue] & (1u << row.commit_no)))
+         fail("unexpected or repeated Lens WAIT");
+      waits[row.queue] |= 1u << row.commit_no;
+   }
+   if (waits[0] != ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 8)) ||
+       waits[1] != (1u << 1))
+      fail("Lens WAIT missing or emitted for invalid, refused or closed producer");
+
    /* 10. Nonzero pad refuses consumer context (zero rule). */
    struct kh_ctx *cbad = ctx_open_at(BAD, 256ull << 20, BADS, 64u << 10);
    send_wait_ctx(BAD, 0, C, 0, CS, 10, 1, true);
@@ -2208,15 +2242,15 @@ test_queue_wait_ctx(void)
 }
 
 static void
-pipe_submit_msl(uint32_t ctx_idx, uint32_t region_off, uint32_t lib_id,
-                uint32_t fn_id, const char *fn_name, const char *msl)
+pipe_submit_msl_hash(uint32_t ctx_idx, uint32_t region_off, uint32_t lib_id,
+                     uint32_t fn_id, const char *fn_name, const char *msl, uint64_t hash)
 {
    uint32_t len = (uint32_t)strlen(msl);
    region_write(ctx_idx, 1, region_off, msl, len);
    struct kosm_create_library lib = {
       .hdr = KOSM_HDR(KOSM_OP_CREATE_LIBRARY, KOSM_WORDS(struct kosm_create_library),
                       KOSM_LIBRARY_MSL),
-      .id = lib_id,
+      .id = lib_id, .hash_hi = hash >> 32, .hash_lo = (uint32_t)hash,
       .blob = {1, region_off},
       .size = len,
    };
@@ -2233,6 +2267,13 @@ pipe_submit_msl(uint32_t ctx_idx, uint32_t region_off, uint32_t lib_id,
    fn->name_bytes = name_bytes;
    memcpy(fn + 1, fn_name, name_bytes);
    rput(ctx_idx, fn_buf, (KOSM_WORDS(struct kosm_create_function) + name_words) * 4);
+}
+
+static void
+pipe_submit_msl(uint32_t ctx_idx, uint32_t region_off, uint32_t lib_id,
+                uint32_t fn_id, const char *fn_name, const char *msl)
+{
+   pipe_submit_msl_hash(ctx_idx, region_off, lib_id, fn_id, fn_name, msl, 0);
 }
 
 static void
@@ -2771,9 +2812,11 @@ write_fill_stream_at(uint32_t ctx_idx, uint32_t stream_off, uint32_t dst_off,
 #include "kosm_host_tiles_tests.h"
 #include "kosm_host_tiles_orders.h"
 #include "kosm_host_parts_tests.h"
+#include "kosm_host_lens_tests.h"
 #include "kosm_host_alloc_tests.h"
 #include "kosm_host_rt_tests.h"
 #include "kosm_host_rt_pipeline_tests.h"
+#include "kosm_host_lensx_tests.h"
 #include "kosm_host_policy_tests.h"
 #include "kosm_host_heap_tests.h"
 #include "kosm_host_wait_tests.h"
@@ -3792,6 +3835,16 @@ main(int argc, char **argv)
       return test_multi(argc - 2, argv + 2);
    if (!strcmp(argv[1], "tiles"))
       return test_tiles(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "lens-late"))
+      return test_lens_late();
+   if (!strcmp(argv[1], "lensx"))
+      return test_lensx(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "lens-gpu"))
+      return test_lens_gpu(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "lens-cost"))
+      return test_lens_cost(argc - 2, argv + 2);
+   if (!strcmp(argv[1], "lens"))
+      return test_lens();
    if (!strcmp(argv[1], "parts"))
       return test_parts(argc - 2, argv + 2);
    if (!strcmp(argv[1], "view-formats"))

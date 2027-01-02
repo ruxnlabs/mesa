@@ -84,3 +84,9 @@ including channels that must retain their initial contents. It checks
 RGBA8Uint and RGBA8Unorm directly on Metal. Windows determines which
 formats can use logic operations through D3D12 separately. Exit 77
 means the device or the optional descriptor selectors are unavailable.
+
+## What Metal refuses
+
+`refused.m` checks that a pipeline and a library that Metal refuses reach
+the helper's log, each in one line with Metal's reason, and are counted,
+and that the store says when it is open. How to run it is at its top.

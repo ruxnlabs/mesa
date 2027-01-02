@@ -460,12 +460,18 @@ kosm_wsi_wait_acquire(struct kosm_kernel *k, int fd, struct kosm_wsi_wait *out)
       info_ret = kosm_kernel_fence_info(k, fd, &flags, &ctx_index, &pqueue,
                                         &pserial, &pcommit);
       if (info_ret == 0) {
+         const bool valid = pcommit && ctx_index < KOSM_MAX_CONTEXTS &&
+                            pqueue < KOSM_MAX_QUEUES;
          if (flags & PVG_KOSM_FENCE_SIGNALED) {
-            out->kind = KOSM_WSI_WAIT_NONE;
-            return true;
+            /* In deep the helper records this edge even though no GPU
+             * wait is necessary. A completed foreign fence stays a no-op. */
+            if (!valid || !(flags & PVG_KOSM_FENCE_HAS_PRODUCER) ||
+                __atomic_load_n(&k->page->lens_level, __ATOMIC_RELAXED) < 2) {
+               out->kind = KOSM_WSI_WAIT_NONE;
+               return true;
+            }
          }
-         if ((flags & PVG_KOSM_FENCE_CTX_WAIT) && pcommit &&
-             ctx_index < KOSM_MAX_CONTEXTS && pqueue < KOSM_MAX_QUEUES) {
+         if (valid && (flags & (PVG_KOSM_FENCE_CTX_WAIT | PVG_KOSM_FENCE_SIGNALED))) {
             out->kind = KOSM_WSI_WAIT_CTX;
             out->slot = ctx_index;
             out->producer_queue = pqueue;

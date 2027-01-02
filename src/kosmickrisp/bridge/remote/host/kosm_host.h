@@ -307,6 +307,139 @@ void kosm_host_set_clock(struct kosm_host *host, int64_t counter_offset);
  * unmap for what is still mapped. The doorbell fd stays the caller's. */
 void kosm_host_stop(struct kosm_host *host);
 
+/* Optional Lens entry points (ABI 2). Any thread until stop begins. Changing
+ * level leaves unread rows alone. Only pid gets deep measurements (0: all).
+ * A commit keeps the level it began to be encoded with: its PART, PASS and
+ * COMMIT rows come whole also after a switch to another level or pid, or off.
+ * (If deep ends before its first pass is encoded, it is a light one.)
+ * Off and light change nothing in what the GPU gets, with one exception: as
+ * long as a commit with deep's samples runs, later ones of its queue get the
+ * second barriers named below, whatever the level is by then.
+ * Deep has up to 4 of the 32 counter heaps there are for the whole Mac. When
+ * the guest is refused one, they go back, and deep measures no pass until it
+ * is switched on anew. Those of commits that still run cannot: a guest that
+ * wants the last 4 heaps in that moment is refused, and its context ends, as
+ * without Lens with 32 taken.
+ * Native Vulkan (Split-ICD) submits through a separate ICD. Its timeline
+ * signals carry no Metal feedback, so it has no COMMIT or PASS rows here. */
+#define KOSM_HOST_LENS_OFF   0u
+#define KOSM_HOST_LENS_LIGHT 1u
+#define KOSM_HOST_LENS_DEEP  2u
+void kosm_host_lens_set(struct kosm_host *host, uint32_t level, uint32_t pid);
+
+enum {
+   KOSM_HOST_LENS_COMMIT = 1,
+   KOSM_HOST_LENS_WAIT   = 2,
+   KOSM_HOST_LENS_SHOW   = 3,
+   KOSM_HOST_LENS_SHOWN  = 4,
+   KOSM_HOST_LENS_SKIP   = 5,
+   KOSM_HOST_LENS_PIPE   = 6,
+   KOSM_HOST_LENS_PASS   = 7,
+   KOSM_HOST_LENS_PART   = 8,
+   KOSM_HOST_LENS_SURF   = 9,
+};
+enum {
+   KOSM_HOST_LENS_SURF_WRITE = 1,
+   KOSM_HOST_LENS_SURF_READ  = 2,
+};
+#define KOSM_HOST_LENS_SURF_IMPORTED (1u << 0)
+#define KOSM_HOST_LENS_SURF_INFERRED (1u << 1)
+
+enum {
+   KOSM_HOST_LENS_SKIP_PIPELINE = 1,
+   KOSM_HOST_LENS_SKIP_LIBRARY  = 2,
+   KOSM_HOST_LENS_SKIP_GROUP    = 3,
+   KOSM_HOST_LENS_SKIP_RENDER   = 4,
+   KOSM_HOST_LENS_SKIP_MULTI    = 5,
+   KOSM_HOST_LENS_SKIP_INSTANCE = 6,
+};
+enum {
+   KOSM_HOST_LENS_RENDER = 1,   /* PASS and PIPE, low byte of what */
+   KOSM_HOST_LENS_COMPUTE = 2,
+   KOSM_HOST_LENS_MESH = 3,     /* PIPE only */
+   KOSM_HOST_LENS_PIPE_FAILED = 1u << 8,
+   KOSM_HOST_LENS_PIPE_WAIT = 1u << 9,
+};
+
+/* One PASS row is a physical render encoder (merged passes together, a new
+ * encoder after resuming separately), or a group of guest dispatches: those
+ * of one compute encoder between two points where the guest orders them. The
+ * points are its begin, its end, each of the guest's barriers in it
+ * (KOSM_BARRIER_ENCODER_STAGES) with dispatches on both sides, and each
+ * precise timestamp of the guest's own. (From a context's first commit with a
+ * timestamp in a compute encoder on, its barriers give none: ours there would
+ * change what it measures.) Dispatches of one group may have run side by side:
+ * nothing tells their times apart, and to measure each would put them in a
+ * row. Copies, fills and builds of the guest's between the same points are in
+ * the group's time, not in its count, also those a barrier keeps before its
+ * dispatches. At most 256 rows per commit, 20 commits in flight. What has no
+ * row counts as unmeasured. Where barriers are points, each of the guest's
+ * queue barriers in a compute encoder gets a second of the same stages, which
+ * its order needs then and which adds none. A point at a barrier costs the GPU
+ * 0.5 to 5 us, the most between very short dispatches. Raw timestamp
+ * boundaries can differ from Metal feedback by one GPU tick.
+ * A group in which nothing ran, as of indirect dispatches without threadgroups,
+ * has no time. It counts in the row of the next group of its encoder that has
+ * one, or of the last, so indices may skip and MIXED may tell of a shader that
+ * did nothing. In an encoder where nothing ran at all it counts as unmeasured.
+ * No time of a row lies outside the submission its pass was in.
+ * Bits of a PASS row's op (1 is not used): */
+#define KOSM_HOST_LENS_PASS_MIXED  2u   /* dispatches with more than one shader */
+#define KOSM_HOST_LENS_PASS_HELPER 4u   /* the time includes dispatches the helper added
+                                           (multi draws, checks of instances) */
+
+/* In what of a COMMIT and of a PART: Metal gave the GPU's end but no start.
+ * t[3] is the best that is known: in deep the start of the submission's first
+ * pass (COMMIT only), else the later of t[2] and the end of the queue's
+ * watched work before it. That one may include a wait for an event, so
+ * kosm_host_gpu_busy_percent() goes without it. */
+#define KOSM_HOST_LENS_START_ESTIMATED (1u << 31)
+
+/* 96 bytes. Times in ns on the mach_absolute_time clock, 0 if unknown.
+ * Exactly one COMMIT per completed guest commit observed throughout. Its GPU
+ * interval is the final Metal submission alone, shared by coalesced commits.
+ * Each earlier part or synchronous prefix adds a PART with the same identity
+ * and its own interval. Take the union of COMMIT and PART intervals per pid,
+ * including across queues. Gaps between submissions need not be GPU work. */
+struct kosm_host_lens_row {
+   uint32_t kind;
+   uint32_t pid;
+   uint16_t ctx, queue;
+   uint32_t open_serial;
+   uint64_t commit_no;          /* SHOW, SHOWN: producer if known. WAIT: next consumer */
+   uint64_t t[5];               /* COMMIT: read, encode, submit, GPU start, GPU end
+                                   PART: [2..4] submit, GPU start, GPU end
+                                   SURF: [0] encode
+                                   WAIT, SHOW: [0] read. SHOWN, SKIP: [0] when
+                                   (SHOW: only what was accepted)
+                                   PIPE: queued, build start, build end, wait start, wait end
+                                   PASS: [0] start, [1] vertex end (render), [2] end */
+   uint64_t a, b;               /* COMMIT: error, render passes << 32 | dispatches
+                                   PART: error, 0
+                                   SURF: mapping id, generation assigned at write
+                                   WAIT: producer ctx << 48 | queue << 32 | open_serial, commit
+                                   SHOW, SHOWN: seq, mapping id (SHOW) or shown (SHOWN)
+                                   SKIP: pipeline or library id if any, count
+                                   PIPE: shader library hash, guest pipeline id
+                                   PASS, render: last shader library hash, width << 48 | height << 32 | draws
+                                   PASS, compute: shader library hash of the dispatch with the most
+                                   threadgroups (indirect ones are not known and lose), dispatches */
+   uint32_t what;               /* COMMIT: number of PARTs. PART: ordinal from 1
+                                   Both: | START_ESTIMATED
+                                   SURF: SURF_WRITE or SURF_READ
+                                   SKIP: SKIP_*. PIPE: kind | PIPE_* bits
+                                   PASS: kind | zero-based index in commit << 8 */
+   uint32_t op;                 /* SKIP: record op. PASS: PASS_* bits
+                                   SURF: SURF_IMPORTED and SURF_INFERRED bits
+                                   COMMIT: of the render passes and dispatches in b, those
+                                   in no PASS row though deep was to measure them */
+   uint32_t pad[2];             /* 0 */
+};
+/* Takes up to most oldest rows in publication order. Concurrent readers
+ * divide the rows. *lost, if requested, is the cumulative number overwritten. */
+uint32_t kosm_host_lens_read(struct kosm_host *host, struct kosm_host_lens_row *rows,
+                             uint32_t most, uint64_t *lost);
+
 /* Counters for the helper's log and the scope tool; any time, any thread. */
 struct kosm_host_stats {
    uint64_t passes;             /* ring thread passes */
@@ -342,6 +475,25 @@ struct kosm_host_refine_stats {
 };
 void kosm_host_refine_stats(struct kosm_host *host,
                             struct kosm_host_refine_stats *out);
+
+/* What became of the pipelines the guest asked for, and what waiting for them
+ * cost, since kosm_host_start(). Optional symbol; any time, any thread, until
+ * kosm_host_stop() begins. */
+struct kosm_host_pipeline_counts {
+   uint64_t queued;             /* handed to the queue */
+   uint64_t built;
+   uint64_t refused;            /* by Metal: their draws are left out */
+   uint64_t libraries_refused;
+   uint64_t archive_hits;       /* built, and an opened archive had them */
+   uint64_t build_ns;           /* builds, from handed to Metal to ended, summed */
+   uint64_t build_max_ns;
+   uint64_t waits;              /* times something had to wait for a build */
+   uint64_t wait_ns;            /* those waits, summed */
+   uint64_t wait_max_ns;
+   uint64_t archive_open_ns;    /* checking and opening the store; 0 until done */
+};
+void kosm_host_pipeline_counts(struct kosm_host *host,
+                               struct kosm_host_pipeline_counts *out);
 
 /* Zero-copy video decode IOSurface binding (KOSM_FEATURE_VDEC_IOSURFACE).
  * FourCC matches DRM_FORMAT_NV12 ('NV12') and DRM_FORMAT_P010 ('P010'). */

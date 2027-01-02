@@ -142,7 +142,7 @@ parts_refused(void)
    parts_commit(B, 1, 0);
    rflush_head(B);
    WAIT("parts refused", ctx_dead(b));
-   WAIT("parts refused commit completed", b->q[0].done_upto >= 1);
+   WAIT("parts refused commit completed", ld(&b->q[0].done_upto) >= 1);
    uint32_t ran = 0, still = 0;
    for (uint32_t i = 1; i <= PARTS_ENCODERS; i++)
       ran += rb->ptr[PARTS_DATA + i * (size_t)PARTS_BLOCK] == 0x5a;
@@ -192,7 +192,7 @@ parts_late(bool by_metal)
       fail("parts late: no part was submitted (test broken)");
    void *ev = mtl_retain(kh_obj_get(a, 1, KH_SHARED_EVENT)->mtl);
    ctx_close_at(A, 702);
-   if (a->q[0].done_upto)
+   if (ld(&a->q[0].done_upto))
       fail("parts late: the commits did not wait (test broken)");
    kosm_host_stop(H);
    if (!by_metal)

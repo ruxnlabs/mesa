@@ -41,6 +41,7 @@
 #endif
 
 #include "kosm_host_pipeline.h"
+#include "kosm_host.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -54,6 +55,7 @@
 #include <stdatomic.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -199,19 +201,24 @@ struct kosm_host_pipelines {
    _Atomic uint64_t generation;  /* bumps at each build end, for the save delay */
    _Atomic int pending;          /* builds and archiver builds not ended */
    _Atomic uint64_t *builds;     /* kosm_host_pipelines_count(), or NULL */
+   void (*log)(void *user, int level, const char *line); /* NULL: stderr */
+   void *log_user;
    struct {
       _Atomic uint64_t libraries, library_hits, library_refused, queued,
          built, refused, waits, wait_ns, wait_max_ns, saves, archive_bytes,
          hurried, build_ns, build_max_ns, archive_hits, archived, render_hits, compute_hits, again, raised, soon, saves_failed;
    } st;
-   uint64_t archive_open_ns;
+   _Atomic uint64_t archive_open_ns; /* 0 until the store is open */
    dispatch_source_t reporter;   /* GUESTHOUSE_KOSM_STATS_MS: a line of the counters */
    FILE *dump;                   /* GUESTHOUSE_KOSM_PIPELINE_DUMP: what was asked for */
    NSString *dump_dir;
    os_unfair_lock dump_lock;
+   bool trace;                   /* GUESTHOUSE_KOSM_PIPELINE_TRACE=1 */
+   _Atomic uint64_t trace_seq;
 };
 
 struct kosm_host_pipeline {
+   struct kosm_host_pipe_note *note;
    _Atomic int refs;
    _Atomic int state;
    void *object;                  /* +1, CFBridgingRetain'd */
@@ -239,12 +246,40 @@ struct kosm_host_pipeline {
    bool rasterizes;               /* render: built with rasterization */
    /* classic mesh: threads a group at most, and a multiple of this; 0: any */
    uint32_t object_most, object_step, mesh_most, mesh_step;
+   struct {
+      uint64_t seq, queued_ns, build_ns, lib_hash[3];
+      uint32_t id, fn_id[3];
+      const char *kind;
+      _Atomic uint64_t wait_ns, archive_build_ns;
+      _Atomic uint32_t waits;
+      _Atomic int archive_state;
+      _Atomic bool archive_hit, archived;
+   } trace;
 };
 
 static uint64_t
 now_ns(void)
 {
    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+/* For what the helper is to hear of, too. The rest is only for stderr. */
+__attribute__((format(printf, 3, 4))) static void
+say(struct kosm_host_pipelines *p, int level, const char *fmt, ...)
+{
+   /* as much as the helper's own lines have room for */
+   char line[512];
+   va_list ap;
+   va_start(ap, fmt);
+   vsnprintf(line, sizeof(line), fmt, ap);
+   va_end(ap);
+   /* Metal's reasons may have several lines */
+   for (char *c = line; (c = strchr(c, '\n'));)
+      *c = ' ';
+   if (p->log)
+      p->log(p->log_user, level, line);
+   else
+      fprintf(stderr, "kosm: %s\n", line);
 }
 
 static void
@@ -596,10 +631,11 @@ store_open(struct kosm_host_pipelines *p)
       p->options = opts;
    }
    os_unfair_lock_unlock(&p->archives_lock);
-   p->archive_open_ns = now_ns() - t0;
+   const uint64_t took = now_ns() - t0;
+   atomic_store(&p->archive_open_ns, took);
    p->st.archive_bytes = bytes;
-   fprintf(stderr, "kosm: pipeline store %s: %lu archives, %llu bytes, open after %.1f ms\n", p->store.path.UTF8String,
-           (unsigned long)out.count, (unsigned long long)bytes, p->archive_open_ns / 1e6);
+   say(p, KOSM_HOST_LOG_INFO, "pipeline store %s: %lu archives, %llu bytes, open after %.1f ms", p->store.path.UTF8String,
+       (unsigned long)out.count, (unsigned long long)bytes, took / 1e6);
 }
 
 static MTL4CompilerTaskOptions *
@@ -903,11 +939,25 @@ pipeline_bg_qos(void)
    return pipeline_host_pcores() >= 8 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
 }
 
+static void trace_start(struct kosm_host_pipelines *p);
+static void trace_tag_library(struct kosm_host_pipelines *p, id<MTLLibrary> lib,
+                              const struct kosm_create_library *rec);
+
 struct kosm_host_pipelines *
 kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
 {
+   return kosm_host_pipelines_create_logged(device, archive_path, NULL, NULL);
+}
+
+struct kosm_host_pipelines *
+kosm_host_pipelines_create_logged(mtl_device *device, const char *archive_path,
+                                  void (*log)(void *user, int level, const char *line),
+                                  void *log_user)
+{
    @autoreleasepool {
       struct kosm_host_pipelines *p = calloc(1, sizeof(*p));
+      p->log = log;
+      p->log_user = log_user;
       p->device = (__bridge id<MTLDevice>)device;
       p->url = archive_url(archive_path);
       p->archives_lock = OS_UNFAIR_LOCK_INIT;
@@ -1012,6 +1062,7 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       }
       dump_start(p);
       report_start(p);
+      trace_start(p);
       return p;
    }
 }
@@ -1108,12 +1159,13 @@ kosm_host_library_get(struct kosm_host_pipelines *p, const struct kosm_create_li
       }
       if (!lib) {
          atomic_fetch_add(&p->st.library_refused, 1);
-         fprintf(stderr, "kosm: library %u (%u bytes, kind %u) refused: %s\n", rec->id, rec->size,
-                 kind, err ? err.localizedDescription.UTF8String : "unknown kind");
+         say(p, KOSM_HOST_LOG_WARN, "library %u (%u bytes, kind %u) refused: %s", rec->id, rec->size,
+             kind, err ? err.localizedDescription.UTF8String : "unknown kind");
          return NULL;
       }
       if (p->dump)
          objc_setAssociatedObject(lib, &dump_key_tag, k, OBJC_ASSOCIATION_RETAIN);
+      trace_tag_library(p, lib, rec);
       if (rec->size >= KOSM_PIPELINE_LARGE_LIBRARY)
          objc_setAssociatedObject(lib, &large_tag, @(rec->size), OBJC_ASSOCIATION_RETAIN);
       os_unfair_lock_lock(&p->lib_lock);
@@ -1274,18 +1326,24 @@ kosm_host_pipelines_stopping(struct kosm_host_pipelines *p)
  * Metal's own cache on disk gives it what the builder's compiler made, in some
  * 10 ms also for a kernel that took a minute. Without that cache it is a second
  * compile, at QoS background and so on the slow cores. */
+#include "kosm_host_pipeline_trace.h"
+
 static void
-archive_one(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compute, uint64_t large_bytes)
+archive_one(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compute,
+            uint64_t large_bytes, struct kosm_host_pipeline *trace_pl)
 {
    if (atomic_load(&p->hurries) && now_ns() >= atomic_load(&p->hurry_ns)) {
-      dispatch_async(p->save_queue, ^{ archive_one(p, d, compute, large_bytes); });
+      dispatch_async(p->save_queue, ^{ archive_one(p, d, compute, large_bytes, trace_pl); });
       return;
    }
    @autoreleasepool {
       if (kosm_host_pipeline_test_archive_ms)
          usleep(kosm_host_pipeline_test_archive_ms * 1000u);
       NSError *e = nil;
+      const uint64_t look0 = trace_pl ? now_ns() : 0;
       bool had = in_archives(p, d, compute);
+      const uint64_t look_ns = trace_pl ? now_ns() - look0 : 0;
+      uint64_t build_ns = 0;
       id o = nil;
       if (had) {
          atomic_fetch_add(&p->st.archive_hits, 1);
@@ -1297,15 +1355,19 @@ archive_one(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compu
                                                  compilerTaskOptions:opts error:&e]
             : (id)[p->archiver newRenderPipelineStateWithDescriptor:d compilerTaskOptions:opts
                                                               error:&e];
-         const uint64_t took = now_ns() - t0;
-         if (took >= NSEC_PER_SEC)
+         build_ns = now_ns() - t0;
+         if (build_ns >= NSEC_PER_SEC)
             fprintf(stderr, "kosm: a pipeline was compiled a second time for the store, in %.1f s: "
-                            "Metal's cache did not have it\n", took / 1e9);
+                            "Metal's cache did not have it\n", build_ns / 1e9);
       }
       if (o) {
          if (!atomic_fetch_add(&p->dirty, 1))
             save_in_time(p);
          atomic_fetch_add(&p->st.archived, 1);
+      }
+      if (trace_pl) {
+         trace_log_archive(p, trace_pl, had, o != nil, look_ns, build_ns);
+         kosm_host_pipeline_release(trace_pl);
       }
       atomic_fetch_add(&p->generation, 1);
       atomic_fetch_sub_explicit(&p->archive_pending, 1, memory_order_release);
@@ -1320,8 +1382,9 @@ archive_one(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compu
 /* Of a burst the archiver's queue takes only so many, of large kernels (large_bytes, their
  * library's, else 0) eight times that: these must not be lost to a crowd of
  * small ones. But it keeps their libraries, so they have a limit in bytes. */
-static void
-archive_later(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compute, uint64_t large_bytes)
+static bool
+archive_later(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool compute,
+              uint64_t large_bytes, struct kosm_host_pipeline *trace_pl)
 {
    const uint32_t most = p->archive_queue_max * (large_bytes ? 8 : 1);
    const uint64_t held = atomic_fetch_add(&p->archive_bytes, large_bytes);
@@ -1329,16 +1392,21 @@ archive_later(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool com
    for (;;) {
       if (queued >= most || (large_bytes && held && held + large_bytes > kosm_host_pipeline_archive_bytes)) {
          atomic_fetch_sub(&p->archive_bytes, large_bytes);
-         return;
+         return false;
       }
       if (atomic_compare_exchange_weak_explicit(
              &p->archive_pending, &queued, queued + 1,
              memory_order_acq_rel, memory_order_relaxed))
          break;
    }
+   if (trace_pl) {
+      trace_mark_archive_queued(trace_pl);
+      kosm_host_pipeline_retain(trace_pl);
+   }
    atomic_fetch_add(&p->pending, 1);
    dispatch_group_enter(p->inflight);
-   dispatch_async(p->save_queue, ^{ archive_one(p, d, compute, large_bytes); });
+   dispatch_async(p->save_queue, ^{ archive_one(p, d, compute, large_bytes, trace_pl); });
+   return true;
 }
 
 #include "kosm_host_pipeline_alone.h"
@@ -1355,24 +1423,35 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
       dispatch_semaphore_signal(p->slots);
    large_ended(p, pl);
    uint64_t took = now_ns() - pl->start_ns;
+   if (pl->note) {
+      struct kosm_host_pipe_note *n = pl->note;
+      n->row.t[1] = pl->start_ns;
+      n->row.t[2] = pl->start_ns + took;
+      if (!object)
+         n->row.what |= KOSM_HOST_LENS_PIPE_FAILED;
+      n->emit(n->host, &n->row);
+      free(n);
+      pl->note = NULL;
+   }
    atomic_fetch_add(&p->st.build_ns, took);
    max_store(&p->st.build_max_ns, took);
+   trace_record_built(p, pl, what, took);
+   bool arch_queued = false;
    if (object) {
       if (what[0] == 'c')
          pl->max_threads = (uint32_t)((id<MTLComputePipelineState>)object).maxTotalThreadsPerThreadgroup;
       pl->object = (__bridge_retained void *)object;
       atomic_fetch_add(&p->st.built, 1);
       if (p->archiver_enabled && d && !pl->renamed)
-         archive_later(p, d, what[0] == 'c', pl->large_bytes);
+         arch_queued = archive_later(p, d, what[0] == 'c', pl->large_bytes, p->trace ? pl : NULL);
       atomic_store_explicit(&pl->state, PL_BUILT, memory_order_release);
    } else {
       atomic_fetch_add(&p->st.refused, 1);
       if (err)
-         fprintf(stderr, "kosm: %s pipeline refused: %s (%s:%ld)\n", what,
-                 err.localizedDescription.UTF8String, err.domain.UTF8String,
-                 (long)err.code);
+         say(p, KOSM_HOST_LOG_WARN, "%s pipeline refused: %s (%s:%ld)", what,
+             err.localizedDescription.UTF8String, err.domain.UTF8String, (long)err.code);
       else
-         fprintf(stderr, "kosm: %s pipeline refused: no function\n", what);
+         say(p, KOSM_HOST_LOG_WARN, "%s pipeline refused: no function", what);
       atomic_store_explicit(&pl->state, PL_REFUSED, memory_order_release);
    }
    if (p->builds)
@@ -1382,6 +1461,7 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
    pl->start = nil;
    pl->build = nil;
    dispatch_group_leave(pl->done);
+   trace_log_built(p, pl, object != nil, arch_queued);
    dispatch_group_leave(p->inflight);
    kosm_host_pipeline_release(pl);
 }
@@ -1641,6 +1721,14 @@ struct kosm_host_pipeline *
 kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_create_render_pipeline *rec,
                          mtl_function_descriptor *vertex, mtl_function_descriptor *fragment)
 {
+   return kosm_host_pipeline_render_note(p, rec, vertex, fragment, NULL);
+}
+
+struct kosm_host_pipeline *
+kosm_host_pipeline_render_note(struct kosm_host_pipelines *p, const struct kosm_create_render_pipeline *rec,
+                               mtl_function_descriptor *vertex, mtl_function_descriptor *fragment,
+                               struct kosm_host_pipe_note *note)
+{
    struct kosm_create_render_pipeline r = *rec;
    MTL4FunctionDescriptor *vs = (__bridge MTL4FunctionDescriptor *)vertex;
    MTL4FunctionDescriptor *fs = (__bridge MTL4FunctionDescriptor *)fragment;
@@ -1656,10 +1744,13 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
          kosm_host_pipeline_retain(hit);
          os_unfair_lock_unlock(&p->recent_lock);
          atomic_fetch_add(&p->st.render_hits, 1);
+         free(note);
          return hit;
       }
    }
    struct kosm_host_pipeline *pl = pipeline_new(p);
+   pl->note = note;
+   trace_init(p, pl, r.id, "render", r.vertex, r.fragment, 0, vs, fs, nil);
    pl->start = ^{
       @autoreleasepool {
          dispatch_group_wait(p->opened, DISPATCH_TIME_FOREVER);
@@ -1730,11 +1821,22 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
                        mtl_function_descriptor *object_fn, mtl_function_descriptor *mesh_fn,
                        mtl_function_descriptor *fragment_fn)
 {
+   return kosm_host_pipeline_mesh_note(p, rec, object_fn, mesh_fn, fragment_fn, NULL);
+}
+
+struct kosm_host_pipeline *
+kosm_host_pipeline_mesh_note(struct kosm_host_pipelines *p, const struct kosm_create_mesh_pipeline *rec,
+                             mtl_function_descriptor *object_fn, mtl_function_descriptor *mesh_fn,
+                             mtl_function_descriptor *fragment_fn,
+                             struct kosm_host_pipe_note *note)
+{
    struct kosm_host_pipeline *pl = pipeline_new(p);
+   pl->note = note;
    struct kosm_create_mesh_pipeline r = *rec;
    MTL4FunctionDescriptor *os = (__bridge MTL4FunctionDescriptor *)object_fn;
    MTL4FunctionDescriptor *ms = (__bridge MTL4FunctionDescriptor *)mesh_fn;
    MTL4FunctionDescriptor *fs = (__bridge MTL4FunctionDescriptor *)fragment_fn;
+   trace_init(p, pl, r.id, "mesh", r.object_fn, r.mesh_fn, r.fragment_fn, os, ms, fs);
    pl->start = ^{
       @autoreleasepool {
          dispatch_group_wait(p->opened, DISPATCH_TIME_FOREVER);
@@ -1879,6 +1981,14 @@ struct kosm_host_pipeline *
 kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_create_compute_pipeline *rec,
                           mtl_function_descriptor *function)
 {
+   return kosm_host_pipeline_compute_note(p, rec, function, NULL);
+}
+
+struct kosm_host_pipeline *
+kosm_host_pipeline_compute_note(struct kosm_host_pipelines *p, const struct kosm_create_compute_pipeline *rec,
+                                mtl_function_descriptor *function,
+                                struct kosm_host_pipe_note *note)
+{
    uint32_t max_threads = rec->max_threads;
    MTL4FunctionDescriptor *fn = (__bridge MTL4FunctionDescriptor *)function;
    if (p->dump)
@@ -1892,10 +2002,13 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
          kosm_host_pipeline_retain(hit);
          os_unfair_lock_unlock(&p->recent_lock);
          atomic_fetch_add(&p->st.compute_hits, 1);
+         free(note);
          return hit;
       }
    }
    struct kosm_host_pipeline *pl = pipeline_new(p);
+   pl->note = note;
+   trace_init(p, pl, rec->id, "compute", rec->function, 0, 0, fn, nil, nil);
    pl->large_bytes = library_large(fn);
    /* A guest that wants to be told waits itself, where no encode thread shows it. */
    const uint32_t arg = kosm_hdr_arg(rec->hdr);
@@ -2042,7 +2155,9 @@ kosm_host_pipeline_get_unless(struct kosm_host_pipeline *pl, _Atomic bool *quit)
        * compiler already is raised */
       wait_begins(pl);
       int no = 0;
+      bool hurried = false;
       if (atomic_compare_exchange_strong(&pl->started, &no, 1)) {
+         hurried = true;
          atomic_fetch_add(&p->st.hurried, 1);
          dispatch_async(p->urgent, pl->start);
       }
@@ -2061,6 +2176,7 @@ kosm_host_pipeline_get_unless(struct kosm_host_pipeline *pl, _Atomic bool *quit)
       atomic_fetch_add(&p->st.waits, 1);
       atomic_fetch_add(&p->st.wait_ns, w);
       max_store(&p->st.wait_max_ns, w);
+      trace_log_wait(p, pl, w, hurried);
       s = atomic_load_explicit(&pl->state, memory_order_acquire);
    }
    return s == PL_BUILT ? pl->object : NULL;

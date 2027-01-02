@@ -177,9 +177,6 @@ kh_maps_finish(struct kh_ctx *c, bool publish)
    bool unblocked_free = false;
    while (c->maps && atomic_load_explicit(&c->maps->done, memory_order_acquire)) {
       struct kh_map_job *j = c->maps;
-      c->maps = j->next;
-      if (!c->maps)
-         c->maps_tail = NULL;
       struct kh_region *r = j->region;
       const uint32_t status = j->free_seq ? KOSM_ERR_REGION : j->status;
       const uint64_t gpu = status == KOSM_ERR_NONE ? r->gpu : 0;
@@ -191,6 +188,10 @@ kh_maps_finish(struct kh_ctx *c, bool publish)
          region_answer(c, &j->rn, gpu, status);
       if (j->free_seq)
          unblocked_free = true;
+      /* A dump replay may write the region as soon as the list empties. */
+      if (!j->next)
+         c->maps_tail = NULL;
+      atomic_store_explicit(&c->maps, j->next, memory_order_release);
       free(j);
       work = true;
    }

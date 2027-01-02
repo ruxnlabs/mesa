@@ -31,6 +31,18 @@
 #include "../kosm_tiles.h"
 #include "../../mtl_types.h"
 
+/* Metal invokes the handler after submission. Its synchronization is
+ * invisible to TSan. Pair only the submission and its own callback data,
+ * so independent feedback handlers are still checked against each other. */
+#if __has_feature(thread_sanitizer)
+#include <sanitizer/tsan_interface.h>
+#define kh_metal_submit(data) __tsan_release(data)
+#define kh_metal_feedback(data) __tsan_acquire(data)
+#else
+#define kh_metal_submit(data) ((void)0)
+#define kh_metal_feedback(data) ((void)0)
+#endif
+
 struct kosm_host_pipelines;
 struct kosm_host_pipeline;
 struct kh_pipe_async;
@@ -219,9 +231,79 @@ struct kh_as2_ctx {
 struct kh_as2_grave {
    struct kh_as2_set *set, *table;
    struct kh_as2_cell size, check;
+   uint32_t queue;
+   uint64_t commit_no;
+};
+
+#define KH_LENS_PASSES 256u
+#define KH_LENS_COUNTERS (3u * KH_LENS_PASSES)
+#define KH_LENS_SLOTS 20u             /* commits measured at a time */
+#define KH_LENS_HEAP_SLOTS 5u         /* of them in one heap: the M6 takes 4096 counters */
+#define KH_LENS_HEAPS (KH_LENS_SLOTS / KH_LENS_HEAP_SLOTS) /* at most, in the process */
+#define KH_LENS_HEAP_NEVER UINT32_MAX /* heap_wait: not before deep begins again */
+struct kh_lens_pass {
+   uint64_t hash;
+   uint64_t groups;                   /* compute: of the dispatch hash is from */
+   uint64_t submit;                   /* when Metal got it, with its part or the rest */
+   uint32_t pipeline;                 /* and its pipeline */
+   uint32_t count;                    /* draws or dispatches */
+   uint16_t width, height;
+   uint16_t start, end;               /* counters; render: the vertex end is before end */
+   uint8_t kind, flags;               /* KOSM_HOST_LENS_PASS_* */
+   bool follows;                      /* compute: only a point between it and the one before */
+};
+
+struct kh_lens_heap {
+   _Atomic uint32_t refs;             /* slots */
+   void *mtl;
+};
+
+struct kh_lens_counters {
+   _Atomic uint32_t refs;             /* host plus at most one commit */
+   struct kh_lens_heap *heap;
+   uint32_t base;                     /* the slot's first counter in it */
+   uint32_t count;
+   uint32_t used;                     /* counters written */
+   struct kh_lens_pass pass[KH_LENS_PASSES];
+};
+
+/* Snapshot at submission. Another queue may fail or the context close
+ * while the encoder is already working on a later part of this commit. */
+struct kh_lens_summary {
+   uint64_t no, submit;
+   uint32_t queue, flags, streams, pipeline, renders, dispatches, parts;
+};
+
+struct kh_lens_pending {
+   struct kh_lens_pending *older, *newer;
+   bool listed;
+   struct kh_lens_summary summary;
+};
+
+struct kh_lens_access {
+   uint32_t mapping;
+   bool written;
+   uint64_t read_gen;
+};
+
+/* Kept with the feedback slot through the last part. Only the encode
+ * thread writes this, and feedback takes it before advancing done_upto. */
+struct kh_lens_commit {
+   uint64_t no, read, encode, submit;
+   uint32_t renders, dispatches, parts, flags, streams, pipeline;
+   bool deep;
+   bool wrote_output;                 /* at least one surface (incl. GBM-imported scanout) */
+   uint32_t access_count, capacity;
+   struct kh_lens_access local[8], *access; /* shared by all streams of the commit */
+   bool asked;                         /* for counters, which may be NULL then */
+   uint32_t first_pass;                /* of what is not submitted yet, in counters */
+   _Atomic uint64_t ended;             /* the latest GPU end of its parts, ns */
+   struct kh_lens_counters *counters;
+   struct kh_lens_pending pending;     /* under the context's lens_lock */
 };
 
 struct kh_batch {
+   struct kh_lens_commit *lens;
    void *cmds[16];
    uint32_t count;
    void *allocator;
@@ -241,6 +323,8 @@ struct kh_obj {
    void *mtl;                         /* retained Metal object, or NULL */
    struct kosm_host_pipeline *pl;      /* pipelines */
    struct kh_tell *tell;              /* compute pipelines with KOSM_CP_TELL, set before anyone sees them */
+   uint64_t library_hash;             /* guest label only, carried through functions to pipelines */
+   uint64_t pipe_queued;
    uint32_t fn_type;                  /* functions: KH_FN_*, 0 with no library */
    /* textures */
    uint32_t width, height, depth, layers;
@@ -290,6 +374,7 @@ struct kh_obj {
    uint64_t as_bytes;                 /* of the context's budget, v1's too */
    /* textures over a SURFACE region hold it */
    struct kh_region *surface_region;
+   uint32_t view_region, view_serial; /* a view does not pin the region */
    struct kh_ctx *ctx;
 };
 
@@ -311,6 +396,8 @@ struct kh_region {
    uint32_t ctx_index;
    _Atomic uint32_t refs;             /* the table's + texture/vk pins */
    _Atomic bool buried;               /* true once queued in ctx->graves */
+   uint32_t mapping_id;               /* includes KOSM_SURFACE_OWN */
+   uint64_t last_seen_gen;            /* imported surface, under host->lens.lock */
 };
 
 /* Something released after commits complete. */
@@ -342,7 +429,7 @@ struct kh_work {
    uint64_t as_seq;                   /* KOSM_COMMIT_AS: its number in ring order over all queues; or 0 */
    uint64_t ring_end;                 /* ring position after the record */
    uint64_t value;
-   uint64_t t_handed;                 /* mach time the ring thread handed it */
+   uint64_t lens_read;                /* ring read, ns, 0 while off */
    union {
       struct kh_obj *event;
       struct kh_obj *sparse_buffer;
@@ -482,12 +569,15 @@ struct kh_parts;
 struct kh_allocator {
    void *mtl;
    struct kh_parts *parts;            /* of the early part encoded with it */
+   uint64_t lens_submit;              /* when the part was given to Metal, ns */
+   uint32_t lens_part;                /* its number, 0 when it is not watched */
    _Atomic bool taken;                /* by the encode thread, until Metal's feedback */
    bool used;                         /* encoded with since its reset */
    uint64_t last;                     /* q->allocator_takes when last taken */
 };
 
 struct kh_feedback {
+   struct kh_lens_commit *lens;
    struct kh_ctx *ctx;
    struct kh_allocator *allocator;
    struct kh_parts *parts;            /* of the batch's first commit, or NULL */
@@ -601,11 +691,14 @@ struct kh_queue {
    pthread_cond_t done_cond;          /* signaled under ctx->compl_lock when done_upto moves or refused */
    bool done_waiting;                 /* encode thread waiting on done_cond (under ctx->compl_lock) */
    uint64_t done_upto;
+   _Atomic uint64_t lens_last;        /* the latest end of watched work, ns */
    uint8_t done[KH_WINDOW];
    uint8_t done_flags[KH_WINDOW];
    uint32_t done_error[KH_WINDOW];
    uint64_t done_start[KH_WINDOW], done_end[KH_WINDOW];
    struct kh_late_done *late, *late_tail; /* skipped commits past the window, in order */
+   struct kh_lens_commit *lens_slots; /* allocated by the encoder on first use */
+   uint64_t lens_split;               /* the last commit with a precise sample of Lens', 0: done */
    struct kh_feedback fb[KH_WINDOW];  /* fixed per-in-flight feedback slots (commit_no % KH_WINDOW) */
    struct kh_as2_taken *taken, **taken_tail; /* RT v2 builds of commits not completed (ctx->compl_lock) */
 };
@@ -705,10 +798,11 @@ struct kh_ctx {
 
    _Atomic(_Atomic(struct kh_obj *) *) pages[KH_PAGES];
    _Atomic(struct kh_region *) *regions; /* regions_count entries */
-   _Atomic uint32_t regions_hi;          /* highest published buffer region id + 1 */
+   _Atomic uint32_t regions_hi;          /* highest published region id + 1 */
    uint32_t pending_free_seq;         /* highest free_seq answered */
    uint32_t announced_free_seq;       /* highest free_seq K_REGION_FREE named */
-   struct kh_map_job *maps, *maps_tail; /* ring thread until detach, then closer */
+   _Atomic(struct kh_map_job *) maps; /* ring thread until detach, then closer. Harness waits for NULL */
+   struct kh_map_job *maps_tail;
 
    uint64_t head_seen;                /* ring_head read in this pass */
    uint64_t tail;                     /* ring thread: our read position */
@@ -742,6 +836,11 @@ struct kh_ctx {
    void *residency;
    struct kh_queue q[KOSM_MAX_QUEUES];
 
+   os_unfair_lock lens_lock;           /* leaf, held only to link or copy submissions */
+   struct kh_lens_pending *lens_newest, *lens_oldest;
+   bool lens_logged;
+   _Atomic bool counter_heaps;         /* the guest made one: it may sample the time */
+   _Atomic bool samples;               /* and does so in compute encoders, as deep found */
    pthread_mutex_t compl_lock;        /* completions, consumed, graves, pipe_jobs */
    _Atomic bool has_graves;           /* true while graves != NULL (updated under compl_lock) */
    _Atomic uint64_t reap_seq;         /* bumped under compl_lock on bury / done_upto / encoded_pos */
@@ -788,7 +887,33 @@ struct kh_raise {
    uint64_t logged_ns, changes, raises, lowers;
 };
 
+#define KH_LENS_ROWS 16384u
+#define KH_LENS_SHOWS 256u
+
+/* An eight-way cache. The oldest generation in a full bucket gives way. */
+struct kh_lens_writer {
+   uint32_t mapping, pid, open_serial;
+   uint16_t ctx, queue;
+   uint64_t commit_no, gen, read;
+};
+
+struct kh_lens {
+   _Atomic uint64_t config;           /* pid << 32 | level */
+   os_unfair_lock lock;               /* a leaf, never under compl_lock */
+   uint32_t head, count;
+   uint64_t lost;
+   struct kh_lens_counters *pool[KH_LENS_SLOTS];
+   uint32_t heap_wait;                /* commits until a heap is asked for again */
+   uint32_t heap_step;                /* and how many after the next refusal, 0: the first */
+   _Atomic uint64_t reported;         /* when the log last had a list of commits */
+   uint64_t surf_gen;
+   struct kh_lens_writer writers[64][8];
+   struct kosm_host_lens_row shows[KH_LENS_SHOWS];
+   struct kosm_host_lens_row rows[KH_LENS_ROWS];
+};
+
 struct kosm_host {
+   struct kh_lens lens;
    struct kosm_host_config cfg;
    struct kh_gpu_history gpu_history;
    struct kosm_device_page *dp;
@@ -933,6 +1058,42 @@ void kh_as_turn_wake(struct kh_ctx *c);
 /* wake encode threads parked in KOSM_OP_QUEUE_WAIT_GATE */
 void kh_gate_wake(struct kh_ctx *c);
 uint64_t kh_now_ns(void);
+
+static inline uint64_t
+kh_lens_config(const struct kosm_host *h)
+{
+   return atomic_load_explicit(&h->lens.config, memory_order_relaxed);
+}
+
+static inline struct kosm_host_lens_row
+kh_lens_row(const struct kh_ctx *c, uint32_t queue, uint64_t no, uint32_t kind)
+{
+   return (struct kosm_host_lens_row){
+      .kind = kind, .pid = c->pid, .ctx = c->index, .queue = queue,
+      .open_serial = c->open_serial, .commit_no = no};
+}
+
+static inline bool
+kh_lens_deep(uint64_t config, uint32_t pid)
+{
+   return (uint32_t)config == KOSM_HOST_LENS_DEEP && (!(config >> 32) || (config >> 32) == pid);
+}
+
+struct kh_lens_counters *kh_lens_take(struct kosm_host *h);
+void kh_lens_put(struct kh_lens_counters *p);
+/* a counter heap of the guest's: Lens' idle ones make room for it */
+void *kh_lens_guest_heap(struct kosm_host *h, uint32_t count);
+bool kh_x_lens_resolve(void *heap, uint32_t first, uint32_t count, uint64_t *ns);
+void kh_lens_surface(struct kh_queue *q, struct kh_lens_commit *l,
+                     struct kh_region *r, uint32_t kind, bool inferred);
+void kh_lens_forget_surface(struct kosm_host *h, uint32_t mapping);
+void kh_lens_push(struct kosm_host *h, const struct kosm_host_lens_row *rows, uint32_t n);
+void kh_lens_skip(struct kh_ctx *c, uint32_t queue, uint64_t no, uint32_t op,
+                  uint32_t reason, uint32_t id, uint32_t count);
+void kh_lens_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
+                  uint32_t error, double start, double end);
+void kh_lens_prefix(struct kh_queue *q, struct kh_lens_commit *l, uint64_t submit);
+void kh_lens_submit(struct kh_queue *q, uint64_t first, uint32_t n);
 void kh_raise_irq(struct kosm_host *h);
 void kh_maybe_irq_index(struct kosm_host *h, uint32_t index, uint32_t bits);
 void kh_maybe_irq(struct kh_ctx *c, uint32_t bits);
@@ -942,7 +1103,7 @@ bool kh_queue_start(struct kh_ctx *c, uint32_t index);
 void *kh_acquire_wait_event(struct kosm_host *h, uint32_t prod_ctx,
                             uint32_t prod_queue, uint32_t prod_serial,
                             uint64_t commit_no, bool is_show,
-                            uint64_t seq_or_ctx);
+                            uint64_t seq_or_ctx, bool *completed);
 bool kh_update_consumed_locked(struct kh_ctx *c);
 
 /* the record dump (kosm_host_dump.h), kosm_host_ring.c */
@@ -1141,7 +1302,8 @@ void *kh_x_new_tiled_buffer(void *device, uint64_t size);
 void *kh_x_new_tiled_texture(void *device, const struct kosm_create_texture *t, uint64_t *layout);
 bool kh_x_tiles_own(void *device, void *own[2]);
 bool kh_x_tiles_commit(struct kh_queue *q, const struct kh_work *w);
-void kh_commit_gpu_time(struct kh_ctx *c, double start, double end);
+void kh_commit_part(struct kh_queue *q, uint64_t no, uint32_t part, uint64_t submit,
+                    uint32_t error, double start, double end);
 void kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
                     uint32_t flags, uint32_t error, double start, double end);
 void kh_commit_complete(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,

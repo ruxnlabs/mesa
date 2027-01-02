@@ -31,6 +31,11 @@ struct kk_sync_file {
    struct vk_sync base;
    int fd;         /* the sync_file, or -1 */
    bool signalled; /* with no file: signalled, or not yet */
+#if KK_REMOTE && defined(__linux__)
+   /* Only set on WSI's private semaphore for the duration of a present. */
+   mtl_heap *present_heap;
+   struct kosm_lens_present_entry *present_entry;
+#endif
 };
 
 extern const struct vk_sync_type kk_sync_file_type;
