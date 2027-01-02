@@ -1288,6 +1288,18 @@ lx_surfaces(void)
    uint64_t gen = lx_surface_commit(a, 3, 11, 0, 0, false, false);
    if (gen != 4)
       fail("lensx: upload generation");
+   /* An inferred read from a consumer commit read BEFORE the producer's commit
+    * must be skipped without advancing last_seen_gen, leaving gen for the real
+    * later consumer commit. */
+   struct kh_region *imp11 = kh_region_get(b, 3);
+   if (!imp11 || imp11->mapping_id != (KOSM_SURFACE_OWN | 11))
+      fail("lensx: imported region 11");
+   uint64_t prev_seen = imp11->last_seen_gen;
+   struct kh_lens_commit early_read = {.no = 900, .read = 1, .deep = true};
+   kh_lens_surface(&b->q[0], &early_read, imp11, KOSM_HOST_LENS_SURF_READ, true);
+   if (imp11->last_seen_gen != prev_seen || early_read.access_count != 0 ||
+       kosm_host_lens_read(H, &row, 1, NULL))
+      fail("lensx: pre-producer inferred read must be skipped without advancing last_seen_gen");
    for (uint32_t i = 0; i < 2; i++) {
       lx_begin();
       lx_render(false);

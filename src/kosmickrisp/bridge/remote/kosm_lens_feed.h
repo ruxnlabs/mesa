@@ -69,10 +69,36 @@ kosm_lens_pause(void)
 #endif
 }
 
+static inline const char *
+kosm_lens_getenv(const char *name)
+{
+#if defined(_GNU_SOURCE) && defined(__GLIBC__)
+   return secure_getenv(name);
+#else
+   return getenv(name);
+#endif
+}
+
+static inline int
+kosm_lens_allocate_file(int fd, off_t len)
+{
+#if defined(__linux__)
+   int err = posix_fallocate(fd, 0, len);
+   if (err == 0)
+      return 0;
+   if (err == EOPNOTSUPP || err == EINVAL)
+      return ftruncate(fd, len);
+   errno = err;
+   return -1;
+#else
+   return ftruncate(fd, len);
+#endif
+}
+
 static inline struct kosm_lens_feed *
 kosm_lens_feed_open(void)
 {
-   const char *dir = getenv("KOSM_LENS_DIR");
+   const char *dir = kosm_lens_getenv("KOSM_LENS_DIR");
    if (!dir || dir[0] != '/')
       return NULL;
 
@@ -130,7 +156,7 @@ kosm_lens_feed_open(void)
    }
    if (fd < 0)
       goto out;
-   if (!ftruncate(fd, sizeof(*f)))
+   if (!kosm_lens_allocate_file(fd, (off_t)sizeof(*f)))
       f = mmap(NULL, sizeof(*f), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
    if (f == MAP_FAILED) {
       unlinkat(dfd, name, 0);

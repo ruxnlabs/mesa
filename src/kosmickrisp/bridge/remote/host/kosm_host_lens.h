@@ -219,11 +219,13 @@ kh_lens_surface(struct kh_queue *q, struct kh_lens_commit *l, struct kh_region *
       *w = (struct kh_lens_writer){
          .mapping = r->mapping_id, .pid = c->pid, .open_serial = c->open_serial,
          .ctx = c->index, .queue = q->index, .commit_no = l->no, .gen = h->lens.surf_gen,
+         .read = l->read,
       };
       if (!l->deep)
          goto out;
    } else {
-      if (!w || !w->gen || w->pid == c->pid || (inferred && w->gen <= r->last_seen_gen))
+      if (!w || !w->gen || w->pid == c->pid ||
+          (inferred && (w->gen <= r->last_seen_gen || (w->read && l->read && w->read > l->read))))
          goto out;
       if (inferred) {
          a = lens_access(l, r->mapping_id);

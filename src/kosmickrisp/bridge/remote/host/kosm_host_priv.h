@@ -894,7 +894,7 @@ struct kh_raise {
 struct kh_lens_writer {
    uint32_t mapping, pid, open_serial;
    uint16_t ctx, queue;
-   uint64_t commit_no, gen;
+   uint64_t commit_no, gen, read;
 };
 
 struct kh_lens {
