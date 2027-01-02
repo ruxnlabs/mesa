@@ -78,17 +78,6 @@
 #define KOSM_PIPELINE_ARCHIVE_QUEUE_MAX 128u
 #define KOSM_PIPELINE_STORE_VERSION "1"
 #define KOSM_PIPELINE_EXT         "mtl4archive"
-/* Builds the queue keeps in Metal's compiler at once. The rest
- * wait in the queue, where a draw that needs one can still start it first
- * (kosm_host_pipeline_get): with every build handed over at once, a waited-for
- * one stood behind the whole burst at QoS utility (a cold CS2 load: about
- * 1,000 pipelines, against the kernel's 30 s fence limit). Enough to keep
- * the compiler service on every core: on the M5, 716 cold pipelines were
- * ready 3-6 % later at 32 than with no limit, 7-8 % at 12; the waited-for
- * last one 41-43 ms instead of 1.5-1.7 s. */
-#ifndef KOSM_PIPELINE_IN_FLIGHT
-#define KOSM_PIPELINE_IN_FLIGHT   32
-#endif
 
 /* A kernel in a library of this size takes from half a second to minutes
  * (kosm_host_pipeline_raise.h). */
@@ -942,12 +931,16 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       p->urgent = dispatch_queue_create("kosm.pipelines.urgent",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
       const uint32_t pcores = pipeline_host_pcores();
-      long in_flight = KOSM_PIPELINE_IN_FLIGHT;
-      if (pcores >= 16 && in_flight < 64)
-         in_flight = 64;
-      else if (pcores >= 8 && in_flight < 48)
-         in_flight = 48;
-      p->slots = dispatch_semaphore_create(in_flight);
+      /* The queue keeps as many builds in Metal's compiler as Metal works on at once
+       * (maximumConcurrentCompilationTaskCount: 6 on the M6), and no more: of those that
+       * have to wait in there Metal takes the newest first (macOS 27.3). With 32 in it one of
+       * 300 equal builds was overtaken by 292 others, and while Steam's replay of recorded
+       * shaders went on some took 50 to 70 s, as did what needed a shader of theirs. The rest
+       * wait in the queue, where a draw that needs one can start it first
+       * (kosm_host_pipeline_get). It costs little: 700 cold pipelines were ready after 9.4 to
+       * 9.5 s instead of 8.1 to 9.3 s. */
+      const uint32_t at_once = (uint32_t)MIN(MAX(p->device.maximumConcurrentCompilationTaskCount, 2u), 64u);
+      p->slots = dispatch_semaphore_create((long)at_once);
       p->large_lock = OS_UNFAIR_LOCK_INIT;
       p->large_most = pipeline_bg_qos() < QOS_CLASS_USER_INITIATED ? MIN(MAX(pcores, 4u), 16u) : 0;
       p->large_held = [NSMutableArray array];

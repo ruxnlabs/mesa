@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: MIT
- * Usage: waits DIR [raise|crowd|store|end|queue]  (compiles only; Metal 4, no guest, no Xcode; README.md)
+ * Usage: waits DIR [raise|order|crowd|store|end|queue]  (compiles only; Metal 4, no guest, no Xcode; README.md)
  *
  * Who waits for a large kernel raises the thread that builds it, once, and only then. The store
- * gets on while somebody waits, and its queue has room for large kernels.
+ * gets on while somebody waits, and its queue has room for large kernels. No build is overtaken
+ * by all that follow.
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -26,8 +27,8 @@ static NSMutableArray *asked; /* the functions of all pipelines, for one who wan
 
 /* A kernel that takes some tenths of a second, unlike all before. A library counts as large by the
  * bytes the guest sent, so that spaces make it one. */
-static struct kosm_host_pipeline *
-ask_as(bool large, unsigned length, uint32_t arg)
+static MTL4LibraryFunctionDescriptor *
+kernel(bool large, unsigned length)
 {
    static unsigned number;
    NSMutableString *s = [NSMutableString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -49,6 +50,13 @@ ask_as(bool large, unsigned length, uint32_t arg)
    MTL4LibraryFunctionDescriptor *fn = [MTL4LibraryFunctionDescriptor new];
    fn.library = lib;
    fn.name = @"k";
+   return fn;
+}
+
+static struct kosm_host_pipeline *
+ask_as(bool large, unsigned length, uint32_t arg)
+{
+   MTL4LibraryFunctionDescriptor *fn = kernel(large, length);
    [asked addObject:fn];
    struct kosm_create_compute_pipeline cp = {.hdr = arg << 16};
    return kosm_host_pipeline_compute(P, &cp, (__bridge void *)fn);
@@ -142,6 +150,59 @@ told(id<MTLDevice> device)
    }
    kosm_host_pipelines_destroy(P);
    return all;
+}
+
+/* Of the builds that wait inside Metal's compiler it takes the newest first. So with more in it
+ * than it works on at once the oldest would be overtaken by all that follow. */
+struct ended {
+   _Atomic unsigned *next, *told;
+   unsigned at;
+};
+
+static void
+note_end(void *user, bool built)
+{
+   struct ended *e = user;
+   e->at = atomic_fetch_add(e->next, 1);
+   atomic_fetch_add(e->told, 1);
+}
+
+static bool
+order(id<MTLDevice> device)
+{
+   enum { MANY = 200 };
+   const unsigned places = (unsigned)MIN(MAX(device.maximumConcurrentCompilationTaskCount, 2u), 64u);
+   P = kosm_host_pipelines_create((__bridge void *)device, "");
+   struct kosm_host_pipeline *pl[MANY];
+   static struct ended end[MANY];
+   static _Atomic unsigned next, told;
+   NSMutableArray *fn = [NSMutableArray array]; /* first, as they come slower than they are built */
+   for (unsigned i = 0; i < MANY; i++)
+      [fn addObject:kernel(false, 150)];
+   for (unsigned i = 0; i < MANY; i++) {
+      struct kosm_create_compute_pipeline cp = {0};
+      pl[i] = kosm_host_pipeline_compute(P, &cp, (__bridge void *)fn[i]);
+      end[i].next = &next;
+      end[i].told = &told;
+      kosm_host_pipeline_when_ended(pl[i], note_end, &end[i]);
+   }
+   while (atomic_load(&told) < MANY)
+      usleep(10000);
+   unsigned most = 0;
+   bool built = true;
+   for (unsigned i = 0; i < MANY; i++) {
+      unsigned n = 0;
+      for (unsigned k = i + 1; k < MANY; k++)
+         n += end[k].at < end[i].at;
+      most = MAX(most, n);
+      built = kosm_host_pipeline_get(pl[i]) && built;
+      kosm_host_pipeline_release(pl[i]);
+   }
+   kosm_host_pipelines_destroy(P);
+   const bool ok = built && most <= 4 * places;
+   printf("%s: of %u equal builds none was overtaken by more than %u later ones, %u at most\n", ok ? "PASS" : "FAIL",
+          MANY, most, 4 * places);
+   return ok;
 }
 
 /* So many large kernels at once, asked for and waited for, that a thread for each would be all
@@ -579,6 +640,8 @@ main(int argc, char **argv)
       if (!part || !strcmp(part, "raise"))
          for (unsigned i = 0; i < 4; i++)
             ok = (bool (*[])(id<MTLDevice>)){raises, high, told, between}[i](device) && ok;
+      if (!part || !strcmp(part, "order"))
+         ok = order(device) && ok;
       if (!part || !strcmp(part, "crowd"))
          for (unsigned i = 0; i < 2; i++)
             ok = (bool (*[])(id<MTLDevice>)){crowd, left}[i](device) && ok;
