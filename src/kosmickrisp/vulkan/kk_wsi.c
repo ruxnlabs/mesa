@@ -488,6 +488,13 @@ kk_finish_wsi(struct kk_physical_device *pdev)
 #if KK_REMOTE && DETECT_OS_LINUX
 #include "kosm_monitor_overlay.h"
 #include "kk_bo.h"
+#include "kk_sync.h"
+#include "vk_semaphore.h"
+#include "kosmickrisp/bridge/remote/kosm_queue.h"
+#define KOSM_LENS_FEED_WRITER
+#include "kosmickrisp/bridge/remote/kosm_lens_feed.h"
+
+static struct kosm_lens_feed *kk_lens_feed;
 #endif
 #include "wsi_common_private.h"
 #include "wsi_common_entrypoints.h"
@@ -500,12 +507,46 @@ static once_flag kk_monitor_once = ONCE_FLAG_INIT;
 static void
 kk_monitor_open(void)
 {
+#if KK_REMOTE && DETECT_OS_LINUX
+   kk_lens_feed = kosm_lens_feed_open();
+#endif
    kk_monitor_feed = kosm_feed_open(KOSM_FEED_API_VULKAN,
                                     "kosmickrisp " PACKAGE_VERSION,
                                     "Vulkan 1.4" MESA_GIT_SHA1);
 }
 
 #if KK_REMOTE && DETECT_OS_LINUX
+/* Linux Kosmodrom exports SYNC_FD for implicit synchronization. Each
+ * swapchain has its own WSI semaphore, signaled on the queue doing the
+ * last blit (or the presenting queue). Associate the actual dma-buf heap
+ * with that signal. A queue-wide "last present" would confuse simultaneous
+ * presents, and the queue's commit number may change during WSI. */
+static void
+kk_present_targets(const VkPresentInfoKHR *info, struct kosm_lens_present_entry *entry,
+                   bool bind)
+{
+   for (uint32_t i = 0; i < info->swapchainCount; i++) {
+      VK_FROM_HANDLE(wsi_swapchain, chain, info->pSwapchains[i]);
+      VK_FROM_HANDLE(vk_semaphore, sem, chain->dma_buf_semaphore);
+      if (!sem || sem->permanent.type != &kk_sync_file_type)
+         continue;
+      struct kk_sync_file *file = container_of(&sem->permanent, struct kk_sync_file, base);
+      file->present_heap = NULL;
+      file->present_entry = NULL;
+      if (bind) {
+         struct wsi_image *image = chain->get_wsi_image(chain, info->pImageIndices[i]);
+         /* wsi_init_image_dmabuf_fd exports the linear blit destination
+          * when there is one, otherwise the swapchain image itself. */
+         VkDeviceMemory memory = image->blit.memory ? image->blit.memory : image->memory;
+         VK_FROM_HANDLE(kk_device_memory, mem, memory);
+         if (mem && mem->bo)
+            file->present_heap = mem->bo->mtl_handle;
+         if (i == 0)
+            file->present_entry = entry;
+      }
+   }
+}
+
 /* Keep the staging bytes and command buffer with the swapchain image. WSI
  * has waited its previous submission before calling us, even for mailbox
  * presents. No queue idle or second consumption of binary waits is needed. */
@@ -593,17 +634,39 @@ kk_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
    call_once(&kk_monitor_once, kk_monitor_open);
    VkResult result;
 #if KK_REMOTE && DETECT_OS_LINUX
-   if (unlikely(kosm_overlay_active(kk_monitor_feed))) {
-      VK_FROM_HANDLE(vk_queue, q, queue);
+   VK_FROM_HANDLE(vk_queue, q, queue);
+   struct kk_device *dev = container_of(q->base.device, struct kk_device, vk);
+   struct kosm_lens_present_entry entry;
+   const bool record = unlikely(kk_lens_feed && pPresentInfo->swapchainCount);
+   const bool stamp = unlikely(record || kosm_device_lens_active(dev->mtl_handle));
+   const bool overlay = unlikely(kosm_overlay_active(kk_monitor_feed));
+   if (stamp)
+      kk_present_targets(pPresentInfo, record ? &entry : NULL, true);
+   if (record) {
+      VK_FROM_HANDLE(wsi_swapchain, chain, pPresentInfo->pSwapchains[0]);
+      const VkExtent3D *extent = &chain->image_info.create.extent;
+      entry = (struct kosm_lens_present_entry){.width = extent->width, .height = extent->height};
+      entry.present_start_ns = kosm_lens_now_ns();
+   }
+   if (overlay) {
       /* The overlay command buffer is cached per image and submitted on
        * the presenting queue. Never reuse it across queue families. */
-      struct kk_device *dev = container_of(q->base.device, struct kk_device, vk);
       result = wsi_common_queue_present_with_overlay(
          q->base.device->physical->wsi_device, q, pPresentInfo,
          q == &kk_wsi_queue(dev)->vk ? kk_monitor_overlay : NULL);
    } else
 #endif
       result = wsi_QueuePresentKHR(queue, pPresentInfo);
+#if KK_REMOTE && DETECT_OS_LINUX
+   if (record && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) &&
+       (pPresentInfo->swapchainCount == 1 || !pPresentInfo->pResults ||
+        pPresentInfo->pResults[0] == VK_SUCCESS || pPresentInfo->pResults[0] == VK_SUBOPTIMAL_KHR)) {
+      entry.present_end_ns = kosm_lens_now_ns();
+      kosm_lens_feed_append(kk_lens_feed, entry);
+   }
+   if (stamp)
+      kk_present_targets(pPresentInfo, NULL, false);
+#endif
 
    /* A picture that was not taken is none; out of date and suboptimal ones were shown. */
    if (pPresentInfo->swapchainCount && result != VK_ERROR_DEVICE_LOST &&

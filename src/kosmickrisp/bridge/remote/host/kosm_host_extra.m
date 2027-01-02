@@ -809,6 +809,32 @@ kh_x_new_counter_heap(void *device, uint32_t count)
    }
 }
 
+/* All the submissions that wrote these counters have reported back. Nothing
+ * clears them before: invalidateCounterRange: takes no notice of where its
+ * range begins (M6, macOS 27.3.1). It clears as many counters from the heap's
+ * first on, which here are another commit's, and leaves those it was asked
+ * for. What was not written is known by its time. */
+bool
+kh_x_lens_resolve(void *heap, uint32_t first, uint32_t count, uint64_t *ns)
+{
+   @autoreleasepool {
+      id<MTL4CounterHeap> h = heap;
+      NSData *data = [h resolveCounterRange:NSMakeRange(first, count)];
+      if (data.length != count * sizeof(MTL4TimestampHeapEntry))
+         return false;
+      const MTL4TimestampHeapEntry *entries = data.bytes;
+      /* On Apple silicon the timestamp counter and mach_absolute_time
+       * share their epoch and ticks. Only the helper's own timebase. */
+      mach_timebase_info_data_t tb;
+      mach_timebase_info(&tb);
+      for (uint32_t i = 0; i < count; i++) {
+         uint64_t ticks = entries[i].timestamp;
+         ns[i] = ticks <= UINT64_MAX / tb.numer ? ticks * tb.numer / tb.denom : 0;
+      }
+      return true;
+   }
+}
+
 void
 kh_x_render_timestamp(void *encoder, uint32_t granularity, uint32_t stages,
                       void *heap, uint32_t index)
@@ -1040,8 +1066,14 @@ kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch, bool reset)
       return false;
    }
    __block bool ok = false;
+   __block uint64_t submit = 0;
+   struct kh_lens_commit *lens = batch->lens;
    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
+      kh_metal_feedback(batch);
       ok = result.error == nil;
+      if (lens)
+         kh_lens_part(q, lens->no, lens->parts, submit, (uint32_t)result.error.code,
+                      result.GPUStartTime, result.GPUEndTime);
       kh_gpu_record(&q->ctx->host->gpu_history, result.GPUStartTime, result.GPUEndTime);
       if (!batch->gpu_start)
          batch->gpu_start = result.GPUStartTime;
@@ -1050,6 +1082,12 @@ kh_x_submit_prefix(struct kh_queue *q, struct kh_batch *batch, bool reset)
    }];
    id<MTL4CommandBuffer> cb = batch->cmds[batch->count - 1];
    [cb endCommandBuffer];
+   if (lens) {
+      lens->parts++;
+      submit = kh_now_ns();
+      kh_lens_prefix(q, lens, submit);
+   }
+   kh_metal_submit(batch);
    [queue commit:(id<MTL4CommandBuffer> *)batch->cmds count:batch->count options:opts];
    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
    dispatch_release(done);

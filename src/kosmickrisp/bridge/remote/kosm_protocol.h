@@ -471,7 +471,8 @@ struct kosm_device_page {
    uint32_t version;          /* KOSM_VERSION of the helper */
    uint32_t helper_epoch;     /* +1 at each helper start */
    uint32_t helper_state;     /* KOSM_HELPER_* */
-   uint32_t pad0[28];
+   uint32_t lens_level;       /* KOSM_HOST_LENS_* (0 off, 1 light, 2 deep), helper-written */
+   uint32_t pad0[27];
    /* line 1: helper-written, often: the doorbell decision */
    uint32_t helper_sleeping;  /* 1: ring thread sleeps, ring the doorbell */
    uint32_t pad1[31];
@@ -501,6 +502,7 @@ struct kosm_device_page {
    /* from 512 */
    struct kosm_caps caps;
 };
+KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, lens_level) == 16, "dp Lens");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, helper_sleeping) == 128,
                   "doorbell word on its own line");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, allocated_bytes) == 256, "dp");

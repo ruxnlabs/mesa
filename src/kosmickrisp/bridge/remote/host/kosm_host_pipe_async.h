@@ -21,6 +21,39 @@ enum kh_pipe_lane_id {
    KH_PIPE_LANES = 3,
 };
 
+/* The library hash from CREATE_LIBRARY is the same label as in the trace.
+ * Carry it on the guest objects, including cache hits and objects created
+ * before Lens was enabled. It is never a cache key. */
+static struct kosm_host_lens_row
+pipe_row(struct kh_ctx *c, struct kh_obj *o)
+{
+   struct kosm_host_lens_row r = kh_lens_row(c, 0, 0, KOSM_HOST_LENS_PIPE);
+   r.what = o->kind == KH_COMPUTE_PIPELINE ? KOSM_HOST_LENS_COMPUTE :
+            o->mesh ? KOSM_HOST_LENS_MESH : KOSM_HOST_LENS_RENDER;
+   r.a = o->library_hash;
+   r.b = o->id;
+   r.t[0] = o->pipe_queued;
+   return r;
+}
+
+static void
+pipe_emit(struct kosm_host *h, const struct kosm_host_lens_row *r)
+{
+   if (kh_lens_config(h))
+      kh_lens_push(h, r, 1);
+}
+
+static struct kosm_host_pipe_note *
+pipe_note(struct kh_ctx *c, struct kh_obj *o)
+{
+   if (!o->pipe_queued || !kh_lens_config(c->host))
+      return NULL;
+   struct kosm_host_pipe_note *n = malloc(sizeof(*n));
+   if (n)
+      *n = (struct kosm_host_pipe_note){.emit = pipe_emit, .host = c->host, .row = pipe_row(c, o)};
+   return n;
+}
+
 enum kh_pipe_job_kind {
    KH_PIPE_JOB_LIBRARY = 0,
    KH_PIPE_JOB_FUNCTION,
@@ -303,8 +336,10 @@ pipe_run_job(struct kosm_host *h, struct kh_pipe_job *j)
          void *pool = kh_x_pool_push();
          o->mtl = kosm_host_library_get(h->pipelines, &j->u.lib.rec, j->u.lib.copy);
          kh_x_pool_drain(&pool);
-         if (!o->mtl)
+         if (!o->mtl) {
             atomic_fetch_add(&h->st.refusals, 1);
+            kh_lens_skip(c, 0, 0, KOSM_OP_CREATE_LIBRARY, KOSM_HOST_LENS_SKIP_LIBRARY, o->id, 1);
+         }
          atomic_fetch_add_explicit(&h->pipe_async->lib_jobs, 1, memory_order_relaxed);
          pipe_finish_obj(c, o, KH_OBJ_READY);
       }
@@ -359,8 +394,9 @@ pipe_run_job(struct kosm_host *h, struct kh_pipe_job *j)
          break;
       }
       void *pool = kh_x_pool_push();
-      o->pl = kosm_host_pipeline_render(h->pipelines, &j->u.render.rec, vs->mtl,
-                                        fs ? fs->mtl : NULL);
+      o->pl = kosm_host_pipeline_render_note(h->pipelines, &j->u.render.rec,
+                                             vs->mtl, fs ? fs->mtl : NULL,
+                                             pipe_note(c, o));
       kh_x_pool_drain(&pool);
       atomic_fetch_add_explicit(&h->pipe_async->pso_jobs, 1, memory_order_relaxed);
       pipe_finish_obj(c, o, KH_OBJ_READY);
@@ -389,9 +425,9 @@ pipe_run_job(struct kosm_host *h, struct kh_pipe_job *j)
          break;
       }
       void *pool = kh_x_pool_push();
-      o->pl = kosm_host_pipeline_mesh(h->pipelines, &j->u.mesh.rec,
-                                      of ? of->mtl : NULL, mf->mtl,
-                                      ff ? ff->mtl : NULL);
+      o->pl = kosm_host_pipeline_mesh_note(h->pipelines, &j->u.mesh.rec,
+                                           of ? of->mtl : NULL, mf->mtl, ff ? ff->mtl : NULL,
+                                           pipe_note(c, o));
       kh_x_pool_drain(&pool);
       atomic_fetch_add_explicit(&h->pipe_async->pso_jobs, 1, memory_order_relaxed);
       pipe_finish_obj(c, o, KH_OBJ_READY);
@@ -416,7 +452,8 @@ pipe_run_job(struct kosm_host *h, struct kh_pipe_job *j)
          break;
       }
       void *pool = kh_x_pool_push();
-      o->pl = kosm_host_pipeline_compute(h->pipelines, &j->u.compute.rec, fn->mtl);
+      o->pl = kosm_host_pipeline_compute_note(h->pipelines, &j->u.compute.rec,
+                                              fn->mtl, pipe_note(c, o));
       kh_x_pool_drain(&pool);
       atomic_fetch_add_explicit(&h->pipe_async->pso_jobs, 1, memory_order_relaxed);
       pipe_finish_obj(c, o, KH_OBJ_READY);

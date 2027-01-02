@@ -467,6 +467,8 @@ commit_tiles(struct kh_ctx *c, const uint32_t *rec, uint32_t words, uint32_t arg
    w->op = KOSM_OP_COMMIT;
    w->flags = flags;
    w->commit_no = no;
+   if (kh_lens_config(c->host))
+      w->lens_read = kh_now_ns();
    w->ring_end = end;
    w->tiles = b;
    if (c->residency_dirty) {

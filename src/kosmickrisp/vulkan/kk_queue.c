@@ -736,7 +736,12 @@ kk_queue_submit_now(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
             mtl_release(empty);
             emitted_commit = true;
          }
-         int fd = kosm_queue_get_last_fence(queue->mtl_handle);
+#ifdef __linux__
+         int fd = kosm_queue_get_last_fence(queue->mtl_handle, file->present_heap,
+                                            file->present_entry);
+#else
+         int fd = kosm_queue_get_last_fence(queue->mtl_handle, NULL, NULL);
+#endif
          if (fd < -1) {
             result = vk_queue_set_lost(&queue->vk,
                                        "failed to export sync_file fence");

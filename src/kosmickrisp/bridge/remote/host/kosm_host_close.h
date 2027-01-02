@@ -217,6 +217,10 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
          q->show_event = NULL;
       }
    }
+   /* Work that runs at a close is the rule. Only what the whole wait did
+    * not see done is worth the log. */
+   if (ctx_outstanding(c))
+      lens_report(c, "close", 0, NULL);
    /* Even on timeout a callback that published a completion can still be
     * using the host outside compl_lock. Later callbacks only touch c. */
    ctx_mark_gone(c);
@@ -323,9 +327,11 @@ ctx_finish(struct kosm_host *h, struct kh_ctx *c)
              (unsigned long long)c->range_buffer_bytes_made, c->ranges_made,
              (unsigned long long)c->range_bytes_made);
    }
-   if (done)
+   if (done) {
+      for (uint32_t i = 0; i < c->queues; i++)
+         free(c->q[i].lens_slots);
       free(c);
-   else
+   } else
       kh_log(h, KOSM_HOST_LOG_WARN,
              "ctx %u (pid %u): commits still running %.1f s after its close; "
              "its %zu bytes are kept for their completions",

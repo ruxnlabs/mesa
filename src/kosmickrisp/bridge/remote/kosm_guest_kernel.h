@@ -30,6 +30,7 @@ struct kosm_kernel {
    uint32_t block_size;
    volatile uint32_t *doorbell;           /* NULL in loopback */
    uint32_t ctx_index;
+   uint32_t open_serial;                  /* K_CTX_OPEN, 0 with older Linux kernels */
    uint32_t version;
    /* The layout, from the header's line 0 as the kernel wrote it. */
    uint32_t queues;
@@ -44,7 +45,8 @@ struct kosm_kernel {
 #ifdef _WIN32
    void *win;
    uint64_t pool_bytes;
-   uint32_t open_serial;
+#else
+   int surface_commit_unavail;            /* cached if kernel lacks SURFACE_COMMIT */
 #endif
 };
 
@@ -68,6 +70,12 @@ int kosm_kernel_wait(struct kosm_kernel *k, uint32_t what, uint32_t index,
 
 /* A sync_file of a commit, or a negative errno. */
 int kosm_kernel_fence(struct kosm_kernel *k, uint32_t queue, uint64_t commit_no);
+
+#ifndef _WIN32
+/* Record the producer before handing its buffer to the window system. */
+int kosm_kernel_surface_commit(struct kosm_kernel *k, uint32_t handle,
+                               uint32_t queue, uint64_t commit_no);
+#endif
 
 /* A sync_file in; out the event slot and the value the kernel writes into
  * it when the fence signals (a count per slot, kosm_drm.h).

@@ -31,7 +31,9 @@ map_cb(void *user, uint32_t ctx, uint32_t region, uint32_t kind, uint64_t where,
          nanosleep(&ts, NULL);
       }
    }
-   if (open_line && ctx == open_ctx && region == 0) {
+   /* Only the ring thread maps a context block. The async region
+    * mapper can run while kput prepares the next one. */
+   if (region == 0 && open_line && ctx == open_ctx) {
       memset(open_line, 0, KOSM_LINE);
       open_line = NULL;
    }
@@ -64,12 +66,27 @@ irq_cb(void *user)
 }
 
 static int log_level = KOSM_HOST_LOG_WARN;
+static _Atomic uint32_t lens_lines, lens_mask, lens_described;
+static _Atomic uint32_t lens_order[64]; /* ctx << 24 | queue << 16 | commit, as logged */
 static _Atomic uint32_t kept_lines;     /* "kept for their completions" */
 
 static void
 log_cb(void *user, int level, const char *line)
 {
    (void)user;
+   if (!strncmp(line, "lens: ", 6)) {
+      const uint32_t at = atomic_fetch_add(&lens_lines, 1);
+      const char *number = strstr(line, " commit=");
+      const char *ctx = strstr(line, " ctx="), *queue = strstr(line, " queue=");
+      uint32_t no = number ? strtoul(number + 8, NULL, 10) : 0;
+      if (at < 64 && ctx && queue)
+         atomic_store(&lens_order[at], strtoul(ctx + 5, NULL, 10) << 24 |
+                                       strtoul(queue + 7, NULL, 10) << 16 | no);
+      if (level == KOSM_HOST_LOG_WARN && no < 32)
+         atomic_fetch_or(&lens_mask, 1u << no);
+      if (strstr(line, "streams=1 parts=0 renders=1 dispatches=1 pipeline=41"))
+         atomic_fetch_add(&lens_described, 1);
+   }
    if (strstr(line, "while its ring was decoded"))
       atomic_fetch_add(&nested_lines, 1);
    if (strstr(line, "kept for their completions"))
