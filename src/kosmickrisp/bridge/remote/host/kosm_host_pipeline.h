@@ -9,13 +9,14 @@
  *  - pipeline workers (or the ring thread with GUESTHOUSE_KOSM_PIPE_ASYNC=0)
  *    call kosm_host_library_get() and kosm_host_pipeline_render() / _compute().
  *    Libraries are made from bytes (no compile for AIR). Pipelines are queued
- *    at GUESTHOUSE_KOSM_BG_QOS (utility by default), at most
- *    KOSM_PIPELINE_IN_FLIGHT of them in Metal's compiler at once, and the
- *    handle is usable at once;
+ *    at GUESTHOUSE_KOSM_BG_QOS (utility by default), at most as many of them
+ *    in Metal's compiler as it works on at once, and the handle is usable at
+ *    once;
  *  - an encode thread calls kosm_host_pipeline_get() at the first draw or
  *    dispatch that names the pipeline; only that thread waits, only for that
  *    one pipeline, and a build still in the queue then starts at once at
- *    QoS user-initiated. A large kernel already in the compiler is raised;
+ *    QoS user-initiated, as do the next ones of the same program. A large
+ *    kernel already in the compiler is raised;
  *  - the archive is opened once in kosm_host_pipelines_create() and saved in
  *    the background (and at destroy).
  *
@@ -105,6 +106,24 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p,
                           const struct kosm_create_compute_pipeline *rec,
                           mtl_function_descriptor *function);
 
+/* program: not 0 and the same for all pipelines that one program asked for.
+ * Who waits for one of them has the next ones started as well. 0: only what is
+ * waited for. */
+struct kosm_host_pipeline *
+kosm_host_pipeline_render_for(struct kosm_host_pipelines *p,
+                              const struct kosm_create_render_pipeline *rec,
+                              mtl_function_descriptor *vertex, mtl_function_descriptor *fragment,
+                              uint64_t program);
+struct kosm_host_pipeline *
+kosm_host_pipeline_mesh_for(struct kosm_host_pipelines *p,
+                            const struct kosm_create_mesh_pipeline *rec,
+                            mtl_function_descriptor *object_fn, mtl_function_descriptor *mesh_fn,
+                            mtl_function_descriptor *fragment_fn, uint64_t program);
+struct kosm_host_pipeline *
+kosm_host_pipeline_compute_for(struct kosm_host_pipelines *p,
+                               const struct kosm_create_compute_pipeline *rec,
+                               mtl_function_descriptor *function, uint64_t program);
+
 /* The Metal object (id<MTLRenderPipelineState> or
  * id<MTLComputePipelineState>), not retained for the caller: valid while the
  * handle is. Waits until the build ended if it has not; NULL if Metal refused
@@ -184,6 +203,7 @@ struct kosm_host_pipeline_stats {
    uint64_t again;              /* builds done a second time, after a crash of the compiler */
    uint64_t soon;               /* large builds asked for at user-initiated: KOSM_CP_TELL without _LATER */
    uint64_t raised;             /* large builds already with the compiler that a waiter raised */
+   uint64_t ahead;              /* builds started since their program waited for another */
 };
 /* Set only by the harness (kosm_host_pipeline_alone.h). */
 extern _Atomic uint32_t kosm_host_pipeline_test_hold_ms;

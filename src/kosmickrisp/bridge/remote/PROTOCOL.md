@@ -989,7 +989,8 @@ only on R32Uint, R32Sint, RG32Uint. A `CREATE_VIEW` the helper cannot make fails
 attachment or in copies, its value the 3D texture's resource id; a 3D attachment's `slice` is its
 depth plane. `S_DEPTH_BOUNDS` is clamped to [0, 1], min > max is no refusal; a dispatch larger than
 its pipeline's `maxTotalThreadsPerThreadgroup` is skipped and counted in `refusals`. A pipeline an
-encode thread waits for is built first at user-initiated QoS. A refused context's handed commits
+encode thread waits for is built first at user-initiated QoS, and with it the next ones that its
+context asked for, as many as Metal's compiler works on at once. A refused context's handed commits
 that were not yet submitted complete with `NOT_PERMITTED` without running, so its frees and close are
 answered. A long commit is submitted in parts while it is encoded (`GUESTHOUSE_KOSM_SPLIT_ENCODERS`
 encoders each, 32 by default, 0 for whole commits): one refused on the way has run up to its last

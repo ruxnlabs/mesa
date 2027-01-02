@@ -359,8 +359,9 @@ pipe_run_job(struct kosm_host *h, struct kh_pipe_job *j)
          break;
       }
       void *pool = kh_x_pool_push();
-      o->pl = kosm_host_pipeline_render(h->pipelines, &j->u.render.rec, vs->mtl,
-                                        fs ? fs->mtl : NULL);
+      o->pl = kosm_host_pipeline_render_for(h->pipelines, &j->u.render.rec,
+                                            vs->mtl, fs ? fs->mtl : NULL,
+                                            kh_ctx_program(c));
       kh_x_pool_drain(&pool);
       atomic_fetch_add_explicit(&h->pipe_async->pso_jobs, 1, memory_order_relaxed);
       pipe_finish_obj(c, o, KH_OBJ_READY);
@@ -389,9 +390,9 @@ pipe_run_job(struct kosm_host *h, struct kh_pipe_job *j)
          break;
       }
       void *pool = kh_x_pool_push();
-      o->pl = kosm_host_pipeline_mesh(h->pipelines, &j->u.mesh.rec,
-                                      of ? of->mtl : NULL, mf->mtl,
-                                      ff ? ff->mtl : NULL);
+      o->pl = kosm_host_pipeline_mesh_for(h->pipelines, &j->u.mesh.rec,
+                                          of ? of->mtl : NULL, mf->mtl, ff ? ff->mtl : NULL,
+                                          kh_ctx_program(c));
       kh_x_pool_drain(&pool);
       atomic_fetch_add_explicit(&h->pipe_async->pso_jobs, 1, memory_order_relaxed);
       pipe_finish_obj(c, o, KH_OBJ_READY);
@@ -416,7 +417,8 @@ pipe_run_job(struct kosm_host *h, struct kh_pipe_job *j)
          break;
       }
       void *pool = kh_x_pool_push();
-      o->pl = kosm_host_pipeline_compute(h->pipelines, &j->u.compute.rec, fn->mtl);
+      o->pl = kosm_host_pipeline_compute_for(h->pipelines, &j->u.compute.rec,
+                                             fn->mtl, kh_ctx_program(c));
       kh_x_pool_drain(&pool);
       atomic_fetch_add_explicit(&h->pipe_async->pso_jobs, 1, memory_order_relaxed);
       pipe_finish_obj(c, o, KH_OBJ_READY);

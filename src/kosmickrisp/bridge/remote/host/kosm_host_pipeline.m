@@ -56,6 +56,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/queue.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -78,17 +79,8 @@
 #define KOSM_PIPELINE_ARCHIVE_QUEUE_MAX 128u
 #define KOSM_PIPELINE_STORE_VERSION "1"
 #define KOSM_PIPELINE_EXT         "mtl4archive"
-/* Builds the queue keeps in Metal's compiler at once. The rest
- * wait in the queue, where a draw that needs one can still start it first
- * (kosm_host_pipeline_get): with every build handed over at once, a waited-for
- * one stood behind the whole burst at QoS utility (a cold CS2 load: about
- * 1,000 pipelines, against the kernel's 30 s fence limit). Enough to keep
- * the compiler service on every core: on the M5, 716 cold pipelines were
- * ready 3-6 % later at 32 than with no limit, 7-8 % at 12; the waited-for
- * last one 41-43 ms instead of 1.5-1.7 s. */
-#ifndef KOSM_PIPELINE_IN_FLIGHT
-#define KOSM_PIPELINE_IN_FLIGHT   32
-#endif
+/* Lists of builds not started yet, by program (kosm_host_pipeline_ahead.h). */
+#define KOSM_OPEN_LISTS 64u
 
 /* A kernel in a library of this size takes from half a second to minutes
  * (kosm_host_pipeline_raise.h). */
@@ -143,6 +135,8 @@ struct compiler_gate {
    NSMutableArray<dispatch_block_t> *held;   /* wait until they are */
 };
 
+TAILQ_HEAD(open_builds, kosm_host_pipeline);
+
 struct kosm_host_pipelines {
    id<MTLDevice> device;
    id<MTL4Compiler> compiler;    /* builder, no serializer */
@@ -173,6 +167,10 @@ struct kosm_host_pipelines {
    uint32_t large_most, large_in; /* places, and those taken; most is 0 where nothing is to be raised */
    NSMutableArray<NSValue *> *large_held; /* pipelines that wait for a place */
    dispatch_semaphore_t slots;   /* builds of the queue in Metal's compiler */
+   /* what a program that waits needs next (kosm_host_pipeline_ahead.h) */
+   os_unfair_lock open_lock;
+   struct open_builds open[KOSM_OPEN_LISTS]; /* not started, in the order asked for */
+   uint32_t ahead_most, ahead_in; /* places, and those taken */
    dispatch_queue_t save_queue;  /* archiver builds and saves, QoS background */
    dispatch_block_t delayed_save, timed_save; /* owned and cancelled on save_queue */
    _Atomic uint32_t hurries;     /* saves queued as the helper ends */
@@ -202,7 +200,7 @@ struct kosm_host_pipelines {
    struct {
       _Atomic uint64_t libraries, library_hits, library_refused, queued,
          built, refused, waits, wait_ns, wait_max_ns, saves, archive_bytes,
-         hurried, build_ns, build_max_ns, archive_hits, archived, render_hits, compute_hits, again, raised, soon, saves_failed;
+         hurried, build_ns, build_max_ns, archive_hits, archived, render_hits, compute_hits, again, raised, soon, saves_failed, ahead;
    } st;
    uint64_t archive_open_ns;
    dispatch_source_t reporter;   /* GUESTHOUSE_KOSM_STATS_MS: a line of the counters */
@@ -219,6 +217,11 @@ struct kosm_host_pipeline {
    struct kosm_host_pipelines *owner;
    /* the build is started once, by the queue or by a waiter */
    _Atomic int started;
+   uint64_t program;              /* who asked for it, 0: nobody in particular */
+   /* under the owner's open_lock */
+   TAILQ_ENTRY(kosm_host_pipeline) open_link;
+   bool open;                     /* it is on its program's list */
+   bool ahead;                    /* it has one of the places of start_ahead() */
    bool slot;                     /* it holds one of the queue's slots */
    dispatch_block_t start;        /* hands the build to Metal's compiler */
    dispatch_block_t build;        /* what it handed over last */
@@ -765,13 +768,13 @@ report_start(struct kosm_host_pipelines *p)
       last = moved;
       fprintf(stderr,
               "kosm pipelines unix=%.3f libraries %llu library_hits %llu queued %llu built %llu refused %llu "
-              "build_ms %.1f build_max_ms %.1f waits %llu hurried %llu raised %llu wait_ms %.1f wait_max_ms %.1f "
+              "build_ms %.1f build_max_ms %.1f waits %llu hurried %llu raised %llu ahead %llu wait_ms %.1f wait_max_ms %.1f "
               "in_archive %llu archived %llu saves %llu archive_bytes %llu render_hits %llu compute_hits %llu\n",
               clock_gettime_nsec_np(CLOCK_REALTIME) / 1e9, (unsigned long long)p->st.libraries,
               (unsigned long long)p->st.library_hits, (unsigned long long)p->st.queued,
               (unsigned long long)p->st.built, (unsigned long long)p->st.refused, p->st.build_ns / 1e6,
               p->st.build_max_ns / 1e6, (unsigned long long)p->st.waits, (unsigned long long)p->st.hurried,
-              (unsigned long long)p->st.raised,
+              (unsigned long long)p->st.raised, (unsigned long long)p->st.ahead,
               p->st.wait_ns / 1e6, p->st.wait_max_ns / 1e6, (unsigned long long)p->st.archive_hits,
               (unsigned long long)p->st.archived, (unsigned long long)p->st.saves,
               (unsigned long long)p->st.archive_bytes, (unsigned long long)p->st.render_hits,
@@ -942,12 +945,20 @@ kosm_host_pipelines_create(mtl_device *device, const char *archive_path)
       p->urgent = dispatch_queue_create("kosm.pipelines.urgent",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
       const uint32_t pcores = pipeline_host_pcores();
-      long in_flight = KOSM_PIPELINE_IN_FLIGHT;
-      if (pcores >= 16 && in_flight < 64)
-         in_flight = 64;
-      else if (pcores >= 8 && in_flight < 48)
-         in_flight = 48;
-      p->slots = dispatch_semaphore_create(in_flight);
+      /* The queue keeps as many builds in Metal's compiler as Metal works on at once
+       * (maximumConcurrentCompilationTaskCount: 6 on the M6), and no more: of those that
+       * have to wait in there Metal takes the newest first (macOS 27.3). With 32 in it one of
+       * 300 equal builds was overtaken by 292 others, and while Steam's replay of recorded
+       * shaders went on some took 50 to 70 s, as did what needed a shader of theirs. The rest
+       * wait in the queue, where a draw that needs one can start it first
+       * (kosm_host_pipeline_get). It costs little: 700 cold pipelines were ready after 9.4 to
+       * 9.5 s instead of 8.1 to 9.3 s. */
+      const uint32_t at_once = (uint32_t)MIN(MAX(p->device.maximumConcurrentCompilationTaskCount, 2u), 64u);
+      p->slots = dispatch_semaphore_create((long)at_once);
+      p->open_lock = OS_UNFAIR_LOCK_INIT;
+      for (unsigned i = 0; i < KOSM_OPEN_LISTS; i++)
+         TAILQ_INIT(&p->open[i]);
+      p->ahead_most = at_once;
       p->large_lock = OS_UNFAIR_LOCK_INIT;
       p->large_most = pipeline_bg_qos() < QOS_CLASS_USER_INITIATED ? MIN(MAX(pcores, 4u), 16u) : 0;
       p->large_held = [NSMutableArray array];
@@ -1343,6 +1354,7 @@ archive_later(struct kosm_host_pipelines *p, MTL4PipelineDescriptor *d, bool com
 
 #include "kosm_host_pipeline_alone.h"
 #include "kosm_host_pipeline_raise.h"
+#include "kosm_host_pipeline_ahead.h"
 
 static void
 pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const char *what,
@@ -1354,6 +1366,7 @@ pipeline_ended(struct kosm_host_pipeline *pl, id object, NSError *err, const cha
    if (pl->slot)
       dispatch_semaphore_signal(p->slots);
    large_ended(p, pl);
+   ahead_ended(p, pl);
    uint64_t took = now_ns() - pl->start_ns;
    atomic_fetch_add(&p->st.build_ns, took);
    max_store(&p->st.build_max_ns, took);
@@ -1394,8 +1407,7 @@ queue_start(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl)
    if (atomic_load_explicit(&pl->started, memory_order_acquire))
       return;
    dispatch_semaphore_wait(p->slots, DISPATCH_TIME_FOREVER);
-   int no = 0;
-   if (!atomic_compare_exchange_strong(&pl->started, &no, 1)) {
+   if (!take_start(p, pl)) {
       dispatch_semaphore_signal(p->slots);
       return;
    }
@@ -1405,7 +1417,7 @@ queue_start(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl)
 }
 
 static struct kosm_host_pipeline *
-pipeline_new(struct kosm_host_pipelines *p)
+pipeline_new(struct kosm_host_pipelines *p, uint64_t program)
 {
    struct kosm_host_pipeline *pl = calloc(1, sizeof(*pl));
    /* the caller's, the build's and the queue's turn's: a waiter may start
@@ -1413,6 +1425,7 @@ pipeline_new(struct kosm_host_pipelines *p)
     * the caller let go before the turn comes, which then looks at pl */
    pl->refs = 3;
    pl->owner = p;
+   pl->program = program;
    pl->done = dispatch_group_create();
    dispatch_group_enter(pl->done);
    dispatch_group_enter(p->inflight);
@@ -1424,6 +1437,7 @@ pipeline_new(struct kosm_host_pipelines *p)
 static void
 pipeline_submit(struct kosm_host_pipelines *p, struct kosm_host_pipeline *pl, dispatch_queue_t queue)
 {
+   open_add(p, pl);
    dispatch_async(queue, ^{
       queue_start(p, pl);
       kosm_host_pipeline_release(pl);
@@ -1641,6 +1655,14 @@ struct kosm_host_pipeline *
 kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_create_render_pipeline *rec,
                          mtl_function_descriptor *vertex, mtl_function_descriptor *fragment)
 {
+   return kosm_host_pipeline_render_for(p, rec, vertex, fragment, 0);
+}
+
+struct kosm_host_pipeline *
+kosm_host_pipeline_render_for(struct kosm_host_pipelines *p, const struct kosm_create_render_pipeline *rec,
+                              mtl_function_descriptor *vertex, mtl_function_descriptor *fragment,
+                              uint64_t program)
+{
    struct kosm_create_render_pipeline r = *rec;
    MTL4FunctionDescriptor *vs = (__bridge MTL4FunctionDescriptor *)vertex;
    MTL4FunctionDescriptor *fs = (__bridge MTL4FunctionDescriptor *)fragment;
@@ -1659,7 +1681,7 @@ kosm_host_pipeline_render(struct kosm_host_pipelines *p, const struct kosm_creat
          return hit;
       }
    }
-   struct kosm_host_pipeline *pl = pipeline_new(p);
+   struct kosm_host_pipeline *pl = pipeline_new(p, program);
    pl->start = ^{
       @autoreleasepool {
          dispatch_group_wait(p->opened, DISPATCH_TIME_FOREVER);
@@ -1730,7 +1752,16 @@ kosm_host_pipeline_mesh(struct kosm_host_pipelines *p, const struct kosm_create_
                        mtl_function_descriptor *object_fn, mtl_function_descriptor *mesh_fn,
                        mtl_function_descriptor *fragment_fn)
 {
-   struct kosm_host_pipeline *pl = pipeline_new(p);
+   return kosm_host_pipeline_mesh_for(p, rec, object_fn, mesh_fn, fragment_fn, 0);
+}
+
+struct kosm_host_pipeline *
+kosm_host_pipeline_mesh_for(struct kosm_host_pipelines *p, const struct kosm_create_mesh_pipeline *rec,
+                            mtl_function_descriptor *object_fn, mtl_function_descriptor *mesh_fn,
+                            mtl_function_descriptor *fragment_fn,
+                            uint64_t program)
+{
+   struct kosm_host_pipeline *pl = pipeline_new(p, program);
    struct kosm_create_mesh_pipeline r = *rec;
    MTL4FunctionDescriptor *os = (__bridge MTL4FunctionDescriptor *)object_fn;
    MTL4FunctionDescriptor *ms = (__bridge MTL4FunctionDescriptor *)mesh_fn;
@@ -1879,6 +1910,14 @@ struct kosm_host_pipeline *
 kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_create_compute_pipeline *rec,
                           mtl_function_descriptor *function)
 {
+   return kosm_host_pipeline_compute_for(p, rec, function, 0);
+}
+
+struct kosm_host_pipeline *
+kosm_host_pipeline_compute_for(struct kosm_host_pipelines *p, const struct kosm_create_compute_pipeline *rec,
+                               mtl_function_descriptor *function,
+                               uint64_t program)
+{
    uint32_t max_threads = rec->max_threads;
    MTL4FunctionDescriptor *fn = (__bridge MTL4FunctionDescriptor *)function;
    if (p->dump)
@@ -1895,7 +1934,7 @@ kosm_host_pipeline_compute(struct kosm_host_pipelines *p, const struct kosm_crea
          return hit;
       }
    }
-   struct kosm_host_pipeline *pl = pipeline_new(p);
+   struct kosm_host_pipeline *pl = pipeline_new(p, program);
    pl->large_bytes = library_large(fn);
    /* A guest that wants to be told waits itself, where no encode thread shows it. */
    const uint32_t arg = kosm_hdr_arg(rec->hdr);
@@ -2041,11 +2080,11 @@ kosm_host_pipeline_get_unless(struct kosm_host_pipeline *pl, _Atomic bool *quit)
        * sender's QoS), without a slot; a large one that is with the
        * compiler already is raised */
       wait_begins(pl);
-      int no = 0;
-      if (atomic_compare_exchange_strong(&pl->started, &no, 1)) {
+      if (take_start(p, pl)) {
          atomic_fetch_add(&p->st.hurried, 1);
          dispatch_async(p->urgent, pl->start);
       }
+      start_ahead(p, pl);
       if (!quit) {
          dispatch_group_wait(pl->done, DISPATCH_TIME_FOREVER);
       } else {
@@ -2096,6 +2135,7 @@ kosm_host_pipelines_stats(struct kosm_host_pipelines *p, struct kosm_host_pipeli
    o->build_max_ns = p->st.build_max_ns;
    o->archive_hits = p->st.archive_hits; o->archived = p->st.archived;
    o->again = p->st.again; o->raised = p->st.raised; o->soon = p->st.soon;
+   o->ahead = p->st.ahead;
 }
 
 void
